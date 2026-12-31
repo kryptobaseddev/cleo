@@ -13,6 +13,7 @@ export * from './check.js';
 export * from './dialectic.js';
 export * from './docs.js';
 export * from './focus.js';
+export type * from './goal.js';
 export * from './intelligence.js';
 export * from './issues.js';
 export * from './lifecycle.js';

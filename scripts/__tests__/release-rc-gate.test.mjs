@@ -253,7 +253,9 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     const receipt = step('Upload canary soak receipt');
     expect(log.find((l) => l.startsWith('soak '))).toContain(`--out ${receipt.with.path}`);
     expect(receipt.with.name).toBe(`canary-soak-\${{ needs.build-verify.outputs.version }}`);
-    expect(receipt.if).toBe("needs.build-verify.outputs.dist_tag == 'canary'");
+    expect(receipt.if).toBe(
+      `contains(fromJSON('["canary", "candidate"]'), needs.build-verify.outputs.dist_tag)`,
+    );
     const build = releaseYaml.jobs['build-verify'];
     expect(publishStep.env.PROVEN_CANARY).toBe(`\${{ needs.build-verify.outputs.proven_canary }}`);
     expect(build.outputs.proven_canary).toBe(`\${{ steps.canary_proof.outputs.version }}`);
@@ -364,6 +366,80 @@ describe('the Publish step runs the release candidate gate (T13181)', () => {
     const { status, log } = runPublish({ rc: '', tag: 'canary', soakExit: 1 });
     expect(status).not.toBe(0);
     expect(publishes(log, 'latest')).toHaveLength(0);
+  });
+});
+
+describe('a candidate of a main commit, beside its CI (T16253)', () => {
+  const steps = releaseYaml.jobs.publish.steps;
+
+  it('publishes only to candidate and leaves the receipt a stable release looks for', () => {
+    const { status, log } = runPublish({ rc: '', tag: 'candidate' });
+    expect(status, log.join('\n')).toBe(0);
+    expect(publishes(log, 'candidate')).toHaveLength(18);
+    expect(log.filter((l) => l.startsWith('publish '))).toHaveLength(18);
+    const receipt = steps.find((s) => s.name === 'Upload canary soak receipt');
+    expect(log.slice(-3)).toEqual([
+      `payload --version ${VERSION} --dist-tag candidate --output-dir /tmp/canary-postdeploy`,
+      'budget POSTDEPLOY_TIMEOUT_MS=1800000 POSTDEPLOY_INTERVAL_MS=15000',
+      `soak --version ${VERSION} --out ${receipt.with.path}`,
+    ]);
+  });
+
+  it.each([
+    ['does not install in time', { payloadExit: 1, payloadVerdict: 'pending' }],
+    ['fails the soak', { soakExit: 1 }],
+  ])('fails when it %s', (_name, fault) => {
+    expect(runPublish({ rc: '', tag: 'candidate', ...fault }).status).not.toBe(0);
+  });
+
+  it('gets no GitHub Release', () => {
+    expect(steps.find((s) => s.id === 'gh_release').if).toBe(
+      "needs.build-verify.outputs.dist_tag != 'candidate'",
+    );
+  });
+
+  it('needs its place on main; every other release needs green CI too', () => {
+    const verify = steps.find((s) => s.name.includes('(cleo release verify-tag)'));
+    const repo = path.join(dir, 'repo');
+    mkdirSync(repo);
+    const git = (...args) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+        cwd: repo,
+        encoding: 'utf8',
+      }).trim();
+    const commit = (text) => git('commit', '-q', '--allow-empty', '-m', text);
+    git('init', '-q', '-b', 'main');
+    commit('one');
+    git('switch', '-q', '-c', 'side');
+    commit('two');
+    const side = git('rev-parse', 'HEAD');
+    git('switch', '-q', 'main');
+    git('merge', '-q', '--no-ff', '-m', 'merge', 'side');
+    git('tag', `v${VERSION}`);
+    git('remote', 'add', 'origin', repo);
+    // Stands in for the built CLI: verify-tag finds the commit's CI red.
+    mkdirSync(path.join(dir, 'red'));
+    writeFileSync(path.join(dir, 'red/node'), '#!/bin/bash\nexit 6\n', { mode: 0o755 });
+    const run = (distTag) =>
+      spawnSync('bash', ['-e', '-c', verify.run], {
+        cwd: repo,
+        env: {
+          PATH: `${path.join(dir, 'red')}:${process.env.PATH}`,
+          VERSION,
+          DIST_TAG: distTag,
+        },
+      }).status;
+    expect(verify.env.DIST_TAG).toBe(`\${{ needs.build-verify.outputs.dist_tag }}`);
+    expect(run('candidate')).toBe(0);
+    expect(run('latest')).toBe(6);
+    // The checked-out commit is not the tagged one: refused before any other check.
+    git('checkout', '-q', '--detach', 'main~1');
+    expect(run('candidate')).toBe(1);
+    expect(run('latest')).toBe(1);
+    // Tagged and checked out, but not on main's first-parent line.
+    git('checkout', '-q', '--detach', side);
+    git('tag', '-f', `v${VERSION}`, side);
+    expect(run('candidate')).toBe(1);
   });
 });
 
@@ -515,7 +591,7 @@ describe('T14646 — every wait in the Publish job is bounded below the job time
     const stable = 2 * publishMin + 2 * gateMin + soakMin + boundedMin + otherStepsMin;
     const canary = publishMin + 900_000 / 60_000 + soakMin + boundedMin + otherStepsMin;
     const cap = releaseYaml.jobs.publish['timeout-minutes'];
-    expect(Math.ceil(stable)).toBe(346);
+    expect(Math.ceil(stable)).toBe(347);
     expect(stable).toBeLessThan(cap);
     expect(canary).toBeLessThan(cap);
     expect(cap).toBeLessThanOrEqual(360);
@@ -567,6 +643,46 @@ describe('installed warm client benchmark (T15232)', () => {
           step.uses?.startsWith('actions/upload-artifact@') && step.with.path.endsWith('/warm.md'),
       ),
     ).toBe(true);
+  });
+});
+
+describe('a release with unchanged Rust source needs no Mac (T16450)', () => {
+  const load = (name) => parseYaml(readFileSync(path.join(WORKFLOWS, name), 'utf8'));
+  const macJobs = (workflow) =>
+    Object.entries(workflow.jobs).filter(([, job]) => {
+      const rows = job.strategy?.matrix?.include ?? [];
+      return /macos/.test(job['runs-on']) || rows.some((row) => /macos/.test(row.runner));
+    });
+
+  it.each([
+    ['cleo-warm-prebuild.yml', 'needs.source.outputs.hit'],
+    ['cleo-supervisor-prebuild.yml', 'needs.source.outputs.hit'],
+    ['worktree-napi-prebuild.yml', 'needs.source-hash.outputs.hit'],
+  ])('%s starts its Mac jobs only when no verified build exists', (name, hit) => {
+    const macs = macJobs(load(name));
+    expect(macs).toHaveLength(1);
+    expect(macs[0][1].if).toBe(`${hit} != 'true'`);
+  });
+
+  it.each([
+    'cleo-warm-prebuild.yml',
+    'cleo-supervisor-prebuild.yml',
+  ])('%s keeps builds only from a run that is not a pull request', (name) => {
+    const saves = Object.values(load(name).jobs).flatMap((job) =>
+      job.steps.filter((s) => s.uses?.startsWith('actions/cache/save@')).map((s) => s.if ?? job.if),
+    );
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toContain("github.event_name != 'pull_request'");
+  });
+
+  it('reuses the warm clients under the names the release downloads', () => {
+    const { build, reuse } = load('cleo-warm-prebuild.yml').jobs;
+    expect([...reuse.strategy.matrix.platform].sort()).toEqual(
+      build.strategy.matrix.include.map((row) => row.platform).sort(),
+    );
+    const name = (job) =>
+      job.steps.find((s) => s.uses?.startsWith('actions/upload-artifact@')).with.name;
+    expect(name(reuse)).toBe(name(build));
   });
 });
 
@@ -661,6 +777,13 @@ describe('the version step derives the tag and the candidate', () => {
     expect(run(`${VERSION}-beta.1`)).toEqual({ tag: 'beta', rc: '' });
     expect(run(`${VERSION}-alpha.1`)).toEqual({ tag: 'dev', rc: '' });
     expect(run(`${VERSION}-canary.1`)).toEqual({ tag: 'canary', rc: '' });
+  });
+
+  it('a numbered candidate goes to candidate, and a misspelt one never to latest (T16253)', () => {
+    expect(run(`${VERSION}-rc.candidate.1`)).toEqual({ tag: 'candidate', rc: '' });
+    expect(run(`${VERSION}-rc.candidate`)).toEqual({ tag: 'beta', rc: '' });
+    expect(() => run(`${VERSION}-candidate.1`)).toThrow();
+    expect(() => run(`${VERSION}-hotfix.1`)).toThrow();
   });
   it('an unnumbered canary cannot fall through to latest', () => {
     expect(() => run(`${VERSION}-canary`)).toThrow();

@@ -16,14 +16,16 @@
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
  *   a person can add it to any other PR. The label is read when the
  *   `changes` job runs, so a hand-added label takes effect on the next push
- *   or re-run. Every six hours, macos-main.yml checks main for a
- *   platform-agnostic change that happens to break on macOS (realpath `/var`
- *   vs `/private/var`, spaces in "Application Support", the
- *   case-insensitive filesystem, BSD userland flags). A change is
- *   darwin-specific when:
+ *   or re-run. The macOS shards of a pull request run only the Mac-specific
+ *   test files ({@link macosTestFiles}, T16445). Once a night, macos-main.yml
+ *   runs the full suite on main, for a platform-agnostic change that happens
+ *   to break on macOS (realpath `/var` vs `/private/var`, spaces in
+ *   "Application Support", the case-insensitive filesystem, BSD userland
+ *   flags). A change is darwin-specific when:
  *   - a changed path names darwin or macOS (`resources/darwin-backend.ts`),
- *     outside `.changeset/`, `docs/` and `macos-main.yml`; or
- *   - a changed, non-comment line of a code or workflow file names macOS (a
+ *     outside `.changeset/`, `docs/`, `macos-main.yml`, `scripts/bench/` and
+ *     the benchmark tests; or
+ *   - a changed, non-comment line of any other code or workflow file names macOS (a
  *     `'darwin'` / `'macos'` literal, `Darwin`, `target_os`, `uname`,
  *     `macos-latest`), or adds or removes a platform check that is not only a
  *     `'win32'` comparison (see {@link touchesMacos}).
@@ -32,6 +34,10 @@
  * Usage (the `changes` job):
  *
  *   node scripts/ci-platform-matrix.mjs <event> [<base-ref> <head-ref>]
+ *   node scripts/ci-platform-matrix.mjs macos-tests <base-ref> <head-ref>
+ *
+ * The second form (a macOS unit shard of a pull request) writes the test files
+ * to run as `args`, and fails when it cannot read the change.
  *
  * `PR_LABELS` (env, a JSON array of label names) carries a pull request's
  * labels.
@@ -55,8 +61,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { testFileArgs } from './ci-affected-test-projects.mjs';
 
 /**
  * Linux unit-test shards (keep in step with release-prepare's preflight
@@ -71,6 +79,9 @@ export const LINUX_SHARDS = 8;
  * leave room for setup under 40 minutes each. Three run at once (T16231).
  */
 export const MACOS_SHARDS = 10;
+
+/** T16445: a pull request runs only {@link macosTestFiles} on macOS, so two shards do. */
+export const MACOS_PR_SHARDS = 2;
 
 /** The root `engines.node` floor CI runs on everywhere (gate 8 checks it against root). */
 export const NODE_FLOOR = '24.16.0';
@@ -139,8 +150,11 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
  * pull request's CI does not run. The workflow checks main on its own schedule.
+ * T16399: nor the benchmarks and their tests, which no user runs. The tests are
+ * named one by one, because other tests share their prefixes.
  */
-const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
+const NOT_DARWIN_PATH =
+  /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$|scripts\/bench\/|scripts\/__tests__\/(agentmbx-ab|agentmbx-transport-bench|akb-reference|brain-recall-bench|hot-commands-bench|memory-evidence|scorecard)\.test\.mjs$)/;
 
 /** The files whose changed lines are scanned for platform checks. */
 export const CODE_PATHSPECS = [
@@ -235,6 +249,42 @@ export function detectDarwin(paths, patch) {
   return { darwin: false, reason: 'no darwin-specific path or macOS-relevant line changed' };
 }
 
+/** A test file, by name. */
+const TEST_FILE = /\.(test|spec)\.(ts|tsx|mjs)$/;
+
+/** Whether a file is Mac-specific: by its path, or by a line of its text. */
+const isMacosFile = (/** @type {string} */ file, /** @type {string} */ text) =>
+  !NOT_DARWIN_PATH.test(file) && (DARWIN_PATH.test(file) || text.split('\n').some(touchesMacos));
+
+/**
+ * The test files the macOS shards of a pull request run (T16445): those with
+ * Mac-specific code, those the pull request changes, and those that name a
+ * changed Mac-specific module in an import. Everything else runs on macOS once
+ * a night on main (macos-main.yml).
+ *
+ * @param {readonly string[]} tracked - Every tracked repo-relative path.
+ * @param {readonly string[]} changed - The changed paths that still exist.
+ * @param {(file: string) => string} read - A file's text.
+ * @param {(file: string) => string} readBase - Its text before the change, so that removing a
+ *   module's last Mac check still runs that module's tests; empty for a new file.
+ * @returns {string[]} Sorted.
+ */
+export function macosTestFiles(tracked, changed, read, readBase) {
+  const isChanged = new Set(changed);
+  const modules = changed
+    .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f) && !TEST_FILE.test(f))
+    .filter((f) => isMacosFile(f, read(f)) || isMacosFile(f, readBase(f)))
+    .map((f) => `/${path.posix.basename(f).replace(/\.[^.]+$/, '')}.`);
+  return tracked
+    .filter((f) => TEST_FILE.test(f))
+    .filter((f) => {
+      if (isChanged.has(f)) return true;
+      const text = read(f);
+      return isMacosFile(f, text) || modules.some((m) => text.includes(m));
+    })
+    .sort();
+}
+
 /**
  * The OS list and unit-test matrix for an event.
  *
@@ -251,7 +301,8 @@ export function platformMatrix(event, runMacos) {
   const testMatrix = nodeVersions(event).flatMap((node) =>
     shards('ubuntu-latest', LINUX_SHARDS, node),
   );
-  const macosTestMatrix = macos ? shards('macos-latest', MACOS_SHARDS, NODE_FLOOR) : [];
+  const macosShards = event === 'pull_request' ? MACOS_PR_SHARDS : MACOS_SHARDS;
+  const macosTestMatrix = macos ? shards('macos-latest', macosShards, NODE_FLOOR) : [];
   return { buildOs, testMatrix, macosTestMatrix };
 }
 
@@ -263,23 +314,59 @@ function git(/** @type {string[]} */ args) {
   });
 }
 
+/** `macos-tests`: write the test files of a pull request's macOS shards as `args`. */
+function writeMacosTests(/** @type {string} */ base, /** @type {string} */ head) {
+  const lines = (/** @type {string} */ text) => text.split('\n').filter(Boolean);
+  const changed = lines(git(['diff', '--name-only', '--no-renames', base, head]));
+  const added = new Set(
+    lines(git(['diff', '--name-only', '--no-renames', '--diff-filter=A', base, head])),
+  );
+  const files = macosTestFiles(
+    lines(git(['ls-files'])),
+    changed.filter((f) => existsSync(f)),
+    (f) => readFileSync(f, 'utf8'),
+    (f) => (added.has(f) ? '' : git(['show', `${base}:${f}`])),
+  );
+  console.log(`${files.length} Mac-specific or changed test files (T16445):\n${files.join('\n')}`);
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(process.env.GITHUB_OUTPUT, `args=${testFileArgs(files)}\n`);
+  return 0;
+}
+
+/**
+ * Whether the change between two commits is darwin-specific ({@link detectDarwin}).
+ * When git cannot tell, it is.
+ *
+ * @param {string} base - The older commit.
+ * @param {string} head - The newer commit.
+ * @param {readonly string[]} [roots] - Look only at changes inside these directories.
+ * @returns {{ darwin: boolean, reason: string }}
+ */
+export function darwinChange(base, head, roots = []) {
+  const code = roots.length
+    ? roots.flatMap((root) => CODE_PATHSPECS.map((spec) => `${root}/${spec}`))
+    : CODE_PATHSPECS;
+  try {
+    const paths = git(['diff', '--name-only', '--no-renames', base, head, '--', ...roots])
+      .split('\n')
+      .filter(Boolean);
+    const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...code]);
+    return detectDarwin(paths, patch);
+  } catch (err) {
+    return {
+      darwin: true,
+      reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 function main() {
   const [event = '', base, head] = process.argv.slice(2);
-  let detection = { darwin: false, reason: 'not a pull request' };
-  if (event === 'pull_request') {
-    try {
-      const paths = git(['diff', '--name-only', '--no-renames', base, head])
-        .split('\n')
-        .filter(Boolean);
-      const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...CODE_PATHSPECS]);
-      detection = detectDarwin(paths, patch);
-    } catch (err) {
-      detection = {
-        darwin: true,
-        reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
+  if (event === 'macos-tests') return writeMacosTests(base, head);
+  const detection =
+    event === 'pull_request'
+      ? darwinChange(base, head)
+      : { darwin: false, reason: 'not a pull request' };
   const labelled = event === 'pull_request' && hasMacosLabel(process.env.PR_LABELS);
   const decision = macosDecision(event, detection.darwin, labelled);
   const { buildOs, testMatrix, macosTestMatrix } = platformMatrix(event, decision.runMacos);

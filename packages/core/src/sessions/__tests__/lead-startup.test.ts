@@ -57,6 +57,59 @@ const ok = (data: object) => ({ success: true, data });
 const stale = { success: false, error: { codeName: 'E_CURSOR_STALE' } };
 
 describe('lead startup host', () => {
+  it('keeps project goal progress and refuses inconsistent proof without losing the holds', async () => {
+    const goal = {
+      goal: 'release',
+      status: 'budget_limited',
+      runId: 'project-run',
+      proven: 1,
+      total: 2,
+      counts: { pass: 1, fail: 1 },
+      byCriterion: { C1: 'pass', C2: 'fail' },
+      updatedAt: 12,
+      next: { id: 'C2', status: 'fail' },
+      read: 'cleo goal status',
+    };
+    const read = (value: object) =>
+      createLeadStartup(async () => ok({ ...full, goal: value }))(project);
+    expect((await read(goal)).board?.goal).toEqual(goal);
+    const edited = { ...goal, planChange: { plan: 'release-plan', to: 'v2', next: 'Tag it' } };
+    expect((await read(edited)).board?.goal).toEqual(edited);
+    const quiet = { ...goal, status: 'running', stalledSince: 11 };
+    expect((await read(quiet)).board?.goal).toEqual(quiet);
+    const byHand = { ...goal, status: 'not-driven' };
+    expect((await read(byHand)).board?.goal).toEqual(byHand);
+    const gone = {
+      ...goal,
+      status: 'files-missing',
+      selection: 'latest-open',
+      line: `OWNER GOAL Release | release | 1/2 | stored, files missing, nobody drives it | cleo goal resume release${' | more'.repeat(60)}`,
+    };
+    expect((await read(gone)).board?.goal).toEqual(gone);
+    const marker = { status: 'files-missing', line: gone.line, read: 'cleo goal status' };
+    const crowded = await read(marker);
+    expect(crowded.board?.goal).toEqual(marker);
+    expect(crowded.incomplete).toContain('goal');
+    expect(crowded.board?.roots).toEqual(full.roots);
+    expect((await read({ status: 'none' })).incomplete).not.toContain('goal');
+    for (const bad of [
+      { ...goal, total: 1 },
+      { ...goal, byCriterion: { C1: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'pass' } },
+      { ...goal, byCriterion: { C1: 'fail', C2: 'fail' } },
+      { ...goal, read: 'run' },
+      { ...goal, counts: undefined },
+      { status: 'withheld', read: 'cleo goal status' },
+      { ...goal, runId: 'x'.repeat(400) },
+      { ...goal, line: 'x'.repeat(800) },
+    ]) {
+      const result = await read(bad);
+      expect(result.board?.goal).toEqual({ status: 'unknown', read: 'cleo goal status' });
+      expect(result.incomplete).toContain('goal');
+      expect(result.board?.roots).toEqual(full.roots);
+      expect(result.transferAuthorized).toBe(false);
+    }
+  });
   it('T15865 retains only an exact first-page command while flagging missing revisions', async () => {
     const command = 'cleo session board --lead --cursor heads.0.' + 'a'.repeat(43);
     for (const headsRead of [command, command + ' extra']) {

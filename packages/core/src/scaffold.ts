@@ -38,7 +38,7 @@ export {
   REQUIRED_CLEO_SUBDIRS,
 } from './scaffold/ensure-dirs.js';
 export { ensureProjectContext } from './scaffold/ensure-skills.js';
-export { ensureGlobalIdentity, ensureGlobalTemplates } from './scaffold/ensure-templates.js';
+export { ensureGlobalTemplates } from './scaffold/ensure-templates.js';
 export {
   ensureCleoOsHub,
   ensureGlobalHome,
@@ -78,6 +78,5 @@ export {
 
 export {
   checkGlobalHome,
-  checkGlobalIdentity,
   checkGlobalTemplates,
 } from './scaffold/telemetry.js';

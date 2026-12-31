@@ -402,7 +402,7 @@ it('keeps ranked memory and whole fetch commands through both startup paths (T15
 });
 
 it('shrinks resume to the holds of the lead, the count and the next action, never drops it (T16129)', () => {
-  const read = 'cleo session directive list';
+  const read = 'cleo session board --cursor rules';
   const text = (who: string) => `STOP: ${who} ${'x'.repeat(460)}`;
   const own = [
     { id: 'a', text: text('lead') },
@@ -940,7 +940,8 @@ describe('projectMvi', () => {
     expect(out['type']).toBe('changeset');
     // T13684: the base an edit must declare survives the default projection.
     expect(out['headVersionUid']).toBe('ver_head');
-    expect(out['ownerId']).toBeUndefined();
+    // T16616: a list row says whose doc it is.
+    expect(out['ownerId']).toBe('T9922');
     expect(out['ownerType']).toBeUndefined();
     expect(out['labels']).toBeUndefined();
   });
@@ -1179,7 +1180,7 @@ describe('applyProjectionPlan', () => {
     const out = applyProjectionPlan(data, 'docs.list', 'mvi') as {
       attachments: Record<string, unknown>[];
     };
-    expect(out.attachments[0]['ownerId']).toBeUndefined();
+    expect(out.attachments[0]['ownerId']).toBe('T9922');
     expect(out.attachments[0]['ownerType']).toBeUndefined();
     expect(out.attachments[0]['slug']).toBe('my-doc');
   });
@@ -1191,7 +1192,7 @@ describe('applyProjectionPlan', () => {
       sizeBytes: number;
       inlined: boolean;
     };
-    expect(out.metadata['ownerId']).toBeUndefined();
+    expect(out.metadata['ownerId']).toBe('T9922');
     expect(out.metadata['ownerType']).toBeUndefined();
     expect(out.metadata['slug']).toBe('my-doc');
     expect(out.sizeBytes).toBe(1024);

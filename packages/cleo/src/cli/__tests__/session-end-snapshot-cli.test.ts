@@ -259,6 +259,97 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     });
   }, 60_000);
 
+  it('T16408: the note of a safestop without --reason is read back from the handoff', () => {
+    const id = startSession('safestop');
+    const stopped = cli(['safestop', '--handoff', 'SAFESTOP NOTE'], {
+      CLEO_SESSION_ID: id,
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    });
+    expect(stopped.status).toBe(0);
+    expect(stopped.json).toMatchObject({ success: true, data: { sessionEnded: true } });
+    expect(cli(['session', 'handoff']).json.data).toMatchObject({
+      handoff: { sessionId: id, note: 'SAFESTOP NOTE' },
+    });
+  }, 60_000);
+
+  it('T16408: --no-session-end keeps the note on the open session, and a blank note is refused', () => {
+    const id = startSession('safestop');
+    const session = { CLEO_SESSION_ID: id };
+    for (const blank of [['--handoff', '  '], ['--handoff']]) {
+      const refused = cli(['safestop', ...blank], session);
+      expect(refused.status).not.toBe(0);
+      expect(refused.json).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining('note is empty') },
+      });
+    }
+    expect(cli(['safestop', '--handoff', 'KEPT OPEN', '--no-session-end'], session)).toMatchObject({
+      status: 0,
+      json: { success: true, data: { sessionEnded: false } },
+    });
+    expect(cli(['session', 'show', id, '--full']).json.data).toMatchObject({
+      status: 'active',
+      notes: [expect.stringContaining('KEPT OPEN')],
+    });
+  }, 60_000);
+
+  it.each([
+    [[]],
+    [['--no-session-end']],
+  ])('T16408: safestop without a session refuses the note (%j)', (flags) => {
+    // A caller CLEO can name (a CI job, a terminal tab) gets a session of its own on its first write.
+    const refused = cli(['safestop', '--handoff', 'SAFESTOP NOTE', ...flags], {
+      CLEO_IMPLICIT_SESSION: '0',
+    });
+    expect(refused.status).not.toBe(0);
+    expect(refused.json).toMatchObject({
+      success: false,
+      error: {
+        message: expect.stringContaining('note was not stored'),
+        fix: expect.stringContaining('cleo session start'),
+      },
+    });
+  }, 60_000);
+
+  // The default view, not --full: a real project's briefing is always cut to the cap.
+  it('T16411: the default briefing keeps the notes of the own session on a store over the cap', () => {
+    const earlier = {
+      CLEO_SESSION_ID: startSession('earlier'),
+      CLEO_SESSION_END_SNAPSHOT: 'inline',
+    };
+    const long = 'A long handoff. '.repeat(2_000);
+    expect(cli(['session', 'end', '--note', long], earlier).status).toBe(0);
+    const id = startSession('noted');
+    const own = { CLEO_SESSION_ID: id };
+    const briefing = () => {
+      const { data } = cli(['briefing'], own).json;
+      expect(data).toHaveProperty('_capped');
+      expect(Buffer.byteLength(JSON.stringify(data))).toBeLessThanOrEqual(8192);
+      return data;
+    };
+    expect(briefing()).not.toHaveProperty('sessionNotes');
+
+    for (const note of ['HOLD THE MERGE', `LONG ${'x'.repeat(5_000)}`])
+      expect(cli(['safestop', '--no-session-end', '--handoff', note], own).status).toBe(0);
+    expect(briefing()).toHaveProperty('sessionNotes', {
+      authority: 'historical',
+      writtenBy: 'agent',
+      notes: [expect.stringMatching(/\] HOLD THE MERGE$/), expect.stringMatching(/\] LONG x+…$/)],
+      read: `cleo session show ${id} --full`,
+    });
+  }, 90_000);
+
+  it('T16411: safestop --commit is refused by name and ends nothing', () => {
+    const id = startSession('commit');
+    const refused = cli(['safestop', '--commit'], { CLEO_SESSION_ID: id });
+    expect(refused.status).not.toBe(0);
+    expect(refused.json).toMatchObject({
+      success: false,
+      error: { message: expect.stringContaining('--commit was removed') },
+    });
+    expect(cli(['session', 'show', id, '--full']).json.data).toMatchObject({ status: 'active' });
+  }, 60_000);
+
   it('returns at CLI speed and the snapshot appears afterwards', async () => {
     const id = startSession('fast-return');
     // Someone else holds the snapshot lock: an in-process snapshot would
@@ -310,7 +401,8 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(idle()).toBe(true);
 
     // One queued worker at a time (T12508 spawn marker): 1 or 2 workers ran,
-    // not 5, and each one that ran either snapshotted or was covered.
+    // not 5, and each one that ran either snapshotted, was covered, or found
+    // the first one's copy younger than the minimum age (T16331).
     const lines = workerLines().slice(before);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines.length).toBeLessThanOrEqual(2);
@@ -318,7 +410,9 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo session end — detached snapshot (T1
     expect(snapshotted.length).toBeGreaterThanOrEqual(1);
     expect(snapshotted.length).toBeLessThanOrEqual(2);
     for (const l of lines) {
-      if (!l.result?.snapshotted.includes('tasks')) expect(l.result?.skipped).toBe('covered');
+      if (!l.result?.snapshotted.includes('tasks')) {
+        expect(['covered', 'recent-copy']).toContain(l.result?.skipped);
+      }
     }
   }, 180_000);
 

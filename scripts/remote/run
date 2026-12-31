@@ -2,8 +2,8 @@
 # Run CLEO tests, the type check, a build or a command for an EXACT commit on a remote runner host,
 # in a VM of its own. Nothing heavy runs on this machine. Only committed work is tested.
 #
-#   scripts/remote/run [--sha <commit>] [--test <file>]... [--typecheck] [--build] [--cmd '<shell>']
-#                      [--as <name>] [--mem 8..16] [--cpus 1..8] [--host <name>] [--out <dir>] [--no-wait]
+#   scripts/remote/run [--sha <commit>] [--test <file>]... [--typecheck] [--build] [--studio] [--cmd '<shell>']
+#                      [--minutes 5..45] [--as <name>] [--mem 8..16] [--cpus 1..8] [--host <name>] [--out <dir>] [--no-wait]
 #   scripts/remote/run status <job> | wait <job> [--out <dir>] | cancel <job> | capacity
 #   scripts/remote/run free | resume      stop our VM on the first host and start none | start again
 #
@@ -12,12 +12,16 @@
 #         after 2 hours in any case.
 # --test  a vitest file of the root config, relative to the repository; repeat for more files. Every
 #         named file must really run. (*.integration.test.ts files need --cmd.)
+# --studio  build Studio too, as the release build does.
 # --cmd   shell run after install and build, from the repository root.
+# --minutes  stop the run after this time (default 45), start of the VM, install and build included. State it with
+#         --cmd: a run starts sooner when it needs less of the time CLEO has on the host.
 # Results: manifest.json, host.log and results/ (one log per step, vitest.json) in --out.
 # --mem   GiB; the default is the size of a slot on the host.
 # Exit: 0 every step passed, 1 a step failed, 2 usage, 3 the job did not reach the host,
 #       4 the result could not be fetched (ask again with wait),
-#       75 stopped because the host needed the room (run it again), 124 over 45 minutes.
+#       5 the VM failed three times before a test or command ran (a fault of the host, not of the commit),
+#       75 stopped because the host needed the room (run it again), 124 over its time (--minutes).
 #
 # Hosts: CLEO_REMOTE_HOSTS="name=user@address ..." in $CLEO_REMOTE_CONFIG, which defaults to
 # ~/.config/cleo/remote.env. The first one listed is used, and a job waits for its turn there; another
@@ -72,6 +76,8 @@ wait_job() { # <id> <out>
   done
   # The caller runs this under ||, where set -e does nothing: every step names its own failure, and the
   # copy on the host is removed only once the one here is complete and readable.
+  # The default folder ignores itself: a branch without our .gitignore line must not pick up results.
+  case "$2" in */.cleo-remote/*) mkdir -p "$2" && echo '*' > "${2%/.cleo-remote/*}/.cleo-remote/.gitignore" ;; esac
   mkdir -p "$2" && rsync -a -e "ssh ${OPTS[*]}" --include=/manifest.json --include=/host.log --include='/results/***' --exclude='*' \
     "$ADDR:/srv/cleo/jobs/$1/" "$2/" || { unfetched "$1" "copying the results failed"; return; }
   s=$(python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); print(int(m["exitCode"]) if m["job"] == sys.argv[2] else "")' \
@@ -103,11 +109,12 @@ case "${1:-}" in
     rc=0; wait_job "$2" "$out" || rc=$?; exit "$rc" ;;
 esac
 
-SHA=HEAD AS=${CLEO_AGENT_ID:-agent} MEM=0 CPUS=4 TYPECHECK=0 BUILD=0 CMD="" TARGET="" OUT="" WAIT=1 TESTS=()
+SHA=HEAD AS=${CLEO_AGENT_ID:-agent} MEM=0 CPUS=4 TYPECHECK=0 BUILD=0 STUDIO=0 MINUTES="" CMD="" TARGET="" OUT="" WAIT=1 TESTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --typecheck) TYPECHECK=1; shift; continue ;;
     --build) BUILD=1; shift; continue ;;
+    --studio) STUDIO=1; shift; continue ;;
     --no-wait) WAIT=0; shift; continue ;;
   esac
   [ $# -ge 2 ] || die "$1 needs a value (see --help)"
@@ -115,6 +122,7 @@ while [ $# -gt 0 ]; do
     --sha) SHA=$2 ;;
     --test) TESTS+=("$2") ;;
     --cmd) CMD=$2 ;;
+    --minutes) MINUTES=$2 ;;
     --as) AS=$2 ;;
     --mem) MEM=$2 ;;
     --cpus) CPUS=$2 ;;
@@ -124,8 +132,9 @@ while [ $# -gt 0 ]; do
   esac
   shift 2
 done
-[ ${#TESTS[@]} -gt 0 ] || [ "$TYPECHECK$BUILD" != 00 ] || [ -n "$CMD" ] || die "nothing to run (see --help)"
+[ ${#TESTS[@]} -gt 0 ] || [ "$TYPECHECK$BUILD$STUDIO" != 000 ] || [ -n "$CMD" ] || die "nothing to run (see --help)"
 [[ "$MEM" =~ ^(0|8|9|1[0-6])$ && "$CPUS" =~ ^[1-8]$ ]] || die "--mem 8..16, --cpus 1..8"
+[[ "$MINUTES" =~ ^([5-9]|[1-3][0-9]|4[0-5])?$ ]] || die "--minutes 5..45"
 REPO=$(git rev-parse --show-toplevel)
 SHA=$(git -C "$REPO" rev-parse --verify "$SHA^{commit}")
 for f in ${TESTS[@]+"${TESTS[@]}"}; do
@@ -155,7 +164,7 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 cp "$HERE/host.sh" "$HERE/slots.py" "$HERE/vm.sh" "$HERE/manifest.py" "$SPEC/"
-printf 'SHA=%s\nMEM_GIB=%s\nCPUS=%s\nTYPECHECK=%s\nBUILD=%s\nREQUESTED_BY=%s\n' "$SHA" "$MEM" "$CPUS" "$TYPECHECK" "$BUILD" "$AS" > "$SPEC/spec.env"
+printf 'SHA=%s\nMEM_GIB=%s\nCPUS=%s\nTYPECHECK=%s\nBUILD=%s\nSTUDIO=%s\nMINUTES=%s\nREQUESTED_BY=%s\n' "$SHA" "$MEM" "$CPUS" "$TYPECHECK" "$BUILD" "$STUDIO" "$MINUTES" "$AS" > "$SPEC/spec.env"
 [ ${#TESTS[@]} -eq 0 ] || printf '%s\n' "${TESTS[@]}" > "$SPEC/test.txt"
 [ -z "$CMD" ] || printf '%s\n' "$CMD" > "$SPEC/cmd.sh"
 SENT=1

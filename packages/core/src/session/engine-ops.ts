@@ -15,6 +15,7 @@
 import { existsSync } from 'node:fs';
 import type {
   DataAccessor,
+  ResumeSavedStates,
   ResumeSummary,
   Session,
   SessionContinuation,
@@ -97,13 +98,16 @@ import {
   callerMayTake,
   checkSessionSelection,
   commitSessionEnd,
+  earlierProgramSessions,
   findNewestEndedSession,
   findSessionStartConflicts,
   hasActiveSession,
   hasEndInputs,
+  isStillSilent,
   leadSessionFix,
   linkSessionSuccessor,
   readSessionEnd,
+  recordSilentHolders,
   refuseAmbiguousHarness,
   resolveBoundSession,
   resolveHarnessParent,
@@ -111,14 +115,16 @@ import {
   type SessionBindingSource,
   type SessionEndCommitted,
   type SessionStartConflicts,
+  type SilentHolders,
   savedSessionEndKey,
   sessionAdoptedEndMessage,
+  sessionOrigin,
   sessionUnboundFix,
   sessionUnboundMessage,
   startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
-import { getDbPath } from '../store/sqlite.js';
+import { getDbPath, hasSavedRecords } from '../store/sqlite.js';
 import {
   getTaskHistory,
   type StartTaskOptions,
@@ -642,6 +648,58 @@ async function sessionStartConflictError(
   );
 }
 
+/** Most earlier sessions a start names. The rest is a number. */
+const EARLIER_SHOWN = 3;
+
+/** The first few entries, and how many more there are. */
+const firstFew = (entries: readonly string[]): string =>
+  `${entries.slice(0, EARLIER_SHOWN).join(', ')}${entries.length > EARLIER_SHOWN ? ` and ${entries.length - EARLIER_SHOWN} more` : ''}`;
+
+/**
+ * Free an agent's name from its earlier sessions, and say what became of them. A failure frees
+ * nothing more: the start then meets the session that is left and names it.
+ *
+ * @returns The sessions left as they are that do not stop the start.
+ */
+async function freeEarlierName(projectRoot: string, agent: string): Promise<SilentHolders> {
+  try {
+    const { freeAgentName } = await import('../sessions/orphan-recovery.js');
+    const { closed, silent } = await freeAgentName(projectRoot, agent);
+    // T16745: opened again, the conversation has nobody left from its earlier program.
+    for (const [id, seenMs] of await earlierProgramSessions(agent, projectRoot))
+      silent.set(id, seenMs);
+    const said: string[] = [];
+    if (closed.length > 0) {
+      const held = closed.filter(({ claims }) => claims.length > 0);
+      const back = held.map(({ claims, adopt }) => `'${adopt}' (${firstFew(claims)})`);
+      said.push(
+        `The program of ${firstFew(closed.map(({ sessionId }) => sessionId))} is gone, so CLEO closed ${closed.length === 1 ? 'it' : 'them'}. ` +
+          (back.length > 0 ? `Take tasks back with ${firstFew(back)}.` : 'No task was held.'),
+      );
+    }
+    if (silent.size > 0) {
+      const newest = [...silent].sort(([, a], [, b]) => b - a);
+      said.push(
+        `Left as they are, silent since before this computer or this program started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
+      );
+    }
+    if (said.length > 0)
+      pushWarning({
+        // @sync-invariant none:local-only what this machine knows of its processes; every record stays
+        code: 'W_EARLIER_SESSIONS',
+        message: `Earlier sessions of agent '${agent}'. ${said.join(' ')}`,
+      });
+    return silent;
+  } catch (error) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory; nothing was started by this failure
+      code: 'W_EARLIER_SESSIONS_UNREAD',
+      message: `Earlier sessions of agent '${agent}' could not be checked: ${error instanceof Error ? error.message : String(error)}`,
+    });
+    return new Map();
+  }
+}
+
 /**
  * Start a new session.
  *
@@ -703,6 +761,16 @@ export async function sessionStart(
       }
     }
 
+    // T16745: read first, since freeing the name drops bindings, and AgentMBX is asked outside.
+    const origin = await sessionOrigin(
+      projectRoot,
+      params.agentHandle ?? process.env['CLEO_AGENT_ID']?.trim() ?? null,
+    );
+    // T16742: an earlier session of this name whose program is gone holds it no longer.
+    const earlier: SilentHolders = params.agentHandle
+      ? await freeEarlierName(projectRoot, params.agentHandle)
+      : new Map();
+
     // T15876: one immediate transaction from the conflict check to the binding, so of two
     // concurrent starts one wins, and a refused start leaves nothing behind.
     const opened = await accessor.transaction(async () => {
@@ -718,8 +786,19 @@ export async function sessionStart(
       const allActive = (await accessor.loadSessions({ status: 'active' })).filter(
         (s: Session) => s.status === 'active',
       );
+      // Judged again here: one that worked in between is no longer silent.
+      const silent: SilentHolders = new Map(
+        [...earlier].filter(([id]) =>
+          allActive.some((s) => s.id === id && isStillSilent(earlier, s)),
+        ),
+      );
       let conflict = params.agentHandle
-        ? { held: null, blocking: allActive.filter((s) => s.agentHandle === params.agentHandle) }
+        ? {
+            held: null,
+            blocking: allActive.filter(
+              (s) => s.agentHandle === params.agentHandle && !silent.has(s.id),
+            ),
+          }
         : await findSessionStartConflicts(allActive, projectRoot);
       // T14996: a session CLEO started implicitly that this caller's terminal
       // owns, and that no other live process runs, is replaced by the explicit
@@ -756,7 +835,18 @@ export async function sessionStart(
       const { parentSessionId: harnessParent, owner } = await resolveHarnessParent(
         sessionId,
         projectRoot,
+        undefined,
+        silent,
+        origin,
       );
+      if (origin && harnessParent && (origin.spawned || !owner))
+        pushWarning({
+          // @sync-invariant none:local-only the session starts; the line says how a lead proves itself
+          code: 'W_SESSION_HELPER',
+          message: origin.spawned
+            ? `Session ${sessionId} starts as a worker below ${harnessParent}, which was spawned or follows one that was. A spawned worker never leads: ask the lead (cleo session board --lead).`
+            : `Session ${sessionId} starts as a helper${origin.parentId ? ` below ${origin.parentId}` : ''}, as the last session of this agent was one. If you lead this project, claim its lead in AgentMBX under this name (cleo session board --lead shows who holds it), then start again.`,
+        });
       let seatDoubt: string | null = null;
       if (owner === 'unknown' || owner?.adopted) {
         const why =
@@ -868,6 +958,7 @@ export async function sessionStart(
       // Insert new session FIRST — FK constraints require the target row to exist
       // before predecessor.nextSessionId can reference it.
       await accessor.upsertSingleSession(newSession);
+      await recordSilentHolders(sessionId, silent, projectRoot);
       const previousSessionId =
         predecessor && (await linkSessionSuccessor(predecessor, sessionId, projectRoot))
           ? predecessor
@@ -880,7 +971,7 @@ export async function sessionStart(
       // T14869: report what binds the caller; an env export is needed only
       // when nothing does.
       // T15876: refuses, rolling the start back, when the caller's agent key names another live session.
-      const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier);
+      const boundTo = await bindStartedSession(sessionId, projectRoot, agentIdentifier, silent);
       // Said only now: a refused start has not started.
       if (seatDoubt)
         pushWarning({
@@ -932,7 +1023,7 @@ export async function sessionStart(
     let previousDebrief: DebriefData | null = null;
     // T12378: the global provider-instruction refresh runs beside the briefing
     // (bounded, non-fatal) and reports in the envelope.
-    const deliveryPromise = refreshGlobalInstructionDelivery();
+    const deliveryPromise = refreshGlobalInstructionDelivery(projectRoot);
     if (params.briefing) {
       try {
         briefing = await computeBriefing(projectRoot, {
@@ -977,8 +1068,52 @@ export async function sessionStart(
       }
     }
 
+    // T16577: the briefing carries it too, so it is named once.
+    let savedStates: ResumeSavedStates | undefined;
+    if (!briefing) {
+      try {
+        if (await hasSavedRecords(projectRoot)) {
+          const { savedStatesForResume } = await import('../sessions/save-state.js');
+          savedStates = await savedStatesForResume(projectRoot, {
+            brief: true,
+            agent: agentIdentifier ?? undefined,
+            sessionId,
+          });
+        }
+      } catch (error) {
+        pushWarning({
+          // @sync-invariant none:local-only advisory; the session row is already written
+          code: 'W_SAVED_STATE_UNREAD',
+          severity: 'warn',
+          message: `Saved states could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo save --list.`,
+        });
+      }
+    }
+
+    // T16655: an open goal stops unnoticed in a harness without its Stop hook, so that comes first.
+    let goalDriver: SessionStartWarnings['goalDriver'];
+    try {
+      const { mayHaveGoals } = await import('../paths.js');
+      if (mayHaveGoals(projectRoot)) {
+        const { sessionGoalHook } = await import('../goal/current.js');
+        goalDriver = await sessionGoalHook(projectRoot);
+        // T16651: goals of ended sessions can be in a harness's transcript only.
+        const { copyChangedGoalsInBackground } = await import('../goal/copy-stamp.js');
+        await copyChangedGoalsInBackground(projectRoot);
+      }
+    } catch (error) {
+      pushWarning({
+        // @sync-invariant none:local-only advisory; the session row is already written
+        code: 'W_GOAL_DRIVER_UNREAD',
+        severity: 'warn',
+        message: `Whether an open goal goes on in this harness could not be read: ${error instanceof Error ? error.message : String(error)}. Run cleo goal status.`,
+      });
+    }
+
     const enrichedSession = {
+      ...(goalDriver && { goalDriver }),
       ...newSession,
+      ...(savedStates && { savedStates }),
       ...(briefing && { briefing }),
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),
@@ -1257,10 +1392,12 @@ async function endResolvedSession(
       warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
     }
 
-    const { readSessionSeat, releaseSessionMailbox, releaseSessionSeat } = await import(
-      '../sessions/session-end-release.js'
-    );
-    const seatAgent = session.agentHandle ?? session.agentIdentifier;
+    const { contestedAgentName, readSessionSeat, releaseSessionMailbox, releaseSessionSeat } =
+      await import('../sessions/session-end-release.js');
+    // The seat goes by the agent name alone, which a helper may have inherited (T16349).
+    const seatAgent = (await contestedAgentName(projectRoot, session))
+      ? null
+      : (session.agentHandle ?? session.agentIdentifier);
     step = 'seat.release';
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 
@@ -1531,6 +1668,14 @@ async function afterSessionEnd(
       ...(memory && { memory }),
     }),
   );
+  // T16589: in the foreground and before the snapshot, so the snapshot holds the goals.
+  await attempt('goals not stored in full', async () => {
+    const { mayHaveGoals } = await import('../paths.js');
+    if (!mayHaveGoals(projectRoot)) return;
+    const { copyGoalsNow } = await import('../goal/copy-stamp.js');
+    const missing = await copyGoalsNow(projectRoot);
+    if (missing) warnings.push(`goals not stored in full: ${missing}`);
+  });
   // T12508: request the snapshot LAST, so it holds the ended row and the
   // journal entry. A detached worker takes it; the end does not wait for it.
   await attempt('snapshot not requested', async () => {
@@ -2116,17 +2261,21 @@ export async function sessionComputeHandoff(
 }
 
 /**
- * Report stale global provider instruction files (T12378); never writes them (T13409).
+ * Report stale global provider instruction files (T12378) and harnesses that get no
+ * instructions in this project (T16622); never writes them (T13409).
  *
  * Bounded and non-fatal: a failure — including failing to load the module —
  * becomes a `failed` report in the envelope instead of failing the command.
  *
+ * @param projectRoot - Project whose instruction files count.
  * @returns The refresh report for the envelope.
  */
-async function refreshGlobalInstructionDelivery(): Promise<GlobalInstructionRefreshReport> {
+async function refreshGlobalInstructionDelivery(
+  projectRoot: string,
+): Promise<GlobalInstructionRefreshReport> {
   try {
     const { refreshStaleGlobalInstructions } = await import('../injection.js');
-    return await refreshStaleGlobalInstructions();
+    return await refreshStaleGlobalInstructions({ projectRoot });
   } catch (err) {
     // Loaded lazily: this module is on the startup path of `cleo show` (gate 39).
     const { GLOBAL_INSTRUCTION_REFRESH_COMMAND } = await import(
@@ -2206,7 +2355,7 @@ export async function sessionBriefing(
         ...options,
         ...(resolvedSessionId ? { activeSessionId: resolvedSessionId } : {}),
       }),
-      refreshGlobalInstructionDelivery(),
+      refreshGlobalInstructionDelivery(projectRoot),
     ]);
     // T12684: a stale focus pointer is a coded warning on the envelope too.
     if (briefing.staleFocus) {

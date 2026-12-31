@@ -20,6 +20,7 @@
  */
 
 import type { ResumeStateClass } from '@cleocode/contracts';
+import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { allowsCompactProjection } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
@@ -40,12 +41,20 @@ const STATES: readonly ResumeStateClass[] = [
   'proposed',
 ];
 
+/** A goal ended with `cleo goal end` is named on one resume, then no more (T16589). */
+async function endsWereShown(goal: ResumeGoal | undefined, startedAt: number): Promise<void> {
+  if (!goal || !('line' in goal) || !goal.line?.includes(' ended by ')) return;
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const { markEndsShown } = await import('@cleocode/core/goal/end.js');
+  await markEndsShown(getProjectRoot(), startedAt);
+}
+
 /** `cleo resume` root command. */
 export const resumeCommand = defineCommand({
   meta: {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
       'Otherwise, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
   },
   args: {
@@ -96,6 +105,8 @@ export const resumeCommand = defineCommand({
     },
   },
   async run({ args }) {
+    const startedAt = Date.now();
+    const { withSavedStates } = await import('@cleocode/core/sessions/save-state.js');
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
@@ -192,7 +203,11 @@ export const resumeCommand = defineCommand({
       });
       if (view) {
         await warnUnsavedWork(getProjectRoot());
-        cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+        cliOutput(await withSavedStates(getProjectRoot(), view), {
+          command: 'resume',
+          operation: RESUME_BOARD_OPERATION,
+        });
+        await endsWereShown(view.goal, startedAt);
         return;
       }
     }
@@ -232,7 +247,8 @@ export const resumeCommand = defineCommand({
     const { board, ...budget } = compact
       ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
       : result;
-    cliOutput(board, {
+    const firstPage = cursor === undefined && gitCursor === undefined;
+    cliOutput(firstPage ? await withSavedStates(getProjectRoot(), board) : board, {
       command: 'resume',
       operation: RESUME_BOARD_OPERATION,
       extensions: {
@@ -243,5 +259,6 @@ export const resumeCommand = defineCommand({
         },
       },
     });
+    await endsWereShown(board.summary?.goal, startedAt);
   },
 });

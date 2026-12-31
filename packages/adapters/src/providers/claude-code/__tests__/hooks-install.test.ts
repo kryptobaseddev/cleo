@@ -1,15 +1,10 @@
 /**
- * Tests for the Claude Code PreCompact hook-template installer (T1013).
+ * Tests for the Claude Code install provider's project settings.
  *
  * Validates that:
- * - Shared `cleo-precompact-core.sh` and provider-specific
- *   `precompact-safestop.sh` are copied into the PROJECT's `.claude/hooks/`.
- * - The project's `.claude/settings.local.json` gains a `PreCompact` entry
- *   pointing at the installed shim, tagged with the `# cleo-hook` sentinel.
+ * - No pre-compact hook is installed (T16411).
+ * - A malformed settings file is reported and never rewritten (T12385).
  * - The user-global `$CLAUDE_HOME` is never written (T13227).
- * - Repeat invocations are idempotent (no duplicate settings entries).
- * - The source templates contain the universal CLEO CLI invocations so the
- *   bash contract remains DRY across providers.
  *
  * The tests use real filesystem writes under a scoped tmp directory that
  * impersonates `$HOME` via the `HOME` env var, so no user config is touched.
@@ -26,7 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeCodeHookProvider } from '../hooks.js';
 import { ClaudeCodeInstallProvider } from '../install.js';
 
-describe('ClaudeCodeInstallProvider — PreCompact hook templates', () => {
+describe('ClaudeCodeInstallProvider — project settings', () => {
   let fakeHome: string;
   let realHome: string | undefined;
   let realUserProfile: string | undefined;
@@ -69,69 +64,15 @@ describe('ClaudeCodeInstallProvider — PreCompact hook templates', () => {
     rmSync(projectDir, { recursive: true, force: true });
   });
 
-  it('installs both bash templates into the project .claude/hooks/', async () => {
-    const provider = new ClaudeCodeInstallProvider();
-
-    const result = await provider.install({ projectDir });
+  it('T16411: installs no pre-compact hook', async () => {
+    const result = await new ClaudeCodeInstallProvider().install({ projectDir });
     expect(result.success).toBe(true);
 
-    const hookTemplates = (result.details?.hookTemplates ?? null) as {
-      templates: { installedFiles: string[]; targetDir: string };
-      settingsEntryAdded: boolean;
-    } | null;
-
-    expect(hookTemplates).not.toBeNull();
-    expect(hookTemplates?.templates.targetDir).toBe(join(projectDir, '.claude', 'hooks'));
     expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
-    const installed = hookTemplates?.templates.installedFiles ?? [];
-    expect(installed.some((p) => p.endsWith('cleo-precompact-core.sh'))).toBe(true);
-    expect(installed.some((p) => p.endsWith('precompact-safestop.sh'))).toBe(true);
-
-    // Installed shim sources the shared helper.
-    const shim = readFileSync(
-      join(projectDir, '.claude', 'hooks', 'precompact-safestop.sh'),
-      'utf-8',
-    );
-    expect(shim).toContain('cleo-precompact-core.sh');
-    // Shared helper invokes the universal CLEO CLI.
-    const core = readFileSync(
-      join(projectDir, '.claude', 'hooks', 'cleo-precompact-core.sh'),
-      'utf-8',
-    );
-    expect(core).toContain('cleo memory precompact-flush');
-    expect(core).toContain('cleo');
-    expect(core).toMatch(/cleo_cmd.*safestop/);
-  });
-
-  it('writes a PreCompact entry into the project settings.local.json tagged # cleo-hook', async () => {
-    const provider = new ClaudeCodeInstallProvider();
-    await provider.install({ projectDir });
-
-    const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as {
-      hooks?: Record<string, Array<{ hooks?: Array<{ command?: string; type?: string }> }>>;
-    };
-
-    const preCompact = settings.hooks?.PreCompact ?? [];
-    expect(preCompact.length).toBeGreaterThan(0);
-    const firstEntry = preCompact[0];
-    expect(firstEntry).toBeDefined();
-    const firstHook = firstEntry?.hooks?.[0];
-    expect(firstHook?.type).toBe('command');
-    expect(firstHook?.command).toContain('precompact-safestop.sh');
-    expect(firstHook?.command).toContain('# cleo-hook');
-  });
-
-  it('is idempotent — re-running install does not duplicate the PreCompact entry', async () => {
-    const provider = new ClaudeCodeInstallProvider();
-    await provider.install({ projectDir });
-    await provider.install({ projectDir });
-
-    const settingsPath = join(projectDir, '.claude', 'settings.local.json');
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8')) as {
-      hooks?: { PreCompact?: unknown[] };
-    };
-    expect((settings.hooks?.PreCompact ?? []).length).toBe(1);
+    expect(existsSync(join(projectDir, '.claude', 'hooks'))).toBe(false);
+    const settings = readFileSync(join(projectDir, '.claude', 'settings.local.json'), 'utf-8');
+    expect(settings).toContain('cleo@cleocode');
+    expect(settings).not.toContain('PreCompact');
   });
 
   // T12385 — a malformed settings.json used to be replaced with an object
@@ -190,7 +131,6 @@ describe('ClaudeCodeInstallProvider — PreCompact hook templates', () => {
       expect(settings.model).toBe('opus');
       expect(settings.enabledPlugins?.['cleo@cleocode']).toBe(true);
       expect(settings.hooks?.Stop).toHaveLength(2);
-      expect(settings.hooks?.PreCompact).toHaveLength(1);
     });
   });
 });

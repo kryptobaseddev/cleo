@@ -72,8 +72,10 @@ export type AdminImportScope = 'snapshot' | 'tasks' | undefined;
  * - `undefined` / default — create a new backup
  * - `"restore"` — restore by backup ID
  * - `"restore.file"` — restore from an arbitrary backup file path
+ * - `"keep"` — keep a backup from every rotation (T16713)
+ * - `"release"` — give a kept backup back to the rotation (T16713)
  */
-export type AdminBackupAction = 'restore' | 'restore.file' | undefined;
+export type AdminBackupAction = 'restore' | 'restore.file' | 'keep' | 'release' | undefined;
 
 /**
  * ADR status filter values.
@@ -112,6 +114,10 @@ export interface AdminBackupEntry {
   scope?: 'project' | 'global';
   /** What its store file holds: `tasks`, `brain`, `conduit` (project) or `global` (T13245). */
   contains?: string[];
+  /** `true` when no rotation removes it (T16713). */
+  pinned?: boolean;
+  /** Why it is kept. */
+  pinnedReason?: string;
 }
 
 /**
@@ -1687,14 +1693,19 @@ export interface AdminBackupMutateParams {
    * - `undefined` / default — create a new backup
    * - `"restore"` — restore by backup ID
    * - `"restore.file"` — restore from an arbitrary file path
+   * - `"keep"` / `"release"` — keep a backup from every rotation, or give it back
    */
   action?: AdminBackupAction;
   /** Backup type when creating (`snapshot`, `safety`, `migration`). */
   type?: string;
   /** Optional note to attach when creating a backup. */
   note?: string;
-  /** Backup ID to restore (required when action is `"restore"`). */
+  /** Backup ID (required when action is `"restore"`, `"keep"` or `"release"`). */
   backupId?: string;
+  /** Create: keep the new backup from every rotation, and why (T16713). */
+  keep?: string;
+  /** Keep, release: why (T16713). */
+  reason?: string;
   /** Overwrite existing files without prompt when restoring by ID. */
   force?: boolean;
   /** Absolute path to backup file to restore (required when action is `"restore.file"`). */
@@ -1714,7 +1725,7 @@ export interface AdminBackupMutateParams {
    * rotates or is rotated (T13209).
    */
   destination?: string;
-  /** Restore by id: `global` restores a backup of the global store (T13245). */
+  /** By id: `global` means a backup of the global store (T13245). */
   scope?: 'project' | 'global';
 }
 
@@ -1744,6 +1755,18 @@ export interface AdminBackupRestoreByIdResult {
   timestamp: string;
   /** File names successfully restored into `.cleo/`. */
   filesRestored: string[];
+}
+
+/** Result of `admin.backup` mutate (keep and release actions, T16713). */
+export interface AdminBackupKeepResult {
+  /** The backup. */
+  backupId: string;
+  /** Whether it is kept from every rotation now. */
+  kept: boolean;
+  /** Keep: the reason in force. */
+  reason?: string;
+  /** Release: whether it had been kept. */
+  wasKept?: boolean;
 }
 
 /** Result of `admin.backup` mutate (restore.file action). */
@@ -1850,14 +1873,12 @@ export interface AdminJobCancelResult {
 export interface AdminSafestopParams {
   /** Human-readable reason for the stop. */
   reason?: string;
-  /** Commit any staged changes before stopping. */
-  commit?: boolean;
   /**
    * Note for the next session, stored as `session.end` stores its `note` (T16277).
    * `-` stores no note and returns the handoff document of the ended session.
    */
   handoff?: string;
-  /** Skip ending the active session. Nothing is stored then, `handoff` included. */
+  /** Skip ending the active session. A `handoff` note is added to that session's `notes` (T16408). */
   noSessionEnd?: boolean;
   /** Preview the stop without performing side effects. */
   dryRun?: boolean;
@@ -1871,11 +1892,11 @@ export interface AdminSafestopResult {
   reason: string;
   /** Whether the active session was ended. */
   sessionEnded: boolean;
-  /** Handoff note given, stored when `sessionEnded` is true; for `-`, the handoff document. */
+  /** Handoff note given, stored unless `dryRun`; for `-`, the handoff document. */
   handoff?: string;
   /** Whether this was a dry run. */
   dryRun: boolean;
-  /** Why the session was not ended or the note not stored, and what the end warned about. */
+  /** Why the session was not ended, and what the end warned about. */
   warnings?: string[];
 }
 
@@ -2276,7 +2297,11 @@ export type AdminOps =
   | {
       op: 'admin.backup.mutate';
       params: AdminBackupMutateParams;
-      result: AdminBackupCreateResult | AdminBackupRestoreByIdResult | AdminBackupRestoreFileResult;
+      result:
+        | AdminBackupCreateResult
+        | AdminBackupRestoreByIdResult
+        | AdminBackupRestoreFileResult
+        | AdminBackupKeepResult;
     }
   | { op: 'admin.migrate'; params: AdminMigrateParams; result: AdminMigrateResult }
   | { op: 'admin.cleanup'; params: AdminCleanupParams; result: AdminCleanupResult }

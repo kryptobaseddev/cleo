@@ -1,5 +1,6 @@
-# T15791: sample main every six hours so a merge burst cannot occupy all
-# five shared macOS runners. Manual dispatch remains available between runs.
+# T16445: the full macOS suite, on main once a night. Pull requests run only
+# their Mac-specific tests on macOS. A stable release waits for a green
+# run of the last 24 hours and starts one when there is none (T16450).
 # T13187: let an active run finish even if another run is requested.
 #
 # ci.yml handles macOS for merge groups and labelled pull requests.
@@ -13,24 +14,47 @@ name: macOS (main)
 
 on:
   schedule:
-    - cron: '41 1,7,13,19 * * *'
+    - cron: '41 7 * * *'
   workflow_dispatch:
 
+# A joint branch and a candidate tag have a group of their own, so that they wait for
+# no other run; a newer push to the branch replaces its run (T16537).
 concurrency:
-  group: macos-main
-  cancel-in-progress: false
+  group: macos-main${{ (startsWith(github.ref, 'refs/heads/train/') || contains(github.ref, '-rc.candidate.')) && format('-{0}', github.ref) || '' }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/train/') }}
 
 permissions:
   contents: read
 
 jobs:
+  # T16450: a release needs the Mac machines first. release.yml stops a run that
+  # is already here (scripts/macos-main-fresh.mjs --give-way) and continues it.
+  after-release:
+    name: Wait for the Mac builds of a release
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/macos-main-fresh.mjs --after-release
+
   build:
     name: Build (macos-latest)
+    needs: [after-release]
     runs-on: macos-latest
     permissions:
       contents: read
       actions: read
     timeout-minutes: 25
+    outputs:
+      machines: ${{ steps.machines.outputs.machines }}
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it (T16386).
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -91,15 +115,24 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+      # Last, so that the answer is fresh when the shards start.
+      - name: Count the Mac machines the shards may use (T16537)
+        id: machines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/macos-main-fresh.mjs --machines
 
   unit-tests:
     name: Unit Tests (macos-latest, shard ${{ matrix.shard }})
     needs: [build]
     runs-on: macos-latest
+    permissions:
+      contents: read
+      issues: read
     timeout-minutes: 55
     strategy:
-      # T16231: leave two of the five macOS runners free for a release.
-      max-parallel: 3
+      # T16537: all five macOS runners, or three when another job waits for one (T16231).
+      max-parallel: ${{ fromJSON(needs.build.outputs.machines || '3') }}
       matrix:
         # Keep in step with MACOS_SHARDS in scripts/ci-platform-matrix.mjs.
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
@@ -139,6 +172,8 @@ jobs:
         shell: bash
         env:
           VITEST_SHARD_TIMINGS: ${{ runner.temp }}/build-output/shard-timings.json
+          # Reads the open `flaky-quarantine` issues, as in ci.yml (T13145).
+          GH_TOKEN: ${{ github.token }}
         # retry=2 as in ci.yml's macOS shards (T10490).
         # T14902 nit 5: through the same wrapper as ci.yml, so a hung shard is
         # killed after 10 silent minutes with the hung file named, and a runner

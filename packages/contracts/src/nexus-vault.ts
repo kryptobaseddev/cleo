@@ -27,7 +27,7 @@
 
 import { z } from 'zod';
 import type { LedgerValue, LedgerWireValue } from './ledger/index.js';
-import type { CloudWarning } from './nexus-cloud.js';
+import type { CloudSyncDisabled, CloudWarning } from './nexus-cloud.js';
 
 const isoTime = z.iso.datetime({ offset: true });
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
@@ -315,6 +315,8 @@ export interface CloudSyncStreamResult {
   rebased: number;
   held: number;
   conflicts: number;
+  /** Conflicts of this stream still open in this store, from this and earlier syncs (T16336). */
+  openConflicts?: number;
   /** The stream position this store has staged up to, and the server's head (null when not pulled). */
   after: number | null;
   head: number | null;
@@ -421,6 +423,8 @@ export interface CloudVerifyResult {
   verdict: 'match' | 'ahead' | 'behind' | 'diverged' | 'empty' | 'untrusted';
   /** What to do about a verdict other than `match` (or a failed integrity check); `null` when nothing. */
   remedy: string | null;
+  /** Sync was turned off here on purpose (T16333); `null` when it was not. */
+  syncDisabled?: CloudSyncDisabled | null;
   /** Local store passed SQLite integrity_check. */
   localIntegrity: boolean;
   head: CloudVaultSnapshot | null;

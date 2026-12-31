@@ -77,8 +77,13 @@ import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import {
   applyBackupByteCap,
+  type BackupSidecar,
   formatBackupTimestamp,
+  keepBackupSet,
+  readMarkerSnapshots,
+  releaseBackupSet,
   rotateBackupDir,
+  sessionEndKeptReason,
 } from '../store/backup-sidecar.js';
 import {
   backupDocsBytes,
@@ -359,6 +364,8 @@ export async function createBackup(
      * @task T13209
      */
     destination?: string;
+    /** Keep it from every rotation until {@link releaseBackup}, and why (T16713). */
+    keep?: string;
   },
 ): Promise<BackupResult> {
   const cleoDir = resolveStoreCleoDir(projectRoot);
@@ -380,11 +387,12 @@ export async function createBackup(
   // Open the project store so getNativeDb returns its live handle. Best
   // effort: if it fails, the JSON files are still backed up. A dynamic import
   // keeps drizzle out of test suites that mock the store layer.
+  let openError: string | undefined;
   try {
     const { getDb } = await import('../store/sqlite.js');
     await getDb(projectRoot);
-  } catch {
-    // the store open failed: the sqlite target below is skipped
+  } catch (err) {
+    openError = err instanceof Error ? err.message : String(err);
   }
 
   /**
@@ -410,6 +418,11 @@ export async function createBackup(
    */
   const captureErrors: BackupCaptureError[] = [];
 
+  // T16589: goals live in files and the store holds their copy: bring it up to date first.
+  const { copyGoalsNow } = await import('../goal/copy-stamp.js');
+  const goalsMissing = await copyGoalsNow(projectRoot);
+  if (goalsMissing) captureErrors.push({ target: 'goals', error: goalsMissing });
+
   // SQLite via VACUUM INTO.
   for (const target of sqliteTargets) {
     // These are compatibility labels, not source paths. Post-E6 both canonical
@@ -417,17 +430,14 @@ export async function createBackup(
     // source availability. The project-bound native handle is authoritative.
     // The store may legitimately not exist (a fresh project) — that is a
     // skip, not a failure. Existing-but-uncapturable is the failure.
-    const storePresent = existsSync(join(cleoDir, target.file));
+    const storePath = resolveDualScopeDbPath('project', projectRoot);
+    const storePresent = existsSync(storePath);
     try {
       let ok = false;
       for (let attempt = 1; ; attempt++) {
         try {
-          const native = target.getDb();
-          ok = safeSqliteSnapshot(
-            native,
-            join(backupDir, `${target.file}.${backupId}`),
-            join(cleoDir, target.file),
-          );
+          const native = openError === undefined ? target.getDb() : null;
+          ok = safeSqliteSnapshot(native, join(backupDir, `${target.file}.${backupId}`), storePath);
           break;
         } catch (err) {
           // Another writer published this id first: its backup stays, take the next id.
@@ -440,7 +450,7 @@ export async function createBackup(
       } else if (storePresent) {
         captureErrors.push({
           target: target.file,
-          error: 'no live store handle: the store open failed before the snapshot',
+          error: openError ?? 'no live store handle: the store open failed before the snapshot',
         });
       }
     } catch (err) {
@@ -508,6 +518,7 @@ export async function createBackup(
           type: btype,
           timestamp,
           note: opts?.note,
+          ...(opts?.keep ? { pinned: true, pinnedReason: opts.keep } : {}),
           files: backedUp,
           scope: 'project',
           ...(backedUp.includes('cleo.db') ? { contains: [...PROJECT_STORE_CONTENTS] } : {}),
@@ -518,8 +529,9 @@ export async function createBackup(
         2,
       ),
     );
-  } catch {
-    // non-fatal
+  } catch (err) {
+    // Non-fatal, unless the backup was to be kept: without the sidecar it rotates.
+    if (opts?.keep) throw err;
   }
 
   // T9194: Rotate oldest backups when the cap is exceeded. Scoped to the
@@ -573,7 +585,8 @@ export interface BackupEntry {
   legacy?: boolean;
   /**
    * `true` when the backup is pinned: rotation never deletes it (T12535, the
-   * snapshot a twin collapse took before changing the store).
+   * snapshot a twin collapse took before changing the store; T16713, a backup
+   * somebody keeps with `cleo backup keep`).
    */
   pinned?: boolean;
   /** Why it is pinned. */
@@ -636,6 +649,10 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Backup
       runs.set(stamp, run);
     }
   }
+  const keptAs = (stamp: string): Pick<BackupEntry, 'pinned' | 'pinnedReason'> => {
+    const reason = sessionEndKeptReason(backupDir, stamp);
+    return reason === null ? {} : { pinned: true, pinnedReason: reason };
+  };
   const entries: BackupEntry[] = [...runs.entries()].map(([stamp, run]) => ({
     backupId: `${SESSION_END_BACKUP_TYPE}-${stamp}`,
     type: SESSION_END_BACKUP_TYPE,
@@ -643,6 +660,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Backup
     files: run.files.sort(),
     scope: 'project',
     outcome: 'written',
+    ...keptAs(stamp),
     ...(run.store !== null
       ? {
           contains: [...PROJECT_STORE_CONTENTS],
@@ -850,6 +868,70 @@ export function listGlobalBackups(): BackupEntry[] {
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
 }
 
+/** The rotating directory of a scope, and the check of an id that becomes a file name. */
+function rotatingDirOf(projectRoot: string, backupId: string, scope?: 'project' | 'global') {
+  const dir =
+    scope === 'global'
+      ? globalBackupDir()
+      : join(resolveStoreCleoDir(projectRoot), 'backups', CANONICAL_BACKUP_SUBDIR);
+  const known = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(backupId);
+  return { dir, known };
+}
+
+/**
+ * Keep a backup from every rotation until {@link releaseBackup} (T16713).
+ *
+ * @param projectRoot - Project root.
+ * @param params - The id `cleo backup list` shows, why it is kept, and its scope.
+ * @returns The id and the reason in force (the first one, when it was kept already).
+ * @throws {CleoError} `NOT_FOUND` when the rotating directory has no such backup.
+ * @task T16713
+ */
+export function keepBackup(
+  projectRoot: string,
+  params: { backupId: string; reason: string; scope?: 'project' | 'global' },
+): { backupId: string; kept: true; reason: string } {
+  const { dir, known } = rotatingDirOf(projectRoot, params.backupId, params.scope);
+  const reason = known ? keepBackupSet(dir, params.backupId, params.reason) : null;
+  if (reason === null)
+    // @sync-invariant none:input-shape no such local backup; nothing is written
+    throw new CleoError(ExitCode.NOT_FOUND, `Backup not found in ${dir}: ${params.backupId}`, {
+      fix: 'cleo backup list',
+    });
+  return { backupId: params.backupId, kept: true, reason };
+}
+
+/**
+ * Give a kept backup back to the rotation (T16713). Deletes nothing itself.
+ *
+ * @param projectRoot - Project root.
+ * @param params - The id, why it is released, and its scope.
+ * @returns The id, and whether it had been kept.
+ * @throws {CleoError} `NOT_FOUND` for an unknown id; `VALIDATION_ERROR` for the
+ *   copy a twin collapse still names, which `cleo doctor twin-collapse` releases.
+ * @task T16713
+ */
+export function releaseBackup(
+  projectRoot: string,
+  params: { backupId: string; reason: string; scope?: 'project' | 'global' },
+): { backupId: string; kept: false; wasKept: boolean } {
+  const { dir, known } = rotatingDirOf(projectRoot, params.backupId, params.scope);
+  if ([...readMarkerSnapshots(dir).names].some((name) => name.endsWith(`.${params.backupId}`)))
+    // @sync-invariant none:input-shape refused before anything is written
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Backup ${params.backupId} is the copy from before a twin collapse, which its marker still names`,
+      { fix: 'cleo doctor twin-collapse --help' },
+    );
+  const outcome = known ? releaseBackupSet(dir, params.backupId, params.reason) : null;
+  if (outcome === null)
+    // @sync-invariant none:input-shape no such local backup; nothing is written
+    throw new CleoError(ExitCode.NOT_FOUND, `Backup not found in ${dir}: ${params.backupId}`, {
+      fix: 'cleo backup list',
+    });
+  return { backupId: params.backupId, kept: false, wasKept: outcome === 'released' };
+}
+
 /**
  * Stale threshold of the automatic global backup lock (T13293). `VACUUM INTO`
  * is synchronous: while it runs, the event loop is blocked and
@@ -1022,6 +1104,8 @@ export async function createGlobalBackup(opts?: {
    * backup dir, outside the rotation (T13209).
    */
   destination?: string;
+  /** Keep it from every rotation until {@link releaseBackup}, and why (T16713). */
+  keep?: string;
 }): Promise<BackupResult> {
   const btype = opts?.type || 'snapshot';
   const now = new Date();
@@ -1084,6 +1168,7 @@ export async function createGlobalBackup(opts?: {
           type: btype,
           timestamp,
           note: opts?.note,
+          ...(opts?.keep ? { pinned: true, pinnedReason: opts.keep } : {}),
           files: backedUp,
           scope: 'global',
           contains: ['global'],
@@ -1180,7 +1265,7 @@ export function restoreBackup(
 
   if (foundInLegacy) emitLegacyDeprecationWarning();
 
-  let meta: { files: string[]; timestamp: string };
+  let meta: { files: string[]; timestamp: string; captureErrors?: BackupCaptureError[] };
   try {
     meta = JSON.parse(readFileSync(metaPath, 'utf-8'));
   } catch {
@@ -1189,6 +1274,7 @@ export function restoreBackup(
 
   const restored: string[] = [];
   for (const file of meta.files ?? []) {
+    if (meta.captureErrors?.some((failure) => failure.target === file)) continue;
     // T13240: the live store is never plain-copied over: `cleo restore
     // backup --id` (restoreStoreSnapshot) verifies the file, refuses live
     // writers, handles the WAL and keeps the replaced store.
@@ -1225,7 +1311,7 @@ export function restoreBackup(
 
 /** Result of {@link restoreBackupById}. */
 export interface BackupIdRestoreResult extends RestoreResult {
-  /** The store restore (`null` when the backup holds no store file). */
+  /** The store restore or refusal, null for legacy file-only backups. */
   store: StoreRestoreResult | null;
 }
 
@@ -1266,11 +1352,11 @@ export async function restoreBackupById(
         .find((p) => existsSync(p))
     : undefined;
   let store: StoreRestoreResult | null = null;
-  if (storeFile) {
+  const canonical = dir !== undefined && dir === dirs[0];
+  if (canonical || storeFile) {
     const { restoreStoreSnapshot } = await import('../store/restore-store.js');
     // A canonical backup goes by id, so its docs byte surfaces come back with
     // the store (T13708); a legacy-dir backup predates them.
-    const canonical = dir === dirs[0];
     store = await restoreStoreSnapshot({
       projectRoot,
       ...(canonical ? { backupId: params.backupId } : { snapshot: storeFile }),
@@ -1278,11 +1364,17 @@ export async function restoreBackupById(
       cwd: params.cwd,
     });
   }
+  if (store?.partial && !store.restored && dir) {
+    const meta = join(dir, `${params.backupId}.meta.json`);
+    const { timestamp } = JSON.parse(readFileSync(meta, 'utf-8')) as BackupSidecar;
+    return { backupId: params.backupId, timestamp, restored: false, filesRestored: [], store };
+  }
   const files = restoreBackup(projectRoot, { ...params, skipStoreFiles: true });
   return {
     ...files,
     restored: files.restored || store?.restored === true,
-    filesRestored: store?.restored ? ['cleo.db', ...files.filesRestored] : files.filesRestored,
+    filesRestored:
+      storeFile && store?.restored ? ['cleo.db', ...files.filesRestored] : files.filesRestored,
     store,
   };
 }
@@ -1303,7 +1395,7 @@ async function restoreGlobalBackupById(params: {
   const store = await restoreStoreSnapshot({
     scope: 'global',
     projectRoot: params.cwd,
-    snapshot: join(dir, `cleo.db.${params.backupId}`),
+    backupId: params.backupId,
     cwd: params.cwd,
   });
   const timestamp = (JSON.parse(readFileSync(meta, 'utf-8')) as { timestamp?: string }).timestamp;

@@ -19,6 +19,14 @@ import { findOnPath } from '@cleocode/paths';
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { removeSpawnPromptFile, writeSpawnPromptFile } from '../shared/prompt-file.js';
+import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import {
+  detachedOwnership,
+  endDetachedWorker,
+  envStrings,
+  trackedWorkerCommand,
+  trackedWorkerInstanceId,
+} from '../shared/tracked-worker.js';
 
 /** Internal tracking entry for a spawned process. */
 interface TrackedProcess {
@@ -82,34 +90,38 @@ export class PiSpawnProvider implements AdapterSpawnProvider {
    */
   async spawn(context: SpawnContext): Promise<SpawnResult> {
     assertLeadToolsStrippable('pi', this.leadToolStrip, context);
-    const instanceId = `pi-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const trackedId = trackedWorkerInstanceId(context.options);
+    const instanceId =
+      trackedId ?? `pi-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     const startTime = new Date().toISOString();
     let tmpFile: string | undefined;
 
     try {
       tmpFile = await writeSpawnPromptFile('pi-spawn', context.prompt);
 
-      const cliPath = getPiCliPath();
-      const args = [tmpFile];
+      const workerEnv = mergeSanitizedChildEnv(process.env, envStrings(context.options));
+      const run = trackedWorkerCommand(getPiCliPath(), [tmpFile], trackedId, workerEnv);
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: 'ignore',
+        env: workerEnv,
       };
 
       if (context.workingDirectory) {
         spawnOpts.cwd = context.workingDirectory;
       }
 
-      const child = spawnCli(cliPath, args, spawnOpts);
+      const child = spawnCli(run.command, run.args, spawnOpts);
+      // A missing CLI is reported below; without a listener the event would end this process.
+      child.on('error', () => undefined);
       child.unref();
+      if (child.pid === undefined) throw new Error('The pi CLI did not start.');
 
-      if (child.pid) {
-        this.processMap.set(instanceId, {
-          pid: child.pid,
-          taskId: context.taskId,
-          startTime,
-        });
-      }
+      this.processMap.set(instanceId, {
+        pid: child.pid,
+        taskId: context.taskId,
+        startTime,
+      });
 
       const capturedTmpFile = tmpFile;
       child.on('exit', async () => {
@@ -123,6 +135,7 @@ export class PiSpawnProvider implements AdapterSpawnProvider {
         providerId: 'pi',
         status: 'running',
         startTime,
+        ownership: detachedOwnership(child.pid),
       };
     } catch (error) {
       console.error(`[PiSpawnProvider] Failed to spawn: ${getErrorMessage(error)}`);
@@ -175,7 +188,7 @@ export class PiSpawnProvider implements AdapterSpawnProvider {
   /**
    * Terminate a running spawn by instance ID.
    *
-   * Sends SIGTERM to the tracked process. If the process is not found
+   * Sends SIGTERM to the worker's process group. If the process is not found
    * or has already exited, this is a no-op.
    *
    * @param instanceId - ID of the spawn instance to terminate
@@ -184,11 +197,7 @@ export class PiSpawnProvider implements AdapterSpawnProvider {
     const tracked = this.processMap.get(instanceId);
     if (!tracked) return;
 
-    try {
-      process.kill(tracked.pid, 'SIGTERM');
-    } catch {
-      // Process may have already exited
-    }
+    endDetachedWorker(tracked.pid);
     this.processMap.delete(instanceId);
   }
 }

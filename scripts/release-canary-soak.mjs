@@ -66,7 +66,7 @@ import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { converge, FETCH_TIMEOUT_MS, REGISTRY } from './execute-payload.mjs';
 import { isMain } from './lib/is-main.mjs';
-import { sandboxEnvironment } from './lib/sandbox-env.mjs';
+import { sandboxEnvironment, waitForSandboxProcesses } from './lib/sandbox-env.mjs';
 
 /** A CalVer version, stable or prerelease. Anything else never reaches npm. */
 export const VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d+(?:-[0-9A-Za-z.]+)?$/;
@@ -106,6 +106,15 @@ export function isPropagationPending(result) {
 
 /** Budget for each installed-CLI command. */
 export const CLI_TIMEOUT_MS = 120_000;
+
+const SETTLE_MS = 30_000;
+
+/** @param {string} root - Detached children can still change the WAL after a command exits. */
+function waitForWriters(root) {
+  if (!waitForSandboxProcesses(root, { timeoutMs: SETTLE_MS, requirePs: true })) {
+    throw new Error('Could not confirm the sandbox is idle');
+  }
+}
 
 /** Title of the epic the soak writes and reads back. */
 export const SOAK_EPIC_TITLE = 'Canary soak epic';
@@ -448,8 +457,9 @@ export const SOAK_CHECKS = Object.freeze([
  */
 export function soakWorstCaseMs(checks = SOAK_CHECKS) {
   const ctx = /** @type {SoakContext} */ ({ version: '', root: '', prefix: '', bin: '' });
-  let total = 0;
+  let total = SETTLE_MS; // Before cleanup.
   for (const check of checks) {
+    if (check.name === 'doctor') total += SETTLE_MS;
     if (!check.command) continue;
     const timeoutMs = check.command(ctx)[2] ?? CLI_TIMEOUT_MS;
     total += check.pending ? INSTALL_CONVERGE_MS + timeoutMs : timeoutMs;
@@ -527,6 +537,7 @@ export async function soak({
     try {
       let result = null;
       let retried = '';
+      if (check.name === 'doctor') waitForWriters(root);
       if (check.command) {
         const [file, args, timeoutMs = CLI_TIMEOUT_MS] = check.command(ctx);
         const once = () => run(file, args, { cwd: ctx.project, env: ctx.env, timeoutMs });
@@ -655,10 +666,12 @@ export function renderReport(report) {
 /**
  * Run the soak from the command line.
  *
+ * @param {string[]} [argv]
+ * @param {typeof runCommand} [run] - Injected for tests.
  * @returns {Promise<number>} Process exit code.
  */
-export async function main() {
-  const args = parseArgs(process.argv.slice(2));
+export async function main(argv = process.argv.slice(2), run = runCommand) {
+  const args = parseArgs(argv);
   if (args.error) {
     process.stderr.write(`release-canary-soak: ${args.error}\n`);
     return 2;
@@ -679,13 +692,33 @@ export async function main() {
     }
   }
   const root = mkdtempSync(join(tmpdir(), 'cleo-canary-soak-'));
+  let sandbox = root;
   let report;
   try {
-    report = await soak({ version, root, log: (line) => process.stderr.write(`${line}\n`) });
+    report = await soak({ version, root, run, log: (line) => process.stderr.write(`${line}\n`) });
   } finally {
-    if (!args.keep) rmSync(root, { recursive: true, force: true });
+    if (!args.keep) {
+      const started = Date.now();
+      try {
+        waitForWriters(root);
+        rmSync(root, { recursive: true, force: true });
+        sandbox = null;
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        process.stderr.write(`FAIL cleanup: ${detail}. Sandbox: ${root}\n`);
+        if (report) {
+          report.ok = false;
+          report.checks.push({
+            name: 'cleanup',
+            ok: false,
+            detail,
+            durationMs: Date.now() - started,
+          });
+        }
+      }
+    }
   }
-  const out = { ...report, sandbox: args.keep ? root : null };
+  const out = { ...report, sandbox };
   if (args.out) writeFileSync(args.out, `${JSON.stringify(out, null, 2)}\n`);
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, renderReport(report));

@@ -12,8 +12,10 @@ import type {
   DisposeWorktreeResult,
   Task,
   TaskStatus,
+  WorkGraphAuditResult,
   WorkGraphReadyFrontierResult,
   WorkGraphSubtreeSummaryResult,
+  WorkGraphTraversalResult,
   WorkGraphTreeResult,
   WorktreeDisposalBlockers,
 } from '@cleocode/contracts';
@@ -22,16 +24,22 @@ import {
   isSettledChild,
   REPLACED_CANCELLATION_KINDS,
 } from '@cleocode/contracts/status-registry.js';
-import type { CompletionEvaluateResult } from '@cleocode/contracts/tasks';
+import type {
+  CompletionEvaluateResult,
+  CompletionExplainResult,
+  CompletionListResult,
+} from '@cleocode/contracts/tasks';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { predictImpact } from '../intelligence/impact.js';
 import type { ImpactReport } from '../intelligence/types.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { boundedStoreWriteFailure } from '../store/db-helpers.js';
-import { runWithWriteActorOp } from '../store/sync/write-actor.js';
+import { runAsReopen, runWithWriteActorOp } from '../store/sync/write-actor.js';
 import type { SqliteWorkGraphContainmentQueryService } from '../workgraph/containment.js';
 import { canCancel } from './cancel-ops.js';
+import { doneAncestors } from './child-disposition.js';
 import { discoverRelated, suggestRelated } from './relates.js';
 import { coreTaskAnalyze } from './task-analyze.js';
 import { coreTaskBlockers } from './task-blockers.js';
@@ -344,7 +352,7 @@ export async function coreTaskCancel(
   // T14217: the children and the parent commit together or not at all, so a
   // failed parent write can never leave cancelled or moved children under a
   // live parent.
-  await accessor.transaction(async (tx) => {
+  const persist = async (tx: TransactionAccessor): Promise<void> => {
     for (const descendant of descendantsToCancel) await tx.upsertSingleTask(descendant);
     if (childStrategy === 'reparent' && params?.reparentTo) {
       // T11811: move each direct child under the target parent via
@@ -357,7 +365,19 @@ export async function coreTaskCancel(
     }
     if (largeSubtreeWaiver) await tx.appendLog(largeSubtreeWaiver);
     await tx.upsertSingleTask(task);
-  });
+  };
+  // T16357: a move reopens the done ancestors on both sides, which sync keeps
+  // only under a reopen's name.
+  const target =
+    childStrategy === 'reparent' && affectedTasks.length > 0 && params?.reparentTo
+      ? await accessor.loadSingleTask(params.reparentTo)
+      : null;
+  const reopened = target
+    ? [...(await doneAncestors(accessor, target)), ...(await accessor.getAncestorChain(taskId))]
+    : [];
+  await runAsReopen(reopened.some((t) => t.status === 'done') ? ['done'] : [], () =>
+    accessor.transaction(persist),
+  );
 
   const { releaseTaskWorktrees } = await import('../worktree/prune.js');
   const worktreeRelease: DisposeWorktreeResult[] = [];
@@ -530,6 +550,45 @@ export async function taskGraphFrontier(
   }
 }
 
+// Both graph pages use tree's depth-prefixed task key.
+function validTraversalPage({ rootId, cursor }: { rootId: string; cursor?: string }) {
+  return !!rootId.trim() && (cursor === undefined || /^\d{8}:[^\s]+$/.test(cursor));
+}
+
+/** Traverse from the requested task only, with the registry's depth and page limits. */
+export async function taskGraphTraverse(
+  projectRoot: string,
+  input: unknown,
+): Promise<EngineResult<WorkGraphTraversalResult>> {
+  const { tasksTraverseParamsSchema } = await import('@cleocode/contracts/workgraph.js');
+  const params = tasksTraverseParamsSchema.strict().safeParse(input);
+  if (!params.success || !validTraversalPage(params.data)) {
+    // @sync-invariant none:input-shape reject invalid scope before opening the store
+    return engineError(
+      'E_INVALID_INPUT',
+      'tasks.traverse requires a rootId, direction and valid page options',
+    );
+  }
+  return readContainment(projectRoot, params.data.rootId, (reader) => reader.traverse(params.data));
+}
+
+/** Read hierarchy, progress and readiness together without changing the task graph. */
+export async function taskGraphAudit(
+  projectRoot: string,
+  input: unknown,
+): Promise<EngineResult<WorkGraphAuditResult>> {
+  const { tasksWorkGraphAuditParamsSchema } = await import('@cleocode/contracts/workgraph.js');
+  const params = tasksWorkGraphAuditParamsSchema.strict().safeParse(input);
+  if (!params.success || !validTraversalPage(params.data)) {
+    // @sync-invariant none:input-shape reject invalid scope before opening the store
+    return engineError(
+      'E_INVALID_INPUT',
+      'tasks.workgraph.audit requires a rootId and valid page options',
+    );
+  }
+  return readContainment(projectRoot, params.data.rootId, (reader) => reader.audit(params.data));
+}
+
 async function readContainment<T>(
   projectRoot: string,
   rootId: string,
@@ -546,6 +605,45 @@ async function readContainment<T>(
   if (!db) return engineError('E_DB_ERROR', 'Cannot read the project task store');
   const { SqliteWorkGraphContainmentQueryService } = await import('../workgraph/containment.js');
   return engineSuccess(read(new SqliteWorkGraphContainmentQueryService(db)));
+}
+
+/** Filter criteria without changing the task-wide readiness totals. */
+export async function taskCompletionList(
+  projectRoot: string,
+  input: unknown,
+): Promise<EngineResult<CompletionListResult>> {
+  const { completionListParamsSchema } = await import('@cleocode/contracts/tasks');
+  const params = completionListParamsSchema.strict().safeParse(input);
+  if (!params.success || !params.data.taskId.trim()) {
+    // @sync-invariant none:input-shape reject unknown criterion filters
+    return engineError(
+      'E_INVALID_INPUT',
+      'tasks.completion.list requires taskId and valid status and kind filters',
+    );
+  }
+  const { taskId, status, kind } = params.data;
+  const result = await taskCompletionEvaluate(projectRoot, { taskId });
+  if (!result.success) return result;
+  const { satisfied, unsatisfied, waived, replaced, totals } = result.data;
+  const rows = status
+    ? result.data[status]
+    : [...satisfied, ...unsatisfied, ...waived, ...replaced];
+  return engineSuccess({
+    taskId,
+    totals,
+    criteria: rows.filter((row) => !kind || row.kind === kind),
+  });
+}
+
+/** Explain the same completion decision and optional bounded context as evaluate. */
+export async function taskCompletionExplain(
+  projectRoot: string,
+  input: unknown,
+): Promise<EngineResult<CompletionExplainResult>> {
+  const result = await taskCompletionEvaluate(projectRoot, input);
+  if (!result.success) return result;
+  const { explainCompletion } = await import('./completion-evaluation.js');
+  return engineSuccess(explainCompletion(result.data));
 }
 
 /** Evaluate acceptance criteria without changing task state or fetching audit context by default. */

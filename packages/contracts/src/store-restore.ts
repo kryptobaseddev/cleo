@@ -31,9 +31,12 @@ export interface StoreRestoreKept {
   readonly backupId: string;
   /** The kept store file. */
   readonly path: string;
-  /** Whether the live WAL was folded into the kept file (otherwise its raw sidecars are kept beside it). */
+  /**
+   * Whether the kept file alone holds every commit. Otherwise some are in the
+   * kept WAL or journal; `cleo restore backup --id` folds them in.
+   */
   readonly checkpointed: boolean;
-  /** Raw sidecar copies kept beside it (`-wal`, `-shm`, `-journal`), when not checkpointed. */
+  /** Byte copies of the live sidecars (`-wal`, `-shm`, `-journal`) that were beside it. */
   readonly sidecars: readonly string[];
 }
 
@@ -74,13 +77,17 @@ export interface StoreRestoreResult {
    */
   readonly docsBytes?: StoreRestoreDocsBytes;
   /**
-   * `true` when the store was placed but part of the backup was not (a docs
-   * byte that was missing or failed verification): the restore is not a
-   * clean success and the CLI exits non-zero (T13709).
+   * True for an incomplete backup refused before placement (restored=false)
+   * or a restore that left out other files. Either exits non-zero (T13709, T13755).
    */
   readonly partial?: boolean;
   /** What the partial restore left out, one line each. */
   readonly warnings?: readonly string[];
+  /**
+   * Dry run only: what stands in the way of the real run now, and what to do
+   * (T16479). Also set when it cannot be checked who uses the store.
+   */
+  readonly blocked?: { readonly reason: string; readonly fix?: string };
 }
 
 /**

@@ -584,7 +584,7 @@ describe('held rows (§3.5 Rule 5)', () => {
     expect(heldMeta(a, 'k')).toBe(1);
     expect(ledgerBalanced(a)).toBe(1);
     const plan = planRepair(a.db, 'project', 'tasks_tasks');
-    expect(plan.deletes, 'a repair D for the held insert').toEqual([]);
+    expect(plan.missing, 'a held insert counted as missing').toEqual([]);
     expect(plan.held).toBe(1);
     expect(listHeldOps(a.db)).toEqual([
       expect.objectContaining({ txn: lk, tbl: 'tasks_tasks', uid: 'k', effect: 1 }),
@@ -987,6 +987,53 @@ describe('pages (§3.5 Rule 3)', () => {
     expect(new Set(last3.map((x) => x.f)).size, 'the rewind used up the page budget').toBe(1);
   });
 
+  it('without a set bound, a page applies for as long as its rewind took (T15193)', async () => {
+    const [a, b] = await threeReplicas();
+    write(a, "UPDATE tasks_tasks SET priority = 'high' WHERE uid = 'x'");
+    for (const t of ['t1', 't2', 't3', 't4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${t}' WHERE uid = 'x'`));
+    }
+    // Every look at the clock inside a page costs 40 ms: past 50 ms after two transactions.
+    let t = Date.now();
+    const clock = () => {
+      if (a.db.isTransaction) t += 40;
+      return t;
+    };
+    expect(sync(a, published.length, { now: clock })).toMatchObject({ applied: 4, rebased: 4 });
+    const page = () =>
+      new Set(
+        frames(a)
+          .slice(-4)
+          .map((x) => x.f),
+      ).size;
+    const shared = page();
+    write(a, "UPDATE tasks_tasks SET priority = 'low' WHERE uid = 'x'");
+    for (const u of ['u1', 'u2', 'u3', 'u4']) {
+      publish(b, write(b, `UPDATE tasks_tasks SET title = '${u}' WHERE uid = 'x'`));
+    }
+    expect(sync(a, published.length, { now: clock, pageMs: 50 })).toMatchObject({ applied: 4 });
+    expect(page(), 'the rewind bought the page no more time').toBeGreaterThan(shared);
+  });
+
+  it('a page of own echoes drops the undo of each, once the page is done (T15193)', async () => {
+    const [a] = await threeReplicas();
+    const own = ['one', 'two', 'three'].map((title) =>
+      write(a, `UPDATE tasks_tasks SET title = '${title}' WHERE uid = 'x'`),
+    );
+    const left = write(a, "UPDATE tasks_tasks SET title = 'mine' WHERE uid = 'y'");
+    // Without a foreign touch they would be skipped on proof (T15958).
+    recordForeignTouches(a.db, [{ table: 'tasks_tasks', uid: 'x' }], capturePosition(a.db));
+    publish(a, ...own);
+    expect(sync(a, published.length, { pageMs: Infinity })).toMatchObject({ applied: 3 });
+    const undo = a.db.prepare('SELECT count(DISTINCT txn_local) AS n FROM _sync_undo').get();
+    expect(undo, 'only the transaction still waiting keeps its undo').toEqual({ n: 1 });
+    publish(a, left);
+    sync(a);
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_undo').get()).toEqual({ n: 0 });
+    expect(a.db.prepare('SELECT count(*) AS n FROM _sync_foreign_touch').get()).toEqual({ n: 0 });
+    expect(row(a, 'x')).toMatchObject({ title: 'three' });
+  });
+
   it('shares an own-echo rewind across actors and keeps distinct capture frames', async () => {
     const [a, b, c] = await threeReplicas();
     const first = write(
@@ -1049,7 +1096,10 @@ describe('undo budget (§3.5 Rule 2, D5)', () => {
     const over = sync(a, published.length, { undoBudgetBytes: held });
     expect(over.undoBudget).toMatchObject({ state: 'exceeded' });
     expect(over.undoBudget?.exceededAt).not.toBeNull();
-    expect(sync(a).undoBudget, 'the warning is persistent until a rebind').toMatchObject({
+    expect(
+      sync(a, published.length, { undoBudgetBytes: held }).undoBudget,
+      'the warning is persistent until the undo drains',
+    ).toMatchObject({
       state: 'exceeded',
       exceededAt: over.undoBudget?.exceededAt,
     });
@@ -1073,7 +1123,9 @@ describe('undo budget (§3.5 Rule 2, D5)', () => {
     expect((await readStoreSyncStream(a.db, 'project', null, 'cleo.db')).undo.state).toBe(
       'exceeded',
     );
-    expect((await runSyncRepair(join(dir, 'aaaa'))).undo.state).toBe('exceeded');
+    const plan = await runSyncRepair(join(dir, 'aaaa'));
+    expect(plan.undo.state).toBe('exceeded');
+    expect(plan.undoWarning).toContain('Nothing is dropped');
     expect((await runSyncRepair(join(dir, 'aaaa'), { repair: true })).undo.state).toBe('exceeded');
   });
 });
@@ -1250,29 +1302,6 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     expect(row(c, 'x')).toMatchObject({ title: 'from B', priority: 'high' });
   });
 
-  it('an orphan delete records what row meta knows', async () => {
-    const [a] = await threeReplicas();
-    uncaptured(a, "DELETE FROM tasks_tasks WHERE uid = 'y'");
-    expect(repair(a).refused).toBeNull();
-    expect(
-      a.db
-        .prepare(
-          "SELECT op, before_full, after_full FROM _sync_undo WHERE kind = 'repair' AND uid = 'y'",
-        )
-        .get(),
-    ).toEqual({
-      op: 'D',
-      before_full: (
-        a.db
-          .prepare("SELECT key_json FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'y'")
-          .get() as {
-          key_json: string | null;
-        }
-      ).key_json,
-      after_full: null,
-    });
-  });
-
   /** Mark `table` suspect, so the repair diff re-checks it. */
   const suspect = (r: Replica, table: string): void => {
     r.db
@@ -1290,37 +1319,35 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
         .get() as { txn: string }
     ).txn;
 
-  it('a rewound repair restores no row and deletes none: its orphan D and its I journal rows as they stood (T15089)', async () => {
+  it('a rewound repair deletes no row: its I journals the row as it stood, and a lost row stays lost (T15089, T16720)', async () => {
     const [a] = await threeReplicas();
-    // An uncaptured delete (the orphan D, empty before-image) and insert (an I).
-    uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'y'; ${addTask('Z', 'z')}`);
+    // A lost row, and an uncaptured insert (an I).
+    const wtx = write(a, addTask('W', 'w')); // never sent, so nothing else holds it (T16720)
+    uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'w'; ${addTask('Z', 'z')}`);
     expect(repair(a).refused).toBeNull();
     const rtx = repairTxn(a);
     // A later local write on the repair's footprint forces a rebase of its echo.
     write(a, "UPDATE tasks_tasks SET title = 'later' WHERE uid = 'z'");
-    publish(a, rtx);
-    // Before T15089 the rewind re-inserted 'y' from the empty image: NOT NULL failed.
+    publish(a, wtx, rtx);
+    // Before T15089 the rewind re-inserted the row from the empty image: NOT NULL failed.
     expect(sync(a)).toMatchObject({ void: 0, conflict: 0, refusedSchema: 0 });
     expect(outcome(a, rtx)).toBe('applied');
-    expect(row(a, 'y')).toBeUndefined();
+    expect(row(a, 'w')).toBeUndefined();
     expect(row(a, 'z')).toMatchObject({ title: 'later' });
-    // The orphan D travels with the image the journal last held of Y, never {}.
-    const d = (published.at(-1) as { txns: LedgerTxn[] }).txns[0]?.ops.find(
-      (o) => o.o === 'D' && o.u === 'y',
-    );
-    expect(d?.b).toMatchObject({ title: 'title Y', status: 'pending' });
+    // The lost row is in no transaction of the repair.
+    const sent = (published.at(-1) as { txns: LedgerTxn[] }).txns.flatMap((x) => x.ops);
+    expect(sent.filter((o) => o.o === 'D')).toEqual([]);
   });
 
-  it('an orphan this replica never journaled is forgotten, never sent as a D with an empty image (T15089)', async () => {
+  it('a lost row this replica only received is never deleted nor forgotten (T15089, T16720)', async () => {
     const [a, b] = await threeReplicas();
     // B holds Y only from the stream: its own journal has no image of it.
     uncaptured(b, "DELETE FROM tasks_tasks WHERE uid = 'y'");
-    const r = repair(b);
-    expect(r.tables.find((t) => t.table === 'tasks_tasks')?.cleared).toBe(true);
+    expect(repair(b).tables[0]).toMatchObject({ counts: { missing: 1 }, cleared: false });
     expect(n(b.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'repair'")).toBe(0);
     expect(
       n(b.db, "SELECT deleted AS n FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'y'"),
-    ).toBe(1);
+    ).toBe(0);
     // Nothing was sent: every other replica keeps Y.
     expect(row(a, 'y')).toMatchObject({ title: 'title Y' });
   });

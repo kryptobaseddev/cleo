@@ -37,6 +37,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_GATEWAY_URL } from '@cleocode/contracts/gateway/defaults.js';
 import { createCleoClient } from '@cleocode/core/gateway-client';
+import {
+  type GatewayReply,
+  type GatewayResult,
+  gatewayResult,
+} from '@cleocode/core/gateway-client/result';
 import { type SpawnGatewayOptions, spawnGatewayIfDown } from '../gateway-auto-start.js';
 import {
   isPiTuiAvailable,
@@ -52,6 +57,7 @@ import {
   renderConductorLane,
   type SpawnTier,
 } from './dispatch.js';
+import { cockpitHeaders, cockpitProject } from './gateway-headers.js';
 import {
   buildKanbanBoard,
   type KanbanBoard,
@@ -134,8 +140,10 @@ export interface CockpitResult {
    *  - `'rendered'`       — board rendered (interactive or `--once`).
    *  - `'degraded-pi'`    — pi-tui absent; plain-text fallback rendered.
    *  - `'daemon-down'`    — daemon unreachable (auto-start disabled or timed out).
+   *  - `'daemon-refused'` — the daemon answered with an error, such as a wrong token (T16144).
+   *  - `'other-project'`  — the daemon works on another project; nothing of it is shown (T16144).
    */
-  readonly outcome: 'rendered' | 'degraded-pi' | 'daemon-down';
+  readonly outcome: 'rendered' | 'degraded-pi' | 'daemon-down' | 'daemon-refused' | 'other-project';
   /** The base URL the cockpit targeted. */
   readonly baseUrl: string;
   /** Whether the rich pi-tui renderer was used. */
@@ -145,33 +153,18 @@ export interface CockpitResult {
 }
 
 /**
- * Fetch the task rows for the home board through the gateway SDK. Returns the
- * raw rows on success, or `null` when the daemon is unreachable (so the caller
- * can print the "start the daemon" message and exit cleanly).
+ * Fetch the task rows for the home board through the gateway SDK.
  *
  * @param baseUrl - Gateway base URL.
- * @returns Task rows, or `null` when the gateway is unreachable.
+ * @returns The task rows, or why there are none (daemon down, or it refused).
  */
-async function fetchTaskRows(baseUrl: string): Promise<TuiTaskRow[] | null> {
-  const client = createCleoClient({ baseUrl });
-  try {
-    const res = (await client.tasks.list({ body: { limit: 500 } })) as {
-      data?: { data?: { tasks?: unknown } };
-      response?: unknown;
-    };
-    // The hey-api client does NOT throw by default. A failed CONNECTION yields a
-    // result with NO `response` object (the request never reached an HTTP
-    // server) — that is the unambiguous "daemon not serving" signal, distinct
-    // from a reachable daemon that simply returned zero rows.
-    if (res.response == null) return null;
-    // The SDK returns a LAFS envelope: { success, data: { tasks: [...] }, meta }.
-    const tasks = res.data?.data?.tasks;
-    if (!Array.isArray(tasks)) return [];
-    return tasks as TuiTaskRow[];
-  } catch {
-    // Defensive: a thrown transport error (e.g. DNS) is also "not serving".
-    return null;
-  }
+async function fetchTaskRows(baseUrl: string): Promise<GatewayResult<TuiTaskRow[]>> {
+  const client = createCleoClient({ baseUrl, headers: cockpitHeaders(baseUrl) });
+  const list = client.tasks.list({ body: { limit: 500 } }) as Promise<
+    GatewayReply<{ tasks?: TuiTaskRow[] }>
+  >;
+  const res = await gatewayResult(list);
+  return res.kind === 'ok' ? { kind: 'ok', data: res.data?.tasks ?? [] } : res;
 }
 
 /** Lanes a card may be DISPATCHED from (`d`/Enter spawns a worker). */
@@ -309,6 +302,11 @@ class KanbanBoardComponent {
     return this.tier;
   }
 
+  /** Set the status line, such as why a refresh failed. */
+  showStatus(text: string): void {
+    this.status = text;
+  }
+
   /** The current transient status line (for tests). */
   statusLine(): string {
     return this.status;
@@ -356,9 +354,12 @@ class KanbanBoardComponent {
 
     const result = await this.deps.dispatch(this.deps.baseUrl, card.id, this.tier);
     if (result.ok) {
-      this.status = `Dispatched ${result.taskId} → Running (tier ${result.tier}).`;
+      const dispatched = `Dispatched ${result.taskId} → Running (tier ${result.tier}).`;
+      this.status = dispatched;
       // Re-fetch so the spawned worker surfaces in the Running lane.
       await this.deps.refresh?.();
+      // A refresh that failed says so, but the worker runs all the same.
+      if (this.status !== dispatched) this.status = `${dispatched} ${this.status}`;
     } else {
       this.status = `Dispatch failed for ${result.taskId}: ${result.code} — ${result.message}`;
     }
@@ -580,10 +581,15 @@ export async function runCockpit(
   // remains unreachable (T12009: previously discarded, making diagnosis hard).
   let autoStartFailReason: string | undefined;
 
-  // 1. Fetch home data through the SDK. null ⇒ daemon unreachable.
-  let rows = await fetchTaskRows(baseUrl);
+  // 1. Fetch home data through the SDK.
+  let home = await fetchTaskRows(baseUrl);
 
-  if (rows === null && autoStart) {
+  const down = home.kind === 'unreachable' && home.reason === undefined;
+  if (down && autoStart && cockpitProject() === undefined) {
+    // A daemon works on the project it is started in, and here is none (T16144).
+    autoStartFailReason = 'not tried, this folder is in no CLEO project. Run cleo tui inside one.';
+  } else if (down && autoStart) {
+    // Not for a daemon of another project: it holds the port, so a second one would not help.
     // Auto-start path (T11980): spawn `cleo daemon serve` as a detached child
     // and wait for it to accept connections. NEVER touches the systemd service.
     let port: number | undefined;
@@ -604,14 +610,30 @@ export async function runCockpit(
     if (spawnResult.reachable) {
       gatewayAutoStarted = spawnResult.spawned;
       // Re-fetch now that the gateway is up.
-      rows = await fetchTaskRows(baseUrl);
+      home = await fetchTaskRows(baseUrl);
     } else {
       // Preserve the failure reason for the user-facing error block below.
       autoStartFailReason = spawnResult.reason;
     }
   }
 
-  if (rows === null) {
+  if (home.kind === 'failed') {
+    sink('CLEO cockpit: the daemon gateway refused to list the tasks.');
+    sink(`  Tried: ${baseUrl}/v1`);
+    sink(`  ${home.message}`);
+    return { outcome: 'daemon-refused', baseUrl, piTui: false, gatewayAutoStarted };
+  }
+
+  if (home.kind === 'unreachable' && home.reason !== undefined) {
+    sink('CLEO cockpit: the daemon belongs to another project, so its tasks are not shown.');
+    sink(`  ${home.reason}`);
+    sink('  To continue, run cleo tui in that project, or give this one its own daemon:');
+    sink('    cleo daemon serve --port 7778');
+    sink('    cleo tui --base-url http://127.0.0.1:7778');
+    return { outcome: 'other-project', baseUrl, piTui: false, gatewayAutoStarted };
+  }
+
+  if (home.kind === 'unreachable') {
     sink('CLEO cockpit: the daemon gateway is not reachable.');
     sink(`  Tried: ${baseUrl}/v1`);
     // Surface the auto-start failure reason so the next such defect is
@@ -639,7 +661,7 @@ export async function runCockpit(
     return { outcome: 'daemon-down', baseUrl, piTui: false, gatewayAutoStarted };
   }
 
-  const board = buildKanbanBoard(rows);
+  const board = buildKanbanBoard(home.data ?? []);
 
   // 2. pi-tui absent OR non-interactive (--once / no TTY) ⇒ plain-text render.
   const piTuiOk = await isPiTuiAvailable();
@@ -668,7 +690,11 @@ export async function runCockpit(
   const component = new KanbanBoardComponent(board, { baseUrl, dispatch, subscribe });
   const refresh = async (): Promise<void> => {
     const fresh = await fetchTaskRows(baseUrl);
-    if (fresh !== null) component.setBoard(buildKanbanBoard(fresh));
+    if (fresh.kind === 'ok') component.setBoard(buildKanbanBoard(fresh.data ?? []));
+    else
+      component.showStatus(
+        `The board is not up to date: ${fresh.kind === 'failed' ? fresh.message : (fresh.reason ?? 'the daemon is not reachable')}`,
+      );
   };
   await runInteractiveLoop(piTui, component, refresh);
   return { outcome: 'rendered', baseUrl, piTui: true, gatewayAutoStarted };

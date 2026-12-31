@@ -33,6 +33,7 @@ import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { gunzipSync } from 'node:zlib';
 import {
+  type CloudVaultScope,
   type CloudWarning,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
   NEXUS_FEATURE_PROJECT_INITIAL_KEY,
@@ -67,6 +68,7 @@ import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
 import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
+import { PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
 import { holdRestoreMarker, RESTORE_MARKER_MAX_AGE_MS } from '../../store/restore-marker.js';
 import {
@@ -75,7 +77,12 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../store/row-identity.js';
 import type { ApplyReport } from '../../store/sync/apply/applier.js';
-import { setCaptureEnabled } from '../../store/sync/capture.js';
+import { retryRefusedInserts } from '../../store/sync/apply/retry-refused.js';
+import {
+  dropCaptureTriggers,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../../store/sync/capture.js';
 import {
   BARE_ACCOUNTS_TABLE,
   bareTableDigest,
@@ -93,8 +100,11 @@ import {
   genesisPending,
   readGenesisCut,
 } from '../../store/sync/genesis.js';
+import { encodeHlc } from '../../store/sync/hlc.js';
+import { stageLeftOut } from '../../store/sync/inbox.js';
 import * as journalPull from '../../store/sync/pull.js';
 import { type PullStreamReport, readStreamCursor } from '../../store/sync/pull.js';
+import { missingRows } from '../../store/sync/repair.js';
 import {
   activeReplica,
   ensureProjectReplica,
@@ -103,6 +113,8 @@ import {
 } from '../../store/sync/replica.js';
 import { readDeviceRegistry } from '../../store/sync/replica-registry.js';
 import { ensureSyncSchema, putSyncMeta } from '../../store/sync/schema.js';
+import { markSuspect } from '../../store/sync/structural.js';
+import { classifyTable, DEVICE_ONLY_TABLES } from '../../store/table-classification.js';
 import { collapseTwinTables, setFreezeBuildForTests } from '../../store/twin-collapse.js';
 import {
   buildVaultManifest,
@@ -112,6 +124,7 @@ import {
   VAULT_MANIFEST_FORMAT_VERSION,
   vaultFormatEntry,
 } from '../../store/vault-manifest.js';
+import { buildAcRowId } from '../../tasks/ac-identity.js';
 import {
   deriveKey,
   generateEd25519,
@@ -150,6 +163,7 @@ import {
   txnRefKey,
   windowOf,
 } from '../manifest-check.js';
+import { attachProjectReplica } from '../nexus-attach.js';
 import { NexusAccountError } from '../nexus-auth.js';
 import { retiredReplicasAmong, retiredReplicasOfProject } from '../nexus-cloud.js';
 import { nexusCloudActivity } from '../nexus-cloud-activity.js';
@@ -180,6 +194,7 @@ import {
   restoreNexusVault,
   serverRetirementsFor,
   syncDisabledRemedy,
+  unsettledWarnings,
   verifyNexusVault,
 } from '../nexus-vault.js';
 import {
@@ -239,6 +254,17 @@ vi.mock('../../store/portable-bundle-import.js', async (importOriginal) => {
       importHooks.beforeImport?.();
       return mod.importPortableBundle(input);
     },
+  };
+});
+
+/** The manifest format a push records, when a test pushes as an older CLEO did (T16694). */
+const recordedFormat = vi.hoisted(() => ({ value: undefined as number | undefined }));
+vi.mock('../../store/vault-manifest.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../store/vault-manifest.js')>();
+  return {
+    ...mod,
+    vaultFormatEntry: (key: Uint8Array, format = recordedFormat.value) =>
+      mod.vaultFormatEntry(key, format),
   };
 });
 
@@ -454,6 +480,10 @@ class FakeNexus {
   beforeSegment: { deviceId: string; run: () => Promise<void> } | null = null;
   /** Codes the next checkpoint creates are refused with, in order. */
   refuseCheckpoint: string[] = [];
+  /** As Cleo Nexus with its T540: less than another store's snapshot had is refused unless the push names it. */
+  refuseDrops = false;
+  /** `meansToDrop` of every checkpoint create that sent one. */
+  meantDrops: string[][] = [];
   /** As Cleo Nexus with T13876: a v3 stream's head and checkpoint reads need the stream-reader header. */
   streamReaderRequired = false;
   /** Runs once before the next checkpoint create by `deviceId` (simulates a concurrent author). */
@@ -1387,6 +1417,20 @@ class FakeNexus {
           verdict,
         });
       }
+      const meant = (body['meansToDrop'] as string[] | undefined) ?? [];
+      if (body['meansToDrop'] !== undefined) this.meantDrops.push([...meant].sort());
+      const ownParent =
+        parent?.replicaId === body['replicaId'] && parent?.deviceId === dev.deviceId;
+      if (this.refuseDrops && parent && !ownParent) {
+        const listed = manifest.snapshotAuthoritative ?? [];
+        const shrunk = Object.entries(parent.manifest.tables)
+          .filter(([k]) => isSnapshotAuthoritativeKey(k) || listed.includes(k))
+          .filter(([k, e]) => (manifest.tables[k]?.rows ?? 0) < e.rows && !meant.includes(k))
+          .map(([key]) => key);
+        if (shrunk.length > 0) {
+          throw new ApiFail(409, 'E_REGRESSION', { refusal: 'snapshot-drops', shrunk });
+        }
+      }
       const cp: Checkpoint = {
         checkpointId: body['checkpointId'] as string,
         streamId,
@@ -1718,7 +1762,7 @@ function seedProject(m: Machine, tasks: number): void {
 }
 
 /** This project's link to the fake server, attached from `m`'s device. */
-function link(m: Machine): void {
+function link(m: Machine, remoteProjectId = REMOTE_PROJECT, localProjectId = LOCAL_PROJECT): void {
   fs.mkdirSync(path.join(m.root, '.cleo'), { recursive: true });
   fs.writeFileSync(
     path.join(m.root, '.cleo', 'nexus-link.json'),
@@ -1727,11 +1771,11 @@ function link(m: Machine): void {
       links: {
         [API]: {
           apiUrl: API,
-          localProjectId: LOCAL_PROJECT,
-          remoteProjectId: REMOTE_PROJECT,
+          localProjectId,
+          remoteProjectId,
           organizationId: ORG,
           label: 'demo',
-          streamId: STREAM,
+          streamId: `project:${remoteProjectId}`,
           linkedAt: NOW,
           replicaId: m.replicaId,
           nexusDeviceId: m.deviceId,
@@ -1836,6 +1880,31 @@ async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
     ),
   );
   return { result, relinked };
+}
+
+/** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals (`rows`), the goal folders, format 3. */
+async function asRelease30<T>(fn: () => Promise<T>, rows = true): Promise<T> {
+  const names = DEVICE_ONLY_TABLES.project as string[];
+  const kept = rows ? names.splice(0) : [];
+  const dirs = PROJECT_SHARED_RULES.excludedDirs as Record<string, string>;
+  const folders = { ...dirs };
+  delete dirs['goals'];
+  delete dirs['goals-archive'];
+  const entries = (rows ? ['tasks_saved_records', 'tasks_goal'] : []).map((table) => {
+    const c = classifyTable('project', table);
+    if (c.kind !== 'entry') throw new Error(`fixture: ${table} has no entry`);
+    return c.entry;
+  });
+  for (const e of entries) Object.assign(e, { class: 'portable-personal' });
+  recordedFormat.value = 3;
+  try {
+    return await fn();
+  } finally {
+    names.push(...kept);
+    Object.assign(dirs, folders);
+    for (const e of entries) Object.assign(e, { class: 'local-only' });
+    recordedFormat.value = undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3810,6 +3879,165 @@ describe('cloud vault round 3 (#1773)', () => {
     expect(sql(b, "SELECT value FROM _sync_meta WHERE key = 'sync.capture'")).toEqual([
       { value: '1' },
     ]);
+  });
+
+  it('no snapshot takes what agents saved or a goal, and a pull keeps what this machine has (T16694)', async () => {
+    const { a, b } = await twoMachines();
+    const saved = (m: Machine) => sql(m, 'SELECT id, text FROM tasks_saved_records');
+    const goals = (m: Machine) => sql(m, 'SELECT idempotency_key AS id, intent FROM tasks_goal');
+    exec(
+      a,
+      `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+       INSERT INTO tasks_saved_records VALUES ('s-a', 'private of a');
+       CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);
+       INSERT INTO tasks_goal VALUES ('g-a', 'goal of a');`,
+    );
+    await on(a, () => pushNexusVault(vopts(a)));
+    const listed = Object.keys(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {});
+    expect(listed.filter((t) => /saved_records|goal/.test(t))).toEqual([]);
+    await restoreOntoB(b);
+    expect([saved(b), goals(b)]).toEqual([[], []]);
+    exec(
+      b,
+      `INSERT INTO tasks_saved_records VALUES ('s-b', 'private of b');
+       INSERT INTO tasks_goal VALUES ('g-b', 'goal of b');`,
+    );
+    insertTask(a, 'A1');
+    await on(a, () => pushNexusVault(vopts(a)));
+    const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(sql(b, "SELECT id FROM tasks_tasks WHERE id = 'A1'")).toEqual([{ id: 'A1' }]);
+    expect(saved(b)).toEqual([{ id: 's-b', text: 'private of b' }]);
+    expect(goals(b)).toEqual([{ id: 'g-b', intent: 'goal of b' }]);
+    expect(saved(a)).toEqual([{ id: 's-a', text: 'private of a' }]);
+    expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+  });
+
+  it.each([
+    ['only goal paths are missing', 'pushed'],
+    ['another file is missing, too', 'refused'],
+    ['another database is missing, too', 'refused'],
+    ['the newest snapshot cannot be read', 'refused'],
+  ])('the first snapshot without goals over one of another computer: %s (T16694)', async (what, result) => {
+    fake.refuseDrops = true;
+    const { a, b } = await twoMachines();
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    for (const rel of ['goals/g1/ledger.jsonl', 'goals-archive/g0/ledger.jsonl', 'notes/keep.md']) {
+      fs.mkdirSync(path.dirname(at(a, rel)), { recursive: true });
+      fs.writeFileSync(at(a, rel), `text of ${rel}`);
+    }
+    for (const rel of ['goals/g1/copy.db', 'notes/other.db']) {
+      const db = new DatabaseSync(at(a, rel));
+      db.exec("CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('a')");
+      db.close();
+    }
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    await restoreOntoB(b);
+    const parent = fake.stream(STREAM).checkpoints.at(-1);
+    insertTask(b, 'B1');
+    if (what.startsWith('another file')) fs.rmSync(at(b, 'notes/keep.md'));
+    if (what.startsWith('another database')) fs.rmSync(at(b, 'notes/other.db'));
+    if (what.startsWith('the newest')) {
+      const blob = fake.blobs.get(parent?.blobSha256 ?? '');
+      if (!blob) throw new Error('fixture: no snapshot bytes');
+      blob.bytes = null;
+    }
+    const push = on(b, () => pushNexusVault(vopts(b)));
+    if (result === 'pushed') {
+      expect((await push).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_db_goals_g1_copy_db', 'zz_vault_files']]);
+      return;
+    }
+    await expect(push).rejects.toMatchObject({ code: 'E_NEXUS_VAULT_REFUSED' });
+    expect(fake.meantDrops).toEqual([]);
+    expect(fake.stream(STREAM).checkpoints.at(-1)).toEqual(parent);
+  });
+
+  it('a snapshot of v2026.12.30 with goals and saves restores and pulls, and leaves the own ones alone (T16694)', async () => {
+    const { a, b } = await twoMachines();
+    const tablesOf = (m: Machine) => [
+      sql(m, 'SELECT id FROM tasks_saved_records'),
+      sql(m, 'SELECT idempotency_key AS id FROM tasks_goal'),
+    ];
+    const GOAL_FILES = ['goals/g1/ledger.jsonl', 'goals-archive/g0/ledger.jsonl'];
+    const GOAL_DB = 'goals/g1/copy.db';
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    const own = (m: Machine, who: string) => {
+      exec(
+        m,
+        `INSERT INTO tasks_saved_records VALUES ('s-${who}', 'x'); INSERT INTO tasks_goal VALUES ('g-${who}', 'x');`,
+      );
+      for (const rel of GOAL_FILES) {
+        fs.mkdirSync(path.dirname(at(m, rel)), { recursive: true });
+        fs.writeFileSync(at(m, rel), `goal of ${who}`);
+      }
+      const db = new DatabaseSync(at(m, GOAL_DB));
+      db.exec(`CREATE TABLE who (name TEXT); INSERT INTO who VALUES ('${who}')`);
+      db.close();
+    };
+    const holdsOwn = (m: Machine, who: string) => {
+      expect(tablesOf(m)).toEqual([[{ id: `s-${who}` }], [{ id: `g-${who}` }]]);
+      for (const rel of GOAL_FILES) {
+        expect(fs.readFileSync(at(m, rel), 'utf8'), rel).toBe(`goal of ${who}`);
+      }
+      const db = new DatabaseSync(at(m, GOAL_DB), { readOnly: true });
+      expect(db.prepare('SELECT name FROM who').all()).toEqual([{ name: who }]);
+      db.close();
+    };
+    exec(
+      a,
+      `CREATE TABLE tasks_saved_records (id TEXT PRIMARY KEY, text TEXT);
+       CREATE TABLE tasks_goal (idempotency_key TEXT PRIMARY KEY, intent TEXT);`,
+    );
+    own(a, 'a');
+    // With rows: a table the parent snapshot had stays listed, with none.
+    const goalKeys = () =>
+      Object.entries(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables ?? {})
+        .filter(([t, e]) => /saved_records|goal/.test(t) && e.rows > 0)
+        .map(([t]) => t);
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    // The fixture is what the older release sent, or the rest proves nothing.
+    expect(goalKeys().sort()).toEqual([
+      'tasks_goal',
+      'tasks_saved_records',
+      'zz_vault_db_goals_g1_copy_db',
+    ]);
+
+    await restoreOntoB(b);
+    expect(taskCount(b)).toBe(5);
+    expect(tablesOf(b)).toEqual([[], []]);
+    expect(fs.existsSync(at(b, 'goals'))).toBe(false);
+    expect(fs.existsSync(at(b, 'goals-archive'))).toBe(false);
+
+    own(b, 'b');
+    insertTask(a, 'A1');
+    await on(a, () => asRelease30(() => pushNexusVault(vopts(a))));
+    // Its sync state names the goal files of the snapshot; neither they nor b's own count as a change.
+    const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+    expect(pulled.status).toBe('restored');
+    expect(taskCount(b)).toBe(6);
+    holdsOwn(b, 'b');
+    const cwd = path.join(b.root, 'safety');
+    fs.mkdirSync(cwd);
+    await tarExtract({ file: pulled.safetyBackup ?? '', cwd });
+    const inSafety = fs.readdirSync(cwd, { recursive: true, encoding: 'utf8' });
+    for (const rel of [...GOAL_FILES, GOAL_DB]) {
+      expect(
+        inSafety.some((f) => f.endsWith(`/cleo/${rel}`)),
+        rel,
+      ).toBe(true);
+    }
+
+    // b's next snapshot has none of it, and a, which pushed the old one, keeps its own.
+    insertTask(b, 'B1');
+    expect((await on(b, () => pushNexusVault(vopts(b)))).status).toBe('pushed');
+    expect(goalKeys()).toEqual([]);
+    expect((await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })))).status).toBe(
+      'restored',
+    );
+    expect(taskCount(a)).toBe(7);
+    holdsOwn(a, 'a');
+    expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
   });
 
   it('N6: a push whose state write was lost does not leave the device behind its own snapshot', async () => {
@@ -6027,19 +6255,23 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
    * Device A by default; device B attaches to the project A registered.
    */
   async function journalMachine(
-    device: 'a' | 'b' = 'a',
+    device: 'a' | 'b' | Machine = 'a',
     { bare = false }: { bare?: boolean } = {},
   ): Promise<{ m: Machine; dbPath: string }> {
-    const m =
-      device === 'a'
+    // An existing device gets a second linked project on the same CLEO home.
+    const other = typeof device !== 'string';
+    const projectId = other ? OTHER_PROJECT : LOCAL_PROJECT;
+    const m = other
+      ? { ...device, root: path.join(base, 'other') }
+      : device === 'a'
         ? await machine('a', DEVICE_A, REPLICA_A)
         : await machine('b', DEVICE_B, REPLICA_B);
     const cleo = path.join(m.root, '.cleo');
     fs.mkdirSync(cleo, { recursive: true });
-    fs.writeFileSync(path.join(cleo, 'project-id'), `${LOCAL_PROJECT}\n`);
+    fs.writeFileSync(path.join(cleo, 'project-id'), `${projectId}\n`);
     fs.writeFileSync(
       path.join(cleo, 'project-info.json'),
-      JSON.stringify({ projectId: LOCAL_PROJECT, name: 'demo' }),
+      JSON.stringify({ projectId, name: 'demo' }),
     );
     const dbPath = path.join(cleo, 'cleo.db');
     const replicaId = await on(m, async () => {
@@ -6059,14 +6291,194 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return ensureProjectReplica(db, { dbPath, mode: 'live' }).replicaId;
     });
     m.replicaId = replicaId;
-    if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
+    if (other) fake.addProject(OTHER_PROJECT, { [replicaId]: m.deviceId });
+    else if (device === 'a') fake.addProject(REMOTE_PROJECT, { [replicaId]: DEVICE_A });
     else fake.replicas.get(REMOTE_PROJECT)?.set(replicaId, DEVICE_B);
-    link(m);
+    link(m, other ? OTHER_PROJECT : REMOTE_PROJECT, projectId);
     return { m, dbPath };
   }
 
   const storeOf = async (dbPath: string) =>
     getDualScopeNativeDb(await openDualScopeDbAtPath('project', dbPath));
+
+  async function enableAutoSync(m: Machine) {
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    await on(m, async () => {
+      const db = getDualScopeNativeDb(
+        await openDualScopeDbAtPath('global', path.join(m.home, 'cleo.db')),
+      );
+      setCaptureEnabled(db, 'global', true, { schemaRoot: SYNC_JOURNAL });
+      setSyncFlag(db, 'sync.seal', true, { schemaRoot: SYNC_JOURNAL });
+      await enableSyncPush(vopts(m, { scope: 'global' }));
+    });
+  }
+
+  async function automatic(m: Machine, now: Date) {
+    const { autoCloudSync } = await import('../auto-sync.js');
+    const streams: string[] = [];
+    const outcome = await on(m, () =>
+      autoCloudSync(m.root, 'command', {
+        env: {},
+        now,
+        admit: async () => ({ release: async () => {} }),
+        sync: async (_root: string, scope?: CloudVaultScope) => {
+          const result = await cloudSync(vopts(m, { scope }));
+          streams.push(...result.streams.map((s) => `${s.scope}:${s.status}`));
+          return result;
+        },
+      }),
+    );
+    return { outcome, streams };
+  }
+
+  it('T15945 records a project replica mismatch even when the global stream succeeds', async () => {
+    const { readAutoSyncState, AUTO_SYNC_INTERVAL_MS } = await import('../auto-sync.js');
+    const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+    const { m } = await journalMachine();
+    await enableAutoSync(m);
+    const start = new Date();
+    expect((await automatic(m, start)).outcome).toBe('synced');
+    const good = readAutoSyncState(m.home, STREAM).lastOkAt;
+    expect(good).toBeDefined();
+    fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_A, DEVICE_A);
+    link({ ...m, replicaId: REPLICA_A });
+    const next = new Date(start.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const result = await automatic(m, next);
+    expect(result.streams).toEqual(['project:failed', 'global:synced']);
+    expect(result.outcome).toBe('failed');
+    expect(readAutoSyncState(m.home, STREAM)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: good,
+      lastError: {
+        streamId: STREAM,
+        code: 'E_NEXUS_SYNC_REFUSED',
+        message: expect.stringContaining(m.replicaId),
+      },
+    });
+    expect(readAutoSyncState(m.home)).toMatchObject({
+      lastAttemptAt: next.toISOString(),
+      lastOkAt: expect.any(String),
+      lastError: null,
+    });
+    const warnings = async (project: Machine) =>
+      on(project, async () =>
+        (await getNexusCloudStatus(vopts(project))).warnings.filter(
+          (w) => w.code === 'W_AUTO_SYNC_FAILED',
+        ),
+      );
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    expect((await automatic(m, next)).outcome).toBe('throttled');
+    const { m: other } = await journalMachine(m);
+    expect(await warnings(other)).toEqual([]);
+    await on(other, () => enableSyncPush(vopts(other)));
+    expect(await automatic(other, next)).toEqual({
+      outcome: 'synced',
+      streams: ['project:synced'],
+    });
+    expect((await warnings(m))[0]?.message).toContain(STREAM);
+    await on(m, async () => {
+      const db = await storeOf(path.join(m.root, '.cleo', 'cleo.db'));
+      setSyncFlag(db, 'sync.push', false);
+      setSyncFlag(db, 'sync.pull', false);
+    });
+    expect(await warnings(m)).toEqual([]);
+    expect(await automatic(m, new Date(next.getTime() + AUTO_SYNC_INTERVAL_MS))).toEqual({
+      outcome: 'synced',
+      streams: ['global:synced'],
+    });
+  });
+
+  it('T15945 skips a disconnected host before sync but keeps ambiguous failures visible', async () => {
+    const { AUTO_SYNC_INTERVAL_MS, readAutoSyncState } = await import('../auto-sync.js');
+    const { getNexusCloudStatus, NexusCloudOfflineError } = await import(
+      '../nexus-cloud-status.js'
+    );
+    const { m } = await journalMachine();
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    const start = Date.now();
+    const at = (slot: number) => new Date(start + slot * AUTO_SYNC_INTERVAL_MS);
+    const run = (slot: number) => automatic(m, at(slot));
+    expect(await run(0)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    const before = readAutoSyncState(m.home, STREAM);
+    expect(before.lastOkAt).toBeDefined();
+    const route = (code: string) => Object.assign(new Error('connect'), { code });
+    const network = (code: string) => new TypeError('fetch failed', { cause: route(code) });
+    const transport = vi.spyOn(fake, 'fetch').mockRejectedValue(network('ENETUNREACH'));
+    expect(await run(1)).toEqual({ outcome: 'skipped', streams: [] });
+    expect(transport).toHaveBeenCalled();
+    // The skipped run used its slot; nothing else about the stream changed.
+    expect(readAutoSyncState(m.home, STREAM)).toEqual({
+      ...before,
+      lastAttemptAt: at(1).toISOString(),
+    });
+    expect(readAutoSyncState(m.home)).toEqual({});
+    const status = await failure(on(m, () => getNexusCloudStatus(vopts(m))));
+    if (!(status instanceof NexusCloudOfflineError)) throw status;
+    expect(status.publicDetails.warnings.some((w) => w.code === 'W_AUTO_SYNC_FAILED')).toBe(false);
+
+    // Node may surface the first address's code even when another refused the connection.
+    const mixed = new AggregateError([route('ENETUNREACH'), route('ECONNREFUSED')]);
+    const cause = Object.assign(mixed, { code: 'ENETUNREACH' });
+    transport.mockRejectedValue(new TypeError('fetch failed', { cause }));
+    expect(await run(2)).toEqual({ outcome: 'failed', streams: [] });
+    expect(readAutoSyncState(m.home, STREAM).lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+
+    // A final unreachable retry cannot disprove an earlier timeout or server response.
+    transport.mockRejectedValue(network('ENETUNREACH'));
+    transport.mockRejectedValueOnce(network('ETIMEDOUT'));
+    expect((await run(3)).outcome).toBe('failed');
+    transport.mockResolvedValueOnce(json(503, { success: false }));
+    expect((await run(4)).outcome).toBe('failed');
+    transport.mockRejectedValue(network('CERT_HAS_EXPIRED'));
+    expect((await run(5)).outcome).toBe('failed');
+    const failed = readAutoSyncState(m.home, STREAM);
+    expect(failed.lastError?.code).toBe('E_NEXUS_UNREACHABLE');
+    expect(failed.lastOkAt).toBe(before.lastOkAt);
+    // Without a network the name lookup usually fails before any connection.
+    for (const [i, code] of ['ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN'].entries()) {
+      transport.mockRejectedValue(network(code));
+      expect((await run(6 + i)).outcome, code).toBe('skipped');
+      expect(readAutoSyncState(m.home, STREAM)).toEqual({
+        ...failed,
+        lastAttemptAt: at(6 + i).toISOString(),
+      });
+    }
+  });
+
+  it('T15950 pushes both linked projects on one home within one interval despite repeated commands in A', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const { m: b, dbPath: bDb } = await journalMachine(a);
+    await enableAutoSync(a);
+    await on(b, () => enableSyncPush(vopts(b)));
+    for (const [m, dbPath] of [
+      [a, aDb],
+      [b, bDb],
+    ] as const) {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec(
+          "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('C1', 'title C1', 'task', 'pending', 'medium', 'uid-C1', 'fp-C1')",
+        );
+      });
+    }
+    const now = new Date();
+    expect
+      .soft(await automatic(a, now))
+      .toEqual({ outcome: 'synced', streams: ['project:synced', 'global:synced'] });
+    expect((await automatic(a, now)).outcome).toBe('throttled');
+    // Even an admitted worker can find the manual sync lock held. Retry B
+    // immediately after it is released, without revisiting the global store.
+    const release = await acquireLock(path.join(a.home, 'cloud-sync.lock'), { retries: 0 });
+    try {
+      expect.soft((await automatic(b, now)).outcome).toBe('busy');
+    } finally {
+      await release();
+    }
+    expect(await automatic(b, now)).toEqual({ outcome: 'synced', streams: ['project:synced'] });
+    for (const id of [STREAM, `project:${OTHER_PROJECT}`])
+      expect(fake.stream(id).segments).toHaveLength(1);
+  });
 
   /**
    * Device B with A's journal checkpoint restored, attached under its own bound
@@ -6690,6 +7102,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     }
   });
 
+  it('C-1: a synced stream with held changes or open conflicts carries a warning, also when an earlier sync left them (T16336)', async () => {
+    const { m, dbPath } = await journalMachine();
+    await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    const sync = () =>
+      on(m, () => cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })));
+    const unsettled = (r: { warnings: { code: string; message: string }[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_SYNC_UNSETTLED').map((w) => w.message);
+    const clean = await sync();
+    expect(clean.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    expect(unsettled(clean)).toEqual([]);
+    await on(m, async () => {
+      (await storeOf(dbPath))
+        .prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, resolution, op_hlc, origin, created_at)
+             VALUES (?, 1, 0, 0, 'divergent', 'tasks_tasks', 'uid-C1', '["title"]', 'local', 'h', 'r', '2026-12-28T00:00:00.000Z')`,
+        )
+        .run(STREAM);
+    });
+    const left = await sync();
+    expect(left.streams[0]).toMatchObject({ status: 'synced', conflicts: 0, openConflicts: 1 });
+    expect(unsettled(left)).toEqual([expect.stringContaining('1 open conflict(s)')]);
+    const stream = { ...left.streams[0]!, held: 2, openConflicts: 0 };
+    expect(unsettledWarnings([stream])[0]?.message).toContain('2 received transaction(s)');
+    expect(unsettledWarnings([{ ...stream, status: 'refused' }])).toEqual([]);
+  });
+
   it('C-1: a sync while another holds the machine sync lock is refused busy, and runs once it is free (T15192)', async () => {
     const { m } = await journalMachine();
     await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
@@ -6977,6 +7415,298 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return { a, aDb, genesis, b, bDb };
     }
 
+    it('T16694: link --rebind sends what waits behind a packed private row, without that row, and both computers go on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const write = (m: Machine, file: string, statement: string) =>
+        on(m, async () => (await storeOf(file)).exec(statement));
+      const trySync = async (m: Machine) => {
+        const r = await on(m, () =>
+          cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
+        );
+        return { ...r.streams[0], warnings: r.warnings };
+      };
+      // As v2026.12.30 left it: a save packed beside an edit, and not sent.
+      await write(a, aDb, insertTask('T20', 'packed beside the save'));
+      await write(a, aDb, insertTask('T21', 'stands for a save'));
+      fake.beforeSegment = {
+        deviceId: a.deviceId,
+        run: async () => {
+          throw new ApiFail(403, 'E_FORBIDDEN');
+        },
+      };
+      expect((await trySync(a)).status).toBe('failed');
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        const changed = db
+          .prepare(
+            `UPDATE _sync_op SET tbl = 'tasks_saved_records', uid = 'save-1',
+               body = json_set(body, '$.t', 'tasks_saved_records', '$.u', 'save-1', '$.a.title', 'PRIVATE')
+              WHERE uid = 'uid-T21'`,
+          )
+          .run();
+        expect(Number(changed.changes)).toBe(1);
+      });
+      await write(b, bDb, insertTask('T22', 'from B meanwhile'));
+      await sync(b);
+      const s = fake.stream(STREAM);
+      const before = s.segments.length;
+      const stopped = await trySync(a);
+      expect(stopped.status).toBe('refused');
+      expect(stopped.refused).toContain(`cleo project link --rebind --api-url ${API}`);
+      expect(stopped.refused).toContain(`cleo cloud sync --api-url ${API}`);
+      expect(s.segments).toHaveLength(before);
+      // Receiving goes on.
+      expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T22'")).toHaveLength(1);
+
+      const old = a.replicaId;
+      const attached = await on(a, () =>
+        attachProjectReplica({
+          apiUrl: API,
+          bearer: a.token,
+          deviceId: a.deviceId,
+          projectId: REMOTE_PROJECT,
+          projectRoot: a.root,
+          cliVersion: '2026.12.34',
+          rebind: true,
+          fetch: fake.fetch,
+        }),
+      );
+      expect(attached.replica.reboundFrom).toBe(old);
+      a.replicaId = attached.replica.replicaId;
+      link(a);
+      const again = await trySync(a);
+      expect(again.refused ?? null).toBeNull();
+      expect(again.status).toBe('synced');
+      expect(again.warnings.find((w) => w.code === 'W_SYNC_KEPT_HERE')?.message).toContain(
+        'tasks_saved_records 1',
+      );
+      const sent = s.segments.slice(before);
+      expect(sent.map((x) => x.replicaId)).not.toContain(old);
+      expect(sent.flatMap((x) => Object.keys(x.deltas))).not.toContain('tasks_saved_records');
+
+      await sync(b);
+      expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T20'")).toEqual([
+        { title: 'packed beside the save' },
+      ]);
+      await write(b, bDb, insertTask('T23', 'from B after'));
+      await sync(b);
+      await sync(a);
+      expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T23'")).toHaveLength(1);
+      expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
+    }, 120_000);
+
+    /** SQL that change capture does not see: a write outside the journal. */
+    const uncaptured = (db: DatabaseSync, statement: string) => {
+      db.exec("INSERT INTO cleo_trigger_suspend (scope) VALUES ('capture')");
+      db.exec(statement);
+      db.exec("DELETE FROM cleo_trigger_suspend WHERE scope = 'capture'");
+    };
+
+    /** Record that the store refused a task's op of kind `o`; a refused insert leaves no row. */
+    const refuse = (db: DatabaseSync, id: string, o: 'I' | 'U' = 'I') => {
+      const rows = db
+        .prepare("SELECT * FROM _sync_inbox WHERE txn_json LIKE '%uid-' || ? || '%' ORDER BY seq")
+        .all(id) as Array<{ seq: number; txn_idx: number; replica_id: string; txn_json: string }>;
+      for (const at of rows) {
+        const ops = (
+          JSON.parse(at.txn_json) as { ops: Array<{ t: string; u: string; o: string; h: string }> }
+        ).ops;
+        const idx = ops.findIndex(
+          (op) => op.t === 'tasks_tasks' && op.u === `uid-${id}` && op.o === o,
+        );
+        if (idx < 0) continue;
+        if (o === 'I') {
+          uncaptured(db, `DELETE FROM tasks_tasks WHERE uid = 'uid-${id}'`);
+          db.exec(`DELETE FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'uid-${id}'`);
+        }
+        db.prepare(
+          `INSERT INTO _sync_conflict (stream, seq, txn_idx, op_idx, kind, tbl, uid, columns_json, rule, resolution, op_hlc, origin, created_at)
+           VALUES (?, ?, ?, ?, 'guard', 'tasks_tasks', ?, '["id"]', 'NOT NULL constraint failed', 'op-voided', ?, ?, ?)`,
+        ).run(STREAM, at.seq, at.txn_idx, idx, `uid-${id}`, ops[idx]?.h ?? '', at.replica_id, NOW);
+        return { replicaId: at.replica_id, seq: at.seq };
+      }
+      throw new Error(`fixture: no ${o} of ${id} in the inbox`);
+    };
+
+    /** Mark a task's conflict as seen, without a retry. */
+    const acknowledge = (db: DatabaseSync, id: string) =>
+      db.prepare('UPDATE _sync_conflict SET resolved_at = ? WHERE uid = ?').run(NOW, `uid-${id}`);
+
+    /** One journaling device, and what a retry story does with it. */
+    async function retryDevice() {
+      const { a, aDb } = await journalDevices(false);
+      const inStore = <T>(fn: (db: DatabaseSync) => T) => on(a, async () => fn(await storeOf(aDb)));
+      return {
+        a,
+        s: fake.stream(STREAM),
+        inStore,
+        /** Write, send it, and read it back as staged by the own pull. */
+        write: async (statement: string) => {
+          await inStore((db) => db.exec(statement));
+          await sync(a);
+          await sync(a);
+        },
+        push: () => on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true }))),
+        retry: () =>
+          inStore((db) =>
+            retryRefusedInserts(db, {
+              scope: 'project',
+              replica: a.replicaId,
+              nowIso: new Date().toISOString(),
+              dryRun: false,
+            }).items.map((i) => [i.uid, i.outcome]),
+          ),
+      };
+    }
+    const lastOf = (s: { checkpoints: Checkpoint[] }) => s.checkpoints.at(-1)?.manifest;
+
+    it('T16727: a snapshot after a retry names the restored row revived; verify matches and a new device has it', async () => {
+      const { a, s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'refused once'));
+      await inStore((db) => refuse(db, 'T3'));
+      expect((await push()).status).toBe('pushed');
+      const voided = lastOf(s)?.voided ?? [];
+      expect(voided.map((v) => v.deltas)).toEqual([{ tasks_tasks: { created: 1, deleted: 0 } }]);
+
+      expect(await retry()).toEqual([['uid-T3', 'restored']]);
+      expect((await push()).status).toBe('pushed');
+      expect(lastOf(s)).toMatchObject({ voided: [], revived: voided });
+      expect(s.voided).toEqual([]);
+      expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+      const { b } = await restoredJoiner();
+      expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T3'")).toEqual([
+        { title: 'refused once' },
+      ]);
+    });
+
+    it('T16727: a second retry in the same table is named, after the first restored row was deleted', async () => {
+      const { a, s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'first'));
+      await inStore((db) => refuse(db, 'T3'));
+      await push();
+      await retry();
+      expect((await push()).status).toBe('pushed');
+      await write("DELETE FROM tasks_tasks WHERE id = 'T3'");
+      await write(insertTask('T4', 'second'));
+      await inStore((db) => refuse(db, 'T4'));
+      await push();
+      const voided = lastOf(s)?.voided ?? [];
+      expect(voided).toHaveLength(1);
+      expect(await retry()).toEqual([['uid-T4', 'restored']]);
+      expect((await push()).status).toBe('pushed');
+      expect(lastOf(s)).toMatchObject({ voided: [], revived: voided });
+      expect((await on(a, () => verifyNexusVault(vopts(a)))).verdict).toBe('match');
+    });
+
+    it('T16727: of two refused inserts, the one a retry restored is named', async () => {
+      const { s, inStore, write, push, retry } = await retryDevice();
+      await write(insertTask('T3', 'acknowledged'));
+      await write(insertTask('T4', 'restored'));
+      const refs = await inStore((db) => ['T3', 'T4'].map((id) => refuse(db, id)));
+      await push();
+      expect(lastOf(s)?.voided).toHaveLength(2);
+      await inStore((db) => acknowledge(db, 'T3'));
+      expect(await retry()).toEqual([['uid-T4', 'restored']]);
+      expect((await push()).status).toBe('pushed');
+      const seqOf = (r: { replicaId: string; replicaSeq: number }) =>
+        s.segments.find((x) => x.replicaId === r.replicaId && x.replicaSeq === r.replicaSeq)?.seq;
+      expect((lastOf(s)?.revived ?? []).map((r) => seqOf(r.ref))).toEqual([refs[1]?.seq]);
+    });
+
+    it('T16727: an acknowledged refused update explains no row that was written outside the journal', async () => {
+      const { s, inStore, write, push } = await retryDevice();
+      await write(insertTask('T3', 'still refused'));
+      await inStore((db) => refuse(db, 'T3'));
+      await push();
+      await write(insertTask('T4', 'always here'));
+      await write("UPDATE tasks_tasks SET title = 'changed' WHERE id = 'T4'");
+      await push();
+      await inStore((db) => {
+        refuse(db, 'T4', 'U');
+        acknowledge(db, 'T4');
+        uncaptured(db, insertTask('T5', 'outside the journal'));
+      });
+      const before = s.checkpoints.length;
+      const refused = await failure(push());
+      expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refused.message).toContain('do not reconcile');
+      expect(s.checkpoints).toHaveLength(before);
+    });
+
+    it('T16727: the snapshot of another computer that names one refused insert is no word about a second one', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      for (const id of ['T5', 'T6']) {
+        await on(b, async () => (await storeOf(bDb)).exec(insertTask(id, 'from B')));
+        await sync(b);
+      }
+      await sync(b);
+      await sync(a);
+      await on(b, async () => refuse(await storeOf(bDb), 'T5'));
+      const push = (m: Machine) => on(m, () => pushNexusVault(vopts(m, { allowUnreleased: true })));
+      expect((await push(b)).status).toBe('pushed');
+      const s = fake.stream(STREAM);
+      expect(lastOf(s)?.voided).toHaveLength(1);
+
+      await on(a, async () => {
+        const db = await storeOf(aDb);
+        refuse(db, 'T5');
+        refuse(db, 'T6');
+        acknowledge(db, 'T5');
+        const { items } = retryRefusedInserts(db, {
+          scope: 'project',
+          replica: a.replicaId,
+          nowIso: new Date().toISOString(),
+          dryRun: false,
+        });
+        expect(items).toMatchObject([{ uid: 'uid-T6', outcome: 'restored' }]);
+        uncaptured(db, insertTask('T7', 'outside the journal'));
+      });
+      await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+      const refused = await failure(push(a));
+      expect(refused.message).toContain('do not reconcile');
+    });
+
+    it('T16346: what a pull applied is no local change: verify says behind, not diverged, when the cloud moves on', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const waiting = await on(b, async () =>
+        (await storeOf(bDb))
+          .prepare(
+            "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live' AND kind = 'apply'",
+          )
+          .get(),
+      );
+      expect(Number(waiting?.['n'])).toBeGreaterThan(0);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('match');
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T4', 'from A')));
+      await sync(a);
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('behind');
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      expect((await on(b, () => verifyNexusVault(vopts(b)))).verdict).toBe('diverged');
+    });
+
+    it('T16694: a journal snapshot without the goals of the newest one, from another computer, names them', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      await sync(b);
+      const push = (m: Machine) => pushNexusVault(vopts(m, { allowUnreleased: true }));
+      const goal = path.join(path.dirname(aDb), 'goals', 'g1', 'ledger.jsonl');
+      fs.mkdirSync(path.dirname(goal), { recursive: true });
+      fs.writeFileSync(goal, 'goal of a');
+      expect((await on(a, () => asRelease30(() => push(a), false))).status).toBe('pushed');
+      expect((await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })))).status).toBe(
+        'restored',
+      );
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T10', 'from B')));
+      fake.refuseDrops = true;
+      expect((await on(b, () => push(b))).status).toBe('pushed');
+      expect(fake.meantDrops).toEqual([['zz_vault_files']]);
+    });
+
     it('T13867: a store that reads snapshots only is behind once the journal moves past the head: pull refuses, verify says behind, never up-to-date or match', async () => {
       fake.streamReaderRequired = true;
       const { a, aDb } = await journalDevices(false);
@@ -7021,6 +7751,46 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       });
       expect(old.status).toBe(409);
       expect(JSON.stringify(await old.json())).toContain('E_STREAM_VERSION');
+    });
+
+    it('T16333: a store whose sync was turned off on purpose is told so by verify, sync and pull, never to turn it on', async () => {
+      const { a, aDb } = await journalDevices(false);
+      const { b, bDb } = await restoredJoiner();
+      vi.stubEnv('CLEO_AGENT_ID', 'agent-b');
+      await on(b, async () => {
+        const { disableSyncStore } = await import('../nexus-sync-switch.js');
+        const opts = { scope: 'project', projectRoot: b.root } as const;
+        await disableSyncStore({ ...opts, reason: 'backlog under repair' });
+        // A repeat without a reason keeps the record.
+        const again = await disableSyncStore(opts);
+        expect(again.disabled).toMatchObject({ by: 'agent-b', reason: 'backlog under repair' });
+        (await storeOf(bDb))
+          .prepare(
+            `INSERT INTO _sync_inbox (stream, seq, txn_idx, replica_id, replica_seq, device_id, schema_version, txn_json, hlc, status, staged_at)
+             VALUES (?, 1, 0, 'r', 1, 'd', 1, '{}', 'h', 'staged', 'x')`,
+          )
+          .run(STREAM);
+      });
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T3', 'from A')));
+      await sync(a);
+      const verified = await on(b, () => verifyNexusVault(vopts(b)));
+      expect(verified.verdict).toBe('behind');
+      expect(verified.syncDisabled).toMatchObject({
+        by: 'agent-b',
+        reason: 'backlog under repair',
+      });
+      const pulled = await failure(on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' }))));
+      expect(pulled.code).toBe('E_NEXUS_VAULT_BEHIND');
+      const synced = await failure(
+        on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true }))),
+      );
+      expect(synced.code).toBe('E_SYNC_DISABLED');
+      for (const advice of [verified.remedy, pulled.fix, synced.fix]) {
+        expect(advice).toContain('turned off on purpose by agent-b');
+        expect(advice).toContain('a dry run without --apply');
+        expect(advice).toContain('1 received change(s) wait');
+        expect(advice).not.toContain('sync enable');
+      }
     });
 
     it('T13867: on a journal head, a table only snapshots carry is listed but does not decide the verdict', async () => {
@@ -7417,20 +8187,21 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
 
     it('T13808: a parent of an older vault format counted local rows; the next checkpoint names them pruned and the row rule holds', () => {
-      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [] };
+      const tallies = { rows: { t: 5, u: 3 }, pending: [], voided: [], applied: [], pruned: {} };
       // The store holds 3 synced rows of t and 2 local ones the old format counted; u has none.
       const moved = formatTransitionPruned(2, tallies, { t: 3, u: 3 }, { t: 2 });
       expect(moved.pruned).toEqual({ t: 2 });
       expect(moved.tallies.rows).toEqual({ t: 3, u: 3 });
       // In the current format the parent already left them out: nothing is pruned.
       expect(formatTransitionPruned(3, tallies, { t: 3, u: 3 }, { t: 2 }).pruned).toEqual({});
+      expect(formatTransitionPruned(4, tallies, { t: 3, u: 3 }, { t: 2 }).pruned).toEqual({});
       // Capped by the local rows the parent held: a shortfall they do not explain stays for the settle.
       expect(formatTransitionPruned(2, tallies, { t: 1, u: 3 }, { t: 2 }).pruned).toEqual({ t: 2 });
       // T13816 probe: the parent held 98 synced + 2 local; now 95 synced + 5 local. Only the 2 the
       // parent counted are pruned, leaving 3 rows short for the settle to refuse.
       const probe = formatTransitionPruned(
         2,
-        { rows: { t: 100 }, pending: [], voided: [], applied: [] },
+        { rows: { t: 100 }, pending: [], voided: [], applied: [], pruned: {} },
         { t: 95 },
         { t: 2 },
       );
@@ -7773,6 +8544,91 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(await on(c, async () => reconcileDue(await storeOf(cDb)))).toBeNull();
   });
 
+  it('rows a restored store lost to damage come back at the next sync, and no snapshot is written without them (T16720)', async () => {
+    const { m: a } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    expect((await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })))).status).toBe(
+      'joined',
+    );
+    const rows = () =>
+      on(b, async () =>
+        (await storeOf(bDb)).prepare('SELECT * FROM tasks_tasks ORDER BY id').all(),
+      );
+    const want = await rows();
+    const lose = (id: string, more = ''): Promise<void> =>
+      on(b, async () => {
+        const db = await storeOf(bDb);
+        dropCaptureTriggers(db);
+        db.exec(`DELETE FROM tasks_tasks WHERE id = '${id}'; ${more}`);
+        installCaptureTriggers(db, 'project');
+        markSuspect(db, 'project', ['tasks_tasks']);
+      });
+    await lose('T1');
+    const segments = fake.stream(STREAM).segments.length;
+    const report = await on(b, () =>
+      cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+    );
+    expect(report.streams[0]?.status, report.streams[0]?.refused ?? '').toBe('synced');
+    expect(report.warnings.map((w) => w.code)).toContain('W_SYNC_ROWS_RESTORED');
+    expect(await rows()).toEqual(want);
+    expect(await on(b, async () => missingRows(await storeOf(bDb), 'project'))).toEqual([]);
+
+    // A field of the row is newer here than on the stream: nothing holds that value any more.
+    const later = encodeHlc({ phys: Date.now() + 1000, ctr: 0, replica: b.replicaId });
+    await lose(
+      'T2',
+      `UPDATE _sync_row_meta SET hlc = '${later}', fhlc = NULL WHERE uid = 'uid-T2'`,
+    );
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toMatch(/tasks_tasks\/uid-T2: 1 row\(s\) are missing here/);
+    expect(fake.stream(STREAM).segments).toHaveLength(segments);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(1);
+  });
+
+  it('every sync names the rows that wait to fit, and no snapshot is written without them (T16721)', async () => {
+    const { m: a } = await journalMachine();
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    expect((await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })))).status).toBe(
+      'joined',
+    );
+    await on(b, async () => {
+      const at = { stream: STREAM, scope: 'project' as const, nowIso: new Date().toISOString() };
+      const hlc = encodeHlc({ phys: Date.now(), ctr: 0, replica: a.replicaId });
+      stageLeftOut(
+        await storeOf(bDb),
+        at,
+        Array.from({ length: 7 }, (_, i) => ({
+          op: {
+            t: 'tasks_tasks',
+            u: `uid-W${i}`,
+            o: 'I' as const,
+            h: hlc,
+            a: { parent_id: 'uid-none' },
+          },
+          origin: a.replicaId,
+          deviceId: DEVICE_A,
+          reason: 'not placed yet',
+        })),
+      );
+    });
+    for (let run = 0; run < 2; run++) {
+      const report = await on(b, () =>
+        cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })),
+      );
+      const named = report.warnings.filter((w) => w.code === 'W_SYNC_MERGE_UNRESOLVED');
+      expect(named).toHaveLength(1);
+      expect(named[0]?.message).toMatch(
+        /^7 row\(s\).*uid-W0: reference parent_id.*and 2 more.*cleo cloud status/,
+      );
+    }
+    const refused = await failure(on(b, () => pushNexusVault(vopts(b))));
+    expect(refused.code).toBe('E_NEXUS_SYNC_REFUSED');
+    expect(refused.message).toContain('uid-W0');
+  });
+
   it('a joined store with push off syncs pull-only: synced, the push leg skipped (T13312)', async () => {
     const { m: a, dbPath: aDb } = await journalMachine();
     await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
@@ -7794,6 +8650,36 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         (await storeOf(bDb)).prepare("SELECT title FROM tasks_tasks WHERE id = 'T1'").get(),
       ),
     ).toEqual({ title: 'from A' });
+  });
+
+  it('a freshly restored device pulls an edited criterion and one added with its old text: all applied, same ids (T16294)', async () => {
+    const { m: a, dbPath: aDb } = await journalMachine();
+    const criterion = (uid: string, ordinal: number, text: string): string =>
+      `INSERT INTO tasks_task_acceptance_criteria (id, task_id, ordinal, text, kind, source_key, uid, birth_fp, created_at)
+         VALUES ('${buildAcRowId('T1', text)}', 'T1', ${ordinal}, '${text}', 'text', 'text:${ordinal}:${text}', '${uid}', 'fp-${uid}', '2026-12-28T00:00:00.000Z');`;
+    const onA = (sql: string) => on(a, async () => (await storeOf(aDb)).exec(sql));
+    await onA(criterion('one', 1, 'old'));
+    await on(a, () => enableSyncPush(vopts(a, { allowUnreleased: true })));
+    const { b, bDb } = await restoredJoiner();
+    // The edit as the store writes it: the row leaves and returns with a new id.
+    await onA(
+      `BEGIN; DELETE FROM tasks_task_acceptance_criteria WHERE uid = 'one'; ${criterion('one', 1, 'new')} COMMIT;`,
+    );
+    await onA(criterion('two', 2, 'old'));
+    await on(a, () => pushSyncStream(vopts(a, { allowUnreleased: true })));
+    await on(b, () => enableSyncPush(vopts(b, { allowUnreleased: true })));
+    const r = await on(b, () => cloudSync(vopts(b, { scope: 'project', allowUnreleased: true })));
+    expect(r.streams[0]).toMatchObject({ status: 'synced', held: 0, openConflicts: 0 });
+    const rows = (dbPath: string) => async () =>
+      (await storeOf(dbPath))
+        .prepare('SELECT uid, id, text FROM tasks_task_acceptance_criteria ORDER BY uid')
+        .all();
+    const want = [
+      { uid: 'one', id: buildAcRowId('T1', 'new'), text: 'new' },
+      { uid: 'two', id: buildAcRowId('T1', 'old'), text: 'old' },
+    ];
+    expect(await on(a, rows(aDb))).toEqual(want);
+    expect(await on(b, rows(bDb))).toEqual(want);
   });
 
   it('a join is refused, never folded, when the store changed since its restore (T13312)', async () => {
@@ -9398,7 +10284,6 @@ describe('history of a signed-out device (T16325)', () => {
       redelivered: 0,
       after,
       head: 2,
-      rebind: null,
       apply: {
         applied: 1,
         conflict: 0,

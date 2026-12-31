@@ -17,10 +17,16 @@ import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
 } from '../../store/dual-scope-db.js';
-import { setCaptureEnabled } from '../../store/sync/capture.js';
+import {
+  dropCaptureTriggers,
+  installCaptureTriggers,
+  setCaptureEnabled,
+} from '../../store/sync/capture.js';
+import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { genesisPreconditions } from '../../store/sync/genesis.js';
-import { activeReplica } from '../../store/sync/replica.js';
+import { activeReplica, rebindReplica } from '../../store/sync/replica.js';
+import { markSuspect } from '../../store/sync/structural.js';
 import { runSyncRepair } from '../sync-repair.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../migrations/sync-journal');
@@ -80,6 +86,10 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     db.prepare("INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, 'x', 'x')").run(SUSPECT);
 
     const plan = await runSyncRepair(undefined, { scope: 'global' });
+    expect(plan.syncDisabled).toBeNull();
+    markSyncDisabled(db, { by: 'agent-a', reason: 'large backlog' });
+    const off = await runSyncRepair(undefined, { scope: 'global' });
+    expect(off.syncDisabled).toMatchObject({ by: 'agent-a', reason: 'large backlog' });
     expect(plan.dbPath).toBe(join(home, 'cleo.db'));
     expect(plan.report.tables.map((t) => t.table)).toEqual(['nexus_audit_log']);
     expect(suspectKeys(db)).toEqual([SUSPECT]);
@@ -90,5 +100,53 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     expect(suspectKeys(db)).toEqual([]);
     const refused = genesisPreconditions(db, { scope: 'global', env: {}, allowUnreleased: true });
     expect(refused ?? '').not.toMatch(/suspect/);
+  });
+
+  it('brings lost rows back from the journal and never records a deletion (T16720)', async () => {
+    const db = await globalStore();
+    const ids = () =>
+      db.prepare("SELECT id FROM nexus_audit_log WHERE id LIKE 'lost-%' ORDER BY id").all();
+    db.exec(`INSERT INTO nexus_audit_log (id, timestamp, action) VALUES
+      ('lost-1', '2026-12-01T00:00:00.000Z', 'proof'), ('lost-2', '2026-12-01T00:00:00.000Z', 'proof')`);
+    const all = ids();
+    const run = (o: { repair?: boolean } = {}) =>
+      runSyncRepair(undefined, { scope: 'global', repair: true, ...o });
+    markSuspect(db, 'global', ['nexus_audit_log']);
+    expect((await run()).suspect).toEqual([]);
+    const lose = (): void => {
+      dropCaptureTriggers(db);
+      db.exec("DELETE FROM nexus_audit_log WHERE id LIKE 'lost-%'");
+      installCaptureTriggers(db, 'global');
+      markSuspect(db, 'global', ['nexus_audit_log']);
+    };
+    const deletes = () => db.prepare("SELECT count(*) AS n FROM _sync_op WHERE o = 'D'").get()?.n;
+
+    lose();
+    expect((await run({ repair: false })).report.tables[0]?.counts.missing).toBe(2);
+    const back = await run();
+    expect(back.restored.map((t) => [t.table, t.uids.length])).toEqual([['nexus_audit_log', 2]]);
+    expect(back.report.tables[0]).toMatchObject({ counts: { missing: 0 }, cleared: true });
+    expect([ids(), suspectKeys(db), deletes()]).toEqual([all, [], 0]);
+
+    // Not even when nothing can bring them back.
+    lose();
+    db.exec('DELETE FROM _sync_op');
+    const left = await run();
+    expect(left.restored).toEqual([]);
+    expect(left.report.tables[0]).toMatchObject({ counts: { missing: 2 }, cleared: false });
+    expect(left.report.tables[0]?.reason).toMatch(/doctor sync-journal --repair --scope global/);
+    expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [SUSPECT], 0]);
+  });
+
+  it('names the replicas an older CLEO replaced because the undo was full (T16418)', async () => {
+    const db = await globalStore();
+    const rebind = (reason: 'undo-budget' | 'device-reenrolled') =>
+      rebindReplica(db, { dbPath: join(home, 'cleo.db'), scope: 'global', mode: 'live' }, reason);
+    const old = rebind('undo-budget');
+    rebind('device-reenrolled');
+    const { undoBudgetRebinds } = await runSyncRepair(undefined, { scope: 'global' });
+    expect(undoBudgetRebinds).toEqual([
+      { from: old.previousReplicaId, to: old.replicaId, at: expect.any(String) },
+    ]);
   });
 });

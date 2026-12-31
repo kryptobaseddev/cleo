@@ -865,6 +865,26 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
+    operation: 'plans',
+    description:
+      'tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Task id, slug or plain words; every open plan without it',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
     operation: 'completion.list',
     description: 'tasks.completion.list (query) — list typed completion criteria results',
     tier: 1,
@@ -1402,7 +1422,8 @@ export const OPERATIONS: OperationDef[] = [
         name: 'query',
         type: 'string',
         required: false,
-        description: 'Match against the session name',
+        description:
+          'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
       },
       { name: 'limit', type: 'number', required: false, description: 'Maximum sessions to return' },
     ] satisfies ParamDef[],
@@ -2712,7 +2733,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'session',
+        type: 'string',
+        required: false,
+        description: 'Session to read the context window of (default: the current one)',
+      },
+    ],
   },
   {
     // T549 Wave 5-A: JIT task context pull — bundles task + brain memories + handoff
@@ -2912,7 +2940,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -2956,7 +2991,14 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: true,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the skill, or its folder at the command line',
+      },
+    ],
   },
   {
     gateway: 'query',
@@ -4930,11 +4972,11 @@ export const OPERATIONS: OperationDef[] = [
     tier: 1,
     idempotent: false,
     sessionRequired: false,
-    requiredParams: ['id', 'text'],
+    requiredParams: ['id', 'text', 'reason'],
     params: [
       { name: 'id', type: 'string', required: true, description: 'Current directive id' },
       { name: 'text', type: 'string', required: true, description: 'The whole new instruction' },
-      { name: 'reason', type: 'string', required: false, description: 'Why it changed' },
+      { name: 'reason', type: 'string', required: true, description: 'Why it changed' },
     ] satisfies ParamDef[],
     mcpExposed: true,
   },
@@ -5092,6 +5134,13 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string',
         required: false,
         description: 'Verified AgentMBX mailbox for worker reports',
+      },
+      {
+        name: 'role',
+        type: 'string',
+        required: false,
+        description:
+          'T16374: start a persistent agent under this role name instead of a worker named after the task; leads and orchestrators only',
       },
       {
         name: 'baseRef',
@@ -6696,7 +6745,89 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'action',
+        type: 'string',
+        required: false,
+        description:
+          'Omit to create a backup; restore, keep and release take backupId, restore.file takes file',
+        enum: ['restore', 'restore.file', 'keep', 'release'],
+      },
+      {
+        name: 'type',
+        type: 'string',
+        required: false,
+        description: 'Kind of the new backup, a plain name (default: snapshot)',
+      },
+      {
+        name: 'note',
+        type: 'string',
+        required: false,
+        description: 'Note to keep with the new backup',
+      },
+      {
+        name: 'keep',
+        type: 'string',
+        required: false,
+        description: 'Keep the new backup from every rotation, and why',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'keep, release: why',
+      },
+      {
+        name: 'backupId',
+        type: 'string',
+        required: false,
+        description: 'ID of the backup to restore, keep or release',
+      },
+      {
+        name: 'scope',
+        type: 'string',
+        required: false,
+        description: 'Which backup the ID names: of this project (default) or of the global store',
+        enum: ['project', 'global'],
+      },
+      {
+        name: 'force',
+        type: 'boolean',
+        required: false,
+        description: 'Restore over data that is already there',
+      },
+      {
+        name: 'confirmOwnerStore',
+        type: 'boolean',
+        required: false,
+        description: 'Allow a restore from a worktree to replace the store of the owning project',
+      },
+      {
+        name: 'file',
+        type: 'string',
+        required: false,
+        description: 'Backup file to restore (action restore.file)',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean',
+        required: false,
+        description: 'Show what restore.file would do and write nothing',
+      },
+      {
+        name: 'destination',
+        type: 'string',
+        required: false,
+        description: 'Directory for the new backup, outside the rotation',
+      },
+      {
+        name: 'includeGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Also back up the global store',
+      },
+    ],
   },
   // admin.restore and admin.backup.restore removed — merged into admin.backup via action param (T5615)
   {
@@ -6766,7 +6897,27 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name to install the skill under',
+      },
+      {
+        name: 'source',
+        type: 'string',
+        required: false,
+        description:
+          'Where the skill comes from: library:NAME (default), owner/repo, a GitHub or GitLab URL, @author/name, or a local path at the command line',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Install for every project (default) or for this one',
+      },
+    ],
   },
   {
     gateway: 'mutate',
@@ -6777,7 +6928,20 @@ export const OPERATIONS: OperationDef[] = [
     idempotent: false,
     sessionRequired: false,
     requiredParams: [],
-    params: [],
+    params: [
+      {
+        name: 'name',
+        type: 'string',
+        required: false,
+        description: 'Name of the installed skill',
+      },
+      {
+        name: 'isGlobal',
+        type: 'boolean',
+        required: false,
+        description: 'Remove the global install (default) or that of this project',
+      },
+    ],
   },
   // skill.enable/disable removed — aliases for install/uninstall (T5615)
   // skill.configure removed — stub with no real behavior (T5615)
@@ -9457,6 +9621,12 @@ export const OPERATIONS: OperationDef[] = [
         type: 'string' as const,
         required: false,
         description: 'Optional owner scope',
+      },
+      {
+        name: 'project',
+        type: 'string' as const,
+        required: false,
+        description: 'Registered local project name or ID for read-only CLI search',
       },
       { name: 'limit', type: 'number' as const, required: false, description: 'Maximum matches' },
       {
@@ -12622,5 +12792,81 @@ export const OPERATIONS: OperationDef[] = [
           'Minimum age (ms) of an unregistered process before reap eligibility (default: 600000).',
       },
     ] satisfies ParamDef[],
+  },
+  // T16332 — goal domain: read a project's goals. No start, close or approval here.
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'list',
+    description:
+      'goal.list (query) — live project goals or one named goal in any state, independent of a host session.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      { name: 'slug', type: 'string', required: false, description: 'Only this project goal' },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'status',
+    description:
+      'goal.status (query) — the drafted goals, the tasks they serve, and the live goal run (else the newest finished one), without check output.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only goals serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'progress',
+    description:
+      'goal.progress (query) — compact progress of the goal run: tasks served, state of each criterion, the next one open, budget and blocker.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'taskId',
+        type: 'string',
+        required: false,
+        description: 'Only a goal serving this task',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
+  },
+  {
+    gateway: 'query',
+    domain: 'goal',
+    operation: 'draft.show',
+    description:
+      'goal.draft.show (query) — one drafted goal contract with its lock and any issues. Writes nothing.',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['slug'],
+    params: [
+      {
+        name: 'slug',
+        type: 'string',
+        required: true,
+        description: 'Goal slug, as goal.status lists it',
+      },
+    ] satisfies ParamDef[],
+    mcpExposed: true,
   },
 ];

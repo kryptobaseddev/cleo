@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { CloudSyncResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { autoCloudSync } from '../../cloud/auto-sync.js';
 import { generateEd25519, generateX25519 } from '../../cloud/crypto.js';
@@ -69,6 +70,35 @@ const REPO = resolve(import.meta.dirname, '../../../../..');
 
 /** The fork's own allowed roots (vitest.setup.ts), restored after a test isolates further. */
 const SANDBOX_ROOTS = process.env.CLEO_TEST_ALLOWED_DB_ROOTS ?? '';
+
+/** What a sync run of the linked project reports. */
+const SYNCED: CloudSyncResult = {
+  apiUrl: 'https://api.nexus.test',
+  warnings: [],
+  streams: [
+    {
+      scope: 'project',
+      streamId: 'project:demo',
+      status: 'synced',
+      refused: null,
+      skipped: [],
+      sealed: 0,
+      built: 0,
+      sent: 0,
+      duplicates: 0,
+      received: 0,
+      staged: 0,
+      redelivered: 0,
+      applied: 0,
+      proven: 0,
+      rebased: 0,
+      held: 0,
+      conflicts: 0,
+      after: 0,
+      head: 0,
+    },
+  ],
+};
 
 let dir: string;
 let home: string;
@@ -200,6 +230,26 @@ describe('a canonical open runs the sync open pass in live mode', () => {
       `gitdir: ${join(project, '.git', 'worktrees', 'worker')}\n`,
     );
     writeFileSync(join(project, '.cleo', 'project-info.json'), '{"projectId":"abc123def456"}');
+    // The main checkout holds the link; the worktree has to find it there.
+    const api = 'https://api.nexus.test';
+    vi.stubEnv('CLEO_NEXUS_API_URL', api);
+    writeFileSync(
+      join(project, '.cleo', 'nexus-link.json'),
+      JSON.stringify({
+        version: 1,
+        links: {
+          [api]: {
+            apiUrl: api,
+            localProjectId: 'abc123def456',
+            remoteProjectId: 'demo',
+            organizationId: 'org',
+            label: 'demo',
+            streamId: 'project:demo',
+            linkedAt: '2026-04-17T00:00:00.000Z',
+          },
+        },
+      }),
+    );
     _resetDualScopeDbCache();
     _resetDeviceIdCacheForTests();
     vi.stubEnv('CLEO_HOME', join(dir, 'worker-home'));
@@ -209,7 +259,10 @@ describe('a canonical open runs the sync open pass in live mode', () => {
     const outcome = await autoCloudSync(worker, 'command', {
       env: {},
       admit: async () => ({ release: async () => {} }),
-      sync: async (root) => openDualScopeDb('project', root),
+      sync: async (root) => {
+        await openDualScopeDb('project', root);
+        return SYNCED;
+      },
     });
     expect(outcome).toBe('synced');
     expect((await readNexusLocalReplicaId(project)).replicaId).toBe(replicaId);
@@ -647,7 +700,6 @@ describe('a test process never binds a store outside its isolated roots', () => 
     const db = await open(dbPath);
     expect(() => ensureProjectReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
     expect(() => ensureGlobalReplica(db, { dbPath, mode: 'live' })).toThrow(/T15087/);
-    // rebindReplica runs rebindReplicaWith, the rebind the pull at head makes (rebind.ts).
     expect(() =>
       rebindReplica(db, { dbPath, scope: 'project', mode: 'live' }, 'device-reenrolled'),
     ).toThrow(/T15087/);

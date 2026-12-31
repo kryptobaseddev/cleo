@@ -127,6 +127,20 @@ export interface ReleaseCutInFlight {
   status: string;
 }
 
+/** The newest full macOS run on the default branch, which a stable release rests on (T16450). */
+export interface ReleaseCutMacosSuite {
+  /** GitHub Actions run id. */
+  runId: number;
+  /** Its page. */
+  url: string;
+  /** Commit it tested. */
+  sha: string;
+  /** `success`, `failure`, … when it ended, else `queued` or `in_progress`. */
+  state: string;
+  /** When its current attempt started. */
+  startedAt: string;
+}
+
 /** CI state of one candidate commit. */
 export interface ReleaseCutCandidate {
   /** Commit sha. */
@@ -197,6 +211,8 @@ export interface ReleaseCutResult {
   warnings: string[];
   /** `release.yml` runs still in progress for a lower tag; a real cut refuses while any remain (T14184). */
   inFlight: ReleaseCutInFlight[];
+  /** Newest `macos-main.yml` run that was not cancelled; null when there is none or no such workflow (T16450). */
+  macosSuite: ReleaseCutMacosSuite | null;
   /** Whether the local checkout is at `origin/<default>` (the docs-rot scan reads it). */
   checkoutAtMain: boolean;
   /** The command that tags exactly this preview (pinned `--sha`), or null once tagged. */
@@ -608,6 +624,46 @@ function inFlightReleases(
   );
 }
 
+/** Newest `macos-main.yml` run that was not cancelled, for a project whose released tree has that workflow (T16450). */
+function macosSuiteRun(
+  runner: ReleaseCutRunner,
+  cwd: string,
+  sha: string,
+  branch: string,
+): ReleaseCutMacosSuite | null | undefined {
+  const workflow = '.github/workflows/macos-main.yml';
+  if (runner.runGit(['ls-tree', '--name-only', sha, workflow], cwd) === '') return undefined;
+  const {
+    workflow_runs: runs = [],
+  }: {
+    workflow_runs?: Array<{
+      id: number;
+      html_url: string;
+      head_sha: string;
+      status: string;
+      conclusion: string | null;
+      run_started_at: string;
+    }>;
+  } = JSON.parse(
+    runner.runGh(
+      [
+        'api',
+        `repos/{owner}/{repo}/actions/workflows/macos-main.yml/runs?branch=${branch}&per_page=20`,
+      ],
+      cwd,
+    ),
+  );
+  const run = runs.find((r) => r.conclusion !== 'cancelled' && r.conclusion !== 'skipped');
+  if (!run) return null;
+  return {
+    runId: run.id,
+    url: run.html_url,
+    sha: run.head_sha,
+    state: run.conclusion ?? run.status,
+    startedAt: run.run_started_at,
+  };
+}
+
 function channelOf(version: string): string {
   return version.includes('-') ? 'prerelease' : 'latest';
 }
@@ -700,7 +756,7 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
   if (remoteTag.length > 0) {
     return engineError(E_INVALID_STATE, `Tag ${version} already exists on origin`, {
       exitCode: ExitCode.VALIDATION_ERROR,
-      fix: `Pick the next version, or re-run the release workflow for ${version}: gh workflow run release.yml -f version=${bare}`,
+      fix: `Pick the next version, or re-run the release workflow for ${version}: gh workflow run release.yml --ref ${version} -f version=${bare}`,
       details: { tag: version },
     });
   }
@@ -899,6 +955,7 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
   };
 
   const inFlight = inFlightReleases(runner, cwd, version);
+  const macosSuite = macosSuiteRun(runner, cwd, sha, branch);
   const docsRot = scanDocsRot({ projectRoot: cwd });
   const rotFindings = docsRot.stale.length + docsRot.duplicates.length + docsRot.orphans.length;
   const smoke = releaseSmokeCheck([cwd, storeRoot], sha);
@@ -932,8 +989,18 @@ export async function releaseCut(opts: ReleaseCutOptions): Promise<EngineResult<
         (r) =>
           `release.yml run ${r.runId} for ${r.tag} is still ${r.status}; a real cut waits for it`,
       ),
+      ...(channelOf(version) === 'latest' && macosSuite !== undefined
+        ? [
+            `Full macOS suite: ${
+              macosSuite
+                ? `run ${macosSuite.runId} is ${macosSuite.state}, on ${macosSuite.sha.slice(0, 12)}, started ${macosSuite.startedAt} (${macosSuite.url})`
+                : 'no run found'
+            }. release.yml publishes only after a green one of the last 24 hours with no Mac-relevant change after it, and starts one when there is none`,
+          ]
+        : []),
     ],
     inFlight,
+    macosSuite: macosSuite ?? null,
     checkoutAtMain,
     confirmCommand: [
       'cleo release cut',

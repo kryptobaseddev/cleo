@@ -11,8 +11,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readInjectionSection } from '@cleocode/core/injection';
 import { drainWarnings } from '@cleocode/core/output';
+import * as scaffold from '@cleocode/core/scaffold';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { resolveFieldContext, setFieldContext } from '../../field-context.js';
 
 const outputs = vi.hoisted((): unknown[] => []);
 
@@ -40,7 +42,10 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    setFieldContext(resolveFieldContext({}));
+    process.exitCode = undefined;
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -83,6 +88,55 @@ describe('cleo briefing inject — recovery sections (T15051)', () => {
     expect(outputs).toEqual([
       { section: 'house-rules', source: reference, content: 'project body' },
     ]);
+  });
+
+  it.each([
+    { format: 'markdown', field: undefined, reason: 'SOURCE_MISSING' },
+    { format: 'markdown', field: '/data/content', reason: 'SOURCE_UNREADABLE' },
+    { format: 'adapter:compact-json', field: undefined, reason: 'SECTION_EMPTY' },
+  ])('reports $reason without returning private instructions ($format, $field)', async ({
+    format,
+    field,
+    reason,
+  }) => {
+    vi.spyOn(scaffold, 'getPackageRoot').mockReturnValue(root);
+    vi.stubEnv('CLEO_HOME', join(root, 'home'));
+    const template = join(root, 'templates', 'CLEO-REFERENCE.md');
+    mkdirSync(join(root, 'templates'));
+    if (reason === 'SOURCE_UNREADABLE') mkdirSync(template);
+    if (reason === 'SECTION_EMPTY') {
+      writeFileSync(
+        template,
+        '<!-- CLEO-INJECTION:section=nexus -->\n \n<!-- /CLEO-INJECTION:section=nexus -->\n',
+      );
+    }
+    writeFileSync(
+      join(root, 'AGENTS-REFERENCE.md'),
+      '<!-- CLEO-INJECTION:section=nexus -->\nprivate body\n<!-- /CLEO-INJECTION:section=nexus -->\n',
+    );
+    setFieldContext(resolveFieldContext({ field }));
+    drainWarnings();
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    await runCommand(briefingCommand, {
+      rawArgs: ['inject', '--section', 'nexus', '--format', format],
+    });
+    expect(process.exitCode).toBe(1);
+    expect(outputs).toEqual([]);
+    // ADR-086 §2.2 (T16627): with --field the envelope goes to stderr, stdout stays empty.
+    if (field) expect(stdout).not.toHaveBeenCalled();
+    const calls = (field ? stderr : stdout).mock.calls.map(([chunk]) => String(chunk));
+    const text = field ? (calls.find((chunk) => chunk.startsWith('{')) ?? '') : calls.join('');
+    expect(calls.join('')).not.toContain('private body');
+    expect(JSON.parse(text)).toMatchObject({
+      success: false,
+      error: {
+        codeName: 'E_VALIDATION',
+        message: expect.stringContaining(reason),
+        fix: expect.stringContaining('CLEO-REFERENCE.md'),
+      },
+      meta: { operation: 'briefing.inject', warnings: [{ code: 'W_TEMPLATE_INJECT_FAILED' }] },
+    });
   });
 
   it('keeps the canonical adapter content and reports the actual reference route', async () => {

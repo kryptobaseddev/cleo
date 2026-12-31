@@ -336,6 +336,17 @@ export function isUnverifiedValue(value: unknown): boolean {
   return isPlainObject(value) && value.unverified === true;
 }
 
+/**
+ * Whether a parsed checkpoint note was saved under the rule that a save retires no hold (T16632).
+ * One without the mark is older: what it retired stays retired.
+ *
+ * @param value - Parsed JSON value returned by {@link noteValue}.
+ * @returns `true` only for the explicit mark.
+ */
+export function keepsHolds(value: unknown): boolean {
+  return isPlainObject(value) && value.keepsHolds === true;
+}
+
 /** The stored class of an unverified save. Undefined for any other note, or one without a class. */
 function seatOf(value: unknown): HandoffSeat | undefined {
   const seat = isPlainObject(value) && isUnverifiedValue(value) ? value.seat : undefined;

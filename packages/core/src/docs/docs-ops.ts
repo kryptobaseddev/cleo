@@ -28,6 +28,7 @@ import {
   resolve as resolvePath,
   sep,
 } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import type { LocalFileAttachment } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
@@ -40,9 +41,10 @@ import type { ReconstructionResult, VersionDiffSummary, VersionEntry } from 'llm
 import type { SimilarityRankResult } from 'llmtxt/similarity';
 import { CleoError } from '../errors.js';
 import { discoveryEnv, gitDefaultBranchRefs, gitToplevel } from '../git/work-tree.js';
-import { getProjectRoot } from '../paths.js';
+import { getProjectRoot, resolveCleoDir, worktreeScope } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import { blobList, blobRead, blobReadBySha } from '../store/blob-ops.js';
+import type { NodeSQLiteDatabase } from '../store/sqlite.js';
 import { canonicalizePath } from '../tools/fs.js';
 import { readDocsPublications, upsertDocsPublication } from './publications-store.js';
 
@@ -307,6 +309,8 @@ export interface DocsProjectSearchHit {
   readonly score: number;
   /** Best-effort plaintext snippet centred on the first query-term match. */
   readonly snippet: string;
+  /** The slug of the current doc, when this hit is an earlier version of it (T16616). */
+  readonly revisionOf?: string;
 }
 
 /**
@@ -379,9 +383,18 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
   return `${prefix}${flat.slice(start, end)}${suffix}`;
 }
 
+interface ProjectSearchOptions {
+  type?: string;
+  limit?: number;
+  ownerId?: string;
+  projectRoot?: string;
+  project?: string;
+}
+
 /**
- * Rank the exact current slug first, then literal whole-word matches in published
- * text, then similar documents using `llmtxt/similarity.rankBySimilarity`.
+ * Rank the exact current slug or title first, then the current plans the words are about
+ * (T16683), then literal whole-word matches in published text, then similar documents using `llmtxt/similarity.rankBySimilarity`. Earlier versions
+ * and retired docs come after every current one (T16616).
  *
  * Unlike {@link searchDocs}, which is scoped to a single owner and ranks by
  * blob name only, this function builds the full set of project docs (via
@@ -393,7 +406,7 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
  * not pollute the n-gram fingerprint.
  *
  * @param query - Free-text search query.
- * @param opts  - Optional `type` filter, `limit`, and `projectRoot` override.
+ * @param opts  - Filter by owner and type before ranking. An explicit project selects a registered read-only store.
  * @returns Hits with a snippet and similarity score. A literal hit below the
  * similarity cutoff reports zero and still precedes approximate matches.
  *
@@ -410,7 +423,59 @@ function buildSnippet(content: string, query: string, maxChars = SEARCH_SNIPPET_
  */
 export async function searchAllProjectDocs(
   query: string,
-  opts?: { type?: string; limit?: number; projectRoot?: string },
+  opts: ProjectSearchOptions = {},
+): Promise<DocsProjectSearchResult> {
+  const root = opts.projectRoot ?? getProjectRoot();
+  if (opts.project === undefined) return searchProjectText(root, query, opts);
+
+  const { nexusGetProject } = await import('../nexus/registry.js');
+  const { requireNexusProjectId } = await import('../nexus/identity.js');
+  const project = await nexusGetProject(root, { name: opts.project });
+  if (
+    !project?.tasksDbPath ||
+    project.remote ||
+    requireNexusProjectId(project.path) !== project.projectId
+  ) {
+    // @sync-invariant none:local-only refuse a stale registry entry before opening a peer
+    throw new CleoError(ExitCode.NOT_FOUND, `No matching local project for '${opts.project}'.`, {
+      fix: 'Choose a registered project by its unique ID.',
+    });
+  }
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { loadNodeSqliteDrizzle } = await import('../store/drizzle-node-sqlite.js');
+  const { tasksSchemaAtHead } = await import('../store/sqlite.js');
+  const { lineageAtHead } = await import('../store/migration-runner.js');
+  const { resolveCorePackageMigrationsFolder } = await import(
+    '../store/resolve-migrations-folder.js'
+  );
+  const snapshot = openCleoDbSnapshot(project.tasksDbPath, { readOnly: true, applyPragmas: false });
+  try {
+    snapshot.db.exec('BEGIN');
+    if (
+      !lineageAtHead(snapshot.db, resolveCorePackageMigrationsFolder('drizzle-cleo-project')) ||
+      !tasksSchemaAtHead(snapshot.db)
+    ) {
+      // @sync-invariant none:local-only a query cannot upgrade another project's store
+      throw new CleoError(ExitCode.CONFIG_ERROR, 'Selected project needs a store upgrade.', {
+        fix: 'Open the selected project and run cleo upgrade there.',
+      });
+    }
+    const db = loadNodeSqliteDrizzle()({ client: snapshot.db });
+    return await worktreeScope.run(
+      { ...worktreeScope.getStore(), worktreeRoot: project.path, projectHash: project.hash },
+      () => searchProjectText(project.path, query, opts, db, snapshot.db),
+    );
+  } finally {
+    snapshot.close();
+  }
+}
+
+async function searchProjectText(
+  root: string,
+  query: string,
+  opts: ProjectSearchOptions,
+  snapshot?: NodeSQLiteDatabase,
+  peer?: DatabaseSync,
 ): Promise<DocsProjectSearchResult> {
   let rankBySimilarity: (
     q: string,
@@ -425,13 +490,25 @@ export async function searchAllProjectDocs(
     throwUnavailable('llmtxt/similarity', cause);
   }
 
-  const root = opts?.projectRoot ?? getProjectRoot();
-  const limit = opts?.limit ?? 10;
+  const limit = opts.limit ?? 10;
   const store = createAttachmentStore();
-
   const { namedTextDoc, countOwnedDocs } = await import('./lineage.js');
-  const named = await namedTextDoc(root, query);
-  const owner = named && (await store.listRefs(named.ref.ownRow.id, root))[0];
+  const { foldDocName, isOlderDoc, olderRevisions } = await import('./older-revisions.js');
+  const { markdownTitle } = await import('./duplicate-check.js');
+  const wanted = foldDocName(query);
+  // The words of a slug name its doc as well as the slug does.
+  const names = [query.trim(), wanted.replaceAll(' ', '-')];
+  const named =
+    (await namedTextDoc(root, names[0] ?? '', snapshot)) ??
+    (await namedTextDoc(root, names[1] ?? '', snapshot));
+  const loadRows = () =>
+    store.listAllInProject(root, { type: opts.type, ownerId: opts.ownerId }, snapshot);
+  const scopedRows = snapshot || opts.ownerId !== undefined ? await loadRows() : undefined;
+  const owner =
+    named &&
+    (scopedRows
+      ? scopedRows.find((row) => row.metadata.id === named.ref.ownRow.id)
+      : (await store.listRefs(named.ref.ownRow.id, root))[0]);
   const exact: DocsProjectSearchHit[] = [];
   if (
     named &&
@@ -448,12 +525,12 @@ export async function searchAllProjectDocs(
       score: 1,
       snippet: buildSnippet(named.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC), query),
     });
-    if (limit === 1) {
+    if (limit === 1 && !scopedRows) {
       return { query, totalDocs: await countOwnedDocs(root, opts?.type), hits: exact };
     }
   }
 
-  const rows = await store.listAllInProject(root, opts?.type ? { type: opts.type } : undefined);
+  const rows = scopedRows ?? (await loadRows());
 
   // Dedupe by attachment id so a doc referenced by N owners is ranked once.
   const seen = new Map<string, (typeof rows)[number]>();
@@ -462,6 +539,8 @@ export async function searchAllProjectDocs(
   }
   const deduped = Array.from(seen.values());
 
+  if (exact.length >= limit)
+    return { query, totalDocs: deduped.length, hits: exact.slice(0, limit) };
   if (deduped.length === 0 || query.trim().length === 0) {
     return { query, totalDocs: deduped.length, hits: [] };
   }
@@ -471,18 +550,51 @@ export async function searchAllProjectDocs(
   type Candidate = {
     row: (typeof deduped)[number];
     content: string;
+    revisionOf?: string;
+    older: boolean;
   };
   const candidates: Candidate[] = [];
-  // A single word in a long body can fall below the n-gram cutoff. Only letters
-  // and numbers enter the pattern, using the same word boundaries as docs FTS.
-  const term = query.trim();
+  // Literal words and phrases can fall below the similarity cutoff in long bodies.
+  // Only letters, numbers and a single separator per word enter the pattern.
+  const term = query.trim().replace(/\s+/gu, ' ');
   const word =
-    term.length <= 256 && /^[\p{L}\p{N}]+$/u.test(term)
-      ? new RegExp(`(?<![\\p{L}\\p{N}])${term}(?![\\p{L}\\p{N}])`, 'iu')
+    term.length <= 256 && /^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u.test(term)
+      ? new RegExp(`(?<![\\p{L}\\p{N}])${term.replaceAll(' ', '\\s+')}(?![\\p{L}\\p{N}])`, 'iu')
       : null;
+  const { readVerifiedBlobBytes } = await import('../store/blob-keep.js');
+  const peerDir = snapshot ? resolveCleoDir(root) : undefined;
   const literal = new Set<number>();
-  for (const row of deduped) {
-    if (row.metadata.id === named?.ref.ownRow.id || (named && row.slug === query.trim())) continue;
+  const olderLiteral = new Set<number>();
+  const titled = new Set<number>();
+  const { getDb } = await import('../store/sqlite.js');
+  const revisions = await olderRevisions(snapshot ?? (await getDb(root)));
+  // Read the docs that may carry this very title first, so the rest can stop at the limit.
+  // A plan is always read: how its words are bent must not decide whether it is found.
+  const { askedWork, isAbout, planScores, planWords } = await import('./plan-wording.js');
+  const work = askedWork(query);
+  // Whoever asks for plans gets every current one that has a word of the question; in a search
+  // over all documents only those about the work itself come before the others.
+  const onlyPlans = opts.type === 'plan';
+  const plans = new Map<number, ReturnType<typeof planWords>>();
+  const current =
+    work.length > (onlyPlans ? 0 : 1)
+      ? await plansOfOpenWork(snapshot ?? (await getDb(root)), rows)
+      : new Set<string>();
+  const mayAnswer = (row: (typeof deduped)[number]) =>
+    row.slug !== null &&
+    (current.has(row.metadata.id) || (onlyPlans && work.length > 0 && row.type === 'plan'));
+  const { docsMaybeTitled } = await import('./docs-fts.js');
+  const maybe = wanted === '' ? [] : await docsMaybeTitled(root, wanted, peer);
+  const likely = new Set(maybe ?? []);
+  const isLikely = (row: (typeof deduped)[number]) =>
+    row.slug !== null && (likely.has(row.slug) || mayAnswer(row));
+  const scan = [...deduped.filter(isLikely), ...deduped.filter((row) => !isLikely(row))];
+  for (const row of scan) {
+    // Without an index only a full read finds an exact title.
+    const enough = literal.size + titled.size + exact.length >= limit;
+    if (enough && maybe !== null && !isLikely(row)) break;
+    if (row.metadata.id === named?.ref.ownRow.id) continue;
+    if (named && row.slug !== null && names.includes(row.slug)) continue;
     const mime =
       row.metadata.attachment.kind === 'blob'
         ? row.metadata.attachment.mime
@@ -491,14 +603,28 @@ export async function searchAllProjectDocs(
           : null;
     if (!isTextMime(mime)) continue;
     try {
-      const fetched = await store.get(row.metadata.sha256, root);
-      if (!fetched) continue;
-      const text = fetched.bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
-      if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text)) {
-        literal.add(candidates.length);
-      }
-      candidates.push({ row, content: text });
-      if (literal.size + exact.length >= limit) break;
+      const bytes = peerDir
+        ? readVerifiedBlobBytes(peerDir, row.metadata.sha256)
+        : (await store.get(row.metadata.sha256, root))?.bytes;
+      if (!bytes) continue;
+      const text = bytes.toString('utf8').slice(0, SEARCH_MAX_BYTES_PER_DOC);
+      const revisionOf = revisions.get(row.metadata.id);
+      const older = isOlderDoc({ lifecycleStatus: row.lifecycleStatus, revisionOf });
+      const exactTitle =
+        !older && wanted !== '' && foldDocName(markdownTitle(text) ?? '') === wanted;
+      const held =
+        !older && !exactTitle && mayAnswer(row)
+          ? planWords(work, `${markdownTitle(text) ?? ''} ${row.slug}`, text)
+          : null;
+      const answers =
+        held !== null && (isAbout(held) || (onlyPlans && held.title.length + held.text.length > 0));
+      // Enough literal matches: only such a title or such a plan can still outrank them.
+      if (enough && !exactTitle && !answers) continue;
+      if (exactTitle) titled.add(candidates.length);
+      else if (held && answers) plans.set(candidates.length, held);
+      else if (word && row.slug && row.lifecycleStatus !== 'superseded' && word.test(text))
+        (older ? olderLiteral : literal).add(candidates.length);
+      candidates.push({ row, content: text, revisionOf, older });
     } catch {
       // Skip unreadable blobs — they should not crash the whole search.
     }
@@ -515,13 +641,48 @@ export async function searchAllProjectDocs(
   // Preserve the viewer's similarity scores within each priority group.
   const ranked: SimilarityRankResult[] = [];
   const remainder: SimilarityRankResult[] = [];
+  const older: SimilarityRankResult[] = [];
   for (const hit of similar) {
+    if (titled.has(hit.index) || plans.has(hit.index)) continue;
     if (literal.delete(hit.index)) ranked.push(hit);
-    else if (remainder.length < limit) remainder.push(hit);
+    else {
+      olderLiteral.delete(hit.index);
+      const group = candidates[hit.index]?.older ? older : remainder;
+      if (group.length < limit) group.push(hit);
+    }
   }
   for (const index of literal) ranked.push({ index, score: 0 });
+  // A retired doc that holds the words stays findable, however long it is.
+  for (const index of olderLiteral) older.push({ index, score: 0 });
 
-  const ordered = ranked.concat(remainder);
+  // Several docs can carry the title: a named one first, then the newest. An old version
+  // without recorded history looks like a loose attachment, and neither may lead.
+  const byTitle = [...titled]
+    .map((index) => ({ index, row: candidates[index]?.row }))
+    .sort(
+      (a, b) =>
+        Number(!a.row?.slug) - Number(!b.row?.slug) ||
+        (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
+    )
+    .map(({ index }): SimilarityRankResult => ({ index, score: 1 }));
+  // Plans of open work first, then those that hold more and rarer words, then the newest.
+  const scores = planScores([...plans.values()]);
+  const isOpen = (row?: (typeof deduped)[number]) => current.has(row?.metadata.id ?? '');
+  const byPlan = [...plans.keys()]
+    .map((index, i) => ({ index, fit: scores[i] ?? 0, row: candidates[index]?.row }))
+    .sort(
+      (a, b) =>
+        Number(isOpen(b.row)) - Number(isOpen(a.row)) ||
+        b.fit - a.fit ||
+        (b.row?.metadata.createdAt ?? '').localeCompare(a.row?.metadata.createdAt ?? ''),
+    )
+    .map(
+      ({ index }): SimilarityRankResult => ({
+        index,
+        score: similar.find((hit) => hit.index === index)?.score ?? 0,
+      }),
+    );
+  const ordered = [...byTitle, ...byPlan, ...ranked, ...remainder, ...older];
   const hits: DocsProjectSearchHit[] = ordered.slice(0, limit).map((r) => {
     const c = candidates[r.index];
     return {
@@ -533,10 +694,34 @@ export async function searchAllProjectDocs(
       name: c.row.slug ?? c.row.metadata.id,
       score: r.score,
       snippet: buildSnippet(c.content, query),
+      ...(c.revisionOf !== undefined ? { revisionOf: c.revisionOf } : {}),
     };
   });
 
   return { query, totalDocs: deduped.length, hits: [...exact, ...hits].slice(0, limit) };
+}
+
+/** The plans whose work goes on: those with an owner that is not finished. A doc has a row per owner. */
+async function plansOfOpenWork(
+  db: NodeSQLiteDatabase,
+  rows: Awaited<ReturnType<ReturnType<typeof createAttachmentStore>['listAllInProject']>>,
+): Promise<ReadonlySet<string>> {
+  const plans = rows.filter(({ type }) => type === 'plan');
+  if (plans.length === 0) return new Set();
+  const { tasks } = await import('../store/tasks-schema.js');
+  const { inArray } = await import('drizzle-orm');
+  const { TERMINAL_TASK_STATUSES } = await import('@cleocode/contracts/status-registry.js');
+  const owners = db
+    .select({ id: tasks.id, status: tasks.status })
+    .from(tasks)
+    .where(inArray(tasks.id, [...new Set(plans.map(({ ownerId }) => ownerId))]))
+    .all();
+  const finished = new Set(
+    owners.flatMap(({ id, status }) => (TERMINAL_TASK_STATUSES.has(status) ? [id] : [])),
+  );
+  return new Set(
+    plans.flatMap(({ metadata, ownerId }) => (finished.has(ownerId) ? [] : [metadata.id])),
+  );
 }
 
 // ─── Similarity ranking by seed slug (T10163) ────────────────────────────────

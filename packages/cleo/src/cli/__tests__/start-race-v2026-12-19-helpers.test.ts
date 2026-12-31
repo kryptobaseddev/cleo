@@ -4,13 +4,13 @@ import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { describe, expect, it } from 'vitest';
 import {
   addTask,
-  conversation,
   holder,
   kept,
   named,
   notes,
   prepareWork,
   query,
+  recordHelpers,
   root,
   seen,
   shell,
@@ -22,13 +22,6 @@ import {
 describe('T16259: a lead that v2026.12.19 stored, beside helpers on record in its session', () => {
   useSharedConversation();
 
-  /** Two helpers that resumed under v2026.12.19: again a conversation each and no process. */
-  const recordHelpers = (after = 3_600_000) => {
-    for (const helper of ['race-helper', 'race-helper-2'])
-      query(
-        `INSERT INTO session_terminal_bindings (binding_key, session_id, key_kind, key_source, bound_by_provider, bound_at) SELECT replace(binding_key, 'race-conversation', '${helper}'), session_id, key_kind, key_source, bound_by_provider, '${new Date(Date.now() + after).toISOString()}' FROM session_terminal_bindings WHERE binding_key LIKE '%race-conversation%' RETURNING session_id`,
-      );
-  };
   const foreign = async (caller: NodeJS.ProcessEnv) => {
     const other = await shell('cleo update T7000 --note foreign', caller);
     expect(other.code, other.label).not.toBe(0);
@@ -183,51 +176,6 @@ describe('T16259: a lead that v2026.12.19 stored, beside helpers on record in it
       );
       expect(back.code, back.label).toBe(0);
       expect(back.body.meta.sessionId, back.label).toBe(lead);
-    },
-    180_000,
-  );
-
-  it.each([
-    ['no process and no helper', false, false],
-    ['no process and two helpers', false, true],
-    ['its process and no helper', true, false],
-    ['its process and two helpers', true, true],
-  ])(
-    'T16259: the exported id of an unnamed session means that session where v2026.12.19 started it, with %s on record',
-    async (_, process, helpers) => {
-      // The rows of a `cleo session start` by the published v2026.12.19, with no lead checkpoint.
-      const [lead, at] = ['ses_20261228211338_7cdbc7', new Date().toISOString()];
-      query(
-        `INSERT INTO tasks_sessions (id, name, status, scope_json, started_at, last_activity) VALUES ('${lead}', 'session-${lead}', 'active', '{"type":"global"}', '${at}', '${at}') RETURNING id`,
-      );
-      const rows = [[conversation, 'provider', 'CLAUDE_CODE_SESSION_ID']];
-      if (process)
-        rows.push([
-          `harness:claude:99999999@Mon Dec 28 21:13:35 2026|${conversation}`,
-          'harness',
-          'process',
-        ]);
-      for (const [key, kind, source] of rows)
-        query(
-          `INSERT INTO session_terminal_bindings (binding_key, key_kind, key_source, session_id, bound_by_provider, bound_at) VALUES ('${key}', '${kind}', '${source}', '${lead}', 1, '${at}') RETURNING session_id`,
-        );
-      if (helpers) recordHelpers();
-      await addTask('T7002');
-      await addTask('T7003');
-      for (const [name, task] of [
-        ['lead', 'T7002'],
-        ['any-other', 'T7003'],
-      ]) {
-        const caller = { CLEO_AGENT_ID: name, CLEO_SESSION_ID: lead };
-        const wrote = await shell(
-          `cleo update T7000 --note first >&2 && cleo claim ${task} >&2 && cleo update T7000 --note second`,
-          caller,
-        );
-        expect(wrote.code, wrote.label).toBe(0);
-        expect(wrote.body.meta.sessionId, wrote.label).toBe(lead);
-      }
-      expect([holder('T7002'), holder('T7003')]).toEqual([lead, lead]);
-      expect(query('SELECT id FROM tasks_sessions')).toEqual([{ id: lead }]);
     },
     180_000,
   );

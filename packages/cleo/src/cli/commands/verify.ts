@@ -38,9 +38,10 @@
  */
 
 import { ExitCode } from '@cleocode/contracts';
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { assertArgument } from '../lib/strict-args.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 
 /**
@@ -152,11 +153,8 @@ export const verifyCommand = defineCommand({
         'Acknowledge that the same evidence atom is applied to >3 distinct tasks in this session (T1502 / ADR-059). Without this flag, such reuse triggers a warning; in strict mode (CLEO_STRICT_EVIDENCE=1) it is a hard reject.',
     },
   },
-  async run({ args, cmd }) {
-    if (!args.taskId) {
-      await showUsage(cmd);
-      return;
-    }
+  async run({ args }) {
+    assertArgument(args.taskId, 'taskId');
 
     const isWrite = !!(args.gate || args.all || args.reset || args.criterion);
 

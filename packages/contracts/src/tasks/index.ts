@@ -16,6 +16,7 @@
  */
 
 import { z } from 'zod';
+import type { OpenPlans } from '../resume.js';
 import { TASK_STATUSES } from '../status-registry.js';
 import type { TaskPriority, TaskStatus } from '../task.js';
 import type { TaskRecord } from '../task-record.js';
@@ -877,6 +878,8 @@ export interface TaskPlanMetrics {
  * @task T1703
  */
 export interface TaskPlanResult {
+  /** The open plan documents, with the goal and the next step of the first (T16683). */
+  plans?: OpenPlans;
   /** Epics currently being worked on. */
   inProgress: TaskPlanInProgressEpic[];
   /** Tasks ready to be started. */

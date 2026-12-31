@@ -28,19 +28,30 @@ import { ensureProjectInstructionFile } from '../shared/project-instruction-file
  * project produces the same result. Only AGENTS.md is managed; Kimi does
  * not have an MCP or plugin registration mechanism.
  *
- * The heavy-command hook (T12983) is NOT installed for Kimi: Kimi reads
- * `[[hooks]]` only from the user-global `~/.kimi/config.toml` (no project
- * config, and CLEO installs this hook per project only), and its
- * `PreToolUse` answer cannot rewrite the command. `cleo hook heavy-command
- * --provider kimi` speaks Kimi's protocol (deny with the governed command as
- * the reason) for a manual entry:
+ * The heavy-command hook (T12983) and the side-file hook (T16578) are NOT
+ * installed for Kimi: it reads `[[hooks]]` only from its user-global
+ * `config.toml` (`KIMI_CODE_HOME`, else `~/.kimi-code`; no project config), and
+ * CLEO never writes that file. `cleo hook` speaks Kimi's protocol (deny with a
+ * reason) for manual entries. The second side-file entry tells CLEO which files
+ * the person asked for by name, since Kimi's tool events do not show it:
  *
  * ```toml
  * [[hooks]]
  * event = "PreToolUse"
- * matcher = "Shell"
+ * matcher = "Bash"
  * command = "cleo hook heavy-command --provider kimi"
  * timeout = 20
+ *
+ * [[hooks]]
+ * event = "PreToolUse"
+ * matcher = "Write|Edit|Bash"
+ * command = "cleo hook side-file --provider kimi"
+ * timeout = 10
+ *
+ * [[hooks]]
+ * event = "UserPromptSubmit"
+ * command = "cleo hook side-file --provider kimi"
+ * timeout = 10
  * ```
  *
  * @task T163

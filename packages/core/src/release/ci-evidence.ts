@@ -70,12 +70,13 @@ import { join } from 'node:path';
 import type { EvidenceAtom, EvidenceValidationContext } from '@cleocode/contracts';
 import type { CiChecksConfig, CiJobRequirements } from '@cleocode/contracts/project-context.js';
 import type { CiScopeManifestRef } from '@cleocode/contracts/release/ci-scope-manifest.js';
-import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, forgetGhAnswers } from '@cleocode/paths';
 import { similarityScore } from '../docs/slug-similarity.js';
 import { resolveDefaultBranch } from '../git/base-ref.js';
 import { isGitWorkTree } from '../git/work-tree.js';
 import type { ViewComponentPr } from '../tasks/component-pr.js';
 import {
+  cachedPrRefusal,
   checkPrTaskLinkage,
   type EvidenceRoots,
   isDocumentArtifact,
@@ -247,6 +248,14 @@ export const CI_DESCENDANT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 export const CURRENT_HEAD_STAND_IN_OPEN =
   'a green push run of the required checks on the default branch head will stand in';
 
+/**
+ * How {@link evaluateMergeCommitChecks} names a required check that had not finished on the merge
+ * commit. The merge sweep reads it: such a refusal is never final, whatever the run says since.
+ *
+ * @task T16533
+ */
+export const PENDING_ON_MERGE_COMMIT = /: pending \([^)]*\) on merge commit /;
+
 /** Merge-commit verdicts a later green main run may stand in for (T12742). */
 const SUPERSEDED_VERDICTS: ReadonlySet<string> = new Set(['cancelled', 'skipped']);
 
@@ -281,7 +290,13 @@ export interface ResolveCiEvidenceOptions {
   /** Task, gates and criteria the atom is validated for; required (like `pr:`). */
   context?: EvidenceValidationContext;
   /** PR provenance; defaults to {@link resolvePrEvidenceAtom}. */
-  resolvePr?: (prNumber: number, roots: EvidenceRoots) => Promise<PrAtomResolution>;
+  resolvePr?: (
+    prNumber: number,
+    roots: EvidenceRoots,
+    reread: boolean,
+  ) => Promise<PrAtomResolution>;
+  /** Read the PR from GitHub, not from the cache: its text may have changed since (T16532). */
+  rereadPr?: boolean;
   /** Checks reported for one commit SHA; defaults to the GitHub REST API via `gh`. */
   fetchChecks?: (
     sha: string,
@@ -3283,6 +3298,41 @@ function indexOfRun(lines: readonly string[], run: readonly string[]): number {
   return -1;
 }
 
+/**
+ * The newest first-parent commits of the default branch that contain
+ * `mergeSha`, newest first (T16394).
+ *
+ * @param mergeSha - The merge commit; never listed itself.
+ * @param limit - Most commits to return.
+ * @param cwd - Repository work tree.
+ * @returns Commit SHAs; empty when the merge is not on the default branch or git cannot tell.
+ * @task T16394
+ */
+export function newestMainDescendants(mergeSha: string, limit: number, cwd: string): string[] {
+  const { ref, landed } = defaultOnDefaultBranch(mergeSha, cwd);
+  if (ref === null || !landed) return [];
+  const range = `${mergeSha}..${ref}`;
+  const args = ['log', '--first-parent', '--ancestry-path', `-${limit}`, '--format=%H', range];
+  return (gitRead(cwd, args) ?? '').split('\n').filter((sha) => /^[0-9a-f]{40}$/.test(sha));
+}
+
+/**
+ * Whether `sha` is a commit of the default branch itself: one a push put there, not one that a
+ * merge only brought in (T15622).
+ *
+ * @param sha - The full commit SHA.
+ * @param cwd - Repository work tree.
+ * @returns `false` also when git or the default branch cannot be read.
+ * @task T15622
+ */
+export function isDefaultBranchCommit(sha: string, cwd: string): boolean {
+  const { ref, landed } = defaultOnDefaultBranch(sha, cwd);
+  if (ref === null || !landed) return false;
+  // Walked from the tip along first parents, the oldest commit after `sha` has it as first parent.
+  const walked = gitRead(cwd, ['rev-list', '--first-parent', '--parents', `${sha}..${ref}`]);
+  return walked === '' || walked?.split('\n').at(-1)?.split(' ')[1] === sha;
+}
+
 /** Default {@link ResolveCiEvidenceOptions.treeOf}: `git rev-parse <sha>^{tree}`. */
 function defaultTreeOf(sha: string, cwd: string): string | null {
   return gitRead(cwd, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`]);
@@ -3572,6 +3622,8 @@ export function refetchIncompleteIdentity(
   return async (sha, cwd) => {
     const first = await fetchChecks(sha, cwd);
     if (!first.ok || !hasIncompleteIdentity(first.checks, required, pins)) return first;
+    // T16533: within a sweep the second question must reach GitHub, not the shared answer.
+    forgetGhAnswers(sha);
     return fetchChecks(sha, cwd);
   };
 }
@@ -3936,13 +3988,14 @@ export async function resolveCiEvidenceAtom(
     scopeGateSpec.configured && scopeGateSpec.ok ? scopeGateSpec.config : null;
   const pr = await (
     opts.resolvePr ??
-    ((n, r) =>
+    ((n, r, reread) =>
       resolvePrEvidenceAtom(n, r, {
         projectContext,
         readOnly,
+        bypassCache: reread,
         ...(opts.scopeManifestDeps ? { scopeManifestDeps: opts.scopeManifestDeps } : {}),
       }))
-  )(prNumber, roots);
+  )(prNumber, roots, opts.rereadPr === true);
   if (!pr.ok)
     return {
       ok: false,
@@ -3985,10 +4038,17 @@ export async function resolveCiEvidenceAtom(
       { record: !readOnly },
     ));
   const unlinked = checkPrTaskLinkage(linked.prNumber, linked.pr, context, pr.mergedAt, reviewed);
+  // T16532: a cached copy never has the last word on the PR's text.
+  let reason = unlinked?.reason ?? '';
+  if (unlinked && pr.cacheHit && !opts.rereadPr) {
+    const fresh = await resolveCiEvidenceAtom(prNumber, roots, { ...opts, rereadPr: true });
+    if (fresh.ok || fresh.codeName !== 'E_EVIDENCE_TOOL_FAILED') return fresh;
+    reason = cachedPrRefusal(reason, prNumber, fresh.reason);
+  }
   if (unlinked) {
     return {
       ok: false,
-      reason: unlinked.reason,
+      reason,
       codeName:
         unlinked.codeName === 'E_EVIDENCE_CONTENT_MISMATCH'
           ? 'E_EVIDENCE_CONTENT_MISMATCH'

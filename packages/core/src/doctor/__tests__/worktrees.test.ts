@@ -64,6 +64,12 @@ describe('cleo doctor worktrees', () => {
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
+  it('includes the initial Git inventory in the caller’s deadline', async () => {
+    await expect(auditWorktrees(root, { waitMs: 0 })).rejects.toThrow(
+      'git worktree list unavailable',
+    );
+  });
+
   it('lists paths and only commits absent from every remote, without refreshing the index', async () => {
     const path = join(dir, 'linked checkout');
     git(root, 'worktree', 'add', '-qb', 'task/T123-fix', path);

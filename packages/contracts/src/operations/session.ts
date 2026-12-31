@@ -170,6 +170,7 @@ export type SessionShowResult = Session | SessionDebriefData;
 export interface SessionFindParams {
   status?: string;
   scope?: string;
+  /** Substring of name or session ID, or exact agent handle or identifier. */
   query?: string;
   limit?: number;
 }
@@ -178,6 +179,17 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    /** First match only, when an active parent and child both match. Check live authority separately. */
+    leadCheckpoint?: {
+      /** Present only when a matching parent wrote the saved checkpoint. */
+      sessionId?: string;
+      state: 'recorded' | 'unconfirmed';
+      transferAuthorized: false;
+    };
+    parentSessionId?: string;
+    agentHandle?: string;
+    /** Omitted when identical to agentHandle. */
+    agentIdentifier?: string;
     status: string;
     startedAt: string;
     /** When the session ended; present once it has (T15479). */
@@ -865,8 +877,8 @@ export interface SessionBackgroundJob {
   sessionId: string;
   /** ISO time of registration. */
   registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
+  /** ISO boot time of the machine at registration, or null when the host did not say. */
+  bootAt: string | null;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }
@@ -875,8 +887,10 @@ export interface SessionBackgroundJob {
  * Why a supervised server stopped (T15059): `ceiling` its process tree went over
  * its memory ceiling, `ttl` it reached its maximum lifetime, `idle` it wrote no
  * output for its idle window, `owner-exited` the agent process that started it
- * is gone, `dispatch-ended` its worker's task or session ended (completed,
- * worker_done, session end, or its claim no longer live), `unmeasured` its
+ * is gone, `dispatch-ended` its supervisor was told to stop it (task completed,
+ * worker_done, session end, or a signal), `session-ended`, `task-closed` and
+ * `task-taken-over` its supervisor found the session over, the task done or
+ * cancelled, or the task claimed by another session (T16320), `unmeasured` its
  * footprint could not be read for several samples in a row, `supervisor-lost`
  * its supervisor died and the janitor stopped it, `exited` it exited by itself.
  */
@@ -886,6 +900,9 @@ export type SupervisedServerStopReason =
   | 'idle'
   | 'owner-exited'
   | 'dispatch-ended'
+  | 'session-ended'
+  | 'task-closed'
+  | 'task-taken-over'
   | 'unmeasured'
   | 'supervisor-lost'
   | 'exited';
@@ -1185,7 +1202,7 @@ export type SessionOps = {
   ];
   /** Replace a current directive; the old one stays recorded as superseded. */
   readonly 'directive.replace': readonly [
-    { id: string; text: string; reason?: string },
+    { id: string; text: string; reason: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
   /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */

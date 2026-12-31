@@ -235,6 +235,11 @@ export interface MergeSweepOptions {
    */
   waitForLockMs?: number;
   /**
+   * The waiting place `claimMergeRefresh` gave this one-PR refresh (T16493). The refresh gives it
+   * up once it holds the sweep lock, before it reads a verdict.
+   */
+  refreshToken?: string;
+  /**
    * Post the open PR's `cleo/merge-close` status even when the posted-status cache says it is
    * current (`cleo merge-close --pr N`, T14878). Under `dryRun` the PR is judged, nothing posted.
    */
@@ -271,7 +276,9 @@ export interface MergeSweepHooks {
   reconcile?: MergeSweepReconcile;
   /**
    * Worktrees, branches and nested copies merged work left behind, removed
-   * per applied PR (T14142). Off unless `CLEO_MERGE_SWEEP_CLEANUP=1`.
+   * per applied PR (T14142). On by default; `CLEO_MERGE_SWEEP_CLEANUP=0` turns
+   * off this merge-sweep step only, and CI never runs it. Closing a task still
+   * removes its worktree; `worktree.holdRemoval` stops every automatic removal.
    */
   cleanup?: MergedCleanupResult[];
   /**

@@ -36,6 +36,7 @@
  */
 
 import type { GoalRuntimeStatus } from './goal-runtime.js';
+import type { PlanChange } from './plan.js';
 
 /** The schema tag every goal/v1 contract carries. */
 export const GOAL_CONTRACT_SCHEMA = 'goal/v1' as const;
@@ -120,6 +121,8 @@ export interface GoalHumanCheck {
   kind: 'human';
   /** Question the owner answers. */
   ask: string;
+  /** Only the owner may answer. Absent: a decider CLEO accepted may answer too. */
+  owner?: true;
 }
 
 /** How a criterion is proven. */
@@ -290,6 +293,36 @@ export const GOAL_DELEGABLE_ACTS = ['rebase', 'bless'] as const;
  */
 export type GoalDelegableAct = (typeof GOAL_DELEGABLE_ACTS)[number];
 
+/** Decision classes a run may decide itself instead of stopping for the owner (`autonomy.decide`). */
+export const GOAL_ROUTINE_DECISIONS = [
+  'flag',
+  'block',
+  'dispute',
+  'stuck',
+  'amend',
+  'supersede',
+  'resume',
+  'complete',
+  'retire',
+] as const;
+
+/** One of {@link GOAL_ROUTINE_DECISIONS}. */
+export type GoalDecisionClass = (typeof GOAL_ROUTINE_DECISIONS)[number];
+
+/** Classes only the owner decides, with what each changes. Naming one in `autonomy.decide` is an error. */
+export const GOAL_CORE_DIRECTION: Readonly<Record<string, string>> = {
+  outcome: 'the outcome',
+  scope: 'the scope',
+  'non-goals': 'the non-goals',
+  protect: 'the protected paths',
+  invariants: 'the invariants',
+  'budget-ceiling': 'the budget ceiling',
+  'autonomy-level': 'the autonomy level',
+  outward: 'an outward or destructive act',
+  'supply-block': 'a supply blocker (a credential, access or an external decision)',
+  'human-criterion': 'a kind:human criterion the owner wrote into the contract',
+};
+
 /** Owner-set autonomy policy. */
 export interface GoalAutonomy {
   /** Whether the agent may ask the owner questions mid-run (`defer` queues them). */
@@ -310,6 +343,10 @@ export interface GoalAutonomy {
   continue_past_budget?: boolean;
   /** Owner act classes a non-worker lead may run (default none). */
   delegate?: GoalDelegableAct[];
+  /** Routine decision classes the run may decide itself (default none). */
+  decide?: GoalDecisionClass[];
+  /** Least confidence such a decision needs, from 0.5 to below 1. Absent: the runtime's default. */
+  decide_threshold?: number;
 }
 
 /** How completion is decided. */
@@ -564,6 +601,129 @@ export interface GoalOutcome {
   results: GoalCriterionOutcome[];
 }
 
+/**
+ * The plan document a goal was made from: `meta.plan` of its contract, one or a list (T16618).
+ * The only stored link between the two; from the plan it is read the other way round.
+ */
+export interface GoalPlanLink {
+  /** Slug of the plan, or its document id when it has none. */
+  ref: string;
+  /** SHA-256 of the plan text the goal was made from. */
+  version: string;
+  /** Task that owns the plan. */
+  task: string;
+  /** Title at that time. */
+  title: string;
+}
+
+/** A plan as a goal or a task names it (T16618). */
+export interface GoalPlanView {
+  /** Slug of the plan, or its document id when it has none. */
+  ref: string;
+  /** Its title. */
+  title: string;
+  /** Tasks that own it. A task its text only mentions is not one of them. */
+  tasks: string[];
+  /** Its state (`draft`, `proposed`, `accepted`, …); `null` when the document is gone. */
+  state: string | null;
+  /** Prints it. */
+  read: string;
+  /** Makes a goal from it; set when it has none. */
+  start?: string;
+}
+
+/** What `cleo plan start` did (T16618). */
+export interface PlanStartResult {
+  /** The goal's slug. */
+  goal: string;
+  /** `false` when the plan already had this goal; then nothing was written. */
+  created: boolean;
+  /** The goal's state; `draft` until somebody starts it. */
+  status: string;
+  /** The plan. */
+  plan: GoalPlanView;
+  /** Set when the plan was edited since the goal was made from it. */
+  planChange?: PlanChange;
+  /** Task whose criteria the goal proves. */
+  task: string;
+  /** Number of criteria. */
+  criteria: number;
+  /** The command that goes on. */
+  next: string;
+  /** What the CLEO store does not hold of the goal, when anything. */
+  gap?: string;
+}
+
+/** One criterion of a goal in a trace, without its text. */
+export interface TracedGoalCriterion {
+  /** `C1`, `I1`, … */
+  id: string;
+  /** The runtime's state for it. */
+  status: string;
+  /** Task criteria it proves (`T12#AC1`). One that no longer exists keeps its stored id. */
+  proves: string[];
+  /** Where it stood before a split or combine, the first place first (`goal#C2`). */
+  cameFrom?: string[];
+}
+
+/** One goal in a trace. */
+export interface TracedGoal {
+  /** Its slug. */
+  goal: string;
+  /** Its run; `null` for a draft. */
+  runId: string | null;
+  /** Its title. */
+  title: string;
+  /** Its state. */
+  status: string;
+  /** Tasks it serves. */
+  tasks: string[];
+  /** Plans it belongs to. */
+  plans: string[];
+  /** Goals its criteria came from. */
+  from: string[];
+  /** Goals its criteria went to. */
+  became: string[];
+  /** The criteria that stand in it now. */
+  criteria: TracedGoalCriterion[];
+  /** Criteria left out of `criteria`; ask for one as `<goal>#C<n>`. */
+  more?: number;
+  /** Set when only the copy in the CLEO store is left. */
+  stored?: true;
+}
+
+/** One task in a trace. */
+export interface TracedTask {
+  /** Its id in this project. */
+  id: string;
+  /** Its title; `null` when this project has no such task. */
+  title: string | null;
+  /** Its status. */
+  status: string | null;
+  /** Its parent. */
+  parent: string | null;
+  /** Its criteria, each with the goal criteria that prove it. */
+  criteria: { id: string; text: string; provedBy: { at: string; status: string }[] }[];
+  /** Criteria left out of `criteria`; ask for one as `<task>#AC<n>`. */
+  more?: number;
+}
+
+/** What belongs to one task, criterion, goal or plan of a project, both ways (T16618). */
+export interface TraceResult {
+  /** The project all ids below belong to. */
+  project: string;
+  /** What was asked for. */
+  asked: { kind: 'task' | 'criterion' | 'goal' | 'goal-criterion' | 'plan'; id: string };
+  /** The tasks. */
+  tasks: TracedTask[];
+  /** The goals, with the ones before and after a split or combine. */
+  goals: TracedGoal[];
+  /** The plans, each with its goals. */
+  plans: (GoalPlanView & { goals: string[] })[];
+  /** Goals of the project that could not be read, so a link of theirs may be missing. */
+  unread?: string[];
+}
+
 /** A drafted goal and the CLEO tasks it serves, from its `goal.yaml` (T13821). */
 export interface GoalDraftEntry {
   /** Goal slug (its directory under `.opencode/goals/`). */
@@ -572,8 +732,59 @@ export interface GoalDraftEntry {
   title: string | null;
   /** CLEO tasks the goal serves: `cleo.tasks` plus every task a criterion proves. */
   tasks: string[];
+  /** Plans it was made from. */
+  plans?: GoalPlanLink[];
   /** Why the contract could not be read, when it could not. */
   problem?: string;
+}
+
+/**
+ * CLEO's Stop hook in the harness a goal runs in (T16503).
+ *
+ * - `not-configured`: the hook file holds no CLEO Stop hook.
+ * - `untrusted`: it does, but Codex has no trust record for it and skips it.
+ * - `installed`: it is there; no Stop of this goal has arrived yet.
+ * - `delivered`: a Stop of this goal has arrived.
+ * - `unknown`: CLEO does not know the file, or cannot read it.
+ */
+export type GoalHookState = 'not-configured' | 'untrusted' | 'installed' | 'delivered' | 'unknown';
+
+/**
+ * Whether the program that continues a goal is in place in one harness (T16655): CLEO's Stop
+ * hook, which runs at the end of each turn. Read from its hook file; no Stop proves it yet.
+ */
+export interface GoalHarnessHook {
+  /** `no`: without the hook a goal stops at the end of the turn. `unknown`: only a Stop proves more. */
+  driven: 'no' | 'unknown';
+  /** The harness, as `cleo goal install --harness` names it; `null` when CLEO cannot tell. */
+  harness: string | null;
+  /** What its hook file says. */
+  hook: Exclude<GoalHookState, 'delivered'>;
+  /** What that means for a goal, in plain words. */
+  line: string;
+  /** What a person has to do. Absent when nothing is missing. */
+  fix?: string;
+  /** The hook file; `null` for a harness whose file CLEO does not know. */
+  file: string | null;
+}
+
+/** Whether a harness is driving an unfinished goal now (T16503). */
+export interface GoalDriver {
+  /**
+   * `yes`: a turn ended in the last 30 minutes. `held`: the run waits, is paused,
+   * blocked, in review or at a limit. `no`: its Stop hook is missing or not trusted.
+   */
+  driven: 'yes' | 'held' | 'no' | 'unknown';
+  /** End of the last recorded turn, epoch milliseconds; `null` when none is recorded. */
+  lastTurnAt: number | null;
+  /** Since when no turn has ended: the last turn or a later binding; `null` when neither is known. */
+  quietSince: number | null;
+  /** The Stop hook that continues the goal. */
+  hook: GoalHookState;
+  /** The answer in plain words. Can name a local file: not for a remote reader. */
+  line: string;
+  /** The next step. Can name a harness session: not for a remote reader. */
+  fix?: string;
 }
 
 /**
@@ -587,10 +798,36 @@ export interface GoalStatusReport {
   install?: string[];
   /** The live run, from `cleo-goal status --json`; null when not installed. */
   live: GoalRuntimeStatus | null;
-  /** Why the harness cannot continue this goal and how to proceed. */
+  /** A bounded comparison with the live board. No proof is changed. */
+  criterionChanges?: string;
+  /** Why the harness cannot continue this goal, or why that is unproven, and how to proceed. */
   continuationWarning?: string;
+  /** Whether a host drives the run now; absent when no unfinished run is reported. */
+  driver?: GoalDriver;
+  /**
+   * Set when the plan of the live goal was edited after the run started (T16617), or that of a
+   * draft of the task since it was made (T16618).
+   */
+  planChange?: PlanChange;
   /** The drafted goals (filtered to one task with `--task`). */
   goals: GoalDraftEntry[];
+  /** With `--task`: the plans of the task, and how to make a goal from one that has none. */
+  plans?: GoalPlanView[];
+  /** Why the plans could not be read, when they could not. */
+  plansUnread?: string;
+  /**
+   * Other checkouts of the project that keep goals. This report is about one checkout, so an
+   * empty one with this field is not "no goal" (T16656).
+   */
+  elsewhere?: { folders: string[]; read: string };
+  /** Set when the task asked for is unknown here: the id can belong to another project (T16683). */
+  unknownTask?: {
+    note: string;
+    /** Projects of this computer with a goal for that id. */
+    projects: { project: string; goals: string[]; read: string }[];
+  };
+  /** Open goals whose folder is gone: the stored copy has them (T16651). */
+  filesMissing?: { goal: string; folder: string; continue?: string }[];
 }
 
 /**

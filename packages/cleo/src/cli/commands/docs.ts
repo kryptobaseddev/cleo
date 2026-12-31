@@ -657,6 +657,7 @@ const fetchCommand = defineCommand({
     name: 'fetch',
     description:
       'Retrieve attachment metadata and bytes by slug, attachment ID (att_*), or SHA-256 hex. ' +
+      'The words of a slug or title open the doc when they name exactly one, and list the docs when they name several. ' +
       'Files <= 1 MB carry decoded text or base64 binary inline; larger files report the storage path only. ' +
       'Pass --no-content for a metadata-only envelope; it takes precedence over --content/--decoded in either order. ' +
       'Pass --content (alias --decoded) to emit the decoded UTF-8 document body to stdout instead ' +
@@ -741,6 +742,11 @@ const fetchCommand = defineCommand({
         process.exit(ExitCode.NOT_FOUND);
       }
 
+      // T16616: the body goes to stdout, so say on stderr which doc some words opened.
+      if (result.note) {
+        process.stderr.write(`${result.note}\n`); // json-stream-hygiene-allowed: raw-body mode emits no envelope to carry the note (T16616)
+      }
+
       // Raw document body is the user-requested output of this mode —
       // emitted to stdout for piping. Not chrome.
       process.stdout.write(result.content); // stdout-discipline-allowed: decoded-text fetch payload (T10970) // stdout-write-allowed: decoded-text fetch payload (T10970)
@@ -769,6 +775,9 @@ const removeCommand = defineCommand({
     description:
       'Remove an attachment ref from an owner entity. ' +
       'When refCount reaches zero the blob file is purged from disk. ' +
+      'A doc it had replaced stays superseded and never comes back into force by itself: it is then ' +
+      'replaced by the next doc in the chain, or docs fetch shows lineage.noCurrentDoc and, when both docs ' +
+      'have a version history, the removed one in lineage.successorRemoved. ' +
       'Output flags: --json and --output envelope|id|table|count|silent are accepted consistently.',
   },
   args: {
@@ -780,6 +789,7 @@ const removeCommand = defineCommand({
     from: {
       type: 'string',
       description: 'Owner entity ID to remove the attachment ref from (required)',
+      required: true,
     },
     ...docsOutputArgs,
   },
@@ -1165,7 +1175,7 @@ const queryCommand = defineCommand({
       '  cleo docs query --similar <slug>  Find similar to a slug\n' +
       '  cleo docs query --for <id>     Rank for an entity\n\n' +
       'Common flags: --limit <n>, --type <kind>, --json\n' +
-      'Free-text search flags: --owner <id>\n' +
+      'Free-text search flags: --owner <id>, --project <registered name or ID>\n' +
       'Similar-to-slug flags: --threshold <0..1>, --all-kinds\n' +
       'Entity-ranking flags: --text "<query>"\n\n' +
       docsOutputFlagHelp,
@@ -1191,6 +1201,10 @@ const queryCommand = defineCommand({
     type: {
       type: 'string',
       description: 'Filter by taxonomy type: spec|adr|research|handoff|note|llm-readme',
+    },
+    project: {
+      type: 'string',
+      description: 'Read only from a registered local project by name or ID (free-text search)',
     },
     owner: {
       type: 'string',
@@ -1232,7 +1246,16 @@ const queryCommand = defineCommand({
     const textQuery = typeof args.query === 'string' ? String(args.query) : '';
     const customQuery = typeof args.text === 'string' ? String(args.text) : undefined;
     const typeFilter = typeof args.type === 'string' ? String(args.type) : undefined;
-    const ownerScope = typeof args.owner === 'string' ? String(args.owner) : undefined;
+    const ownerScope = typeof args.owner === 'string' ? args.owner.trim() : undefined;
+    const project = typeof args.project === 'string' ? args.project.trim() : undefined;
+    if (ownerScope === '' || project === '' || (project !== undefined && !textQuery)) {
+      cliError(
+        'Use a nonempty --owner or --project with a free-text query',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+    }
 
     const modes = [];
     if (similarSlug.length > 0) modes.push('--similar');
@@ -1311,6 +1334,7 @@ const queryCommand = defineCommand({
       } else {
         const result = await dispatchDocsRaw('query', 'search', {
           query: textQuery,
+          ...(project ? { project } : {}),
           ...(ownerScope ? { ownerId: ownerScope } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(typeFilter ? { type: typeFilter } : {}),
@@ -1957,7 +1981,7 @@ const doctorCommand = defineCommand({
       description:
         'Comma-separated repair classes to plan and apply (T14174): dangling-pointers, ' +
         'doc-version-skew, empty-provenance, wikilinks-drift, legacy-blob-coverage, ' +
-        'conduit-history-gaps, publication-ledger-drift. Other classes are left untouched.',
+        'conduit-history-gaps, publication-ledger-drift, returned-text. Other classes are left untouched.',
     },
     publication: {
       type: 'string',

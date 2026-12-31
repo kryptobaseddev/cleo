@@ -68,6 +68,42 @@ describe('system/backup', () => {
     await rm(testDir, { recursive: true, force: true });
   });
 
+  it('a kept backup outlives the rotation, and the list says why (T16713)', async () => {
+    vi.doMock('../../store/sqlite.js', () => ({
+      getDb: vi.fn().mockResolvedValue({}),
+      getNativeDb: () => null,
+    }));
+    writeFileSync(join(testDir, '.cleo', 'config.json'), '{}');
+    const dir = join(testDir, '.cleo', 'backups', 'sqlite');
+    const { createBackup, keepBackup, listSystemBackups, releaseBackup } = await import(
+      '../backup.js'
+    );
+    const kept = await createBackup(testDir, { keep: 'sync fault open' });
+    const later = await createBackup(testDir, { maxSnapshots: 1 });
+    await createBackup(testDir, { maxSnapshots: 1 });
+    writeFileSync(join(dir, 'tasks-20260101-000000.db'), 'x');
+    const run = 'session-end-20260101-000000';
+    expect(keepBackup(testDir, { backupId: run, reason: 'rollback' })).toEqual({
+      backupId: run,
+      kept: true,
+      reason: 'rollback',
+    });
+
+    const entry = (id: string) => listSystemBackups(testDir).find((b) => b.backupId === id);
+    expect(entry(kept.backupId)).toMatchObject({ pinned: true, pinnedReason: 'sync fault open' });
+    expect(entry(run)).toMatchObject({ pinned: true, pinnedReason: 'rollback' });
+    expect(entry(later.backupId)).toBeUndefined();
+
+    for (const backupId of [kept.backupId, run]) {
+      expect(releaseBackup(testDir, { backupId, reason: 'settled' })).toMatchObject({
+        kept: false,
+        wasKept: true,
+      });
+      expect(entry(backupId)?.pinned).toBeUndefined();
+    }
+    expect(() => keepBackup(testDir, { backupId: '../config', reason: 'x' })).toThrow('not found');
+  });
+
   it('createBackup snapshots SQLite files via VACUUM INTO and JSON via atomic write', async () => {
     const tasksExec = vi.fn((sql: string) => {
       // Simulate VACUUM INTO by creating the destination file.
@@ -397,6 +433,17 @@ describe('system/backup', () => {
     rmSync(join(testDir, '.cleo', 'cleo.db'));
     const withoutStore = await createBackup(testDir);
     expect(withoutStore.captureErrors).toBeUndefined();
+  });
+
+  it('records the original open failure when an existing store cannot be captured (T13755)', async () => {
+    vi.doMock('../../store/sqlite.js', () => ({
+      getDb: vi.fn().mockRejectedValue(new Error('store denied by guard')),
+      getNativeDb: () => null,
+    }));
+    writeFileSync(join(testDir, '.cleo', 'cleo.db'), 'live-store');
+    const { createBackup } = await import('../backup.js');
+    const backup = await createBackup(testDir);
+    expect(backup.captureErrors).toEqual([{ target: 'cleo.db', error: 'store denied by guard' }]);
   });
 
   it('listSystemBackups reads sidecars from the canonical sqlite/ directory', async () => {

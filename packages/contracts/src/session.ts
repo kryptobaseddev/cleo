@@ -7,6 +7,8 @@
  * @epic T4454
  */
 
+import type { GoalHarnessHook } from './goal-contract.js';
+import type { ResumeSavedStates } from './saved-state.js';
 import type { SessionStatus } from './status-registry.js';
 
 export type { SessionStatus };
@@ -69,6 +71,8 @@ export interface SessionScope {
 
 /** Session statistics. */
 export interface SessionStats {
+  /** Status/show only. Older or pruned task events may be missing. Zero does not prove inactivity. */
+  taskCountCoverage?: 'lower-bound' | 'unavailable';
   /** Assignments (including lapsed leases) observed in the transaction that ended this session. Historical only. */
   claimsAtEnd?: { endedAt: string; taskIds: string[] };
   /** Number of tasks completed during this session. */
@@ -234,6 +238,10 @@ export interface SessionStartResult {
 export interface SessionStartWarnings {
   /** One line per finding, each naming the files and the fix. */
   storeSafetyWarnings?: string[];
+  /** What the starting agent saved last, in one line (T16577). `cleo resume` prints it whole. */
+  savedStates?: ResumeSavedStates;
+  /** With an open goal: whether the program that continues it is in place in this harness (T16655). */
+  goalDriver?: GoalHarnessHook;
 }
 
 /**
