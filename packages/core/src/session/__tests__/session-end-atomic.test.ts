@@ -1493,6 +1493,41 @@ describe('session end mailbox (T15648)', () => {
       expect(await expectLeft(box)).toContain(NEXT);
     });
 
+    // A start in the same conversation moves its key and keeps this row for the old session (T15649).
+    it.each([
+      'without',
+      'with',
+    ])('leaves it to a session of another name that took the conversation, %s a saved claim', async (saved) => {
+      exec('DELETE FROM session_terminal_bindings');
+      await setAgent(NEXT, 'office-lead');
+      bind(KEY, NEXT, 'provider');
+      bind(`${KEY}|session:${SID}`, SID, 'provider');
+      const box = held(HARNESS);
+      if (saved === 'with') await saveClaim(HARNESS);
+      expect(await expectLeft(box)).toContain(`belongs to active session ${NEXT}`);
+    });
+
+    it('keeps its own release in doubt when a helper of the same name starts before the next end', async () => {
+      const box = agentmbx({ answer: PENDING_RELEASE, frees: false });
+      expect(await sessionEnd(root, NOTE)).toMatchObject(refused);
+      await setAgent(NEXT, MAILBOX);
+      bind(`${KEY}|agent:${MAILBOX}`, NEXT, 'agent');
+      expect(await sessionEnd(root)).toMatchObject({
+        ...refused,
+        error: { ...refused.error, details: { mailbox: { receiptId: RECEIPT.id } } },
+      });
+      box.receipt = RECEIPT;
+      box.held = false;
+      expect(await sessionEnd(root)).toMatchObject(released);
+      expect(box.released).toHaveLength(1);
+    });
+
+    it('names a saved claim it did not use when AgentMBX is disabled', async () => {
+      await saveClaim(THERE);
+      fault.mbx = async () => ({ missing: true, exitCode: null, stdout: '', stderr: '' });
+      expect(await sessionEnd(root, NOTE)).toMatchObject(endedLeaving(`claude session ${THERE}`));
+    });
+
     it('leaves the mailbox of a worker to the session that runs in the holding conversation', async () => {
       exec('DELETE FROM session_terminal_bindings');
       await recordWorker(
