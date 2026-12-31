@@ -1018,7 +1018,10 @@ export const NEXUS_REVOKED_REASON_ERRORS: Readonly<
   reenrolled: {
     code: 'E_NEXUS_NOT_SIGNED_IN',
     message: "this device's credential was replaced by a newer login of the same device",
-    fix: LOGIN,
+    // E1 normally reuses the stored device identity. A copied CLEO home on
+    // another computer may hold that same identity: blindly logging in again
+    // can replace the credential that the other computer is still using.
+    fix: 'verify this device ID is not in use on another active computer before running `cleo login nexus`; if a CLEO home was copied, preserve both stores and provision a distinct device identity instead',
   },
   'signed-out': {
     code: 'E_NEXUS_NOT_SIGNED_IN',
