@@ -316,7 +316,7 @@ Append ONE entry via `cleo manifest append --entry '<json>'` (writes to pipeline
 If all deliverables cannot be produced:
 
 1. Complete what is possible
-2. Document partial progress in output file
+2. Document partial progress on the task with `cleo docs add`
 3. Set manifest `"status": "partial"`
 4. Add blocking items to `needs_followup`
 5. Complete task (partial work is progress)
@@ -326,7 +326,7 @@ If all deliverables cannot be produced:
 
 If work cannot proceed (missing dependencies, access issues, unclear requirements):
 
-1. Document blocking reason in output file
+1. Document blocking reason on the task with `cleo docs add`
 2. Set manifest `"status": "blocked"`
 3. Add blocker details to `needs_followup`
 4. Do NOT complete task

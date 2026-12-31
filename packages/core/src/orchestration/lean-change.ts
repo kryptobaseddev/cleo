@@ -35,7 +35,7 @@ export const LEAN_CHANGE_LINE = `Make the smallest complete change: skip anythin
  * spawn prompt, and in the SubagentStart hook for helpers that get no spawn prompt.
  */
 export const AGENT_SCRATCH_RULE =
-  'Scratch: heavy copies and builds go to the remote server when one is set up. One store copy at a time. Evidence goes on the task: a text with `cleo docs add` (synced), the rest and private texts into the folder of `cleo save --evidence <taskId>`; no secrets, no customer data, no store copies. No state file: `cleo save "<state>"`. At the end clean up your own scratch folder, only yours, and report what stays and why.';
+  'Scratch: heavy copies and builds on the remote server if set up; one store copy at a time. Evidence: a text with `cleo docs add` (synced), the rest and private texts into the folder of `cleo save --evidence <taskId>`; no secrets, no customer data, no store copies. State: `cleo save "<state>"`, no file. At the end clean up your own scratch folder, and report what stays.';
 
 /** Per-level rule paragraph (`off` has none). */
 const LEVEL_LINES: Readonly<Record<Exclude<LeanLevel, 'off'>, string>> = {
