@@ -136,9 +136,9 @@ export async function takeInSideFiles(
   const { open, told } = noted(turn, env);
   const repo = repositoryOf(join(resolve(turn.cwd), 'x'));
   const fresh = repo === null ? [] : newFiles(repo, lastLook(turn, env), env);
-  const files = [
-    ...new Set([...open, ...fresh.filter((path) => !isBehindPrivateLink(path)).map(realPath)]),
-  ];
+  const found = new Set(open);
+  for (const path of fresh) if (!(await isBehindPrivateLink(path))) found.add(realPath(path));
+  const files = [...found];
   // Most turns end here, before the config reader is loaded.
   if (files.length === 0) return [];
   const { mode, by, exclude } = await resolveSideFileMode(env, project);
@@ -152,7 +152,7 @@ export async function takeInSideFiles(
   leave(files.slice(MAX_FILES));
   for (const [at, path] of files.slice(0, MAX_FILES).entries()) {
     const text = readText(path, env);
-    const verdict = judge({ text, generated: false }, path, turn, env);
+    const verdict = await judge({ text, generated: false }, path, turn, env);
     const wanted =
       (verdict.action === 'refuse' || verdict.action === 'mirror') &&
       verdict.reason !== 'private-folder' &&
@@ -207,7 +207,13 @@ export async function sideFilesInCommit(
     const path = realPath(written);
     if (isSecretFile(path)) continue;
     const text = readText(path, env);
-    const verdict = judge({ text, generated: false, written: [written] }, path, call, env, true);
+    const verdict = await judge(
+      { text, generated: false, written: [written] },
+      path,
+      call,
+      env,
+      true,
+    );
     if (verdict.action !== 'refuse' || text === null || text.trim() === '') continue;
     const { mode, by, exclude } = await resolveSideFileMode(env, project);
     if (mode === 'off') noteOff(call, env, by);

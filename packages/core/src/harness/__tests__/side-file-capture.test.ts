@@ -538,7 +538,7 @@ describe('captureSideFiles', () => {
     expect(lines()).toMatchObject([{ result: 'failed' }]);
   });
 
-  it("only counts an agent's notes, and not when the person named the file", () => {
+  it("only counts an agent's notes, and not when the person named the file", async () => {
     const text = 'the third run failed because the lease of the other lead was still alive';
     // Not below the test's own folder: that one is temporary, where nothing is kept.
     const judged = (named: boolean) =>
@@ -554,8 +554,8 @@ describe('captureSideFiles', () => {
         },
         { HOME: home },
       );
-    expect(judged(false)).toMatchObject({ action: 'count', reason: 'agent-notes' });
-    expect(judged(true).reason).toBe('named-by-person');
+    expect(await judged(false)).toMatchObject({ action: 'count', reason: 'agent-notes' });
+    expect((await judged(true)).reason).toBe('named-by-person');
   });
 
   it('stores a page of an agent, lets it through and says so', async () => {

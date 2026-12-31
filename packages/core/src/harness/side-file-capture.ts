@@ -23,15 +23,12 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readlinkSync,
   realpathSync,
-  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { boundedExecOptions, gitFolderOf, sharedGitFolderOf } from '@cleocode/paths';
@@ -190,8 +187,10 @@ function saysIgnored(repo: string, options: readonly string[], path: string): bo
  *
  * @param from - the folder whose `.gitignore` is the first to count; those above it follow.
  */
-function isIgnoredAsFolder(repo: string, from: string, path: string): boolean {
-  const stage = mkdtempSync(join(tmpdir(), 'cleo-rules-'));
+async function isIgnoredAsFolder(repo: string, from: string, path: string): Promise<boolean> {
+  // Loaded only here: most writes meet no link.
+  const { allocateScratch, releaseScratch } = await import('../paths.js');
+  const stage = allocateScratch({ owner: 'harness/side-file', purpose: 'rules' });
   try {
     for (let dir = from; ; dir = dirname(dir)) {
       const rules = join(dir, '.gitignore');
@@ -206,7 +205,7 @@ function isIgnoredAsFolder(repo: string, from: string, path: string): boolean {
     const options = [`--work-tree=${stage}`, 'check-ignore', '-q', '--no-index'];
     return saysIgnored(repo, options, relative(repo, path));
   } finally {
-    rmSync(stage, { recursive: true, force: true });
+    releaseScratch(stage);
   }
 }
 
@@ -289,17 +288,19 @@ function placesOf(path: string): Place[] {
  * @param path - the file, or the first link on the way to it.
  * @param beyond - the way on from the link.
  */
-function isPrivateAbove(path: string, beyond = ''): boolean {
+async function isPrivateAbove(path: string, beyond = ''): Promise<boolean> {
   try {
-    return placesOf(path).some(({ file, below, repo }) => {
+    for (const { file, below, repo } of placesOf(path)) {
       if (isInDotFolder(join(file, beyond))) return true;
-      if (repo === null) return false;
+      if (repo === null) continue;
       // In a repository further down only the rules count: with its index git gives no answer
       // about a file in a submodule.
       const rules = below === path ? [] : ['--no-index'];
       if (saysIgnored(repo, ['check-ignore', '-q', ...rules], file)) return true;
-      return beyond !== '' && isIgnoredAsFolder(repo, dirname(below), join(file, beyond));
-    });
+      const from = dirname(below);
+      if (beyond !== '' && (await isIgnoredAsFolder(repo, from, join(file, beyond)))) return true;
+    }
+    return false;
   } catch {
     return true;
   }
@@ -341,7 +342,7 @@ function firstLink(path: string): string | undefined {
  *
  * @param path - the path as it was written, links not resolved.
  */
-export function isBehindPrivateLink(path: string): boolean {
+export async function isBehindPrivateLink(path: string): Promise<boolean> {
   try {
     let rest = path;
     // One link may lead to the next; so many are a circle.
@@ -349,7 +350,7 @@ export function isBehindPrivateLink(path: string): boolean {
       const link = firstLink(rest);
       if (link === undefined) return false;
       const beyond = relative(link, rest);
-      if (isPrivateAbove(link, beyond)) return true;
+      if (await isPrivateAbove(link, beyond)) return true;
       rest = resolve(dirname(link), readlinkSync(link), beyond);
     }
   } catch {
@@ -400,14 +401,21 @@ function inOne(writes: readonly ToolWrite[]): JudgedWrite {
   };
 }
 
+/** Whether git or a folder keeps the file private, by its path or by one it was written through. */
+async function isPrivate(path: string, written: readonly string[] = []): Promise<boolean> {
+  if (await isPrivateAbove(path)) return true;
+  for (const way of written) if (await isBehindPrivateLink(way)) return true;
+  return false;
+}
+
 /** Decide one write; git and the person's messages are asked only when it matters. */
-export function judge(
+export async function judge(
   write: JudgedWrite,
   path: string,
   call: SideFileCaller,
   env: Env,
   staged = false,
-): SideFileVerdict {
+): Promise<SideFileVerdict> {
   const repo = repositoryOf(path);
   const facts = {
     path,
@@ -429,7 +437,7 @@ export function judge(
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
       named: ours && isAskedFor(call, path, env),
-      ignored: ours && (isPrivateAbove(path) || (write.written ?? []).some(isBehindPrivateLink)),
+      ignored: ours && (await isPrivate(path, write.written)),
     },
     env,
   );
@@ -670,7 +678,7 @@ export async function captureSideFiles(
     let verdict: SideFileVerdict | null = null;
     let why = 'stored';
     try {
-      verdict = judge(inOne(file.writes), path, call, env);
+      verdict = await judge(inOne(file.writes), path, call, env);
       if (verdict.action === 'pass') continue;
       if (verdict.action === 'count') why = 'counted';
       else {
