@@ -21,6 +21,7 @@ import {
   readdirSync,
   realpathSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -31,7 +32,7 @@ import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { DeviceScope } from '@cleocode/contracts/cloud';
 import { getCleoHome } from '@cleocode/paths';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import { nexusCredentialsPath } from '../nexus-credentials.js';
 import {
@@ -285,6 +286,46 @@ describe.skipIf(!posix)('copied-device hold', () => {
     await store.update((tx) => expect(tx.get(API, USER_A)?.deviceId).toBe(entry.deviceId));
     expect(statSync(home).mode & 0o777).toBe(0o750);
     expect(readFileSync(location, 'utf-8')).toBe(bytes);
+  });
+
+  it('refuses a changed pre-lock directory inode before making a transient lock', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const bytes = readFileSync(location, 'utf-8');
+    const movedHome = join(dir, 'moved-home');
+    // Deterministically introduce a same-UID rename after the first secure
+    // path snapshot. The replacement has identical sealed file bytes, but
+    // not the directory identity; the pre-lock guard must refuse it.
+    const internal = store as unknown as {
+      assertRecoveryDirectory(expected?: readonly string[]): string[];
+    };
+    const check = internal.assertRecoveryDirectory.bind(store);
+    const spy = vi.spyOn(internal, 'assertRecoveryDirectory').mockImplementationOnce((expected) => {
+      const originalIdentity = check(expected);
+      renameSync(home, movedHome);
+      mkdirSync(home, { mode: 0o700 });
+      writeFileSync(location, bytes, { mode: 0o600 });
+      return originalIdentity;
+    });
+    try {
+      await storeError(
+        store.holdForCopiedDeviceRecovery({
+          origin: ORIGIN,
+          userId: USER_A,
+          deviceId: entry.deviceId,
+          credentialId: entry.current.credentialId,
+        }),
+        'E_NEXUS_DEVICE_LOCK_COMPROMISED',
+      );
+      expect(readFileSync(location, 'utf-8')).toBe(bytes);
+      expect(readFileSync(join(movedHome, 'nexus-device.json'), 'utf-8')).toBe(bytes);
+      expect(readdirSync(home)).toEqual(['nexus-device.json']);
+      expect(readdirSync(movedHome)).not.toContain('nexus-device.json.lock');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('refuses to quarantine multiple accounts or a missing device store', async () => {
