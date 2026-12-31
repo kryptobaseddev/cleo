@@ -40,6 +40,13 @@ const trustStateSchema = z.object({
   revoked: z.array(z.string()),
 });
 
+/** Files the newest snapshot lacks, since when, and the last snapshot that has them (T16798). */
+export const missingSchema = z.object({
+  since: z.string(),
+  snapshot: z.string(),
+  files: z.array(z.string()),
+});
+
 const streamStateSchema = z.looseObject({
   /** The snapshot this store last pushed or restored. */
   lastCheckpointId: z.string().nullable(),
@@ -57,6 +64,8 @@ const streamStateSchema = z.looseObject({
       /** The pushed snapshot's marks and per-path digests, for a recovered push (#1773 R6). */
       gitTracked: z.array(z.string()).optional(),
       files: z.record(z.string(), z.string()).optional(),
+      /** What it lacks of earlier ones; null when confirmed (T16798). */
+      missing: missingSchema.nullish(),
     })
     .optional(),
   /**
@@ -75,14 +84,20 @@ const streamStateSchema = z.looseObject({
    * The snapshot of this store that Cleo Nexus refused, until one is stored or restored (T16797).
    * `since` is the first refusal in a row.
    */
-  refused: z.object({ since: z.string(), reason: z.string(), fix: z.string() }).optional(),
+  refused: z
+    .object({
+      since: z.string(),
+      reason: z.string(),
+      fix: z.string(),
+      /** The missing files it named: what `--confirm-missing` confirms (T16798). */
+      files: z.array(z.string()).optional(),
+    })
+    .optional(),
   /**
    * Files a stored snapshot no longer has, until they are back or the person confirms (T16798).
    * `snapshot` is the last one that has them.
    */
-  missing: z
-    .object({ since: z.string(), snapshot: z.string(), files: z.array(z.string()) })
-    .optional(),
+  missing: missingSchema.optional(),
 });
 
 const accountStateSchema = z.looseObject({
@@ -301,7 +316,11 @@ export class NexusVaultState {
     streamId: string,
     storeRoot: string,
     parentCheckpointId: string | null,
-    pushed: { gitTracked?: readonly string[]; files?: Readonly<Record<string, string>> } = {},
+    pushed: {
+      gitTracked?: readonly string[];
+      files?: Readonly<Record<string, string>>;
+      missing?: VaultStreamState['missing'] | null;
+    } = {},
   ): void {
     this.update((s) => {
       const streams = this.account(s, apiUrl, userId).streams;
@@ -320,6 +339,7 @@ export class NexusVaultState {
             ? { gitTracked: [...pushed.gitTracked].sort() }
             : {}),
           ...(pushed.files !== undefined ? { files: { ...pushed.files } } : {}),
+          ...(pushed.missing !== undefined ? { missing: pushed.missing } : {}),
         },
       };
     });
@@ -334,7 +354,7 @@ export class NexusVaultState {
     userId: string,
     streamId: string,
     storeRoot: string,
-    refusal: { readonly reason: string; readonly fix: string },
+    refusal: { readonly reason: string; readonly fix: string; readonly files?: string[] },
   ): void {
     this.update((s) => {
       const streams = this.account(s, apiUrl, userId).streams;

@@ -31,6 +31,8 @@ export interface MissingFiles {
   readonly other: readonly string[];
   /** A sudden large loss, in words, or null. */
   readonly large: string | null;
+  /** Every path of the two lists, with each place that held the bytes of a document. */
+  readonly paths: readonly string[];
 }
 
 /**
@@ -73,12 +75,17 @@ export function missingFromSnapshot(o: {
   });
   const referred = new Map<string, { path: string; document: string }>();
   const other: string[] = [];
+  const paths: string[] = [];
   for (const path of lost) {
     const hash = contentOf(path);
     const document = hash === null ? null : o.documentOf(hash);
     if (hash !== null && document !== null) {
       if (!referred.has(hash)) referred.set(hash, { path, document });
-    } else if (!o.removed.has(path)) other.push(path);
+      paths.push(path);
+    } else if (!o.removed.has(path)) {
+      other.push(path);
+      paths.push(path);
+    }
   }
   const unexplained = referred.size + other.length;
   const gone = new Set(lost.filter((p) => !o.removed.has(p)));
@@ -98,6 +105,7 @@ export function missingFromSnapshot(o: {
         : part
           ? `${unexplained} of ${known.length} files`
           : null,
+    paths,
   };
 }
 

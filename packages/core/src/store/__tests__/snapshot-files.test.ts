@@ -42,7 +42,7 @@ describe('missingFromSnapshot (T16798)', () => {
   it('names a lost document although a new file makes the count the same', () => {
     expect(
       compare([blob(A), 'x/one.md'], ['x/one.md', 'x/two.md'], { documents: { [A]: 'guide' } }),
-    ).toEqual({
+    ).toMatchObject({
       referred: [{ path: blob(A), document: 'guide' }],
       other: [],
       large: null,
@@ -52,18 +52,20 @@ describe('missingFromSnapshot (T16798)', () => {
   it('bytes that lie in another place of the store are not lost', () => {
     const o = { documents: { [A]: 'guide' } };
     for (const left of [blob(A), legacy(A), keep(A)]) {
-      expect(compare([blob(A), legacy(A), keep(A)], [left], o)).toEqual({
+      expect(compare([blob(A), legacy(A), keep(A)], [left], o)).toMatchObject({
         referred: [],
         other: [],
         large: null,
       });
     }
     // One document, whatever number of places held it.
-    expect(compare([blob(A), legacy(A), keep(A)], [], o).referred).toHaveLength(1);
+    const lost = compare([blob(A), legacy(A), keep(A)], [], o);
+    expect(lost.referred).toHaveLength(1);
+    expect(lost.paths).toHaveLength(3);
   });
 
   it('bytes nothing refers to, and a removal mark, are no lost document', () => {
-    expect(compare([blob(B), `${keep(B)}.tomb`], [])).toEqual({
+    expect(compare([blob(B), `${keep(B)}.tomb`], [])).toMatchObject({
       referred: [],
       other: [blob(B)],
       large: null,
@@ -72,7 +74,7 @@ describe('missingFromSnapshot (T16798)', () => {
 
   it('a file a CLEO command removed is not missing, but a document is, whoever removed it', () => {
     const known = [blob(A), 'notes/a.md'];
-    expect(compare(known, [], { removed: known, documents: { [A]: 'guide' } })).toEqual({
+    expect(compare(known, [], { removed: known, documents: { [A]: 'guide' } })).toMatchObject({
       referred: [{ path: blob(A), document: 'guide' }],
       other: [],
       large: null,
@@ -86,7 +88,7 @@ describe('missingFromSnapshot (T16798)', () => {
     const small = many('small', 10);
     const known = [...many('big', 200), ...small];
     expect(compare(known, many('big', 200)).large).toBe('the whole folder small (10 files)');
-    expect(compare(known, many('big', 200), { removed: small })).toEqual({
+    expect(compare(known, many('big', 200), { removed: small })).toMatchObject({
       referred: [],
       other: [],
       large: null,
