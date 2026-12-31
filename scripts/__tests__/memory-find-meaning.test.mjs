@@ -1,17 +1,19 @@
 /**
- * What the benchmarks of the search by meaning check and judge by themselves (T16150).
+ * What the benchmarks of the search by meaning check and count by themselves (T16150).
  * It needs no build and no model.
  *
  * @task T16150
  */
+
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { judge, PASS } from '../bench/memory-evidence.mjs';
+import { tally } from '../bench/memory-evidence.mjs';
 import { ARMS, inTurn, spread } from '../bench/memory-find-meaning.mjs';
-import { checkModel, MODEL, makeModelCache } from '../lib/embedding-model.mjs';
+import { copyModel, MODEL, onlyCacheEnv } from '../lib/embedding-model.mjs';
 
 describe('the model folder', () => {
   let root;
@@ -27,38 +29,73 @@ describe('the model folder', () => {
     size: name.length,
     sha256: digest(name),
   }));
-  const fill = () => {
-    mkdirSync(join(root, 'onnx'));
-    for (const { name } of files) writeFileSync(join(root, name), name);
-  };
 
-  it('is taken with the listed bytes, and refused with a missing, longer or changed file', async () => {
-    await expect(checkModel(root, files)).rejects.toThrow('has no file config.json');
-    fill();
-    await expect(checkModel(root, files)).resolves.toBeTruthy();
-    const model = join(root, 'onnx/model.onnx');
-    writeFileSync(model, 'onnx/model.onnx+');
-    await expect(checkModel(root, files)).rejects.toThrow('another size');
-    writeFileSync(model, 'onnx/model.0nnx');
-    await expect(checkModel(root, files)).rejects.toThrow('is not the file of');
+  it('is copied and checked, and refused with a missing, added, longer or changed file', async () => {
+    const model = join(root, 'model');
+    const cache = join(root, 'cache');
+    const copy = () => copyModel(model, cache, files);
+    await expect(copy()).rejects.toThrow('there is no model folder');
+    mkdirSync(join(model, 'onnx'), { recursive: true });
+    writeFileSync(join(model, 'config.json'), 'config.json');
+    await expect(copy()).rejects.toThrow('the listed files and no other');
+    const weights = join(model, 'onnx/model.onnx');
+    writeFileSync(weights, 'onnx/model.onnx');
+    expect(await copy()).toBe(cache);
+    // What happens to the folder afterwards does not reach the copy.
+    writeFileSync(weights, 'onnx/model.onnx+');
+    const copied = join(cache, MODEL.name, 'onnx/model.onnx');
+    expect(readFileSync(copied, 'utf8')).toBe('onnx/model.onnx');
+    await expect(copy()).rejects.toThrow('another size');
+    writeFileSync(weights, 'onnx/model.0nnx');
+    await expect(copy()).rejects.toThrow('is not the file of');
+    writeFileSync(weights, 'onnx/model.onnx');
+    writeFileSync(join(model, 'onnx/other.onnx'), '');
+    await expect(copy()).rejects.toThrow('the listed files and no other');
   });
 
-  it('stands in a cache where the library looks for it, or not at all', () => {
-    fill();
-    const full = makeModelCache(join(root, 'full'), root);
-    expect(existsSync(join(full, MODEL.name, 'onnx/model.onnx'))).toBe(true);
-    const empty = makeModelCache(join(root, 'empty'));
-    expect(existsSync(empty)).toBe(true);
-    expect(existsSync(join(empty, MODEL.name))).toBe(false);
+  it('is all a process may load, and it and its children may open no connection', () => {
+    const tries = `
+      const said = [];
+      const { connect } = require('node:net');
+      for (const go of [
+        () => fetch('http://127.0.0.1:9'),
+        () => connect(9, '127.0.0.1'),
+        () => connect({ port: 9, host: '127.0.0.1' }),
+        () => require('node:http').get('http://127.0.0.1:9/some/path'),
+      ]) {
+        try {
+          const left = await go();
+          await new Promise((_, reject) => left.once('error', reject));
+        } catch (error) {
+          said.push(error.message);
+        }
+      }
+      return said.join();`;
+    const child = `(async () => {${tries}})().then((said) => process.stdout.write(said))`;
+    const parent = `const { spawnSync } = require('node:child_process');
+      process.stdout.write(spawnSync(process.execPath, ['-e', process.argv[1]], { encoding: 'utf8' }).stdout);`;
+    const env = onlyCacheEnv({ PATH: process.env.PATH }, root);
+    const all = Array(4).fill('this benchmark uses no network').join();
+    for (const args of [
+      ['-e', child],
+      ['-e', parent, child],
+    ]) {
+      expect(spawnSync(process.execPath, args, { env, encoding: 'utf8' }).stdout).toBe(all);
+    }
   });
 });
 
 describe('the arms', () => {
-  it('each start a round once before any starts a second one', () => {
-    const firsts = ARMS.map((_, round) => inTurn(ARMS, round)[0].name);
-    expect(new Set(firsts).size).toBe(ARMS.length);
-    expect(inTurn(ARMS, 7)).toHaveLength(ARMS.length);
-    expect(new Set(inTurn(ARMS, 7))).toEqual(new Set(ARMS));
+  it('run at each place in both directions, so that their neighbours change', () => {
+    const rounds = Array.from({ length: 2 * ARMS.length }, (_, round) => inTurn(ARMS, round));
+    for (const order of rounds) expect(new Set(order)).toEqual(new Set(ARMS));
+    for (const place of ARMS.keys()) {
+      const there = rounds.map((order) => order[place]);
+      for (const arm of ARMS) expect(there.filter((one) => one === arm)).toHaveLength(2);
+    }
+    const [model, others] = ['model', 'no model'].map((name) => ARMS.find((a) => a.name === name));
+    const before = rounds.filter((order) => order.indexOf(others) < order.indexOf(model)).length;
+    expect(before).toBe(ARMS.length);
   });
 
   it('are given with the median, the least and the most', () => {
@@ -66,51 +103,59 @@ describe('the arms', () => {
   });
 });
 
-describe('the pass line', () => {
+describe('the count by question', () => {
   const questions = [
-    ...[1, 2, 3, 4].map((n) => ({ id: `other-${n}`, kind: 'related_other_words', right: ['A'] })),
-    { id: 'plain', kind: 'related_same_words', right: ['A'] },
-    ...[1, 2, 3].map((n) => ({ id: `empty-${n}`, kind: 'missing_field', right: [] })),
+    { id: 't1', part: 'tuning', kind: 'related_other_words', right: ['A'] },
+    { id: 't2', part: 'tuning', kind: 'related_other_words', right: ['A'] },
+    { id: 't3', part: 'tuning', kind: 'citations', right: ['A', 'B'] },
+    { id: 't4', part: 'tuning', kind: 'missing_field', right: [] },
+    { id: 'h1', part: 'held_out', kind: 'related_other_words', right: ['A'] },
   ];
-  const answers = (some) => new Map(questions.map(({ id }) => [id, some[id] ?? []]));
-  const off = answers({ plain: ['A'], 'empty-1': ['T'] });
+  const way = (some) => new Map(questions.map(({ id }) => [id, some[id] ?? []]));
+  const lines = tally(
+    questions,
+    {
+      off: way({ t3: ['A', 'B'], t4: ['X'] }),
+      rule: way({ t1: ['X', 'A'], t2: [...Array(10).fill('X'), 'A'], t3: ['A', 'B'], t4: ['X'] }),
+      always: way({ t1: ['A'], t3: ['X', 'A'], t4: ['X', 'Y'], h1: ['A'] }),
+    },
+    new Set(['t1', 't2']),
+  );
+  const none = { more_than_off: [], fewer_than_off: [], later_than_off: [] };
 
-  it('was fixed before any run with vectors', () => {
-    expect(PASS).toEqual({ recall: 0.1, mrr: 0.05, shown: 1 / 3 });
+  it('keeps the halves and the groups apart, and names the questions that reached the vectors', () => {
+    expect(
+      lines.map(({ part, group, questions: count, rule_searched_vectors: reached }) => [
+        part,
+        group,
+        count,
+        reached,
+      ]),
+    ).toEqual([
+      ['tuning', 'in other words', 2, ['t1', 't2']],
+      ['tuning', 'other questions with an answer', 1, []],
+      ['tuning', 'without an answer', 1, []],
+      ['held_out', 'in other words', 1, []],
+    ]);
   });
 
-  it('is met by one more answer in other words, nothing lost and a third that shows more', () => {
-    const on = answers({
-      'other-1': ['B', 'A'],
-      plain: ['A', 'B'],
-      'empty-1': ['T'],
-      'empty-2': ['B'],
-    });
-    expect(judge(questions, off, on)).toEqual({
-      other_words: { questions: 4, recall_off: 0, recall_on: 0.25, mrr_off: 0, mrr_on: 0.125 },
-      plain: { questions: 1, recall_off: 1, recall_on: 1, mrr_off: 1, mrr_on: 1, lost: [] },
-      without_answer: { questions: 3, shows_new: ['empty-2'] },
-      passes: { other_words: true, plain: true, without_answer: true },
-      passed: true,
+  it('counts answers on the first page, gained, lost and moved down', () => {
+    const [words, others] = lines;
+    expect(words.off).toEqual({ found: 0, places: [null, null], ...none });
+    expect(words.rule).toEqual({ found: 1, places: [2, null], ...none, more_than_off: ['t1'] });
+    expect(others.always).toEqual({
+      found: 1,
+      places: [2],
+      ...none,
+      fewer_than_off: ['t3'],
+      later_than_off: ['t3'],
     });
   });
 
-  it.each([
-    ['nothing is gained', { plain: ['A'], 'empty-1': ['T'] }, 'other_words'],
-    [
-      'the answer stands on the second page',
-      { 'other-1': [...Array(10).fill('B'), 'A'], plain: ['A'] },
-      'other_words',
-    ],
-    ['a plain answer moves down', { 'other-1': ['A'], plain: ['B', 'A'] }, 'plain'],
-    [
-      'two of three empty questions show more',
-      { 'other-1': ['A'], plain: ['A'], 'empty-1': ['T', 'B'], 'empty-2': ['B'] },
-      'without_answer',
-    ],
-  ])('is missed when %s', (_what, some, part) => {
-    const { passes, passed } = judge(questions, off, answers(some));
-    expect(passed).toBe(false);
-    expect(passes[part]).toBe(false);
+  it('counts what a question without an answer shows, and what it did not show before', () => {
+    const { off, rule, always } = lines[2];
+    expect(off).toEqual({ shows_something: 1, shows_what_off_does_not: [] });
+    expect(rule).toEqual(off);
+    expect(always).toEqual({ shows_something: 1, shows_what_off_does_not: ['t4'] });
   });
 });

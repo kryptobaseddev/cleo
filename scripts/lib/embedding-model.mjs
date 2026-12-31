@@ -2,16 +2,18 @@
  * The embedding model for benchmarks (T16150): checked against this list, and then the only
  * one that a process can load. Nothing here downloads anything.
  *
- * Preloaded with `--import` and BENCH_MODEL_CACHE set, it limits that process to the folder
- * named there; {@link useOnlyCache} does the same for the process that calls it.
+ * With BENCH_MODEL_CACHE set, whoever imports it is limited to the cache named there. So
+ * {@link onlyCacheEnv} limits a process and all Node processes that it starts, as far as they
+ * pass their environment on.
  *
  * @task T16150
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createReadStream, mkdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
+import { copyFileSync, createReadStream, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { registerHooks } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { Socket } from 'node:net';
+import { dirname, join, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 /**
@@ -47,52 +49,57 @@ export const MODEL = Object.freeze({
 });
 
 /**
- * Refuse a folder that does not hold exactly these files' bytes.
+ * Copy the model into a new cache, as transformers.js looks for it there, and check the copy.
  *
- * @param {string} folder - Holds the files under the names of the list.
+ * @param {string} folder - Holds the files of the list under their names, and no other file.
+ * @param {string} cache - The new cache folder.
  * @param {typeof MODEL.files} [files] - Another list, for tests.
- * @returns {Promise<string>} The real path of the folder.
+ * @returns {Promise<string>} The cache. Nothing uses the folder afterwards.
  */
-export async function checkModel(folder, files = MODEL.files) {
-  const root = realpathSync(resolve(folder));
+export async function copyModel(folder, cache, files = MODEL.files) {
+  assert(statSync(folder, { throwIfNoEntry: false })?.isDirectory(), 'there is no model folder');
+  const found = readdirSync(folder, { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => join(entry.parentPath, entry.name).slice(join(folder, sep).length));
+  assert.deepEqual(
+    found.map((name) => name.replaceAll(sep, '/')).sort(),
+    files.map(({ name }) => name).sort(),
+    'the model folder must hold the listed files and no other',
+  );
   for (const { name, size, sha256 } of files) {
-    const path = join(root, name);
-    const found = statSync(path, { throwIfNoEntry: false });
-    assert(found?.isFile(), `the model folder has no file ${name}`);
-    assert.equal(found.size, size, `${name} has another size than at ${MODEL.commit}`);
+    const copy = join(cache, MODEL.name, name);
+    mkdirSync(dirname(copy), { recursive: true });
+    copyFileSync(join(folder, name), copy);
+    assert.equal(statSync(copy).size, size, `${name} has another size than at ${MODEL.commit}`);
     const hash = createHash('sha256');
-    await pipeline(createReadStream(path), hash);
+    await pipeline(createReadStream(copy), hash);
     assert.equal(hash.digest('hex'), sha256, `${name} is not the file of ${MODEL.commit}`);
   }
-  return root;
-}
-
-/**
- * Make a cache as transformers.js looks for it.
- *
- * @param {string} at - The new cache folder.
- * @param {string} [model] - What {@link checkModel} returned. Without it the cache stays empty.
- * @returns {string} The cache folder.
- */
-export function makeModelCache(at, model) {
-  const place = join(at, MODEL.name);
-  mkdirSync(model ? dirname(place) : at, { recursive: true });
-  if (model) symlinkSync(model, place, 'junction');
-  return at;
+  return cache;
 }
 
 const SHIM = 'bench-transformers:';
 
 /**
- * Let this process load a model from this cache only, and reach no network with `fetch`.
- * The library itself is still loaded only when core asks for it.
+ * Let this process load a model from this cache only, and open no network connection. The
+ * library itself is still loaded only when core asks for it.
  *
- * @param {string} cache - What {@link makeModelCache} returned.
+ * @param {string} cache - A cache folder; an empty one stands for a machine without the model.
  */
 export function useOnlyCache(cache) {
+  const refusal = () => new Error('this benchmark uses no network');
   // The library keeps the fetch that it finds when it is loaded.
   globalThis.fetch = async () => {
-    throw new Error('this benchmark uses no network');
+    throw refusal();
+  };
+  // Everything else in Node connects through a socket. One to a file on this machine may.
+  const { connect } = Socket.prototype;
+  Socket.prototype.connect = function (...args) {
+    const [first] = Array.isArray(args[0]) ? args[0] : args;
+    const local =
+      typeof first === 'object' ? first?.path && !first.port : Number.isNaN(Number(first));
+    if (!local) throw refusal();
+    return Reflect.apply(connect, this, args);
   };
   registerHooks({
     resolve(specifier, context, next) {
@@ -111,5 +118,18 @@ export function useOnlyCache(cache) {
     },
   });
 }
+
+/**
+ * What limits a process started with this environment, and the Node processes that it starts.
+ *
+ * @param {NodeJS.ProcessEnv} env - Its environment.
+ * @param {string} cache - As for {@link useOnlyCache}.
+ * @returns {NodeJS.ProcessEnv} A copy with the limit.
+ */
+export const onlyCacheEnv = (env, cache) => ({
+  ...env,
+  BENCH_MODEL_CACHE: cache,
+  NODE_OPTIONS: `${env.NODE_OPTIONS ?? ''} --import ${import.meta.url}`.trim(),
+});
 
 if (process.env.BENCH_MODEL_CACHE) useOnlyCache(process.env.BENCH_MODEL_CACHE);

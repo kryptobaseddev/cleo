@@ -13,14 +13,22 @@
  * the first hit's stored text holds, counted by the product's own function. `said` is what
  * the reply of `find` says of its best hit. The scores are those of the search.
  *
- * Uses no network and no vectors: the search is full text and graph. Everything lies in
- * one temporary folder that is removed at the end. Exits with 1 when it could not measure.
- * It only runs when called: CI does not.
+ * Uses no network. The lines `find` and `briefing` use no vectors either: they are asked before
+ * any is stored. Everything lies in one temporary folder that is removed at the end. Exits
+ * with 1 when it could not measure. It only runs when called: CI does not.
  *
- * With --model it then embeds the memories and asks `find` again with embeddings turned off
- * and on (T16150). The folder holds the files that scripts/lib/embedding-model.mjs lists;
- * nothing is downloaded. Set before the first run with vectors, T13728's margin and one more:
- * PASS below. That is no proof on unseen questions, and the last line says why.
+ * With --model it then embeds the memories and asks `find` in three ways (T16150):
+ *
+ *   off     brain.embedding.enabled is false
+ *   rule    as in a new process: the vectors are searched when the words find too little
+ *   always  as in a long-running host, which searches them for every question
+ *
+ * The folder holds the files that scripts/lib/embedding-model.mjs lists; nothing is downloaded.
+ * It counts by question, for each half and group, and judges nothing. A pass line stood here on
+ * 2026-12-30. It was taken out the same day, before any run with vectors, because the set cannot
+ * decide it: read without vectors, only 5 of the 10 questions in other words reach the search by
+ * meaning under the rule, so one answer is 10 points of recall, and none of the 18 other
+ * questions with an answer does, so they could not lose one.
  *
  * Usage (after `pnpm run build`): node scripts/bench/memory-evidence.mjs [--model <folder>]
  */
@@ -28,9 +36,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { checkModel, MODEL, makeModelCache, useOnlyCache } from '../lib/embedding-model.mjs';
+import { copyModel, MODEL, onlyCacheEnv, useOnlyCache } from '../lib/embedding-model.mjs';
 import { isMain } from '../lib/is-main.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
@@ -103,65 +111,73 @@ export function summarize(lines) {
   });
 }
 
-/** How many answers of a find are judged: the first page. */
+/** How many answers of a find count: the first page. */
 const TOP = 10;
-/**
- * What embeddings must bring, fixed on 2026-12-30 before any run with them. Questions in other
- * words: recall in the first ten and mean reciprocal rank, on over off. Every other question
- * with an answer: nothing lost. Questions without an answer: at most this share shows
- * something that it did not show without.
- */
-export const PASS = { recall: 0.1, mrr: 0.05, shown: 1 / 3 };
+
+const groupOf = ({ kind, right }) => {
+  if (right.length === 0) return 'without an answer';
+  return kind === 'related_other_words' ? 'in other words' : 'other questions with an answer';
+};
 
 /**
- * Judge the same questions, asked with embeddings off and on, by {@link PASS}.
+ * Count by question what three ways to ask bring, for each half of the set and each group.
  *
- * @param {{id: string, kind: string, right: string[]}[]} questions
- * @param {Map<string, string[]>} off - The ids of the hits of each question, best first.
- * @param {Map<string, string[]>} on
+ * @param {{id: string, part: string, kind: string, right: string[]}[]} questions
+ * @param {{off: Map<string, string[]>, rule: Map<string, string[]>, always: Map<string, string[]>}} ways -
+ *   The ids of the hits of each question, best first.
+ * @param {Set<string>} reached - The questions for which the rule searched the vectors.
  */
-export function judge(questions, off, on) {
-  const top = (side, { id }) => side.get(id).slice(0, TOP);
-  const recall = (side, one) =>
-    one.right.filter((id) => top(side, one).includes(id)).length / one.right.length;
-  const reciprocal = (side, one) => {
-    const place = top(side, one).findIndex((id) => one.right.includes(id));
-    return place < 0 ? 0 : 1 / (place + 1);
+export function tally(questions, ways, reached) {
+  const top = (way, { id }) => ways[way].get(id).slice(0, TOP);
+  /** The place of the first right answer on the first page, or null. */
+  const placeOf = (way, one) => {
+    const place = top(way, one).findIndex((id) => one.right.includes(id));
+    return place < 0 ? null : place + 1;
   };
-  const mean = (group, value) => group.reduce((sum, one) => sum + value(one), 0) / group.length;
-  const figures = (group) => ({
-    questions: group.length,
-    recall_off: mean(group, (one) => recall(off, one)),
-    recall_on: mean(group, (one) => recall(on, one)),
-    mrr_off: mean(group, (one) => reciprocal(off, one)),
-    mrr_on: mean(group, (one) => reciprocal(on, one)),
+  const held = (way, one) => one.right.filter((id) => top(way, one).includes(id)).length;
+  const ids = (group, test) => group.filter(test).map(({ id }) => id);
+  const answers = (way, group) => ({
+    found: ids(group, (one) => placeOf(way, one) !== null).length,
+    places: group.map((one) => placeOf(way, one)),
+    more_than_off: ids(group, (one) => held(way, one) > held('off', one)),
+    fewer_than_off: ids(group, (one) => held(way, one) < held('off', one)),
+    later_than_off: ids(group, (one) => {
+      const [before, now] = [placeOf('off', one), placeOf(way, one)];
+      return before !== null && now !== null && now > before;
+    }),
   });
-  const answered = questions.filter(({ right }) => right.length > 0);
-  const others = answered.filter(({ kind }) => kind === 'related_other_words');
-  const plain = answered.filter(({ kind }) => kind !== 'related_other_words');
-  const empty = questions.filter(({ right }) => right.length === 0);
-  const lost = plain.filter(
-    (one) => recall(on, one) < recall(off, one) || reciprocal(on, one) < reciprocal(off, one),
-  );
-  const shown = empty.filter((one) => top(on, one).some((id) => !top(off, one).includes(id)));
-  const other = figures(others);
-  // Sums of tenths are not exact.
-  const reaches = (gain, wanted) => gain >= wanted - 1e-9;
-  const passes = {
-    other_words:
-      reaches(other.recall_on - other.recall_off, PASS.recall) &&
-      reaches(other.mrr_on - other.mrr_off, PASS.mrr),
-    plain: lost.length === 0,
-    without_answer: shown.length <= empty.length * PASS.shown,
-  };
-  return {
-    other_words: other,
-    plain: { ...figures(plain), lost: lost.map(({ id }) => id) },
-    without_answer: { questions: empty.length, shows_new: shown.map(({ id }) => id) },
-    passes,
-    passed: Object.values(passes).every(Boolean),
-  };
+  const shown = (way, group) => ({
+    shows_something: ids(group, (one) => top(way, one).length > 0).length,
+    shows_what_off_does_not: ids(group, (one) =>
+      top(way, one).some((id) => !top('off', one).includes(id)),
+    ),
+  });
+  const groups = Map.groupBy(questions, (one) => `${one.part}, ${groupOf(one)}`);
+  return [...groups.values()].map((group) => {
+    const [first] = group;
+    const count = first.right.length > 0 ? answers : shown;
+    return {
+      surface: 'find by meaning',
+      part: first.part,
+      group: groupOf(first),
+      questions: group.length,
+      rule_searched_vectors: ids(group, ({ id }) => reached.has(id)),
+      off: count('off', group),
+      rule: count('rule', group),
+      always: count('always', group),
+    };
+  });
 }
+
+/** What the lines about meaning do not say. The set must not be read as more than it is. */
+const CANNOT_SHOW = [
+  'It shows a direction and decides nothing. The set is small, and few of its questions reach the vectors under the rule: see rule_searched_vectors.',
+  'The halves stand apart: the share of words below which a match is weak was tuned on the half "tuning" (T16268), and the half "held_out" has been read since, so neither is unseen.',
+  'The memories are invented.',
+  'It is not the benchmark of T13728 (cleo docs fetch embeddings-recall-benchmark-2026-10): 50 questions on a copy of real memory, with the vectors always searched. With all four tables embedded, memory find gained 8 points of recall on paraphrases there, under the 10 that it had set, and 0.139 of mean reciprocal rank, over the 0.05. It also asked for no net loss of recall on exact questions, a mean reciprocal rank at most 0.03 lower there, and a warm p95 of at most 500 ms; those held.',
+  'The rule was never measured in T13728.',
+  '"always" is how a long-running host ranks: it fuses the vectors with the words for every question and sets no limit of distance, which the rule does. So it differs from the rule in more than when the vectors are searched.',
+];
 
 const NODE_TYPES = { decision: 'decision', pattern: 'pattern', learning: 'learning' };
 const nodeOf = ({ id, type }) => `${NODE_TYPES[type] ?? 'observation'}:${id}`;
@@ -242,19 +258,27 @@ const FIND = {
   tables: ['decisions', 'patterns', 'learnings', 'observations', 'docs'],
 };
 
-/** Embed the memories, and ask every question with embeddings off, on and off again. */
-async function withVectors(project, questions) {
+/** Embed the memories, and ask every question in the three ways. */
+async function withVectors(project, { entries, questions }) {
   const { memoryFind } = await load('memory/engine-compat');
   const { populateEmbeddings } = await load('memory/retrieval/observe');
-  const { clearEmbeddingProvider } = await load('memory/brain-embedding');
+  const { clearEmbeddingProvider, ensureEmbeddingProvider } = await load('memory/brain-embedding');
+  const { BRAIN_HOST_FLAG } = await load('memory/brain-host');
   const embedded = await populateEmbeddings(project);
-  assert(embedded.processed > 0, 'no memory was embedded');
-  assert.equal(embedded.skipped + embedded.errors, 0, 'some memories were not embedded');
+  const { processed, skipped, errors } = embedded;
+  assert.deepEqual(
+    { processed, skipped, errors },
+    { processed: entries.length, skipped: 0, errors: 0 },
+    'not every memory was embedded',
+  );
   // As in a new process, which has no provider until a search needs the model.
   clearEmbeddingProvider();
-  const ask = async (enabled) => {
-    const config = JSON.stringify({ brain: { embedding: { enabled } } });
-    writeFileSync(join(process.env.CLEO_DIR, 'config.json'), config);
+  const embeddings = (enabled) =>
+    writeFileSync(
+      join(process.env.CLEO_DIR, 'config.json'),
+      JSON.stringify({ brain: { embedding: { enabled } } }),
+    );
+  const ask = async (allowed) => {
     const hits = new Map();
     const said = new Map();
     for (const { id, query } of questions) {
@@ -265,36 +289,44 @@ async function withVectors(project, questions) {
         data.results.map((hit) => hit.id),
       );
       said.set(id, data.meaningSearch);
-      const allowed = ['not-needed', enabled ? 'used' : 'disabled'];
       assert(allowed.includes(data.meaningSearch), `${id} says ${data.meaningSearch}`);
     }
     return { hits, said };
   };
-  const off = await ask(false);
-  const on = await ask(true);
+  embeddings(false);
+  const off = await ask(['not-needed', 'disabled']);
+  embeddings(true);
+  const rule = await ask(['not-needed', 'used']);
+  // The product's own way in a daemon or Studio, by the switch that starts one.
+  process.env[BRAIN_HOST_FLAG] = '1';
+  assert(await ensureEmbeddingProvider(project), 'no embedding provider');
+  const always = await ask(['used']);
+  delete process.env[BRAIN_HOST_FLAG];
+  clearEmbeddingProvider();
   // A search leaves a trace in the store. It must not be what makes the difference.
-  assert.deepEqual((await ask(false)).hits, off.hits, 'the same questions gave other hits later');
-  assert([...on.said.values()].includes('used'), 'no question was searched by meaning');
-  const lines = questions.map(({ id, part, kind, right }) => ({
-    surface: 'find by meaning',
-    id,
-    part,
-    kind,
-    right,
-    said: on.said.get(id),
-    off: off.hits.get(id).slice(0, TOP),
-    on: on.hits.get(id).slice(0, TOP),
-  }));
+  embeddings(false);
+  const again = await ask(['not-needed', 'disabled']);
+  assert.deepEqual(again.hits, off.hits, 'the same questions gave other hits later');
+  const reached = new Set(
+    questions.map(({ id }) => id).filter((id) => rule.said.get(id) === 'used'),
+  );
+  const ways = { off: off.hits, rule: rule.hits, always: always.hits };
+  const page = (way, id) => ways[way].get(id).slice(0, TOP);
   return [
-    { model: MODEL.name, commit: MODEL.commit, embedded: embedded.processed, pass_line: PASS },
-    ...lines,
-    judge(questions, off.hits, on.hits),
-    {
-      cannot_show:
-        'Ten questions in other words have an answer, so one of them is 10 points of recall. ' +
-        'Both halves of the set have been read before. The memories are invented and few. ' +
-        'This is not the benchmark on real memory that T13728 asks for.',
-    },
+    { model: MODEL.name, commit: MODEL.commit, embedded: processed },
+    ...questions.map(({ id, part, kind, right }) => ({
+      surface: 'find by meaning',
+      id,
+      part,
+      kind,
+      right,
+      rule_searched_vectors: reached.has(id),
+      off: page('off', id),
+      rule: page('rule', id),
+      always: page('always', id),
+    })),
+    ...tally(questions, ways, reached),
+    { cannot_show: CANNOT_SHOW },
   ];
 }
 
@@ -310,7 +342,7 @@ async function measure(project, vectors) {
     set_digest: set.digest,
     entries: set.entries.length,
     questions: set.questions.length,
-    vectors: false,
+    vectors: vectors ? 'in the lines "find by meaning" only' : false,
   };
 
   const { memoryFind } = await load('memory/engine-compat');
@@ -357,15 +389,15 @@ async function measure(project, vectors) {
     plain.some(({ place }) => place !== null),
     'no plain question found its entry, so the empty answers mean nothing',
   );
-  const meaning = vectors ? await withVectors(project, set.questions) : [];
+  const meaning = vectors ? await withVectors(project, set) : [];
   await (await load('store/background-ops')).awaitBackgroundOps();
   return [run, ...lines, ...summarize(lines), ...meaning];
 }
 
 async function main(folder) {
-  const model = folder && (await checkModel(folder));
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-memory-evidence-')));
   const home = process.cwd();
+  const source = folder && resolve(folder);
   const stop = (code) => {
     process.chdir(home);
     rmSync(root, { recursive: true, force: true });
@@ -381,8 +413,12 @@ async function main(folder) {
     for (const name of Object.keys(process.env)) delete process.env[name];
     Object.assign(process.env, env, { CLEO_AGENT_ID: 'memory-evidence' });
     process.chdir(env.CLEO_PROJECT_ROOT);
-    if (model) useOnlyCache(makeModelCache(join(root, 'model-cache'), model));
-    for (const line of await measure(env.CLEO_PROJECT_ROOT, Boolean(model)))
+    if (source) {
+      const cache = await copyModel(source, join(root, 'model-cache'));
+      Object.assign(process.env, onlyCacheEnv(process.env, cache));
+      useOnlyCache(cache);
+    }
+    for (const line of await measure(env.CLEO_PROJECT_ROOT, Boolean(source)))
       console.log(JSON.stringify(line));
   } catch (error) {
     console.error(String(error?.stack ?? error).replaceAll(root, '<run>'));
