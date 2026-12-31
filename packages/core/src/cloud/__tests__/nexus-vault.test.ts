@@ -7644,6 +7644,14 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           m,
           "SELECT uid, id, title FROM tasks_tasks WHERE uid LIKE 'uid-_100' ORDER BY uid",
         );
+      for (const m of [a, b]) {
+        const show = (q: string) => JSON.stringify(sql(m, q)).slice(0, 1500);
+        console.info(`RESULT ${own} ${m.name} rows ${show("SELECT uid, id, title FROM tasks_tasks WHERE uid LIKE '%100'")}`);
+        console.info(`RESULT ${own} ${m.name} inbox ${show("SELECT seq, status, replica_id, substr(txn_json, 1, 400) AS j FROM _sync_inbox WHERE txn_json LIKE '%100%' ORDER BY seq")}`);
+        console.info(`RESULT ${own} ${m.name} ops ${show("SELECT txn, idx, uid, o, substr(body, 1, 250) AS b FROM _sync_op WHERE uid LIKE '%100'")}`);
+        console.info(`RESULT ${own} ${m.name} capture ${show("SELECT seq, op, uid, state, kind FROM _sync_capture WHERE uid LIKE '%100'")}`);
+        console.info(`RESULT ${own} ${m.name} conflicts ${show('SELECT * FROM _sync_conflict')}`);
+      }
       const shared = both(b);
       expect(shared.map((r) => r.title).sort()).toEqual(['on A', 'on B']);
       expect(new Set(shared.map((r) => r.id)).size).toBe(2);
