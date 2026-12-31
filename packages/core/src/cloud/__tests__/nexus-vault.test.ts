@@ -7497,6 +7497,111 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
     }, 120_000);
 
+    const RESTORES: Array<[string, 'moved' | 'command' | 'hand', boolean, number]> = [
+      ['a moved', 'moved', true, 1],
+      ['b command, sent since the backup', 'command', true, 1],
+      ['b command, nothing sent since', 'command', false, 1],
+      ['c by hand, sent since the backup', 'hand', true, 1],
+      ['c by hand, nothing sent since', 'hand', false, 1],
+      ['d command twice, sent since', 'command', true, 2],
+      ['d command twice, nothing sent since', 'command', false, 2],
+      ['d by hand twice, sent since', 'hand', true, 2],
+    ];
+    it.each(RESTORES)('PROBE %s', async (what, how, sentSince, times) => {
+      const { a, aDb: firstDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      let aDb = firstDb;
+      const said: string[] = [];
+      const say = (s: string) => said.push(s);
+      const trySync = async (m: Machine) => {
+        try {
+          const r = await on(m, () =>
+            cloudSync(vopts(m, { scope: 'project', allowUnreleased: true })),
+          );
+          return r.streams[0]?.refused ?? r.streams[0]?.status ?? 'none';
+        } catch (e) {
+          return `threw ${e instanceof Error ? e.message : String(e)}`;
+        }
+      };
+      /** What the next command does when it opens the store. */
+      const nextOpen = () =>
+        on(a, async () => {
+          const r = ensureProjectReplica(await storeOf(aDb), { dbPath: aDb, mode: 'live' });
+          a.replicaId = r.replicaId;
+          return r;
+        });
+      const write = (m: Machine, id: string) =>
+        on(m, async () => (await storeOf(m === a ? aDb : bDb)).exec(insertTask(id, id)));
+      const works = async (n: string) => {
+        await write(a, `A${n}`);
+        await write(b, `B${n}`);
+        const out: string[] = [];
+        for (const m of [a, b, a, b]) out.push(`${m.name}=${await trySync(m)}`);
+        const both = [a, b].map(
+          (m) => sql(m, `SELECT id FROM tasks_tasks WHERE id IN ('A${n}', 'B${n}')`).length,
+        );
+        return `${both.join() === '2,2' ? 'WORKS' : 'STUCK'} rows ${both.join('/')} ${out.join(' | ').slice(0, 420)}`;
+      };
+      await nextOpen();
+      const { createBackup, restoreBackupById } = await import('../../system/backup.js');
+      const copy = path.join(base, 'copy.db');
+      let id = '';
+      await on(a, async () => {
+        (await storeOf(aDb)).exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        fs.copyFileSync(aDb, copy);
+        if (how === 'command') id = (await createBackup(a.root)).backupId;
+      });
+      if (sentSince) {
+        await write(a, 'SINCE');
+        say(`since=${await trySync(a)}`);
+        await nextOpen();
+      }
+      for (let n = 1; n <= times; n++) {
+        _resetDualScopeDbCache();
+        if (how === 'moved') {
+          const to = path.join(base, 'elsewhere', 'proj');
+          fs.cpSync(a.root, to, { recursive: true });
+          fs.rmSync(a.root, { recursive: true, force: true });
+          a.root = to;
+          aDb = path.join(to, '.cleo', 'cleo.db');
+        } else if (how === 'command') {
+          const r = await on(a, () => restoreBackupById(a.root, { backupId: id, cwd: a.root }));
+          say(`restored=${r.store?.restored}`);
+        } else {
+          for (const s of ['', '-wal', '-shm']) fs.rmSync(`${aDb}${s}`, { force: true });
+          fs.copyFileSync(copy, aDb);
+        }
+        const o = await nextOpen();
+        say(`#${n} new id ${o.reboundFrom !== undefined}`);
+        const first = await works(`${n}x`);
+        say(`#${n} ${first}`);
+        if (first.startsWith('WORKS')) {
+          await nextOpen();
+          continue;
+        }
+        const attached = await on(a, () =>
+          attachProjectReplica({
+            apiUrl: API,
+            bearer: a.token,
+            deviceId: a.deviceId,
+            projectId: REMOTE_PROJECT,
+            projectRoot: a.root,
+            cliVersion: '2026.12.34',
+            fetch: fake.fetch,
+          }),
+        ).catch((e: unknown) => String(e));
+        if (typeof attached === 'string') say(`#${n} link: ${attached.slice(0, 200)}`);
+        else {
+          a.replicaId = attached.replica.replicaId;
+          link(a);
+          say(`#${n} after link ${await works(`${n}y`)}`);
+          await nextOpen();
+        }
+      }
+      say(`conflicts ${sql(a, 'SELECT id FROM _sync_conflict').length}/${sql(b, 'SELECT id FROM _sync_conflict').length}`);
+      console.info(said.map((s) => `RESULT [${what}] ${s}`).join('\n'));
+    }, 180_000);
+
     /** SQL that change capture does not see: a write outside the journal. */
     const uncaptured = (db: DatabaseSync, statement: string) => {
       db.exec("INSERT INTO cleo_trigger_suspend (scope) VALUES ('capture')");
