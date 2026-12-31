@@ -134,6 +134,13 @@ are optional. The local CLI reads the named registered project without
 upgrading it. Use its unique ID if the name is ambiguous. The owner filter
 applies before ranking. A missing project fails the query.
 
+The list leaves out a document's copy in the blob store when a row of the same owner shows
+that text under the document's name; a name that opened the copy still does (`cleo docs fetch`).
+`cleo docs remove <id> --from <OWNER-ID>` takes the document, its earlier versions
+(`versionsRemoved`) and those copies from that owner. A version only this owner had goes to an
+owner who still has the document. It deletes no stored bytes: `blobPurged` is always false, and
+`bytes` says whether they are kept, whether `docs fetch <sha256>` still finds them, and why.
+
 ---
 
 ## Verify document storage and optional projections separately

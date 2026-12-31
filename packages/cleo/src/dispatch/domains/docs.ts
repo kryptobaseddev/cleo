@@ -5,7 +5,7 @@
  *   - add    — attach a local file or URL to a CLEO owner entity
  *   - list   — list attachments for an owner entity
  *   - fetch  — retrieve attachment bytes and metadata by ID or SHA-256
- *   - remove — remove an attachment ref; purges blob when refCount hits zero
+ *   - remove — take a document from an owner; no stored bytes are deleted
  *
  * All storage delegates to `AttachmentStore` from `@cleocode/core/internal`.
  * Owner type is auto-detected from the owner ID prefix:
@@ -80,7 +80,6 @@ import { CleoError } from '@cleocode/core/errors';
 import type {
   AttachmentBackend,
   AttachmentRef,
-  DerefResult,
   ExportDocumentOptions,
   LlmsTxtAttachment,
   LocalFileAttachment,
@@ -2112,7 +2111,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       attachmentId = (await store.getMetadata(ref))?.id ?? ref;
     }
 
-    const derefResult: DerefResult = await store.deref(attachmentId, ownerType, fromOwner);
+    const { removeDocument } = await import('@cleocode/core/docs/document-copies');
+    const {
+      deref: derefResult,
+      versionsRemoved,
+      bytes,
+    } = await removeDocument(getProjectRoot(), attachmentId, ownerType, fromOwner);
 
     if (derefResult.status === 'not-found' || derefResult.status === 'not-attached') {
       const holders = (await store.listRefs(attachmentId)).map(
@@ -2137,17 +2141,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       );
     }
 
-    const blobPurged = derefResult.status === 'removed';
+    const removed = derefResult.status === 'removed';
     const refCountAfter = derefResult.status === 'derefd' ? derefResult.refCountAfter : 0;
 
-    // T947 Wave C — mirror the remove so llmtxt manifests
-    // also soft-delete. Best-effort.
-    try {
-      const blobMirror = createAttachmentBlobStore(getProjectRoot());
-      await blobMirror.remove(attachmentId, fromOwner);
-    } catch {
-      /* Mirror remove is best-effort. */
-    }
     // Wave C — always 'llmtxt' for llmtxt-backed stores.
     const backend: AttachmentBackend = await currentAttachmentBackend();
 
@@ -2157,7 +2153,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         op: 'docs.remove',
         attachmentId,
         ownerId: fromOwner,
-        summary: `Removed attachment ${attachmentId} from owner ${fromOwner}${blobPurged ? ' (blob purged)' : ''}`,
+        summary: `Removed attachment ${attachmentId} from owner ${fromOwner}`,
       });
     } catch {
       /* best-effort */
@@ -2165,11 +2161,13 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
 
     return lafsSuccess<DocsRemoveResult>(
       {
-        removed: blobPurged,
+        removed,
         attachmentId,
         from: fromOwner,
         refCountAfter,
-        blobPurged,
+        blobPurged: false,
+        ...(versionsRemoved.length > 0 ? { versionsRemoved: [...versionsRemoved] } : {}),
+        ...(bytes ? { bytes } : {}),
         // Cast: core returns 'llmtxt'|'legacy'; contracts uses 'legacy'|'llmstxt-v2' (T1529)
         attachmentBackend: backend as DocsRemoveResult['attachmentBackend'],
       },
@@ -2269,9 +2267,12 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     } else {
       try {
         const blobMirror = createAttachmentBlobStore(getProjectRoot());
-        const updatedBytes = hasFile
-          ? new Uint8Array(await readFile(resolve(filePath as string)))
-          : new Uint8Array(Buffer.from(inlineContent as string, 'utf-8'));
+        // T16569: the text the update stored, which a merge can make differ from the
+        // submitted one; the mirror must not hold text no version records.
+        const { blobReadBySha } = await import('@cleocode/core/store/blob-ops');
+        const updatedBytes = await blobReadBySha(outcome.result.sha256, projectRoot);
+        // @sync-invariant none:local-only caught just below: without the stored bytes the local mirror is left as it was; nothing is rejected
+        if (!updatedBytes) throw new Error('the updated document has no stored bytes');
         const contentType = hasFile
           ? docsUpdateMimeFromPath(resolve(filePath as string))
           : 'text/plain';
@@ -2280,7 +2281,14 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
         const ownerIds = Array.from(
           new Set(
             rows
-              .filter((row) => row.metadata.id === outcome.result.attachmentId)
+              // By slug: the text's own row can be another doc's, whose owners get no entry with
+              // this name (T16544). The replaced row keeps its owners, also when it yielded the
+              // slug to another device's.
+              .filter(
+                (row) =>
+                  row.slug === outcome.result.slug ||
+                  row.metadata.id === outcome.result.previousAttachmentId,
+              )
               .map((row) => row.ownerId),
           ),
         );

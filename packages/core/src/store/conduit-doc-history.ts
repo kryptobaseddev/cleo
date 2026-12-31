@@ -52,7 +52,11 @@ import {
   sectionCrdtStates,
 } from './schema/cleo-project/conduit.js';
 import type { ConduitDocMigrationLedgerRow } from './schema/cleo-project/docs.js';
-import { conduitDocMigrationLedger, docsAttachments } from './schema/cleo-project/docs.js';
+import {
+  conduitDocMigrationLedger,
+  docsAttachmentRefs,
+  docsAttachments,
+} from './schema/cleo-project/docs.js';
 import { getDb, getNativeDb, type NodeSQLiteDatabase } from './sqlite.js';
 
 /**
@@ -520,8 +524,13 @@ export async function resolveRegistryRowDocSlug(
     .where(eq(conduitAttachments.uid, only.uid))
     .get();
   if (!doc?.slug) return own;
-  // A yielded row is a version of the doc whose slug it yielded, of no other.
-  if (own !== null && row.uid != null && own !== yieldedDocSlug(doc.slug, row.uid)) return own;
+  // A yielded row is a version of the doc whose slug it yielded, of no other. The doc can have
+  // been renamed since (T16544).
+  const uid = row.uid;
+  if (own !== null && uid != null && own !== yieldedDocSlug(doc.slug, uid)) {
+    const earlier = (await listConduitDocAliases(db)).get(only.uid) ?? [];
+    if (!earlier.some((slug) => own === yieldedDocSlug(slug, uid))) return own;
+  }
   return doc.slug;
 }
 
@@ -822,6 +831,97 @@ export async function listConduitHistorySha256Set(projectRoot: string): Promise<
   for (const row of versionRows) set.add(row.contentHash);
   for (const row of docRows) set.add(row.contentHash);
   return set;
+}
+
+/**
+ * The docs whose recorded version history names each content hash.
+ *
+ * @param projectRoot - Project root.
+ * @returns Content hash to the uids of the docs that had it as a version.
+ * @task T16544
+ */
+export async function listConduitVersionDocs(
+  projectRoot: string,
+): Promise<Map<string, Set<string>>> {
+  const db = await getDb(projectRoot);
+  const rows = await db
+    .select({
+      doc: conduitAttachmentVersions.attachmentUid,
+      hash: conduitAttachmentVersions.contentHash,
+    })
+    .from(conduitAttachmentVersions)
+    .all();
+  const docs = new Map<string, Set<string>>();
+  for (const { doc, hash } of rows) {
+    if (doc) docs.set(hash, (docs.get(hash) ?? new Set<string>()).add(doc));
+  }
+  return docs;
+}
+
+/**
+ * The earlier slugs of each doc.
+ *
+ * @param projectRoot - Project root or an already open read snapshot.
+ * @returns Doc uid to its old slugs.
+ * @task T16544
+ */
+export async function listConduitDocAliases(
+  projectRoot: string | NodeSQLiteDatabase,
+): Promise<Map<string, string[]>> {
+  const db = await dbForDocRead(projectRoot);
+  const aliases = new Map<string, string[]>();
+  for (const { slug, docUid } of await db.select().from(conduitDocSlugAliases).all()) {
+    aliases.set(docUid, [...(aliases.get(docUid) ?? []), slug]);
+  }
+  return aliases;
+}
+
+/**
+ * An owner of a doc whose version history records these bytes, for a version row that is about
+ * to lose its last owner. Call inside the caller's transaction.
+ *
+ * @param db - The caller's transaction handle.
+ * @param sha256 - Content hash of the version.
+ * @param docUid - The doc being removed: its owners come before those of another doc that had
+ *   the same text.
+ * @returns The owner, or undefined when no doc that still has a row with its slug has one.
+ * @task T16544
+ */
+export async function findOwnerOfVersion(
+  db: NodeSQLiteDatabase,
+  sha256: string,
+  docUid?: string,
+): Promise<Pick<typeof docsAttachmentRefs.$inferSelect, 'ownerType' | 'ownerId'> | undefined> {
+  const docs = await db
+    .selectDistinct({ uid: conduitAttachments.uid, slug: conduitAttachments.slug })
+    .from(conduitAttachmentVersions)
+    .innerJoin(
+      conduitAttachments,
+      eq(conduitAttachments.uid, conduitAttachmentVersions.attachmentUid),
+    )
+    .where(eq(conduitAttachmentVersions.contentHash, sha256))
+    .orderBy(asc(conduitAttachments.uid))
+    .all();
+  const { resolveDocRef } = await import('../docs/slug-rename.js');
+  for (const { uid, slug } of [
+    ...docs.filter((doc) => doc.uid === docUid),
+    ...docs.filter((doc) => doc.uid !== docUid),
+  ]) {
+    if (!slug) continue;
+    // The doc's own row has its live slug, or an earlier one no other doc has now. A doc can
+    // also resolve to another doc's row with the same text, whose owners are not its own.
+    const own = (await resolveDocRef(db, slug, { quiet: true }))?.ownRow;
+    if (!own?.slug || isYieldedDocSlug(own.slug, own.uid)) continue;
+    if ((await resolveConduitDocUid(db, own.slug)) !== uid) continue;
+    const owner = await db
+      .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
+      .from(docsAttachmentRefs)
+      .where(eq(docsAttachmentRefs.attachmentId, own.id))
+      .orderBy(asc(docsAttachmentRefs.ownerType), asc(docsAttachmentRefs.ownerId))
+      .get();
+    if (owner) return owner;
+  }
+  return undefined;
 }
 
 /**
