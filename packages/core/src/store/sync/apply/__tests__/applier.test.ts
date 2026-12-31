@@ -929,7 +929,7 @@ describe('PR-4: references, guards, parent deletes and re-keys (§3.2)', () => {
       db,
       segment(R1, [
         txn('R1:1', [insert('p1', h(1), { type: 'epic' })]),
-        txn('R1:2', [del('p1', h(2))]),
+        txn('R1:2', [del('p1', h(2), { type: 'epic' })]),
       ]),
     );
     apply(db);
@@ -1456,7 +1456,14 @@ describe('review #1903 LOWs', () => {
         txn('R1:3', [
           {
             ...del('v2', h(3)),
-            b: { id: 'V2', title: 'title v2', status: 'pending', ivtr_state: legacy },
+            b: {
+              id: 'V2',
+              title: 'title v2',
+              type: 'task',
+              status: 'pending',
+              priority: 'medium',
+              ivtr_state: legacy,
+            },
           },
         ]),
       ]),
