@@ -272,6 +272,8 @@ const ARMS = {
     return { open: (file) => engine.openStore(file) };
   },
   pinned: async () => {
+    // Checks the bytes and runs those. The import then gives the same module again.
+    (await load('memory/pilot/akb-engine')).loadAkbEngine('akb');
     const url = new URL('../../packages/core/vendor/akb/engine-file.mjs', import.meta.url);
     const { Akb, sqlite } = await import(url.href);
     return {
@@ -394,7 +396,7 @@ The export and its phases are **single runs**: read them as a size, not as a pre
 
 "peak memory" of the whole export is the highest the process ever had. For each phase it is the highest of that phase alone, looked at every ${LOOK_MS} ms. After each phase the garbage is collected, which the export itself does not do, so the phases need less than the whole export. Resident memory that was freed may stay with the process: read "in use" for what is kept.
 
-"default" reads through the pilot's loader, which checks the engine's bytes and the file before it opens it. "pinned" opens the file with \`shipped\` and names one checkpoint in every read; it skips the loader and its checks, so compare the gets apart from the start and the open.
+"default" reads through the pilot's loader, which checks the engine's bytes and the file before it opens it. "pinned" opens the file with \`shipped\` and names one checkpoint in every read; it skips the loader's checks of the file, but not of the engine, so compare the gets apart from the start and the open.
 
 | Memories | Measure | Value | From |
 | ---: | --- | ---: | --- |`);

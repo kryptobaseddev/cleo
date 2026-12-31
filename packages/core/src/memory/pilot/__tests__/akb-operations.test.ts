@@ -265,14 +265,43 @@ describe('what each operation gives in CLEO and in AKB', () => {
       what: 'the beginning of a word',
       verdict: 'equal',
       reason:
-        'Both find it. AKB looks for beginnings only when nothing else matches, from three ' +
-        'letters on. That is new in 0.16.0: 0.14.0 and 0.15.2 found nothing, a loss of AKB.',
+        'Both find it. AKB does so only from three letters on, and only when nothing else ' +
+        'matches. That is new in 0.16.0: 0.14.0 and 0.15.2 found nothing, a loss of AKB.',
       ask: async ({ cleo, akb }) => ({
         cleo: await cleo.find('arc'),
         akb: await akb.find('arc'),
       }),
       gives: { cleo: [YEAR], akb: [YEAR] },
       wrong: 'no longer replaced',
+    },
+    {
+      operation: 'find',
+      what: 'two letters that begin a word',
+      verdict: 'different',
+      reason: 'AKB completes a word from three letters on, and CLEO any. A loss of AKB.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('ar'), akb: await akb.find('ar') }),
+      gives: { cleo: [YEAR], akb: [] },
+      wrong: ({ akb }) => ({ akb: { find: () => akb.find('arc') } }),
+    },
+    {
+      operation: 'find',
+      what: 'the status of a memory, as a whole word and by its beginning',
+      verdict: 'different',
+      reason:
+        'AKB searches every text that it shows, the status too, and its schema cannot leave ' +
+        'one out. CLEO searches the texts. AKB 0.14.0 found the whole word already.',
+      ask: async ({ cleo, akb }) => ({
+        cleo: [await cleo.find('proposed'), await cleo.find('pro')],
+        akb: [(await akb.find('proposed')).sort(), (await akb.find('pro')).sort()],
+      }),
+      gives: {
+        cleo: [[], []],
+        akb: [
+          [LOCK, YEAR],
+          [LOCK, YEAR],
+        ],
+      },
+      wrong: ({ cleo }) => ({ akb: { find: (words) => cleo.find(words) } }),
     },
     {
       operation: 'find',
