@@ -1193,7 +1193,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
         expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
       });
 
-      it('a waiting field ends once this store has a newer value for it', async () => {
+      it('a waiting field ends once the stream has a newer value of this store for it', async () => {
         const { a, stream } = await lateDelete(
           'uid-T3',
           "UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T4'",
@@ -1202,7 +1202,10 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
           a.db,
           `${newTask('T90').replace("'task'", "'epic'")} UPDATE tasks_tasks SET parent_id = 'T90' WHERE id = 'T4'`,
         );
-        settle(a);
+        // Unsent, the stream has not decided it yet, so the field still waits.
+        await pull(a, stream);
+        expect((await waitingAt(a)).map((r) => r.uid).sort()).toEqual(['uid-B100', 'uid-T4']);
+        await push(a, stream);
         await pull(a, stream);
         expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
         expect(parentOf(a, 'T4')).toBe('T90');
