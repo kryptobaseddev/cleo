@@ -249,14 +249,19 @@ describe.skipIf(!posix)('copied-device hold', () => {
       credentialId: entry.current.credentialId,
     };
     const before = readdirSync(home);
-    for (const component of [home, dir]) {
-      chmodSync(component, 0o770);
+    for (const [component, mode] of [
+      [home, 0o770],
+      [home, 0o702],
+      [dir, 0o770],
+      [dir, 0o702],
+    ] as const) {
+      chmodSync(component, mode);
       try {
         await storeError(
           store.holdForCopiedDeviceRecovery(expected),
           'E_NEXUS_DEVICE_DIR_UNSAFE',
         );
-        expect(statSync(component).mode & 0o777).toBe(0o770);
+        expect(statSync(component).mode & 0o777).toBe(mode);
         expect(readFileSync(location, 'utf-8')).toBe(bytes);
         expect(readdirSync(home)).toEqual(before);
       } finally {
@@ -275,8 +280,10 @@ describe.skipIf(!posix)('copied-device hold', () => {
       expect(readFileSync(location, 'utf-8')).toBe(bytes);
       expect(readdirSync(home)).toEqual(before);
     }
-    // Ordinary v1 transactions are intentionally still usable.
+    // Ordinary v1 transactions still take their established permission path.
+    chmodSync(home, 0o770);
     await store.update((tx) => expect(tx.get(API, USER_A)?.deviceId).toBe(entry.deviceId));
+    expect(statSync(home).mode & 0o777).toBe(0o750);
     expect(readFileSync(location, 'utf-8')).toBe(bytes);
   });
 
