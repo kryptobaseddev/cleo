@@ -11650,6 +11650,40 @@ export const OPERATIONS: OperationDef[] = [
       },
     ] satisfies ParamDef[],
   },
+  // T16743 — the one command for a worktree made by hand
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'create',
+    description:
+      'worktree.create (mutate) — make the worktree and branch of a task at the one known place and record task, maker and purpose, or name the worktree the task has already (T16743).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['taskId'],
+    params: [
+      { name: 'taskId', type: 'string', required: true, description: 'Task it is for' },
+      {
+        name: 'base',
+        type: 'string',
+        required: false,
+        description:
+          'Branch, tag or commit to start from (default: the default branch of the remote, fetched now)',
+      },
+      {
+        name: 'purpose',
+        type: 'string',
+        required: false,
+        description: 'What it is for; kept in the lifecycle log',
+      },
+      {
+        name: 'finish',
+        type: 'boolean',
+        required: false,
+        description: 'Complete a worktree whose making was cut off',
+      },
+    ] satisfies ParamDef[],
+  },
   {
     gateway: 'mutate',
     domain: 'worktree',

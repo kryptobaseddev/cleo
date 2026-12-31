@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.30.0
+  version: 1.31.0
   tier: core
   install: harness
   covers:
@@ -159,6 +159,9 @@ above are enforced by your tool list, not by your discipline (T14363):
 | Scratch | Every worker prompt carries the scratch rule: heavy copies on the server, one store copy at a time, evidence in one named durable folder, own scratch folder cleaned up at the end. Check what a finished worker left with `cleo gc --report` |
 | Background dispatch | `cleo orchestrate fanout` / `spawn-execute` start workers in the background. Each worker gets its own worktree (a provisioning failure refuses the spawn, never the project root), a durable worker record, and your mailbox in its prompt |
 | Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body. A local-only worker (`--local-only`, or a repository without a git remote) opens no PR: its detail is in the commit message, you integrate its branch, and the task closes after a non-author's `cleo review verdict local` |
+
+For work without a worker, the worktree comes from `cleo worktree create <taskId>`, never from
+`git worktree add`; ask whoever has hands to run it.
 
 Commands the allow-list does not hold (for example `cleo manifest append`)
 are out of reach: put that content in your returned contract instead.

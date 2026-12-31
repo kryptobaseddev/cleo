@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.77.0
+  version: 2.78.0
   tier: core
   install: harness
   covers:

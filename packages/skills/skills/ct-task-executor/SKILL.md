@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.32.0
+version: 2.33.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.32.0
+  version: 2.33.0
   tier: core
   install: harness
   covers:
@@ -194,7 +194,7 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
 ## Worktree-Aware CLI Routing (T10389 / ADR-068 amendment §3.1)
 
 When you operate inside an agent-spawned worktree (e.g. under
-`~/.local/share/cleo/worktrees/<hash>/<task>/`), `cleo docs add` and
+`~/Worktrees.noindex/<project>/<taskId>/`), `cleo docs add` and
 `cleo changeset add` automatically route their SSoT writes back to the
 canonical project root. You can pass file paths relative to the
 worktree cwd — the verb pre-resolves them against the worktree before

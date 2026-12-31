@@ -123,6 +123,7 @@ export function assertCanonicalWorktreeLocation(targetPath: string): void {
 
 import { runProjectWorktreeHooks, runWorktreeHooks } from './worktree-hooks.js';
 import { applyIncludePatterns, loadWorktreeIncludePatterns } from './worktree-include.js';
+import { halfMadeError, locateTaskWorktree } from './worktree-locate.js';
 import {
   configureWorktreePnpmStore,
   installWorktreeDependencies,
@@ -671,6 +672,8 @@ async function provisionUnderLock(
         { code: BRANCH_LOCK_ERROR_CODES.E_WORKTREE_INVALID, worktreePath },
       );
     }
+    // T16743: one that a kill left incomplete is never handed on as good.
+    if (locateTaskWorktree(gitRoot, taskId)?.halfMade) throw halfMadeError(worktreePath, taskId);
     assertExistingBase(projectRoot, taskId, ctx, gitSync(['rev-parse', 'HEAD'], worktreePath));
     process.stderr.write(
       `[worktree] re-attaching existing worktree at ${worktreePath} (lock ${lock.status}` +
@@ -693,7 +696,9 @@ async function provisionUnderLock(
       // T1927: detect orphan history — commits on task/<taskId> that are not
       // reachable from baseRef. Merging such a branch would import garbage
       // history into the integration base.
-      const orphanLog = gitSync(['log', '--format=%H', `${baseRef}..${branch}`], gitRoot).trim();
+      const orphanLog = options.attachBranch
+        ? ''
+        : gitSync(['log', '--format=%H', `${baseRef}..${branch}`], gitRoot).trim();
       const orphanCommits = orphanLog
         .split('\n')
         .map((s) => s.trim())
@@ -992,6 +997,7 @@ async function provisionUnderLock(
     taskId,
     branch,
     reason: reattached ? 'worktree-reattach' : reused ? 'branch-reuse' : 'spawn',
+    ...(options.purpose !== undefined ? { purpose: options.purpose } : {}),
     ...(options.baseRef !== undefined ? { baseRef: options.baseRef } : {}),
     ...(baseSha ? { baseSha } : {}),
     success: true,

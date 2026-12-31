@@ -2311,6 +2311,8 @@ export type {
   AdoptWorktreeOpts,
   AdoptWorktreeResult,
   BranchMaker,
+  CreateTaskWorktreeOpts,
+  CreateTaskWorktreeResult,
   CreateWorktreeFailure,
   CreateWorktreeOptions,
   CreateWorktreeResult,

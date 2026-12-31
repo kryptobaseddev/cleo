@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.39.0
+version: 3.40.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.39.0
+  version: 3.40.0
   tier: core
   install: harness
   covers:
@@ -115,6 +115,11 @@ commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSI
 `CLEO_AGENT_ID` (replacing them on an amend; T14718): a PR's commit trailers name its
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
+
+Make a worktree with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743), never
+with `git worktree add`: it lies at the one known place and its task, maker and purpose are recorded.
+It starts from the default branch of the remote, fetched now; without an answer it says which local commit it took
+and how old that is. A second call names the existing one; `--finish` completes one that a kill left half-made.
 
 A branch is bound to its task when it is created (T14995): `createWorktree`,
 `cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a

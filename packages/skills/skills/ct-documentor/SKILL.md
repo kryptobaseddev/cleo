@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.55.0
+version: 3.56.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.55.0
+  version: 3.56.0
   tier: core
   install: harness
   covers:
@@ -773,7 +773,7 @@ Atomic tmp-then-rename. The published file ships in the next commit; the
 SSoT blob remains canonical and continues to track future versions.
 
 `--to` must resolve under the project root or inside a registered worktree at
-the project's canonical CLEO location (`<cleoHome>/worktrees/<hash>/<name>`,
+the project's canonical CLEO location (`~/Worktrees.noindex/<project>/<name>`,
 any name); anything else is refused with `E_VALIDATION_ERROR` and nothing is
 created. Run from such a worktree, a relative `--to` lands in that worktree, not
 the root checkout, and the publication ledger records the repo-relative path
@@ -824,7 +824,7 @@ retrieval becomes impossible. Migrate every doc-type write to
 ## Worktree-Aware Routing (T10389 / ADR-068 amendment §3.1)
 
 When running from an agent-spawned worktree (e.g. under
-`~/.local/share/cleo/worktrees/<hash>/<task>/`), `cleo docs add` and
+`~/Worktrees.noindex/<project>/<taskId>/`), `cleo docs add` and
 `cleo changeset add` automatically route the SSoT write back to the
 canonical project root. The bytes land in the MAIN repo's SSoT — never
 inside the worktree.
@@ -832,7 +832,7 @@ inside the worktree.
 You can pass file paths relative to the worktree cwd as usual:
 
 ```bash
-cd ~/.local/share/cleo/worktrees/<hash>/<task>/
+cd ~/Worktrees.noindex/<project>/<taskId>/
 cleo docs add T10389 docs/note.md --slug t10389-investigation --type note
 # stderr: [T10389] routing SSoT write from worktree cwd <...> → canonical project root <...>
 ```

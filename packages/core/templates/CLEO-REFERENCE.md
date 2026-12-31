@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.77.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.78.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -266,7 +266,7 @@ Agents return the decision to their coordinator for the human ask tool.
 <!-- CLEO-INJECTION:section=playbooks -->
 ## Worktree-by-Default (T1140 · ADR-055)
 
-`cleo orchestrate spawn` provisions a Git worktree at `<cleoHome>/worktrees/<projectHash>/<taskId>/`. Its required `## Worktree Setup (REQUIRED)` section names the path, branch and `FIRST ACTION: cd '<path>'`. Confine reads/writes/Git operations there. Integrate with `git merge --no-ff` to preserve commit SHAs and authors (ADR-062). Use `--no-worktree` for meta-tasks.
+`cleo orchestrate spawn` provisions a Git worktree at `~/Worktrees.noindex/<project>/<taskId>/`. For one made by hand, `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` uses the same place and records task, maker and purpose; a second call names the existing one. Never `git worktree add`. Its required `## Worktree Setup (REQUIRED)` section names the path, branch and `FIRST ACTION: cd '<path>'`. Confine reads/writes/Git operations there. Integrate with `git merge --no-ff` to preserve commit SHAs and authors (ADR-062). Use `--no-worktree` for meta-tasks.
 
 ## Playbook Domain
 

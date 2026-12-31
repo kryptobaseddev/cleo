@@ -91,13 +91,15 @@ Agents MUST NOT navigate/read/write these directly — use `cleo docs add|fetch|
 <!-- /CLEO-INJECTION:section=docs-storage -->
 
 <!-- CLEO-INJECTION:section=worktree-rules -->
-## Worktree Subsystem (ADR-055 · D009 · Saga T9800)
+## Worktree Subsystem (ADR-055 · T14803 · Saga T9800)
 
 ### Canonical path
 
-`<cleoHome>/worktrees/<projectHash>/<taskId>/`:
-- Linux: `~/.local/share/cleo/worktrees/<projectHash>/<taskId>/`
-- macOS: `~/Library/Application Support/cleo/worktrees/<projectHash>/<taskId>/`
+`~/Worktrees.noindex/<project>/<taskId>/` on every OS (`packages/paths/src/worktree-paths.ts`, T14803). `CLEO_WORKTREE_BASE` or `CLEO_HOME` moves the base in sandboxes and tests. A second project with the same folder name gets `<project>-<hash8>`.
+
+Make one by hand with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743): it starts from the fetched default branch of the remote unless `--base` names another, records task, maker and purpose, and a second call names the existing worktree. One that a kill left incomplete is refused; `--finish` completes it.
+
+Legacy root, still read, never used for a new one: `<cleoHome>/worktrees/<projectHash>/<taskId>/`.
 
 ### Banned locations (no escape hatch — not even `CLEO_FORCE_LOCATION`)
 
@@ -109,7 +111,7 @@ Agents MUST NOT navigate/read/write these directly — use `cleo docs add|fetch|
 ### Enforcement
 
 - **Runtime:** `packages/worktree/src/worktree-create.ts` throws `E_WT_LOCATION_FORBIDDEN` before `git worktree add`.
-- **CI gate:** `scripts/lint-worktree-location.mjs` (`Worktree Location Lint`) — also rejects a `worktrees/` directory under `<repo>/.cleo/` (only the sentinel file `.cleo/worktrees.json` is allowed there).
+- **CI gate:** `scripts/lint-worktree-location.mjs` (`Worktree Location Lint`) — also rejects a `worktrees/` directory under `<repo>/.cleo/` (only the sentinel file `.cleo/worktrees.json` is allowed there), and a shipped text that names another place than the code (T16744; `--texts` runs that rule alone).
 - **Repair (manual, owner-invoked — NOT a gate; never run it in a loop over scripts):** `scripts/migrate-rogue-worktrees.mjs` moves rogue worktrees to the canonical path. It is dry-run by default: run `--dry-run` first, then `--apply`. It refuses unknown flags (including `--check`) and never unlocks or moves a locked or in-use worktree (T12725).
 
 See Epic T9809 (`E-WT-PROVISIONING-LOCATION-GUARDS`).
