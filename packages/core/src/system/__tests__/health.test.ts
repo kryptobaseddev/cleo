@@ -426,15 +426,17 @@ describe('a project whose store is missing or read-only (T16481)', () => {
     expect(await store()).toMatchObject({ status: 'fail' });
 
     const manifest = {
-      schemaVersion: '1.0.0',
+      schemaVersion: 1,
       id: 'a1722720-1e62-43dc-87a3-b103490afdaf',
-      name: 'p',
+      name: 'my project',
     };
     writeFileSync(join(projectRoot, '.cleo', 'project.json'), JSON.stringify(manifest));
     writeFileSync(join(projectRoot, '.cleo', '.gitignore'), '*');
     expect(await store()).toMatchObject({
       status: 'warn',
-      message: expect.stringContaining('cleo init'),
+      message: expect.stringMatching(
+        /or everything that git ignores was deleted.*first: cleo cloud restore 'my project' .*cleo init$/,
+      ),
     });
 
     for (const trace of ['backups', 'cleo.db-wal', 'project-info.json', 'audit']) {
@@ -443,6 +445,83 @@ describe('a project whose store is missing or read-only (T16481)', () => {
       await rm(join(projectRoot, '.cleo', trace));
     }
   });
+
+  it('fails when this computer knew a store here, tells a move and a new clone, and trusts no plain location', async () => {
+    const projectId = 'a1722720-1e62-43dc-87a3-b103490afdaf';
+    const manifest = { schemaVersion: 1, id: projectId, name: 'p' };
+    writeFileSync(join(projectRoot, '.cleo', 'project.json'), JSON.stringify(manifest));
+    const home = await mkdtemp(join(tmpdir(), 'cleo-no-store-home-'));
+    vi.stubEnv('CLEO_HOME', home);
+    const { getNexusRegistryDb } = await import('../../store/nexus-sqlite.js');
+    const { recordProjectCheckout } = await import('../../nexus/path-map.js');
+    const db = await getNexusRegistryDb(home);
+    const record = { projectId, projectPath: projectRoot, now: '2026-06-01T00:00:00.000Z' };
+
+    // Any command records a clone, doctor too: that proves no store.
+    recordProjectCheckout(db, record);
+    expect(await store()).toMatchObject({ status: 'warn' });
+
+    const checkoutNonce = 'a'.repeat(32);
+    recordProjectCheckout(db, { ...record, checkoutNonce });
+    expect(await store()).toMatchObject({
+      status: 'fail',
+      message: expect.stringContaining('The store and its backups are gone'),
+    });
+
+    await mkdir(join(projectRoot, '.git', 'logs'));
+    const cloned = (time: string) =>
+      writeFileSync(
+        join(projectRoot, '.git', 'logs', 'HEAD'),
+        `${'0'.repeat(40)} ${'1'.repeat(40)} p <p@example.test> ${Date.parse(time) / 1000} +0000\tclone: from /x\n`,
+      );
+    cloned('2026-05-01T00:00:00.000Z');
+    expect(await store()).toMatchObject({ status: 'fail' });
+    cloned('2026-07-01T00:00:00.000Z');
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('a new clone'),
+    });
+
+    const moved = join(home, 'moved');
+    await mkdir(join(moved, '.cleo'), { recursive: true });
+    writeFileSync(join(moved, '.cleo', 'cleo.db'), '');
+    recordProjectCheckout(db, { ...record, projectPath: moved, checkoutNonce });
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining(`is now in ${moved}`),
+    });
+
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    for (const suffix of ['-wal', '-shm'])
+      await rm(join(home, `cleo.db${suffix}`), { force: true });
+    writeFileSync(join(home, 'cleo.db'), 'not a database');
+    expect(await store()).toMatchObject({ status: 'warn' });
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'raises the wipe alert on a read-only store too',
+    async () => {
+      const backups = join(projectRoot, '.cleo', 'backups', 'sqlite');
+      await mkdir(backups, { recursive: true });
+      for (const [path, sql] of [
+        [join(projectRoot, '.cleo', 'cleo.db'), 'PRAGMA journal_mode=WAL;'],
+        [join(backups, 'tasks-20261213-100000.db'), ''],
+      ] as const) {
+        const db = new DatabaseSync(path);
+        db.exec(`${sql} CREATE TABLE tasks_tasks(id TEXT);`);
+        if (sql === '') db.exec("INSERT INTO tasks_tasks VALUES ('T1');");
+        db.close();
+      }
+      await chmod(join(projectRoot, '.cleo'), 0o555);
+      const health = await getSystemHealth(projectRoot);
+      expect(health.checks.find((c) => c.name === 'tasks_wipe_guard')).toMatchObject({
+        status: 'fail',
+        message: expect.stringContaining('WIPE ALERT'),
+      });
+    },
+  );
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'does not call a read-only store damaged',

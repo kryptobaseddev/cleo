@@ -69,6 +69,7 @@ import {
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import type {
   StoreFreshnessFinding,
   StoreGeneration,
@@ -499,7 +500,7 @@ export function openCleoDbImmutable(path: string): CleoDbSnapshotHandle {
   // T13258: never open a store file a restore is replacing (before and after the open).
   const db = openUnlessRestoring(
     path,
-    () => new DatabaseSyncCtor(`file:${path}?immutable=1`, { readOnly: true }),
+    () => new DatabaseSyncCtor(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true }),
   );
   // No pragmas: an immutable handle cannot write, and setting one would fail.
 

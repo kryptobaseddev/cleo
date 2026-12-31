@@ -20,9 +20,9 @@
  * @task T12558
  */
 
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { readDeclaredProjectIdentity, readPortableProjectId } from '@cleocode/paths';
 import {
@@ -98,6 +98,87 @@ export function isRegisteredProjectPath(globalDbPath: string, root: string): boo
     return false;
   } finally {
     db?.close();
+  }
+}
+
+/** What the registry of this device knows of a store that is no longer at a path. */
+export interface FormerStore {
+  /** When the location was first recorded (ISO 8601). */
+  since: string;
+  /** Another location of the same checkout that holds its store now, or `null`. */
+  movedTo: string | null;
+  /** The checkout at the path was cloned after the location was recorded. */
+  recloned: boolean;
+}
+
+/**
+ * Whether this device once had a store of the project at `root` (T16481).
+ *
+ * Any command records a clone as a location, doctor included, so a location
+ * proves a store only by its checkout nonce: that is minted from the untracked
+ * `project-info.json`, which `cleo init` writes. Read-only; a registry that
+ * cannot be read answers `null`.
+ *
+ * @param globalDbPath - The global registry store path.
+ * @param root - The project root that has no store now.
+ * @param deviceId - This device's stable id; other devices have the same paths.
+ * @returns What is known, or `null` when nothing proves a store.
+ * @example
+ * ```ts
+ * const former = formerStoreAt(resolveDualScopeDbPath('global'), root, getStableDeviceId());
+ * ```
+ */
+export function formerStoreAt(
+  globalDbPath: string,
+  root: string,
+  deviceId: string,
+): FormerStore | null {
+  const declared = readPortableProjectId(root);
+  if (declared.status !== 'valid' || !existsSync(globalDbPath)) return null;
+  const { DatabaseSync: Ctor } = _require('node:sqlite') as {
+    DatabaseSync: new (path: string, opts: { readOnly: boolean }) => DatabaseSync;
+  };
+  let db: DatabaseSync | null = null;
+  try {
+    db = new Ctor(globalDbPath, { readOnly: true }); // db-open-allowed: read-only registry probe for doctor
+    // `local` marks rows older than device ids; the global store is this device's own.
+    const known = db
+      .prepare(
+        `SELECT path, checkout_nonce AS nonce, first_seen AS since FROM nexus_project_locations
+          WHERE project_id = ? AND device_id IN (?, 'local') AND checkout_nonce IS NOT NULL`,
+      )
+      .all(declared.projectId, deviceId) as Array<{ path: string; nonce: string; since: string }>;
+    const paths = new Set([root, real(root)]);
+    const here = known.find((row) => paths.has(row.path));
+    if (!here) return null;
+    const moved = known.find(
+      (row) =>
+        !paths.has(row.path) &&
+        row.nonce === here.nonce &&
+        existsSync(join(row.path, '.cleo', 'cleo.db')),
+    );
+    const cloned = clonedAtMs(root);
+    return {
+      since: here.since,
+      movedTo: moved?.path ?? null,
+      recloned: cloned !== null && cloned > Date.parse(here.since),
+    };
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+/** When `git clone` made the checkout at `root`, from its first reflog line; `null` when unknown. */
+function clonedAtMs(root: string): number | null {
+  try {
+    const log = readFileSync(join(root, '.git', 'logs', 'HEAD'), 'utf8');
+    const first = log.slice(0, log.indexOf('\n'));
+    const seconds = / (\d+) [+-]\d{4}\tclone: /.exec(first)?.[1];
+    return seconds === undefined ? null : Number(seconds) * 1000;
+  } catch {
+    return null;
   }
 }
 

@@ -9,7 +9,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DependencyReport } from '@cleocode/contracts';
-import { boundedExecOptions, findOnPath } from '@cleocode/paths';
+import { boundedExecOptions, findOnPath, readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   checkRuntimeFileHistory,
   checkTrackedCleoRuntime,
@@ -348,6 +348,29 @@ export function countStoredTasks(db: {
   return count('tasks') ?? 0;
 }
 
+/**
+ * Count the tasks in the store file. A read-only store in WAL mode opens only
+ * immutably; with commits waiting in its WAL the probe has already said that it
+ * cannot be checked (T16481).
+ */
+async function countTasksIn(dbPath: string, readOnly: boolean): Promise<number> {
+  const { openCleoDbImmutable, openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const count = (open: () => ReturnType<typeof openCleoDbSnapshot>): number => {
+    const store = open();
+    try {
+      return countStoredTasks(store.db);
+    } finally {
+      store.close();
+    }
+  };
+  try {
+    return count(() => openCleoDbSnapshot(dbPath, { applyPragmas: false }));
+  } catch (error) {
+    if (!readOnly) throw error;
+    return count(() => openCleoDbImmutable(dbPath));
+  }
+}
+
 /** Entries of `.cleo/` that git carries to a clone, and the log that doctor itself writes. */
 const CLONED_CLEO_ENTRIES = new Set([
   '.gitignore',
@@ -393,6 +416,59 @@ function isFreshClone(projectRoot: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * What doctor says of a project without a store (T16481). A fresh clone is a
+ * warning. What only git brought looks the same after `git clean -x`, so the
+ * registry of this device decides: a store it knew at this path is a loss.
+ */
+async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
+  const name = 'tasks_db';
+  const restore = `cleo cloud restore ${shellQuote(readDeclaredProjectIdentity(projectRoot)?.name ?? basename(projectRoot))}`;
+  const linked = existsSync(join(projectRoot, '.cleo', 'nexus-link.json'));
+  if (!isFreshClone(projectRoot))
+    return {
+      name,
+      status: 'fail',
+      message: `tasks.db not found${linked ? `. The project is linked to Cleo Nexus. Run first: ${restore}` : ''}`,
+    };
+  const next =
+    `If the project is in Cleo Nexus, run first: ${restore} ` +
+    '(it refuses once a new store holds data of its own). Otherwise run: cleo init';
+  const [{ formerStoreAt }, { resolveDualScopeDbPath }, { getStableDeviceId }] = await Promise.all([
+    import('../store/relocated-store-guard.js'),
+    import('../store/dual-scope-db.js'),
+    import('../llm/stable-device-id.js'),
+  ]);
+  const former = formerStoreAt(resolveDualScopeDbPath('global'), projectRoot, getStableDeviceId());
+  if (former === null)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: a fresh clone, or everything that git ignores was deleted. ${next}`,
+    };
+  if (former.movedTo !== null)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: the store of this project on this computer is now in ${former.movedTo}. Work there`,
+    };
+  if (former.recloned)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: a new clone. The store that this computer had at this path (known since ${former.since}) is gone with the old folder. ${next}`,
+    };
+  return {
+    name,
+    status: 'fail',
+    message:
+      `The store and its backups are gone: this computer had a store at this path (known since ${former.since}; ` +
+      'see cleo nexus projects list), and .cleo/ holds only what git tracks, as after git clean -x. ' +
+      `Look for .cleo/cleo.db in your own backups of this folder. ${next}`,
+    details: { knownSince: former.since },
+  };
 }
 
 /**
@@ -468,20 +544,13 @@ export async function getSystemHealth(
   const dbPath = join(cleoDir, 'cleo.db');
   // T14751: the maintenance check reads attempt rows only from a store this probe passed.
   let storeProbeOk = false;
+  let readOnly = false;
   {
     const { probeDb } = await import('./project-health.js');
     const probe = await probeDb(dbPath);
+    readOnly = probe.readOnly === true && !probe.unchecked;
     if (!probe.exists) {
-      checks.push(
-        isFreshClone(projectRoot)
-          ? {
-              name: 'tasks_db',
-              status: 'warn',
-              message:
-                'No store yet: this looks like a fresh clone (.cleo/project.json is here, and nothing that a store leaves). Run: cleo init',
-            }
-          : { name: 'tasks_db', status: 'fail', message: 'tasks.db not found' },
-      );
+      checks.push(await checkMissingStore(projectRoot));
     } else if (probe.unchecked) {
       checks.push({
         name: 'tasks_db',
@@ -535,15 +604,9 @@ export async function getSystemHealth(
   // a recent accidental wipe. Fires a critical warning so the operator can restore
   // before data loss is compounded (e.g., new tasks written to empty DB overwrite
   // the backup window).
-  if (existsSync(dbPath) && databaseSyncCtor) {
+  if (existsSync(dbPath)) {
     try {
-      const tasksDb = new databaseSyncCtor(dbPath, { readOnly: true });
-      let taskCount = 0;
-      try {
-        taskCount = countStoredTasks(tasksDb);
-      } finally {
-        tasksDb.close();
-      }
+      const taskCount = await countTasksIn(dbPath, readOnly);
 
       if (taskCount === 0) {
         checks.push(await checkEmptyStoreBackups(projectRoot));
@@ -554,8 +617,12 @@ export async function getSystemHealth(
           message: `tasks.db integrity: ${taskCount} task(s) present`,
         });
       }
-    } catch {
-      // Non-fatal — skip the wipe guard if DB can't be read
+    } catch (error) {
+      checks.push({
+        name: 'tasks_wipe_guard',
+        status: 'info',
+        message: `not checked whether tasks were lost: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
