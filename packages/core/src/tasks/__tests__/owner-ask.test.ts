@@ -5,7 +5,7 @@
  * @task T14302
  */
 
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync, hash, sign } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as authority from '../../security/override-cap-setting.js';
 import { OWNER_SESSION_MARK } from '../../security/owner-override-auth.js';
@@ -441,6 +441,55 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
       headless(RELAY),
       directOwnerFrame(body),
     )).rejects.toThrow(/does not match/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('refuses an exact valid receipt while the original native provider wait is pending', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    const prepared = await prepareOwnerQuestionRelay(env.tempDir, decisionId, headless(ASKER));
+    const key = 'owner_wait:' + hash('sha256', JSON.stringify([prepared.request.projectId, ASKER]));
+    await env.accessor.setMetaValue(key, [
+      { phase: 'pending', generation: prepared.request.sessionGeneration },
+    ]);
+    await expect(answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+      headless(RELAY),
+      directOwnerFrame(body),
+    )).rejects.toThrow(/Native provider wait/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('preserves a later unrelated hold after a valid signed ledger choice', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    await updateTask({ taskId: 'T001', blockedBy: 'other explicit hold' }, env.tempDir);
+    const answered = await answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+      headless(RELAY),
+      directOwnerFrame(body),
+    );
+    expect(answered.taskId).toBeNull();
+    expect(answered.stillBlocked?.blockedBy).toBe('other explicit hold');
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('refuses a receipt after current owner authority is no longer verified', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    vi.mocked(authority.verifyOwnerAuthorityKey).mockResolvedValue({
+      ok: false,
+      code: 'E_OWNER_KEY_MISMATCH',
+      message: 'owner rotated',
+    });
+    await expect(answerOwner(
+      env.tempDir,
+      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+      headless(RELAY),
+      directOwnerFrame(body),
+    )).rejects.toThrow(/current project owner cannot be verified/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
