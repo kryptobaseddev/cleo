@@ -2429,9 +2429,31 @@ async function inspectSavedGenesisLoss(
 ): Promise<{ work: string; bundlePath: string; record: z.infer<typeof GenesisSaved> }> {
   const work = tempDir('cleo-genesis-resume-verify-');
   try {
+    const bundleBefore = fs.lstatSync(saved.bundle);
+    const metaBefore = fs.lstatSync(saved.meta);
+    const recordChanged = () =>
+      vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        'the pending genesis bundle or record changed while being checked',
+        'the pending cut was kept; retry only after the saved snapshot is stable',
+      );
+    if (!bundleBefore.isFile() || !metaBefore.isFile()) throw recordChanged();
     const record = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
     const bundlePath = path.join(work, 'saved.cleobundle.tar.gz');
     fs.copyFileSync(saved.bundle, bundlePath, fs.constants.COPYFILE_FICLONE);
+    const sameFile = (before: fs.Stats, after: fs.Stats) =>
+      after.isFile() &&
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size &&
+      before.mtimeMs === after.mtimeMs &&
+      before.ctimeMs === after.ctimeMs;
+    if (
+      !sameFile(bundleBefore, fs.lstatSync(saved.bundle)) ||
+      !sameFile(metaBefore, fs.lstatSync(saved.meta))
+    ) {
+      throw recordChanged();
+    }
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
