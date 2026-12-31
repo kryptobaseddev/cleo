@@ -37,8 +37,8 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
 import { subtreeWithClause } from './hierarchy.js';
 import {
-  type OwnerQuestionRequest as ReceiptRequest,
   ownerQuestionRequestHash,
+  type OwnerQuestionRequest as ReceiptRequest,
   verifyOwnerQuestionAnswer,
 } from './owner-question-receipt.js';
 
@@ -667,19 +667,28 @@ export async function answerOwner(
       return answerOwnerCore(projectRoot, input, env);
     });
   }
-  if (!input.source?.trim())
-    throw relayRefusal('--via mbx-owner needs --source <message id>');
-  const runner = mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx;
-  // Do NOT hold a database write transaction over AgentMBX transport I/O.
-  const received = await readOwnerRelay(input.source.trim(), runner);
+  if (!input.source?.trim()) throw relayRefusal('--via mbx-owner needs --source <message id>');
   const { resolveBoundSession, getSession } = await import('../store/session-store.js');
   const courier = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
   if (!courier || courier.status !== 'active')
     throw relayRefusal('An owner receipt needs an active bound relay session');
+  // Recover an already committed exact receipt without contacting a potentially
+  // pruned mailbox. Only the original bound courier, source and choice match.
+  const already = await accessor.transaction(async () => {
+    const prior = storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId)));
+    return prior.success && prior.data.state === 'consumed'
+      ? recoverOwnerRelay(projectRoot, input, courier.id, prior.data)
+      : null;
+  });
+  if (already) return already;
+  const runner = mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx;
+  // Do NOT hold a database write transaction over AgentMBX transport I/O.
+  const received = await readOwnerRelay(input.source.trim(), runner);
   return accessor.transaction(async (tx) => {
     const saved = storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId)));
-    if (!saved.success || saved.data.state !== 'pending')
-      throw relayRefusal('No current unused detached owner-question request');
+    if (!saved.success) throw relayRefusal('No current unused detached owner-question request');
+    if (saved.data.state === 'consumed')
+      return recoverOwnerRelay(projectRoot, input, courier.id, saved.data);
     const pending = saved.data;
     const req = pending.request;
     const activeCourier = await getSession(courier.id, projectRoot);
@@ -692,7 +701,7 @@ export async function answerOwner(
       !origin ||
       origin.status !== 'active' ||
       (origin.resumeCount ?? 0) !== req.sessionGeneration ||
-      (origin.providerId ?? 'headless') !== req.providerId ||
+      origin.providerId !== req.providerId ||
       projectId !== req.projectId ||
       req.decisionId !== input.decisionId
     )
@@ -705,28 +714,44 @@ export async function answerOwner(
     const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
     const owner = await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey);
     if (!owner.ok) throw relayRefusal('The current project owner cannot be verified');
-    const answer = verifyOwnerQuestionAnswer(received, req, owner.ownerPubkey, Date.now());
+    const verifiedAt = Date.now();
+    const answer = verifyOwnerQuestionAnswer(received, req, owner.ownerPubkey, verifiedAt);
     if (
       !answer ||
       answer.option !== input.option ||
-      (input.note !== undefined && (input.note || null) !== answer.note)
+      (input.note !== undefined && (input.note || null) !== answer.note) ||
+      answer.note?.includes(ANSWERED_VIA)
     )
       throw relayRefusal('Owner-question receipt does not match the exact option or signed note');
     const applied = await answerOwnerCore(
       projectRoot,
-      { ...input, option: answer.option, note: answer.note ?? undefined },
+      {
+        ...input,
+        source: input.source!.trim(),
+        option: answer.option,
+        note: answer.note ?? undefined,
+      },
       env,
       true,
     );
+    if (applied.answeredBy.session !== courier.id || applied.answeredBy.via !== 'mbx-owner')
+      throw relayRefusal('Owner receipt courier changed before commit');
     // The enrolled owner root lives outside the task database. A change while
     // recording the ledger must abort the transaction, not consume the receipt.
     if (!(await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey)).ok)
       throw relayRefusal('The current project owner cannot be verified at commit');
-    await tx.setMetaValue(relayKey(input.decisionId), { ...pending, state: 'consumed' });
-    return {
+    if (Date.now() >= req.expiresAt)
+      throw relayRefusal('Owner-question request expired before commit');
+    const result = {
       ...applied,
       relayReceipt: { requestId: req.id, nativeResolution: 'not-proven' as const },
     };
+    await tx.setMetaValue(relayKey(input.decisionId), {
+      ...pending,
+      state: 'consumed',
+      proof: { source: input.source!.trim(), courierId: courier.id, answer, verifiedAt, result },
+    });
+    return result;
   });
 }
 
@@ -774,15 +799,7 @@ async function answerOwnerCore(
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
   const session = await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
-  await assertMayAnswer(
-    projectRoot,
-    input,
-    asked,
-    session,
-    env,
-    getSessionOwnerAuth,
-    verifiedMbx,
-  );
+  await assertMayAnswer(projectRoot, input, asked, session, env, getSessionOwnerAuth, verifiedMbx);
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const task =
@@ -880,9 +897,8 @@ async function answerOwnerCore(
 }
 
 /** Detached request is local durable metadata, never inferred from receipt content. */
-const storedRelay = z
+const storedRelayBase = z
   .object({
-    state: z.enum(['pending', 'consumed']),
     ownerKey: z.string().regex(/^[a-f0-9]{64}$/),
     request: z
       .object({
@@ -904,6 +920,93 @@ const storedRelay = z
   })
   .strict();
 
+const storedRelayResult = z
+  .object({
+    decisionId: z.string(),
+    questionId: z.string(),
+    taskId: z.string().nullable(),
+    stillBlocked: z
+      .object({
+        taskId: z.string(),
+        blockedBy: z.string().nullable(),
+        afterOwnerClearance: z.string(),
+      })
+      .strict()
+      .optional(),
+    option: z.string(),
+    answeredBy: z.object({ via: z.literal('mbx-owner'), session: z.string() }).strict(),
+    relayReceipt: z
+      .object({ requestId: z.string().uuid(), nativeResolution: z.literal('not-proven') })
+      .strict(),
+  })
+  .strict();
+const consumedRelay = storedRelayBase.extend({
+  state: z.literal('consumed'),
+  proof: z
+    .object({
+      source: z.string().min(1).max(200),
+      courierId: z.string().min(1),
+      answer: z.unknown(),
+      verifiedAt: z.number().int(),
+      result: storedRelayResult,
+    })
+    .strict(),
+});
+const storedRelay = z.discriminatedUnion('state', [
+  storedRelayBase.extend({ state: z.literal('pending') }),
+  consumedRelay,
+]);
+
+/** Return the same lawful committed receipt, never re-apply a choice or read mail. */
+async function recoverOwnerRelay(
+  root: string,
+  input: OwnerAnswerInput,
+  courierId: string,
+  saved: z.infer<typeof consumedRelay>,
+): Promise<AnswerOwnerResult> {
+  const { proof, request } = saved;
+  const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
+  const owner = await verifyOwnerAuthorityKey(root, saved.ownerKey);
+  const answer = owner.ok
+    ? verifyOwnerQuestionAnswer(proof.answer, request, owner.ownerPubkey, proof.verifiedAt)
+    : null;
+  const brain = await getBrainAccessor(root);
+  const question = await brain.getDecision(request.decisionId);
+  const recorded = await brain.getDecision(proof.result.decisionId);
+  const chosen = request.options.find(({ label }) => label === answer?.option);
+  const provenance = recorded && chosen ? parseAnswerProvenance(recorded.rationale, chosen) : null;
+  if (
+    !answer ||
+    proof.courierId !== courierId ||
+    proof.source !== input.source?.trim() ||
+    input.option !== answer.option ||
+    (input.note !== undefined && (input.note || null) !== answer.note) ||
+    request.projectId !== readDeclaredProjectIdentity(root)?.projectId ||
+    request.decisionId !== input.decisionId ||
+    proof.result.questionId !== request.decisionId ||
+    proof.result.option !== answer.option ||
+    proof.result.relayReceipt.requestId !== request.id ||
+    proof.result.answeredBy.session !== courierId ||
+    question?.supersededBy !== proof.result.decisionId ||
+    question?.confirmationState !== 'superseded' ||
+    !recorded ||
+    recorded.contextPhase !== OWNER_ANSWER_PHASE ||
+    recorded.supersedes !== request.decisionId ||
+    recorded.confirmationState !== 'accepted' ||
+    recorded.decidedBy !== 'owner' ||
+    recorded.recorderSessionId !== courierId ||
+    recorded.contextTaskId !== request.taskId ||
+    provenance?.via !== 'mbx-owner' ||
+    provenance.source !== proof.source ||
+    provenance.note !== (answer.note?.trim() || null) ||
+    recorded.invalidAt ||
+    recorded.supersededBy ||
+    !((await ownerAnswerOption(root, request.decisionId)) === answer.option)
+  )
+    throw relayRefusal('Consumed owner receipt does not match this request or caller');
+  return proof.result;
+}
+
 function relayKey(decisionId: string): string {
   return 'owner_question_relay:' + hash('sha256', decisionId);
 }
@@ -916,14 +1019,17 @@ function relayRefusal(why: string): CleoError {
 }
 
 function detachedRecordHash(asked: BrainDecisionRow): string {
-  return hash('sha256', JSON.stringify([
-    asked.id,
-    asked.decision,
-    asked.rationale,
-    asked.alternatives,
-    asked.contextTaskId,
-    asked.recorderSessionId,
-  ]));
+  return hash(
+    'sha256',
+    JSON.stringify([
+      asked.id,
+      asked.decision,
+      asked.rationale,
+      asked.alternativesJson,
+      asked.contextTaskId,
+      asked.recorderSessionId,
+    ]),
+  );
 }
 
 function detachedRecommendation(asked: BrainDecisionRow): string | null {
@@ -940,6 +1046,7 @@ function matchesDetachedRequest(asked: BrainDecisionRow, req: ReceiptRequest): b
     asked.contextPhase === OWNER_QUESTION_PHASE &&
     asked.confirmationState === 'proposed' &&
     !asked.invalidAt &&
+    !asked.supersededBy &&
     asked.recorderSessionId === req.sessionId &&
     asked.contextTaskId === req.taskId &&
     questionText(asked) === req.question &&
@@ -954,11 +1061,54 @@ async function assertNotNativeWaiting(
   req: ReceiptRequest,
 ): Promise<void> {
   const key = 'owner_wait:' + hash('sha256', JSON.stringify([req.projectId, req.sessionId]));
+  // Absence of the native lifecycle ledger is UNKNOWN, not proof that a
+  // native dialog is clear. Only a positively identified provider that has no
+  // native question tool is supported by this detached task-answer route.
+  const { getProviderAskTool } = await import('@cleocode/caamp');
+  const capability = getProviderAskTool(req.providerId);
+  if (
+    !req.providerId ||
+    capability.status !== 'none' ||
+    capability.providerId !== req.providerId ||
+    capability.caveat !== null
+  )
+    throw relayRefusal(
+      'Native provider wait is unknown; detached receipt requires a proven non-native question provider',
+    );
+  const raw = await accessor.getMetaValue(key);
+  if (raw == null) return; // Only after independent positive detached proof above.
   const parsed = z
-    .array(z.object({ phase: z.enum(['pending', 'returned', 'interrupted', 'failed']), generation: z.number().int() }))
-    .safeParse((await accessor.getMetaValue(key)) ?? []);
-  if (!parsed.success || parsed.data.some((row) => row.phase === 'pending' && row.generation === req.sessionGeneration))
-    throw relayRefusal('Native provider wait is pending or unverified; remote ledger choice cannot resolve it');
+    .array(
+      z
+        .object({
+          provider: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
+          id: z.string().regex(/^[a-f0-9]{64}$/),
+          native: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional(),
+          phase: z.enum(['pending', 'returned', 'interrupted', 'failed']),
+          generation: z.number().int().nonnegative(),
+          unverified: z.literal(true).optional(),
+          at: z.string().datetime(),
+        })
+        .strict(),
+    )
+    .safeParse(raw);
+  if (
+    !parsed.success ||
+    parsed.data.some(
+      (row) =>
+        row.generation === req.sessionGeneration &&
+        (row.phase === 'pending' ||
+          row.unverified ||
+          !row.native ||
+          row.provider !== req.providerId),
+    )
+  )
+    throw relayRefusal(
+      'Native provider wait is pending or unverified; remote ledger choice cannot resolve it',
+    );
 }
 
 /** Prepare an exact detached question; no mail is sent and no prompt is resolved. */
@@ -967,11 +1117,19 @@ export async function prepareOwnerQuestionRelay(
   decisionId: string,
   env: Env = process.env,
 ): Promise<{ request: ReceiptRequest; requestHash: string; nativeResolution: 'not-proven' }> {
-  const { resolveBoundSession, getSession, isChildSession } = await import('../store/session-store.js');
+  const { resolveBoundSession, getSession, isChildSession } = await import(
+    '../store/session-store.js'
+  );
   const session = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
   const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
   if (!session || session.status !== 'active' || isChildSession(session) || !projectId)
-    throw relayRefusal('Preparing a detached owner question requires its active main bound session and project');
+    throw relayRefusal(
+      'Preparing a detached owner question requires its active main bound session and project',
+    );
+  if (await callerAskTool(env))
+    throw relayRefusal(
+      'Native question provider detected; detached receipt cannot resolve a native prompt',
+    );
   const brain = await getBrainAccessor(projectRoot);
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const accessor = await getTaskAccessor(projectRoot);
@@ -979,7 +1137,13 @@ export async function prepareOwnerQuestionRelay(
     const actual = await getSession(session.id, projectRoot);
     const asked = await brain.getDecision(decisionId);
     const taskId = asked?.contextTaskId;
-    if (!actual || actual.status !== 'active' || actual.resumeCount !== session.resumeCount || !asked || !taskId)
+    if (
+      !actual ||
+      actual.status !== 'active' ||
+      actual.resumeCount !== session.resumeCount ||
+      !asked ||
+      !taskId
+    )
       throw relayRefusal('The originating session or parked task is not current');
     const recommended = detachedRecommendation(asked);
     if (!recommended) throw relayRefusal('Malformed recommended option');
@@ -991,7 +1155,7 @@ export async function prepareOwnerQuestionRelay(
       taskId,
       sessionId: actual.id,
       sessionGeneration: actual.resumeCount ?? 0,
-      providerId: actual.providerId ?? 'headless',
+      providerId: actual.providerId ?? '',
       question: questionText(asked),
       recommended,
       recordHash: detachedRecordHash(asked),
@@ -999,7 +1163,8 @@ export async function prepareOwnerQuestionRelay(
       issuedAt: now,
       expiresAt: now + 24 * 60 * 60 * 1000,
     };
-    if (!matchesDetachedRequest(asked, req)) throw relayRefusal('Question is not a current detached task question');
+    if (!matchesDetachedRequest(asked, req))
+      throw relayRefusal('Question is not a current detached task question');
     const task = await accessor.loadSingleTask(taskId);
     if (!task || task.status !== 'blocked' || task.blockedBy !== ownerDecisionBlock(decisionId))
       throw relayRefusal('Question does not have its current explicit task hold');
@@ -1009,23 +1174,39 @@ export async function prepareOwnerQuestionRelay(
     if (!owner.ok) throw relayRefusal('The current project owner cannot be verified');
     const raw = await accessor.getMetaValue(relayKey(decisionId));
     const existing = storedRelay.safeParse(raw);
-    if (raw != null && !existing.success) throw relayRefusal('Malformed stored owner-question request');
+    if (raw != null && !existing.success)
+      throw relayRefusal('Malformed stored owner-question request');
     if (existing.success && existing.data.state === 'consumed')
       throw relayRefusal('This owner-question receipt was already consumed');
-    if (
-      existing.success &&
-      existing.data.ownerKey === owner.ownerPubkey &&
-      existing.data.request.expiresAt > now &&
-      existing.data.request.projectId === projectId &&
-      existing.data.request.sessionGeneration === req.sessionGeneration &&
-      existing.data.request.providerId === req.providerId &&
-      matchesDetachedRequest(asked, existing.data.request)
-    ) {
+    if (existing.success) {
       const current = existing.data.request;
-      return { request: current, requestHash: ownerQuestionRequestHash(current), nativeResolution: 'not-proven' as const };
+      if (
+        existing.data.ownerKey !== owner.ownerPubkey ||
+        current.projectId !== projectId ||
+        current.sessionGeneration !== req.sessionGeneration ||
+        current.providerId !== req.providerId ||
+        !matchesDetachedRequest(asked, current)
+      )
+        throw relayRefusal(
+          'Previously prepared question changed; ask a new question rather than reusing the decision',
+        );
+      if (current.expiresAt > now)
+        return {
+          request: current,
+          requestHash: ownerQuestionRequestHash(current),
+          nativeResolution: 'not-proven' as const,
+        };
     }
-    await tx.setMetaValue(relayKey(decisionId), { request: req, ownerKey: owner.ownerPubkey, state: 'pending' });
-    return { request: req, requestHash: ownerQuestionRequestHash(req), nativeResolution: 'not-proven' as const };
+    await tx.setMetaValue(relayKey(decisionId), {
+      request: req,
+      ownerKey: owner.ownerPubkey,
+      state: 'pending',
+    });
+    return {
+      request: req,
+      requestHash: ownerQuestionRequestHash(req),
+      nativeResolution: 'not-proven' as const,
+    };
   });
 }
 
@@ -1046,11 +1227,14 @@ async function readOwnerRelay(source: string, run: MbxRunner): Promise<unknown> 
     ids[0]?.split(/\s+/)[1] !== source ||
     trust.length !== 1 ||
     !trust[0]?.endsWith('authority: OWNER (signed by the owner directly)') ||
-    /external|untrusted/i.test(trust[0] ?? '')
+    /external|untrusted/i.test(trust[0] ?? '') ||
+    header.some((line) => /^origin\s*:/i.test(line))
   )
     throw relayRefusal('MBX message is not signed by the owner directly');
   const token = /^--- message content ([a-f0-9]{12}) \(.+\) ---$/.exec(lines[boundary] ?? '')?.[1];
-  const end = lines.findIndex((line, index) => index > boundary && line === `--- end of message ${token} ---`);
+  const end = lines.findIndex(
+    (line, index) => index > boundary && line === `--- end of message ${token} ---`,
+  );
   if (!token || end < 0 || lines.slice(end + 1).some((line) => line.trim()))
     throw relayRefusal('MBX message is not a structured owner-question receipt');
   const body = lines.slice(boundary + 1, end).join('\n');

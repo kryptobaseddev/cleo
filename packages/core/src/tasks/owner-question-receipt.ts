@@ -110,14 +110,23 @@ function decodeAnswer(value: unknown): OwnerQuestionAnswer | null {
     'answeredAt',
     'signature',
   ];
-  if (Object.keys(row).length !== required.length || !required.every((key) => Object.hasOwn(row, key))) {
+  if (
+    Object.keys(row).length !== required.length ||
+    !required.every((key) => Object.hasOwn(row, key))
+  ) {
     return null;
   }
   if (
     row.version !== 1 ||
-    !['requestHash', 'requestId', 'projectId', 'decisionId', 'sessionId', 'option', 'signature'].every(
-      (key) => typeof row[key] === 'string',
-    ) ||
+    ![
+      'requestHash',
+      'requestId',
+      'projectId',
+      'decisionId',
+      'sessionId',
+      'option',
+      'signature',
+    ].every((key) => typeof row[key] === 'string') ||
     typeof row.sessionGeneration !== 'number' ||
     !Number.isSafeInteger(row.sessionGeneration) ||
     typeof row.expiresAt !== 'number' ||

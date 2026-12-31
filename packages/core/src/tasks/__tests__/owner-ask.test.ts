@@ -15,8 +15,10 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../store/__tests__/test-db-helper.js';
+import { getTaskAccessor } from '../../store/data-accessor.js';
 import { getBrainAccessor } from '../../store/memory-accessor.js';
-import { setSessionOwnerAuthToken } from '../../store/session-store.js';
+import { getSession, setSessionOwnerAuthToken } from '../../store/session-store.js';
+import { closeAllDatabases } from '../../store/sqlite.js';
 import {
   answerOwner,
   askOwner,
@@ -54,7 +56,10 @@ const claudeCode = (session: string) => ({
 });
 
 const signingOwner = generateKeyPairSync('ed25519');
-const ownerPubkey = signingOwner.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+const ownerPubkey = signingOwner.publicKey
+  .export({ format: 'der', type: 'spki' })
+  .subarray(-32)
+  .toString('hex');
 
 async function signedReceipt(decisionId: string, note: string | null = null) {
   vi.spyOn(authority, 'verifyOwnerAuthorityKey').mockResolvedValue({
@@ -63,6 +68,9 @@ async function signedReceipt(decisionId: string, note: string | null = null) {
     fingerprint: 'synthetic-owner',
     defaultBranchRef: null,
   });
+  const session = await getSession(ASKER, env.tempDir);
+  expect(session).not.toBeNull();
+  await env.accessor.upsertSingleSession({ ...session!, providerId: 'zed' });
   const prepared = await prepareOwnerQuestionRelay(env.tempDir, decisionId, headless(ASKER));
   const { request } = prepared;
   const answer: Omit<OwnerQuestionAnswer, 'signature'> = {
@@ -80,7 +88,9 @@ async function signedReceipt(decisionId: string, note: string | null = null) {
   };
   return JSON.stringify({
     ...answer,
-    signature: sign(null, ownerQuestionAnswerBytes(answer), signingOwner.privateKey).toString('hex'),
+    signature: sign(null, ownerQuestionAnswerBytes(answer), signingOwner.privateKey).toString(
+      'hex',
+    ),
   });
 }
 
@@ -417,30 +427,57 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
   it('accepts another session relaying the exact owner-signed receipt once', async () => {
     const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
     const body = await signedReceipt(decisionId);
-    const apply = () => answerOwner(
+    const apply = () =>
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      );
+    const [first, concurrent] = await Promise.all([apply(), apply()]);
+    expect(concurrent).toEqual(first);
+    expect(first.answeredBy).toEqual({ via: 'mbx-owner', session: RELAY });
+    expect(first.relayReceipt?.nativeResolution).toBe('not-proven');
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+    // Cold process-like DB reopen; the mailbox can be gone and exact receipt
+    // recovery must not read it or apply again.
+    await closeAllDatabases();
+    const noMail = vi.fn(async () => {
+      throw new Error('mailbox pruned');
+    });
+    const replay = await answerOwner(
       env.tempDir,
       { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
       headless(RELAY),
-      directOwnerFrame(body),
+      noMail,
     );
-    const results = await Promise.allSettled([apply(), apply()]);
-    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
-    const accepted = results.find((result) => result.status === 'fulfilled');
-    expect(accepted?.status === 'fulfilled' && accepted.value.answeredBy).toEqual({ via: 'mbx-owner', session: RELAY });
-    expect(accepted?.status === 'fulfilled' && accepted.value.relayReceipt?.nativeResolution).toBe('not-proven');
-    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
-    await expect(apply()).rejects.toThrow(/unused detached/);
+    expect(replay).toEqual(first);
+    expect(noMail).not.toHaveBeenCalled();
+    const reopened = await getTaskAccessor(env.tempDir);
+    expect((await reopened.loadSingleTask('T001'))?.status).toBe('pending');
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'SQLite', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        noMail,
+      ),
+    ).rejects.toThrow(/Consumed owner receipt does not match/);
   });
   it('rejects a prepared-question ask-tool bypass and modified signed option', async () => {
     const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
     const body = await signedReceipt(decisionId);
-    await expect(answerOwner(env.tempDir, { decisionId, option: 'Redis', via: 'ask-tool' }, claudeCode(RELAY))).rejects.toThrow(/requires its signed owner receipt/);
-    await expect(answerOwner(
-      env.tempDir,
-      { decisionId, option: 'SQLite', via: 'mbx-owner', source: 'm1' },
-      headless(RELAY),
-      directOwnerFrame(body),
-    )).rejects.toThrow(/does not match/);
+    await expect(
+      answerOwner(env.tempDir, { decisionId, option: 'Redis', via: 'ask-tool' }, claudeCode(RELAY)),
+    ).rejects.toThrow(/requires its signed owner receipt/);
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'SQLite', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      ),
+    ).rejects.toThrow(/does not match/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
@@ -450,14 +487,23 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     const prepared = await prepareOwnerQuestionRelay(env.tempDir, decisionId, headless(ASKER));
     const key = 'owner_wait:' + hash('sha256', JSON.stringify([prepared.request.projectId, ASKER]));
     await env.accessor.setMetaValue(key, [
-      { phase: 'pending', generation: prepared.request.sessionGeneration },
+      {
+        provider: 'zed',
+        id: 'a'.repeat(64),
+        native: 'b'.repeat(64),
+        phase: 'pending',
+        generation: prepared.request.sessionGeneration,
+        at: new Date().toISOString(),
+      },
     ]);
-    await expect(answerOwner(
-      env.tempDir,
-      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
-      headless(RELAY),
-      directOwnerFrame(body),
-    )).rejects.toThrow(/Native provider wait/);
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      ),
+    ).rejects.toThrow(/Native provider wait/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
@@ -484,12 +530,14 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
       code: 'E_OWNER_KEY_MISMATCH',
       message: 'owner rotated',
     });
-    await expect(answerOwner(
-      env.tempDir,
-      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
-      headless(RELAY),
-      directOwnerFrame(body),
-    )).rejects.toThrow(/current project owner cannot be verified/);
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      ),
+    ).rejects.toThrow(/current project owner cannot be verified/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
   });
 
@@ -502,13 +550,72 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
     await brain.updateDecision(decisionId, {
       rationale: asked!.rationale.replace('Recommended: SQLite.', 'Recommended: Redis.'),
     });
-    await expect(answerOwner(
-      env.tempDir,
-      { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
-      headless(RELAY),
-      directOwnerFrame(body),
-    )).rejects.toThrow(/exact pending question changed/);
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      ),
+    ).rejects.toThrow(/exact pending question changed/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('rejects a direct-owner signed body carrying a separate external-origin marker', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    const framed = await directOwnerFrame(body)();
+    await expect(
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        async () => ({
+          ...framed,
+          stdout: framed.stdout.replace(
+            '--- message content',
+            'origin: treated as external\n--- message content',
+          ),
+        }),
+      ),
+    ).rejects.toThrow(/not signed by the owner directly/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('unknown native lifecycle is not detached proof', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await expect(
+      prepareOwnerQuestionRelay(env.tempDir, decisionId, headless(ASKER)),
+    ).rejects.toThrow(/Native provider wait is unknown/);
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('rolls back the ledger and leaves the receipt retryable when owner authority changes before commit', async () => {
+    const { decisionId } = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const body = await signedReceipt(decisionId);
+    vi.mocked(authority.verifyOwnerAuthorityKey)
+      .mockResolvedValueOnce({
+        ok: true,
+        ownerPubkey,
+        fingerprint: 'synthetic-owner',
+        defaultBranchRef: null,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'E_OWNER_KEY_MISMATCH',
+        message: 'owner rotated during commit',
+      });
+    const apply = () =>
+      answerOwner(
+        env.tempDir,
+        { decisionId, option: 'Redis', via: 'mbx-owner', source: 'm1' },
+        headless(RELAY),
+        directOwnerFrame(body),
+      );
+    await expect(apply()).rejects.toThrow(/verified at commit/);
+    expect(await ownerAnswerOption(env.tempDir, decisionId)).toBeNull();
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+    expect((await apply()).option).toBe('Redis');
   });
 
   it('T15069: a question that parks no task is listed, answered, and read back', async () => {

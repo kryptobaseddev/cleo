@@ -30,7 +30,10 @@ const now = 5000;
 const owner = generateKeyPairSync('ed25519');
 const other = generateKeyPairSync('ed25519');
 const key = owner.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
-const otherKey = other.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
+const otherKey = other.publicKey
+  .export({ format: 'der', type: 'spki' })
+  .subarray(-32)
+  .toString('hex');
 
 function receipt(
   changes: Partial<Omit<OwnerQuestionAnswer, 'signature'>> = {},
@@ -95,7 +98,9 @@ describe('exact detached owner question receipt (cryptographic foundation)', () 
   });
 
   it('refuses unrelated OWNER notices, malformed fields, tampering and another owner key', () => {
-    expect(verifyOwnerQuestionAnswer({ authority: 'OWNER', body: 'Hello' }, request, key, now)).toBeNull();
+    expect(
+      verifyOwnerQuestionAnswer({ authority: 'OWNER', body: 'Hello' }, request, key, now),
+    ).toBeNull();
     expect(verifyOwnerQuestionAnswer({ ...receipt(), extra: true }, request, key, now)).toBeNull();
     expect(verifyOwnerQuestionAnswer({ ...receipt(), option: 'B' }, request, key, now)).toBeNull();
     expect(verifyOwnerQuestionAnswer(receipt({}, other.privateKey), request, key, now)).toBeNull();

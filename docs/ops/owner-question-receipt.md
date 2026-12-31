@@ -27,7 +27,7 @@ provider response or resume.
    sending anything. One current request per question; re-render identical
    pending request rather than minting duplicate notices. If the actual native
    provider is waiting, record that separately; don't claim detached resume
-   support. Continue unrelated work only where the harness supports it.
+   support. This first route accepts only a positively identified, bound provider whose CAAMP capability is explicitly `none` for native question tools; unknown or native-capable providers are refused even if no wait metadata exists. Existing wait rows use the strict actual lifecycle schema. Continue unrelated work only where the harness supports it.
 2. Publish an opaque event/locally authenticated encrypted AgentMBX owner
    question. Do not include question text in public wake payloads. Owner UI
    resolves the current request using authenticated owner identity, displays
@@ -41,7 +41,7 @@ provider response or resume.
    Ed25519 verification. It receives current trusted owner key and current
    persisted request from the local authority layer, never from caller-supplied
    answer metadata. The local consumer separately reads the exact source through AgentMBX CLI and checks direct OWNER trust,
-   matching framed boundary, no unrelated/external taint, strict structured
+   matching framed boundary, no unrelated/external taint (including a separate origin header), strict structured
    body. Do not parse untrusted content as header.
 4. The local consumer uses the project transaction to re-read
    current request and expiry, current owner key and session generation, exact
@@ -49,7 +49,7 @@ provider response or resume.
    unused nonce. Store signed choice and provenance, close only that question
    and release only its own task block; leave unrelated/newer task holds intact.
    Reject replay, replacement, revocation, changed generation or expired request
-   without any ledger write. Crash before commit should leave the receipt retryable; replay after commit refuses rather than applying twice. A future response recovery interface should return the existing proof without re-applying. No database transaction held over AgentMBX network reads.
+   without any ledger write. Crash before commit should leave the receipt retryable. After commit the signed body, source, verified time and accepted D-record result are durable; matching replay by the original bound courier returns that exact result without rereading the mailbox or applying twice. The current project owner and ledger provenance are rechecked; a mismatch refuses. No database transaction held over AgentMBX network reads.
 5. Ledger response says owner choice recorded and `nativeResolution: not-proven`.
    Native adapter may independently establish an exact prompt ID/generation
    acknowledgement, only using a supported provider mechanism from an explicit
@@ -73,7 +73,7 @@ provider response or resume.
 - Existing `--via mbx-owner` now requires a prepared exact receipt in this draft, not header-only authority. Prepared requests must not be bypassable with manually asserted `--via ask-tool`;
   actual native hook matching stays explicit. Document behavior to both agents
   and owner; never default a choice.
-- Owner mobile signer, event delivery/ack, response recovery after lost response, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
+- Owner mobile signer, event delivery/ack, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
 
 ## Cryptographic fixture
 
