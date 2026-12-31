@@ -36,13 +36,13 @@ import {
   type CloudAutonomyPreference,
   NEXUS_CLOUD_MAX_PAGES,
   NEXUS_PAGE_LIMIT_MAX,
+  type NexusCloudWhoami,
   nexusAccountAutonomySchema,
   nexusCloudDevicePageSchema,
   nexusCloudProjectDetailSchema,
   nexusCloudProjectPageSchema,
   nexusCloudReplicaPageSchema,
   nexusCloudWhoamiSchema,
-  type NexusCloudWhoami,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { resolveCleoDir, resolveOrCwd } from '../paths.js';
 import type { RetiredReplica } from '../store/sync/replica-registry.js';
@@ -316,7 +316,12 @@ export async function readNexusAutonomyPreference(
     const account = await conn.get('/v1/account/preferences', nexusAccountAutonomySchema);
     return account.autonomy === null
       ? { ...unavailable, status: 'unset' }
-      : { desired: account.autonomy, source: 'account', status: 'selected', effective: 'not-verified' };
+      : {
+          desired: account.autonomy,
+          source: 'account',
+          status: 'selected',
+          effective: 'not-verified',
+        };
   } catch {
     return unavailable;
   }

@@ -356,7 +356,8 @@ describe('cloud whoami (E2)', () => {
   it('prefers explicit device autonomy without reading the account', async () => {
     await signIn();
     const server = mockServer({
-      '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: 'strict' } } }),
+      '/v1/whoami': () =>
+        ok({ ...whoami, device: { ...deviceView, policy: { autonomy: 'strict' } } }),
       '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
     });
     const result = await nexusCloudWhoami(opts(server.fetch));
@@ -382,11 +383,33 @@ describe('cloud whoami (E2)', () => {
     }
   });
 
+  it('preserves local policy when the account is not the device owner', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () =>
+        ok({
+          ...whoami,
+          user: { ...whoami.user, id: OTHER_DEVICE },
+          device: { ...deviceView, policy: { autonomy: 'yolo' } },
+        }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    expect(server.calls).toHaveLength(1);
+  });
+
   it('preserves local policy for null, an older API or denied preference read', async () => {
     await signIn();
-    for (const response of [() => ok({ autonomy: null }), () => ok({}), () => fail(403, 'E_FORBIDDEN')]) {
+    for (const response of [
+      () => ok({ autonomy: null }),
+      () => ok({}),
+      () => ok({ autonomy: 'new-mode' }),
+      () => fail(404, 'E_NOT_FOUND'),
+      () => fail(403, 'E_FORBIDDEN'),
+    ]) {
       const server = mockServer({
-        '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+        '/v1/whoami': () =>
+          ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
         '/v1/account/preferences': response,
       });
       const result = await nexusCloudWhoami(opts(server.fetch));
