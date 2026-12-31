@@ -69,6 +69,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import type {
   HeavyCommandHookProvider,
   HeavyCommandPlan,
@@ -158,26 +159,36 @@ async function readProcessStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf-8');
 }
 
+/** Most of a Stop kept in memory. Matches `MAX_STOP_BYTES` in `native_stop.rs`. */
+const MAX_STOP_BYTES = 16 * 1024 * 1024;
+
+/** Longest wait for the rest of a Stop over {@link MAX_STDIN_BYTES}. Matches `STOP_REST_LIMIT` there. */
+const STOP_REST_MS = 2_000;
+
 /**
- * Read the stdin of a Stop (T16789). Over the limit the start is kept and the rest is read and
- * dropped, so the harness is not cut off while it writes. After a read error what came is kept.
- * `readStopPayload` tells such a text from a whole one.
+ * Read the stdin of a Stop (T16789). Over {@link MAX_STOP_BYTES} the rest is read and dropped, so the
+ * harness can finish its write; one that never closes its end is left after {@link STOP_REST_MS}.
+ * After a read error what came is kept, and `{` when nothing came: `readStopPayload` tells both from
+ * a whole input.
  *
  * @param stream - Stdin.
  * @returns What was kept.
  */
-export async function readStopStream(stream: AsyncIterable<Buffer | string>): Promise<string> {
+export async function readStopStream(stream: Readable): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
+  let rest: NodeJS.Timeout | undefined;
   try {
     for await (const chunk of stream) {
-      if (size > MAX_STDIN_BYTES) continue;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (size < MAX_STOP_BYTES) chunks.push(buf);
       size += buf.length;
-      chunks.push(buf);
+      if (size > MAX_STDIN_BYTES) rest ??= setTimeout(() => stream.destroy(), STOP_REST_MS);
     }
   } catch {
-    // The start is worth more than nothing: it names the session.
+    if (size === 0) return '{';
+  } finally {
+    clearTimeout(rest);
   }
   return Buffer.concat(chunks).toString('utf-8');
 }
@@ -1536,7 +1547,8 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     const answer = await entry.stopDispatch(stdin, io.env, deps);
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     // Only a log would know that a goal of this session is not driven any more (T16789).
-    else if (read.lost) io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
+    else if (read.lost && deps.hasGoalWorkspace(stdin))
+      io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
     if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {

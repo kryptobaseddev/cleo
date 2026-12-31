@@ -155,7 +155,8 @@ function endOfValue(text: string, at: number): number {
 /**
  * Take a Stop payload apart that is too long, or that a read or write error cut (T16789). JSON that
  * does not parse is never taken for a whole one: its complete members are read one by one, up to
- * where the text ends. A harness writes session, folder and transcript before the answer.
+ * where the text ends. Claude Code and Codex write session, folder and transcript before the answer;
+ * Kimi writes the transcript after it, so a cut can lose that.
  *
  * @param text - What arrived.
  * @param limit - Longest payload handed on whole, in bytes.
