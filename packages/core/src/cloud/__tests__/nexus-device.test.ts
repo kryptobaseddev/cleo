@@ -201,6 +201,53 @@ describe('public identity metadata', () => {
   });
 });
 
+describe('copied-device hold', () => {
+  it('refuses a changed credential and pending operations without writing', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const old = readFileSync(location, 'utf-8');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    await storeError(
+      store.holdForCopiedDeviceRecovery({ ...expected, credentialId: credId() }),
+      'E_NEXUS_DEVICE_BUSY',
+    );
+    expect(readFileSync(location, 'utf-8')).toBe(old);
+
+    await store.update((tx) => tx.set(API, USER_A, applyBeginSignOut(entry)));
+    const pending = readFileSync(location, 'utf-8');
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(readFileSync(location, 'utf-8')).toBe(pending);
+  });
+
+  it('refuses to quarantine multiple accounts or a missing device store', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(existsSync(location)).toBe(false);
+    await store.update((tx) => {
+      tx.set(API, USER_A, entry);
+      tx.set(API, USER_B, enrolled());
+    });
+    const old = readFileSync(location, 'utf-8');
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(readFileSync(location, 'utf-8')).toBe(old);
+  });
+});
+
 describe('sealed at rest (machine key)', () => {
   it('never writes a token or private key in plaintext', async () => {
     const store = new NexusDeviceStore(location);
