@@ -32,6 +32,10 @@ export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 /** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
 export const AGENTMBX_TESTED_MIN = '0.5.67';
 
+/** Minimum managed host install for the current CLEO dependency and Nexus organization mail. */
+export const AGENTMBX_MANAGED_MIN = '0.5.132';
+export const AGENTMBX_MANAGED_RANGE = `^${AGENTMBX_MANAGED_MIN}`;
+
 /** First version above {@link AGENTMBX_TESTED_RANGE}. */
 export const AGENTMBX_TESTED_CEILING = '0.6.0';
 
@@ -343,7 +347,7 @@ export function npmGlobalInstallPrefix(
 }
 
 /** The command that installs agentmbx once on a host that has none. */
-export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
+export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_MANAGED_RANGE}`;
 
 /**
  * How CLEO runs `agentmbx setup`: unattended, without an owner key and without a signed policy
@@ -389,16 +393,16 @@ function belowRangePlan(
     return {
       ...base,
       action: 'upgrade-manually',
-      reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
+      reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; ${how}`,
       steps: [],
     };
   }
   return {
     ...base,
     action: 'upgrade',
-    reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
+    reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; upgrading the npm install under ${prefix} in place`,
     steps: [
-      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
       ...SETUP_STEPS.map((s) => [...s]),
     ],
   };
@@ -457,11 +461,11 @@ export function planAgentMbxAdoption(
       steps: [],
     };
   }
-  if (mbxVersionAtLeast(host.version, AGENTMBX_TESTED_MIN)) {
+  if (mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN)) {
     return {
       ...base,
       action: 'adopt',
-      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in range ${AGENTMBX_TESTED_RANGE}; adopted`,
+      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in managed range ${AGENTMBX_MANAGED_RANGE}; adopted`,
       steps: SETUP_STEPS.map((s) => [...s]),
     };
   }
@@ -718,7 +722,7 @@ export async function adoptHostAgentMbx(
       result.versionAfter = after.state === 'found' ? after.host.version : null;
       if (
         result.versionAfter === null ||
-        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_TESTED_MIN)
+        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_MANAGED_MIN)
       ) {
         result.ok = false;
         return result;

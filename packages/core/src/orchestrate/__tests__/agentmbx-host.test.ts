@@ -10,10 +10,10 @@ import { describe, expect, it } from 'vitest';
 import { checkAgentMbxHost } from '../../system/health.js';
 import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
+  AGENTMBX_MANAGED_RANGE,
   AGENTMBX_SETUP_ARGS,
   AGENTMBX_TESTED_CEILING,
   AGENTMBX_TESTED_MIN,
-  AGENTMBX_TESTED_RANGE,
   type AgentMbxInstallLocation,
   type AgentMbxLocateIo,
   type AgentMbxModuleIo,
@@ -108,7 +108,7 @@ function fakeRunner(
 describe('probeAgentMbxHost', () => {
   it('reads version --json and ignores a shim as a second install', async () => {
     const probe = await probeAgentMbxHost(
-      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, []),
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.132')) }, []),
     );
     expect(probe.state).toBe('found');
     const plan = planAgentMbxAdoption(probe);
@@ -168,8 +168,24 @@ describe('planAgentMbxAdoption', () => {
       '-g',
       '--prefix',
       '/opt/homebrew',
-      `agentmbx@${AGENTMBX_TESTED_RANGE}`,
+      `agentmbx@${AGENTMBX_MANAGED_RANGE}`,
     ]);
+  });
+
+  it('upgrades older contract-capable npm installs to the bundled mail generation', async () => {
+    for (const version of ['0.5.67', '0.5.131']) {
+      const plan = planAgentMbxAdoption(await found(version, 'npm'), '/opt/homebrew');
+      expect(plan.action).toBe('upgrade');
+      expect(plan.steps[0]).toEqual([
+        'npm',
+        'install',
+        '-g',
+        '--prefix',
+        '/opt/homebrew',
+        'agentmbx@^0.5.132',
+      ]);
+    }
+    expect(planAgentMbxAdoption(await found('0.5.132', 'npm')).action).toBe('adopt');
   });
 
   it('never upgrades a single binary, a git checkout, a mise shim or an unknown install itself', async () => {
@@ -308,7 +324,7 @@ describe('planAgentMbxAdoption', () => {
         if (expected !== null && kind === 'npm') {
           expect(plan.action).toBe('upgrade');
           expect(npmSteps).toEqual([
-            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
           ]);
         } else {
           expect(plan).toMatchObject({ action: 'upgrade-manually', steps: [] });
@@ -367,8 +383,8 @@ describe('adoptHostAgentMbx', () => {
     const steps: string[][] = [];
     const runner = fakeRunner(
       {
-        // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.67 answers it.
-        'version --json': [ok('', 2), ok(versionDoc('0.5.67'))],
+        // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.132 answers it.
+        'version --json': [ok('', 2), ok(versionDoc('0.5.132'))],
         ...OLD_066,
         [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
         'doctor --json': ok(DOCTOR_WARN, 2),
@@ -381,7 +397,7 @@ describe('adoptHostAgentMbx', () => {
     };
     const result = await adoptHostAgentMbx({ runner, stepRunner, locate: located(NPM_BIN, 'npm') });
     expect(result.ok).toBe(true);
-    expect(result.versionAfter).toBe('0.5.67');
+    expect(result.versionAfter).toBe('0.5.132');
     expect(steps).toHaveLength(2);
     expect(steps[0]).toEqual(['npm', 'prefix', '-g']);
     expect(steps[1]?.slice(0, 5)).toEqual(['npm', 'install', '-g', '--prefix', '/opt/homebrew']);
@@ -409,7 +425,7 @@ describe('adoptHostAgentMbx', () => {
     const calls: string[][] = [];
     const dry = await adoptHostAgentMbx({
       dryRun: true,
-      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, calls),
+      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.132')) }, calls),
     });
     expect(dry.ran).toEqual([]);
     expect(calls).toEqual([['version', '--json']]);
@@ -463,6 +479,7 @@ describe('@cleocode/cleo package (AC1, AC4)', () => {
 
   it('declares agentmbx as a regular dependency inside the tested range', () => {
     const range = pkg.dependencies['agentmbx'] ?? '';
+    expect(range).toBe(AGENTMBX_MANAGED_RANGE);
     expect(range).toMatch(/^\^0\.5\.\d+$/);
     const floor = range.slice(1);
     expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_MIN)).toBe(true);
