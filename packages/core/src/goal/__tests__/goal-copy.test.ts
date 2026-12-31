@@ -1655,6 +1655,30 @@ describe('cleo goal resume (T16589)', () => {
     expect(existsSync(goal)).toBe(false);
   }, 60_000);
 
+  it.each([
+    ['{"ok":true}', { success: true, data: { restored: true } }],
+    [
+      '{"ok":false,"reason":"a newer run"}',
+      { success: false, error: { message: expect.stringContaining('a newer run') } },
+    ],
+  ])(
+    'T16775: an import that answered %s counts so, though the engine then never exits',
+    async (answer, expected) => {
+      await copyGoals(root);
+      rmSync(goal, { recursive: true });
+      closeDb();
+      const runtime = join(bin, 'cleo-goal');
+      renameSync(runtime, `${runtime}-original`);
+      const hangs = `"$0-original" "$@"\necho '${answer}'\n${HANGS}`;
+      writeFileSync(runtime, `#!/bin/sh\n[ "$1" = import ] || exec "$0-original" "$@"\n${hangs}`, {
+        mode: 0o755,
+      });
+      limit.ms = 4_000;
+      expect(await resumeGoal(root, { slug: 'ship-a' })).toMatchObject(expected);
+    },
+    60_000,
+  );
+
   it('T16775: a take-over that was answered counts, though the engine then never exits', async () => {
     const runtime = join(bin, 'cleo-goal');
     renameSync(runtime, `${runtime}-original`);
