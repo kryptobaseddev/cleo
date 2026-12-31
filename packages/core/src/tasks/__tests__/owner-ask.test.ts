@@ -28,6 +28,7 @@ import {
   setSessionSpawnedBy,
 } from '../../store/session-store.js';
 import { closeAllDatabases } from '../../store/sqlite.js';
+import { resolveOwnerAskLane } from '../detached-owner-question-proof.js';
 import {
   answerOwner,
   askDetachedOwner,
@@ -638,6 +639,31 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
       ),
     ).rejects.toThrow(/not signed by the owner directly/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('selects detached guidance only for the exact live admitted holder', async () => {
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    const { status, holder } = installLeadFixture();
+    expect(await resolveOwnerAskLane(env.tempDir, headless(ASKER))).toBe('detached');
+    expect(status).toHaveBeenCalledTimes(1);
+    expect(holder).toHaveBeenCalledTimes(1);
+    expect(
+      await resolveOwnerAskLane(env.tempDir, { ...headless(ASKER), CLEO_AGENT_ROLE: 'worker' }),
+    ).toBe('child');
+    expect(
+      await resolveOwnerAskLane(env.tempDir, { ...headless(ASKER), CLEO_AGENT_ROLE: 'subagent' }),
+    ).toBe('child');
+    expect(status).toHaveBeenCalledTimes(1);
+    installHolderFixture('b'.repeat(64));
+    expect(await resolveOwnerAskLane(env.tempDir, headless(ASKER))).toBe('unknown');
+    installLeadFixture('interactive');
+    expect(await resolveOwnerAskLane(env.tempDir, headless(ASKER))).toBe('interactive');
+    const current = readLeadRecord(env.tempDir, 'T001')!;
+    writeLeadRecord(env.tempDir, {
+      ...current,
+      processes: [{ role: 'lead', pid: process.pid, startedAt: 'stale' }],
+    });
+    expect(await resolveOwnerAskLane(env.tempDir, headless(ASKER))).toBe('unknown');
   });
 
   it('unknown native lifecycle is not detached proof', async () => {

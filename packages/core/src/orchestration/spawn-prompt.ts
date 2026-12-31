@@ -1367,7 +1367,7 @@ function buildQualityGateBlock(
 function buildHitlLine(type: string, askProviderId: string | undefined): string {
   const tool = askProviderId ? getProviderAskTool(askProviderId).toolName : null;
   const how = tool
-    ? `asks via \`${tool}\` after \`cleo ask\``
+    ? `asks via \`${tool}\` after \`cleo ask\` if available`
     : 'parks it with `cleo ask` and continues';
   return `HITL: never ask the human. Return \`${type} blocked. manifest:<entryId>\` + blocker: with {question, options[{label,description}], recommended} (2-4, each: what happens and its trade-off) in manifest; the orchestrator ${how}.`;
 }
@@ -1438,7 +1438,7 @@ function buildReturnFormatBlock(
 ): string {
   const { type } = resolveSpawnReturnContract(protocol);
   return [
-    '## Return Format Contract (MANDATORY)',
+    '## Return Format Contract',
     '',
     `Only this block, ≤100 words; no findings or diffs (detail → ${localOnly ? 'commit message' : 'PR body'}).`,
     '',

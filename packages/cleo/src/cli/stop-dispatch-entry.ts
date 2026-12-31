@@ -926,7 +926,13 @@ export function processStopDispatchDeps(
       )
         return '';
       const lookup = await entry.caampAskToolLookup();
-      const answer = await entry.askEnforceHook(provider, input, env, lookup);
+      const answer = await entry.askEnforceHook(
+        provider,
+        input,
+        env,
+        lookup,
+        stopDirectory(input, env, provider),
+      );
       return answer.exitCode === 2 ? blockAnswer(answer.stderr.trim(), provider) : answer.stdout;
     },
     sideFiles: async (input) => {
