@@ -703,17 +703,28 @@ export async function runCloudConflicts(args: Args): Promise<void> {
         ...(stream !== undefined ? { stream } : {}),
       }),
     (r) =>
-      r.conflicts.length === 0
-        ? `No ${args.all === true ? '' : 'open '}sync conflicts (${r.total} recorded).`
-        : [
-            `${r.open} open of ${r.total} sync conflict(s):`,
-            ...r.conflicts.flatMap((c) => [
-              `  #${c.id} ${c.kind} ${c.table}/${terminalSafe(c.humanId ?? c.uid)}${c.rule ? ` ${c.rule}` : ''}: ${c.resolution}${c.resolvedAt ? ' (resolved)' : ''}, from ${c.deviceId ? who(c.deviceName, c.deviceId) : c.origin} at ${c.opHlc}${c.localHlc ? ` (local ${c.localHlc})` : ''}`,
-              ...c.fields.map(
-                (f) =>
-                  `      ${f.column}: ${f.withheld ? '(secret, withheld)' : `theirs ${c.opKnown ? conflictValue(f.theirs) : '(op pruned)'}, mine ${conflictValue(f.mine)}`}`,
+      [
+        ...(r.conflicts.length === 0
+          ? [`No ${args.all === true ? '' : 'open '}sync conflicts (${r.total} recorded).`]
+          : [
+              `${r.open} open of ${r.total} sync conflict(s):`,
+              ...r.conflicts.flatMap((c) => [
+                `  #${c.id} ${c.kind} ${c.table}/${terminalSafe(c.humanId ?? c.uid)}${c.rule ? ` ${c.rule}` : ''}: ${c.resolution}${c.resolvedAt ? ' (resolved)' : ''}, from ${c.deviceId ? who(c.deviceName, c.deviceId) : c.origin} at ${c.opHlc}${c.localHlc ? ` (local ${c.localHlc})` : ''}`,
+                ...c.fields.map(
+                  (f) =>
+                    `      ${f.column}: ${f.withheld ? '(secret, withheld)' : `theirs ${c.opKnown ? conflictValue(f.theirs) : '(op pruned)'}, mine ${conflictValue(f.mine)}`}`,
+                ),
+              ]),
+            ]),
+        ...(r.oldReopens.length === 0
+          ? []
+          : [
+              'Waiting changes that sync will refuse (reopened before v2026.12.25; the refused values stay in the conflict records):',
+              ...r.oldReopens.map(
+                (o) =>
+                  `  ${terminalSafe(o.taskId ?? o.uid)} (${o.source}): ${o.reopens} reopen(s), ${o.evidence} evidence change(s)`,
               ),
             ]),
-          ].join('\n'),
+      ].join('\n'),
   );
 }
