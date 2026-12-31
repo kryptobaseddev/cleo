@@ -10541,9 +10541,9 @@ export type QueryAdminBackupResponse = QueryAdminBackupResponses[keyof QueryAdmi
 export type MutateAdminBackupData = {
     body?: {
         /**
-         * Omit to create a backup; restore takes backupId, restore.file takes file
+         * Omit to create a backup; restore, keep and release take backupId, restore.file takes file
          */
-        action?: 'restore' | 'restore.file';
+        action?: 'restore' | 'restore.file' | 'keep' | 'release';
         /**
          * Kind of the new backup, a plain name (default: snapshot)
          */
@@ -10553,11 +10553,19 @@ export type MutateAdminBackupData = {
          */
         note?: string;
         /**
-         * ID of the backup to restore
+         * Keep the new backup from every rotation, and why
+         */
+        keep?: string;
+        /**
+         * keep, release: why
+         */
+        reason?: string;
+        /**
+         * ID of the backup to restore, keep or release
          */
         backupId?: string;
         /**
-         * Which backup to restore: of this project (default) or of the global store
+         * Which backup the ID names: of this project (default) or of the global store
          */
         scope?: 'project' | 'global';
         /**

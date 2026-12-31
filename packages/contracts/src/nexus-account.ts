@@ -421,6 +421,36 @@ export interface NexusAgentMbxLinkResult {
   presence?: NexusAgentMbxPresenceResult;
   /** The command that repairs a skipped or failed step; absent when nothing needs one. */
   fix?: string;
+  /** The first set-up of the bundled AgentMBX (T16649); absent when this computer already had one. */
+  setup?: NexusAgentMbxSetupResult;
+}
+
+/**
+ * What `cleo login nexus` did about AgentMBX on a computer that had none (T16649).
+ *
+ * - `done`: the bundled version is set up, without an owner key.
+ * - `declined`: the person said no, or could not be asked. Nothing was installed.
+ * - `failed`: it is not, or not wholly, set up; `reason` says why and `fix` what to do.
+ */
+export interface NexusAgentMbxSetupResult {
+  /** Outcome. */
+  state: 'done' | 'declined' | 'failed';
+  /** Whether the agentmbx command can be used now. */
+  installed: boolean;
+  /** The bundled version, when known. */
+  version: string | null;
+  /** Why it was declined or failed; `null` when done. */
+  reason: string | null;
+  /** Agents whose settings changed: those running now must be restarted. */
+  restart: string[];
+  /** The one next step; absent when done. */
+  fix?: string;
+  /** Path of the agentmbx command that was installed; absent when nothing was. */
+  command?: string;
+  /** The app that was downloaded, on a Mac. `undo` leaves it. */
+  app?: string;
+  /** Takes the tools out of the agents and stops the service; messages and keys stay. */
+  undo?: string;
 }
 
 /**
