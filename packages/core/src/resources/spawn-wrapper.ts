@@ -906,10 +906,11 @@ export async function captureWrapped(
           else cleanupErrors.push(String(cause));
         }
       }
-      if (owned.unitName) {
+      const unitName = owned.unitName;
+      if (unitName) {
         const cleanup = spawnSync(
           'systemctl',
-          ['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', owned.unitName],
+          ['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', unitName],
           {
             env: managerEnvironment(systemdControl, env),
             timeout: 1000,
@@ -920,7 +921,7 @@ export async function captureWrapped(
         const observation = verifyOwnedScopeTerminal((timeoutMs) =>
           spawnSync(
             'systemctl',
-            ['--user', 'show', owned.unitName as string, '--property=LoadState', '--property=ActiveState'],
+            ['--user', 'show', unitName, '--property=LoadState', '--property=ActiveState'],
             {
               env: managerEnvironment(systemdControl, env),
               timeout: timeoutMs,
