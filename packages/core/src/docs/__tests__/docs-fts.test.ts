@@ -243,7 +243,7 @@ describe('T14197 — docs full-text index', () => {
     };
     native.exec('CREATE TABLE filler (x BLOB)');
 
-    // Full while a row leaves the index: SQLite rolls back, and the savepoint is gone.
+    // Full while a row leaves the index: SQLite undoes that statement only. The savepoint is there.
     await removeDoc('harvest');
     native.exec(
       `CREATE TEMP TRIGGER grow BEFORE DELETE ON main.${DOCS_FTS_ROWS_TABLE} ` +
@@ -264,6 +264,30 @@ describe('T14197 — docs full-text index', () => {
     await expectWritable();
     expect(await syncDocsFts(projectRoot)).toMatchObject({ indexed: 1, total: 2 });
     expect(await searchDocsFts(projectRoot, 'radish7', 10)).toEqual(['cellar']);
+
+    // Full while the index writes its words early (made to by a small buffer): SQLite rolls
+    // everything back itself, so the sync finds no transaction and runs no ROLLBACK.
+    native.exec(`INSERT INTO ${DOCS_FTS_TABLE}(${DOCS_FTS_TABLE}, rank) VALUES ('hashsize', 1024)`);
+    for (const slug of ['attic', 'porch'])
+      await seed(slug, Array.from({ length: 6000 }, (_, i) => `${slug}${i}`).join(' '));
+    const kept = rows();
+    fill();
+    const ran: string[] = [];
+    const exec = native.exec;
+    native.exec = (sql) => {
+      ran.push(sql);
+      exec.call(native, sql);
+    };
+    try {
+      await expect(syncDocsFts(projectRoot)).rejects.toThrow('database or disk is full');
+    } finally {
+      native.exec = exec;
+    }
+    expect(ran).toEqual(['SAVEPOINT docs_fts_sync']);
+    native.exec(`PRAGMA max_page_count = ${room}`);
+    await expectWritable();
+    expect(rows()).toEqual(kept);
+    expect(await syncDocsFts(projectRoot)).toMatchObject({ indexed: 2, total: 4 });
   });
 
   it('T16772: adds, updates, publishes and removes 300 times in one process', async () => {
