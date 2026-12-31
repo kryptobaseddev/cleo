@@ -32,6 +32,7 @@ import type {
   NexusAccountErrorCode,
 } from '@cleocode/contracts';
 import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
+import type { VaultReplacement } from '@cleocode/core/cloud/nexus-vault.js';
 import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
@@ -177,7 +178,9 @@ export async function runCloudSync(args: Args): Promise<void> {
           ),
           {
             code: 'E_SYNC_STREAM_FAILED' satisfies NexusAccountErrorCode,
-            fix: 'nothing after the failure was applied on that stream; run `cleo cloud sync` again, and if it fails the same way report the reason',
+            fix:
+              failed.find((st) => st.fix !== undefined)?.fix ??
+              'nothing after the failure was applied on that stream; run `cleo cloud sync` again, and if it fails the same way report the reason',
             publicDetails: { streams: result.streams, warnings: result.warnings },
           },
         );
@@ -262,6 +265,21 @@ async function restoreProjectId(args: Args): Promise<string | undefined> {
   return resolved.projectId;
 }
 
+/** Say what a pull or restore replaces, before it does (T16797). */
+function tellReplacement(what: VaultReplacement): void {
+  const { snapshot, unsent } = what;
+  const by = [snapshot.deviceName, snapshot.createdAt].filter((x) => x !== null).join(', ');
+  const kept =
+    unsent === 0
+      ? ''
+      : ` ${unsent === null ? 'Changes' : `${unsent} change(s)`} that were not sent yet will be in that backup only.`;
+  process.stderr.write(
+    terminalSafe(
+      `Replacing the ${what.scope} store in ${what.target} (tasks, files, databases) with snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept} Until it is done, other cleo commands ${what.scope === 'global' ? 'of every project' : 'in this project'} wait, then refuse.`,
+    ) + '\n',
+  );
+}
+
 async function runCloudRestoreLike(
   args: Args,
   operation: string,
@@ -279,6 +297,16 @@ async function runCloudRestoreLike(
         force: args['force'] === true,
         confirmSignedOut: confirmSignedOut(args['accept-signed-out-devices'] === true),
         onSignedOutCheck: tellSignedOutCheck,
+        onReplace: tellReplacement,
+        // The warm daemon keeps the stores it answered for open; the next command starts a new one.
+        releaseStore: async () => {
+          const { stopped } = await (await import('../warm/lifecycle.js')).stopWarmDaemon();
+          if (stopped) {
+            process.stderr.write(
+              'Ended the warm daemon, which can hold this store. A command it was answering, for this or another project, may fail; run that again.\n',
+            );
+          }
+        },
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),
         ...(mode === 'restore' && into !== undefined ? { into } : {}),

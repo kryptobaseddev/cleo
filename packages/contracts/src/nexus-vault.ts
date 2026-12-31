@@ -294,6 +294,8 @@ export interface CloudSyncStreamResult {
   status: 'synced' | 'disabled' | 'paused' | 'not-attached' | 'refused' | 'failed';
   /** Why this stream did not sync fully, or null. */
   refused: string | null;
+  /** What to do about a `failed` stream, when the failure says it (T16797). */
+  fix?: string;
   /**
    * Legs with nothing to do, not failures: a flag off, or push before this store has its own genesis
    * (a store that only pulls).

@@ -70,6 +70,11 @@ const streamStateSchema = z.looseObject({
    * whatever either side's git tracks (T13038).
    */
   files: z.record(z.string(), z.string()).optional(),
+  /**
+   * The snapshot of this store that Cleo Nexus refused, until one is stored or restored (T16797).
+   * `since` is the first refusal in a row.
+   */
+  refused: z.object({ since: z.string(), reason: z.string(), fix: z.string() }).optional(),
 });
 
 const accountStateSchema = z.looseObject({
@@ -86,6 +91,20 @@ type VaultStateFile = z.infer<typeof stateSchema>;
 
 /** What a store last synced with on a stream. */
 export type VaultStreamState = z.infer<typeof streamStateSchema>;
+
+/** Warning code: Cleo Nexus refused this store's last snapshot (T16797). */
+export const W_NEXUS_SNAPSHOT_REFUSED = 'W_NEXUS_SNAPSHOT_REFUSED';
+
+/** The warning about a store whose last snapshot was refused, or null (T16797). */
+export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWarning | null {
+  const r = state?.refused;
+  return r === undefined
+    ? null
+    : {
+        code: W_NEXUS_SNAPSHOT_REFUSED,
+        message: `no snapshot of this store was accepted since ${r.since}: ${r.reason}. ${r.fix ? `${r.fix} ` : ''}The next \`cleo cloud push\` that goes through clears this.`,
+      };
+}
 
 /** Key of one account in the state file. */
 const accountKey = (apiUrl: string, userId: string) => `${apiUrl} ${userId}`;
@@ -284,6 +303,33 @@ export class NexusVaultState {
     });
   }
 
+  /**
+   * Record that Cleo Nexus refused a snapshot of `storeRoot` (T16797). {@link saveStream} clears it,
+   * unless told that only files were taken.
+   */
+  saveRefusal(
+    apiUrl: string,
+    userId: string,
+    streamId: string,
+    storeRoot: string,
+    refusal: { readonly reason: string; readonly fix: string },
+  ): void {
+    this.update((s) => {
+      const streams = this.account(s, apiUrl, userId).streams;
+      const key = vaultStreamKey(streamId, storeRoot);
+      const prior = streams[key];
+      const now = new Date().toISOString();
+      streams[key] = {
+        ...prior,
+        lastCheckpointId: prior?.lastCheckpointId ?? null,
+        lastCoversSeq: prior?.lastCoversSeq ?? 0,
+        // Never synced: any fork is news to this store.
+        updatedAt: prior?.updatedAt ?? new Date(0).toISOString(),
+        refused: { since: prior?.refused?.since ?? now, ...refusal },
+      };
+    });
+  }
+
   /** Record that `storeRoot` now holds `checkpointId` on `streamId`. */
   saveStream(
     apiUrl: string,
@@ -295,18 +341,23 @@ export class NexusVaultState {
       lastCoversSeq: number;
       gitTracked?: readonly string[];
       files?: Readonly<Record<string, string>>;
+      keepRefused?: true;
     },
   ): void {
-    const { gitTracked, files, ...rest } = value;
+    const { gitTracked, files, keepRefused, ...rest } = value;
     this.update((s) => {
+      const streams = this.account(s, apiUrl, userId).streams;
+      const key = vaultStreamKey(streamId, storeRoot);
+      const refused = keepRefused ? streams[key]?.refused : undefined;
       // In the schema's key order, so a later read-modify-write keeps the bytes.
-      this.account(s, apiUrl, userId).streams[vaultStreamKey(streamId, storeRoot)] = {
+      streams[key] = {
         ...rest,
         updatedAt: new Date().toISOString(),
         ...(gitTracked !== undefined && gitTracked.length > 0
           ? { gitTracked: [...gitTracked].sort() }
           : {}),
         ...(files !== undefined ? { files: { ...files } } : {}),
+        ...(refused !== undefined ? { refused } : {}),
       };
     });
   }
