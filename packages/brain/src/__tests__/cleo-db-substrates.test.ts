@@ -66,6 +66,10 @@ beforeAll(async () => {
       ('observation:O-1', 'task:T2', 'applies_to', 0.7),
       ('observation:O-1', 'src/a.ts::run', 'code_reference', 0.6),
       ('pattern:P-1', 'learning:L-1', 'co_retrieved', 0);
+    INSERT INTO brain_memory_links (memory_type, memory_id, task_id, link_type)
+      VALUES ('observation', 'O-1', 'T3', 'produced_by');
+    INSERT INTO brain_page_edges (from_id, to_id, edge_type, provenance)
+      VALUES ('observation:O-1', 'task:T3', 'produced_by', 'memory-link');
     INSERT INTO conduit_conversations (id, participants) VALUES ('C-1', '["a1","a2"]');
     INSERT INTO conduit_messages (id, conversation_id, from_agent_id, to_agent_id, content)
       VALUES ('M-1', 'C-1', 'a1', 'a2', 'hello');
@@ -221,6 +225,11 @@ describe('getAllSubstrates() over the consolidated cleo.db (T14583)', () => {
     ]) {
       expect(edges.has(edge), edge).toBe(true);
     }
+  });
+
+  it('returns a memory link once, although it has an edge of its own (T16478)', () => {
+    const links = graph.edges.filter((e) => e.source === 'brain:O-1' && e.target === 'tasks:T3');
+    expect(links).toMatchObject([{ type: 'produced_by', weight: 0.7 }]);
   });
 
   it('leaves out an edge Step 9c pruned to weight 0 (T13062)', () => {

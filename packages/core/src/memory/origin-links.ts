@@ -34,8 +34,8 @@ import {
   isServingConnection,
 } from '../sessions/connection-session-handle.js';
 import { taskExistsInTasksDbFresh } from '../store/cross-db-cleanup.js';
-import { MEMORY_LINK_EDGE_PROVENANCE } from '../store/schema/memory-schema.js';
 import { linkMemoryToTask } from './brain-links.js';
+import { MEMORY_LINK_EDGE_PROVENANCE } from './edge-types.js';
 import { type BrainEdgeType, upsertGraphNode, writeGraphBatch } from './graph-auto-populate.js';
 
 export type { MemoryOriginKind, MemoryOriginReport };

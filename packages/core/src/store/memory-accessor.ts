@@ -18,6 +18,7 @@ import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'd
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
+import { MEMORY_LINK_EDGE_PROVENANCE } from '../memory/edge-types.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
@@ -202,6 +203,27 @@ function linkEdgeTypeSql(linkType: string): string {
 }
 
 /**
+ * SQL condition that leaves out a stored edge only a memory link stood for once
+ * that link is gone (T16478). An older release removes the link alone, and sync
+ * brings that here.
+ *
+ * @param alias - Table alias of `brain_page_edges` in the query.
+ * @returns A SQL boolean expression with no bind parameters.
+ * @example
+ * ```ts
+ * db.prepare(`SELECT e.to_id FROM brain_page_edges e WHERE e.from_id = ? AND ${linkStandsSql('e')}`);
+ * ```
+ */
+export function linkStandsSql(alias: string): string {
+  return `(${alias}.provenance IS NOT '${MEMORY_LINK_EDGE_PROVENANCE}' OR EXISTS (
+      SELECT 1 FROM main.brain_memory_links AS standing
+      WHERE standing.memory_type = substr(${alias}.from_id, 1, instr(${alias}.from_id, ':') - 1)
+        AND standing.memory_id = substr(${alias}.from_id, instr(${alias}.from_id, ':') + 1)
+        AND standing.task_id = substr(${alias}.to_id, 6)
+        AND ${linkEdgeTypeSql('standing.link_type')} = ${alias}.edge_type))`;
+}
+
+/**
  * The nodes and edge memory links stand for, as selects per memory type
  * (T16478). This is the only place that turns `brain_memory_links` into graph
  * rows. A link whose entry is missing or withdrawn, or whose task is missing,
@@ -225,7 +247,7 @@ function linkGraphSelects([type, table, label]: (typeof LINKABLE_MEMORY)[number]
     ],
     edge: `SELECT '${type}:' || e.id AS from_id, 'task:' || t.id AS to_id,
         ${linkEdgeTypeSql('l.link_type')} AS edge_type, 1.0 AS weight,
-        '${brainSchema.MEMORY_LINK_EDGE_PROVENANCE}' AS provenance, l.created_at AS created_at ${from}`,
+        '${MEMORY_LINK_EDGE_PROVENANCE}' AS provenance, l.created_at AS created_at ${from}`,
   };
 }
 
@@ -1556,6 +1578,7 @@ export class BrainDataAccessor {
 
   /** The connection under the drizzle handle, for a write that spans tables. */
   private native(): DatabaseSync {
+    // @sync-invariant none:local-only a handle without its connection cannot write both rows
     if (!this.db.$client) throw new Error('Memory link write needs the native connection');
     return this.db.$client;
   }
@@ -1619,7 +1642,7 @@ export class BrainDataAccessor {
           `task:${taskId}`,
           linkType,
           linkType,
-          brainSchema.MEMORY_LINK_EDGE_PROVENANCE,
+          MEMORY_LINK_EDGE_PROVENANCE,
         );
     });
   }
@@ -2075,17 +2098,19 @@ export class BrainDataAccessor {
   // =========================================================================
 
   async addPageEdge(edge: NewBrainPageEdgeRow): Promise<BrainPageEdgeRow> {
-    await this.db.insert(brainSchema.brainPageEdges).values(edge);
-    const result = await this.db
-      .select()
-      .from(brainSchema.brainPageEdges)
-      .where(
-        and(
-          eq(brainSchema.brainPageEdges.fromId, edge.fromId),
-          eq(brainSchema.brainPageEdges.toId, edge.toId),
-          eq(brainSchema.brainPageEdges.edgeType, edge.edgeType),
-        ),
-      );
+    const same = and(
+      eq(brainSchema.brainPageEdges.fromId, edge.fromId),
+      eq(brainSchema.brainPageEdges.toId, edge.toId),
+      eq(brainSchema.brainPageEdges.edgeType, edge.edgeType),
+    );
+    // An edge only a memory link stood for becomes this one, and outlives the link (T16478).
+    const taken = await this.db
+      .update(brainSchema.brainPageEdges)
+      .set({ provenance: edge.provenance ?? null, weight: edge.weight ?? 1 })
+      .where(and(same, eq(brainSchema.brainPageEdges.provenance, MEMORY_LINK_EDGE_PROVENANCE)))
+      .returning({ fromId: brainSchema.brainPageEdges.fromId });
+    if (taken.length === 0) await this.db.insert(brainSchema.brainPageEdges).values(edge);
+    const result = await this.db.select().from(brainSchema.brainPageEdges).where(same);
     return result[0]!;
   }
 

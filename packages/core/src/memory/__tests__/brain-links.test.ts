@@ -477,6 +477,43 @@ describe('Brain Memory Links', () => {
       ]);
     });
 
+    it('hides an edge whose link is gone, as an older release leaves it', async () => {
+      const { traceBrainGraph, contextBrainNode } = await import('../graph-queries.js');
+      const { linkMemoryToTask } = await import('../brain-links.js');
+      const { db } = await seed();
+      const shown = async () => [
+        await related('task:T1000'),
+        (await traceBrainGraph(tempDir, 'task:T1000', 1)).map((n) => n.id),
+        (await contextBrainNode(tempDir, 'task:T1000'))?.inEdges.map((e) => e.fromId),
+      ];
+      await linkMemoryToTask(tempDir, 'learning', 'L001', 'T1000', 'contradicts');
+      expect(await shown()).toEqual([
+        ['in references learning:L001'],
+        ['task:T1000', 'learning:L001'],
+        ['learning:L001'],
+      ]);
+      // An older release, or one that synced, removes the link alone.
+      db.exec('DELETE FROM main.brain_memory_links');
+      expect(db.prepare('SELECT 1 FROM main.brain_page_edges').all()).toHaveLength(1);
+      expect(await shown()).toEqual([[], ['task:T1000'], []]);
+    });
+
+    it('an edge added by hand takes over the one a link made', async () => {
+      const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
+      const { accessor } = await seed();
+      await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
+      const edge = {
+        fromId: 'decision:D001',
+        toId: 'task:T1000',
+        edgeType: 'applies_to',
+        weight: 0.4,
+      } as const;
+      expect(await accessor.addPageEdge(edge)).toMatchObject({ weight: 0.4, provenance: null });
+      await expect(accessor.addPageEdge(edge)).rejects.toThrow();
+      await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
+      expect(await related('decision:D001')).toEqual(['out applies_to task:T1000']);
+    });
+
     it.each([
       'link first',
       'link last',

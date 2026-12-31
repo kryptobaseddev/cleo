@@ -1255,7 +1255,6 @@
     "packages/core/src/store/llmtxt-blob-adapter.ts :: Error": 1,
     "packages/core/src/store/lock.ts :: ExitCode.LOCK_TIMEOUT": 1,
     "packages/core/src/store/memory-accessor.ts :: Error": 5,
-    "packages/core/src/store/memory-accessor.ts :: silent:cascade": 1,
     "packages/core/src/store/migration-manager.ts :: MigrationHashDriftError": 1,
     "packages/core/src/store/nexus-sqlite.ts :: Error": 2,
     "packages/core/src/store/open-cleo-db.ts :: ExitCode.CONFIG_ERROR": 1,

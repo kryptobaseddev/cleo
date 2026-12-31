@@ -224,6 +224,7 @@ describe('importSplitBrain', () => {
       exec(
         path,
         `ALTER TABLE brain_observations ADD COLUMN invalid_at TEXT;
+         ALTER TABLE brain_observations ADD COLUMN superseded_by TEXT;
          ALTER TABLE brain_observations ADD COLUMN quality_score REAL;
          CREATE TABLE brain_memory_links (memory_type TEXT, memory_id TEXT, task_id TEXT,
            link_type TEXT, created_at TEXT NOT NULL,

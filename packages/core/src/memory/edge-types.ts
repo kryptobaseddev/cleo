@@ -36,6 +36,13 @@ export const EDGE_TYPES = {
 /** Discriminated union of the canonical edge type constant values. */
 export type EdgeType = (typeof EDGE_TYPES)[keyof typeof EDGE_TYPES];
 
+/**
+ * Provenance of an edge that only a `brain_memory_links` row stands for
+ * (T16478). Removing the link removes it; any other writer of the same edge
+ * puts its own provenance in place, and the edge then outlives the link.
+ */
+export const MEMORY_LINK_EDGE_PROVENANCE = 'memory-link';
+
 // ---------------------------------------------------------------------------
 // Live-edge rule (T13062)
 // ---------------------------------------------------------------------------

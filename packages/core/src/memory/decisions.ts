@@ -31,11 +31,11 @@ import {
 } from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import type { BrainDecisionRow, NewBrainDecisionRow } from '../store/schema/memory-schema.js';
-import { MEMORY_LINK_EDGE_PROVENANCE } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
 import { linkMemoryToTask } from './brain-links.js';
 import { autoCrossLinkDecision } from './decision-cross-link.js';
 import { resolveDecisionRecorder } from './decision-recorder.js';
+import { MEMORY_LINK_EDGE_PROVENANCE } from './edge-types.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { addGraphEdge, upsertGraphNode } from './graph-auto-populate.js';
 import type { MemoryOriginReport } from './origin-links.js';

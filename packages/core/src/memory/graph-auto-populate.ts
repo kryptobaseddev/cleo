@@ -28,12 +28,8 @@ import { assertOperationWriteFence } from '../store/background-jobs.js';
 import { openDualScopeDb } from '../store/dual-scope-db.js';
 import { getBrainDb } from '../store/memory-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
-import {
-  BRAIN_NODE_TYPES,
-  brainPageEdges,
-  brainPageNodes,
-  MEMORY_LINK_EDGE_PROVENANCE,
-} from '../store/schema/memory-schema.js';
+import { BRAIN_NODE_TYPES, brainPageEdges, brainPageNodes } from '../store/schema/memory-schema.js';
+import { MEMORY_LINK_EDGE_PROVENANCE } from './edge-types.js';
 
 // Structured (pino) logger — writes directly to stderr, NOT through `console.*`.
 // These are BEST-EFFORT graph side-effects fired from deferred/fire-and-forget
