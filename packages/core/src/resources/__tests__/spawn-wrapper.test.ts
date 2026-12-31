@@ -33,6 +33,7 @@ import {
   DEFAULT_SCOPE_RESOURCES,
   hasSystemdRun,
   spawnWrapped,
+  verifyOwnedScopeTerminal,
 } from '../spawn-wrapper.js';
 
 // ---------------------------------------------------------------------------
@@ -83,6 +84,68 @@ function parseSystemdRunArgv(args: string[]): {
 // ---------------------------------------------------------------------------
 // systemd path (forced available)
 // ---------------------------------------------------------------------------
+
+describe('owned systemd scope terminal observation', () => {
+  function clock() {
+    let time = 0;
+    const pause = vi.fn((ms: number) => {
+      time += ms;
+    });
+    return { now: () => time, pause };
+  }
+
+  it('re-observes a deactivating scope until the manager reports terminal state', () => {
+    const { now, pause } = clock();
+    const observe = vi
+      .fn<(timeoutMs: number) => { status: number; stdout: string; stderr: string }>()
+      .mockReturnValueOnce({
+        status: 0,
+        stdout: 'LoadState=loaded\nActiveState=deactivating\n',
+        stderr: '',
+      })
+      .mockReturnValueOnce({
+        status: 0,
+        stdout: 'LoadState=not-found\nActiveState=inactive\n',
+        stderr: '',
+      });
+    expect(verifyOwnedScopeTerminal(observe, now, pause)).toEqual({
+      terminal: true,
+      detail: 'LoadState=not-found ActiveState=inactive',
+    });
+    expect(observe.mock.calls.map(([ms]) => ms)).toEqual([1000, 975]);
+    expect(pause).toHaveBeenCalledExactlyOnceWith(25);
+  });
+
+  it.each([
+    ['LoadState=loaded\nActiveState=active\n', 0, 'ActiveState=active'],
+    ['LoadState=not-found\nActiveState=active\n', 0, 'ActiveState=active'],
+    ['LoadState=loaded\n', 0, 'ActiveState=unknown'],
+    ['LoadState=loaded\nActiveState=inactive\n', 1, 'status=1'],
+    ['LoadState=loaded\nActiveState=inactive\nActiveState=active\n', 0, 'ActiveState=unknown'],
+  ])('never verifies an active, partial, failed or contradictory observation (%s)', (stdout, status, diagnostic) => {
+    const { now, pause } = clock();
+    const observe = vi.fn(() => ({ status, stdout, stderr: '' }));
+    const result = verifyOwnedScopeTerminal(observe, now, pause);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toContain(diagnostic);
+    expect(observe).toHaveBeenCalledTimes(5);
+    expect(pause.mock.calls.map(([ms]) => ms)).toEqual([25, 50, 100, 200]);
+  });
+
+  it('does not extend the shared observation timeout when the first query consumes it', () => {
+    let time = 0;
+    const pause = vi.fn();
+    const observe = vi.fn((timeoutMs: number) => {
+      time += timeoutMs;
+      return { status: null, error: new Error('manager timeout'), stdout: '', stderr: '' };
+    });
+    const result = verifyOwnedScopeTerminal(observe, () => time, pause);
+    expect(result.terminal).toBe(false);
+    expect(result.detail).toContain('manager timeout');
+    expect(observe).toHaveBeenCalledExactlyOnceWith(1000);
+    expect(pause).not.toHaveBeenCalled();
+  });
+});
 
 describe('buildSpawnArgs — systemd path', () => {
   it('produces systemd-run as command with correct mode', () => {
