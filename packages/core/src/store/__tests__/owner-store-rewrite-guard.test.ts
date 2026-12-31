@@ -325,7 +325,8 @@ describe('T12708 — one guard, one message, for every whole-store rewrite', () 
     const vacuumDir = join(main, '.cleo', 'backups', 'sqlite');
     mkdirSync(vacuumDir, { recursive: true });
     const live = new DatabaseSync(store);
-    live.exec(`VACUUM INTO '${join(vacuumDir, 'tasks-20260928-000000.db')}'`);
+    // Newer than the automatic copy that the writes above made: the stamp decides (T16817).
+    live.exec(`VACUUM INTO '${join(vacuumDir, 'tasks-29991231-000000.db')}'`);
     live.exec('PRAGMA foreign_keys=OFF');
     live.exec('DELETE FROM tasks_tasks');
     live.exec('PRAGMA wal_checkpoint(TRUNCATE)');

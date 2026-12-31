@@ -71,16 +71,20 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import type { StoreRestoreResult } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { getLogger } from '../logger.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import {
   applyBackupByteCap,
+  type BackupContent,
   type BackupSidecar,
+  backupStampTime,
+  droppedContentNotice,
   formatBackupTimestamp,
   keepBackupSet,
+  projectOfBackup,
+  readBackupContent,
   readMarkerSnapshots,
   releaseBackupSet,
   rotateBackupDir,
@@ -306,6 +310,8 @@ export interface BackupResult {
    * sidecar; the CLI surfaces these as `W_BACKUP_CAPTURE_FAILED` warnings.
    */
   captureErrors?: BackupCaptureError[];
+  /** Said once when it holds none, or far fewer, of the tasks an earlier backup holds (T16817). */
+  dropped?: string;
 }
 
 /** Result shape returned by {@link restoreBackup}. */
@@ -523,7 +529,12 @@ export async function createBackup(
           ...(opts?.keep ? { pinned: true, pinnedReason: opts.keep } : {}),
           files: backedUp,
           scope: 'project',
-          ...(backedUp.includes('cleo.db') ? { contains: [...PROJECT_STORE_CONTENTS] } : {}),
+          ...(backedUp.includes('cleo.db')
+            ? {
+                contains: [...PROJECT_STORE_CONTENTS],
+                holds: readBackupContent(join(backupDir, `cleo.db.${backupId}`)),
+              }
+            : {}),
           ...(captureErrors.length > 0 ? { captureErrors } : {}),
           ...(docsMeta !== null ? { docsBytes: docsMeta } : {}),
         },
@@ -553,12 +564,14 @@ export async function createBackup(
     }
   }
 
+  const dropped = opts?.destination ? null : droppedContentNotice(backupDir, backupId);
   return {
     backupId,
     path: backupDir,
     timestamp,
     type: btype,
     files: backedUp,
+    ...(dropped !== null ? { dropped } : {}),
     ...(Object.keys(retainedSnapshots).length > 0 ? { retainedSnapshots } : {}),
     ...(captureErrors.length > 0 ? { captureErrors } : {}),
   };
@@ -607,6 +620,8 @@ export interface BackupEntry {
    * logged a run that left no snapshot. Absent on sidecar backups.
    */
   outcome?: 'written' | 'failed' | 'skipped';
+  /** How much its store copy held when it was made (T16817). */
+  holds?: BackupContent;
   /** What the backup should have captured and could not (T13724). */
   captureErrors?: BackupCaptureError[];
   /** Why a `failed` or `skipped` run left no snapshot. */
@@ -626,13 +641,6 @@ export interface BackupEntry {
 interface ListedBackup {
   readonly entry: BackupEntry;
   readonly ref: { readonly backupId: string } | { readonly snapshot: string } | null;
-}
-
-/** When a `YYYYMMDD-HHmmss` stamp was made: local time, as `formatBackupTimestamp` writes it. */
-function stampTime(date: string, time: string): Date {
-  const [year, month, day] = [date.slice(0, 4), date.slice(4, 6), date.slice(6)].map(Number);
-  const [hour, minute, second] = [time.slice(0, 2), time.slice(2, 4), time.slice(4)].map(Number);
-  return new Date(year, month - 1, day, hour, minute, second);
 }
 
 /** The command for a store copy that no `--id` finds. */
@@ -668,7 +676,7 @@ function readSessionEndSnapshots(projectRoot: string, backupDir: string): Listed
       if (!m) continue;
       const [, , date = '', time = ''] = m;
       const stamp = `${date}-${time}`;
-      const run = runs.get(stamp) ?? { files: [], at: stampTime(date, time), store: null };
+      const run = runs.get(stamp) ?? { files: [], at: backupStampTime(stamp), store: null };
       run.files.push(snap.name);
       // The project store's copy (tasks, brain and conduit live in one cleo.db).
       if (prefix === 'tasks') run.store = snap.path;
@@ -810,6 +818,7 @@ function readMetaSidecarsFromDir(
             ? meta.captureErrors.filter((e) => typeof e?.target === 'string')
             : [];
           if (failed.length > 0) entry.captureErrors = failed;
+          if (meta.holds !== undefined) entry.holds = meta.holds;
           if (legacy) entry.legacy = true;
           if (meta.scope === 'project' || meta.scope === 'global') entry.scope = meta.scope;
           // An older sidecar names the store by its labels; they are all cleo.db.
@@ -932,33 +941,6 @@ export interface TaskBackupSearch {
 /** Full checks that may fail before the search stops: each reads a whole store. */
 export const MAX_FAILED_CHECKS = 3;
 
-const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-/**
- * Whose backup it is, by the `project-info.json` that `cleo backup add` captures
- * beside it. Without that file nothing tells, whatever the kind of the backup: a
- * session-end or pre-restore copy never has one. Only two minted ids tell a
- * stranger: ids of the older forms change when a project moves.
- */
-function projectOf(
-  store: string,
-  backupId: string,
-  own: readonly string[],
-): 'this' | 'another' | 'unknown' {
-  try {
-    const info: unknown = JSON.parse(
-      readFileSync(join(dirname(store), `project-info.json.${backupId}`), 'utf-8'),
-    );
-    if (typeof info !== 'object' || info === null || !('projectId' in info)) return 'unknown';
-    const id = info.projectId;
-    if (typeof id !== 'string' || own.length === 0) return 'unknown';
-    if (own.includes(id)) return 'this';
-    return [id, ...own].every((one) => UUID.test(one)) ? 'another' : 'unknown';
-  } catch {
-    return 'unknown';
-  }
-}
-
 /**
  * Find the newest backup of a project that brings its tasks back (T16812): of
  * those {@link listSystemBackups} lists, judged as the restore judges them.
@@ -976,8 +958,6 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
   const { holdsNoTask, inspectRestoreCandidate, readRestoreCandidate } = await import(
     '../store/restore-store.js'
   );
-  const identity = readDeclaredProjectIdentity(projectRoot);
-  const own = [identity?.projectId, identity?.infoProjectId].filter((id) => id !== undefined);
   const found = listProjectBackups(projectRoot).filter(
     ({ entry, ref }) => entry.files.length > 0 || ref !== null,
   );
@@ -1014,7 +994,7 @@ export async function findTaskBackup(projectRoot: string): Promise<TaskBackupSea
     try {
       const candidate = readRestoreCandidate(projectRoot, ref);
       if (holdsNoTask(candidate)) continue;
-      const whose = projectOf(candidate.source.path, backupId, own);
+      const whose = projectOfBackup(dirname(candidate.source.path), backupId, projectRoot);
       if (whose === 'another') {
         passOver(entry, 'it is a backup of another project');
         continue;
@@ -1368,6 +1348,7 @@ export async function createGlobalBackup(opts?: {
           files: backedUp,
           scope: 'global',
           contains: ['global'],
+          holds: readBackupContent(join(backupDir, `cleo.db.${backupId}`)),
           ...(captureErrors.length > 0 ? { captureErrors } : {}),
         },
         null,
@@ -1381,12 +1362,14 @@ export async function createGlobalBackup(opts?: {
       );
     }
   }
+  const dropped = opts?.destination ? null : droppedContentNotice(backupDir, backupId);
   return {
     backupId,
     path: backupDir,
     timestamp,
     type: btype,
     files: backedUp,
+    ...(dropped !== null ? { dropped } : {}),
     ...(Object.keys(retainedSnapshots).length > 0 ? { retainedSnapshots } : {}),
     ...(captureErrors.length > 0 ? { captureErrors } : {}),
   };

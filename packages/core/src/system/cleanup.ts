@@ -19,6 +19,8 @@ export interface CleanupResult {
   prunedRows?: number;
   archivedRows?: number;
   archivePath?: string;
+  /** Backups old enough to go that stay, because no newer one holds their tasks (T16817). */
+  kept?: { id: string; reason: string }[];
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
@@ -41,6 +43,7 @@ export async function cleanupSystem(
   let prunedRows: number | undefined;
   let archivedRows: number | undefined;
   let archivePath: string | undefined;
+  const kept: { id: string; reason: string }[] = [];
 
   switch (params.target) {
     case 'sessions': {
@@ -88,6 +91,14 @@ export async function cleanupSystem(
                   // T16713: a kept backup stays until it is released.
                   if (meta.pinned === true || held.reason(meta.backupId) !== null) continue;
                   if (params.olderThan && meta.timestamp < params.olderThan) {
+                    const last = readdirSync(fullDir)
+                      .filter((name) => name.endsWith(`.${meta.backupId}`))
+                      .map((name) => held.lastContent(name))
+                      .find((reason) => reason !== null);
+                    if (last) {
+                      kept.push({ id: meta.backupId, reason: last });
+                      continue;
+                    }
                     items.push(file.replace('.meta.json', ''));
                     if (!dryRun) {
                       unlinkSync(metaFilePath);
@@ -153,5 +164,6 @@ export async function cleanupSystem(
     prunedRows,
     archivedRows,
     archivePath,
+    ...(kept.length > 0 ? { kept } : {}),
   };
 }

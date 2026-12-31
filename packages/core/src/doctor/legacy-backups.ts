@@ -301,7 +301,7 @@ function mintEntry(
  * Mark `.cleo/backups/sqlite/<prefix>-YYYYMMDD-HHmmss.db` files that
  * exceed the rotation cap as `db-backup-rotation` overflow.
  *
- * Per-prefix sorting is by mtime (newest first); everything past index
+ * Per-prefix sorting is by the stamp in the name (newest first); everything past index
  * {@link SQLITE_BACKUP_ROTATION_CAP} is overflow.
  *
  * @param dir - Absolute path to `.cleo/backups/sqlite/`.
@@ -311,7 +311,7 @@ function mintEntry(
  */
 function collectSqliteRotationOverflow(dir: string): string[] {
   const entries = safeReaddir(dir);
-  const groups = new Map<string, Array<{ path: string; mtimeMs: number }>>();
+  const groups = new Map<string, string[]>();
   const held = readHeldBackups(dir);
   for (const entry of entries) {
     if (!entry.isFile()) continue;
@@ -324,23 +324,16 @@ function collectSqliteRotationOverflow(dir: string): string[] {
     const prefix = match[1];
     if (prefix === undefined) continue;
     const full = join(dir, entry.name);
-    let mtimeMs = 0;
-    try {
-      mtimeMs = statSync(full).mtimeMs;
-    } catch {
-      continue;
-    }
     const list = groups.get(prefix) ?? [];
-    list.push({ path: full, mtimeMs });
+    list.push(full);
     groups.set(prefix, list);
   }
   const overflow: string[] = [];
   for (const list of groups.values()) {
-    list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (let i = SQLITE_BACKUP_ROTATION_CAP; i < list.length; i += 1) {
-      const item = list[i];
-      if (item) overflow.push(item.path);
-    }
+    list.sort().reverse();
+    // The last copy of the tasks is no overflow either (T16817).
+    for (const path of list.slice(SQLITE_BACKUP_ROTATION_CAP))
+      if (held.lastContent(basename(path)) === null) overflow.push(path);
   }
   return overflow;
 }

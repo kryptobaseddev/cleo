@@ -679,7 +679,7 @@ function rotateSnapshots(
       nowStamp: formatTimestamp(new Date()),
     });
     for (const name of names) {
-      if (keep.has(name)) continue;
+      if (keep.has(name) || held.lastContent(name) !== null) continue;
       if (source !== null && basename(source) === 'cleo.db') {
         const reason = snapshotRecoveryReason(source, join(backupDir, name));
         if (reason) {
@@ -729,7 +729,7 @@ function pruneLegacyProjectSnapshots(backupDir: string, prefixes: Iterable<strin
       const pattern = snapshotPattern(prefix);
       for (const name of names) {
         if (!pattern.test(name) || stampOf(name) >= oldestTasks) continue;
-        if (held.reason(sessionEndIdOf(name)) !== null) continue;
+        if (held.reason(sessionEndIdOf(name)) !== null || held.lastContent(name) !== null) continue;
         const reason = snapshotRecoveryReason(
           join(backupDir, '..', '..', 'cleo.db'),
           join(backupDir, name),
@@ -1275,14 +1275,17 @@ function listSqliteBackupsForPrefix(
     if (!existsSync(backupDir)) return [];
 
     const pattern = snapshotPattern(prefix);
-    return readdirSync(backupDir)
-      .filter((f) => pattern.test(f))
-      .map((f) => ({
-        name: f,
-        path: join(backupDir, f),
-        mtimeMs: statSync(join(backupDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs); // newest first
+    return (
+      readdirSync(backupDir)
+        .filter((f) => pattern.test(f))
+        .map((f) => ({
+          name: f,
+          path: join(backupDir, f),
+          mtimeMs: statSync(join(backupDir, f)).mtimeMs,
+        }))
+        // Newest first by the stamp in the name: a copied folder has the times of the copy (T16817).
+        .sort((a, b) => b.name.localeCompare(a.name))
+    );
   } catch {
     return [];
   }
@@ -1480,18 +1483,17 @@ export async function vacuumIntoGlobalBackup(
         .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
         // T16713: one somebody keeps stays and does not count.
         .filter((name) => held.reason(sessionEndIdOf(name)) === null)
-        .map((name) => ({
-          path: join(backupDir, name),
-          mtime: statSync(join(backupDir, name)).mtimeMs,
-        }))
-        .sort((a, b) => a.mtime - b.mtime);
+        // One prefix, so the stamp in the name sorts by age (T16817).
+        .sort()
+        .map((name) => ({ name, path: join(backupDir, name) }));
       while (existing.length > Math.max(0, maxSnaps - 1)) {
         const oldest = existing.shift();
         if (!oldest) break;
         const reason =
-          source !== null && basename(source) === 'cleo.db'
+          held.lastContent(oldest.name) ??
+          (source !== null && basename(source) === 'cleo.db'
             ? snapshotRecoveryReason(source, oldest.path)
-            : undefined;
+            : undefined);
         if (reason) {
           getLogger('backup-rotation').warn(
             { snapshot: oldest.path, reason },
