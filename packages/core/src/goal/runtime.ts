@@ -106,7 +106,9 @@ export interface GoalRuntimeHealth {
 
 /**
  * What ends an engine call at its time limit (T16775). A synchronous call waits until the
- * child is gone, so one that outlives the default SIGTERM would hold CLEO without end.
+ * child is gone, so one that outlives the default SIGTERM would hold CLEO without end. An import
+ * or a take-over may be killed too: the runtime catches no signal in either, writes beside the
+ * place and renames, and takes over the lock of a dead writer.
  */
 const killSignal = 'SIGKILL';
 

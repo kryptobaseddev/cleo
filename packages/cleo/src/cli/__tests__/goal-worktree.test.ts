@@ -285,6 +285,48 @@ describe.runIf(RUNS_HERE)('a goal in a git worktree (T16656)', () => {
     });
     expect(runOf(main)).toMatchObject({ runId: last.runId, turn: last.turn });
   }, 180_000);
+
+  it.each([
+    'before',
+    'after',
+  ])('T16775: a take-over killed %s its write leaves a whole run, and can be repeated', (moment) => {
+    const tree = worktreeWithGoal('linked');
+    const before = runOf(tree);
+    // The published runtime dies by SIGKILL at the rename that puts the new run in place.
+    const killer = join(dir, 'kill.cjs');
+    writeFileSync(
+      killer,
+      `const fs = require('node:fs');
+const { renameSync } = fs;
+if (process.argv[2] === 'takeover') {
+  fs.renameSync = (from, to) => {
+    const run = String(to).endsWith('run.json');
+    if (run && '${moment}' === 'before') process.kill(process.pid, 'SIGKILL');
+    renameSync(from, to);
+    if (run) process.kill(process.pid, 'SIGKILL');
+  };
+  require('node:module').syncBuiltinESMExports();
+}
+`,
+    );
+    const killed = { CLAUDE_CODE_SESSION_ID: NEXT, NODE_OPTIONS: `--require=${killer}` };
+    const named = ['--from', HOLDER];
+    expect(cleo(tree, killed, 'goal', 'resume', 'ship-a', ...named).error).toMatchObject({
+      code: 'E_GOAL_TAKEOVER_FAILED',
+      fix: expect.stringContaining('cleo goal status --open'),
+    });
+    const left = runOf(tree);
+    if (moment === 'before') expect(left).toEqual(before);
+    else expect(left).toMatchObject({ runId: before.runId, bound: { sessionID: NEXT } });
+
+    const again = moment === 'before' ? named : [];
+    expect(cleo(tree, NEXT, 'goal', 'resume', 'ship-a', ...again).data).toMatchObject({
+      dir: goalIn(tree),
+    });
+    const last = runOf(tree);
+    expect(last).toMatchObject({ runId: before.runId, bound: { sessionID: NEXT } });
+    expect(last.revision).toBe(before.revision + 1);
+  }, 180_000);
 });
 
 describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', () => {
