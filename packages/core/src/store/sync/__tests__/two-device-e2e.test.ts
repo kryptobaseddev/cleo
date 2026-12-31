@@ -175,6 +175,13 @@ async function open(name: string, device: Device): Promise<Replica> {
 
 const replicaOf = (r: Replica): string => activeReplica(r.db, 'project')?.replicaId ?? '';
 
+const openOptions = (r: Replica, name: string) => ({
+  dbPath: join(dir, name, '.cleo', 'cleo.db'),
+  scope: 'project' as const,
+  mode: 'test' as const,
+  registry: new ReplicaRegistry(join(dir, `registry-${name}.json`), r.device),
+});
+
 /** A cuts the stream's genesis; B, an empty store, joins it at the start. */
 async function twoDevices(): Promise<{ a: Replica; b: Replica }> {
   const a = await open('a', 'dev-a');
@@ -811,13 +818,6 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       by('session.resume'),
     );
   }
-
-  const openOptions = (r: Replica, name: string) => ({
-    dbPath: join(dir, name, '.cleo', 'cleo.db'),
-    scope: 'project' as const,
-    mode: 'test' as const,
-    registry: new ReplicaRegistry(join(dir, `registry-${name}.json`), r.device),
-  });
 
   /** The stream's merged state, as the vault builds it in a scratch store. */
   async function mergedState(
