@@ -1467,7 +1467,9 @@ export class NexusDeviceStore {
           snap.hold.userId === parsed.userId &&
           snap.hold.deviceId === parsed.deviceId &&
           snap.hold.credentialId === parsed.credentialId
-        ) return;
+        ) {
+          return;
+        }
         throw new NexusDeviceStoreError(
           'E_NEXUS_DEVICE_RECOVERY_HELD',
           'another copied-device recovery hold already exists',
@@ -1481,7 +1483,7 @@ export class NexusDeviceStore {
         { ...snap.file, version: 2, copiedDeviceRecoveryHold: parsed },
         snap.fingerprint,
       );
-    });
+    }, false);
   }
 
   /**
@@ -1557,6 +1559,7 @@ export class NexusDeviceStore {
 
   private async withLock<R>(
     fn: (signal: AbortSignal, warnings: string[]) => Promise<R>,
+    allowCreate = true,
   ): Promise<R> {
     const held = heldLocks.getStore();
     if (held?.has(this.location)) {
@@ -1566,9 +1569,17 @@ export class NexusDeviceStore {
       );
     }
     const warnings: string[] = [];
-    const tightened = this.prepareDirectory();
-    if (tightened !== null) warnings.push(tightened);
-    this.seed();
+    if (allowCreate) {
+      const tightened = this.prepareDirectory();
+      if (tightened !== null) warnings.push(tightened);
+      this.seed();
+    } else {
+      // A recovery hold must not seed or chmod a missing/replaced home.
+      this.assertSafeDirectory();
+      if (this.readPrivate() === null) {
+        throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
+      }
+    }
 
     const controller = new AbortController();
     let release: () => Promise<void>;
@@ -1869,7 +1880,12 @@ export class NexusDeviceStore {
     }
     const version =
       typeof json === 'object' && json !== null && 'version' in json ? json.version : undefined;
-    if (version === 2 && typeof json === 'object' && json !== null && 'copiedDeviceRecoveryHold' in json) {
+    if (
+      version === 2 &&
+      typeof json === 'object' &&
+      json !== null &&
+      'copiedDeviceRecoveryHold' in json
+    ) {
       const held = heldFileSchema.safeParse(json);
       if (!held.success) {
         throw new NexusDeviceStoreError(
