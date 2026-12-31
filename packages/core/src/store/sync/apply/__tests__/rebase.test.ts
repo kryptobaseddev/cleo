@@ -584,7 +584,7 @@ describe('held rows (§3.5 Rule 5)', () => {
     expect(heldMeta(a, 'k')).toBe(1);
     expect(ledgerBalanced(a)).toBe(1);
     const plan = planRepair(a.db, 'project', 'tasks_tasks');
-    expect(plan.deletes, 'a repair D for the held insert').toEqual([]);
+    expect(plan.missing, 'a held insert counted as missing').toEqual([]);
     expect(plan.held).toBe(1);
     expect(listHeldOps(a.db)).toEqual([
       expect.objectContaining({ txn: lk, tbl: 'tasks_tasks', uid: 'k', effect: 1 }),
@@ -1259,9 +1259,8 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     r.db.exec('COMMIT');
   }
 
-  const repair = (r: Replica, deleteMissing?: number) =>
+  const repair = (r: Replica) =>
     repairSuspectTables(r.db, {
-      ...(deleteMissing !== undefined ? { deleteMissing } : {}),
       scope: 'project',
       replica: r.id,
       env: {},
@@ -1303,30 +1302,6 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     expect(row(c, 'x')).toMatchObject({ title: 'from B', priority: 'high' });
   });
 
-  it('an orphan delete records what row meta knows', async () => {
-    const [a] = await threeReplicas();
-    write(a, addTask('W', 'w')); // never sent, so nothing else holds it (T16720)
-    uncaptured(a, "DELETE FROM tasks_tasks WHERE uid = 'w'");
-    expect(repair(a, 1).refused).toBeNull();
-    expect(
-      a.db
-        .prepare(
-          "SELECT op, before_full, after_full FROM _sync_undo WHERE kind = 'repair' AND uid = 'w'",
-        )
-        .get(),
-    ).toEqual({
-      op: 'D',
-      before_full: (
-        a.db
-          .prepare("SELECT key_json FROM _sync_row_meta WHERE tbl = 'tasks_tasks' AND uid = 'w'")
-          .get() as {
-          key_json: string | null;
-        }
-      ).key_json,
-      after_full: null,
-    });
-  });
-
   /** Mark `table` suspect, so the repair diff re-checks it. */
   const suspect = (r: Replica, table: string): void => {
     r.db
@@ -1344,12 +1319,12 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
         .get() as { txn: string }
     ).txn;
 
-  it('a rewound repair restores no row and deletes none: its orphan D and its I journal rows as they stood (T15089)', async () => {
+  it('a rewound repair deletes no row: its I journals the row as it stood, and a lost row stays lost (T15089, T16720)', async () => {
     const [a] = await threeReplicas();
-    // An uncaptured delete (the orphan D, empty before-image) and insert (an I).
+    // A lost row, and an uncaptured insert (an I).
     const wtx = write(a, addTask('W', 'w')); // never sent, so nothing else holds it (T16720)
     uncaptured(a, `DELETE FROM tasks_tasks WHERE uid = 'w'; ${addTask('Z', 'z')}`);
-    expect(repair(a, 1).refused).toBeNull();
+    expect(repair(a).refused).toBeNull();
     const rtx = repairTxn(a);
     // A later local write on the repair's footprint forces a rebase of its echo.
     write(a, "UPDATE tasks_tasks SET title = 'later' WHERE uid = 'z'");
@@ -1359,18 +1334,15 @@ describe('repair under undo (T13212; §3.5 Rule 2, D1)', () => {
     expect(outcome(a, rtx)).toBe('applied');
     expect(row(a, 'w')).toBeUndefined();
     expect(row(a, 'z')).toMatchObject({ title: 'later' });
-    // The orphan D travels with the image the journal last held of it, never {}.
-    const d = (published.at(-1) as { txns: LedgerTxn[] }).txns
-      .flatMap((x) => x.ops)
-      .find((o) => o.o === 'D' && o.u === 'w');
-    expect(d?.b).toMatchObject({ title: 'title W', status: 'pending' });
+    // The lost row is in no transaction of the repair.
+    const sent = (published.at(-1) as { txns: LedgerTxn[] }).txns.flatMap((x) => x.ops);
+    expect(sent.filter((o) => o.o === 'D')).toEqual([]);
   });
 
   it('a lost row this replica only received is never deleted nor forgotten (T15089, T16720)', async () => {
     const [a, b] = await threeReplicas();
     // B holds Y only from the stream: its own journal has no image of it.
     uncaptured(b, "DELETE FROM tasks_tasks WHERE uid = 'y'");
-    expect(repair(b, 1).refused).toMatch(/1 other missing row\(s\) are held by the stream/);
     expect(repair(b).tables[0]).toMatchObject({ counts: { missing: 1 }, cleared: false });
     expect(n(b.db, "SELECT count(*) AS n FROM _sync_txn WHERE kind = 'repair'")).toBe(0);
     expect(

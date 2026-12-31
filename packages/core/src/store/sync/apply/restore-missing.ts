@@ -129,7 +129,7 @@ export function restoreMissingRows(
   const missing = new Map<string, Missing>();
   const view = sealerRowView(db, opts.scope);
   for (const table of opts.tables) {
-    for (const uid of planRepair(db, opts.scope, table, view).deletes) {
+    for (const uid of planRepair(db, opts.scope, table, view).missing) {
       const meta = readRowMetaFull(db, table, uid);
       if (meta) missing.set(keyOf(table, uid), { table, uid, meta, ops: [] });
     }

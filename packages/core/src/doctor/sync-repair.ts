@@ -10,8 +10,8 @@
  * {@link repairSuspectTables}: seal what is pending, emit the repair ops in a
  * `repair` frame per table, seal them, verify, and clear each suspect key
  * that verifies. Rows that are gone without a recorded deletion are brought
- * back from the journal where it holds them, else named and left; only
- * `--delete-missing <n>` sends their deletion (T16720).
+ * back from the journal where it holds them, else named and left: nothing here
+ * sends a deletion (T16720).
  *
  * @module
  * @task T12987
@@ -84,8 +84,6 @@ export async function runSyncRepair(
     readonly repair?: boolean;
     /** Which store: `project` (default) or `global` (T15146). */
     readonly scope?: TableScope;
-    /** With `repair`: send the deletion of exactly this many missing rows (T16720). */
-    readonly deleteMissing?: number;
     readonly nowMs?: number;
   } = {},
 ): Promise<SyncRepairResult> {
@@ -142,17 +140,10 @@ export async function runSyncRepair(
     }
   }
   const db = await openLive(scope, projectRoot);
-  const { deleteMissing } = options;
-  const first = repairSuspectTables(db, {
-    scope,
-    ...(deleteMissing !== undefined ? { deleteMissing } : {}),
-  });
+  const first = repairSuspectTables(db, { scope });
   const lost = first.tables.filter((t) => t.counts.missing > 0).map((t) => t.table);
   const replica = activeReplica(db, scope)?.replicaId;
-  // Rows somebody confirmed as deleted are not brought back.
-  if (deleteMissing !== undefined || lost.length === 0 || replica === undefined) {
-    return read(db, first);
-  }
+  if (lost.length === 0 || replica === undefined) return read(db, first);
   const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
   const nowIso = new Date(nowMs).toISOString();
   const restored = restoreMissingRows(db, { scope, replica, nowIso, tables: lost });

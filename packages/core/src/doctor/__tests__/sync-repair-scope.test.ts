@@ -102,14 +102,14 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     expect(refused ?? '').not.toMatch(/suspect/);
   });
 
-  it('brings lost rows back, or sends exactly the deletions somebody confirmed (T16720)', async () => {
+  it('brings lost rows back from the journal and never records a deletion (T16720)', async () => {
     const db = await globalStore();
     const ids = () =>
       db.prepare("SELECT id FROM nexus_audit_log WHERE id LIKE 'lost-%' ORDER BY id").all();
     db.exec(`INSERT INTO nexus_audit_log (id, timestamp, action) VALUES
       ('lost-1', '2026-12-01T00:00:00.000Z', 'proof'), ('lost-2', '2026-12-01T00:00:00.000Z', 'proof')`);
     const all = ids();
-    const run = (o: { repair?: boolean; deleteMissing?: number } = {}) =>
+    const run = (o: { repair?: boolean } = {}) =>
       runSyncRepair(undefined, { scope: 'global', repair: true, ...o });
     markSuspect(db, 'global', ['nexus_audit_log']);
     expect((await run()).suspect).toEqual([]);
@@ -123,21 +123,19 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
 
     lose();
     expect((await run({ repair: false })).report.tables[0]?.counts.missing).toBe(2);
-    const wrong = await run({ deleteMissing: 1 });
-    expect(wrong.report.refused).toMatch(/^2 missing row\(s\) exist nowhere else, not 1/);
-    expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [SUSPECT], 0]);
-
     const back = await run();
     expect(back.restored.map((t) => [t.table, t.uids.length])).toEqual([['nexus_audit_log', 2]]);
     expect(back.report.tables[0]).toMatchObject({ counts: { missing: 0 }, cleared: true });
     expect([ids(), suspectKeys(db), deletes()]).toEqual([all, [], 0]);
-    expect((await run({ deleteMissing: 2 })).report.refused).toMatch(/^0 missing row\(s\)/);
 
+    // Not even when nothing can bring them back.
     lose();
-    const gone = await run({ deleteMissing: 2 });
-    expect(gone.restored).toEqual([]);
-    expect(gone.report.tables[0]).toMatchObject({ counts: { deletes: 2, missing: 0 } });
-    expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [], 2]);
+    db.exec('DELETE FROM _sync_op');
+    const left = await run();
+    expect(left.restored).toEqual([]);
+    expect(left.report.tables[0]).toMatchObject({ counts: { missing: 2 }, cleared: false });
+    expect(left.report.tables[0]?.reason).toMatch(/doctor sync-journal --repair --scope global/);
+    expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [SUSPECT], 0]);
   });
 
   it('names the replicas an older CLEO replaced because the undo was full (T16418)', async () => {

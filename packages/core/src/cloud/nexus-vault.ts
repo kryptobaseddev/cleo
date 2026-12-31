@@ -3331,7 +3331,7 @@ async function bringBackMissing(
       // Clear the mark where nothing else is left to repair: other repairs stay a command of their own.
       const done = tables.filter((table) => {
         const plan = planRepair(db, scope, table);
-        return plan.inserts.length + plan.updates.length + plan.deletes.length === 0;
+        return plan.inserts.length + plan.updates.length + plan.missing.length === 0;
       });
       if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
     } catch (err) {
