@@ -2648,6 +2648,37 @@ function ownDeleteWaits(
 }
 
 /**
+ * What is left to do of a row or fields a reconcile could not place (T16721):
+ * the op without the fields this store holds a value for that is not older, or
+ * why nothing is left. A reference to a row deleted since ends as its foreign
+ * key ended it on the other devices: empty, or the row gone with its parent.
+ */
+function leftOutNow(x: PageContext, op: LedgerOp, def: CaptureTableDef): LedgerOp | string {
+  const { db, api } = x;
+  const meta = api.rowMeta(op.t, op.u);
+  // A field waited on a live row, so a tombstone is later, unless the delete is this
+  // store's own and the stream has not decided it yet.
+  if (op.o === 'U' && meta?.deleted && !ownDeleteWaits(db, op)) return 'the row was deleted';
+  const live = meta && !meta.deleted && rowExists(api, op.t, op.u);
+  const clocks: Readonly<Record<string, string>> = live ? fieldHlcsOf(def, meta) : {};
+  const a: NonNullable<LedgerOp['a']> = {};
+  for (const [col, v] of Object.entries(op.a ?? {})) {
+    if ((clocks[col] ?? '') >= (op.fh?.[col] ?? op.h)) continue;
+    const target = def.refs.get(col);
+    const gone = target && typeof v === 'string' && resolveRef(db, target, v).kind === 'tombstoned';
+    if (gone) {
+      const fk = db
+        .prepare('SELECT on_delete AS act FROM pragma_foreign_key_list(?) WHERE "from" = ?')
+        .get(op.t, col) as { act: string } | undefined;
+      if (fk?.act.toUpperCase() === 'CASCADE') return 'the row it belongs to was deleted';
+    }
+    a[col] = gone ? null : v;
+  }
+  if ((live || op.o === 'U') && Object.keys(a).length === 0) return 'this store has newer values';
+  return { ...op, a };
+}
+
+/**
  * Apply one staged transaction inside its page's frame: the pre-checks,
  * planning, the clock, its ops in one Gate C savepoint, the post-apply
  * checks, sequencing and the inbox mark. The page's rewind is already done
@@ -2656,7 +2687,7 @@ function ownDeleteWaits(
 function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   const { db, api, defs, opts, nowIso } = x;
   // An own echo the page rewound returns under the numbers its rows have by now.
-  const st: StagedTxn =
+  let st: StagedTxn =
     staged.replicaId === opts.replica
       ? {
           ...staged,
@@ -2677,14 +2708,17 @@ function applyInPage(x: PageContext, staged: StagedTxn): InPageResult {
   if (!isWithinSkew(parseHlc(st.txn.hlc), x.nowMs)) {
     return stop('held-skew', `HLC ${st.txn.hlc} is beyond the skew bound`);
   }
-  const one = isLeftOut(st.key) ? st.txn.ops[0] : undefined;
-  if (one && defs(one.t)) {
-    // A field waited on a live row, so a tombstone is later, unless the delete is this
-    // store's own and the stream has not decided it yet.
-    if (one.o === 'U' && api.rowMeta(one.t, one.u)?.deleted && !ownDeleteWaits(db, one)) {
-      return stop('applied', 'the row was deleted');
+  let one = isLeftOut(st.key) ? st.txn.ops[0] : undefined;
+  const oneDef = one ? defs(one.t) : null;
+  if (one && oneDef) {
+    const now = leftOutNow(x, one, oneDef);
+    if (typeof now === 'string') {
+      resolveHeldConflicts(db, st.key, nowIso);
+      return stop('applied', now);
     }
-    if (one.o === 'I' && defs(one.t)?.secret.size && !rowExists(api, one.t, one.u)) {
+    one = now;
+    st = { ...st, txn: { ...st.txn, ops: [now] } };
+    if (one.o === 'I' && oneDef.secret.size > 0 && !rowExists(api, one.t, one.u)) {
       return stop('pending', `${one.t}/${one.u}: ${HAS_SECRET}`, [rowKey(one.t, one.u)]);
     }
   }
