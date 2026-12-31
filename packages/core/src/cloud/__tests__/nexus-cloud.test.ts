@@ -644,7 +644,8 @@ describe('cloud status (E3, §4.4)', () => {
       expect(edits.all()).toEqual([{ state: 'live' }]);
       const next = await linkProjectToNexus({ ...options, rebind: route === 'explicit rebind' });
       expect(next.replica?.reboundFrom).toBe(first.replica?.replicaId);
-      expect(edits.all()).toEqual([{ state: 'inherited' }]);
+      // Still live: the new replica seals it as it was written (T16418).
+      expect(edits.all()).toEqual([{ state: 'live' }]);
       expect(reconcileDue(db)).toMatchObject({
         from: first.replica?.replicaId,
         to: next.replica?.replicaId,
