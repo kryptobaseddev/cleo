@@ -31,8 +31,10 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getDefaultSnapshotPath } from '@cleocode/core/snapshot/index';
 import {
   createGlobalBackup,
+  keepBackup,
   listGlobalBackups,
   listSystemBackups,
+  releaseBackup,
   restoreBackupById,
   createBackup as systemCreateBackup,
 } from '@cleocode/core/system/backup';
@@ -1134,6 +1136,19 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       }
     }
 
+    if (action === 'keep' || action === 'release') {
+      const { backupId, reason, scope } = params;
+      if (!backupId || !reason?.trim()) {
+        // @sync-invariant none:input-shape a missing argument; nothing is written
+        return lafsError('E_INVALID_INPUT', 'backupId and a reason are required', 'backup.mutate');
+      }
+      const run = action === 'keep' ? keepBackup : releaseBackup;
+      return lafsSuccess(
+        run(projectRoot, { backupId, reason, ...(scope ? { scope } : {}) }),
+        'backup.mutate',
+      );
+    }
+
     if (action === 'restore.file') {
       const file = params.file;
       if (!file) {
@@ -1163,6 +1178,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       const data = await systemCreateBackup(projectRoot, {
         type: params.type,
         note: params.note,
+        ...(params.keep ? { keep: params.keep } : {}),
         ...(destination ? { destination } : {}),
       });
       // T13245: `--global` was accepted and ignored.
@@ -1170,6 +1186,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
         ? await createGlobalBackup({
             type: params.type,
             note: params.note,
+            ...(params.keep ? { keep: params.keep } : {}),
             ...(destination ? { destination: join(destination, 'global') } : {}),
           })
         : null;

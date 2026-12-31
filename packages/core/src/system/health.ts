@@ -345,8 +345,14 @@ export async function getSystemHealth(
     const cycles = checkDependencyCycles(dbPath);
     if (cycles) checks.push(cycles);
     // T14856: flag a bloated store before it aborts a command (read-only).
-    const { storeSizeHealthCheck } = await import('./store-size-check.js');
+    const { keptBackupsHealthCheck, storeSizeHealthCheck } = await import('./store-size-check.js');
     checks.push(await storeSizeHealthCheck(projectRoot));
+    // T16713: kept backups never rotate, so say how much they hold.
+    const kept = keptBackupsHealthCheck([
+      join(cleoDir, 'backups', 'sqlite'),
+      join(getCleoHome(), 'backups', 'sqlite'),
+    ]);
+    if (kept) checks.push(kept);
   }
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
