@@ -202,21 +202,25 @@ interface AgentMbxEmitterModule extends AgentMbxTaskModule {
 /**
  * The address of a claim holder with a bare name, from AgentMBX and never from the name alone:
  * the notice is signed (T16708). The name must be a mailbox registered for this project on this
- * computer. While a session holds it, that must be the session that made the claim: another
- * agent may use the same name.
+ * computer, and the conversation that made the claim must hold it: another agent may use the
+ * same name.
  *
  * @param module - agentmbx/core.
  * @param projectRoot - Project of the task.
- * @param sources - The variable that names the caller's session, by harness.
  * @param name - The bare name.
  * @returns `name@host`, or null when AgentMBX does not show that the mailbox is the holder's.
  */
-export function holderAddressOf(
+export async function holderAddressOf(
   module: Pick<AgentMbxEmitterModule, 'identityList'>,
   projectRoot: string,
-  sources: readonly { envVar: string; mailboxCli?: string }[],
   name: string,
-): string | null {
+): Promise<string | null> {
+  const [{ providerKeyOf }, { resolveTerminalKeys }] = await Promise.all([
+    import('@cleocode/core/sessions/session-end-release'),
+    import('@cleocode/core/sessions/terminal-identity'),
+  ]);
+  const caller = resolveTerminalKeys({ cwd: null }).find((key) => key.kind === 'provider')?.key;
+  if (!caller) return null;
   let listed: ReturnType<NonNullable<AgentMbxEmitterModule['identityList']>> | undefined;
   try {
     listed = module.identityList?.(undefined, { project: projectRoot, releaseFor: name });
@@ -224,15 +228,11 @@ export function holderAddressOf(
     // Not set up here, busy or unreadable: nothing is known, so nothing is claimed.
   }
   const mailbox = listed?.identities.find((row) => row.name === name);
-  if (!listed || !mailbox?.registered || mailbox.retired) return null;
-  if (mailbox.state !== 'available' && mailbox.state !== 'legacy') {
-    const { holder } = mailbox;
-    const source = sources.find(
-      (row) => row.mailboxCli !== undefined && row.mailboxCli === holder?.cli,
-    );
-    if (!holder || !source || process.env[source.envVar] !== holder.session_id) return null;
-  }
-  return `${name}@${listed.host}`;
+  if (!listed || !mailbox?.registered || mailbox.retired || !mailbox.holder) return null;
+  // A released mailbox still names its last holder.
+  if (mailbox.state === 'available' || mailbox.state === 'conflict') return null;
+  const { cli, session_id: session } = mailbox.holder;
+  return providerKeyOf({ cli, session }) === caller ? `${name}@${listed.host}` : null;
 }
 
 let localTaskProject: string | undefined;
@@ -253,19 +253,17 @@ export async function emitLocalTaskV1Projection(
   const choice = await chooseAgentMbxModule('core', process.env.CLEO_AGENTMBX_CORE);
   if (!choice.ok) throw new Error(choice.reason);
   const module = (await import(choice.specifier)) as AgentMbxEmitterModule;
-  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }, { TERMINAL_KEY_SOURCES }] =
-    await Promise.all([
-      import('@cleocode/core/orchestrate/agentmbx'),
-      import('@cleocode/core/store/task-v1-outbox.js'),
-      import('@cleocode/core/sessions/terminal-identity'),
-    ]);
+  const [{ createAgentMbxCoreTransport }, { createTaskV1Outbox }] = await Promise.all([
+    import('@cleocode/core/orchestrate/agentmbx'),
+    import('@cleocode/core/store/task-v1-outbox.js'),
+  ]);
   const emit = createTaskV1ProjectionEmitter({
     codec: taskV1CodecFrom(module),
     taskAddress: (task) => module.taskAddress(task),
     projectRoot,
     transport: createAgentMbxCoreTransport(module.openMailbox),
     outbox: createTaskV1Outbox(projectRoot),
-    holderAddress: async (name) => holderAddressOf(module, projectRoot, TERMINAL_KEY_SOURCES, name),
+    holderAddress: (name) => holderAddressOf(module, projectRoot, name),
     ...(localTaskProject === undefined ? {} : { project: localTaskProject }),
   });
   await emit(request, response);
