@@ -22,14 +22,19 @@
  * benchmark. It refuses to run in the default CLEO home, and to read a store
  * that lies there or in a folder named `.cleo`: no real store without the owner.
  *
+ * Every export that puts no file in place is counted by its reason, in the `refusals`
+ * that the host gives (T16557).
+ *
  * @task T16181
  * @task T16246
+ * @task T16557
+ * @task T16562
  * @epic T14723
  * @see docs store `akb-memory-pilot-design`
  * @module memory/pilot/akb-export
  */
 
-import { randomBytes } from 'node:crypto';
+import { hash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   fsyncSync,
@@ -39,6 +44,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
@@ -60,15 +66,30 @@ import type {
   MemoryAkbReport,
   MemoryCarriedRow,
   MemoryExportOrigin,
+  MemoryExportRefusalCounts,
+  MemoryExportRefusalReason,
   MemoryTableAccount,
 } from '@cleocode/contracts/memory/akb-export.js';
-import type { MemoryBackendName, MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
+import type {
+  MemoryBackendName,
+  MemoryRowFinding,
+  MemoryStoreScope,
+} from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
-import { canonicalizePath, getDefaultCleoHome } from '@cleocode/paths';
+import {
+  canonicalizePath,
+  getCleoHome,
+  getDefaultCleoHome,
+  resolveStableDeviceIdPath,
+} from '@cleocode/paths';
 import { CleoError } from '../../errors.js';
+import { getStableDeviceId } from '../../llm/stable-device-id.js';
+import { localMachineId } from '../../sessions/background-jobs.js';
+import { readVerifiedBlobBytes } from '../../store/blob-keep.js';
 import { probePidLiveness } from '../../store/pid-alive.js';
+import { readDeviceId } from '../../store/restore-marker.js';
 import { liesIn, loadAkbEngine } from './akb-engine.js';
-import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from './akb-plan.js';
+import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from './akb-plan.js';
 import {
   isDeviceLabel,
   memoryOrigin,
@@ -83,11 +104,25 @@ import { memoryTablePlan } from './table-plan.js';
 /** Entries published together. A rough balance of memory against commits, not measured. */
 const BATCH = 250;
 
-const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']): CleoError =>
-  new CleoError(ExitCode.VALIDATION_ERROR, message, {
-    fix,
-    ...(details ? { details: { field: 'file', ...details } } : {}),
-  });
+/** A refusal that knows the reason it is counted by. */
+class ExportRefusal extends CleoError {
+  readonly reason: MemoryExportRefusalReason;
+  constructor(
+    reason: MemoryExportRefusalReason,
+    message: string,
+    fix: string,
+    details?: MemoryAkbReport['proof'],
+  ) {
+    super(ExitCode.VALIDATION_ERROR, message, {
+      fix,
+      ...(details ? { details: { field: 'file', ...details } } : {}),
+    });
+    this.reason = reason;
+  }
+}
+
+const refuse = (...why: ConstructorParameters<typeof ExportRefusal>): ExportRefusal =>
+  new ExportRefusal(...why);
 
 /**
  * Refuse a store that may be a real one.
@@ -99,7 +134,11 @@ const refuse = (message: string, fix: string, details?: MemoryAkbReport['proof']
 export function refuseRealStore(storePath: string): void {
   if (liesIn(storePath, getDefaultCleoHome())) {
     // @sync-invariant none:input-shape refused before anything is opened
-    throw refuse(`${storePath} is in the default CLEO home`, 'The pilot reads other stores only.');
+    throw refuse(
+      'not allowed here',
+      `${storePath} is in the default CLEO home`,
+      'The pilot reads other stores only.',
+    );
   }
   const folders = [storePath, canonicalizePath(storePath)].flatMap((path) =>
     resolve(path).split(sep),
@@ -107,10 +146,34 @@ export function refuseRealStore(storePath: string): void {
   if (folders.some((name) => name.toLowerCase() === '.cleo')) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
+      'not allowed here',
       `${storePath} is in a folder named .cleo, so it may be a real store`,
       'The pilot reads no real store without the owner. Use a synthetic one in another folder.',
     );
   }
+}
+
+/** Whether a store is the global one of the CLEO home in use. */
+const isGlobalStore = (storePath: string): boolean =>
+  canonicalizePath(storePath) === canonicalizePath(join(getCleoHome(), 'cleo.db'));
+
+/**
+ * Say which global store this is, from what CLEO keeps beside it: the random `device-id` of
+ * the CLEO home, which no sync carries. A copy of the home has the same one, so the machine and
+ * the places of the home and of that file on its disk count too. It only reads.
+ *
+ * @param storePath - The `cleo.db`.
+ * @returns A hash that tells nothing of these, or `null` when the store is not the global one
+ *   of the CLEO home in use, or the home has no id, or the machine has none.
+ * @task T16562
+ */
+export function globalStoreId(storePath: string): string | null {
+  const [device, machine] = [readDeviceId(), localMachineId()];
+  if (!isGlobalStore(storePath) || device === null || machine === undefined) return null;
+  const places = [getCleoHome(), resolveStableDeviceIdPath()].map((path) =>
+    String(statSync(path, { bigint: true }).ino),
+  );
+  return hash('sha256', JSON.stringify(['cleo:global-store', device, machine, ...places]));
 }
 
 /** What an export asks for. */
@@ -128,6 +191,11 @@ export interface MemoryAkbExportOptions {
    * and keep it. Never the machine's own id, which cannot be told from a random one.
    */
   readonly device: string;
+}
+
+/** An export, and where to count why it put no file in place. */
+export interface MemoryAkbExportRequest extends MemoryAkbExportOptions {
+  readonly refusals?: MemoryExportRefusalCounts;
 }
 
 /**
@@ -165,7 +233,11 @@ export async function writeMemoryEntries(
   const requirePublished = (results: readonly AkbSubmitResult[], count: number): void => {
     if (results.length === count && results.every(({ status }) => status === 'published')) return;
     // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
-    throw refuse('AKB did not publish every entry', 'Check the policy of the AKB schema.');
+    throw refuse(
+      'entry not published',
+      'AKB did not publish every entry',
+      'Check the policy of the AKB schema.',
+    );
   };
   const replaced = new Map<string, Array<{ space: string; key: string; base: number }>>();
   for (const { key, successor } of entries) {
@@ -222,6 +294,27 @@ function accounts(
       if (held.table === table) stays[held.reason] = (stays[held.reason] ?? 0) + 1;
     }
     return { table, rows, carried: proof.tables[table]?.copied ?? 0, stays };
+  });
+}
+
+/** The column of each document table that names stored bytes by their digest. */
+const STORED_BYTES = new Map([
+  ['docs_attachments', 'sha256'],
+  ['conduit_attachments', 'content_hash'],
+  ['conduit_attachment_versions', 'content_hash'],
+]);
+
+/** The documents of a plan, held back or not, whose stored bytes are missing or damaged. */
+function damagedDocuments(plan: MemoryAkbPlan, cleoDir: string): MemoryRowFinding[] {
+  const fits = new Map<string, boolean>();
+  const rows = [...plan.entries.map(({ row, id }) => ({ row, key: id })), ...plan.held];
+  return rows.flatMap(({ row, key }) => {
+    const column = STORED_BYTES.get(row.table);
+    if (!column) return [];
+    const digest = textOf(row, column);
+    const fit = fits.get(digest) ?? readVerifiedBlobBytes(cleoDir, digest) !== null;
+    fits.set(digest, fit);
+    return fit ? [] : [{ table: row.table, key, reason: 'no stored file fits its digest' }];
   });
 }
 
@@ -295,6 +388,7 @@ async function judgeEarlier(
   target: string,
   scope: MemoryStoreScope,
   device: string,
+  store: string | null,
 ): Promise<Earlier> {
   const seen = identityOf(target);
   if (!lstatSync(target, { throwIfNoEntry: false })) return { seen };
@@ -306,13 +400,18 @@ async function judgeEarlier(
   } finally {
     await reader.close();
   }
-  if (origin?.scope === memorySpace(scope) && origin.device === device) return { seen, origin };
+  // One from before stores were named is replaced, as this device has made it.
+  const same = origin?.store === null || origin?.store === store;
+  if (origin?.scope === memorySpace(scope) && origin.device === device && same) {
+    return { seen, origin };
+  }
   let why = 'its changes do not all name one origin';
   if (origin) {
     why = `it is from another ${origin.device === device ? 'project or store' : 'device'}`;
   }
   // @sync-invariant none:local-only the earlier AKB file stays, and no synced row is written
   throw refuse(
+    'earlier file from elsewhere',
     `${target} is not replaced: ${why}`,
     'It was left as it is, with its index. Export to another name, or move it away yourself.',
   );
@@ -337,12 +436,26 @@ async function writeStore(
   engine: AkbPilotEngine,
   partial: string,
   scope: MemoryStoreScope,
-  read: () => { report: MemoryExportReport; plan: MemoryAkbPlan; origin: MemoryExportOrigin },
+  read: () => {
+    report: MemoryExportReport;
+    plan: MemoryAkbPlan;
+    origin: MemoryExportOrigin;
+    damaged: readonly MemoryRowFinding[];
+  },
+  at: ExportStep,
 ): Promise<ReturnType<typeof read> & { index: AkbSearchIndex | null }> {
   const store = await engine.openForExport(partial, { schema: MEMORY_AKB_SCHEMA });
   try {
     const source = read();
-    await writeMemoryEntries(engine, store, source.origin, source.plan.entries);
+    try {
+      await writeMemoryEntries(engine, store, source.origin, source.plan.entries);
+    } catch (error) {
+      // AKB throws for an entry it refuses. A busy file says nothing about an entry.
+      if (error instanceof engine.AkbError && error.code !== 'BUSY') {
+        at.otherwise = 'entry not published';
+      }
+      throw error;
+    }
     const index = await store.searchIndex(memoryReader(scope, 'personal'));
     return { ...source, index };
   } finally {
@@ -372,43 +485,80 @@ async function writeStore(
  * @task T16181
  */
 export async function exportMemoryToAkb({
-  backend,
-  storePath,
-  scope,
-  file,
-  device,
-}: MemoryAkbExportOptions): Promise<MemoryAkbReport> {
+  refusals = {},
+  ...options
+}: MemoryAkbExportRequest): Promise<MemoryAkbReport> {
+  const at: ExportStep = { otherwise: 'not allowed here' };
+  try {
+    return await runExport(options, at);
+  } catch (error) {
+    const reason = error instanceof ExportRefusal ? error.reason : at.otherwise;
+    refusals[reason] = (refusals[reason] ?? 0) + 1;
+    throw error;
+  }
+}
+
+/** The reason that a failure without one of its own has at this step of an export. */
+interface ExportStep {
+  otherwise: MemoryExportRefusalReason;
+}
+
+/** The export itself. It says at each step what a failure there would mean. */
+async function runExport(
+  { backend, storePath, scope, file, device }: MemoryAkbExportOptions,
+  at: ExportStep,
+): Promise<MemoryAkbReport> {
   const engine = loadAkbEngine(backend);
   refuseRealStore(storePath);
   if (!isDeviceLabel(device)) {
     // @sync-invariant none:input-shape refused before anything is opened
     throw refuse(
+      'device label not opaque',
       'The device label is not a random UUID (version 4) in lower case',
       'Make one with crypto.randomUUID(). Never use a name or an id of the machine.',
     );
   }
+  at.otherwise = 'export failed';
   const target = resolve(file);
+  let store: string | null = null;
+  if (scope.scope === 'global' && isGlobalStore(storePath)) {
+    // Makes the id of a CLEO home that has none yet. No read does.
+    getStableDeviceId();
+    store = globalStoreId(storePath);
+  }
   // Before the snapshot, so that no newer export can pass for the one looked at here.
-  const earlier = await judgeEarlier(engine, target, scope, device);
+  at.otherwise = 'earlier file not opened';
+  const earlier = await judgeEarlier(engine, target, scope, device, store);
+  // Until the engine has made the new file: it refuses the place, not the store.
+  at.otherwise = 'not allowed here';
 
   const unique = `${process.pid}-${randomBytes(4).toString('hex')}`;
   const partial = `${partialPrefix(target)}${unique}.partial`;
   try {
-    const { report, plan, origin, index } = await writeStore(engine, partial, scope, () => {
-      // The loader has checked the home and the folder by now.
-      removeAbandoned(target);
-      const rows: MemoryCarriedRow[] = [];
-      const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
-      const plan = planAkbEntries(rows, scope);
-      if (plan.entries.length === 0) {
-        // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
-        throw refuse(
-          'The store holds no row to carry, so its export could not name its origin',
-          'Export a store that holds a memory. The earlier file was kept.',
-        );
-      }
-      return { report, plan, origin: memoryOrigin(scope, device, report, earlier.origin?.source) };
-    });
+    const { report, plan, origin, damaged, index } = await writeStore(
+      engine,
+      partial,
+      scope,
+      () => {
+        // The loader has checked the home and the folder by now.
+        at.otherwise = 'export failed';
+        removeAbandoned(target);
+        const rows: MemoryCarriedRow[] = [];
+        const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row));
+        const plan = planAkbEntries(rows, scope);
+        if (plan.entries.length === 0) {
+          // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
+          throw refuse(
+            'nothing to carry',
+            'The store holds no row to carry, so its export could not name its origin',
+            'Export a store that holds a memory. The earlier file was kept.',
+          );
+        }
+        const origin = memoryOrigin(scope, device, report, earlier.origin?.source, store);
+        return { report, plan, origin, damaged: damagedDocuments(plan, dirname(storePath)) };
+      },
+      at,
+    );
 
     const reader = await engine.openStore(partial);
     let proof: MemoryAkbReport['proof'];
@@ -421,6 +571,7 @@ export async function exportMemoryToAkb({
       const [first] = [...proof.missing, ...proof.changed, ...proof.extra];
       // @sync-invariant none:local-only the new AKB file is dropped, and no synced row is written
       throw refuse(
+        'proof failed',
         `The new AKB file does not match its source: ${first?.table} ${first?.key.join(' ')} ${first?.reason}`,
         'The earlier file was kept. The details name every row that differs.',
         proof,
@@ -432,6 +583,7 @@ export async function exportMemoryToAkb({
       tables: accounts(report, plan, proof),
       leftOut: report.leftOut,
       held: plan.held.map(({ table, key, reason }) => ({ table, key, reason })),
+      damaged,
       proof,
       origin,
     };
@@ -443,6 +595,7 @@ export async function exportMemoryToAkb({
     else if (!unchanged || !linkIfFree(partial, target)) {
       // @sync-invariant none:local-only the other writer's AKB file stays, and no synced row is written
       throw refuse(
+        'earlier file changed',
         `${target} is not replaced: it has changed since this export began`,
         'It was left as it is, with its index. Export again, from a fresh snapshot.',
       );
