@@ -9,11 +9,9 @@
  * @epic T626
  */
 
-import { sql } from 'drizzle-orm';
 import { getBrainDb } from '../store/memory-sqlite.js';
 import type { BrainPageEdgeRow, BrainPageNodeRow } from '../store/schema/memory-schema.js';
 import * as brainSchema from '../store/schema/memory-schema.js';
-import { linkStandsSql } from './edge-types.js';
 
 /**
  * GEXF export result with XML content.
@@ -96,8 +94,7 @@ export async function exportBrainAsGexf(projectRoot: string): Promise<BrainExpor
         weight: brainSchema.brainPageEdges.weight,
         createdAt: brainSchema.brainPageEdges.createdAt,
       })
-      .from(brainSchema.brainPageEdges)
-      .where(sql.raw(linkStandsSql()));
+      .from(brainSchema.brainPageEdges);
     // Add provenance as null for missing rows and cast to the full row type
     edges = rawEdges.map((e) => ({ ...e, provenance: null }) as BrainPageEdgeRow);
   } catch {
@@ -170,8 +167,7 @@ export async function exportBrainAsJson(projectRoot: string): Promise<BrainExpor
         weight: brainSchema.brainPageEdges.weight,
         createdAt: brainSchema.brainPageEdges.createdAt,
       })
-      .from(brainSchema.brainPageEdges)
-      .where(sql.raw(linkStandsSql()));
+      .from(brainSchema.brainPageEdges);
     // Add provenance as null for missing rows and cast to the full row type
     edges = rawEdges.map((e) => ({ ...e, provenance: null }) as BrainPageEdgeRow);
   } catch {

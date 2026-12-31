@@ -61,7 +61,6 @@ import { randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { buildAcRowId } from '../tasks/ac-table.js';
 import { dropCycleClosingEdges, type SkippedDependencyEdge } from './dependency-cycles.js';
-import { writeMemoryLinkEdge } from './memory-accessor.js';
 import { parseStoreTimestamp } from './row-identity.js';
 
 // Parsing CLEO's mixed timestamp formats moved to row-identity.ts (T12341),
@@ -623,7 +622,6 @@ function runImport(
   }
 
   // Memory links: follow an imported memory or an imported task.
-  const importedLinks: Parameters<typeof writeMemoryLinkEdge>[1][] = [];
   if (hasTable(source, 'brain_memory_links') && hasTable(target, 'brain_memory_links')) {
     const importedMemory = new Set<string>();
     for (const table of [
@@ -643,15 +641,8 @@ function runImport(
         importedMemory.has(String(row['memory_id'])) ||
         (typeof row['task_id'] === 'string' && taskMap.has(row['task_id']));
       if (!touches) continue;
-      const out: Row = { ...row, task_id: remapTask(row['task_id']) };
-      if (existing.has(pkKey(out, pk))) continue;
-      plan.add('brain_memory_links', out);
-      importedLinks.push({
-        memoryType: String(out['memory_type']),
-        memoryId: String(out['memory_id']),
-        taskId: String(out['task_id']),
-        linkType: String(out['link_type']),
-      });
+      const out = { ...row, task_id: remapTask(row['task_id']) };
+      if (!existing.has(pkKey(out, pk))) plan.add('brain_memory_links', out);
     }
   }
 
@@ -792,8 +783,6 @@ function runImport(
     target.exec('BEGIN IMMEDIATE');
     try {
       plan.apply();
-      if (hasTable(target, 'brain_page_edges'))
-        for (const link of importedLinks) writeMemoryLinkEdge(target, link);
       target.exec('COMMIT');
     } catch (error) {
       target.exec('ROLLBACK');

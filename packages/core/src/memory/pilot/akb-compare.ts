@@ -11,10 +11,9 @@
  * plan and reported apart, and a global search is compared on those two types.
  *
  * The graph is asked twice in SQLite: as it is, and without what the plan holds
- * back or leaves behind, and without memory links that have no edge: AKB holds
- * their rows, which the proof checks, and follows edges only. The second answer
- * is what AKB must give. What only the
- * first one has stays in SQLite.
+ * back or leaves behind and without memory links: AKB holds their rows, which the
+ * proof checks, and follows edges only. The second answer is what AKB must give.
+ * What only the first one has stays in SQLite.
  *
  * First the proof of the whole export runs on that snapshot, for the rows that no
  * question asks for. What a row should become is taken from the plan there and
@@ -146,7 +145,7 @@ function plannedRows(plan: MemoryAkbPlan) {
 
 /**
  * The graph as the product reads it from an open store. `followLinks` adds the
- * memory links that have no edge, which only the product's trace shows.
+ * memory links, which only the product's trace shows.
  */
 function sqliteGraph(db: DatabaseSync, root: string, followLinks: boolean): Graph {
   const accessor = new BrainDataAccessor(loadNodeSqliteDrizzle()({ client: db }));
@@ -563,8 +562,7 @@ export async function compareMemoryAkb({
       const product = sqliteGraph(db, root, scope.scope === 'project');
       const whole = await timed(timing.graph, 'sqlite', () => askAll(product));
       hideWhatStays(db, plan);
-      // A link without an edge stays in SQLite's trace. The proof checks that AKB has its row.
-      // The edge of a removed link counts for neither answer, so AKB fails when it shows one.
+      // Memory links stay in SQLite's trace. The proof checks that AKB has their rows.
       const wanted = await askAll(sqliteGraph(db, root, false));
       const akb = await timed(timing.graph, 'akb', async () =>
         askAll(await akbGraph(reader, everything, held)),

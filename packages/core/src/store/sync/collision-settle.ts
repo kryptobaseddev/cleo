@@ -49,17 +49,14 @@ import {
 } from '../row-identity-registry.js';
 import {
   advanceTaskIdSequence,
-  insertIdentityRowNative,
   moveAcOrdinalNative,
   renameBrainDisplayKeyNative,
   renameTaskDisplayIdNative,
   repointDecisionReferencesNative,
-  repointEarlierLinksNative,
   repointPageNodeNative,
   rewriteTaskIdReferencesNative,
   setRowUidNative,
 } from '../sqlite-data-accessor.js';
-import { wireToSql } from './apply/write-api.js';
 import {
   type CaptureTableDef,
   captureRekeyAnnouncement,
@@ -71,7 +68,6 @@ import { type StagedTxn, stagedTxns } from './inbox.js';
 import { heirOf } from './retire.js';
 import { fieldHlcsOf, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
-import { journaledRowImage } from './sealer.js';
 import {
   followUidAliases,
   markAliasAnnounced,
@@ -333,11 +329,8 @@ function edgeStillHeld(db: DatabaseSync, table: string, key: string): boolean {
     db
       .prepare(
         `SELECT 1 FROM _sync_row_undo h JOIN _sync_op o ON o.txn = h.txn AND o.idx = h.idx
-          WHERE h.held_at IS NOT NULL AND o.o = 'I'
-            AND ((o.tbl = 'brain_page_edges'
-                  AND ?1 IN (json_extract(o.body, '$.a.from_id'), json_extract(o.body, '$.a.to_id')))
-              OR (o.tbl = 'brain_memory_links' AND ?1 = json_extract(o.body, '$.a.memory_type')
-                  || ':' || json_extract(o.body, '$.a.memory_id')))
+          WHERE h.held_at IS NOT NULL AND o.tbl = 'brain_page_edges' AND o.o = 'I'
+            AND ? IN (json_extract(o.body, '$.a.from_id'), json_extract(o.body, '$.a.to_id'))
             AND NOT EXISTS (SELECT 1 FROM _sync_sequenced s WHERE s.txn = o.txn) LIMIT 1`,
       )
       .get(`${kind}:${key}`) !== undefined
@@ -502,142 +495,6 @@ export function repointOwnDecisionText(
       if (db.isTransaction) db.exec('ROLLBACK');
       throw err;
     }
-  }
-  return n;
-}
-
-/** Tables whose rows tie a decision to something by its number, under a natural key. */
-export const TIE_TABLES: ReadonlySet<string> = new Set(['brain_page_edges', 'brain_memory_links']);
-
-/**
- * Point the links this replica wrote to its own decision before that one got a
- * new number at the new number (T16478). A re-mint does that itself now; earlier
- * releases left the links on the old number, which names another decision. The
- * alias a re-mint records tells which links those are: at that time this replica
- * gave the number up, so all it had written before meant its own decision. A link
- * of another device can mean either, and only that device's own re-point decides.
- * The caller seals.
- *
- * @param db - The store; must not be inside a transaction.
- * @param opts - Scope, stream and this replica.
- * @returns Links moved.
- */
-export function repointEarlierLinks(db: DatabaseSync, opts: SettleOptions): number {
-  if (opts.scope !== 'project' || !hasTable(db, 'tasks_display_id_aliases')) return 0;
-  const given = db
-    .prepare(
-      `SELECT a.display_id AS lost, d.id AS now, a.origin, m.hlc
-         FROM main.tasks_display_id_aliases a JOIN main.brain_decisions d ON d.uid = a.entity_uid
-         JOIN main._sync_row_meta m ON m.tbl = 'tasks_display_id_aliases' AND m.uid = a.uid
-        WHERE a.entity_table = 'brain_decisions' AND a.reason = 'collision-remint'
-          AND d.id <> a.display_id AND a.origin = substr(m.hlc, 22)
-          AND EXISTS (SELECT 1 FROM main.brain_memory_links l JOIN main._sync_row_meta w
-                       ON w.tbl = 'brain_memory_links' AND w.uid = l.uid
-                      WHERE l.memory_type = 'decision' AND l.memory_id = a.display_id
-                        AND coalesce(json_extract(w.fhlc, '$.created_at'), w.hlc) < m.hlc
-                        AND substr(coalesce(json_extract(w.fhlc, '$.created_at'), w.hlc), 22) = a.origin)`,
-    )
-    .all() as Array<{ lost: string; now: string; origin: string; hlc: string }>;
-  return inRemintFrame(
-    db,
-    given
-      .filter((g) => heirOf(db, opts.stream, g.origin) === opts.replica)
-      .map((g) => () => {
-        // The other decision can have come before the new number did (T16060): from
-        // then on the old number meant that one here.
-        const landed = landedAt(db, 'brain_decisions', g.lost);
-        const at = `${String(landed ?? 0).padStart(13, '0')}-000000${g.hlc.slice(20)}`;
-        return repointEarlierLinksNative(
-          db,
-          g.lost,
-          g.now,
-          landed !== null && at < g.hlc ? at : g.hlc,
-        );
-      }),
-  );
-}
-
-/**
- * Write the ties of this replica's own decision again that the re-mint of another
- * one took (T16478). Two devices can tie the decisions that they both gave one
- * number to one task: that is one row, and the device that gives its decision a
- * new number moves it, without knowing of the other's while that is on its way.
- * Only for a number whose decision this replica made: all it ever wrote with that
- * number means it. The caller seals.
- *
- * shortcut: the taken rows are collected in memory during one apply call, as in
- * {@link repointOwnDecisionText}.
- *
- * @param db - The store; must not be inside a transaction.
- * @param opts - Scope, stream and this replica.
- * @param taken - Rows that a `remint` transaction of another replica deleted.
- * @returns Rows written.
- */
-export function restoreTakenTies(
-  db: DatabaseSync,
-  opts: SettleOptions,
-  taken: readonly { readonly table: string; readonly uid: string }[],
-): number {
-  const back: Array<() => number> = [];
-  for (const { table, uid } of taken) {
-    const col = q(UID_COLUMN);
-    if (db.prepare(`SELECT 1 FROM main.${q(table)} WHERE ${col} = ?`).get(uid)) continue;
-    const last = db
-      .prepare(
-        `SELECT o.o FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn
-          WHERE o.tbl = ? AND o.uid = ? AND t.replica = ? AND o.o IN ('I', 'D')
-          ORDER BY t.local_seq DESC, o.idx DESC LIMIT 1`,
-      )
-      .get(table, uid, opts.replica) as { o: string } | undefined;
-    // With its later updates: another writer can have taken an edge over since.
-    const row = last?.o === 'I' ? journaledRowImage(db, table, uid) : null;
-    if (!row) continue;
-    const numbers =
-      table === 'brain_memory_links'
-        ? row.memory_type === 'decision'
-          ? [String(row.memory_id)]
-          : []
-        : [row.from_id, row.to_id].flatMap((id) =>
-            String(id).startsWith('decision:') ? [String(id).slice('decision:'.length)] : [],
-          );
-    const own = numbers.some((id) => {
-      const holder = db
-        .prepare(`SELECT ${q(BIRTH_FP_COLUMN)} AS fp FROM main.brain_decisions WHERE id = ?`)
-        .get(id) as { fp: string | null } | undefined;
-      return !!holder?.fp && authoredFpHere(db, 'brain_decisions', holder.fp, opts);
-    });
-    if (!own) continue;
-    const values = Object.fromEntries(
-      Object.entries(row).map(([name, value]) => [name, wireToSql(value)]),
-    );
-    if (table === 'brain_memory_links' && opts.scope === 'project') {
-      const task = db
-        .prepare(`SELECT id FROM main.tasks_tasks WHERE ${col} = ?`)
-        .get(String(row.task_id)) as { id: string } | undefined;
-      if (!task) continue;
-      values.task_id = task.id;
-    }
-    back.push(() => {
-      insertIdentityRowNative(db, table, values);
-      return 1;
-    });
-  }
-  return inRemintFrame(db, back);
-}
-
-/** Run writes in one local `remint` frame, so they propagate; none when there are none. */
-function inRemintFrame(db: DatabaseSync, writes: ReadonlyArray<() => number>): number {
-  if (writes.length === 0) return 0;
-  let n = 0;
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const frame = openCaptureFrame(db, 'remint', null);
-    for (const write of writes) n += write();
-    finishCaptureFrame(db, frame);
-    db.exec('COMMIT');
-  } catch (err) {
-    if (db.isTransaction) db.exec('ROLLBACK');
-    throw err;
   }
   return n;
 }

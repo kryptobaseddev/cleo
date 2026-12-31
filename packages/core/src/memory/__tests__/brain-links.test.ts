@@ -262,7 +262,7 @@ describe('Brain Memory Links', () => {
     });
   });
 
-  describe('graph edges (T16478)', () => {
+  describe('links in the graph (T16478)', () => {
     /** The store, holding one entry of each memory type. */
     async function seed() {
       const { getBrainAccessor } = await import('../../store/memory-accessor.js');
@@ -344,14 +344,22 @@ describe('Brain Memory Links', () => {
       ]);
     });
 
-    it('unlink removes the edge the link made and no other', async () => {
+    it('link writes its row only, and unlink takes that away and no edge', async () => {
       const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
       const { writeGraphBatch } = await import('../graph-auto-populate.js');
-      await seed();
-      // Another writer's edge between the same nodes, stored before the link.
+      const { db } = await seed();
+      // Another writer's edge between the same nodes.
       await writeGraphBatch(
         tempDir,
-        [],
+        [
+          {
+            id: 'decision:D001',
+            nodeType: 'decision',
+            label: 'Keep one ledger',
+            qualityScore: 0.5,
+          },
+          { id: 'task:T1000', nodeType: 'task', label: 'T1000', qualityScore: 0.7 },
+        ],
         [
           {
             fromId: 'decision:D001',
@@ -361,50 +369,28 @@ describe('Brain Memory Links', () => {
           },
         ],
       );
-      for (const type of ['applies_to', 'produced_by', 'informed_by'] as const)
+      const graph = () => [
+        db.prepare('SELECT * FROM main.brain_page_nodes ORDER BY id').all(),
+        db.prepare('SELECT * FROM main.brain_page_edges').all(),
+      ];
+      const before = graph();
+      for (const type of ['applies_to', 'produced_by', 'contradicts'] as const)
         await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', type);
-      await linkMemoryToTask(tempDir, 'decision', 'D001', 'T2000', 'produced_by');
-
-      await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
-      await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', 'produced_by');
-
+      // Beside the edge of its own type, the link is shown once.
       expect(await related('decision:D001')).toEqual([
         'out applies_to task:T1000',
-        'out informed_by task:T1000',
-        'out produced_by task:T2000',
+        'out contradicts task:T1000',
+        'out produced_by task:T1000',
       ]);
+      for (const type of ['applies_to', 'produced_by', 'contradicts'] as const)
+        await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', type);
+      expect(await related('decision:D001')).toEqual(['out applies_to task:T1000']);
+      expect(graph()).toEqual(before);
     });
 
-    it('never stores a contradicts edge, which would retire the linked entry', async () => {
-      const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
-      await seed();
-      await linkMemoryToTask(tempDir, 'learning', 'L001', 'T1000', 'contradicts');
-      expect(await related('learning:L001')).toEqual(['out references task:T1000']);
-      await unlinkMemoryFromTask(tempDir, 'learning', 'L001', 'T1000', 'contradicts');
-      expect(await related('learning:L001')).toEqual([]);
-    });
-
-    it('stores neither the link nor the edge when one of them fails', async () => {
-      const { accessor, db } = await seed();
-      db.exec(`CREATE TEMP TRIGGER refuse_edge BEFORE INSERT ON main.brain_page_edges
-        BEGIN SELECT RAISE(ABORT, 'refused'); END`);
-      await expect(
-        accessor.addLink({
-          memoryType: 'decision',
-          memoryId: 'D001',
-          taskId: 'T1000',
-          linkType: 'applies_to',
-        }),
-      ).rejects.toThrow('refused');
-      db.exec('DROP TRIGGER temp.refuse_edge');
-      expect(await accessor.getLinksForTask('T1000')).toEqual([]);
-    });
-
-    it('shows older links from their own rows, once, and writes nothing', async () => {
-      const { traceBrainGraph } = await import('../graph-queries.js');
-      const { linkMemoryToTask } = await import('../brain-links.js');
+    it('shows links from their own rows to current entries only, and writes nothing', async () => {
+      const { contextBrainNode, traceBrainGraph } = await import('../graph-queries.js');
       const { db } = await seed();
-      // As an older release left them: link rows without edges.
       db.exec(`
         INSERT INTO main.brain_memory_links (memory_type, memory_id, task_id, link_type) VALUES
           ('decision', 'D001', 'T1000', 'applies_to'),
@@ -437,6 +423,17 @@ describe('Brain Memory Links', () => {
           [3, 'task:T2000', 'T2000: Test task T2000'],
         ]);
         expect(await traceBrainGraph(tempDir, 'learning:L001', 1)).toEqual([]);
+        const context = await contextBrainNode(tempDir, 'task:T1000');
+        expect(context?.node.label).toBe('T1000: Test task T1000');
+        expect(context?.inEdges.map((e) => [e.fromId, e.edgeType])).toEqual([
+          ['decision:D001', 'applies_to'],
+          ['observation:O-1', 'produced_by'],
+        ]);
+        expect(context?.neighbors.map((n) => n.node.label)).toEqual([
+          'Keep one ledger',
+          'The ledger moved',
+        ]);
+        expect(await contextBrainNode(tempDir, 'learning:L001')).toBeNull();
       } finally {
         db.exec('PRAGMA query_only = 0');
       }
@@ -467,122 +464,6 @@ describe('Brain Memory Links', () => {
           'l task_id=?',
         ]),
       );
-
-      // A link with a stored edge is shown once, beside one without.
-      await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', 'informed_by');
-      expect(await related('decision:D001')).toEqual([
-        'out applies_to task:T1000',
-        'out applies_to task:T2000',
-        'out informed_by task:T1000',
-      ]);
-    });
-
-    it('hides an edge whose link is gone, as an older release leaves it', async () => {
-      const { traceBrainGraph, contextBrainNode } = await import('../graph-queries.js');
-      const { getImpact } = await import('../brain-page-nodes.js');
-      const { memoryGraphNeighbors, memoryGraphShow } = await import('../engine-compat.js');
-      const { linkMemoryToTask } = await import('../brain-links.js');
-      const { db } = await seed();
-      const from = { nodeId: 'learning:L001' };
-      const shown = async () => [
-        (await getImpact(tempDir, 'task:T1000', { direction: 'upstream' })).map((n) => n.id),
-        (await memoryGraphNeighbors(from, tempDir)).data,
-        (await memoryGraphShow(from, tempDir)).data,
-        await related('task:T1000'),
-        (await traceBrainGraph(tempDir, 'task:T1000', 1)).map((n) => n.id),
-        (await contextBrainNode(tempDir, 'task:T1000'))?.inEdges.map((e) => e.fromId),
-      ];
-      await linkMemoryToTask(tempDir, 'learning', 'L001', 'T1000', 'contradicts');
-      expect(await shown()).toEqual([
-        ['task:T1000', 'learning:L001'],
-        expect.objectContaining({ total: 1 }),
-        expect.objectContaining({ edges: [expect.objectContaining({ toId: 'task:T1000' })] }),
-        ['in references learning:L001'],
-        ['task:T1000', 'learning:L001'],
-        ['learning:L001'],
-      ]);
-      // An older release, or one that synced, removes the link alone.
-      db.exec('DELETE FROM main.brain_memory_links');
-      expect(db.prepare('SELECT 1 FROM main.brain_page_edges').all()).toHaveLength(1);
-      expect(await shown()).toEqual([
-        ['task:T1000'],
-        { neighbors: [], total: 0 },
-        expect.objectContaining({ edges: [] }),
-        [],
-        ['task:T1000'],
-        [],
-      ]);
-    });
-
-    it('an edge added by hand takes over the one a link made', async () => {
-      const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
-      const { accessor } = await seed();
-      await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
-      const edge = {
-        fromId: 'decision:D001',
-        toId: 'task:T1000',
-        edgeType: 'applies_to',
-        weight: 0.4,
-      } as const;
-      expect(await accessor.addPageEdge(edge)).toMatchObject({ weight: 0.4, provenance: null });
-      await expect(accessor.addPageEdge(edge)).rejects.toThrow();
-      await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
-      expect(await related('decision:D001')).toEqual(['out applies_to task:T1000']);
-    });
-
-    it.each([
-      'link first',
-      'link last',
-    ])('unlink keeps an edge evidence and a decision-store also stand for: %s', async (order) => {
-      const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
-      const { storeDecision } = await import('../decisions.js');
-      const { writeGraphBatch } = await import('../graph-auto-populate.js');
-      const { accessor, db } = await seed();
-      const other = {
-        type: 'architecture',
-        decision: 'Number the pages',
-        rationale: 'Pages get lost',
-        confidence: 'high',
-      } as const;
-      const { id } = await accessor.addDecision({ id: 'D002', ...other });
-      const link = async () => {
-        for (const entry of ['D001', id])
-          await linkMemoryToTask(tempDir, 'decision', entry, 'T1000', 'applies_to');
-      };
-      if (order === 'link first') await link();
-      // What `verify` writes for a `decision:` atom.
-      await writeGraphBatch(
-        tempDir,
-        [],
-        [
-          {
-            fromId: 'decision:D001',
-            toId: 'task:T1000',
-            edgeType: 'applies_to',
-            provenance: 'evidence:verify',
-          },
-        ],
-      );
-      const again = await storeDecision(tempDir, { ...other, contextTaskId: 'T1000' });
-      expect(again.id).toBe(id);
-      if (order === 'link last') await link();
-
-      for (const entry of ['D001', id])
-        await unlinkMemoryFromTask(tempDir, 'decision', entry, 'T1000', 'applies_to');
-
-      expect(await accessor.getLinksForTask('T1000')).toEqual([]);
-      expect(await related('task:T1000')).toEqual([
-        'in applies_to decision:D001',
-        'in applies_to decision:D002',
-      ]);
-      // The node a link made first still got what the later writer knows of it.
-      expect(
-        db
-          .prepare(
-            "SELECT metadata_json IS NOT NULL AS has FROM main.brain_page_nodes WHERE id = 'decision:D002'",
-          )
-          .get(),
-      ).toEqual({ has: 1 });
     });
   });
 
@@ -597,14 +478,6 @@ describe('Brain Memory Links', () => {
       const i1Of = () => walkCrossDbInvariants(tempDir).find((r) => r.invariant === 'I1');
 
       await linkMemoryToTask(tempDir, 'decision', 'D-kept', 'T1000', 'produced_by');
-      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
-      await (await getBrainAccessor(tempDir)).addDecision({
-        id: 'D-orphan',
-        type: 'architecture',
-        decision: 'Linked to a task that goes',
-        rationale: 'Fixture',
-        confidence: 'high',
-      });
       await linkMemoryToTask(tempDir, 'decision', 'D-orphan', 'T9999', 'produced_by');
       expect(i1Of()?.orphanCount).toBe(0);
 
@@ -626,10 +499,6 @@ describe('Brain Memory Links', () => {
         .prepare('SELECT task_id FROM main.brain_memory_links ORDER BY task_id')
         .all();
       expect(kept.map((r) => r['task_id'])).toEqual(['T1000']);
-      // The link's graph edge goes with it (T16478).
-      expect(
-        db.$client.prepare("SELECT 1 FROM main.brain_page_edges WHERE to_id = 'task:T9999'").all(),
-      ).toEqual([]);
     });
   });
 

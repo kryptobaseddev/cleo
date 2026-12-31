@@ -18,11 +18,6 @@ import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from 'd
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { type AutoRowRuleId, autoRowGuard } from '../memory/auto-row-rules.js';
-import {
-  linkEdgeTypeSql,
-  linkStandsSql,
-  MEMORY_LINK_EDGE_PROVENANCE,
-} from '../memory/edge-types.js';
 import { memoryEligibilityClause } from '../memory/eligibility.js';
 import { assertOperationWriteFence } from './background-jobs.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
@@ -187,139 +182,6 @@ function inSavepoint<T>(nativeDb: DatabaseSync, name: string, body: () => T): T 
     nativeDb.prepare(`RELEASE ${name}`).run();
     throw err;
   }
-}
-
-/** Memory type, its table, and the column that labels its graph node. */
-const LINKABLE_MEMORY = [
-  ['decision', 'decisions', 'decision'],
-  ['pattern', 'patterns', 'pattern'],
-  ['learning', 'learnings', 'insight'],
-  ['observation', 'observations', 'title'],
-] as const;
-
-/**
- * The nodes and edge memory links stand for, as selects per memory type
- * (T16478). This is the only place that turns `brain_memory_links` into graph
- * rows. A link whose entry is missing or withdrawn, or whose task is missing,
- * stands for none.
- *
- * @param only - Condition on the link `l` that narrows which links count.
- */
-function linkGraphSelects([type, table, label]: (typeof LINKABLE_MEMORY)[number], only: string) {
-  const from = `FROM main.brain_memory_links AS l
-      JOIN main.brain_${table} AS e ON e.id = l.memory_id
-      JOIN main.tasks_tasks AS t ON t.id = l.task_id
-      WHERE l.memory_type = '${type}'${memoryEligibilityClause(table, 'e')} AND ${only}`;
-  const node = (id: string, nodeType: string, text: string, quality: string) =>
-    `SELECT ${id} AS id, '${nodeType}' AS node_type, substr(${text}, 1, 200) AS label,
-        ${quality} AS quality_score, NULL AS content_hash, l.created_at AS last_activity_at,
-        NULL AS metadata_json, l.created_at AS created_at, l.created_at AS updated_at ${from}`;
-  return {
-    nodes: [
-      node(`'${type}:' || e.id`, type, `e.${label}`, 'COALESCE(e.quality_score, 0.5)'),
-      node("'task:' || t.id", 'task', "t.id || ': ' || t.title", '0.7'),
-    ],
-    edge: `SELECT '${type}:' || e.id AS from_id, 'task:' || t.id AS to_id,
-        ${linkEdgeTypeSql('l.link_type')} AS edge_type, 1.0 AS weight,
-        '${MEMORY_LINK_EDGE_PROVENANCE}' AS provenance, l.created_at AS created_at ${from}`,
-  };
-}
-
-/**
- * Write the `<memory> -> task` graph edge of one memory link, with the two
- * nodes when absent (T16478). An existing edge is kept.
- *
- * @param nativeDb - The project store; the caller owns the transaction.
- * @param link - The link to write.
- * @example
- * ```ts
- * writeMemoryLinkEdge(db, { memoryType: 'decision', memoryId: 'D001', taskId: 'T1', linkType: 'applies_to' });
- * ```
- */
-export function writeMemoryLinkEdge(
-  nativeDb: DatabaseSync,
-  link: { memoryType: string; memoryId: string; taskId: string; linkType: string },
-): void {
-  const memory = LINKABLE_MEMORY.find(([type]) => type === link.memoryType);
-  if (!memory) return;
-  const { nodes, edge } = linkGraphSelects(
-    memory,
-    'l.memory_id = ? AND l.task_id = ? AND l.link_type = ?',
-  );
-  const key = [link.memoryId, link.taskId, link.linkType];
-  for (const node of nodes) {
-    nativeDb
-      .prepare(
-        `INSERT INTO main.brain_page_nodes (id, node_type, label, quality_score, content_hash,
-           last_activity_at, metadata_json, created_at, updated_at)
-         ${node} ON CONFLICT DO NOTHING`,
-      )
-      .run(...key);
-  }
-  nativeDb
-    .prepare(
-      `INSERT INTO main.brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
-       ${edge} ON CONFLICT DO NOTHING`,
-    )
-    .run(...key);
-}
-
-/**
- * Two CTEs that show the memory links without a stored edge, such as those an
- * older release wrote, from their own rows (T16478): `link_edges` (`from_id`,
- * `to_id`, `edge_type`, `weight`) and `link_nodes`, the nodes they need that
- * are not stored. Graph readers add them to the stored tables; nothing is
- * written.
- *
- * Left out: a link to a decision number that two devices gave out, written
- * before the other decision got a new one, unless the device that made the
- * decision which kept the number wrote it. Such a link can mean the other one.
- * The device that wrote it puts it right at its next sync
- * (`repointEarlierLinksNative`).
- *
- * @param db - The store to read; without one the two CTEs have no row and read no table.
- * @returns SQL for a `WITH` list, with no bind parameters.
- * @example
- * ```ts
- * db.prepare(`WITH ${edgelessLinksSql(db)} SELECT * FROM link_edges WHERE from_id = ?`);
- * ```
- */
-export function edgelessLinksSql(db?: DatabaseSync): string {
-  if (!db) {
-    return `link_edges(from_id, to_id, edge_type, weight) AS (SELECT NULL, NULL, NULL, NULL WHERE 0),
-    link_nodes(id, node_type, label, quality_score, content_hash, last_activity_at, metadata_json,
-      created_at, updated_at) AS (SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 0)`;
-  }
-  const synced = db.prepare("SELECT 1 FROM main.sqlite_master WHERE name = '_sync_row_meta'").get();
-  const written = (table: string, alias: string) =>
-    `(SELECT coalesce(json_extract(m.fhlc, '$.created_at'), m.hlc) FROM main._sync_row_meta m
-       WHERE m.tbl = '${table}' AND m.uid = ${alias}.uid)`;
-  const mayMeanAnother = ` AND NOT EXISTS (SELECT 1 FROM main.tasks_display_id_aliases AS given
-         WHERE given.entity_table = 'brain_decisions' AND given.display_id = l.memory_id
-           AND given.reason = 'collision-remint'
-           AND ${written('brain_memory_links', 'l')} < ${written('tasks_display_id_aliases', 'given')}
-           AND substr(${written('brain_memory_links', 'l')}, 22)
-             IS NOT substr(${written('brain_decisions', 'e')}, 22))`;
-  const selects = LINKABLE_MEMORY.map((memory) =>
-    linkGraphSelects(
-      memory,
-      `NOT EXISTS (SELECT 1 FROM main.brain_page_edges AS stored
-         WHERE stored.from_id = l.memory_type || ':' || l.memory_id
-           AND stored.to_id = 'task:' || l.task_id
-           AND stored.edge_type = ${linkEdgeTypeSql('l.link_type')})${synced && memory[0] === 'decision' ? mayMeanAnother : ''}`,
-    ),
-  );
-  return `link_edges AS MATERIALIZED (
-      SELECT DISTINCT from_id, to_id, edge_type, weight
-      FROM (${selects.map((s) => s.edge).join(' UNION ALL ')})
-    ),
-    link_nodes AS MATERIALIZED (
-      SELECT id, node_type, label, quality_score, content_hash, last_activity_at, metadata_json,
-             MIN(created_at) AS created_at, updated_at
-      FROM (${selects.flatMap((s) => s.nodes).join(' UNION ALL ')})
-      WHERE id NOT IN (SELECT id FROM main.brain_page_nodes)
-      GROUP BY id
-    )`;
 }
 
 /**
@@ -1032,7 +894,7 @@ export function writeDerivedQualitiesNative(
 }
 
 export class BrainDataAccessor {
-  constructor(private db: NodeSQLiteDatabase & { $client?: DatabaseSync }) {}
+  constructor(private db: NodeSQLiteDatabase) {}
 
   // =========================================================================
   // Decisions CRUD
@@ -1566,21 +1428,8 @@ export class BrainDataAccessor {
   // Memory Links CRUD
   // =========================================================================
 
-  /** The connection under the drizzle handle, for a write that spans tables. */
-  private native(): DatabaseSync {
-    // @sync-invariant none:local-only a handle without its connection cannot write both rows
-    if (!this.db.$client) throw new Error('Memory link write needs the native connection');
-    return this.db.$client;
-  }
-
-  /** Store a link and its graph edge, or neither (T16478). */
   async addLink(row: NewBrainMemoryLinkRow): Promise<void> {
-    const native = this.native();
-    // @sync-side-effect ref.soft-orphans a link and the edge that shows it commit together (T16478)
-    inSavepoint(native, 'memory_link_add', () => {
-      this.db.insert(brainSchema.brainMemoryLinks).values(row).run();
-      writeMemoryLinkEdge(native, row);
-    });
+    await this.db.insert(brainSchema.brainMemoryLinks).values(row);
   }
 
   async getLinksForMemory(
@@ -1613,28 +1462,16 @@ export class BrainDataAccessor {
     taskId: string,
     linkType: (typeof brainSchema.BRAIN_LINK_TYPES)[number],
   ): Promise<void> {
-    const native = this.native();
-    // @sync-side-effect ref.soft-orphans a link takes only the edge it made with it (T16478)
-    inSavepoint(native, 'memory_link_remove', () => {
-      native
-        .prepare(
-          `DELETE FROM main.brain_memory_links
-           WHERE memory_type = ? AND memory_id = ? AND task_id = ? AND link_type = ?`,
-        )
-        .run(memoryType, memoryId, taskId, linkType);
-      native
-        .prepare(
-          `DELETE FROM main.brain_page_edges
-           WHERE from_id = ? AND to_id = ? AND edge_type = ${linkEdgeTypeSql('?')} AND provenance = ?`,
-        )
-        .run(
-          `${memoryType}:${memoryId}`,
-          `task:${taskId}`,
-          linkType,
-          linkType,
-          MEMORY_LINK_EDGE_PROVENANCE,
-        );
-    });
+    await this.db
+      .delete(brainSchema.brainMemoryLinks)
+      .where(
+        and(
+          eq(brainSchema.brainMemoryLinks.memoryType, memoryType),
+          eq(brainSchema.brainMemoryLinks.memoryId, memoryId),
+          eq(brainSchema.brainMemoryLinks.taskId, taskId),
+          eq(brainSchema.brainMemoryLinks.linkType, linkType),
+        ),
+      );
   }
 
   // =========================================================================
@@ -2088,19 +1925,17 @@ export class BrainDataAccessor {
   // =========================================================================
 
   async addPageEdge(edge: NewBrainPageEdgeRow): Promise<BrainPageEdgeRow> {
-    const same = and(
-      eq(brainSchema.brainPageEdges.fromId, edge.fromId),
-      eq(brainSchema.brainPageEdges.toId, edge.toId),
-      eq(brainSchema.brainPageEdges.edgeType, edge.edgeType),
-    );
-    // An edge only a memory link stood for becomes this one, and outlives the link (T16478).
-    const taken = await this.db
-      .update(brainSchema.brainPageEdges)
-      .set({ provenance: edge.provenance ?? null, weight: edge.weight ?? 1 })
-      .where(and(same, eq(brainSchema.brainPageEdges.provenance, MEMORY_LINK_EDGE_PROVENANCE)))
-      .returning({ fromId: brainSchema.brainPageEdges.fromId });
-    if (taken.length === 0) await this.db.insert(brainSchema.brainPageEdges).values(edge);
-    const result = await this.db.select().from(brainSchema.brainPageEdges).where(same);
+    await this.db.insert(brainSchema.brainPageEdges).values(edge);
+    const result = await this.db
+      .select()
+      .from(brainSchema.brainPageEdges)
+      .where(
+        and(
+          eq(brainSchema.brainPageEdges.fromId, edge.fromId),
+          eq(brainSchema.brainPageEdges.toId, edge.toId),
+          eq(brainSchema.brainPageEdges.edgeType, edge.edgeType),
+        ),
+      );
     return result[0]!;
   }
 
@@ -2140,19 +1975,18 @@ export class BrainDataAccessor {
     nodeId: string,
     direction: 'in' | 'out' | 'both' = 'both',
   ): Promise<BrainPageEdgeRow[]> {
-    const stands = sql.raw(linkStandsSql('brain_page_edges'));
     if (direction === 'out') {
       return this.db
         .select()
         .from(brainSchema.brainPageEdges)
-        .where(and(eq(brainSchema.brainPageEdges.fromId, nodeId), stands))
+        .where(eq(brainSchema.brainPageEdges.fromId, nodeId))
         .orderBy(asc(brainSchema.brainPageEdges.createdAt));
     }
     if (direction === 'in') {
       return this.db
         .select()
         .from(brainSchema.brainPageEdges)
-        .where(and(eq(brainSchema.brainPageEdges.toId, nodeId), stands))
+        .where(eq(brainSchema.brainPageEdges.toId, nodeId))
         .orderBy(asc(brainSchema.brainPageEdges.createdAt));
     }
     // both
@@ -2160,12 +1994,9 @@ export class BrainDataAccessor {
       .select()
       .from(brainSchema.brainPageEdges)
       .where(
-        and(
-          or(
-            eq(brainSchema.brainPageEdges.fromId, nodeId),
-            eq(brainSchema.brainPageEdges.toId, nodeId),
-          ),
-          stands,
+        or(
+          eq(brainSchema.brainPageEdges.fromId, nodeId),
+          eq(brainSchema.brainPageEdges.toId, nodeId),
         ),
       )
       .orderBy(asc(brainSchema.brainPageEdges.createdAt));
@@ -2176,10 +2007,7 @@ export class BrainDataAccessor {
     edgeType?: (typeof brainSchema.BRAIN_EDGE_TYPES)[number],
   ): Promise<BrainPageNodeRow[]> {
     // Get edges from this node
-    const conditions: SQL[] = [
-      eq(brainSchema.brainPageEdges.fromId, nodeId),
-      sql.raw(linkStandsSql('brain_page_edges')),
-    ];
+    const conditions: SQL[] = [eq(brainSchema.brainPageEdges.fromId, nodeId)];
     if (edgeType) {
       conditions.push(eq(brainSchema.brainPageEdges.edgeType, edgeType));
     }

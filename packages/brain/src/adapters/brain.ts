@@ -15,7 +15,7 @@
  * Node IDs are prefixed with "brain:" to prevent collisions.
  */
 
-import { liveEdgeSql, MEMORY_LINK_EDGE_PROVENANCE } from '@cleocode/core/memory/edge-types.js';
+import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 import {
   allTyped,
   readProjectStore,
@@ -329,13 +329,11 @@ export function getBrainSubstrate(options: BrainQueryOptions = {}): BrainSubstra
         return true;
       };
 
-      // brain_page_edges: query all and classify each edge. One that stands for a
-      // memory link comes from the link's own row below (T16478).
+      // brain_page_edges: query all and classify each edge
       const pageEdgeRows = tryQuery(errors, 'brain_page_edges', () =>
         allTyped<PageEdgeRow>(
           db.prepare(
-            `SELECT from_id, to_id, edge_type, weight FROM main.brain_page_edges
-             WHERE ${liveEdgeSql()} AND provenance IS NOT '${MEMORY_LINK_EDGE_PROVENANCE}'`,
+            `SELECT from_id, to_id, edge_type, weight FROM main.brain_page_edges WHERE ${liveEdgeSql()}`,
           ),
         ),
       );

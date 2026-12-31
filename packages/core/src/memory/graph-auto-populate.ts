@@ -19,7 +19,6 @@
 import { createHash } from 'node:crypto';
 import type { OperationExecutionContext } from '@cleocode/contracts/jobs';
 import type { DocsGraphProjectionResult } from '@cleocode/contracts/operations/docs';
-import { and, eq, isNull, sql } from 'drizzle-orm';
 import { resolveCleoConfig } from '../config/registry.js';
 import { getLogger } from '../logger.js';
 import { generateProjectHash } from '../nexus/hash.js';
@@ -29,7 +28,6 @@ import { openDualScopeDb } from '../store/dual-scope-db.js';
 import { getBrainDb } from '../store/memory-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
 import { BRAIN_NODE_TYPES, brainPageEdges, brainPageNodes } from '../store/schema/memory-schema.js';
-import { MEMORY_LINK_EDGE_PROVENANCE } from './edge-types.js';
 
 // Structured (pino) logger — writes directly to stderr, NOT through `console.*`.
 // These are BEST-EFFORT graph side-effects fired from deferred/fire-and-forget
@@ -41,17 +39,6 @@ const log = getLogger('brain-graph');
 // Re-export types so callers can import them from this module without
 // reaching into memory-schema directly.
 export type { BrainEdgeType, BrainNodeType };
-
-/**
- * Conflict rule of an edge insert: an existing edge stays as it is, except that
- * one only a memory link stood for takes the new writer's provenance, so
- * removing the link no longer removes it (T16478).
- */
-export const KEEP_EDGE_OR_TAKE_OVER_LINK = {
-  target: [brainPageEdges.fromId, brainPageEdges.toId, brainPageEdges.edgeType],
-  set: { provenance: sql`excluded.provenance` },
-  setWhere: eq(brainPageEdges.provenance, MEMORY_LINK_EDGE_PROVENANCE),
-};
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -127,7 +114,7 @@ export interface GraphWriteOptions {
    * logging: that gate governs automatic capture, not an explicit request.
    */
   readonly explicit?: boolean;
-  /** Create the node only when absent; an existing one only gains missing metadata (nodes only). */
+  /** Create the node only when absent; an existing node is left unchanged (nodes only). */
   readonly ifAbsent?: boolean;
 }
 
@@ -205,15 +192,7 @@ export async function upsertGraphNode(
         updatedAt: now,
       });
       const query = options.ifAbsent
-        ? // A node that still lacks both, such as one a memory link created, gets them (T16478).
-          insert.onConflictDoUpdate({
-            target: brainPageNodes.id,
-            set: {
-              contentHash: sql`excluded.content_hash`,
-              metadataJson: sql`excluded.metadata_json`,
-            },
-            setWhere: and(isNull(brainPageNodes.contentHash), isNull(brainPageNodes.metadataJson)),
-          })
+        ? insert.onConflictDoNothing()
         : insert.onConflictDoUpdate({
             target: brainPageNodes.id,
             set: {
@@ -305,7 +284,7 @@ export async function addGraphEdge(
           provenance: provenance ?? null,
           createdAt: now,
         })
-        .onConflictDoUpdate(KEEP_EDGE_OR_TAKE_OVER_LINK);
+        .onConflictDoNothing();
       if (context) {
         db.transaction((tx) => {
           assertOperationWriteFence(tx, context);
@@ -728,7 +707,7 @@ export async function writeGraphBatch(
     for (const edge of edges) {
       tx.insert(brainPageEdges)
         .values({ ...edge, weight: 1, createdAt: now })
-        .onConflictDoUpdate(KEEP_EDGE_OR_TAKE_OVER_LINK)
+        .onConflictDoNothing()
         .run();
     }
   });

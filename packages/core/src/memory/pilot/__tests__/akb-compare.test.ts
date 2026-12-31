@@ -608,7 +608,7 @@ describe('a damaged export', () => {
     expect(faultsOf(found.fetch)).toEqual({});
   }, 120_000);
 
-  it('names an older memory link as SQLite alone, and fails when AKB lost its row (T16478)', async () => {
+  it('names a memory link as SQLite alone, and fails when AKB lost its row (T16478)', async () => {
     const decision = id('brain_decisions:current');
     const reached = `${id('brain_page_nodes:current')} ... task:T1`;
     const isLink = ({ row, id: key }: MemoryAkbEntry): boolean =>
@@ -634,7 +634,7 @@ describe('a damaged export', () => {
     const kept = paths.project;
     paths.project = storePath;
     try {
-      const file = join(home, 'akb-pilot', 'old-link.akb');
+      const file = join(home, 'akb-pilot', 'link.akb');
       const scope = scopeOf('project');
       await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
       const whole = await compare('project', file);
@@ -647,43 +647,6 @@ describe('a damaged export', () => {
       });
       expect(lost.proof).toMatchObject({ ok: false });
       expect(JSON.stringify(lost.proof)).toContain('brain_memory_links');
-    } finally {
-      paths.project = kept;
-    }
-  }, 120_000);
-
-  it('fails for the edge of a removed link, which AKB would still show (T16478)', async () => {
-    const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
-    for (const suffix of ['', '-wal']) {
-      const from = `${paths.project}${suffix}`;
-      if (existsSync(from)) copyFileSync(from, `${storePath}${suffix}`);
-    }
-    const asked = id('brain_page_nodes:current');
-    const target = 'task:T-unlinked';
-    const db = new DatabaseSync(storePath);
-    try {
-      db.exec(
-        `INSERT INTO brain_page_nodes (id, node_type, label, quality_score, created_at)
-           VALUES ('${target}', 'task', 'Unlinked', 0.7, '2026-03-01 00:00:00')`,
-      );
-      db.prepare(
-        `INSERT INTO brain_page_edges (from_id, to_id, edge_type, weight, provenance, created_at)
-           VALUES (?, ?, 'applies_to', 1, 'memory-link', '2026-03-01 00:00:00')`,
-      ).run(asked, target);
-    } finally {
-      db.close();
-    }
-    const kept = paths.project;
-    paths.project = storePath;
-    try {
-      const file = join(home, 'akb-pilot', 'removed-link.akb');
-      const scope = scopeOf('project');
-      await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: DEVICE });
-      const found = await compare('project', file);
-      expect(found.ok).toBe(false);
-      expect(Object.values(found.trace).flatMap(({ extra }) => extra)).toContain(
-        `${asked} ... ${target}`,
-      );
     } finally {
       paths.project = kept;
     }

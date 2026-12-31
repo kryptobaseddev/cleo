@@ -219,38 +219,6 @@ describe('importSplitBrain', () => {
     expect(total('after') - total('before')).toBe(10);
   });
 
-  it('gives an imported memory link its graph edge, under the imported task id (T16478)', () => {
-    for (const path of [source, target])
-      exec(
-        path,
-        `ALTER TABLE brain_observations ADD COLUMN invalid_at TEXT;
-         ALTER TABLE brain_observations ADD COLUMN superseded_by TEXT;
-         ALTER TABLE brain_observations ADD COLUMN quality_score REAL;
-         CREATE TABLE brain_memory_links (memory_type TEXT, memory_id TEXT, task_id TEXT,
-           link_type TEXT, created_at TEXT NOT NULL,
-           PRIMARY KEY (memory_type, memory_id, task_id, link_type));
-         CREATE TABLE brain_page_nodes (id TEXT PRIMARY KEY, node_type TEXT, label TEXT,
-           quality_score REAL, content_hash TEXT, last_activity_at TEXT, metadata_json TEXT,
-           created_at TEXT, updated_at TEXT);
-         CREATE TABLE brain_page_edges (from_id TEXT, to_id TEXT, edge_type TEXT, weight REAL,
-           provenance TEXT, created_at TEXT, PRIMARY KEY (from_id, to_id, edge_type));`,
-      );
-    exec(
-      source,
-      `INSERT INTO brain_memory_links VALUES
-         ('observation', 'O-new-0', 'T3', 'produced_by', '2026-09-15 01:00:00');`,
-    );
-    importSplitBrain({
-      sourcePath: source,
-      targetPath: target,
-      dryRun: false,
-      provenanceTaskId: 'T2',
-    });
-    expect(rows(target, 'SELECT from_id, to_id, edge_type FROM brain_page_edges')).toEqual([
-      { from_id: 'observation:O-new-0', to_id: 'task:T008', edge_type: 'produced_by' },
-    ]);
-  });
-
   it('verification catches a changed pre-existing row', () => {
     importSplitBrain({
       sourcePath: source,

@@ -35,7 +35,6 @@ import {
 } from '../sessions/connection-session-handle.js';
 import { taskExistsInTasksDbFresh } from '../store/cross-db-cleanup.js';
 import { linkMemoryToTask } from './brain-links.js';
-import { MEMORY_LINK_EDGE_PROVENANCE } from './edge-types.js';
 import { type BrainEdgeType, upsertGraphNode, writeGraphBatch } from './graph-auto-populate.js';
 
 export type { MemoryOriginKind, MemoryOriginReport };
@@ -215,13 +214,10 @@ export async function linkMemoryOrigins(
       );
       const nodeType = kind === 'document' ? 'llmtxt' : kind;
       const toId = `${nodeType}:${key}`;
-      // A task is named through a memory link, and its edge goes with that link (T16478).
-      const provenance =
-        kind === 'task' ? MEMORY_LINK_EDGE_PROVENANCE : automatic ? 'auto:memory-store' : 'manual';
       await writeGraphBatch(
         projectRoot,
         [{ id: toId, nodeType, label: id, qualityScore: kind === 'task' ? 0.7 : 0.8 }],
-        [{ fromId, toId, edgeType, provenance }],
+        [{ fromId, toId, edgeType, provenance: automatic ? 'auto:memory-store' : 'manual' }],
       );
       report.linked.push({ kind, id });
     } catch (error) {
