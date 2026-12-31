@@ -346,17 +346,14 @@ function bytes(file) {
 async function search(file, asks) {
   const { actor } = JSON.parse(asks);
   const index = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
-  // AKB ignores an index that does not fit without a word. It parses one that it uses.
-  const { parse } = JSON;
-  let used = false;
-  JSON.parse = (text, ...more) => {
-    used ||= text === index.content;
-    return parse(text, ...more);
-  };
+  const statuses = [];
   const times = await askTwice(file, async (reader, nth) => {
-    assert((await reader.search(actor, WORDS[nth], { index })).length > 0);
+    const hits = await reader.search(actor, WORDS[nth], { index }, (status) =>
+      statuses.push(status),
+    );
+    assert(hits.length > 0);
   });
-  assert(used, 'the saved index was not used');
+  assert.deepEqual(statuses, ['used', 'used'], 'the saved index was not used');
   return times;
 }
 

@@ -200,8 +200,8 @@ export interface MemoryAkbReport {
   readonly proof: MemoryProofReport;
   readonly origin: MemoryExportOrigin;
   /**
-   * Whether a search index was saved beside the file. AKB ignores one that does
-   * not fit without a word, so this does not say that a search uses it.
+   * Whether a search index was saved beside the file. Whether a search uses it, only that
+   * search says (`onIndex`).
    */
   readonly indexed: boolean;
   /** Whether the folder was flushed too. If not, a power cut may bring the earlier file back. */

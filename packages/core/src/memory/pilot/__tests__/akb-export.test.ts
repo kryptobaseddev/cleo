@@ -470,25 +470,20 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
     const reader = await loadAkbEngine('akb').openStore(file);
     try {
+      const statuses: string[] = [];
       const kinds = async (audience: 'internal' | 'personal', saved?: AkbSearchIndex) => {
         const caller = memoryReader(scopeOf(scope), audience);
-        const hits = await reader.search(caller, word, { index: saved ?? null });
+        const hits = await reader.search(caller, word, { index: saved ?? null }, (status) =>
+          statuses.push(status),
+        );
         return hits.map(({ kind }) => kind).sort();
       };
       expect(await kinds('internal')).toEqual(['memory_decision']);
       expect(await kinds('personal')).toEqual(['memory_decision', 'memory_learning']);
-      // AKB ignores an index that does not fit without a word. It reads the content of one it uses.
-      const parse = vi.spyOn(JSON, 'parse');
-      const used = () => parse.mock.calls.some(([text]) => text === index.content);
-      try {
-        const both = ['memory_decision', 'memory_learning'];
-        expect(await kinds('personal', { ...index, digest: 'wrong' })).toEqual(both);
-        expect(used()).toBe(false);
-        expect(await kinds('personal', index)).toEqual(both);
-        expect(used()).toBe(true);
-      } finally {
-        parse.mockRestore();
-      }
+      const both = ['memory_decision', 'memory_learning'];
+      expect(await kinds('personal', { ...index, digest: 'wrong' })).toEqual(both);
+      expect(await kinds('personal', index)).toEqual(both);
+      expect(statuses).toEqual(['bypassed', 'bypassed', 'rejected', 'used']);
     } finally {
       await reader.close();
     }
