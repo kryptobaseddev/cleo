@@ -272,7 +272,14 @@ export interface RetireDue {
 function putRetireDue(db: DatabaseSync, due: RetireDue): void {
   const owed = retireDue(db);
   const value =
-    owed !== null && owed.to === due.from ? { ...due, from: owed.from, hwm: owed.hwm } : due;
+    owed !== null && owed.to === due.from
+      ? {
+          ...due,
+          from: owed.from,
+          hwm: owed.hwm,
+          ...(owed.endsAtLastSent ? { endsAtLastSent: true } : {}),
+        }
+      : due;
   putSyncMeta(db, RETIRE_DUE_KEY, JSON.stringify(value), due.at);
 }
 
@@ -1070,6 +1077,8 @@ function bindPass(
         scope: opts.scope,
         reasons,
         hwm,
+        // An older file of a store whose id `link --rebind` had ended already.
+        ...(entry?.retireReason === 'device-reenrolled' ? { endsAtLastSent: true } : {}),
         at: now.toISOString(),
       };
       putRetireDue(db, due);

@@ -7604,6 +7604,32 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       return { a, b, old, write, putBack };
     }
 
+    it('T16793: the first sync of a store that was moved sends and receives', async () => {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      const old = a.replicaId;
+      const from = a.root;
+      _resetDualScopeDbCache();
+      a.root = path.join(base, 'elsewhere', 'proj');
+      fs.cpSync(from, a.root, { recursive: true });
+      fs.rmSync(from, { recursive: true, force: true });
+      const moved = path.join(a.root, path.relative(from, aDb));
+      a.replicaId = await on(
+        a,
+        async () =>
+          ensureProjectReplica(await storeOf(moved), { dbPath: moved, mode: 'live' }).replicaId,
+      );
+      expect(a.replicaId).not.toBe(old);
+      await on(a, async () => (await storeOf(moved)).exec(insertTask('TA1', 'from A')));
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('TB1', 'from B')));
+      await sync(b);
+      await sync(a);
+      expect(sql(a, "SELECT id FROM tasks_tasks WHERE id = 'TB1'")).toHaveLength(1);
+      await sync(b);
+      expect(sql(b, "SELECT id FROM tasks_tasks WHERE id = 'TA1'")).toHaveLength(1);
+      expect(fake.retirements.get(old)?.successor).toBe(a.replicaId);
+    }, 120_000);
+
     it.each([
       ['the same backup, twice', false],
       ['a backup from before link --rebind', true],
