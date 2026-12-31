@@ -1,0 +1,28 @@
+name: Targeted check sync-b
+on:
+  push:
+    branches: ['verify/sync-b-8227281c99-1737']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.16.0' }
+      - uses: pnpm/action-setup@v4
+        with: { version: '10.30.0', run_install: false }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @cleocode/cant run build:napi
+      - run: pnpm run build
+      - run: node scripts/check-cli-startup-graph.mjs
+        if: ${{ !cancelled() }}
+      - run: pnpm --filter @cleocode/studio exec svelte-kit sync
+        if: ${{ !cancelled() }}
+      - run: pnpm run typecheck
+        if: ${{ !cancelled() }}
+      - run: pnpm exec vitest run packages/core/src/store/sync packages/core/src/cloud/__tests__/nexus-vault.test.ts
+        if: ${{ !cancelled() }}
