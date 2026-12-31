@@ -32,14 +32,12 @@ function blobAddress(relativePath: string): string | null {
 }
 
 /** Index verified byte locations. The old state records 32 hex digest characters. */
-function availableBlobs(
-  files: ReadonlyMap<string, string>,
-  prior: boolean,
-): Map<string, string[]> {
+function availableBlobs(files: ReadonlyMap<string, string>, prior: boolean): Map<string, string[]> {
   const bySha = new Map<string, string[]>();
   for (const [file, digest] of files) {
     const sha = blobAddress(file);
-    if (sha === null || files.has(`${file}.tomb`)) continue;
+    if (sha === null || (file.startsWith('attachments/keep/') && files.has(`${file}.tomb`)))
+      continue;
     // Blob files use the raw SHA-256, unlike relocation-aware config digests.
     if (digest !== sha && (!prior || digest !== sha.slice(0, 32))) continue;
     const paths = bySha.get(sha) ?? [];
@@ -135,9 +133,11 @@ export function missingSnapshotDocumentBlobs(
   } finally {
     db.close();
   }
-  return [...documents].map(([sha256, labels]) => ({
-    sha256,
-    paths: [...(lost.get(sha256) ?? [])].sort(),
-    documents: [...labels].sort(),
-  })).sort((a, b) => a.sha256.localeCompare(b.sha256));
+  return [...documents]
+    .map(([sha256, labels]) => ({
+      sha256,
+      paths: [...(lost.get(sha256) ?? [])].sort(),
+      documents: [...labels].sort(),
+    }))
+    .sort((a, b) => a.sha256.localeCompare(b.sha256));
 }
