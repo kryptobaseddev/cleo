@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import type { PortableBundleManifest, PortableSectionBase } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   BackupObservationInspectionError,
@@ -131,6 +132,59 @@ function printInspectReport(
   humanLine(lines.join('\n'));
 }
 
+/**
+ * Renders the report of a portable (manifest v2) bundle, which is what
+ * `cleo backup export` makes today: every section with its stores, their key
+ * counts and its files.
+ *
+ * @param bundlePath - Path to the bundle file (for display).
+ * @param bundleSize - Total byte size of the bundle file on disk.
+ * @param manifest - Parsed manifest.
+ * @param integrityOk - Result of the manifest hash check.
+ * @task T16801
+ */
+// cli-boundary-ok: pure stdout renderer using humanLine (CLI-only)
+async function printPortableReport(
+  bundlePath: string,
+  bundleSize: number,
+  manifest: PortableBundleManifest,
+  integrityOk: boolean,
+): Promise<void> {
+  const { pickKeyCounts } = await import('@cleocode/core/store/portable-bundle-scan.js');
+  const { backup, global, projects, skippedProjects } = manifest;
+  const sections: Array<[string, PortableSectionBase]> = [];
+  if (global) sections.push(['Global home', global.home]);
+  if (global?.config) sections.push(['Global config', global.config]);
+  for (const project of projects) sections.push([`Project ${project.name}`, project]);
+
+  const lines: string[] = [
+    `Bundle:         ${bundlePath} (${fmtBytes(bundleSize)})`,
+    `Format:         CLEO Backup Bundle v${manifest.manifestVersion}`,
+    `Scope:          ${backup.scope}`,
+    `Created:        ${backup.createdAt} by cleo v${backup.cleoVersion}`,
+    `Encrypted:      ${backup.encrypted ? 'yes' : 'no'}`,
+    `Secrets:        ${backup.secretsIncluded ? 'included' : 'left out'}`,
+    `Source machine: ${backup.sourceHost}`,
+  ];
+  for (const [title, section] of sections) {
+    lines.push('', `${title} (${section.originalRoot})`);
+    for (const db of section.databases) {
+      const counts = Object.entries(pickKeyCounts(db.rowCounts))
+        .map(([table, count]) => `${table}: ${count}`)
+        .join(', ');
+      lines.push(`  ${db.relPath.padEnd(20)} ${fmtBytes(db.size).padEnd(10)} ${counts}`.trimEnd());
+    }
+    const bytes = section.files.reduce((sum, file) => sum + file.size, 0);
+    lines.push(`  Files: ${section.files.length} (${fmtBytes(bytes)})`);
+  }
+  if (skippedProjects.length > 0) {
+    lines.push('', 'Projects left out:');
+    for (const skipped of skippedProjects) lines.push(`  ${skipped.path} (${skipped.reason})`);
+  }
+  lines.push('', `Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`);
+  humanLine(lines.join('\n'));
+}
+
 // ---------------------------------------------------------------------------
 // Main action
 // ---------------------------------------------------------------------------
@@ -185,7 +239,23 @@ async function inspectAction(bundlePath: string): Promise<void> {
       return;
     }
 
-    // Decrypt in memory, then inspect the plain tarball.
+    // Today's format (T16801): it can be larger than the memory, so it is read as a stream.
+    const { detectBundleFormat, readEncryptedManifest } = await import(
+      '@cleocode/core/store/portable-bundle-import.js'
+    );
+    if ((await detectBundleFormat(resolved)) === 'v2') {
+      let content: string | null;
+      try {
+        content = await readEncryptedManifest(resolved, passphrase);
+      } catch (err) {
+        reportDecryptFailure(err);
+        return;
+      }
+      await reportManifest(content, resolved, encrypted);
+      return;
+    }
+
+    // The old format: decrypt in memory, then inspect the plain tarball.
     const { decryptBundle } = await import('@cleocode/core/internal');
     const encrypted_buf = fs.readFileSync(resolved);
 
@@ -210,21 +280,26 @@ async function inspectAction(bundlePath: string): Promise<void> {
     try {
       decryptedBuf = decryptBundle(encrypted_buf, passphrase);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      cliError(`Decryption failed: ${msg}`, 70, {
-        name: 'E_DECRYPT_FAILED',
-        fix: 'Verify CLEO_BACKUP_PASSPHRASE matches the bundle.',
-      });
-      process.exitCode = 70;
+      reportDecryptFailure(err);
       return;
     }
 
-    inspectTarball(decryptedBuf, resolved, encrypted);
+    await inspectTarball(decryptedBuf, resolved, encrypted);
     return;
   }
 
   // Unencrypted bundle — inspect directly.
-  inspectTarball(fs.readFileSync(resolved), resolved, false);
+  await inspectTarball(fs.readFileSync(resolved), resolved, false);
+}
+
+/** Reports a wrong passphrase or a changed bundle; exit code 70. */
+function reportDecryptFailure(err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  cliError(`Decryption failed: ${msg}`, 70, {
+    name: 'E_DECRYPT_FAILED',
+    fix: 'Verify CLEO_BACKUP_PASSPHRASE matches the bundle.',
+  });
+  process.exitCode = 70;
 }
 
 /**
@@ -237,12 +312,12 @@ async function inspectAction(bundlePath: string): Promise<void> {
  * @task T363
  * @epic T311
  */
-function inspectTarball(
+async function inspectTarball(
   // cli-boundary-ok: tar/manifest parsing now imported from core; this is the CLI wrapper
   compressed: Buffer,
   displayPath: string,
   encrypted: boolean,
-): void {
+): Promise<void> {
   // Decompress the gz stream into a Buffer, then parse the tar manually.
   let tarBuf: Buffer;
   try {
@@ -254,7 +329,22 @@ function inspectTarball(
     return;
   }
 
-  const manifestContent = extractManifestFromTar(tarBuf);
+  await reportManifest(extractManifestFromTar(tarBuf), displayPath, encrypted);
+}
+
+/**
+ * Parses the manifest, checks its hash and prints the report for its format.
+ *
+ * @param manifestContent - Text of `manifest.json`, null when the bundle has none.
+ * @param displayPath - Path of the bundle.
+ * @param encrypted - Whether the bundle is encrypted.
+ */
+async function reportManifest(
+  // cli-boundary-ok: picks the CLI renderer; parsing and hashing are core primitives
+  manifestContent: string | null,
+  displayPath: string,
+  encrypted: boolean,
+): Promise<void> {
   if (!manifestContent) {
     cliError('manifest.json not found in bundle', 74, { name: 'E_MANIFEST_MISSING' });
     process.exitCode = 74;
@@ -273,8 +363,13 @@ function inspectTarball(
 
   const integrityOk = verifyManifestHash(manifestContent, manifest);
 
-  const stat = fs.statSync(displayPath);
-  printInspectReport(displayPath, stat.size, encrypted, manifest, integrityOk);
+  const { size } = fs.statSync(displayPath);
+  if (manifest['format'] === 'cleo-portable-bundle') {
+    const portable = JSON.parse(manifestContent) as PortableBundleManifest;
+    await printPortableReport(displayPath, size, portable, integrityOk);
+  } else {
+    printInspectReport(displayPath, size, encrypted, manifest, integrityOk);
+  }
   process.exitCode = 0;
 }
 

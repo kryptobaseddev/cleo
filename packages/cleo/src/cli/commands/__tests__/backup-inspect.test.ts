@@ -436,7 +436,7 @@ describe('T363 cleo backup inspect', () => {
       expect(out).toMatch(new RegExp(`Encrypted: +${encrypt ? 'yes' : 'no'}`));
       expect(out).toContain('Project demo');
       expect(out).toMatch(/cleo\.db .*tasks_tasks: 2/);
-      expect(out).toContain('config.json');
+      expect(out).toContain('Files: 1 (2 B)');
       expect(out).toContain('[OK]');
       expect(process.exitCode).toBe(0);
       expect(fs.readdirSync(tmpDir)).toEqual(before);

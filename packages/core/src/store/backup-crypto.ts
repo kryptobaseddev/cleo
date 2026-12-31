@@ -297,24 +297,22 @@ export async function encryptFileStream(
 }
 
 /**
- * Decrypt a file written by {@link encryptFileStream} without holding it in memory.
+ * Decrypt a file written by {@link encryptFileStream} chunk by chunk.
  *
- * The plaintext is written to `destPath` as it is decrypted, but it is only
- * trustworthy once this function resolves: GCM authenticates at the end, so on
- * a wrong passphrase or tampered ciphertext the partial output is deleted and
- * the call rejects.
+ * `write` receives plaintext BEFORE it is authenticated: GCM authenticates at
+ * the end. Trust, show or keep nothing of it until this function resolves.
  *
  * @param srcPath - Encrypted file (version 0x02).
- * @param destPath - Plaintext output file, readable by its owner only.
  * @param passphrase - Passphrase used at encryption time.
+ * @param write - Receives each decrypted chunk.
  * @throws {Error} On bad magic/version, authentication failure, or I/O failure.
  *
- * @task T12318
+ * @task T16801
  */
-export async function decryptFileStream(
+export async function decryptFileChunks(
   srcPath: string,
-  destPath: string,
   passphrase: string,
+  write: (chunk: Buffer) => void | Promise<void>,
 ): Promise<void> {
   const size = fs.statSync(srcPath).size;
   if (size < STREAM_HEADER_SIZE + AUTH_TAG_SIZE) {
@@ -341,23 +339,48 @@ export async function decryptFileStream(
   const nonce = header.subarray(16 + SALT_SIZE, STREAM_HEADER_SIZE);
   const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKey(passphrase, salt), nonce);
   decipher.setAuthTag(tag);
+  const body = fs.createReadStream(srcPath, {
+    start: STREAM_HEADER_SIZE,
+    end: size - AUTH_TAG_SIZE - 1,
+  });
+  for await (const chunk of body) {
+    await write(decipher.update(chunk as Buffer));
+  }
+  let last: Buffer;
+  try {
+    last = decipher.final();
+  } catch {
+    throw new Error(
+      'decryptFileStream: authentication failed (wrong passphrase or corrupted bundle)',
+    );
+  }
+  await write(last);
+}
+
+/**
+ * Decrypt a file written by {@link encryptFileStream} without holding it in memory.
+ *
+ * The plaintext is written to `destPath` as it is decrypted, but it is only
+ * trustworthy once this function resolves: GCM authenticates at the end, so on
+ * a wrong passphrase or tampered ciphertext the partial output is deleted and
+ * the call rejects.
+ *
+ * @param srcPath - Encrypted file (version 0x02).
+ * @param destPath - Plaintext output file, readable by its owner only.
+ * @param passphrase - Passphrase used at encryption time.
+ * @throws {Error} On bad magic/version, authentication failure, or I/O failure.
+ *
+ * @task T12318
+ */
+export async function decryptFileStream(
+  srcPath: string,
+  destPath: string,
+  passphrase: string,
+): Promise<void> {
   const out = fs.createWriteStream(destPath, { mode: 0o600 });
   let authenticated = false;
   try {
-    const body = fs.createReadStream(srcPath, {
-      start: STREAM_HEADER_SIZE,
-      end: size - AUTH_TAG_SIZE - 1,
-    });
-    for await (const chunk of body) {
-      await writeWithBackpressure(out, decipher.update(chunk as Buffer));
-    }
-    try {
-      await writeWithBackpressure(out, decipher.final());
-    } catch {
-      throw new Error(
-        'decryptFileStream: authentication failed (wrong passphrase or corrupted bundle)',
-      );
-    }
+    await decryptFileChunks(srcPath, passphrase, (chunk) => writeWithBackpressure(out, chunk));
     authenticated = true;
   } finally {
     await endStream(out);
