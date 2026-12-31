@@ -750,6 +750,7 @@ export function verifyOwnedScopeTerminal(
     const remaining = Math.floor(deadline - now());
     if (remaining < 1) break;
     const result = observe(remaining);
+    const withinBudget = now() <= deadline;
     const stdout = result.stdout?.trim() ?? '';
     const lines = stdout.split(/\r?\n/);
     const property = (name: string): string | null => {
@@ -761,16 +762,18 @@ export function verifyOwnedScopeTerminal(
     const load = property('LoadState');
     const active = property('ActiveState');
     const terminal =
+      withinBudget &&
       !result.error &&
       !result.signal &&
       result.status === 0 &&
-      (load === 'loaded' || load === 'not-found') &&
-      (active === 'inactive' || active === 'failed');
+      ((load === 'loaded' && (active === 'inactive' || active === 'failed')) ||
+        (load === 'not-found' && active === 'inactive'));
     if (terminal) return { terminal: true, detail: `LoadState=${load} ActiveState=${active}` };
     // Blank stderr is not evidence. Preserve the manager exit/state and any
     // nonempty diagnostic, including partial/contradictory observations.
     detail = [
       `status=${result.status ?? 'unknown'} LoadState=${load ?? 'unknown'} ActiveState=${active ?? 'unknown'}`,
+      withinBudget ? '' : 'manager observation exceeded cleanup deadline',
       result.signal ? `signal=${result.signal}` : '',
       result.error?.message,
       result.stderr?.trim().slice(0, 512),
@@ -926,6 +929,7 @@ export async function captureWrapped(
             {
               env: managerEnvironment(systemdControl, env),
               timeout: timeoutMs,
+              killSignal: 'SIGKILL',
               maxBuffer: 4096,
               encoding: 'utf8',
             },
