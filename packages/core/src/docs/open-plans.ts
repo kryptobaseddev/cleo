@@ -41,7 +41,9 @@ const headingOf = (text: string): string | undefined => /^#[ \t]+(\S.*?)[ \t\r]*
 async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current']> {
   try {
     const { planGoal, planNext } = await import('../plan/context.js');
-    const goal = await planGoal(root, plan);
+    const asked = await planGoal(root, plan);
+    const missing = asked && 'missing' in asked ? asked.missing : undefined;
+    const goal = asked && !('missing' in asked) ? asked : null;
     const next = await planNext(root, plan, goal);
     // Only its files are read there, so an end recorded in that store is not known here.
     const where = goal?.project ? `, project ${goal.project}, as its files say` : '';
@@ -51,9 +53,10 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
         : next?.source === 'plan-change'
           ? `the plan was changed, version ${next.ref}`
           : `${next?.ref}, first open criterion of ${goal ? `goal ${goal.slug}` : plan.taskId}`;
-    if (!goal && !next) return undefined;
+    if (!goal && !next && !missing) return undefined;
     return {
       ...(goal && { goal: `${goal.slug} (${goal.status}${where}): ${goal.continue}` }),
+      ...(missing && { goal: missing }),
       ...(next && { next: `${next.text} (${source})` }),
     };
   } catch {

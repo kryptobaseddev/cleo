@@ -1,5 +1,37 @@
 # Changelog
 
+## [2026.12.32] (2026-12-30)
+
+### What is new
+
+- **`cleo upgrade` no longer stops at the documents.** In projects with a change journal it ended with "docs identity migration halted: table _sync_capture: row count …". It completes that step now. If the step still halts for another reason, documents that returned to an earlier text are repaired all the same.
+- **Agents can start again after a restart of the computer.** `cleo session start --agent <name>` was refused because sessions from before the restart still counted as active. An old session is closed only when its recorded program is provably gone; its tasks can be taken back with `cleo claim adopt`. An old session nobody can check is left alone, does not block the start, and is named with the command that resumes it.
+- **Nothing gets lost in long texts.** `cleo briefing` and `cleo resume` show the new version and the next step of an edited plan, and where a split or combined goal came from, also with long names. What does not fit is named with the command that shows it.
+- **A goal that a plan names as `cleo goal resume <name>` is found,** also when it belongs to another project.
+- **`cleo session ready` names every file that exists only here:** untracked files, and changed files in a checkout several sessions share. It gives no saving command for them on purpose, because they may hold secrets or belong to somebody else.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`. **CLEO Goal 0.16.2** keeps the order of steps when goals are split or combined. A goal split with 0.16.0 or 0.16.1 does not get its order back by itself; the notes of CLEO Goal 0.16.2 say how to restore it.
+3. `cleo upgrade` once in every project. If it stopped in v2026.12.30 or v2026.12.31, run it again now.
+
+### Known
+
+- A container or virtual machine that shares the project store with its host is not told apart from it yet: a start there can close a session of the host.
+- A helper agent that was silent since before a restart of the computer and is started again by its name counts as an agent of its own, no longer as a helper. With the role of a lead it could then start a goal. The repair follows.
+- `cleo session end` can fail at the step `mail.release` when the lead of the project changed, or when the agent holds a mailbox of another project. The repair follows.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not restore a project that syncs. Do not run `cleo doctor sync-journal --repair`. Repairs of the sync follow in the next version.
+- The other points of the notes of v2026.12.31 still hold, except those named above.
+
+### Fixed
+
+- `cleo session ready` names every untracked file and every changed file of a shared checkout, gives the push command for commits made there, and no longer says that nothing is known to be missing while files exist only in the checkout. The command for scratch files copies them to a folder that stays, on this computer. _(provenance: [T16612](https://github.com/kryptobaseddev/cleo/search?q=T16612&type=commits))_
+- `cleo briefing` and `cleo resume` name the new version and the next step of an edited plan, and the goals a goal came from or became, also with texts of real length: what has no room among the facts of the goal stands in its line. No size limit was raised. _(provenance: [T16617](https://github.com/kryptobaseddev/cleo/search?q=T16617&type=commits), [T16685](https://github.com/kryptobaseddev/cleo/search?q=T16685&type=commits))_
+- `cleo plan`, `cleo focus` and `cleo briefing` find the goal a plan names as `cleo goal resume <name>`, and the goal of another project that the plan names in a goal command with a task id. _(provenance: [T16683](https://github.com/kryptobaseddev/cleo/search?q=T16683&type=commits))_
+- `cleo upgrade` completes the docs identity migration on a store with an active change journal: the journal rows of the migration's own writes count as explained, any other journal row still halts it. When the migration halts, the repair of documents named by an earlier text now runs all the same. _(provenance: [T16739](https://github.com/kryptobaseddev/cleo/search?q=T16739&type=commits))_
+- After a restart of the computer `cleo session start --agent <name>` works again. An earlier session of that name whose recorded harness process is gone is closed, and its tasks can be taken back with `cleo claim adopt`. One that nothing can check is never ended: the new session starts beside it and names the command that resumes it. Limit: a container or virtual machine that shares the project store with its host is not told apart yet. _(provenance: [T16742](https://github.com/kryptobaseddev/cleo/search?q=T16742&type=commits))_
+
 ## [2026.12.31] (2026-12-30)
 
 ### What is new
