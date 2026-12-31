@@ -861,9 +861,21 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     expect(result).toMatchObject({ state: 'done', installed: true, again: true, restart: [] });
   });
 
-  it('leaves a launcher that found another Node by itself, with its service, alone (T16755)', async () => {
-    const works = await setUp({ dead: DEAD, answers: [{ service: true }, null] });
-    expect(works).toEqual({ result: null, ran: [], asked: 0, again: [] });
+  it('leaves a launcher that found another Node by itself alone, and says what a restart will do (T16755)', async () => {
+    const { result, ran, asked } = await setUp({ dead: DEAD, answers: [{ service: true }, null] });
+    expect([ran, asked]).toEqual([[], 0]);
+    // Installed: the sign-in still links it, and warns.
+    expect(result).toMatchObject({ state: 'failed', installed: true, command: DEAD.path });
+    expect(result?.reason).toMatch(/works now, but may not start again after this computer restarts/);
+    expect(result?.fix).toBe(`"${DEAD.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}`);
+    // The person's own, whose service is stopped: it runs, so it can be linked.
+    const own = await setUp({
+      dead: { ...DEAD, bundled: false },
+      daemon: STOPPED,
+      answers: [{ service: false }, null],
+    });
+    expect(own.ran).toEqual([]);
+    expect(own.result).toMatchObject({ installed: true, fix: result?.fix });
   });
 
   it.each([
@@ -928,6 +940,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       expect(result).toMatchObject({
         state: 'failed',
         installed: false,
+        reason: expect.stringContaining('on Windows'),
         restart: ['Claude Code', 'Codex'],
         fix: expect.stringMatching(/: node ".*agentmbx\.js" daemon$/),
         undo: `node "${join(DIR, 'bin', 'agentmbx.js')}" setup --uninstall --yes`,
@@ -982,6 +995,11 @@ describe('findDeadAgentMbxLauncher (T16755)', () => {
     launcher({ sea });
     expect(findDeadAgentMbxLauncher(home)).toEqual({ path, gone: sea, bundled: false });
     put(sea);
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+  });
+
+  it('takes a disk that is not there now for no deletion', () => {
+    launcher({ node: '/Volumes/cleo-no-such-disk/bin/node', entry: '/mnt/cleo-none/agentmbx.js' });
     expect(findDeadAgentMbxLauncher(home)).toBeNull();
   });
 

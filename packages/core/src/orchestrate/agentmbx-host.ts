@@ -935,8 +935,10 @@ export interface AgentMbxDeadLauncher {
   bundled: boolean;
 }
 
-/** True only when the path certainly does not exist: one that cannot be read may still be there. */
+/** True only when the path certainly does not exist: one that cannot be read, or lies on a disk that is not there now, may still be there. */
 function isGone(path: string): boolean {
+  const disk = /^\/(?:Volumes|mnt|(?:run\/)?media\/[^/]+)\/[^/]+/.exec(path)?.[0];
+  if (disk !== undefined && !existsSync(disk)) return false;
   try {
     statSync(path);
     return false;
@@ -1088,12 +1090,19 @@ export async function setUpBundledAgentMbx(
       const r = await stepRunner([path, 'version', '--json'], AGENTMBX_VERSION_TIMEOUT_MS);
       return r.exitCode === 0 ? parseAgentMbxVersion(r.stdout) : null;
     };
-    if (dead === null) {
-      if (io.locate().bin !== null) return null;
-    } else if ((await ask(dead.path))?.daemonReachable) {
-      // It found another Node by itself, and its service runs.
-      return null;
-    }
+    if (dead === null && io.locate().bin !== null) return null;
+    // It may have found another Node by itself. The service has no such search when it starts.
+    const alive = dead && (await ask(dead.path));
+    if (dead && alive?.daemonReachable)
+      return {
+        ...no(
+          'failed',
+          `${dead.gone} no longer exists; AgentMBX works now, but may not start again after this computer restarts`,
+          `"${dead.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}`,
+          true,
+        ),
+        command: dead.path,
+      };
     const dir = io.bundledDir();
     version = dir === null ? null : io.readVersion(dir);
     const outside =
@@ -1132,9 +1141,19 @@ export async function setUpBundledAgentMbx(
           `"${other}" ${AGENTMBX_SETUP_ARGS.join(' ')}`,
         );
       if (daemon.reachable)
-        return no('failed', `${why}; AgentMBX still runs, so it was left as it is`, byHand);
+        return no(
+          'failed',
+          `${why}; AgentMBX still runs until this computer restarts, so it was left as it is`,
+          byHand,
+        );
       if (!dead.bundled)
-        return no('failed', `${why}; CLEO did not set it up, so it was left as it is`, byHand);
+        // One that found another Node sets its own copy up again, and can be linked now.
+        return no(
+          'failed',
+          `${why}; CLEO did not set it up, so it was left as it is`,
+          alive ? `"${dead.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}` : byHand,
+          alive !== null,
+        );
     }
     if (daemon.reachable)
       return no(
@@ -1167,7 +1186,11 @@ export async function setUpBundledAgentMbx(
     const restart = changedAgents(r.stdout);
     // A server without a user service manager: agentmbx says so, and ends with 0 in 0.5.131 and
     // with 1 since 0.5.132. Setting it up again would not help, so this comes before the exit code.
-    const noService = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
+    const told = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
+    const noService =
+      told && process.platform === 'win32'
+        ? 'agentmbx installs no background service on Windows yet'
+        : told;
     const undoWith = (command: string): string =>
       [
         `${command} setup --uninstall --yes`,
