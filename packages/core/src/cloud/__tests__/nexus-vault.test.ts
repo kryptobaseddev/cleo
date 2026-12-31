@@ -2432,7 +2432,9 @@ describe('snapshot known referenced document-file loss (T16798)', () => {
     }
     expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(previous?.checkpointId);
     expect(fake.blobs.size).toBe(blobs);
-    expect(fake.activity.slice(activityBefore).some((e) => e.action === 'lease.acquire')).toBe(false);
+    expect(fake.activity.slice(activityBefore).some((e) => e.action === 'lease.acquire')).toBe(
+      false,
+    );
     expect(fs.readFileSync(newPath, 'utf8')).toBe(newer);
     expect(sql(a, 'SELECT id FROM docs_attachments')).toEqual([{ id: 'doc-old' }]);
 
