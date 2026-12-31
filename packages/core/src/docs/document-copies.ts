@@ -17,6 +17,7 @@ import {
   createAttachmentBlobStore,
   createAttachmentStore,
   type DerefResult,
+  listHandedOverRefs,
 } from '../store/attachment-store.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
 import {
@@ -46,6 +47,18 @@ export interface DocumentCopies {
   recorded(sha256: string): boolean;
 }
 
+/** Every registry row of every owner; `handedOver`: the last other owner left it to this one. */
+async function ownedRows(projectRoot: string) {
+  const [rows, handedOver] = await Promise.all([
+    createAttachmentStore().listAllInProject(projectRoot),
+    listHandedOverRefs(projectRoot),
+  ]);
+  return rows.map((row) => ({
+    ...row,
+    handedOver: handedOver.has(`${row.metadata.id}|${row.ownerType}|${row.ownerId}`),
+  }));
+}
+
 /**
  * Read which copies belong to the registry's documents. Read-only.
  *
@@ -56,7 +69,7 @@ export interface DocumentCopies {
 export async function readDocumentCopies(projectRoot: string): Promise<DocumentCopies> {
   const { listDocRefs } = await import('./slug-rename.js');
   const [rows, refs, docsByHash, aliases] = await Promise.all([
-    createAttachmentStore().listAllInProject(projectRoot),
+    ownedRows(projectRoot),
     listDocRefs(projectRoot),
     listConduitVersionDocs(projectRoot),
     listConduitDocAliases(projectRoot),
@@ -194,7 +207,7 @@ export async function entriesNotShown(
   if (entries.length === 0) return [];
   const { listDocRefs } = await import('./slug-rename.js');
   const [rows, refs, docsByHash, aliases] = await Promise.all([
-    createAttachmentStore().listAllInProject(projectRoot),
+    ownedRows(projectRoot),
     listDocRefs(projectRoot),
     listConduitVersionDocs(projectRoot),
     listConduitDocAliases(projectRoot),

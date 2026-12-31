@@ -830,6 +830,44 @@ const STATES: readonly State[] = [
     owners: { T1: ['file A T1', 'file A T1', 'x B T1'] },
     opens: { x: 'B', 'old name': null },
   },
+  {
+    state: 'two owners have a file of one name: the row that comes first by its id decides',
+    make: async () => {
+      const first = await putFile('T1', 'handoff.md', 'A', 'x');
+      const second = await putFile('T2', 'handoff.md', 'B', 'y');
+      for (const [from, to] of [
+        [first.attachmentId, 'b'],
+        [second.attachmentId, 'a'],
+      ] as const) {
+        run('UPDATE docs_attachments SET id = ? WHERE id = ?', to, from);
+        run('UPDATE docs_attachment_refs SET attachment_id = ? WHERE attachment_id = ?', to, from);
+      }
+    },
+    project: ['x A T1', 'y B T2'],
+    owners: { T1: ['x A T1'], T2: ['y B T2'] },
+    opens: { x: 'A', y: 'B', handoff: 'B' },
+  },
+  {
+    state: 'an earlier version from a file yielded its slug: the name of the file still opens',
+    make: async () => {
+      const { attachmentId } = await putFile('T1', 'research-van.md', 'A', 'spec-cut');
+      await change('spec-cut', 'B');
+      yieldSlug(attachmentId, 'spec-cut');
+    },
+    project: ['older:spec-cut A T1', 'spec-cut B T1'],
+    owners: { T1: ['older:spec-cut A T1', 'spec-cut B T1'] },
+    opens: { 'spec-cut': 'B', 'research-van': 'A' },
+  },
+  {
+    state: 'words that fit a document and a file entry open the document',
+    make: async () => {
+      await putFile('T1', 'x.md', 'A', 'x');
+      await mirrorOnly('__project__', 'research-text-a.md', TEXT.C);
+    },
+    project: ['file:research-text-a C __project__', 'x A T1'],
+    owners: { T1: ['x A T1'], __project__: ['file:research-text-a C __project__'] },
+    opens: { x: 'A', 'a text': 'A', 'research a': 'C', 'research-text-a': 'C' },
+  },
 ];
 
 it.each(STATES)('lists every document, and opens every name: $state', async ({

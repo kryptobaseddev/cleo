@@ -418,14 +418,8 @@ export class DocsReadModel {
       if (!merged.has(key)) merged.set(key, doc);
     }
 
-    // The file name of a row without a slug opens nothing: it can be an earlier version's.
-    const rowNames = new Set(
-      attachmentDocs.flatMap((doc) =>
-        doc.slug === null ? [`${doc.ownerId}:${doc.blobName}`] : [],
-      ),
-    );
     const entries = everyEntry
-      ? blobDocs.filter((doc) => !rowNames.has(`${doc.ownerId}:${doc.blobName}`))
+      ? await this.entriesThatOpen(attachmentDocs, blobDocs)
       : await entriesNotShown(this.projectRoot, [...merged.values()], blobDocs);
     for (const doc of entries) merged.set(`${doc.ownerId}:${doc.blobName}`, doc);
 
@@ -453,6 +447,24 @@ export class DocsReadModel {
     // Sort by createdAt descending
     results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return limit === undefined ? results : results.slice(0, limit);
+  }
+
+  /**
+   * The file entries whose name can open. The file name of a row without a slug opens nothing:
+   * it can be an earlier version's. A row that yielded its slug hides no name (T16544).
+   */
+  private async entriesThatOpen(
+    attachmentDocs: readonly ResolvedDoc[],
+    entries: readonly ResolvedDoc[],
+  ): Promise<ResolvedDoc[]> {
+    const rows = await createAttachmentStore().listAllInProject(this.projectRoot);
+    const unnamed = new Set(rows.flatMap((row) => (row.slug === null ? [row.metadata.id] : [])));
+    const rowNames = new Set(
+      attachmentDocs.flatMap((doc) =>
+        doc.slug === null && unnamed.has(doc.id) ? [`${doc.ownerId}:${doc.blobName}`] : [],
+      ),
+    );
+    return entries.filter((doc) => !rowNames.has(`${doc.ownerId}:${doc.blobName}`));
   }
 
   // -----------------------------------------------------------------------
@@ -540,29 +552,17 @@ export class DocsReadModel {
     const listed = (await this.projectDocs(undefined, true)).filter(
       (d): d is ResolvedDoc & { slug: string } => d.slug !== null,
     );
-    const exact = listed.find((d) => d.slug === ref);
-    if (exact) return { ok: true, doc: exact };
-
-    const lower = ref.toLowerCase();
-    const folded = [
-      ...new Set(listed.filter((d) => d.slug.toLowerCase() === lower).map((d) => d.slug)),
-    ];
-    if (folded.length === 1) {
-      const slug = folded[0] as string;
-      const doc = (await this.resolveBySlug(slug)) ?? listed.find((d) => d.slug === slug);
-      if (doc) {
-        return { ok: true, doc, note: `resolved '${ref}' to slug '${slug}' (case-insensitive)` };
-      }
+    // Entries of an owner that only the blob store names count when nothing else fits (T16544).
+    const owners = await this.recordedOwners();
+    const recorded = listed.filter((d) => d.source !== 'manifest-db' || owners.has(d.ownerId));
+    let found = await this.findNamed(ref, recorded);
+    if (found.doc === undefined && found.fits.length === 0 && recorded.length < listed.length) {
+      found = await this.findNamed(ref, listed);
     }
+    const { doc, note, fits } = found;
+    if (doc !== undefined) return { ok: true, doc, ...(note !== undefined ? { note } : {}) };
 
     const isFilePath = isFilePathRef(ref);
-    // Only words, never a mistyped slug: `adr-12` must not open `adr-123`.
-    const fits = !isFilePath && /\S\s+\S/.test(ref) ? await this.docsNamed(ref, listed) : [];
-    const [only] = fits;
-    if (only !== undefined && fits.length === 1) {
-      const doc = (await this.resolveBySlug(only)) ?? listed.find((d) => d.slug === only);
-      if (doc) return { ok: true, doc, note: `resolved '${ref}' to slug '${only}' (its name)` };
-    }
     if (fits.length > 1)
       return { ok: false, candidates: fits.slice(0, MAX_DOC_REF_CANDIDATES), isFilePath };
     return {
@@ -575,10 +575,41 @@ export class DocsReadModel {
     };
   }
 
+  /** The doc a name opens among these: its slug, in another case, or the words of its name. */
+  private async findNamed(
+    ref: string,
+    listed: ReadonlyArray<ResolvedDoc & { slug: string }>,
+  ): Promise<{ doc?: ResolvedDoc; note?: string; fits: string[] }> {
+    const exact = listed.find((d) => d.slug === ref);
+    if (exact) return { doc: exact, fits: [] };
+
+    const lower = ref.toLowerCase();
+    const folded = [
+      ...new Set(listed.filter((d) => d.slug.toLowerCase() === lower).map((d) => d.slug)),
+    ];
+    if (folded.length === 1) {
+      const slug = folded[0] as string;
+      const doc = (await this.resolveBySlug(slug)) ?? listed.find((d) => d.slug === slug);
+      const note = `resolved '${ref}' to slug '${slug}' (case-insensitive)`;
+      if (doc) return { doc, note, fits: [] };
+    }
+
+    // Only words, never a mistyped slug: `adr-12` must not open `adr-123`.
+    const words = !isFilePathRef(ref) && /\S\s+\S/.test(ref);
+    const fits = words ? await this.docsNamed(ref, listed) : [];
+    const [only] = fits;
+    if (only !== undefined && fits.length === 1) {
+      const doc = (await this.resolveBySlug(only)) ?? listed.find((d) => d.slug === only);
+      if (doc) return { doc, note: `resolved '${ref}' to slug '${only}' (its name)`, fits };
+    }
+    return { fits };
+  }
+
   /**
    * The current docs whose name holds every word (T16616): the one whose slug
    * or title is exactly these words, else those with all of them in the slug
-   * or in the title.
+   * or in the title. Where docs of the registry fit as well as file entries,
+   * the entries do not count (T16544).
    */
   private async docsNamed(
     words: string,
@@ -593,8 +624,13 @@ export class DocsReadModel {
     };
     const live = new Map(listed.flatMap((d) => (isOlderDoc(d) ? [] : [[d.slug, d] as const])));
     const slugs = [...live.keys()];
+    const registry = new Set(listed.flatMap((d) => (d.source === 'manifest-db' ? [] : [d.slug])));
+    const best = (fits: string[]): string[] => {
+      const docs = fits.filter((slug) => registry.has(slug));
+      return docs.length > 0 ? docs : fits;
+    };
     const exact = slugs.filter((slug) => foldDocName(slug) === wanted);
-    if (exact.length > 0) return exact;
+    if (exact.length > 0) return best(exact);
     const { searchDocsFts } = await import('./docs-fts.js');
     const titles = new Map<string, string>();
     for (const slug of (await searchDocsFts(this.projectRoot, words, TITLE_PROBE)) ?? []) {
@@ -602,9 +638,9 @@ export class DocsReadModel {
       if (doc) titles.set(slug, await this.titleOf(doc));
     }
     const titled = [...titles].filter(([, title]) => foldDocName(title) === wanted);
-    if (titled.length > 0) return titled.map(([slug]) => slug);
+    if (titled.length > 0) return best(titled.map(([slug]) => slug));
     const byTitle = [...titles].flatMap(([slug, title]) => (holds(title) ? [slug] : []));
-    return [...new Set([...slugs.filter(holds), ...byTitle])];
+    return best([...new Set([...slugs.filter(holds), ...byTitle])]);
   }
 
   /**
@@ -813,11 +849,18 @@ export class DocsReadModel {
    * there (T16544).
    */
   private async manifestOwners(): Promise<Set<string>> {
+    return new Set([
+      ...(await this.recordedOwners()),
+      ...(await blobOwners(this.projectRoot).catch(() => [])),
+    ]);
+  }
+
+  /** The owners the registry and the publications ledger name. */
+  private async recordedOwners(): Promise<Set<string>> {
     const rows = await createAttachmentStore().listAllInProject(this.projectRoot);
     return new Set([
       ...rows.map((row) => row.ownerId),
       ...(await this.loadPublications()).map((pub) => pub.ownerId),
-      ...(await blobOwners(this.projectRoot).catch(() => [])),
     ]);
   }
 
