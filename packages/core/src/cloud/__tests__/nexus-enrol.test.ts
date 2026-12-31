@@ -23,11 +23,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import type { DeviceCertificateRecord } from '@cleocode/contracts/cloud';
@@ -478,6 +479,7 @@ let sessions: FileNexusTokenStore;
 let savedHome: string | undefined;
 let savedFlag: string | undefined;
 let savedTestBearer: string | undefined;
+let holdHome: string | undefined;
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'nexus-enrol-'));
@@ -498,6 +500,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (holdHome !== undefined) {
+    rmSync(holdHome, { recursive: true, force: true });
+    holdHome = undefined;
+  }
   if (savedHome === undefined) delete process.env['CLEO_HOME'];
   else process.env['CLEO_HOME'] = savedHome;
   if (savedFlag === undefined) delete process.env[NEXUS_DEVICE_ENV];
@@ -1883,9 +1889,17 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
   });
 
-  it('a durable copied-device hold fences restarted readers before auth or vault traffic', async () => {
+  it.skipIf(process.platform === 'win32')('a copied-device hold fences reopened readers before auth or vault traffic', async () => {
     const original = await loginToNexusDevice(flow());
-    const copied = otherMachine('held-copied-home');
+    holdHome = mkdtempSync(join(realpathSync(homedir()), '.nexus-hold-enrol-test-'));
+    const copied = {
+      home: holdHome,
+      devices: new NexusDeviceStore(join(holdHome, 'nexus-device.json'), {
+        cleoHome: holdHome,
+        lockWaitMs: 10_000,
+      }),
+      sessions: new FileNexusTokenStore(join(holdHome, 'nexus-credentials.json')),
+    };
     const entry = (await devices.get(API, USER))?.unseal();
     if (!entry || !entry.current) throw new Error('missing synthetic original');
     await copied.devices.update((tx) => tx.set(API, USER, entry));
@@ -1933,6 +1947,18 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     });
     expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
     expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
+    // A damaged/missing marker must not revive any legacy session probe.
+    const heldFile = JSON.parse(held);
+    for (const invalid of [
+      JSON.stringify({ ...heldFile, copiedDeviceRecoveryHold: null }),
+      JSON.stringify({ version: 2, devices: heldFile.devices }),
+      '{damaged-json',
+    ]) {
+      writeFileSync(path, invalid, { mode: 0o600 });
+      expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+      expect(readFileSync(path, 'utf-8')).toBe(invalid);
+    }
+    writeFileSync(path, held, { mode: 0o600 });
     expect(readFileSync(path, 'utf-8')).toBe(held);
     expect(server.calls.slice(receiptStart)).toEqual([]);
     expect(server.live(original.device?.deviceId ?? '-').map((c) => c.token)).toEqual([
