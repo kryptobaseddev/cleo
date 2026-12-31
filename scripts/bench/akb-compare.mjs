@@ -20,8 +20,14 @@
  * as a regression. What one side withholds on purpose, by the quality floor of CLEO's project
  * search or by the export plan, counts as found for neither side. It is named with its reason
  * and counted beside, also where it takes one of the other side's ten places. A memory that
- * the plan lacks or closes without a reason we know is a fault, and the report is not ok. The questions of --held-back are for
- * a last check: change neither side, nor these lists, after seeing their answers.
+ * the plan lacks or closes without a reason we know is a fault, and the report is not ok.
+ *
+ * Change neither the questions nor what they mean after seeing answers. A second list was held
+ * back for one last check. It was asked on 2026-12-29 for AKB 0.16.0 (T16469), so its answers are
+ * known and it can judge nothing any more. No path of this script asks it, and --held-back is refused.
+ *
+ * CLEO is asked with the readers below `cleo memory find`, on one snapshot. They do not try a
+ * misspelt question again with the nearest stored word, as the command does (T16467).
  *
  * No ranking fails the script: there is no threshold. It fails when the comparison is
  * not ok, which is about wrong answers and not about order. Times stand apart, as they
@@ -29,7 +35,7 @@
  *
  * It only runs when called: CI does not. After five minutes it stops and fails.
  *
- * Usage (after `pnpm run build`): node scripts/bench/akb-compare.mjs [memories] [--held-back]
+ * Usage (after `pnpm run build`): node scripts/bench/akb-compare.mjs [memories]
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -96,7 +102,7 @@ const ASKED = [
   ['tok', ['token', 'tokenizer']],
   ['seg', 'segment'],
 ];
-/** Of the same sorts, asked only with --held-back, and only for relevance. */
+/** Of the same sorts, and used up (T16469). Kept as a record: never ask or print them again. */
 const HELD_BACK = [
   ['cache', 'cache'],
   ['parser', 'parser'],
@@ -114,11 +120,17 @@ const HELD_BACK = [
   ['bra', 'branch'],
 ];
 export const QUESTIONS = ASKED.map(([query]) => query);
+assert(
+  !HELD_BACK.some(([query]) => QUESTIONS.includes(query)),
+  'a used up question is asked (T16469)',
+);
 /** The change that hides a replaced observation without an end date (T14732, #3860). */
 const END_DATE_FIX = '47f433e41596f699e6e7662692191c5f3ab1032b';
 /**
  * Questions of the known set on which the sides differed most, named in every report beside what
  * 2cb8318af9 gave with AKB 0.14.0: how many of ten answers CLEO had, AKB had, and both shared.
+ * "tok" and "seg" are beginnings of words, which AKB completes since 0.16.0. So both sides should
+ * answer them now. That is no condition: where AKB has fewer relevant ones, it is a regression.
  */
 const PROBES = {
   queues: { project: [10, 10, 3], global: [10, 10, 0] },
@@ -406,7 +418,7 @@ export async function beginsInVain(terms, said, found) {
 }
 
 /** Look for the causes of every difference that a comparison reports. */
-async function explain(scope, storePath, file, found, sets, made) {
+async function explain(scope, storePath, file, found, asked, made) {
   const { openCleoDbSnapshot } = await load('store/open-cleo-db');
   const { exportMemoryTables } = await load('memory/pilot/export');
   const { graphName, planAkbEntries } = await load('memory/pilot/akb-plan');
@@ -514,7 +526,7 @@ async function explain(scope, storePath, file, found, sets, made) {
         const alone = await searchAkb(term);
         causes.push(
           alone.some((hit) => hit.name === name)
-            ? 'AKB takes another form or spelling for an asked word, and CLEO does not'
+            ? 'AKB takes another form or spelling for an asked word, and this reader of CLEO does not'
             : 'an asked word is not in it, and CLEO wants every word',
         );
       }
@@ -682,34 +694,31 @@ async function explain(scope, storePath, file, found, sets, made) {
       ),
       audiences: new Map([...entries].map(([name, { audience }]) => [name, audience])),
     });
-    const relevance = {};
-    for (const [set, asked] of Object.entries(sets)) {
-      relevance[set] = [];
-      for (const { query, full, part, sourced } of asked) {
-        const relevant = { full: new Set(full), part: new Set(part) };
-        const lists = [await searchCleo(query, FIRST), await searchAkb(query)].map((hits) =>
-          hits.slice(0, FIRST).map(({ name }) => name),
-        );
-        const only = lists.map((names, side) =>
-          names.filter(
-            (name) =>
-              relevant.full.has(name) && !withheld.has(name) && !lists[1 - side].includes(name),
-          ),
-        );
-        relevance[set].push({
-          query,
-          all: full.length,
-          withheld: full
-            .filter((name) => withheld.has(name))
-            .map((name) => [name, withheld.get(name)]),
-          sides: lists.map((names) => ({ names, score: scoreOf(names, relevant, withheld) })),
-          only,
-          bySource: sourced.filter((name) => lists.flat().includes(name)),
-          lost: [...new Set(lists.flat())]
-            .filter((name) => withheld.has(name))
-            .map((name) => [name, withheld.get(name)]),
-        });
-      }
+    const relevance = [];
+    for (const { query, full, part, sourced } of asked) {
+      const relevant = { full: new Set(full), part: new Set(part) };
+      const lists = [await searchCleo(query, FIRST), await searchAkb(query)].map((hits) =>
+        hits.slice(0, FIRST).map(({ name }) => name),
+      );
+      const only = lists.map((names, side) =>
+        names.filter(
+          (name) =>
+            relevant.full.has(name) && !withheld.has(name) && !lists[1 - side].includes(name),
+        ),
+      );
+      relevance.push({
+        query,
+        all: full.length,
+        withheld: full
+          .filter((name) => withheld.has(name))
+          .map((name) => [name, withheld.get(name)]),
+        sides: lists.map((names) => ({ names, score: scoreOf(names, relevant, withheld) })),
+        only,
+        bySource: sourced.filter((name) => lists.flat().includes(name)),
+        lost: [...new Set(lists.flat())]
+          .filter((name) => withheld.has(name))
+          .map((name) => [name, withheld.get(name)]),
+      });
     }
     return { questions, tallies, relevance, faults };
   } finally {
@@ -774,7 +783,7 @@ export function countersOf(index, searches) {
 }
 
 /** One scope, from an empty store to its explained comparison. */
-async function compareScope(name, storePath, count, heldBack) {
+async function compareScope(name, storePath, count) {
   const scope = SCOPES[name];
   mkdirSync(dirname(storePath));
   await makeEmpty(scope, storePath);
@@ -785,14 +794,12 @@ async function compareScope(name, storePath, count, heldBack) {
   // Before either side is asked. CLEO's global search reads two of the four tables.
   const listed =
     name === 'global' ? made.filter((one) => /^(decision|observation):/.test(one.name)) : made;
-  const relevantIn = (asked) =>
-    asked.map(([query, ...subjects]) => {
-      const { full, part } = relevantTo(listed, subjects);
-      const withSource = listed.map((one) => ({ ...one, words: [...one.words, ...one.source] }));
-      const sourced = [...relevantTo(withSource, subjects).full].filter((name) => !full.has(name));
-      return { query, full: [...full], part: [...part], sourced };
-    });
-  const sets = { asked: relevantIn(ASKED), ...(heldBack ? { held: relevantIn(HELD_BACK) } : {}) };
+  const withSource = listed.map((one) => ({ ...one, words: [...one.words, ...one.source] }));
+  const asked = ASKED.map(([query, ...subjects]) => {
+    const { full, part } = relevantTo(listed, subjects);
+    const sourced = [...relevantTo(withSource, subjects).full].filter((name) => !full.has(name));
+    return { query, full: [...full], part: [...part], sourced };
+  });
   const file = join(process.env.CLEO_HOME, 'akb-pilot', `${name}.akb`);
   await exportMemoryToAkb({ backend: 'akb', storePath, scope, file, device: randomUUID() });
   const questions = {
@@ -824,7 +831,7 @@ async function compareScope(name, storePath, count, heldBack) {
     );
   }
   const { ok, index, find } = found;
-  const { faults, ...explained } = await explain(scope, storePath, file, found, sets, made);
+  const { faults, ...explained } = await explain(scope, storePath, file, found, asked, made);
   return {
     ok: ok && faults.length === 0,
     reasons: [...reasonsOf(found), ...faults],
@@ -965,7 +972,7 @@ Fewer in the first ten of AKB only because of entries withheld on purpose, with 
 
 The reverse, fewer in the first ten of CLEO only because of them: ${onPurpose[0].length} of ${rows.length}.${list(onPurpose[0])}
 
-Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}.
+Found nothing at all: CLEO ${silent[0].join(', ') || 'never'}; AKB ${silent[1].join(', ') || 'never'}. For CLEO this is its reader alone: \`cleo memory find\` asks once more with the nearest stored word when a question finds nothing (T16467), so "ledgr" is no loss of the command. "checkpont flush" still is: the command then shows partial matches for "flush" and tries no other spelling.
 
 Withheld on purpose by one side, so found by neither and no regression. Relevant ones, by reason:${list(byReason(rows.map((one) => one.withheld)))}
 
@@ -1036,12 +1043,14 @@ Answers in the first ten, on 2cb8318af9 with AKB 0.14.0 and now.
 | --- | --- | --- | --- |`);
   for (const [query, before] of Object.entries(PROBES)) {
     const now = questions.find((one) => one.query === query);
-    const { sides } = relevance.asked.find((one) => one.query === query);
+    const { sides } = relevance.find((one) => one.query === query);
     const relevant = sides.map(({ score }) => score.relevant).join(', ');
     console.log(
       `| ${query} | ${before[name].join(', ')} | ${now.cleo}, ${now.akb}, ${now.both.length} | ${relevant} |`,
     );
   }
+  console.log(`
+"tok" and "seg" begin a word. AKB completes a beginning since 0.16.0, from three letters on and when nothing else matches, so both sides should answer them. No question here has two letters or a beginning that ends in s: AKB still finds nothing for those, and CLEO does.`);
 }
 
 function print(name, found, cold, compared) {
@@ -1074,14 +1083,12 @@ Hits that a reader may not see: ${found.disclosed}. Hits that do not apply now: 
   }
   console.log(`
 Saved index: ${index.saved ? 'there' : 'MISSING'}. Searches by how it served: ${index.counters}. Other answers than without it: ${index.differing.length}, same answers with other scores: ${index.rescored.length}.`);
-  printRelevance(`Relevance, ${name} store`, relevance.asked);
+  printRelevance(`Relevance, ${name} store`, relevance);
   printProbes(name, found);
-  if (relevance.held)
-    printRelevance(`Relevance, ${name} store, questions held back`, relevance.held);
   printTimes(found, cold);
 }
 
-function main(count, heldBack) {
+function main(count) {
   assert(Number.isInteger(count) && count >= 100, 'give a whole number of memories, at least 100');
   const started = performance.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-akb-compare-')));
@@ -1124,7 +1131,7 @@ function main(count, heldBack) {
 ${compared}
 Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthetic memories in each store, the first ${FIRST} answers of each side. A difference with several causes counts for each.`);
     for (const name of Object.keys(SCOPES)) {
-      const found = run('scope', name, count, heldBack ? 'held-back' : '');
+      const found = run('scope', name, count);
       const cold = Object.fromEntries(SIDES.map((side) => [side, []]));
       for (let i = 0; i < ROUNDS; i++) {
         for (const side of SIDES) {
@@ -1142,19 +1149,21 @@ Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthet
 if (isMain(import.meta.url)) {
   const [first, ...rest] = process.argv.slice(2);
   if (first === 'scope') {
-    const [name, storePath, count, heldBack] = rest;
-    writeSync(
-      3,
-      JSON.stringify(await compareScope(name, storePath, Number(count), heldBack !== '')),
-    );
+    const [name, storePath, count] = rest;
+    writeSync(3, JSON.stringify(await compareScope(name, storePath, Number(count))));
   } else if (first === 'rules') {
     writeSync(3, JSON.stringify(await hidesReplaced()));
   } else if (first === 'open') {
     writeSync(3, JSON.stringify(await openCold(...rest)));
   } else {
-    const given = process.argv.slice(2);
-    const [count = MEMORIES, ...more] = given.filter((one) => one !== '--held-back');
+    const [count = MEMORIES, ...more] = process.argv.slice(2);
+    if ([count, ...more].includes('--held-back')) {
+      console.error(
+        'Refused: the held-back questions were used up by T16469 and are never asked again.',
+      );
+      process.exit(2);
+    }
     assert.equal(more.length, 0, `not understood: ${more.join(' ')}`);
-    main(Number(count), given.includes('--held-back'));
+    main(Number(count));
   }
 }

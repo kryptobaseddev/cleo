@@ -5,6 +5,9 @@
  * @task T16466
  * @task T16469
  */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   beginsInVain,
@@ -19,6 +22,27 @@ import {
 
 const all = QUESTIONS.length;
 const good = { used: all, bypassed: 0, rejected: 0, missing: 0 };
+
+describe('the questions', () => {
+  it('are the fourteen open ones, as they were frozen', () => {
+    expect(QUESTIONS).toHaveLength(14);
+    const digest = createHash('sha256').update(JSON.stringify(QUESTIONS)).digest('hex');
+    expect(digest).toBe('2664f187e75a77a4a5e67c192e86f53e3f0073b9b922047d17b28014e91a1e01');
+  });
+
+  it.each([
+    [['--held-back']],
+    [['400', '--held-back']],
+    [['--held-back', '400']],
+  ])('never include the used up ones: %j is refused before anything runs', (args) => {
+    const script = fileURLToPath(new URL('../bench/akb-compare.mjs', import.meta.url));
+    const run = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+    expect([run.status, run.stdout]).toEqual([2, '']);
+    expect(run.stderr.trim()).toBe(
+      'Refused: the held-back questions were used up by T16469 and are never asked again.',
+    );
+  });
+});
 
 describe('countersOf', () => {
   it('prints all four counters, zero included, and ignores other fields', () => {
