@@ -49,6 +49,7 @@ import { type BlobListEntry, blobList, blobRead, blobReadBySha } from '../store/
 import type { NodeSQLiteDatabase } from '../store/sqlite.js';
 import { canonicalizePath } from '../tools/fs.js';
 import { readDocsPublications, upsertDocsPublication } from './publications-store.js';
+import type { DocRef } from './slug-rename.js';
 
 // ─── Error helpers ────────────────────────────────────────────────────────────
 
@@ -1507,6 +1508,8 @@ interface OwnerDocument {
   readonly row?: { readonly id: string; readonly sha256: string };
   /** The names its files were stored under. */
   readonly fileNames: Set<string>;
+  /** The names the blob consolidation gives an entry: the row's id or the slug, with `.md`. */
+  readonly storeNames: Set<string>;
   /** Its entries in the owner's blob manifest. */
   readonly blobs: BlobListEntry[];
   /** Its newest manifest entry, when no row or version records that text (`docs sync`). */
@@ -1538,6 +1541,7 @@ async function listOwnerDocuments(
     name: blob.name,
     slug: null,
     fileNames: new Set([blob.name]),
+    storeNames: new Set(),
     blobs: [blob],
     synced: blob,
     removed,
@@ -1594,6 +1598,7 @@ async function listOwnerDocuments(
         slug: live,
         row: { id, sha256 },
         fileNames: new Set(),
+        storeNames: new Set(),
         blobs: [],
         removed: false,
       };
@@ -1601,8 +1606,7 @@ async function listOwnerDocuments(
       if (live !== null) bySlug.set(live, document);
     }
     if (slug !== null) bySlug.set(slug, document);
-    // The blob consolidation names an entry after the row or the slug.
-    for (const name of [id, slug, live]) if (name) document.fileNames.add(`${name}.md`);
+    for (const name of [id, slug, live]) if (name) document.storeNames.add(`${name}.md`);
     if (attachment.kind === 'local-file')
       document.fileNames.add(attachment.path.split(/[\\/]/).pop() ?? attachment.path);
     bySha.set(sha256, document);
@@ -1612,10 +1616,11 @@ async function listOwnerDocuments(
   const { listDocSlugs, resolveDocRef } = await import('./slug-rename.js');
   /** Whether an entry with one of the document's texts has a name the store gave the document. */
   const isNamed = async (
-    { slug, fileNames }: OwnerDocument,
+    { slug, fileNames, storeNames }: OwnerDocument,
     { name, sha256 }: BlobListEntry,
   ): Promise<boolean> =>
     fileNames.has(name) ||
+    storeNames.has(name) ||
     name === sha256.slice(0, 12) ||
     (slug !== null &&
       (await listDocSlugs(root, slug)).some((s) => name === s || name === `${s}.md`));
@@ -1636,7 +1641,7 @@ async function listOwnerDocuments(
       (await store.getMetadata(blob.sha256, root)) === null;
     if (!document && !removed) {
       // `docs sync` stores a new version under the file name, without a row.
-      const sameFile = documents.filter((d) => d.row !== undefined && d.fileNames.has(blob.name));
+      const sameFile = documentsNamed(documents, blob.name).filter((d) => d.row !== undefined);
       if (sameFile.length === 1) document = sameFile[0];
     }
     for (const holder of holders)
@@ -1650,10 +1655,7 @@ async function listOwnerDocuments(
   }
 
   const label = (d: OwnerDocument): string =>
-    d.slug ??
-    d.blobs[0]?.name ??
-    [...d.fileNames].find((name) => name !== `${d.name}.md`) ??
-    d.name;
+    d.slug ?? d.blobs[0]?.name ?? [...d.fileNames][0] ?? d.name;
   const labels = documents.map(label);
   documents.forEach((document, index) => {
     const { slug, row } = document;
@@ -1673,6 +1675,12 @@ async function listOwnerDocuments(
     if (!recorded) document.synced = newest;
   });
   return documents;
+}
+
+/** The documents with a file of this name; a name the store made counts when no file has it. */
+function documentsNamed(documents: readonly OwnerDocument[], name: string): OwnerDocument[] {
+  const files = documents.filter((d) => d.fileNames.has(name));
+  return files.length > 0 ? files : documents.filter((d) => d.storeNames.has(name));
 }
 
 /** Refuse to choose between several documents of an owner, naming each (T16569). */
@@ -1798,6 +1806,8 @@ export async function publishDocs(opts: {
     ? blobs.find((b) => b.sha256 === reference)
     : undefined;
   let canonicalBytes: Uint8Array | undefined;
+  // The document the reference is a slug of, which is what `docs fetch` opens by it.
+  let fetched: DocRef | null = null;
   // The command for the text `docs fetch` shows, when another one is published.
   let fetchedText: string | undefined;
   if (!target) {
@@ -1805,16 +1815,15 @@ export async function publishDocs(opts: {
     const registry = await hasDocRegistry(root);
     let matches = documents;
     if (reference) {
-      const { resolveDocSlug } = await import('./slug-rename.js');
+      const { resolveDocRef } = await import('./slug-rename.js');
       // T14288: a slug may be an old alias; one of another owner's docs names no file here.
-      const live = registry ? await resolveDocSlug(root, reference) : null;
+      fetched = registry ? await resolveDocRef(root, reference, { quiet: true }) : null;
+      const live = fetched?.slug ?? null;
       // A name a refusal printed is one document's own, so it comes first.
       const exact =
         documents.find((d) => d.name === reference) ??
         documents.find((d) => live !== null && d.slug === live);
-      matches = exact
-        ? [exact]
-        : documents.filter((d) => live === null && d.fileNames.has(reference));
+      matches = exact ? [exact] : live === null ? documentsNamed(documents, reference) : [];
     }
     if (matches.length > 1) refuseAmbiguous(opts, matches);
     const document = matches[0];
@@ -1859,16 +1868,19 @@ export async function publishDocs(opts: {
           ref && ref.ownRow.sha256 === ref.sha256
             ? publishCommandFor(opts, ref.ownRow.id)
             : `cleo docs fetch ${shellQuote(document.slug)}`;
-      } else if (ref) head = { id: ref.ownRow.id, sha256: ref.sha256 };
+      } else head = ref ? { id: ref.ownRow.id, sha256: ref.sha256 } : document.row;
     } else if (document?.synced) {
       target = document.synced;
       if (document.row) fetchedText = publishCommandFor(opts, document.row.id);
     } else if (document) {
       head = document.row;
     } else if (reference && registry) {
-      const metadata = await store.getMetadata(reference, root);
+      // Documents with one text share its row, which has the slug of the last one only. The
+      // others are still this owner's while it has their text (T16544).
+      const metadata = await store.getMetadata(fetched?.sha256 ?? reference, root);
       const owners = metadata ? await store.listRefs(metadata.id, root) : [];
       if (metadata && owners.some((ref) => ref.ownerId === opts.ownerId)) head = metadata;
+      else target = blobs.find((b) => b.sha256 === (fetched ?? metadata)?.sha256);
     }
     if (head) {
       const { id, sha256 } = head;

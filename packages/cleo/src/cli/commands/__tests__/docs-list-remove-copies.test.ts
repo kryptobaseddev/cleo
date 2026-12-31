@@ -925,3 +925,34 @@ it('T16569: an earlier slug that another document uses now publishes that docume
     expect(readFileSync(join(env.tempDir, `${name}.md`), 'utf8')).toBe(text);
   }
 });
+
+it.each(STATES)('T16569: publishes by name the text that name opens: $state', async ({
+  make,
+  owners,
+  opens,
+}) => {
+  await make();
+  for (const [owner, rows] of Object.entries(owners)) {
+    const names = rows.map((row) => row.split(' ')[0] ?? '').filter((name) => name in opens);
+    for (const name of names) {
+      const to = `${owner}-${name}.md`;
+      await docs('publish', name, '--for', owner, '--to', to);
+      expect(readFileSync(join(env.tempDir, to), 'utf8'), to).toBe(TEXT[opens[name] as Text]);
+    }
+  }
+});
+
+it('T16569: documents with one text share a row, and each name publishes its own document', async () => {
+  await put('T1', 'x', 'A');
+  await put('T1', 'y', 'A');
+  await change('y', 'B');
+  await put('T2', 'z', 'A');
+  for (const [name, text] of [
+    ['x', 'A'],
+    ['y', 'B'],
+    ['z', 'A'],
+  ] as const) {
+    await docs('publish', name, '--for', 'T1', '--to', `${name}.md`);
+    expect(readFileSync(join(env.tempDir, `${name}.md`), 'utf8'), name).toBe(TEXT[text]);
+  }
+});
