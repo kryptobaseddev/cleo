@@ -18,7 +18,9 @@ advised to stop every process.
 - When the swap fails, the live WAL goes back to its place. An error after the
   swap says that the store was already replaced and where the old one is kept.
 - After a kill inside the swap, the next open or restore puts the live WAL back
-  when the store was not replaced yet, and names the file.
+  when the store was not replaced yet, and names the file. The recorded hashes of
+  both decide. A WAL that fits neither store stays where it is, and the open is
+  refused with what to do; the advice to remove a marker names such a WAL too.
 - A restore marker that a full disk leaves empty is removed, and one that a kill
   leaves empty is ignored after 10 seconds. It used to refuse every later open of
   the store.

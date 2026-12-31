@@ -537,6 +537,49 @@ describe('review hardening (#2253)', () => {
   });
 });
 
+describe('a sound docs database with sidecars that a harmless command left (T16488)', () => {
+  /** Open both databases as another program does, and end without a write. */
+  const readOnly = (): void => {
+    for (const rel of ['blobs/manifest.db', 'attachments/index.db']) dbValues(rel);
+  };
+  /** The files as a writer leaves them that is killed before its WAL is folded in. */
+  const killedWriter = (): void => {
+    for (const rel of ['blobs/manifest.db', 'attachments/index.db']) {
+      const file = join(cleoDir, rel);
+      const db = new DatabaseSync(file);
+      db.exec("PRAGMA wal_autocheckpoint = 0; INSERT INTO t (v) VALUES ('in the WAL')");
+      const parts = ['', '-wal', '-shm'].map((s) => [file + s, readFileSync(file + s)] as const);
+      db.close();
+      for (const [part, bytes] of parts) writeFileSync(part, bytes);
+    }
+  };
+
+  it.each([
+    ['nothing but the backup itself', () => {}],
+    ['a read-only open', readOnly],
+    ['a killed writer', killedWriter],
+  ])('%s: restore, undo and restore are whole', async (_name, leave) => {
+    seedDocs('# in the backup\n');
+    const id = await backupAt(1);
+    leave();
+    const whole = (result: Awaited<ReturnType<typeof restoreId>>): string => {
+      expect(result).toMatchObject({ restored: true, docsBytes: { complete: true, failed: [] } });
+      expect(result.partial).toBeUndefined();
+      expect(result.damaged).toBeUndefined();
+      return String(result.undo).split(' ').pop() as string;
+    };
+    const undo = whole(await restoreId(id));
+    expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n']);
+    whole(await restoreId(undo));
+    expect(dbValues('attachments/index.db')).toEqual([
+      'index:# in the backup\n',
+      ...(leave === killedWriter ? ['in the WAL'] : []),
+    ]);
+    whole(await restoreId(id));
+    expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n']);
+  });
+});
+
 describe('a damaged live docs database (T16488)', () => {
   let index: string;
   let id: string;

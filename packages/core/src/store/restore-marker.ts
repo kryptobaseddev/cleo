@@ -177,66 +177,100 @@ function isOwn(marker: RestoreMarker): boolean {
   );
 }
 
-/** The live sidecars that a restore moved aside for its swap and did not deal with. */
+/**
+ * The live `-wal` or `-journal` that a restore moved aside for its swap and did not
+ * deal with. A `-shm` or an empty file holds nothing.
+ */
 function strandedSidecars(dbPath: string, marker: FoundMarker): string[] {
   if (marker === null || (typeof marker === 'object' && isOwn(marker))) return [];
   const prefix = `${basename(dbPath)}.restore-`;
   return readdirSync(dirname(dbPath))
-    .filter((name) => name.startsWith(prefix) && /\.live-(?:wal|shm|journal)$/.test(name))
-    .map((name) => join(dirname(dbPath), name));
+    .filter((name) => name.startsWith(prefix) && /\.live-(?:wal|journal)$/.test(name))
+    .map((name) => join(dirname(dbPath), name))
+    .filter((file) => (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 0);
+}
+
+/** The place beside `dbPath` that a stranded sidecar was moved from. */
+function homeOf(dbPath: string, file: string): string {
+  return dbPath + file.slice(file.lastIndexOf('-'));
 }
 
 /**
- * Deal with the live sidecars of a restore that was killed inside its swap. Its
- * intent recorded the hash of the live file: while `dbPath` still has it, the
- * swap did not happen and the `-wal` holds commits of this store, so it goes
- * back. Otherwise it belongs to the replaced store and never goes back; it is
- * renamed, so that no later open asks again. Each step is one rename, so a kill
- * here leaves the rest to the next open.
+ * Whose a stranded sidecar is, proven by the hashes in the restore's intent: `here`
+ * when it and `dbPath` are the pair the restore found, `replaced` when `dbPath` is
+ * the store that the restore placed. Anything else is `unknown`: an old or foreign
+ * WAL makes a sound store malformed. The recorded path does not count, because a
+ * project can be moved, copied or opened through a link.
+ */
+function ownerOf(dbPath: string, file: string): 'here' | 'replaced' | 'unknown' {
+  const intent = readStoreRestoreIntentMarker(dbPath, true);
+  if (!intent?.previousWalSha256 || !existsSync(dbPath)) return 'unknown';
+  if (!file.endsWith('-wal') || repairFileHash(file) !== intent.previousWalSha256) return 'unknown';
+  const main = repairFileHash(dbPath);
+  if (main !== intent.previousMainSha256)
+    return main === intent.mainSha256 ? 'replaced' : 'unknown';
+  // Content at its place is newer: some program wrote to the store in between.
+  return statSync(homeOf(dbPath, file), { throwIfNoEntry: false })?.size ? 'unknown' : 'here';
+}
+
+/**
+ * Deal with the live WAL of a restore that was killed inside its swap: put it back
+ * when it belongs to `dbPath`, or rename it when the store was replaced, so that no
+ * later open asks again. Each step is one rename, so a kill here leaves the rest
+ * to the next open.
  *
- * @throws {CleoError} `E_STORE_RESTORING` naming the file, when it belongs back but
- *   the restorer is not proven dead or the move fails: an open would lose its commits.
+ * @throws {CleoError} `E_STORE_RESTORING` naming the file, which stays where it is,
+ *   when it is not known whose it is, the restorer is not proven dead, or the move
+ *   fails: an open could lose its commits.
  */
 function putBackStranded(dbPath: string, marker: FoundMarker): void {
-  const stranded = strandedSidecars(dbPath, marker);
-  if (stranded.length === 0) return;
-  const before = readStoreRestoreIntentMarker(dbPath)?.previousMainSha256;
-  const unswapped = before !== undefined && existsSync(dbPath) && repairFileHash(dbPath) === before;
   const dead =
     typeof marker !== 'object' ||
     marker === null ||
     (onThisMachine(marker) && (marker.pid === process.pid || !isPidAlive(marker.pid)));
-  for (const file of stranded) {
-    const home = dbPath + file.slice(file.lastIndexOf('-'));
-    // A file at its place is newer: some program opened the store in between.
-    const back = unswapped && !existsSync(home);
-    const to = back ? home : file.replace(/\.live-(?=[a-z]+$)/, '.replaced-');
+  for (const file of strandedSidecars(dbPath, marker)) {
+    const home = homeOf(dbPath, file);
+    let owner: ReturnType<typeof ownerOf> = 'unknown';
     try {
+      owner = ownerOf(dbPath, file);
       // @sync-invariant none:local-only caught below; the file stays where it is
-      if (back && !dead) throw new Error('its restore may still run');
-      renameSync(file, to);
+      if (owner === 'unknown') throw new Error('it is not known whether it belongs to this store');
+      // @sync-invariant none:local-only caught below; the file stays where it is
+      if (owner === 'here' && !dead) throw new Error('its restore may still run');
+      renameSync(file, owner === 'here' ? home : replacedName(file));
     } catch (error) {
       // Another open dealt with it.
       if (!existsSync(file)) continue;
       // @sync-invariant none:local-only an open refused while part of the local store lies aside; nothing is written
       throw new CleoError(
         ExitCode.LOCK_TIMEOUT,
-        `E_STORE_RESTORING: a restore was interrupted and left ${file} aside, which belongs at ${to}: ${error instanceof Error ? error.message : String(error)}`,
+        `E_STORE_RESTORING: a restore of ${dbPath} was interrupted and left ${file} aside: ${error instanceof Error ? error.message : String(error)}`,
         {
           codeName: 'E_STORE_RESTORING',
-          fix: `make sure that no restore is running, then move it: mv '${file}' '${to}'`,
+          fix: `make sure that no restore is running, then ${strandedAdvice(dbPath, file, owner)}`,
           cause: error,
         },
       );
     }
-    const why = unswapped
-      ? `${home} was there already. Commits in it are not in the store`
-      : `it belongs to the store that was replaced, which is kept as the newest pre-restore backup`;
-    const line = back
-      ? `[cleo] A restore of ${dbPath} was interrupted before it replaced the store. ${file} is back at ${home}; nothing was replaced.\n`
-      : `[cleo] A restore of ${dbPath} was interrupted. ${file} was not put back, because ${why}. It is now ${to}.\n`;
+    const line =
+      owner === 'here'
+        ? `[cleo] A restore of ${dbPath} was interrupted before it replaced the store. ${file} is back at ${home}; nothing was replaced.\n`
+        : `[cleo] A restore of ${dbPath} was interrupted after it replaced the store. ${file} belongs to the replaced one, which is kept as a pre-restore backup. It is now ${replacedName(file)}.\n`;
     process.stderr.write(line); // json-stream-hygiene-allowed: a recovery notice; stdout carries the one envelope
   }
+}
+
+/** The name of a sidecar of the replaced store that no open asks about again. */
+function replacedName(file: string): string {
+  return file.replace(/\.live-(?=[a-z]+$)/, '.replaced-');
+}
+
+/** What the operator does with a sidecar that lies aside. */
+function strandedAdvice(dbPath: string, file: string, owner: ReturnType<typeof ownerOf>): string {
+  if (owner === 'here') return `put it back: mv '${file}' '${homeOf(dbPath, file)}'`;
+  if (owner === 'replaced')
+    return `mv '${file}' '${replacedName(file)}': it belongs to the store that was replaced`;
+  return `move it out of the way and keep it: mv '${file}' <another folder>. Changes in it are not in the store; the store as it was before the restore is in the pre-restore backups (cleo backup list). Never put it beside the store: an old one can damage it`;
 }
 
 /**
@@ -330,6 +364,9 @@ function markerRefusal(dbPath: string, found: FoundMarker): CleoError {
       },
     );
   }
+  const aside = strandedSidecars(dbPath, found)
+    .map((file) => `${strandedAdvice(dbPath, file, ownerOf(dbPath, file))}. Then `)
+    .join('');
   // @sync-invariant none:local-only an open refused while the local store file is being replaced; nothing is written
   return new CleoError(
     ExitCode.LOCK_TIMEOUT,
@@ -338,7 +375,7 @@ function markerRefusal(dbPath: string, found: FoundMarker): CleoError {
       // T14490: the refusal keeps its own name; LOCK_TIMEOUT alone would
       // surface every caller's envelope as the generic lock timeout.
       codeName: 'E_STORE_RESTORING',
-      fix: `wait for the restore to finish and run the command again. If no restore is running, remove ${dbPath}${RESTORE_MARKER_SUFFIX}`,
+      fix: `wait for the restore to finish and run the command again. If no restore is running, ${aside}remove ${dbPath}${RESTORE_MARKER_SUFFIX}`,
     },
   );
 }
@@ -595,8 +632,14 @@ export function acknowledgeStoreLoss(target: string, by: string): StoreDamageNot
   return acknowledged;
 }
 
-/** Read a validated rollback marker; malformed metadata grants no recovery authority. */
-export function readStoreRestoreIntentMarker(target: string): StoreRestoreIntentMarker | undefined {
+/**
+ * Read a validated rollback marker; malformed metadata grants no recovery authority.
+ * `anyPath` is for a caller that proves by hashes that it is about this store.
+ */
+export function readStoreRestoreIntentMarker(
+  target: string,
+  anyPath = false,
+): StoreRestoreIntentMarker | undefined {
   const file = `${target}.restore.intent.json`;
   if (!existsSync(file)) return;
   try {
@@ -625,7 +668,7 @@ export function readStoreRestoreIntentMarker(target: string): StoreRestoreIntent
     if (
       !marker ||
       marker.version !== 1 ||
-      marker.target !== target ||
+      (marker.target !== target && !anyPath) ||
       (marker.state !== 'prepared' && marker.state !== 'committed') ||
       typeof marker.mainSha256 !== 'string' ||
       !hash(marker.mainSha256) ||

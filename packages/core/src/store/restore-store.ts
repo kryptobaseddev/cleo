@@ -1187,15 +1187,18 @@ async function assertDocsDbAsKept(
   const db = docs?.dbs.find((kept) => kept.file === file);
   if (db === undefined && !existsSync(file)) return;
   await assertQuiescent(file, vouched || typeof db?.folded === 'string', 'project');
-  const { assertRepairOriginals } = await import('./repair-store-files.js');
-  try {
-    // The lock probe of an earlier call folds the WAL in: that changes no row.
-    const folded =
-      existsSync(file) &&
-      SIDECARS.every((s) => !existsSync(file + s)) &&
-      repairFileHash(file) === db?.folded;
-    if (!folded) assertRepairOriginals(file, db?.files ?? []);
-  } catch {
+  // A read-only open or a lock probe leaves a -shm and an empty -wal: they hold no row.
+  const now = (s: string): string | undefined =>
+    (statSync(file + s, { throwIfNoEntry: false })?.size ?? 0) > 0
+      ? repairFileHash(file + s)
+      : undefined;
+  const then = (s: string): string | undefined =>
+    db?.files.find((part) => part.name === basename(file + s) && part.bytes > 0)?.sha256;
+  const [main, wal, journal] = [now(''), now('-wal'), now('-journal')];
+  const asKept = main === then('') && wal === then('-wal') && journal === then('-journal');
+  // Closing the database folds its WAL in, as the lock probe of an earlier call does.
+  const folded = main !== undefined && main === db?.folded && !wal && !journal;
+  if (db === undefined || !(asKept || folded)) {
     // @sync-invariant none:local-only a docs database changed after the keep; it is not replaced
     throw restoreError(
       ExitCode.CONCURRENT_MODIFICATION,

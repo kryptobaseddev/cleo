@@ -126,17 +126,19 @@ describe('restore-in-progress marker (T13258)', () => {
 
     beforeEach(() => {
       writeFileSync(db, 'live');
+      aside = `${db}.restore-1-a.live-wal`;
+      writeFileSync(aside, 'commits');
+      writeFileSync(join(dir, 'restored'), 'restored');
       writeStoreRestoreIntentMarker({
         version: 1,
         target: db,
         state: 'prepared',
         intent: null,
         previous: null,
-        mainSha256: '0'.repeat(64),
+        mainSha256: repairFileHash(join(dir, 'restored')),
         previousMainSha256: repairFileHash(db),
+        previousWalSha256: repairFileHash(aside),
       });
-      aside = `${db}.restore-1-a.live-wal`;
-      writeFileSync(aside, 'commits');
       markerOf(deadPid());
       said = '';
       vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
@@ -150,10 +152,18 @@ describe('restore-in-progress marker (T13258)', () => {
       ['open', () => assertStoreNotRestoring(db)],
       ['restore', () => writeRestoreMarker(db, 'restore')()],
     ])('before the rename: the next %s puts the WAL back and names it', (_name, next) => {
+      writeFileSync(`${db}-wal`, ''); // as a read-only open leaves it
       next();
       expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
       expect(existsSync(aside)).toBe(false);
       expect(said).toContain(aside);
+    });
+
+    it('in a project that was copied or is opened through a link: the hashes decide', () => {
+      const intent = `${db}.restore.intent.json`;
+      writeFileSync(intent, readFileSync(intent, 'utf8').replaceAll(dir, '/elsewhere'));
+      assertStoreNotRestoring(db);
+      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
     });
 
     it('after the rename: the WAL of the replaced store never goes back, and is named once', () => {
@@ -168,11 +178,30 @@ describe('restore-in-progress marker (T13258)', () => {
       expect(said).toBe('');
     });
 
-    it('a WAL written since stays, and the older one is kept and named', () => {
-      writeFileSync(`${db}-wal`, 'newer');
+    it.each([
+      ['a foreign WAL, or one of an earlier restore', () => writeFileSync(aside, 'planted')],
+      ['a store that changed since', () => writeFileSync(db, 'newer')],
+      ['a WAL written since', () => writeFileSync(`${db}-wal`, 'newer')],
+      ['no intent', () => rmSync(`${db}.restore.intent.json`)],
+    ])('%s: refused, naming the file, and nothing is touched', (_name, change) => {
+      change();
+      const files = () =>
+        [db, `${db}-wal`, aside].map((f) => (existsSync(f) ? readFileSync(f, 'utf8') : null));
+      const before = files();
+      expect(() => assertStoreNotRestoring(db)).toThrow(
+        `left ${aside} aside: it is not known whether it belongs to this store`,
+      );
+      expect(files()).toEqual(before);
+    });
+
+    it('an older WAL left by a removed marker never goes onto the store of a later restore', () => {
+      const old = `${db}.restore-0-a.live-wal`;
+      writeFileSync(old, 'old commits');
+      expect(() => assertStoreNotRestoring(db)).toThrow(old);
+      expect(readFileSync(old, 'utf8')).toBe('old commits');
+      rmSync(old);
       assertStoreNotRestoring(db);
-      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('newer');
-      expect(said).toContain(aside.replace('.live-', '.replaced-'));
+      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
     });
 
     it('while its process lives, however old the marker: refused, naming the file', () => {
@@ -180,6 +209,17 @@ describe('restore-in-progress marker (T13258)', () => {
       markerOf(process.ppid, { startedAt: old });
       expect(() => assertStoreNotRestoring(db)).toThrow(aside);
       expect(readFileSync(aside, 'utf8')).toBe('commits');
+    });
+
+    it('the advice to remove the marker says first what to do with the WAL', () => {
+      markerOf(process.ppid);
+      expect(() => assertStoreNotRestoring(db)).toThrow(
+        expect.objectContaining({
+          fix: expect.stringContaining(
+            `put it back: mv '${aside}' '${db}-wal'. Then remove ${db}${RESTORE_MARKER_SUFFIX}`,
+          ),
+        }),
+      );
     });
   });
 
