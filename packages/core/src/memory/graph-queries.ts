@@ -20,7 +20,7 @@ import type {
   BrainPageNodeRow,
 } from '../store/schema/memory-schema.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
-import { liveEdgeSql } from './edge-types.js';
+import { linkMeansEntrySql, liveEdgeSql } from './edge-types.js';
 import { memoryEligibilityClause } from './eligibility.js';
 
 // ---------------------------------------------------------------------------
@@ -148,60 +148,56 @@ const LINKED = [
   ['task', null, "e.id || ': ' || e.title", '0.7'],
 ] as const;
 
+/** SQL condition on a `brain_memory_links` row `l`: its task exists and its entry is current. */
+const LINK_STANDS_SQL = `EXISTS (SELECT 1 FROM main.tasks_tasks AS t WHERE t.id = l.task_id)
+        AND CASE l.memory_type ${LINKED.flatMap(([kind, table]) =>
+          table
+            ? `WHEN '${kind}' THEN EXISTS (SELECT 1 FROM main.brain_${table} AS e
+          WHERE e.id = l.memory_id${memoryEligibilityClause(table, 'e')})`
+            : [],
+        ).join(' ')} END`;
+
 /**
  * SQL condition on a `brain_memory_links` row `l` that graph readers show (T16478).
  * `cleo memory link` stores that row only, so trace, related and context join it
  * themselves. This is the one rule for it: the task exists, the entry is current,
- * and the link means that entry.
- *
- * The last part is for a decision number that two devices gave out. One decision
- * got a new number, but its links kept the old one, and their rows do not tell which
- * decision they mean. The writer does in two cases: the device that made the decision
- * which has the number, and the device of the other one, once it gave that its new
- * number. A link of any other device to such a number is not shown, right or wrong.
- *
- * @param db - The store, which may never have synced.
- * @returns A SQL boolean expression with no bind parameters.
+ * and the link means that entry ({@link linkMeansEntrySql}).
  */
 function shownLinkSql(db: DatabaseSync): string {
-  const kinds = LINKED.flatMap(([kind, table]) =>
-    table
-      ? `WHEN '${kind}' THEN EXISTS (SELECT 1 FROM main.brain_${table} AS e
-          WHERE e.id = l.memory_id${memoryEligibilityClause(table, 'e')})`
-      : [],
+  return `${LINK_STANDS_SQL} AND ${linkMeansEntrySql(db)}`;
+}
+
+/** SQL condition that a link `l` is at the node `?1`: at a task, or at a memory entry. */
+const LINK_AT = {
+  in: "substr(?1, 1, 5) = 'task:' AND l.task_id = substr(?1, 6)",
+  out: "l.memory_type = substr(?1, 1, instr(?1, ':') - 1) AND l.memory_id = substr(?1, instr(?1, ':') + 1)",
+} as const;
+
+/**
+ * Count the links at a node that trace, related and context leave out, because two
+ * decisions had their number and the row does not tell which one it means.
+ *
+ * @param projectRoot - Absolute path to the project root
+ * @param nodeId      - The node that is asked (format: '<type>:<source-id>')
+ * @returns How many links are not shown there.
+ * @example
+ * ```typescript
+ * const left = await countUnclearLinks('/project', 'task:T123');
+ * ```
+ */
+export async function countUnclearLinks(projectRoot: string, nodeId: string): Promise<number> {
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+  if (!nativeDb) return 0;
+  const means = linkMeansEntrySql(nativeDb);
+  if (means === '1') return 0;
+  const count = (at: string) =>
+    `(SELECT count(*) FROM main.brain_memory_links AS l WHERE ${at} AND ${LINK_STANDS_SQL} AND NOT ${means})`;
+  const row = typedGet<{ n: number }>(
+    nativeDb.prepare(`SELECT ${count(LINK_AT.in)} + ${count(LINK_AT.out)} AS n`),
+    nodeId,
   );
-  const shown = `EXISTS (SELECT 1 FROM main.tasks_tasks AS t WHERE t.id = l.task_id)
-        AND CASE l.memory_type ${kinds.join(' ')} END`;
-  const { n } = db
-    .prepare(
-      `SELECT count(*) AS n FROM main.sqlite_master
-        WHERE name IN ('_sync_row_meta', '_sync_conflict', '_sync_inbox')`,
-    )
-    .get() ?? { n: 0 };
-  if (n !== 3) return shown;
-  /** When and by which replica the row was born: the HLC of its `created_at`. */
-  const born = (table: string, uid: string) =>
-    `(SELECT coalesce(json_extract(m.fhlc, '$.created_at'), m.hlc) FROM main._sync_row_meta AS m
-          WHERE m.tbl = '${table}' AND m.uid = ${uid})`;
-  const link = born('brain_memory_links', 'l.uid');
-  const holder = born(
-    'brain_decisions',
-    '(SELECT e.uid FROM main.brain_decisions AS e WHERE e.id = l.memory_id)',
-  );
-  return `${shown}
-        AND NOT (l.memory_type = 'decision' AND ${link} IS NOT NULL
-          AND (EXISTS (SELECT 1 FROM main.tasks_display_id_aliases AS given
-              WHERE given.entity_table = 'brain_decisions' AND given.display_id = l.memory_id
-                AND given.reason = 'collision-remint'
-                AND NOT coalesce(given.origin = substr(${link}, 22)
-                  AND ${link} > ${born('tasks_display_id_aliases', 'given.uid')}, 0))
-            OR l.memory_id IN (
-              SELECT json_extract(i.txn_json, '$.ops[' || c.op_idx || '].a.id')
-              FROM main._sync_conflict AS c JOIN main._sync_inbox AS i
-                ON i.stream = c.stream AND i.seq = c.seq AND i.txn_idx = c.txn_idx
-              WHERE c.resolved_at IS NULL AND c.tbl = 'brain_decisions'
-                AND c.kind IN ('key-collision', 'uid-collision')))
-          AND substr(${link}, 22) IS NOT substr(${holder}, 22))`;
+  return row?.n ?? 0;
 }
 
 /**
@@ -209,14 +205,10 @@ function shownLinkSql(db: DatabaseSync): string {
  * without those a stored live edge of the same type already shows. `?1` is the node.
  */
 function linkEdgesSql(shown: string, direction: 'in' | 'out'): string {
-  const at =
-    direction === 'in'
-      ? "substr(?1, 1, 5) = 'task:' AND l.task_id = substr(?1, 6)"
-      : "l.memory_type = substr(?1, 1, instr(?1, ':') - 1) AND l.memory_id = substr(?1, instr(?1, ':') + 1)";
   return `SELECT l.memory_type || ':' || l.memory_id AS from_id, 'task:' || l.task_id AS to_id,
              l.link_type AS edge_type, 1.0 AS weight, 'memory-link' AS provenance, l.created_at
       FROM main.brain_memory_links AS l
-      WHERE ${at} AND ${shown}
+      WHERE ${LINK_AT[direction]} AND ${shown}
         AND NOT EXISTS (SELECT 1 FROM brain_page_edges AS stored
           WHERE stored.from_id = l.memory_type || ':' || l.memory_id
             AND stored.to_id = 'task:' || l.task_id AND stored.edge_type = l.link_type

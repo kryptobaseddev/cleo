@@ -2877,6 +2877,20 @@ export async function memorySearchHybrid(
 // Brain Graph Traversal Operations (T535)
 // ============================================================================
 
+/** Say in the answer how many links at the asked node are not shown, and why (T16478). */
+async function warnUnclearLinks(root: string, nodeId: string): Promise<void> {
+  const { countUnclearLinks } = await import('./graph-queries.js');
+  const count = await countUnclearLinks(root, nodeId);
+  if (count === 0) return;
+  pushWarning({
+    // @sync-invariant none:local-only a read-path warning; nothing is written
+    code: 'W_MEMORY_LINKS_UNCLEAR',
+    severity: 'info',
+    message: `${count} ${count === 1 ? 'link' : 'links'} at ${nodeId} not shown: two decisions had that number`,
+    context: { nodeId, count },
+  });
+}
+
 /**
  * BFS traversal of the brain knowledge graph from a seed node.
  *
@@ -2905,6 +2919,7 @@ export async function memoryGraphTrace(
     const root = resolveRoot(projectRoot);
     const { traceBrainGraph } = await import('./graph-queries.js');
     const nodes = await traceBrainGraph(root, params.nodeId, params.maxDepth ?? 3);
+    await warnUnclearLinks(root, params.nodeId);
 
     if (nodes.length === 0) {
       return {
@@ -2953,6 +2968,7 @@ export async function memoryGraphRelated(
     const root = resolveRoot(projectRoot);
     const { relatedBrainNodes } = await import('./graph-queries.js');
     const related = await relatedBrainNodes(root, params.nodeId, params.edgeType);
+    await warnUnclearLinks(root, params.nodeId);
     return { success: true, data: { related, total: related.length, seed: params.nodeId } };
   } catch (error) {
     return {
@@ -2993,6 +3009,7 @@ export async function memoryGraphContext(
     const root = resolveRoot(projectRoot);
     const { contextBrainNode } = await import('./graph-queries.js');
     const context = await contextBrainNode(root, params.nodeId);
+    await warnUnclearLinks(root, params.nodeId);
 
     if (!context) {
       return {
