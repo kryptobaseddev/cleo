@@ -146,6 +146,71 @@ describe('T16780: a project that ignores .cleo/ itself', () => {
     kept();
   }, 180_000);
 
+  it.each([
+    ['names only the identity file', ['.cleo/project-id']],
+    ['is taken back by a later line', ['.cleo/', '!/.cleo/']],
+    ['is taken back for the store', ['/.cleo/*', '!/.cleo/cleo.db']],
+  ])(
+    'covers the store when the rule of the project %s',
+    async (_, rules) => {
+      const own = `${rules.join('\n')}\n`;
+      writeFileSync(join(project, '.gitignore'), own);
+      const init = await initProject({ name: 't16780' });
+      expect(readFileSync(join(project, '.gitignore'), 'utf-8')).toBe(own);
+      expect(existsSync(join(project, '.cleo', '.gitignore'))).toBe(true);
+      expect(visible().join('\n')).not.toContain('.db');
+      expect(init.warnings.join('\n')).not.toContain('keeps .cleo/ out of git');
+      // Without that file the next session start covers it again.
+      rmSync(join(project, '.cleo', '.gitignore'));
+      const started = await sessionStart(project, { scope: 'global', name: 't16780' });
+      expect(started.data?.storeSafetyWarnings?.join('\n')).toContain('.cleo/.gitignore');
+      expect(visible().join('\n')).not.toContain('.db');
+    },
+    120_000,
+  );
+
+  it('never keeps silent about a store that stays uncovered', async () => {
+    await initProject({ name: 't16780' });
+    const file = join(project, '.cleo', '.gitignore');
+    writeFileSync(file, `${readFileSync(file, 'utf-8')}!cleo.db\n`);
+    const started = await sessionStart(project, { scope: 'global', name: 't16780' });
+    expect(started.data?.storeSafetyWarnings?.join('\n')).toContain('.cleo/cleo.db');
+    const upgrade = await runUpgrade({ cwd: project });
+    expect(upgrade.summary?.warnings.join('\n')).toContain('.cleo/cleo.db');
+    const { checks } = await coreDoctorReport(project);
+    expect(checks.find((c) => c.check === 'cleo_gitignore')).toMatchObject({ status: 'warning' });
+  }, 120_000);
+
+  it('names the files that .cleo/.gitignore of an earlier upgrade still shows under /.cleo/*', async () => {
+    await initProject({ name: 't16780' });
+    const template = readFileSync(join(project, '.cleo', '.gitignore'), 'utf-8');
+    writeFileSync(join(project, '.gitignore'), '/.cleo/*\n');
+    const upgrade = await runUpgrade({ cwd: project });
+    const said = upgrade.actions.filter((a) => a.action === 'root_gitignore');
+    expect(said).toHaveLength(1);
+    expect(said[0]?.details).toContain('.cleo/project-id');
+    expect(said[0]?.details).toContain('`/.cleo/`');
+    expect(said[0]?.details).not.toContain('keeps .cleo/ out of git');
+    const { checks } = await coreDoctorReport(project);
+    expect(checks.find((c) => c.check === 'root_gitignore')).toMatchObject({ status: 'warning' });
+    // Neither file was changed, and the advice holds.
+    expect(readFileSync(join(project, '.gitignore'), 'utf-8')).toBe('/.cleo/*\n');
+    expect(readFileSync(join(project, '.cleo', '.gitignore'), 'utf-8')).toBe(template);
+    expect(visible()).not.toEqual([]);
+    writeFileSync(join(project, '.gitignore'), '/.cleo/\n');
+    expect(visible()).toEqual([]);
+  }, 180_000);
+
+  it('reports an error of --track-cleo-files, and a rule it cannot remove', async () => {
+    writeFileSync(join(project, '.git', 'info', 'exclude'), '.cleo/\n');
+    await initProject({ name: 't16780' });
+    const elsewhere = await runUpgrade({ cwd: project, trackCleoFiles: true });
+    const kept = elsewhere.actions.find((a) => a.action === 'root_gitignore_cleanup');
+    expect(kept).toMatchObject({ status: 'error' });
+    expect(kept?.details).toContain('info/exclude');
+    expect(elsewhere.success).toBe(false);
+  }, 120_000);
+
   it('tracks the CLEO files only when asked, and never the store', async () => {
     writeFileSync(join(project, '.gitignore'), 'node_modules/\n.cleo/\n');
     await initProject({ name: 't16780' });
