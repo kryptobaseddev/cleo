@@ -46,7 +46,7 @@ export type MemoryAudience = 'internal' | 'personal' | 'restricted';
 /**
  * How a row stands, such as `{ proposed: true }`: exactly one name. AKB searches the values of
  * an entry and not the names in it, so no search finds a memory by its status. Read it with
- * `standingOf` in core (`memory/pilot/akb-plan.ts`), here and in what AKB answers.
+ * `standingOf` in core, here and in what AKB answers.
  * A workaround, until AKB has a field option that leaves a field out of the search.
  *
  * @task T16322
