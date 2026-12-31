@@ -106,6 +106,40 @@ describe('writeBundledLicenses', () => {
     expect(() => writeBundledLicenses(notices(), { server: [file] })).toThrow(/99\.0\.0 ships/);
   });
 
+  it('takes a recorded text only for its versions and only when the package has none', () => {
+    const name = '@ai-sdk/provider-utils';
+    const add = (files, version, license = 'Apache-2.0') => {
+      rmSync(join(root, 'node_modules'), { recursive: true, force: true });
+      const file = install(name, files, { version, license });
+      return () => {
+        writeBundledLicenses(notices(), { dist: [file] });
+        return readFileSync(notices(), 'utf8');
+      };
+    };
+    expect(add({}, '4.0.23')()).toContain('Copyright 2023 Vercel, Inc.');
+    expect(add({ LICENSE: 'Its own text' }, '4.0.23')()).not.toContain('Vercel');
+    expect(add({}, '5.0.0')).toThrow(/without a licence text: @ai-sdk\/provider-utils 5\.0\.0/);
+    expect(add({}, '4.0.23', 'BUSL-1.1')).toThrow(/without a licence text/);
+  });
+
+  it('lists the unmarked copies in adapter-node and says what is not covered', () => {
+    const file = install('@sveltejs/adapter-node', { LICENSE: 'Kit text' }, { version: '5.5.4' });
+    expect(writeBundledLicenses(notices(), { server: [file] })).toEqual([
+      '@polka/url in @sveltejs/adapter-node 5.5.4',
+      '@sveltejs/adapter-node 5.5.4',
+      'mrmime in @sveltejs/adapter-node 5.5.4',
+      'polka in @sveltejs/adapter-node 5.5.4',
+      'regexparam in @sveltejs/adapter-node 5.5.4',
+      'set-cookie-parser in @sveltejs/adapter-node 5.5.4',
+      'sirv in @sveltejs/adapter-node 5.5.4',
+      'totalist in @sveltejs/adapter-node 5.5.4',
+      'trouter in @sveltejs/adapter-node 5.5.4',
+    ]);
+    expect(readFileSync(notices(), 'utf8')).toContain(
+      'Not covered: libraries compiled into native',
+    );
+  });
+
   it('adds the full Apache text to a package that ships the short notice', () => {
     const file = install('short', { LICENSE: 'Licensed under the Apache License, Version 2.0' });
     writeBundledLicenses(notices(), { dist: [file] });

@@ -20,16 +20,42 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { APACHE_2, COPIED_UNMARKED, TEXT_NOT_SHIPPED } from './bundled-license-texts.mjs';
 
 /** Name of the notices file each bundle folder carries. */
 export const LICENSES_FILE = 'THIRD-PARTY-LICENSES.txt';
+
+/** One file per package that ships no licence text, or whose copy carries none. */
+const TEXTS = new URL('./bundled-license-texts/', import.meta.url);
+
+/**
+ * Packages whose ready-made files hold other packages with no comment or source
+ * map to tell. Their metadata is no help: adapter-node names three of these eight,
+ * as development dependencies. Another version stops the build, so that somebody
+ * reads the files again.
+ * @type {Record<string, {version: string, packages: string[]}>}
+ */
+const COPIED_UNMARKED = {
+  // files/handler.js and files/index.js.
+  '@sveltejs/adapter-node': {
+    version: '5.5.4',
+    packages: [
+      '@polka/url',
+      'mrmime',
+      'polka',
+      'regexparam',
+      'set-cookie-parser',
+      'sirv',
+      'totalist',
+      'trouter',
+    ],
+  },
+};
 
 const RULE = '='.repeat(78);
 const LINE = '-'.repeat(78);
 
 /**
- * @typedef {{name: string, version: string, license: string, dir: string, text?: string}} Package
+ * @typedef {{name: string, version: string, license: string, dir: string}} Package
  * @typedef {{pkg: Package, text: string, usedIn: Set<string>, notices: Map<string, string>}} Entry
  */
 
@@ -56,13 +82,35 @@ function packageFolder(file) {
 }
 
 /**
+ * The text recorded in this repository for a package that ships none.
+ * @param {string} name - Package name.
+ * @param {string} version - Its version, or `in <package> <version>` for an unmarked copy.
+ * @returns {{license: string, text: string} | null} Null when none is recorded for that version.
+ */
+function recordedText(name, version) {
+  const file = new URL(`${name.replace('@', '').replace('/', '__')}.txt`, TEXTS);
+  if (!existsSync(file)) return null;
+  const [, versions, license, text] =
+    /^Package: .+\nVersions: (.+)\nLicence: (.+)\nSource: .+\nLooked up: .+\n\n([\s\S]+)$/.exec(
+      readFileSync(file, 'utf8'),
+    ) ?? [];
+  if (!text) throw new Error(`${file.pathname} does not have the form of its neighbours`);
+  const covered = versions
+    .split(', ')
+    .some((range) =>
+      range.endsWith('.x') ? version.startsWith(range.slice(0, -1)) : version === range,
+    );
+  return covered ? { license, text: text.trim() } : null;
+}
+
+/**
  * The licence text of a package: its own files, its README, or the recorded one.
  * @param {Package} pkg - The package.
  * @returns {string} The text; empty when there is none.
  */
 function licenseText(pkg) {
-  if (pkg.text) return pkg.text;
-  if (!pkg.dir) return '';
+  const recorded = recordedText(pkg.name, pkg.version);
+  if (!pkg.dir) return recorded?.text ?? '';
   const files = readdirSync(pkg.dir, { withFileTypes: true }).filter((entry) => entry.isFile());
   /** @param {RegExp} name */
   const read = (name) =>
@@ -76,7 +124,7 @@ function licenseText(pkg) {
       read(/^readme/i).join('\n'),
     );
   if (inReadme) return inReadme[0];
-  const recorded = TEXT_NOT_SHIPPED[pkg.name];
+  // The recorded text counts only while the package still declares that licence.
   return recorded?.license === pkg.license ? recorded.text : '';
 }
 
@@ -167,10 +215,13 @@ export function writeBundledLicenses(outFile, bundles) {
       const copied = COPIED_UNMARKED[pkg.name];
       if (copied && copied.version !== pkg.version)
         throw new Error(
-          `${pkg.name} ${pkg.version} ships ready-made files with other packages copied in, and only ${copied.version} was read. Read its files, then update COPIED_UNMARKED in scripts/lib/bundled-license-texts.mjs.`,
+          `${pkg.name} ${pkg.version} ships ready-made files with other packages copied in, and only ${copied.version} was read. Read its files, then update COPIED_UNMARKED in scripts/lib/bundled-licenses.mjs and the versions in scripts/lib/bundled-license-texts.`,
         );
-      for (const inner of copied?.packages ?? [])
-        add({ ...inner, version: `in ${pkg.name} ${pkg.version}`, dir: '' }, part);
+      for (const name of copied?.packages ?? []) {
+        const version = `in ${pkg.name} ${pkg.version}`;
+        const license = recordedText(name, version)?.license ?? 'not recorded';
+        add({ name, version, license, dir: '' }, part);
+      }
       if (!/\.[cm]?js$/.test(file)) continue;
       const source = readFileSync(file, 'utf8');
       for (const inner of packagesInside(file, source, pkg)) add(inner, `${part}, in ${pkg.name}`);
@@ -187,7 +238,7 @@ export function writeBundledLicenses(outFile, bundles) {
         .map(([key, { pkg, usedIn }]) => `${key} (${pkg.license}; ${[...usedIn].join('; ')})`)
         .join(
           ', ',
-        )}. Record the text in scripts/lib/bundled-license-texts.mjs, from the package's own source, or do not bundle it.`,
+        )}. Record the text in scripts/lib/bundled-license-texts, from the package's own source, or do not bundle it.`,
     );
   const sorted = [...entries].sort(([a], [b]) => (a < b ? -1 : 1));
   const sections = sorted.map(([key, { pkg, text, usedIn, notices }]) =>
@@ -204,13 +255,23 @@ export function writeBundledLicenses(outFile, bundles) {
   );
   // Some Apache packages ship the short notice alone; the licence asks for its full text.
   if (sorted.some(([, { text }]) => /apache license/i.test(text)))
-    sections.push([RULE, 'Apache License 2.0, full text', LINE, APACHE_2].join('\n'));
+    sections.push(
+      [
+        RULE,
+        'Apache License 2.0, full text',
+        LINE,
+        readFileSync(new URL('./Apache-2.0.txt', import.meta.url), 'utf8'),
+      ].join('\n'),
+    );
   mkdirSync(dirname(outFile), { recursive: true });
   writeFileSync(
     outFile,
     [
       'Third-party software bundled in the files of this folder, with its licence texts.',
       'Written by the build from the module graph of the bundler. Do not edit.',
+      '',
+      'Not covered: libraries compiled into native code. These are the .node and .wasm files',
+      'of the @cleocode packages, bin/cleo-warm, and WebAssembly inside a package listed here.',
       '',
       ...sections,
     ].join('\n'),
