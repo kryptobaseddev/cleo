@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.55.0
+version: 3.56.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.55.0
+  version: 3.56.0
   tier: core
   install: harness
   covers:
@@ -46,7 +46,7 @@ surfaces** — do not present them as the default path to agents.
 | `update` | Patch/replace an existing doc's content | Fixes, extensions, refreshes |
 | `fetch` | Retrieve a doc by slug | Reading, reviewing, verifying |
 | `list` | Browse docs by owner, type, or project | Discovery, checking what exists |
-| `remove` | Detach a doc from an owner; the last owner deletes it. A doc it had replaced stays superseded; when no later doc replaced it, `docs fetch` shows `lineage.noCurrentDoc` until you name a new successor (T16409) | Cleanup, de-duplication |
+| `remove` | Take a doc, with its earlier versions, from an owner; without an owner it is gone from the list. No stored bytes are deleted (T16544). A doc it had replaced stays superseded; when no later doc replaced it, `docs fetch` shows `lineage.noCurrentDoc` until you name a new successor (T16409) | Cleanup, de-duplication |
 | `publish` | Mirror an SSoT blob to a git-tracked path | When a doc must live on disk |
 
 **Advanced verbs** (beyond the canonical six):
@@ -127,8 +127,21 @@ preserves existing native versions. It records missing bytes as dangling
 and labels imported history as migrated. Repeating it leaves imported heads
 unchanged. T13360 tracks the migration.
 
-Use `cleo docs list` for titles, owners and states. An earlier version or a retired doc is
-marked `older` and stands last; `revisionOf` names the current doc. For a word, phrase or slug, use
+Use `cleo docs list` for titles, owners and states. Each doc has one row, project-wide and
+under `--task`; its copy in the blob store is not listed beside it, but an entry with a name
+of its own is, also when its bytes are the same (T16544). An earlier version or a retired doc is
+marked `older` and stands last; `revisionOf` names the current doc.
+
+`cleo docs remove <id> --from <owner>` takes the doc, the rows of its earlier versions and its
+copies from that owner; other owners keep theirs. `refCountAfter` counts the owners left, and
+`removed` is true when there are none. `versionsRemoved` names the version rows taken with it;
+one that no other owner had goes to a remaining owner. `blobPurged` is always false. Read
+`bytes` instead: `kept` says whether this store still holds them, `fetchableByHash` whether
+`cleo docs fetch <sha256>` finds them, and `reason` why. So `remove` never erases a secret.
+Adding a file whose bytes already are a doc stores no second one: the answer names the file in
+`alias`, and list and remove know it under the doc's own name.
+
+For a word, phrase or slug, use
 `cleo docs query "fruit harvest" --owner T100 --project orchard`. Both filters
 are optional. The local CLI reads the named registered project without
 upgrading it. Use its unique ID if the name is ambiguous. The owner filter
