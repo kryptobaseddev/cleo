@@ -2426,11 +2426,17 @@ async function inspectSavedGenesisLoss(
   t: VaultTarget,
   saved: { bundle: string; meta: string },
   previous: VaultStreamState,
-): Promise<{ work: string; bundlePath: string; record: z.infer<typeof GenesisSaved> }> {
+): Promise<{
+  work: string;
+  bundlePath: string;
+  record: z.infer<typeof GenesisSaved>;
+  assertCurrent: () => void;
+  mint: (id: string) => void;
+}> {
   const work = tempDir('cleo-genesis-resume-verify-');
   try {
     const bundleBefore = fs.lstatSync(saved.bundle);
-    const metaBefore = fs.lstatSync(saved.meta);
+    let metaBefore = fs.lstatSync(saved.meta);
     const recordChanged = () =>
       vaultError(
         'E_NEXUS_VAULT_REFUSED',
@@ -2438,7 +2444,9 @@ async function inspectSavedGenesisLoss(
         'the pending cut was kept; retry only after the saved snapshot is stable',
       );
     if (!bundleBefore.isFile() || !metaBefore.isFile()) throw recordChanged();
-    const record = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
+    let expectedMeta = fs.readFileSync(saved.meta);
+    let currentRecord = GenesisSaved.parse(JSON.parse(expectedMeta.toString('utf8')));
+    const record = currentRecord;
     const bundlePath = path.join(work, 'saved.cleobundle.tar.gz');
     fs.copyFileSync(saved.bundle, bundlePath, fs.constants.COPYFILE_FICLONE);
     const sameFile = (before: fs.Stats, after: fs.Stats) =>
@@ -2448,12 +2456,22 @@ async function inspectSavedGenesisLoss(
       before.size === after.size &&
       before.mtimeMs === after.mtimeMs &&
       before.ctimeMs === after.ctimeMs;
-    if (
-      !sameFile(bundleBefore, fs.lstatSync(saved.bundle)) ||
-      !sameFile(metaBefore, fs.lstatSync(saved.meta))
-    ) {
-      throw recordChanged();
-    }
+    const assertCurrent = () => {
+      try {
+        // Check identity as well as exact metadata bytes. An atomic replacement with
+        // identical bytes is still a different generation, not ours to update.
+        if (
+          !sameFile(bundleBefore, fs.lstatSync(saved.bundle)) ||
+          !sameFile(metaBefore, fs.lstatSync(saved.meta)) ||
+          !fs.readFileSync(saved.meta).equals(expectedMeta) ||
+          !sameFile(metaBefore, fs.lstatSync(saved.meta))
+        )
+          throw recordChanged();
+      } catch {
+        throw recordChanged();
+      }
+    };
+    assertCurrent();
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
@@ -2470,7 +2488,23 @@ async function inspectSavedGenesisLoss(
         'the pending cut and its saved bundle were kept; do not replace them with the current live store',
       );
     }
-    return { work, bundlePath, record };
+    assertCurrent();
+    return {
+      work,
+      bundlePath,
+      record,
+      assertCurrent,
+      mint(id) {
+        assertCurrent();
+        // Synchronous recheck and atomic replacement; track only our own generation.
+        // This is not a cross-process lock against a noncooperative path writer.
+        currentRecord = { ...currentRecord, checkpointIds: [...currentRecord.checkpointIds, id] };
+        expectedMeta = Buffer.from(`${JSON.stringify(currentRecord)}\n`);
+        replaceFile(saved.meta, { text: expectedMeta.toString('utf8') });
+        metaBefore = fs.lstatSync(saved.meta);
+        assertCurrent();
+      },
+    };
   } catch (err) {
     releaseScratch(work);
     throw err;
@@ -2826,6 +2860,20 @@ async function enableSyncPushImpl(
     throw err;
   }
   try {
+    const assertCheckedCut = () => {
+      if (!checked) return;
+      checked.assertCurrent();
+      if (!genesisPending(db, t.streamId) || genesisCutOf(db, t.streamId) !== checked.record.cut) {
+        throw vaultError(
+          'E_NEXUS_VAULT_REFUSED',
+          'the pending genesis cut changed while being checked',
+          'the successor cut was left alone; retry with its saved snapshot',
+        );
+      }
+    };
+    // The same device can acquire/renew a lease while another local run is waiting.
+    // Refuse before using the checked scratch copy or touching the successor's record.
+    assertCheckedCut();
     let cut = cutBefore ?? 0;
     let sealed = 0;
     let folded = 0;
@@ -2948,6 +2996,11 @@ async function enableSyncPushImpl(
       // stored it adopts this checkpoint instead of cutting again (T13302).
       mintCheckpointId: () => {
         const id = uuidv7();
+        assertCheckedCut();
+        if (checked) {
+          checked.mint(id);
+          return id;
+        }
         const now = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
         replaceFile(saved.meta, {
           text: `${JSON.stringify({ ...now, checkpointIds: [...now.checkpointIds, id] })}\n`,
@@ -2966,6 +3019,7 @@ async function enableSyncPushImpl(
         }
       },
     });
+    assertCheckedCut();
     const replicaSeqFloor = cursor.replicas[replicaId]?.replicaSeq ?? null;
     // Synced first: a crash before completeGenesis leaves the cut pending,
     // and the next run adopts this checkpoint by its recorded id (T13302).

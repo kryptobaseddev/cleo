@@ -488,6 +488,8 @@ class FakeNexus {
   streamReaderRequired = false;
   /** Runs once before the next checkpoint create by `deviceId` (simulates a concurrent author). */
   beforeCheckpoint: { deviceId: string; run: () => Promise<void> } | null = null;
+  /** Runs once while the same device is awaiting a writer lease. */
+  beforeLease: { deviceId: string; run: () => Promise<void> } | null = null;
   /** Runs once after the server stored a checkpoint, before the response reaches the client. */
   afterCheckpoint: { deviceId: string; run: () => Promise<void> } | null = null;
   /** The server's MAX_SCHEMA_VERSION. */
@@ -600,6 +602,16 @@ class FakeNexus {
       ) {
         this.beforeCheckpoint = null;
         await cpHook.run();
+      }
+      const leaseHook = this.beforeLease;
+      if (
+        leaseHook !== null &&
+        leaseHook.deviceId === device.deviceId &&
+        method === 'POST' &&
+        url.pathname.endsWith('/leases')
+      ) {
+        this.beforeLease = null;
+        await leaseHook.run();
       }
       const response = await this.route(device, method, url, body);
       const afterHook = this.afterCheckpoint;
@@ -7000,6 +7012,50 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
     expect(fs.readFileSync(oldPath, 'utf8')).toBe(body);
     expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
+  });
+
+  it('T16798: a successor saved cut replaced during lease acquisition is not updated or uploaded', async () => {
+    const { m, dbPath, prior } = await knownBlobBeforeGenesis();
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    const saved = savedGenesisPaths(dbPath);
+    const original = fs.readFileSync(saved.bundle);
+    const successorBundle = Buffer.concat([original, Buffer.from('new generation')]);
+    const successorMeta =
+      JSON.stringify({
+        ...JSON.parse(fs.readFileSync(saved.meta, 'utf8')),
+        checkpointIds: [],
+      }) + '\n';
+    fake.beforeLease = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        fs.writeFileSync(saved.bundle + '.new', successorBundle);
+        fs.renameSync(saved.bundle + '.new', saved.bundle);
+        fs.writeFileSync(saved.meta + '.new', successorMeta);
+        fs.renameSync(saved.meta + '.new', saved.meta);
+      },
+    };
+    const previousBlobs = fake.blobs.size;
+    const activity = fake.activity.length;
+    const refused = await failure(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))));
+    expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(refused.message).toContain('changed while being checked');
+    expect(fake.activity.slice(activity).some((e) => e.action === 'lease.acquire')).toBe(true);
+    expect(fake.leases.size).toBe(0);
+    expect(fake.blobs.size).toBe(previousBlobs);
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(prior.lastCheckpointId);
+    expect(fs.readFileSync(saved.bundle)).toEqual(successorBundle);
+    expect(fs.readFileSync(saved.meta, 'utf8')).toBe(successorMeta);
+    await on(m, async () => {
+      expect(genesisPending(await storeOf(dbPath), STREAM)).toBe(true);
+    });
   });
 
   it.each([
