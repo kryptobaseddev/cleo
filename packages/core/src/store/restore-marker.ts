@@ -104,7 +104,7 @@ export const RESTORE_MARKER_MAX_AGE_MS = 60 * 60 * 1000;
  * This machine's stable device id, read-only (an open that meets a marker
  * never writes: a missing id file is not minted here), or `null`.
  */
-function readDeviceId(): string | null {
+export function readDeviceId(): string | null {
   try {
     const id = readFileSync(resolveStableDeviceIdPath(), 'utf8').trim();
     return id.length > 0 ? id : null;

@@ -1778,8 +1778,11 @@ export type ResumeGoal =
       line?: string;
       /** Next action the holder recorded. Left out when a later edit of the plan replaced it. */
       step?: string;
-      /** The plan was edited after the run started: go on with its `next` (T16617). */
-      planChange?: PlanChange;
+      /**
+       * The plan was edited after the run started: go on with its `next` (T16617). Where it, `from`
+       * or `became` finds no room here, `line` says it.
+       */
+      planChange?: Pick<PlanChange, 'plan' | 'to' | 'next'>;
       /** The owner's whole text of a goal set in a harness itself, or nothing (T16652). */
       text?: string;
       /** What a goal set in Codex may use and has used (T16652). */

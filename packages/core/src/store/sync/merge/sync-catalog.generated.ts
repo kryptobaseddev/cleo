@@ -1362,65 +1362,6 @@ export const SYNC_CATALOG: SyncCatalog = {
       "class": "portable-project",
       "task": "T12920"
     },
-    "tasks_goal": {
-      "sync": "not-sent",
-      "class": "portable-project",
-      "task": "T12920"
-    },
-    "tasks_goal_wait": {
-      "sync": "rows",
-      "class": "portable-project",
-      "identity": {
-        "kind": "natural",
-        "key": ["wait_id"]
-      },
-      "columns": {
-        "wait_id": {"type":"TEXT","notNull":true},
-        "goal_slug": {"type":"TEXT","notNull":true},
-        "run_id": {"type":"TEXT","notNull":true},
-        "generation": {"type":"INTEGER","notNull":true},
-        "kind": {"type":"TEXT","notNull":true},
-        "descriptor": {"type":"BLOB","notNull":true},
-        "status": {"type":"TEXT","notNull":true,"default":"'waiting'"},
-        "outcome": {"type":"BLOB"},
-        "abandonment_reason": {"type":"TEXT"},
-        "next_check_at": {"type":"INTEGER","notNull":true},
-        "created_at": {"type":"INTEGER","notNull":true},
-        "updated_at": {"type":"INTEGER","notNull":true},
-        "uid": {"type":"TEXT"},
-        "birth_fp": {"type":"TEXT"}
-      },
-      "references": [],
-      "foreignKeys": [],
-      "uniqueKeys": [
-        {"columns":["goal_slug","run_id"],"where":"`status` IN ('waiting', 'outcome')","onClash":"refuse"},
-        {"columns":["wait_id"],"onClash":"same-row"}
-      ]
-    },
-    "tasks_goal_wait_outcome": {
-      "sync": "rows",
-      "class": "portable-project",
-      "identity": {
-        "kind": "natural",
-        "key": ["event_id"]
-      },
-      "columns": {
-        "event_id": {"type":"TEXT","notNull":true},
-        "wait_id": {"type":"TEXT","notNull":true},
-        "generation": {"type":"INTEGER","notNull":true},
-        "outcome_kind": {"type":"TEXT","notNull":true},
-        "observed_at": {"type":"INTEGER","notNull":true},
-        "payload": {"type":"BLOB","notNull":true},
-        "uid": {"type":"TEXT"},
-        "birth_fp": {"type":"TEXT"}
-      },
-      "references": [],
-      "foreignKeys": [],
-      "uniqueKeys": [
-        {"columns":["event_id"],"onClash":"same-row"},
-        {"columns":["wait_id","generation"],"onClash":"refuse"}
-      ]
-    },
     "tasks_lead_records": {
       "sync": "rows",
       "class": "portable-project",
@@ -1928,42 +1869,6 @@ export const SYNC_CATALOG: SyncCatalog = {
       "foreignKeys": [],
       "uniqueKeys": [
         {"columns":["jti"],"onClash":"same-row"}
-      ]
-    },
-    "tasks_saved_records": {
-      "sync": "rows",
-      "class": "portable-personal",
-      "identity": {
-        "kind": "natural",
-        "key": ["id"]
-      },
-      "columns": {
-        "id": {"type":"TEXT"},
-        "kind": {"type":"TEXT","notNull":true},
-        "agent": {"type":"TEXT","notNull":true},
-        "source": {"type":"TEXT","notNull":true},
-        "revision": {"type":"INTEGER","notNull":true},
-        "supersedes": {"type":"TEXT"},
-        "digest": {"type":"TEXT","notNull":true},
-        "text": {"type":"TEXT","notNull":true},
-        "links_json": {"type":"TEXT","notNull":true},
-        "parts_json": {"type":"TEXT","notNull":true},
-        "origin_json": {"type":"TEXT","notNull":true},
-        "visibility": {"type":"TEXT","notNull":true},
-        "project_id": {"type":"TEXT"},
-        "task_id": {"type":"TEXT"},
-        "session_id": {"type":"TEXT"},
-        "created_at": {"type":"TEXT","notNull":true,"timestamp":true},
-        "uid": {"type":"TEXT"}
-      },
-      "references": [
-        {"column":"task_id","kind":"ref","table":"tasks_tasks","targetColumn":"id"}
-      ],
-      "foreignKeys": [
-        {"columns":["task_id"],"table":"tasks_tasks","targetColumns":["id"],"onDelete":"SET NULL"}
-      ],
-      "uniqueKeys": [
-        {"columns":["id"],"onClash":"same-row"}
       ]
     },
     "tasks_session_handoff_entries": {

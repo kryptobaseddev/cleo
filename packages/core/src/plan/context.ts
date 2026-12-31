@@ -16,7 +16,7 @@ import {
   withStatements,
 } from '../goal/current.js';
 import { draftedGoals } from '../goal/status.js';
-import { withTasks } from '../goal/task-goals.js';
+import { type GoalWithTasks, withTasks } from '../goal/task-goals.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { isForThisComputer } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -42,6 +42,12 @@ export interface FoundPlanGoal extends PlanGoal {
   readonly found: OpenGoal;
 }
 
+/** The plan names a goal of another project, and that project has no such open goal. */
+export interface MissingPlanGoal {
+  /** Says so, with the command that lists the goals there. */
+  readonly missing: string;
+}
+
 const oneLine = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > MAX_STEP ? `${flat.slice(0, MAX_STEP - 1)}…` : flat;
@@ -49,9 +55,24 @@ const oneLine = (text: string): string => {
 
 const literal = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-/** Whether a text names a goal: in backticks, or after the word goal. A plain word is no name. */
+/** A goal command up to the goal or task it names, like `cleo goal status --task `. */
+const GOAL_COMMAND = String.raw`\bcleo[ -]goal[ \t]+[a-z]+[ \t]+(?:(?:--[a-z-]+[ \t]+)*--(?:task|slug|text|finish)[ \t=]+)?`;
+
+/**
+ * Whether a text names a goal: in backticks, after the word goal, or in a goal command. A plain
+ * word is no name.
+ */
 const namesGoal = (text: string, slug: string): boolean =>
-  new RegExp(`(?:\`|\\bgoals?[ \\t]+)${literal(slug)}(?![\\w-])`, 'i').test(text);
+  new RegExp(`(?:\`|\\bgoals?[ \\t]+|${GOAL_COMMAND})${literal(slug)}(?![\\w-])`, 'i').test(text);
+
+/** A whole goal command, with what it names. */
+const ANY_GOAL_COMMAND = new RegExp(`${GOAL_COMMAND}\\w[\\w-]*`, 'gi');
+
+/** The tasks a text names inside a goal command. */
+const commandTasks = (text: string): string[] =>
+  [...text.matchAll(new RegExp(`${GOAL_COMMAND}(t\\d+)(?![\\w-])`, 'gi'))].map(
+    (match) => match[1]?.toUpperCase() ?? '',
+  );
 
 /** Whether a goal has a run that somebody can go on with as it is. */
 const goesOn = ({ inHarness, files, run }: OpenGoal): boolean =>
@@ -95,40 +116,118 @@ async function otherProjects(root: string): Promise<{ name: string; root: string
     .filter((project) => project.root !== root);
 }
 
-/**
- * A goal the plan names in another project it names. Task numbers repeat across projects, so
- * only the name of the goal counts, or a task written with its project, like `name:T12`.
- */
-async function goalElsewhere(
-  root: string,
-  text: string,
-): Promise<{ readonly goal: OpenGoal; readonly project: string } | undefined> {
-  for (const { name, root: there } of await otherProjects(root)) {
+/** Another project of this computer that a plan names. */
+interface NamedProject {
+  readonly name: string;
+  readonly root: string;
+  readonly goals: readonly GoalWithTasks[];
+  /** Whether a line mentions it anywhere outside a goal command. */
+  readonly isOn: (line: string) => boolean;
+  /**
+   * Whether a line points to it, so that its commands are for that project: by its folder, or as
+   * `in project <name>`, `<name>:` or `<name>:T12`. A name can be a common word, like `cleo`.
+   */
+  readonly owns: (line: string) => boolean;
+}
+
+/** The other projects a text names, by name or by folder. */
+async function projectsNamed(root: string, text: string): Promise<NamedProject[]> {
+  const others = await otherProjects(root);
+  const roots = [root, ...others.map((other) => other.root)];
+  const folder = (path: string): RegExp => new RegExp(`${literal(path)}(?![\\w-])`, 'i');
+  // The folder of a project inside another one names the inner project only.
+  const hasFolder = (line: string, path: string): boolean =>
+    folder(path).test(
+      roots
+        .filter((other) => other.startsWith(`${path}/`))
+        .reduce((rest, inner) => rest.replaceAll(inner, ''), line),
+    );
+  const named: NamedProject[] = [];
+  for (const { name, root: there } of others) {
     // "Cleo Code" and "cleocode" are one name, "lease" in "release" is none.
     const letters = [...name.toLowerCase().replace(/[^a-z0-9]/g, '')];
-    if (letters.length < 4) continue;
-    if (!new RegExp(`(?<![a-z0-9])${letters.join('[ _-]?')}(?![a-z0-9])`, 'i').test(text)) continue;
-    const goals = await goalFilesOf(there).catch(() => []);
+    const called = letters.length < 4 ? undefined : `(?<![a-z0-9])${letters.join('[ _-]?')}`;
+    const forms = called
+      ? [
+          `\\bin project ["'\`]?${called}(?![a-z0-9])`,
+          `${called}:T\\d`,
+          // "Project:" at the start of a line is a word, also when a project has that name.
+          ...(letters.join('') === 'project'
+            ? []
+            : [`^[\\s>*#\\d.)-]*(?:(?:in|for)[ \\t]+)?["'\`*]*${called}["'\`*]*[ \\t]*:`]),
+        ]
+      : [];
+    const matches = (pattern: string, line: string): boolean =>
+      new RegExp(pattern, 'i').test(line.replace(ANY_GOAL_COMMAND, ''));
+    const isOn = (line: string): boolean =>
+      hasFolder(line, there) || (called !== undefined && matches(`${called}(?![a-z0-9])`, line));
+    const owns = (line: string): boolean =>
+      !hasFolder(line, root) &&
+      (hasFolder(line, there) || forms.some((form) => matches(form, line)));
+    if (!text.split('\n').some((line) => isOn(line) || owns(line))) continue;
+    const goals = await withTasks(await goalFilesOf(there).catch(() => []));
+    named.push({ name, root: there, goals, isOn, owns });
+  }
+  return named;
+}
+
+const byTask = (
+  goals: readonly GoalWithTasks[],
+  ids: readonly (string | undefined)[],
+): OpenGoal | undefined => goals.find(({ tasks }) => tasks.some((id) => ids.includes(id)))?.goal;
+
+const byName = (goals: readonly GoalWithTasks[], text: string): OpenGoal | undefined =>
+  goals.find(({ goal }) => namesGoal(text, goal.slug))?.goal;
+
+/** The goal of another project that a line of that project names. */
+function goalOnItsLine(
+  lines: readonly string[],
+  projects: readonly NamedProject[],
+  by: 'owns' | 'isOn',
+) {
+  for (const { name, goals, [by]: isIts } of projects) {
+    const text = lines.filter(isIts).join('\n');
     const own = new RegExp(`(?<![\\w-])${literal(name)}:(T\\d+)`, 'gi');
     const ids = [...text.matchAll(own)].map((match) => match[1]?.toUpperCase());
-    const goal =
-      goals.find(({ slug }) => namesGoal(text, slug)) ??
-      (await withTasks(goals)).find(({ tasks }) => tasks.some((id) => ids.includes(id)))?.goal;
+    const goal = byName(goals, text) ?? byTask(goals, [...ids, ...commandTasks(text)]);
     if (goal) return { goal, project: name };
   }
   return undefined;
 }
 
 /**
+ * The goal of another project that a line without a project names. Task numbers repeat across
+ * projects, so a number counts only when this project has no such task and one project alone has a
+ * goal for it.
+ */
+async function goalOnOtherLine(root: string, text: string, projects: readonly NamedProject[]) {
+  for (const { name, goals } of projects) {
+    const goal = byName(goals, text);
+    if (goal) return { goal, project: name };
+  }
+  const accessor = await getTaskAccessor(root);
+  const foreign: string[] = [];
+  for (const id of commandTasks(text)) if (!(await accessor.loadSingleTask(id))) foreign.push(id);
+  const found = projects.flatMap(({ name, goals }) => {
+    const goal = byTask(goals, foreign);
+    return goal ? [{ goal, project: name }] : [];
+  });
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/**
  * The goal of a plan: the one made from it, else one that serves its task, else one its text names, by its name or in a
  * goal command with a task. A task the text only mentions is no link. Only then, and never for a
- * caller of another computer, a goal of another project.
+ * caller of another computer, a goal of another project. A line that names another project speaks of the goals there.
  *
  * @param projectRoot - Project root.
  * @param plan - The plan.
- * @returns The goal with the command that goes on with it, or `null`.
+ * @returns The goal with the command that goes on with it, that a named one is missing, or `null`.
  */
-export async function planGoal(projectRoot: string, plan: PlanText): Promise<FoundPlanGoal | null> {
+export async function planGoal(
+  projectRoot: string,
+  plan: PlanText,
+): Promise<FoundPlanGoal | MissingPlanGoal | null> {
   const root = realpathSync(projectRoot);
   const all = (await openGoals(root)).filter(({ inHarness }) => !inHarness);
   // One that can go on stands before one that stopped short.
@@ -139,25 +238,44 @@ export async function planGoal(projectRoot: string, plan: PlanText): Promise<Fou
   const serving = (ids: readonly string[]) =>
     served.find(({ plans, tasks }) => plans.length === 0 && tasks.some((id) => ids.includes(id)))
       ?.goal;
-  const commands = plan.text.matchAll(/\bcleo goal [a-z]+ (?:--task[ =])?(t\d+)\b/gi);
+  const linked = made ?? serving([plan.taskId]);
+  const projects =
+    linked || !/\bgoal/i.test(plan.text)
+      ? []
+      : await projectsNamed(root, plan.text).catch(() => []);
+  const lines = plan.text.split('\n');
+  const there = goalOnItsLine(lines, projects, 'owns');
+  if (there && !isForThisComputer()) return null;
+  // A line that points to another project speaks of the goals there. Any other one is ours first.
+  const ours = lines.filter((line) => !projects.some(({ owns }) => owns(line)));
+  const free = ours.join('\n');
   const own =
-    made ??
-    serving([plan.taskId]) ??
-    goals.find(({ slug }) => namesGoal(plan.text, slug)) ??
-    serving([...commands].map((match) => match[1]?.toUpperCase() ?? ''));
-  const elsewhere =
-    own || !isForThisComputer() || !/\bgoal/i.test(plan.text)
+    linked ??
+    (there
       ? undefined
-      : await goalElsewhere(root, plan.text).catch(() => undefined);
+      : (goals.find(({ slug }) => namesGoal(free, slug)) ?? serving(commandTasks(free))));
+  const elsewhere =
+    there ??
+    (own || !isForThisComputer()
+      ? undefined
+      : (goalOnItsLine(ours, projects, 'isOn') ??
+        (await goalOnOtherLine(root, free, projects).catch(() => undefined))));
   const goal = own ?? elsewhere?.goal;
-  if (!goal) return null;
+  if (!goal) {
+    // No other goal stands in for the one a command names in its project.
+    const asked = lines.filter((line) => line.replace(ANY_GOAL_COMMAND, '') !== line);
+    const project = isForThisComputer() && projects.find(({ owns }) => asked.some(owns));
+    if (!project) return null;
+    const read = `cd ${shellQuote(project.root)} && cleo goal status --open`;
+    return { missing: `none found in project ${project.name}: ${read}` };
+  }
   const go = continueWith(goal, goal.root);
-  const there = goal.root === root ? '' : `cd ${shellQuote(goal.root)} && `;
+  const folder = goal.root === root ? '' : `cd ${shellQuote(goal.root)} && `;
   return {
     slug: goal.slug,
     status: goal.run.status,
     ...(elsewhere && { project: elsewhere.project }),
-    continue: go ? `${there}${go}` : (undriven(goal) ?? 'cleo goal status --open'),
+    continue: go ? `${folder}${go}` : (undriven(goal) ?? 'cleo goal status --open'),
     found: goal,
   };
 }

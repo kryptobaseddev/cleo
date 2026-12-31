@@ -20,7 +20,9 @@ import type { CloudOldReopen, CloudWarning } from '@cleocode/contracts';
 import { type LedgerOp, LedgerTxn } from '@cleocode/contracts/ledger';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { UNRESOLVED_INBOX_STATUSES } from './inbox.js';
+import { resentBelow } from './inherit.js';
 import { TASK_STATUS_LEAVE_OPS } from './merge/rules.js';
+import { reconcileDue } from './replica.js';
 import { hasTable } from './schema.js';
 
 /** One waiting change of a task's status or evidence. */
@@ -89,12 +91,25 @@ function* unsent(db: DatabaseSync): Generator<TaskChange> {
                     ON st.stream = s.stream AND st.replica_id = s.replica_id AND st.replica_seq = s.replica_seq
                  WHERE s.state = 'sealed')`
       : '';
+  // After a replica change they belong to the old id until the reconcile takes
+  // them over (`adoptUnsentTxns`), and are sent then.
+  const owed = reconcileDue(db) !== null;
+  const inherited = owed
+    ? `OR (t.state = 'inherited' AND t.kind <> 'retire' AND t.local_seq >= ${resentBelow(db)}${
+        inUnsentSegment === ''
+          ? ''
+          : ` AND NOT EXISTS (
+                SELECT 1 FROM _sync_segment_txn st JOIN _sync_segment s
+                    ON st.stream = s.stream AND st.replica_id = s.replica_id AND st.replica_seq = s.replica_seq
+                 WHERE st.txn = t.txn AND s.state = 'pushed')`
+      })`
+    : '';
   const packed = db
     .prepare(
       `SELECT o.body, ${opOf('t.actor')} AS op
          FROM _sync_txn t JOIN _sync_op o ON o.txn = t.txn
         WHERE o.tbl = 'tasks_tasks' AND o.o = 'U'
-          AND (t.state = 'sealed' ${inUnsentSegment})
+          AND (t.state = 'sealed' ${inUnsentSegment} ${inherited})
         ORDER BY t.local_seq, o.idx`,
     )
     .iterate() as Iterable<{ body: string; op: string }>;
@@ -107,7 +122,7 @@ function* unsent(db: DatabaseSync): Generator<TaskChange> {
               trim(json_extract(c.img, '$.status[1]'), '''') AS "to",
               json_type(c.img, '$.verification_json') IS NOT NULL AS evidence
          FROM _sync_capture c LEFT JOIN _sync_frame f ON f.frame = c.frame
-        WHERE c.state = 'live' AND c.tbl = 'tasks_tasks' AND c.op = 'U' AND c.uid IS NOT NULL
+        WHERE c.state IN ('live'${owed ? ", 'inherited'" : ''}) AND c.tbl = 'tasks_tasks' AND c.op = 'U' AND c.uid IS NOT NULL
         ORDER BY c.seq`,
     )
     .iterate() as Iterable<{
