@@ -33,13 +33,16 @@ import type {
   NexusProjectLink,
 } from '@cleocode/contracts';
 import {
+  type CloudAutonomyPreference,
   NEXUS_CLOUD_MAX_PAGES,
   NEXUS_PAGE_LIMIT_MAX,
+  nexusAccountAutonomySchema,
   nexusCloudDevicePageSchema,
   nexusCloudProjectDetailSchema,
   nexusCloudProjectPageSchema,
   nexusCloudReplicaPageSchema,
   nexusCloudWhoamiSchema,
+  type NexusCloudWhoami,
 } from '@cleocode/contracts/nexus-cloud.js';
 import { resolveCleoDir, resolveOrCwd } from '../paths.js';
 import type { RetiredReplica } from '../store/sync/replica-registry.js';
@@ -276,7 +279,47 @@ export function currentNexusCloudProject(
 export async function nexusCloudWhoami(opts: NexusCloudOptions = {}): Promise<CloudWhoamiResult> {
   const conn = await connectNexusCloud(opts);
   const whoami = await conn.get('/v1/whoami', nexusCloudWhoamiSchema);
-  return { apiUrl: conn.apiUrl, ...whoami, warnings: conn.warnings };
+  const autonomyPreference = await readNexusAutonomyPreference(conn, whoami);
+  return { apiUrl: conn.apiUrl, ...whoami, autonomyPreference, warnings: conn.warnings };
+}
+
+/**
+ * Resolve owner preference on the same authenticated device connection. Never
+ * apply a mode, sign a policy, or grant access from this result. If the server
+ * cannot confirm the current device's override, do not assume it inherits.
+ */
+export async function readNexusAutonomyPreference(
+  conn: NexusCloudConnection,
+  whoami: NexusCloudWhoami,
+): Promise<CloudAutonomyPreference> {
+  const unavailable: CloudAutonomyPreference = {
+    desired: null,
+    source: 'preserve-local',
+    status: 'unavailable',
+    effective: 'not-verified',
+  };
+  if (
+    whoami.user.id !== conn.device.userId ||
+    whoami.credential.kind !== 'device' ||
+    whoami.device?.deviceId !== conn.device.deviceId ||
+    whoami.device.state !== 'active' ||
+    !whoami.device.policy
+  ) {
+    return unavailable;
+  }
+
+  const override = whoami.device.policy.autonomy;
+  if (override !== null) {
+    return { desired: override, source: 'device', status: 'selected', effective: 'not-verified' };
+  }
+  try {
+    const account = await conn.get('/v1/account/preferences', nexusAccountAutonomySchema);
+    return account.autonomy === null
+      ? { ...unavailable, status: 'unset' }
+      : { desired: account.autonomy, source: 'account', status: 'selected', effective: 'not-verified' };
+  } catch {
+    return unavailable;
+  }
 }
 
 /** Options for {@link listNexusCloudDevices}. */

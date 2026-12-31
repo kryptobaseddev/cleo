@@ -333,6 +333,67 @@ describe('cloud whoami (E2)', () => {
     expect(JSON.stringify(result)).not.toContain('cnx_d1_');
   });
 
+  it('reads the inherited account preference with the same device credential without applying it', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toEqual({
+      desired: 'yolo',
+      source: 'account',
+      status: 'selected',
+      effective: 'not-verified',
+    });
+    expect(server.calls.map((c) => [c.method, c.url.pathname])).toEqual([
+      ['GET', '/v1/whoami'],
+      ['GET', '/v1/account/preferences'],
+    ]);
+    expect(server.calls.every((c) => c.auth === `Bearer ${token}`)).toBe(true);
+  });
+
+  it('prefers explicit device autonomy without reading the account', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: 'strict' } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: 'strict', source: 'device' });
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it('preserves local policy when the override is unavailable or the device differs', async () => {
+    await signIn();
+    for (const device of [
+      deviceView,
+      { ...deviceView, policy: { autonomy: 'new-mode' } },
+      { ...deviceView, deviceId: OTHER_DEVICE, policy: { autonomy: null } },
+      { ...deviceView, state: 'revoked', policy: { autonomy: 'yolo' } },
+    ]) {
+      const server = mockServer({
+        '/v1/whoami': () => ok({ ...whoami, device }),
+        '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+      expect(server.calls).toHaveLength(1);
+    }
+  });
+
+  it('preserves local policy for null, an older API or denied preference read', async () => {
+    await signIn();
+    for (const response of [() => ok({ autonomy: null }), () => ok({}), () => fail(403, 'E_FORBIDDEN')]) {
+      const server = mockServer({
+        '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+        '/v1/account/preferences': response,
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    }
+  });
+
   it('refuses with E_NEXUS_DEVICE_REQUIRED when CLEO_NEXUS_DEVICE=0', async () => {
     process.env[NEXUS_DEVICE_ENV] = '0';
     const server = mockServer({});
