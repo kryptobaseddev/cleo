@@ -183,7 +183,9 @@ import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
 import { sealPending } from '../store/sync/sealer.js';
 import { unpushedSegments } from '../store/sync/segments.js';
+import { suspectTables } from '../store/sync/structural.js';
 import { firstBadTxnSignature, signTxn } from '../store/sync/txn-signing.js';
+import { describeHeld, type HeldDeletes } from '../store/sync/unrecorded-deletes.js';
 import {
   buildVaultManifest,
   type CarriedMachineState,
@@ -2934,6 +2936,7 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
       message: `an older CLEO had prepared rows to send that stay on this computer now; they are still in the store and were left out: ${reconciled.keptHere.map((k) => `${k.table} ${k.rows}`).join(', ')}`,
     });
   }
+  if (reconciled !== null) conn.warnings.push(...heldDeleteWarnings(reconciled.heldDeletes));
   if (reconciled !== null && reconciled.undecided > 0) {
     conn.warnings.push({
       code: 'W_SYNC_RECEIVED_UNDECIDED',
@@ -2958,6 +2961,17 @@ function leftOutWarnings(rows: ReadonlyArray<{ readonly reason: string }>): Clou
     {
       code: 'W_SYNC_MERGE_UNRESOLVED',
       message: `${rows.length} row(s) of the stream do not fit here yet and wait; every sync tries them again, and until then this store writes no snapshot: ${namedRows(rows)}. All of them: \`cleo cloud status\``,
+    },
+  ];
+}
+
+/** Deletes an older CLEO recorded for rows that were only missing here, held back and named (T16784). */
+function heldDeleteWarnings(held: readonly HeldDeletes[]): CloudWarning[] {
+  if (held.length === 0) return [];
+  return [
+    {
+      code: 'W_SYNC_DELETES_HELD',
+      message: `an older CLEO had recorded deletes for rows that were only missing here; they were not sent, other computers keep the rows, and they are brought back here: ${describeHeld(held)}. If one of them was meant, delete it again`,
     },
   ];
 }
@@ -3333,6 +3347,7 @@ async function pushWithSession(
         message: `${t.streamId}: capture ${h.firstSeq} is held (${h.reason}); later changes wait behind it`,
       });
     }
+    for (const w of heldDeleteWarnings(report.heldDeletes)) warn(w);
     // T13721: doc rows travel in segments, their bodies as stream blobs.
     if (t.scope === 'project' && report.refused === null) {
       const { pushDocBytes } = await import('./doc-bytes.js');
@@ -3476,16 +3491,17 @@ async function bringBackMissing(
           message: `${back.reduce((n, b) => n + b.uids.length, 0)} row(s) this store had lost came back from the stream: ${back.map((b) => `${b.table} ${b.uids.length}`).join(', ')}`,
         });
       }
-      // Clear the mark where nothing else is left to repair: other repairs stay a command of their own.
-      const done = tables.filter((table) => {
-        const plan = planRepair(db, scope, table);
-        return plan.inserts.length + plan.updates.length + plan.missing.length === 0;
-      });
-      if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
     } catch (err) {
       cause = `; they could not be fetched: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
+  // Clear the mark where nothing is left to repair, also where a reconcile brought the rows
+  // back (T16784): other repairs stay a command of their own.
+  const done = suspectTables(db).filter((table) => {
+    const plan = planRepair(db, scope, table);
+    return plan.inserts.length + plan.updates.length + plan.missing.length === 0;
+  });
+  if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
   const left = missingRows(db, scope);
   if (left.length > 0) {
     conn.warnings.push({
