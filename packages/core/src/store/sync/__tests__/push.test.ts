@@ -11,6 +11,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { inflateRawSync } from 'node:zlib';
+import { AppendSegmentRequest } from '@cleocode/contracts/cloud';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   _resetDualScopeDbCache,
@@ -30,6 +32,7 @@ import { MAX_DRIFT_MS, parseHlc } from '../hlc.js';
 import { CLOCK_AHEAD_KEY, pushStream, type SegmentUploader } from '../push.js';
 import { ensureProjectReplica, storeHwm } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
+import { queueRetireTxn } from '../retire.js';
 import { sealPending } from '../sealer.js';
 import { type PersistedSegment, unpushedSegments } from '../segments.js';
 
@@ -171,6 +174,60 @@ describe('pushStream (S4-2)', () => {
     const again = await pushStream(db, opts(replica, server));
     expect(again).toMatchObject({ sealed: 0, built: 0, pushed: 0 });
     expect(server.sent).toHaveLength(1);
+  });
+
+  it.each([
+    ['packed by this version', false],
+    ['packed by an older one and refused since', true],
+  ])('a retirement %s reaches the server, and what follows it (T16699)', async (_, older) => {
+    const { db, replica } = await pushing();
+    const server = fakeServer();
+    /** As the server: its contract first. */
+    const upload: SegmentUploader = async (seg) => {
+      const ok = AppendSegmentRequest.safeParse({
+        replicaId: seg.replica,
+        deviceId: '0192dddd-7f00-4000-8000-00000000000d',
+        segmentHash: seg.segmentHash,
+        replicaSeq: seg.replicaSeq,
+        signature: Buffer.from('sig').toString('base64'),
+        ciphertext: seg.sealed.toString('base64'),
+        ...seg.meta,
+        txnDeltas: [...(seg.meta.txnDeltas ?? [])],
+      });
+      if (!ok.success) throw new Error('E_VALIDATION');
+      return server.upload(seg);
+    };
+    db.exec('BEGIN IMMEDIATE');
+    queueRetireTxn(db, {
+      scope: 'project',
+      stream: STREAM,
+      retire: { replica: 'old', successor: replica, lastReplicaSeq: 3 },
+      nowMs: ++clock,
+    });
+    db.exec('COMMIT');
+    write(db, addTask('T1'));
+    if (older) {
+      const down = { ...opts(replica, server), upload: () => Promise.reject(new Error('down')) };
+      await expect(pushStream(db, down)).rejects.toThrow('down');
+      // As it counted: a retirement as nothing. The bytes were sealed under that count.
+      db.exec(`UPDATE _sync_segment SET meta_json = json_set(meta_json, '$.opCount', 1),
+        sealed = CAST('sealed under the old count' AS BLOB)`);
+      write(db, addTask('T2'));
+    }
+    const r = await pushStream(db, { ...opts(replica, server), upload });
+    expect(r).toMatchObject({ refused: null, pushed: older ? 2 : 1 });
+    expect([...server.stored.keys()]).toEqual(older ? [0, 1] : [0]);
+    const [first] = server.sent;
+    const txns = JSON.parse(
+      inflateRawSync(first?.sealed ?? Buffer.alloc(0)).toString('utf8'),
+    ) as Array<{ kind: string; ops: Array<{ u: string }> }>;
+    expect(txns.map((t) => [t.kind, t.ops.map((op) => op.u)])).toEqual([
+      ['retire', []],
+      ['write', ['uid-T1']],
+    ]);
+    // Sent once: the next run has nothing to do.
+    const again = await pushStream(db, { ...opts(replica, server), upload });
+    expect(again).toMatchObject({ refused: null, built: 0, pushed: 0 });
   });
 
   it('stops before a segment an older release packed with rows that stay here now (T16694)', async () => {

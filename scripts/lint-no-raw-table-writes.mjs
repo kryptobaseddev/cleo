@@ -488,7 +488,7 @@ export const EXEMPT = {
   'packages/core/src/store/sync/schema.ts': { _sync_meta: { count: 1, reason: SYNC_BOOKKEEPING } },
   'packages/core/src/store/sync/repair.ts': {
     _sync_capture: {
-      count: 3,
+      count: 2,
       reason:
         "repair diff (local-only): writes THIS store's repair captures (I/U from the live row, D for an orphan) and their clocks (T16418) for the sealer to seal (§4.4, T12987)",
     },
@@ -598,9 +598,9 @@ export const EXEMPT = {
         'sealer row meta (local-only): marks a row sent once a persisted segment carries it (§2.8 step 6, T12343)',
     },
     _sync_segment: {
-      count: 2,
+      count: 3,
       reason:
-        'segment outbox (local-only): the exact sealed bytes persisted before push, and the server acknowledgement (§2.8, T12343)',
+        'segment outbox (local-only): the exact sealed bytes persisted before push, and the server acknowledgement (§2.8, T12343); seals a segment again whose op count the server refuses, under its own number (T16699)',
     },
     _sync_segment_txn: {
       count: 1,

@@ -69,6 +69,7 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
 import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
+import { restoreMissingRows } from '../apply/restore-missing.js';
 import {
   captureTableDef,
   dropCaptureTriggers,
@@ -91,7 +92,7 @@ import {
 } from '../pull.js';
 import { pushStream } from '../push.js';
 import { reconcileCopy } from '../reconcile-copy.js';
-import { planRepair, repairSuspectTables } from '../repair.js';
+import { missingRows, planRepair, repairSuspectTables } from '../repair.js';
 import { activeReplica, ensureProjectReplica, rebindReplica, reconcileDue } from '../replica.js';
 import { ReplicaRegistry } from '../replica-registry.js';
 import { readRowMetaFull, restoreRowMeta } from '../row-meta.js';
@@ -486,7 +487,7 @@ describe('two devices editing one task converge (T13371)', () => {
       settle(r);
       const plan = planRepair(r.db, 'project', 'tasks_tasks');
       expect(plan.skipped).toBeNull();
-      expect(plan.inserts.length + plan.updates.length + plan.deletes.length).toBe(0);
+      expect(plan.inserts.length + plan.updates.length + plan.missing.length).toBe(0);
     }
   });
 
@@ -639,6 +640,36 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     registry: new ReplicaRegistry(join(dir, `registry-${name}.json`), r.device),
   });
 
+  /** The stream's merged state, as the vault builds it in a scratch store. */
+  async function mergedState(
+    stream: Stream,
+    openSecrets?: (merged: DatabaseSync) => ReturnType<typeof prepareSecretOpens>,
+  ): Promise<DatabaseSync> {
+    const scratch = join(dir, `scratch-${randomUUID()}`);
+    mkdirSync(scratch, { recursive: true });
+    const merged = getDualScopeNativeDb(
+      await openDualScopeDbAtPath('project', join(scratch, 'cleo.db'), undefined, {
+        dedicated: true,
+        syncMode: 'off',
+      }),
+    );
+    setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
+    const pulled = await pullStream(merged, {
+      scope: 'project',
+      stream: STREAM,
+      replica: randomUUID(),
+      pull: stream.pull,
+      verify: () => null,
+      initialCursor: START,
+      now: nextClock,
+      env: {},
+      seal: () => {},
+      ...(openSecrets ? { openSecrets: () => openSecrets(merged) } : {}),
+    });
+    expect(pulled.refused).toBeNull();
+    return merged;
+  }
+
   const WAYS: ReadonlyArray<{
     readonly way: string;
     readonly change: (
@@ -653,28 +684,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       way: 'a copy that reconciles with the stream',
       change: async (a, stream, env, openSecrets) => {
         rebindReplica(a.db, openOptions(a, 'a'), 'device-reenrolled');
-        const scratch = join(dir, `scratch-${randomUUID()}`);
-        mkdirSync(scratch, { recursive: true });
-        const merged = getDualScopeNativeDb(
-          await openDualScopeDbAtPath('project', join(scratch, 'cleo.db'), undefined, {
-            dedicated: true,
-            syncMode: 'off',
-          }),
-        );
-        setSyncFlag(merged, 'sync.pull', true, { schemaRoot: SYNC_SCHEMA, allowUnreleased: true });
-        const pulled = await pullStream(merged, {
-          scope: 'project',
-          stream: STREAM,
-          replica: randomUUID(),
-          pull: stream.pull,
-          verify: () => null,
-          initialCursor: START,
-          now: nextClock,
-          env: {},
-          seal: () => {},
-          ...(openSecrets ? { openSecrets: () => openSecrets(merged) } : {}),
-        });
-        expect(pulled.refused).toBeNull();
+        const merged = await mergedState(stream, openSecrets);
         const report = reconcileCopy(a.db, merged, {
           scope: 'project',
           stream: STREAM,
@@ -1191,47 +1201,47 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
     });
 
-    describe('a delete that is older than the last edit of the row', () => {
-      /**
-       * B's epic under the number of an unsent task of A, and a third device that
-       * edits after B's delete, which B sends only once A took the stream over.
-       */
-      async function lateDelete(gone: string, edit: string) {
-        const { a, b, stream } = await sharedRows();
-        const c = await open('c', 'dev-b');
-        const joined = joinStream(c.db, {
-          scope: 'project',
-          stream: STREAM,
-          cursor: START,
-          now: nextClock,
-          allowUnreleased: true,
-        });
-        expect(joined.refused).toBeNull();
-        const hundred = (on: string): string =>
-          newTask('T100')
-            .replace("'task'", "'epic'")
-            .replace("'uid-T100', 'fp-T100'", `'uid-${on}100', 'fp-${on}100'`);
-        write(a.db, hundred('A'));
-        settle(a);
-        write(b.db, hundred('B'));
-        await push(b, stream);
-        await pull(c, stream);
-        write(b.db, `DELETE FROM tasks_tasks WHERE uid = '${gone}'`);
-        settle(b);
-        write(c.db, edit);
-        await push(c, stream);
-        await change(a, stream);
-        const settled = async (): Promise<void> => {
-          for (let round = 0; round < 3; round++) {
-            for (const r of [b, a, c]) {
-              await push(r, stream);
-              await pull(r, stream);
-            }
+    /**
+     * B's epic under the number of an unsent task of A, and a third device that
+     * edits after B's delete, which B sends only once A took the stream over.
+     */
+    async function lateDelete(gone: string, edit: string) {
+      const { a, b, stream } = await sharedRows();
+      const c = await open('c', 'dev-b');
+      const joined = joinStream(c.db, {
+        scope: 'project',
+        stream: STREAM,
+        cursor: START,
+        now: nextClock,
+        allowUnreleased: true,
+      });
+      expect(joined.refused).toBeNull();
+      const hundred = (on: string): string =>
+        newTask('T100')
+          .replace("'task'", "'epic'")
+          .replace("'uid-T100', 'fp-T100'", `'uid-${on}100', 'fp-${on}100'`);
+      write(a.db, hundred('A'));
+      settle(a);
+      write(b.db, hundred('B'));
+      await push(b, stream);
+      await pull(c, stream);
+      write(b.db, `DELETE FROM tasks_tasks WHERE uid = '${gone}'`);
+      settle(b);
+      write(c.db, edit);
+      await push(c, stream);
+      await change(a, stream);
+      const settled = async (): Promise<void> => {
+        for (let round = 0; round < 3; round++) {
+          for (const r of [b, a, c]) {
+            await push(r, stream);
+            await pull(r, stream);
           }
-        };
-        return { a, b, c, stream, settled };
-      }
+        }
+      };
+      return { a, b, c, stream, settled };
+    }
 
+    describe('a delete that is older than the last edit of the row', () => {
       it('ends a waiting row', async () => {
         const { a, b, c, settled } = await lateDelete(
           'uid-B100',
@@ -1258,6 +1268,56 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
         expect(await waitingAt(a)).toEqual([]);
         for (const r of [a, b, c]) expect(has(r, 'uid-T4')).toBe(false);
         expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
+      });
+    });
+
+    describe('the row a waiting one points to is deleted', () => {
+      const parentOf = (r: Replica, id: string): unknown =>
+        r.db.prepare('SELECT parent_id FROM tasks_tasks WHERE id = ?').get(id)?.parent_id;
+
+      it('a waiting field ends empty, as on the other devices', async () => {
+        const { a, b, c, settled } = await lateDelete(
+          'uid-B100',
+          "UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T4'",
+        );
+        expect((await waitingAt(a)).map((r) => r.uid).sort()).toEqual(['uid-B100', 'uid-T4']);
+        await settled();
+        expect(await waitingAt(a)).toEqual([]);
+        for (const r of [a, b, c])
+          expect([titleOf(r, 'T4'), parentOf(r, 'T4')]).toEqual(['shared', null]);
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
+      });
+
+      it('a waiting child row comes without it', async () => {
+        const { a, c, settled } = await lateDelete(
+          'uid-B100',
+          `${newTask('T101')} UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T101'`,
+        );
+        expect((await waitingAt(a)).map((r) => r.uid).sort()).toEqual(['uid-B100', 'uid-T101']);
+        await settled();
+        expect(await waitingAt(a)).toEqual([]);
+        for (const r of [a, c])
+          expect([titleOf(r, 'T101'), parentOf(r, 'T101')]).toEqual(['shared', null]);
+        expect(contentChecksums(a.db)).toEqual(contentChecksums(c.db));
+      });
+
+      it('a waiting field ends once the stream has a newer value of this store for it', async () => {
+        const { a, stream } = await lateDelete(
+          'uid-T3',
+          "UPDATE tasks_tasks SET parent_id = 'T100' WHERE id = 'T4'",
+        );
+        write(
+          a.db,
+          `${newTask('T90').replace("'task'", "'epic'")} UPDATE tasks_tasks SET parent_id = 'T90' WHERE id = 'T4'`,
+        );
+        // Unsent, the stream has not decided it yet, so the field still waits.
+        await pull(a, stream);
+        expect((await waitingAt(a)).map((r) => r.uid).sort()).toEqual(['uid-B100', 'uid-T4']);
+        await push(a, stream);
+        await pull(a, stream);
+        expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
+        expect(parentOf(a, 'T4')).toBe('T90');
       });
     });
 
@@ -1297,6 +1357,21 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(await waitingAt(a)).toEqual([]);
       await settleAll(a, b, stream);
       for (const r of [a, b]) expect(has(r, 'uid-B100')).toBe(false);
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
+    it('a row that still waits after a second replica change is named once, and comes', async () => {
+      const { a, b, stream } = await clash();
+      await change(a, stream);
+      expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
+      expect(
+        a.db.prepare("SELECT count(*) AS n FROM _sync_inbox WHERE status = 'pending'").get(),
+      ).toEqual({ n: 1 });
+      await settleAll(a, b, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      for (const r of [a, b]) {
+        for (const uid of ['uid-A100', 'uid-B100']) expect(has(r, uid)).toBe(true);
+      }
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
     });
 
@@ -1474,7 +1549,7 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     expect(drained.apply?.undoBudget).toMatchObject({ state: 'ok', bytes: 0, exceededAt: null });
   });
 
-  it('a repaired delete shows the reopen it removes, and a repaired insert loses to a newer row', async () => {
+  it('a lost row never removes a reopen made elsewhere, and a repaired insert loses to a newer row', async () => {
     const { a, b, stream } = await sharedRows();
     settle(a);
     const pipeline = (status: string, at: string): string =>
@@ -1502,22 +1577,173 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       now: nextClock,
     });
     const counts = Object.fromEntries(report.tables.map((t) => [t.table, t.counts]));
-    expect(counts['tasks_tasks']?.deletes).toBe(2);
+    expect(counts['tasks_tasks']).toMatchObject({ missing: 2 });
     expect(counts['tasks_lifecycle_pipelines']?.inserts).toBe(1);
     await settleAll(a, b, stream);
+    restoreMissingRows(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      nowIso: new Date(nextClock()).toISOString(),
+      tables: ['tasks_tasks'],
+      merged: { db: await mergedState(stream), secrets: false },
+    });
+    await settleAll(a, b, stream);
     for (const r of [a, b]) {
-      expect([titleOf(r, 'T2'), titleOf(r, 'T5')]).toEqual([undefined, undefined]);
-      const shown = listConflicts(r.db, { stream: STREAM })
-        .filter((c) => c.table === 'tasks_tasks')
-        .map((c) => `${c.kind} ${c.uid}`);
-      // A had no row left when the reopen came; B had the reopened row when the delete came.
-      expect([...new Set(shown)], 'only the reopened task was changed since').toEqual([
-        r === a ? 'edit-vs-delete uid-T2' : 'delete-vs-edit uid-T2',
-      ]);
+      expect(titleOf(r, 'T5')).toBe('shared');
+      expect(
+        r.db.prepare("SELECT status, completed_at FROM tasks_tasks WHERE id = 'T2'").get(),
+      ).toEqual({ status: 'pending', completed_at: null });
       expect(r.db.prepare('SELECT id, status FROM tasks_lifecycle_pipelines').all()).toEqual([
         { id: 'pipeline-T1', status: 'completed' },
       ]);
     }
+  });
+
+  it('rows a store lost to damage are never deleted elsewhere, and come back from its journal (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, newTask('T6'));
+    retitle(b, 'T5', 'newest, from B');
+    await push(b, stream);
+    await settleAll(a, b, stream);
+    const label = "INSERT INTO tasks_task_labels (task_id, label) VALUES ('T4', 'kept')";
+    write(a.db, label);
+    await settleAll(a, b, stream);
+    const all = (r: Replica) =>
+      r.db.prepare('SELECT uid, id, title, status FROM tasks_tasks ORDER BY id').all();
+    const want = all(b);
+    // T4 and its label are A's own, T6 came from B, and T5 has a newer title from B.
+    dropCaptureTriggers(a.db);
+    a.db.exec(`DELETE FROM tasks_tasks WHERE id IN ('T4', 'T5', 'T6');
+      DELETE FROM tasks_task_labels WHERE task_id = 'T4'`);
+    installCaptureTriggers(a.db, 'project');
+    const tables = ['tasks_tasks', 'tasks_task_labels'];
+    markSuspect(a.db, 'project', tables);
+    const run = () =>
+      repairSuspectTables(a.db, {
+        scope: 'project',
+        replica: replicaOf(a),
+        env: {},
+        allowUnreleased: true,
+        now: nextClock,
+      });
+    const lost = run();
+    expect(lost.tables.map((t) => [t.table, t.counts.missing]).sort()).toEqual([
+      ['tasks_task_labels', 1],
+      ['tasks_tasks', 3],
+    ]);
+    await settleAll(a, b, stream);
+    expect(all(b), 'B lost a row to the damage on A').toEqual(want);
+
+    const metaBefore = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T5');
+    const back = restoreMissingRows(a.db, {
+      scope: 'project',
+      replica: replicaOf(a),
+      nowIso: new Date(nextClock()).toISOString(),
+      tables,
+    });
+    expect(back.map((t) => [t.table, t.uids.length]).sort()).toEqual([
+      ['tasks_task_labels', 1],
+      ['tasks_tasks', 3],
+    ]);
+    expect(all(a)).toEqual(want);
+    expect(readRowMetaFull(a.db, 'tasks_tasks', 'uid-T5')).toEqual(metaBefore);
+    const sent = (a.db.prepare('SELECT count(*) AS n FROM _sync_txn').get() as { n: number }).n;
+    const after = run();
+    expect(
+      after.tables.every((t) => t.cleared),
+      JSON.stringify(after.tables),
+    ).toBe(true);
+    expect(
+      after.tables.map((t) => t.ledger),
+      'the row counter drifted',
+    ).toEqual([null, null]);
+    expect(
+      (a.db.prepare('SELECT count(*) AS n FROM _sync_txn').get() as { n: number }).n,
+      'a row brought back was sealed as a new change',
+    ).toBe(sent);
+    await settleAll(a, b, stream);
+    for (const r of [a, b]) expect(all(r)).toEqual(want);
+  });
+
+  /** Rows gone from the table alone, as after damage. */
+  function lose(r: Replica, table: string, where: string): void {
+    dropCaptureTriggers(r.db);
+    r.db.exec(`DELETE FROM ${table} WHERE ${where}`);
+    installCaptureTriggers(r.db, 'project');
+    markSuspect(r.db, 'project', [table]);
+  }
+  const repairOf = (r: Replica) =>
+    repairSuspectTables(r.db, {
+      scope: 'project',
+      replica: replicaOf(r),
+      env: {},
+      allowUnreleased: true,
+      now: nextClock,
+    });
+  const restoreOf = (r: Replica, table: string, merged?: DatabaseSync, secrets = false) =>
+    restoreMissingRows(r.db, {
+      scope: 'project',
+      replica: replicaOf(r),
+      nowIso: new Date(nextClock()).toISOString(),
+      tables: [table],
+      ...(merged ? { merged: { db: merged, secrets } } : {}),
+    });
+
+  it('lost rows known only from a snapshot are all named, never deleted, and come from the stream (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    write(b.db, Array.from({ length: 25 }, (_, i) => newTask(`T${50 + i}`)).join('\n'));
+    await push(b, stream);
+    await settleAll(a, b, stream);
+    const want = contentChecksums(b.db);
+    const meta = readRowMetaFull(a.db, 'tasks_tasks', 'uid-T50');
+    // A computer restored from a snapshot has neither op of these rows.
+    a.db.exec('DELETE FROM _sync_op; DELETE FROM _sync_inbox');
+    lose(a, 'tasks_tasks', "id BETWEEN 'T50' AND 'T74'");
+    const named = repairOf(a).tables[0];
+    expect(named?.sample.missing).toHaveLength(25);
+    expect(named?.reason).toContain('cleo cloud sync');
+    expect(named?.reason).not.toMatch(/--delete/);
+    expect(restoreOf(a, 'tasks_tasks')).toEqual([]);
+
+    const before = stream.segments.length;
+    const back = restoreOf(a, 'tasks_tasks', await mergedState(stream));
+    expect(back[0]?.uids).toHaveLength(25);
+    expect(repairOf(a).tables[0]).toMatchObject({ cleared: true, ledger: null });
+    expect(readRowMetaFull(a.db, 'tasks_tasks', 'uid-T50')?.hlc).toBe(meta?.hlc);
+    await settleAll(a, b, stream);
+    expect(stream.segments.slice(before).flatMap(decode)).toEqual([]);
+    for (const r of [a, b]) expect(contentChecksums(r.db)).toEqual(want);
+  });
+
+  it('a lost row with a secret comes back only with its secret (T16720)', async () => {
+    const { a, b, stream } = await sharedRows();
+    const secretKey = secretValuesKey(randomBytes(32));
+    write(
+      a.db,
+      `INSERT INTO tasks_playbook_runs (run_id, playbook_name, playbook_hash, started_at)
+         VALUES ('run-1', 'rcasd', 'hash-1', '2026-10-14 17:42:00');
+       INSERT INTO tasks_playbook_approvals (approval_id, run_id, node_id, token, requested_at)
+         VALUES ('appr-1', 'run-1', 'gate', 'tok-1', '2026-10-14 17:42:01');`,
+    );
+    await push(a, stream, await prepareSecretSeals(a.db, 'project', secretKey));
+    await pull(b, stream, () => prepareSecretOpens(b.db, 'project', STREAM, secretKey));
+    await pull(a, stream);
+    const table = 'tasks_playbook_approvals';
+    lose(a, table, "approval_id = 'appr-1'");
+    const lost = repairOf(a).tables[0];
+    expect(lost?.counts).toMatchObject({ missing: 1 });
+    expect(lost?.reason).toMatch(/hold a secret .* stay missing here for now/);
+    expect(lost?.reason).not.toMatch(/cloud sync`|delete/i);
+    expect(missingRows(a.db, 'project')).toMatchObject([{ table, fetchable: false }]);
+    expect(restoreOf(a, table), 'its secret was not proven').toEqual([]);
+    const merged = await mergedState(stream, (db) =>
+      prepareSecretOpens(db, 'project', STREAM, secretKey),
+    );
+    expect(restoreOf(a, table, merged), 'a state without this machine secrets').toEqual([]);
+    expect(restoreOf(a, table, merged, true)).toHaveLength(1);
+    const token = (r: Replica) => r.db.prepare(`SELECT token FROM ${table}`).get();
+    expect(token(a)).toEqual({ token: 'tok-1' });
+    expect(token(a)).toEqual(token(b));
   });
 
   it('a repair of a write made behind the journal beats neither a newer edit nor a reopen, and shows both', async () => {

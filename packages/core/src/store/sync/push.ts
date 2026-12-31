@@ -46,6 +46,7 @@ import {
   type PersistedSegment,
   type SegmentSealer,
   unpushedSegments,
+  withCountedRetire,
 } from './segments.js';
 
 /** `MAX_DRIFT` (§1.3, Q6): how far this device's clock may run ahead of the server's. */
@@ -283,10 +284,12 @@ export async function pushStream(
   let pushed = 0;
   let duplicates = 0;
   let lastServerSeq: number | null = null;
-  for (const seg of unpushedSegments(db, o.stream, o.replica)) {
+  for (const packed of unpushedSegments(db, o.stream, o.replica)) {
     // One the server already has is only confirmed. A sealed segment is never
-    // changed or skipped: its number and its bytes stand (§2.8).
-    const onServer = o.serverLastReplicaSeq !== null && seg.replicaSeq <= o.serverLastReplicaSeq;
+    // changed or skipped: its number and its bytes stand (§2.8), but for one
+    // the server's contract refuses for its count (T16699).
+    const onServer = o.serverLastReplicaSeq !== null && packed.replicaSeq <= o.serverLastReplicaSeq;
+    const seg = onServer ? packed : withCountedRetire(db, packed, o);
     const kept = onServer ? 0 : deviceOnlyRowsIn(db, o.scope, seg);
     if (kept > 0) {
       return empty(o.stream, {

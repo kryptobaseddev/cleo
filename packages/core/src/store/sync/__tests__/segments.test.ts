@@ -29,6 +29,7 @@ import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capt
 import { setSyncFlag } from '../flags.js';
 import { UNDO_ENABLED_KEY } from '../genesis.js';
 import { storeHwm } from '../replica.js';
+import { queueRetireTxn } from '../retire.js';
 import { putSyncMeta } from '../schema.js';
 import { LEGACY_GROUPS_KEY, sealPending } from '../sealer.js';
 import {
@@ -349,6 +350,32 @@ describe('segment outbox: T13287 review fixes', () => {
     write(db, addTask('B', 'b'));
     expect(build(db, sealer)?.replicaSeq).toBe(1);
     expect(storeHwm(db, REPLICA)).toEqual({ [STREAM]: 1 });
+  });
+
+  it.each([
+    0, 1,
+  ])('a retirement is sent in a form the server takes, with %i other transaction(s) (T16699)', async (others) => {
+    const db = await store();
+    const retire = { replica: 'old', successor: REPLICA, lastReplicaSeq: 3 };
+    db.exec('BEGIN IMMEDIATE');
+    queueRetireTxn(db, { scope: 'project', stream: STREAM, retire, nowMs: Date.now() });
+    db.exec('COMMIT');
+    if (others > 0) write(db, addTask('A', 'a'));
+    const { sealer } = recordingSealer();
+    const seg = build(db, sealer);
+    if (!seg) throw new Error('nothing was packed');
+    const taken = AppendSegmentRequest.safeParse({
+      replicaId: REPLICA,
+      deviceId: '0192dddd-7f00-4000-8000-00000000000d',
+      segmentHash: seg.segmentHash,
+      replicaSeq: seg.replicaSeq,
+      signature: Buffer.from('sig').toString('base64'),
+      ciphertext: seg.sealed.toString('base64'),
+      ...seg.meta,
+      txnDeltas: [...(seg.meta.txnDeltas ?? [])],
+    });
+    expect(taken.error?.issues ?? []).toEqual([]);
+    expect(seg.txns).toHaveLength(1 + others);
   });
 
   describe('what an older release recorded of a table that stays here (T16694)', () => {
