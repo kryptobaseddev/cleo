@@ -22,6 +22,8 @@ whole store was refused as "another process has it open".
 - A docs database that was written to after it was copied is not replaced. Before
   the store is swapped this stops the restore; after it the restore is partial and
   names the database. Such a row used to be in no kept file.
+- A read-only store or docs database is restored and undone too. A read-only docs
+  database used to be called one that another process has open.
 - A live docs byte file that cannot be read stops the restore, and the dry run
   says so. It used to be replaced without a copy. The message says how to move the
   file away and what is lost then.

@@ -53,7 +53,10 @@
 
 import { randomUUID } from 'node:crypto';
 import {
+  accessSync,
+  chmodSync,
   closeSync,
+  constants,
   copyFileSync,
   existsSync,
   fsyncSync,
@@ -405,7 +408,11 @@ async function onPrivateCopies<T>(
   );
   try {
     copyingInto(sources, () => {
-      for (const { from, to } of parts) copyFileSync(from, join(scratch, to));
+      for (const { from, to } of parts) {
+        copyFileSync(from, join(scratch, to));
+        // A read-only store gives a read-only copy, whose WAL SQLite cannot fold (T16481).
+        chmodSync(join(scratch, to), 0o600);
+      }
     });
     return use(databases.map((_, i) => join(scratch, `copy-${i}.db`)));
   } finally {
@@ -418,7 +425,18 @@ async function onPrivateCopies<T>(
  * when it can, a failure to lock the live store means that somebody holds it.
  */
 async function lockProbeWorks(fileOf: (suffix: string) => string): Promise<boolean> {
+  if (!canWrite(fileOf(''))) return false;
   return onPrivateCopies([fileOf], ([copy]) => copy !== undefined && takesLocks(copy));
+}
+
+/** Whether this user may write `file`: on a read-only one SQLite takes no lock, whoever holds it. */
+function canWrite(file: string): boolean {
+  try {
+    accessSync(file, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** {@link lockProbeWorks} on a copy that is there; like every close, it folds the WAL in. */
@@ -515,9 +533,10 @@ async function dryRunRefusal(
   }
 }
 
-/** Copy `from` to `to` and flush it to disk. */
+/** Copy `from` to `to`, writable for its owner, and flush it to disk. */
 function copyDurable(from: string, to: string): void {
   copyFileSync(from, to);
+  chmodSync(to, statSync(from).mode | 0o600);
   const fd = openSync(to, 'r+');
   try {
     fsyncSync(fd);
@@ -829,7 +848,9 @@ async function keepLiveDocs(
             keptSidecar(kept, s),
       ),
       (scratch) => {
-        const states = scratch.map(inspectDocsCopy);
+        const states = scratch.map((copy, i) =>
+          inspectDocsCopy(copy, canWrite(live[i]?.file ?? '')),
+        );
         const captured = backupDocsBytes(
           cleoDir,
           sqliteDir,
@@ -1013,9 +1034,12 @@ function walHeaderSound(wal: string): boolean {
 
 /**
  * What a private copy of a kept docs database tells: whether it is damaged, and
- * {@link KeptDocsDb.folded}. It is folded afterwards.
+ * {@link KeptDocsDb.folded} (`writable`: the live file). It is folded afterwards.
  */
-function inspectDocsCopy(copy: string): { damaged: boolean; folded: string | null } {
+function inspectDocsCopy(
+  copy: string,
+  writable: boolean,
+): { damaged: boolean; folded: string | null } {
   const isDamaged = (ask: () => boolean): boolean => {
     try {
       return ask();
@@ -1026,7 +1050,7 @@ function inspectDocsCopy(copy: string): { damaged: boolean; folded: string | nul
   };
   // The WAL is asked before the probe folds it in or drops it.
   const loses = isDamaged(() => losesWalCommits(copy));
-  const folded = takesLocks(copy) ? repairFileHash(copy) : null;
+  const folded = writable && takesLocks(copy) ? repairFileHash(copy) : null;
   return { damaged: loses || isDamaged(() => integrityCheck(copy) !== 'ok'), folded };
 }
 

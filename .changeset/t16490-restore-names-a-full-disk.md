@@ -21,6 +21,7 @@ advised to stop every process.
   when the store was not replaced yet, and names the file. The recorded hashes of
   both decide. A WAL that fits neither store stays where it is, and the open is
   refused with what to do; the advice to remove a marker names such a WAL too.
+  `cleo doctor` then reports `interrupted_restore` as an error and exits 2.
 - A restore marker that a full disk leaves empty is removed, and one that a kill
   leaves empty is ignored after 10 seconds. It used to refuse every later open of
   the store.

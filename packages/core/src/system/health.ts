@@ -21,6 +21,7 @@ import { stuckProcessesDoctorCheck } from '../doctor/stuck-processes.js';
 import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
+import { CleoError } from '../errors.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import {
   checkCaampBinary,
@@ -627,6 +628,13 @@ export async function getSystemHealth(
         });
       }
     } catch (error) {
+      // Every command refuses such a store, and only the operator can end that.
+      if (error instanceof CleoError && error.codeName === 'E_STORE_RESTORING')
+        checks.push({
+          name: 'interrupted_restore',
+          status: 'fail',
+          message: `${error.message}. Fix: ${error.fix}`,
+        });
       checks.push({
         name: 'tasks_wipe_guard',
         status: 'info',

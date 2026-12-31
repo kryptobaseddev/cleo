@@ -1,4 +1,4 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, utimesSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -404,6 +404,22 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
     const check = await guard();
     expect(check?.status).toBe('warn');
     expect(check?.message).not.toContain('WIPE ALERT');
+  });
+
+  it('fails with the way out when an interrupted restore left a WAL that no command opens past (T16488)', async () => {
+    seed("CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); INSERT INTO tasks_tasks VALUES('T1');");
+    const store = join(projectRoot, '.cleo', 'cleo.db');
+    const aside = `${store}.restore-1-a.live-wal`;
+    writeFileSync(aside, 'of another store');
+    writeFileSync(`${store}.restoring`, '');
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(`${store}.restoring`, past, past);
+    const { checks } = await getSystemHealth(projectRoot);
+    expect(checks.find((c) => c.name === 'interrupted_restore')).toEqual({
+      name: 'interrupted_restore',
+      status: 'fail',
+      message: expect.stringContaining(`mv '${aside}' <another folder>`),
+    });
   });
 });
 

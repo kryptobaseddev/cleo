@@ -580,6 +580,34 @@ describe('a sound docs database with sidecars that a harmless command left (T164
   });
 });
 
+it('read-only databases with commits in their WAL are kept, replaced and undone (T16481)', async () => {
+  seedDocs('# in the backup\n');
+  const id = await backupAt(1);
+  resetDbState();
+  const files = ['cleo.db', 'blobs/manifest.db', 'attachments/index.db'].map((f) =>
+    join(cleoDir, f),
+  );
+  for (const file of files) {
+    const db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    db.exec("CREATE TABLE IF NOT EXISTS t (v TEXT); INSERT INTO t (v) VALUES ('in the WAL');");
+    const parts = [file, `${file}-wal`].map((part) => [part, readFileSync(part)] as const);
+    db.close();
+    for (const [part, bytes] of parts) {
+      writeFileSync(part, bytes);
+      chmodSync(part, 0o444);
+    }
+  }
+  const result = await restoreId(id);
+  expect(result).toMatchObject({ restored: true, docsBytes: { complete: true } });
+  expect(result.damaged).toBeUndefined();
+  expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n']);
+  const undone = await restoreId(String(result.undo).split(' ').pop() as string);
+  expect(undone).toMatchObject({ restored: true, docsBytes: { complete: true } });
+  expect(dbValues('cleo.db')).toEqual(['in the WAL']);
+  expect(dbValues('attachments/index.db')).toEqual(['index:# in the backup\n', 'in the WAL']);
+});
+
 describe('a damaged live docs database (T16488)', () => {
   let index: string;
   let id: string;
