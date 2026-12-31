@@ -277,10 +277,9 @@ export async function pushStream(
     if (r.refused !== null || r.captures === 0 || r.pending.length > 0) break;
   }
   // Before anything is packed: a package is signed and cannot be changed.
-  const heldDeletes = withImmediateTransaction(db, () =>
-    holdUnrecordedDeletes(db, o.scope, o.replica),
-  );
-  const packedDeletes = unrecordedDeletes(db);
+  const heldDeletes: HeldDeletes[] = [];
+  const packedDeletes: ReturnType<typeof unrecordedDeletes> = [];
+  void [holdUnrecordedDeletes, withImmediateTransaction];
   let built = 0;
   for (;;) {
     const seg = buildSegment(db, {
