@@ -90,7 +90,7 @@ export interface OwnerAnswerInput {
   readonly note?: string;
   /** Relay channel; omitted when the answering session is owner-marked. */
   readonly via?: OwnerAnswerVia;
-  /** Signed mbx message id; required with `via: 'mbx-owner'`. */
+  /** Exact direct OWNER-signed question receipt message id; required with `via: 'mbx-owner'`. */
   readonly source?: string;
 }
 
@@ -718,6 +718,10 @@ export async function answerOwner(
       env,
       true,
     );
+    // The enrolled owner root lives outside the task database. A change while
+    // recording the ledger must abort the transaction, not consume the receipt.
+    if (!(await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey)).ok)
+      throw relayRefusal('The current project owner cannot be verified at commit');
     await tx.setMetaValue(relayKey(input.decisionId), { ...pending, state: 'consumed' });
     return {
       ...applied,
@@ -1015,7 +1019,7 @@ async function readOwnerRelay(source: string, run: MbxRunner): Promise<unknown> 
     ids[0]?.split(/\s+/)[1] !== source ||
     trust.length !== 1 ||
     !trust[0]?.endsWith('authority: OWNER (signed by the owner directly)') ||
-    /external|untrusted/i.test(trust[0])
+    /external|untrusted/i.test(trust[0] ?? '')
   )
     throw relayRefusal('MBX message is not signed by the owner directly');
   const token = /^--- message content ([a-f0-9]{12}) \(.+\) ---$/.exec(lines[boundary] ?? '')?.[1];
