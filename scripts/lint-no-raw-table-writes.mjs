@@ -598,9 +598,9 @@ export const EXEMPT = {
         'sealer row meta (local-only): marks a row sent once a persisted segment carries it (§2.8 step 6, T12343)',
     },
     _sync_segment: {
-      count: 2,
+      count: 3,
       reason:
-        'segment outbox (local-only): the exact sealed bytes persisted before push, and the server acknowledgement (§2.8, T12343)',
+        'segment outbox (local-only): the exact sealed bytes persisted before push, and the server acknowledgement (§2.8, T12343); seals a segment again whose op count the server refuses, under its own number (T16699)',
     },
     _sync_segment_txn: {
       count: 1,
