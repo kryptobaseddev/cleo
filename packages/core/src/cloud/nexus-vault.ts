@@ -255,6 +255,7 @@ import {
   hasPendingKeys,
   needsSignedOutHistory,
 } from './revoked-history.js';
+import { missingSnapshotDocumentBlobs } from './snapshot-file-loss.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Default lease length of a push: long enough for a large upload, short enough to hand off. */
@@ -1239,6 +1240,7 @@ async function exportAndRead(
   tracked: ReadonlySet<string>,
   seal: VaultCredentialSeal | null,
   inspect?: (snapshotPath: string) => Promise<void>,
+  previous?: VaultStreamState | null,
 ): Promise<{
   bundlePath: string;
   vault: VaultManifest;
@@ -1256,6 +1258,19 @@ async function exportAndRead(
     fs.readFileSync(path.join(extractDir, 'manifest.json'), 'utf8'),
   ) as PortableBundleManifest;
   const { vault, files, dbPath } = await snapshotManifest(extractDir, bundleManifest, t);
+  if (t.scope === 'project' && previous?.files !== undefined) {
+    const missing = missingSnapshotDocumentBlobs(dbPath, previous.files, files);
+    if (missing.length > 0) {
+      const preview = missing.slice(0, 10).map((item) =>
+        `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
+      );
+      throw vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
+        `preserve the current checkout and recover the named bytes from the last known snapshot ${previous.lastCheckpointId}; run \`cleo cloud vault\` to list checkpoints. Do not force this replacement snapshot.`,
+      );
+    }
+  }
   return {
     bundlePath,
     vault,
@@ -1943,6 +1958,7 @@ async function pushJournalCheckpoint(
           }
           snap = { ...state, read };
         },
+        synced,
       );
       // Read through a const: TypeScript does not see the callback assign it.
       const taken = snap as Taken | null;
@@ -2244,6 +2260,8 @@ async function pushNexusVaultImpl(
       `cloud-vault-${scope}`,
       trackedForPush(t, git, synced),
       { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
+      undefined,
+      synced,
     );
     const names = await deviceNames(conn);
     // Nothing changed since the head: no lease, no upload (T12971). Against the
@@ -2752,6 +2770,8 @@ async function enableSyncPushImpl(
               `sync-genesis-${t.scope}`,
               trackedForPush(t, git, synced),
               { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
+              undefined,
+              synced,
             );
             snap.taken = {
               bundlePath: exported.bundlePath,
