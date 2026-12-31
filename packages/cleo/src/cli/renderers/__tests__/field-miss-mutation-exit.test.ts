@@ -153,7 +153,7 @@ describe('pointer miss on a MUTATION (gh#1420)', () => {
   });
 });
 
-describe('pointer miss on a READ is unchanged (gh#1420)', () => {
+describe('pointer miss on a READ is a failure (gh#1420)', () => {
   it('still exits 4 — a read commits nothing, so there is no retry hazard', () => {
     // Control. `cleo show T123 --field /nonexistent` exiting 4 is CORRECT and
     // `field-flag.test.ts` pins it; the fix must not widen to reads.
@@ -163,6 +163,8 @@ describe('pointer miss on a READ is unchanged (gh#1420)', () => {
       responseMeta: metaFor('query', 'tasks.show'),
     });
     expect(r.exitCode).toBe(4);
-    expect(r.stdout).toContain('E_FIELD_NOT_FOUND');
+    // ADR-086 §2.2 (T16627): the envelope goes to stderr, a shell variable stays empty.
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toContain('E_FIELD_NOT_FOUND');
   });
 });

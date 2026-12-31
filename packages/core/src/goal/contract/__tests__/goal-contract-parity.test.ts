@@ -38,6 +38,18 @@ const golden: { source: { repo: string; commit: string }; entries: GoldenEntry[]
 const manifest: { source: { commit: string }; files: { file: string }[] } = JSON.parse(
   readFileSync(join(fixtures, 'corpus.manifest.json'), 'utf8'),
 );
+/**
+ * Constraints with a colon. open-goal's parser drops them; CLEO reads them back (T16639).
+ * Without them, the contract and its renders must still be open-goal's to the byte.
+ */
+const READ_BACK: Readonly<Record<string, string>> = {
+  'opencode__goals-archive__ocg-tick-and-loop-decision.goal.yaml':
+    'decide() is pure: no filesystem, no network, no OpenCode types, so it can be tested and reused without a host',
+  'opencode__goals__agnostic-goal-store.goal.yaml':
+    'No data loss: the legacy path stays readable; a move is opt-in and dry-run first',
+  'opencode__goals__harness-identity.goal.yaml':
+    'The field is optional and additive: schemaVersion 1 stays, and old runs without it still parse',
+};
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
 describe('goal/v1 parity with open-goal #69 (T15397, T15463)', () => {
@@ -63,7 +75,12 @@ describe('goal/v1 parity with open-goal #69 (T15397, T15463)', () => {
         expect(parsed.contract).toBeUndefined();
         return;
       }
-      const contract = parsed.contract!;
+      const readBack = READ_BACK[entry.file];
+      if (readBack) expect(parsed.contract!.constraints).toContain(readBack);
+      const contract = {
+        ...parsed.contract!,
+        constraints: parsed.contract!.constraints.filter((rule) => rule !== readBack),
+      };
       expect(sha(JSON.stringify(contract))).toBe(entry.contractSha256);
       expect(sha(renderSystemBlock(contract, parsed.lock))).toBe(entry.renderSha256);
       expect(sha(renderSystemBlock(contract, parsed.lock, '.cleo/goals'))).toBe(

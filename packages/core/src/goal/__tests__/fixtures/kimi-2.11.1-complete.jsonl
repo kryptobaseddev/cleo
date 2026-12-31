@@ -1,0 +1,9 @@
+{"type":"goal.create","agentId":"main","goalId":"289f2d9b-cad3-4e7f-999e-9bed6c6a727c","objective":"Say the next number, one number per turn, starting at one. Use no tools except the goal tools. Hard limit: 3 turns. Complete after the number two.","wallClockResumedAt":1798578036388,"time":1798578036388}
+{"type":"goal.update","agentId":"main","turnsUsed":1,"time":1798578036698}
+{"type":"goal.update","agentId":"main","tokensUsed":163,"time":1798578039812}
+{"type":"goal.update","agentId":"main","budgetLimits":{"turnBudget":3},"time":1798578039836}
+{"type":"goal.update","agentId":"main","tokensUsed":191,"time":1798578041734}
+{"type":"goal.update","agentId":"main","turnsUsed":2,"time":1798578041739}
+{"type":"goal.update","agentId":"main","tokensUsed":258,"time":1798578043960}
+{"type":"goal.update","agentId":"main","status":"complete","wallClockMs":7585,"actor":"model","time":1798578043973}
+{"type":"goal.clear","agentId":"main","time":1798578043973}

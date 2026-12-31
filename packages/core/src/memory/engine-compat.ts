@@ -46,7 +46,8 @@ import { getProjectRoot } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import { toIsoUtc } from './brain-dates.js';
+import { isoBound, toIsoUtc } from './brain-dates.js';
+import { isLongLivedBrainHost } from './brain-host.js';
 import { linkMemoryToTask, requireCurrentMemory, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
@@ -56,7 +57,8 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import { isMemoryQuestion } from './brain-search.js';
+import { isMemoryQuestion, recallEligibleDate, respellQuery } from './brain-search.js';
+import { MEANING_DISTANCE, MEANING_HITS, searchSimilarOnDemand } from './brain-similarity.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import {
@@ -87,7 +89,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
-import { countWordsHeld, isQuestionFiller, questionWords } from './recall-ranking.js';
+import { countWordsHeld, isQuestionFiller, isWeakMatch, questionWords } from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -906,16 +908,6 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   );
 }
 
-/**
- * Below this share of the question's words in the best hit, `memory find` calls
- * its partial hits a weak match (T16268). On the tuning half of
- * scripts/bench/memory-evidence.json the entries that were right held 3/4 or
- * more and the best of the unrelated ones 3/5. This lies between, so a question
- * of three words may miss one. The held-out half has been read since: do not tune on
- * these questions again.
- */
-const ANSWER_WORD_SHARE = 2 / 3;
-
 /** The columns that the search reads, of all four memory tables. */
 const SEARCHED_FIELDS = [
   'decision',
@@ -930,8 +922,9 @@ const SEARCHED_FIELDS = [
 
 /**
  * How many of the question's words the best of the returned hits holds in its
- * stored text (T16268). A single word gets the count but no mark: it is often
- * a task or a name that a link leads from, and the linked text need not repeat it.
+ * stored text (T16268). A single word gets the mark only when every hit is there for
+ * the framing around it: "use of caching" finds "user" (T16150). It is often a task or a
+ * name that a link leads from, and the linked text need not repeat it.
  * Only hits that the search itself calls partial can be weak. One without that
  * sign matched whole, matched parts of words, or came by a link; and the current
  * entry that stands for a replaced one need not repeat the words that were found.
@@ -975,9 +968,7 @@ async function wordEvidence(
     );
     return {
       wordsCovered: { best, of: words.length },
-      ...(allPartial && words.length > 1 && best / words.length < ANSWER_WORD_SHARE
-        ? { weakMatch: true as const }
-        : {}),
+      ...(isWeakMatch(words, best, allPartial) ? { weakMatch: true as const } : {}),
     };
   } catch {
     // The hits stand on their own: no count is better than no answer.
@@ -1087,6 +1078,11 @@ async function lessonHits(
  * Designed for the cheapest-first retrieval pattern. Returns minimal fields
  * per hit to conserve tokens. Use memoryFetch for full entry details.
  *
+ * When partial matches are allowed and nothing is found, misspelled words are replaced
+ * by the nearest stored ones and the search runs once more; `searchedInstead` names
+ * them (T16467). When that finds nothing either, or only a weak match, a one-shot
+ * process searches the stored vectors too; `meaningSearch` says what became of it (T16150).
+ *
  * @example
  * ```typescript
  * const result = await memoryFind({ query: 'authentication', limit: 10 }, '/project');
@@ -1114,6 +1110,147 @@ export async function memoryFind(
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const found = await findByWords(params, projectRoot);
+  if (!found.success) return found;
+  // Every search that can use the vectors has done so in a long-lived host, and says it.
+  if (isLongLivedBrainHost())
+    return { success: true, data: { meaningSearch: 'unsupported', ...found.data } };
+  return {
+    success: true,
+    data: await addMeaningHits(resolveRoot(projectRoot), params, found.data),
+  };
+}
+
+/** Nearest entries read to fill {@link MEANING_HITS} after hidden and filtered ones are left out. */
+const MEANING_POOL = 50;
+
+/**
+ * Add the entries nearest in meaning when the words found nothing or a weak match (T16150).
+ *
+ * They follow the word hits, but keep up to half of the places: a weak match can fill
+ * the page. The model is loaded for this alone, so any other answer costs what it did.
+ * Nearness is no proof, so an answer with any of them is a weak match.
+ *
+ * @param root - The project root.
+ * @param params - The find as it was asked, with the user's own words.
+ * @param found - What the words found.
+ * @returns The answer with `meaningSearch`. A failure leaves the word hits as they are.
+ * @task T16150
+ */
+async function addMeaningHits(
+  root: string,
+  params: Parameters<typeof memoryFind>[0],
+  found: SearchBrainCompactResult,
+): Promise<SearchBrainCompactResult> {
+  if (!params.includePartial) return { meaningSearch: 'exact-only', ...found };
+  if (found.results.length && !found.weakMatch) return { meaningSearch: 'not-needed', ...found };
+  const docsOnly = params.tables?.length && params.tables.every((table) => table === 'docs');
+  if (docsOnly || params.lessons || params.includeHistory || params.agent !== undefined)
+    return { meaningSearch: 'unsupported', ...found };
+
+  const near = await searchSimilarOnDemand(params.query, root, MEANING_POOL);
+  if (near.unavailable) {
+    pushWarning({
+      // @sync-invariant none:local-only a read-path warning; nothing is written
+      code: 'W_MEMORY_VECTOR_UNAVAILABLE',
+      severity: 'warn',
+      message: `Not searched by meaning (${near.unavailable}); results come from full-text and graph only`,
+      context: { reason: near.unavailable },
+    });
+  }
+  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const db = getBrainNativeDb(root);
+  if (!db || !near.results.length) return { meaningSearch: near.status, ...found };
+
+  const start = isoBound(params.dateStart);
+  const end = isoBound(params.dateEnd);
+  const hits: BrainCompactHit[] = [];
+  for (const { id, type, title, distance } of near.results) {
+    // Nearest first, so every later one is too far as well.
+    if (hits.length === MEANING_HITS || distance > MEANING_DISTANCE) break;
+    if (type !== 'decision' && type !== 'pattern' && type !== 'learning' && type !== 'observation')
+      continue;
+    if (params.tables?.length && !params.tables.includes(`${type}s`)) continue;
+    const stored = recallEligibleDate(db, type, id);
+    if (stored === null) continue;
+    const date = toIsoUtc(stored);
+    if ((start && date < start) || (end && date > end)) continue;
+    hits.push({
+      id,
+      type,
+      title: title.slice(0, 80),
+      date,
+      byMeaning: true,
+      _next: memoryFindHitNext(id),
+    });
+  }
+
+  const limit = memoryFindLimit(params.limit) ?? 10;
+  const ids = new Set(hits.map((hit) => hit.id));
+  const isNear = (hit: BrainCompactHit) => hit.scope !== 'global' && ids.has(hit.id);
+  const byWords = found.results.map((hit) =>
+    isNear(hit) ? { ...hit, byMeaning: true as const } : hit,
+  );
+  const known = new Set(byWords.filter(isNear).map((hit) => hit.id));
+  const added = hits
+    .filter((hit) => !known.has(hit.id))
+    .slice(0, Math.max(limit - byWords.length, Math.floor(limit / 2)));
+  const kept = byWords.slice(0, limit - added.length);
+  const results = [...kept, ...added];
+  // A cut page may have dropped the same entry, so its count stays the lower bound it is.
+  const total = found.truncated ? found.total : found.total + added.length;
+  if (added.length) {
+    await scheduleRetrievalTelemetry(
+      root,
+      params.query,
+      added.map((hit) => hit.id),
+      'find-vec',
+      added.length * 50,
+    );
+  }
+  return {
+    meaningSearch: near.status,
+    ...found,
+    ...(added.length
+      ? { ...(await wordEvidence(root, params.query, results)), weakMatch: true as const }
+      : {}),
+    results,
+    total,
+    tokensEstimated: results.length * 50,
+    ...(found.truncated || kept.length < byWords.length
+      ? {
+          truncated: {
+            shown: results.length,
+            matched: total,
+            notice: `Showing ${results.length} of at least ${total} matches. Ask in other words, add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`,
+          },
+        }
+      : {}),
+  };
+}
+
+/** The search of {@link memoryFind} by words, with its second try for misspelled ones. */
+async function findByWords(
+  params: Parameters<typeof memoryFind>[0],
+  projectRoot?: string,
+): Promise<EngineResult<SearchBrainCompactResult>> {
+  const first = await findOnce(params, projectRoot);
+  if (!first.success || first.data.results.length || !params.includePartial) return first;
+  const root = resolveRoot(projectRoot);
+  // The empty answer stands when the words cannot be read.
+  const other = await respellQuery(root, params.query, params).catch(() => null);
+  if (!other) return first;
+  const second = await findOnce({ ...params, query: other.query }, root, params.query);
+  if (!second.success || !second.data.results.length) return first;
+  return { success: true, data: { searchedInstead: other.replaced, ...second.data } };
+}
+
+/** One search of {@link memoryFind}. `wordsCovered` counts the words of `asked`, the user's own. */
+async function findOnce(
+  params: Parameters<typeof memoryFind>[0],
+  projectRoot?: string,
+  asked = params.query,
+): Promise<EngineResult<SearchBrainCompactResult>> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
   const unavailable = new Set<MemoryScope>();
@@ -1168,7 +1305,7 @@ export async function memoryFind(
       return {
         success: true,
         data: {
-          ...(await wordEvidence(root, params.query, result.results)),
+          ...(await wordEvidence(root, asked, result.results)),
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size
@@ -1219,6 +1356,7 @@ export async function memoryFind(
           },
           'defer',
           'pool',
+          !isLongLivedBrainHost(),
         ).catch((error: unknown) => {
           if (!partialRecall) throw error;
           // @sync-invariant none:local-only do not expose the failed store's path
@@ -1313,7 +1451,7 @@ export async function memoryFind(
         projectHits.length * 50,
       );
     }
-    const evidence = await wordEvidence(root, params.query, result.results);
+    const evidence = await wordEvidence(root, asked, result.results);
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
     if (params.compact) {
@@ -2658,9 +2796,9 @@ export async function memoryReasonSimilar(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { reasonSimilar } = await import('./brain-reasoning.js');
-    const results = await reasonSimilar(params.entryId, root, params.limit);
-    return { success: true, data: { results, total: results.length } };
+    const { reasonSimilarWithStatus } = await import('./brain-reasoning.js');
+    const found = await reasonSimilarWithStatus(params.entryId, root, params.limit);
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,
@@ -2719,11 +2857,11 @@ export async function memorySearchHybrid(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { hybridSearch } = await import('./brain-search.js');
-    const results = await hybridSearch(params.query, root, {
+    const { hybridSearchWithStatus } = await import('./brain-search.js');
+    const found = await hybridSearchWithStatus(params.query, root, {
       limit: params.limit,
     });
-    return { success: true, data: { results, total: results.length } };
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,

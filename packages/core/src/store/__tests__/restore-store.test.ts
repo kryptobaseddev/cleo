@@ -11,20 +11,27 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listSystemBackups, restoreBackup } from '../../system/backup.js';
+import * as lock from '../lock.js';
+import * as openDb from '../open-cleo-db.js';
+import * as repairFiles from '../repair-store-files.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
@@ -54,6 +61,14 @@ function snapshot(name: string): string {
   return file;
 }
 
+/** A store file and its sidecars, byte for byte; null for a file that is not there. */
+const storeBytes = (name: (suffix: string) => string) =>
+  ['', '-wal', '-shm'].map((s) =>
+    existsSync(name(s)) ? readFileSync(name(s)).toString('base64') : null,
+  );
+const liveBytes = () => storeBytes((s) => live + s);
+const keptBytes = (id: string | undefined) => storeBytes((s) => join(backups, `cleo.db${s}.${id}`));
+
 /** Leftover private copies next to the live store. */
 const staged = () => readdirSync(join(env.tempDir, '.cleo')).filter((f) => f.includes('.restore-'));
 
@@ -62,15 +77,18 @@ const restore = (o: {
   backupId?: string;
   dryRun?: boolean;
   allowExternal?: boolean;
+  assumeStoppedIfUnverifiable?: boolean;
+  now?: Date;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
 
-beforeEach(async () => {
+async function setUp(): Promise<void> {
   env = await createTestDb();
   await seedTasks(env.accessor, [{ id: 'T001', title: 'kept in the snapshot', type: 'task' }]);
   live = join(env.tempDir, '.cleo', 'cleo.db');
   backups = join(env.tempDir, '.cleo', 'backups', 'sqlite');
   mkdirSync(backups, { recursive: true });
-});
+}
+beforeEach(setUp);
 
 afterEach(async () => {
   resetDbState();
@@ -142,6 +160,300 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(taskIds(live)).toEqual(['T001', 'T002']);
       expect(staged()).toEqual([]);
       expect(readdirSync(backups).filter((f) => f.startsWith('pre-restore'))).toEqual([]);
+    });
+  });
+
+  describe.each([
+    'header destroyed',
+    'pages destroyed in the middle',
+    'truncated file',
+    'leftover WAL',
+  ] as const)('a damaged live store: %s (T16479)', (part) => {
+    let writer: ChildProcess | undefined;
+    let snap: string;
+    let damaged: ReturnType<typeof liveBytes>;
+
+    beforeEach(async () => {
+      snap = snapshot('snap.db');
+      await seedTasks(env.accessor, [{ id: 'T002', title: 'live', type: 'task' }]);
+      resetDbState();
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      await stopWriter();
+    });
+
+    /** Commits that stay in the WAL. */
+    const WAL_COMMITS =
+      'PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE left_over (x); INSERT INTO left_over VALUES (1);';
+
+    /** Another process inside a write transaction on the still sound store. */
+    async function startWriter(): Promise<void> {
+      writer = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const { DatabaseSync } = require('node:sqlite');
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec(process.argv[2]);
+           db.exec('BEGIN IMMEDIATE; INSERT INTO left_over VALUES (2)');
+           process.stdout.write('ready\\n');
+           setInterval(() => {}, 1000);`,
+          live,
+          WAL_COMMITS,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      await new Promise<void>((ok, fail) => {
+        writer?.stdout?.once('data', () => ok());
+        writer?.once('exit', (code) => fail(new Error(`writer exited ${code}`)));
+      });
+    }
+
+    async function stopWriter(): Promise<void> {
+      const child = writer;
+      writer = undefined;
+      if (!child) return;
+      const exited = once(child, 'exit');
+      child.kill('SIGKILL');
+      await exited;
+    }
+
+    /** Damage the live file in place, as a running writer would see it. */
+    function damage(): void {
+      let bytes = readFileSync(live);
+      if (part === 'header destroyed') bytes.fill(0x42, 0, 100);
+      else if (part === 'pages destroyed in the middle')
+        bytes.fill(
+          0xa5,
+          4096 * Math.floor(bytes.length / 4096 / 4),
+          4096 * Math.floor((bytes.length / 4096 / 4) * 3),
+        );
+      else if (part === 'truncated file') bytes = bytes.subarray(0, Math.floor(bytes.length / 2));
+      else {
+        // The WAL of the live store beside the main file of an older one.
+        if (!writer) {
+          const db = new DatabaseSync(live);
+          db.exec(WAL_COMMITS);
+          const wal = readFileSync(`${live}-wal`);
+          db.close();
+          writeFileSync(`${live}-wal`, wal);
+        }
+        bytes = readFileSync(snap);
+        expect(statSync(`${live}-wal`).size).toBeGreaterThan(0);
+      }
+      writeFileSync(live, bytes);
+      damaged = liveBytes();
+    }
+
+    const untouched = () => {
+      expect(liveBytes()).toEqual(damaged);
+      expect(readdirSync(backups).filter((f) => f.startsWith('cleo.db.pre-restore'))).toEqual([]);
+      expect(staged()).toEqual([]);
+    };
+
+    async function expectRestored(vouched = false): Promise<void> {
+      const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: vouched });
+      expect(result.restored).toBe(true);
+      expect(taskIds(live)).toEqual(['T001']);
+      // The replaced files are kept aside byte for byte, WAL included, and named.
+      expect(keptBytes(result.kept?.backupId)).toEqual(damaged);
+      const named = [result.kept?.path, ...(result.kept?.sidecars ?? [])].map((f) =>
+        basename(String(f)),
+      );
+      expect(named.sort()).toEqual(
+        readdirSync(backups)
+          .filter((f) => f.startsWith('cleo.db') && f.endsWith(`.${result.kept?.backupId}`))
+          .sort(),
+      );
+      expect(result.undo).toBe(`cleo restore backup --id ${result.kept?.backupId}`);
+    }
+
+    it('nobody holds it: restored, and the damaged store is kept and named', async () => {
+      damage();
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan.blocked).toBeUndefined();
+      untouched();
+      await expectRestored();
+    });
+
+    it('a live writer: refused, whatever the operator says, and the dry run says so; restored once it is gone', async () => {
+      await startWriter();
+      damage();
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan).toMatchObject({ dryRun: true, restored: false });
+      // The holder is named with its pid and program.
+      const named = new RegExp(`E_RESTORE_STORE_BUSY.*pid ${writer?.pid} \\(.*node`);
+      expect(plan.blocked?.reason).toMatch(named);
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          named,
+        );
+      }
+      untouched();
+      await stopWriter();
+      damaged = liveBytes();
+      await expectRestored();
+    });
+
+    it('a backup that does not verify replaces nothing', async () => {
+      damage();
+      truncateSync(snap, Math.floor(statSync(snap).size / 2));
+      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_SNAPSHOT_CORRUPT/);
+      untouched();
+    });
+
+    it.runIf(part === 'header destroyed')(
+      'nothing proves that nobody holds it: refused with the reason, unless the operator vouches',
+      async () => {
+        damage();
+        vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({
+          state: 'unseen',
+          reason: 'other users can write to it',
+        });
+        const fix = expect.stringMatching(/--id <backupId> --force.*With --force you vouch/);
+        await expect(restore({ snapshot: snap })).rejects.toMatchObject({
+          message: expect.stringMatching(/cannot tell whether .* other users can write to it/),
+          fix,
+        });
+        const plan = await restore({ snapshot: snap, dryRun: true });
+        expect(plan.blocked).toMatchObject({ fix });
+        untouched();
+        await expectRestored(true);
+      },
+    );
+  });
+
+  it('a sound store that another process holds without a lock is refused too (T16479)', async () => {
+    const snap = snapshot('snap.db');
+    resetDbState();
+    const child = spawn(
+      process.execPath,
+      [
+        '-e',
+        `require('node:fs').openSync(process.argv[1], 'r');
+         process.stdout.write('ready\\n');
+         setInterval(() => {}, 1000);`,
+        live,
+      ],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
+    );
+    try {
+      await new Promise<void>((ok) => child.stdout?.once('data', () => ok()));
+      const plan = await restore({ snapshot: snap, dryRun: true });
+      expect(plan.blocked?.reason).toContain('E_RESTORE_STORE_BUSY');
+      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_STORE_BUSY/);
+    } finally {
+      child.kill();
+    }
+  });
+
+  // /tmp is open to everyone, so only the mode of the store decides who may write to it.
+  describe.skipIf(process.platform === 'win32')('a store in a folder open to all (T16479)', () => {
+    let snap: string;
+    let child: ChildProcess | undefined;
+
+    beforeEach(async () => {
+      await env.cleanup();
+      vi.stubEnv('TMPDIR', '/tmp');
+      await setUp();
+      chmodSync(env.tempDir, 0o755);
+      chmodSync(join(env.tempDir, '.cleo'), 0o755);
+      snap = snapshot('snap.db');
+      await seedTasks(env.accessor, [{ id: 'T002', title: 'live', type: 'task' }]);
+      resetDbState();
+    });
+    afterEach(async () => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      if (child) {
+        const exited = once(child, 'exit');
+        child.kill('SIGKILL');
+        await exited;
+        child = undefined;
+      }
+    });
+
+    function prepare(state: 'sound' | 'damaged', mode: number): void {
+      if (state === 'damaged') {
+        const bytes = readFileSync(live);
+        bytes.fill(0x42, 0, 100);
+        writeFileSync(live, bytes);
+      }
+      for (const s of ['', '-wal', '-shm']) if (existsSync(live + s)) chmodSync(live + s, mode);
+    }
+
+    /** Another process with an open connection to the still sound store. */
+    async function hold(): Promise<void> {
+      const holder = spawn(
+        process.execPath,
+        [
+          '-e',
+          `const { DatabaseSync } = require('node:sqlite');
+           const db = new DatabaseSync(process.argv[1]);
+           db.exec('BEGIN IMMEDIATE');
+           process.stdout.write('ready\\n');
+           setInterval(() => {}, 1000);`,
+          live,
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      child = holder;
+      await new Promise<void>((ok, fail) => {
+        holder.stdout?.once('data', () => ok());
+        holder.once('exit', (code) => fail(new Error(`holder exited ${code}`)));
+      });
+    }
+
+    it.each([
+      ['sound', 0o644],
+      ['damaged', 0o644],
+      ['sound', 0o666],
+    ] as const)('%s, mode %o: restored without the flag', async (state, mode) => {
+      prepare(state, mode);
+      expect((await restore({ snapshot: snap, dryRun: true })).blocked).toBeUndefined();
+      expect((await restore({ snapshot: snap })).restored).toBe(true);
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it('damaged, and others may write to it: refused, unless the operator vouches', async () => {
+      prepare('damaged', 0o666);
+      const before = liveBytes();
+      const refusal = /cannot tell whether .*other users can write to .*\(mode 0666\)/;
+      expect((await restore({ snapshot: snap, dryRun: true })).blocked?.reason).toMatch(refusal);
+      await expect(restore({ snapshot: snap })).rejects.toThrow(refusal);
+      expect(liveBytes()).toEqual(before);
+      const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: true });
+      expect(result.restored).toBe(true);
+    });
+
+    it.each([
+      ['sound', 0o644],
+      ['damaged', 0o644],
+      ['sound', 0o666],
+      ['damaged', 0o666],
+    ] as const)('%s, mode %o, with a writer: refused, also with the flag', async (state, mode) => {
+      await hold();
+      prepare(state, mode);
+      const before = liveBytes();
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          new RegExp(`E_RESTORE_STORE_BUSY.*pid ${child?.pid} \\(`),
+        );
+      }
+      expect(liveBytes()).toEqual(before);
+    });
+
+    it("a sound store whose holder is not visible: SQLite's lock refuses, also with the flag", async () => {
+      await hold();
+      vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({ state: 'free' });
+      const before = liveBytes();
+      for (const assumeStoppedIfUnverifiable of [false, true]) {
+        await expect(restore({ snapshot: snap, assumeStoppedIfUnverifiable })).rejects.toThrow(
+          /E_RESTORE_STORE_BUSY.*not visible to this user holds a lock.*cleo\.db\.pre-restore-/,
+        );
+      }
+      expect(liveBytes()).toEqual(before);
     });
   });
 
@@ -245,17 +557,185 @@ describe('restoreStoreSnapshot (T13240)', () => {
     expect(statSync(`${live}-wal`).size).toBeGreaterThan(0);
 
     const result = await restore({ snapshot: snap });
-    // The liveness probes may fold the WAL into the live file first (SQLite's
-    // close-time checkpoint); either way the commit must reach the kept copy.
     expect(existsSync(`${live}-wal`) && statSync(`${live}-wal`).size > 0).toBe(false);
     expect(taskIds(live)).toEqual(['T001']);
     const kept = result.kept as NonNullable<typeof result.kept>;
-    expect(kept.checkpointed).toBe(true);
-    // Self-contained: no WAL was kept beside it (the read below may create an empty one).
-    expect(existsSync(`${kept.path}-wal`)).toBe(false);
-    expect(kept.sidecars).toEqual([]);
-    expect(taskIds(kept.path)).toEqual(['T001', 'T003']);
+    // The kept files are the live ones as they were: the commit is in the kept WAL.
+    expect(kept.checkpointed).toBe(false);
+    const keptWal = join(backups, `cleo.db-wal.${kept.backupId}`);
+    expect(kept.sidecars).toContain(keptWal);
+    expect(readFileSync(kept.path).equals(readFileSync(join(frozen, 'cleo.db')))).toBe(true);
+    expect(readFileSync(keptWal).equals(readFileSync(join(frozen, 'cleo.db-wal')))).toBe(true);
+    // Read together they hold the row, and --id brings it back without touching them.
+    const copy = join(env.tempDir, 'copy.db');
+    copyFileSync(kept.path, copy);
+    copyFileSync(keptWal, `${copy}-wal`);
+    expect(taskIds(copy)).toEqual(['T001', 'T003']);
+    const before = keptBytes(kept.backupId);
+    expect((await restore({ backupId: kept.backupId, dryRun: true })).verification.tasks).toBe(2);
+    await restore({ backupId: kept.backupId });
+    expect(taskIds(live)).toEqual(['T001', 'T003']);
+    expect(keptBytes(kept.backupId)).toEqual(before);
+
+    // When its WAL cannot be folded in, the newest commit would be lost: refused.
+    await restore({ snapshot: snap });
+    const liveBefore = liveBytes();
+    const open = openDb.openCleoDbSnapshot;
+    const failingFold = vi
+      .spyOn(openDb, 'openCleoDbSnapshot')
+      .mockImplementation((path, options) => {
+        if (options?.readOnly === false) throw new Error('disk I/O error');
+        return open(path, options);
+      });
+    try {
+      for (const dryRun of [true, false]) {
+        await expect(restore({ backupId: kept.backupId, dryRun })).rejects.toThrow(
+          /E_RESTORE_SNAPSHOT_INCOMPLETE.*disk I\/O error/,
+        );
+      }
+    } finally {
+      failingFold.mockRestore();
+    }
+    expect(liveBytes()).toEqual(liveBefore);
+    expect(keptBytes(kept.backupId)).toEqual(before);
+    expect(staged()).toEqual([]);
   });
+
+  describe('between the keep and the swap (T16479)', () => {
+    let snap: string;
+    beforeEach(async () => {
+      snap = snapshot('snap.db');
+      await seedTasks(env.accessor, [{ id: 'T002', title: 'live', type: 'task' }]);
+      resetDbState();
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('two restores in the same second keep a store each, and both survive', async () => {
+      const now = new Date();
+      const first = liveBytes();
+      const withLock = lock.withLock;
+      let inner: Awaited<ReturnType<typeof restore>> | undefined;
+      // The second restore runs after the first one chose its backup id and before it has the lock.
+      const spy = vi.spyOn(lock, 'withLock').mockImplementation(async (path, fn, options) => {
+        if (path.startsWith(live) && !inner) {
+          spy.mockRestore();
+          inner = await restore({ snapshot: snap, now });
+        }
+        return withLock(path, fn, options);
+      });
+      const outer = await restore({ snapshot: snap, now });
+      expect(inner?.kept?.backupId).toBeDefined();
+      expect(outer.kept?.backupId).not.toBe(inner?.kept?.backupId);
+      expect(keptBytes(inner?.kept?.backupId)).toEqual(first);
+      expect(taskIds(String(outer.kept?.path))).toEqual(['T001']);
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it.each([
+      ['a failed exclusive open', 'Cannot exclusively open the store: access denied'],
+      ['a holder that cannot be inspected', 'Cannot inspect possible store holder pid 4242 (node)'],
+    ])('%s refuses, also with the flag', async (_name, reason) => {
+      vi.spyOn(repairFiles, 'probeStoreHolders').mockResolvedValue({ state: 'unknown', reason });
+      await expectCheckFailed(reason);
+    });
+
+    it('a store that changes while it is copied for the check refuses, also with the flag', async () => {
+      vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from) => {
+        throw new Error(`Store changed while copying ${from}; repair refused`);
+      });
+      await expectCheckFailed('Store changed while copying');
+    });
+
+    /** Refused with and without the operator's word, on a sound and on a damaged store. */
+    async function expectCheckFailed(reason: string): Promise<void> {
+      for (const damaged of [false, true]) {
+        if (damaged) writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+        const before = liveBytes();
+        for (const assumeStoppedIfUnverifiable of [false, true]) {
+          const options = { snapshot: snap, assumeStoppedIfUnverifiable };
+          await expect(restore(options)).rejects.toMatchObject({
+            message: expect.stringMatching(/E_RESTORE_STORE_BUSY: cannot check/),
+            fix: expect.stringContaining('--force does not lift this'),
+          });
+          await expect(restore(options)).rejects.toThrow(reason);
+          expect((await restore({ ...options, dryRun: true })).blocked?.reason).toContain(reason);
+        }
+        expect(liveBytes()).toEqual(before);
+      }
+    }
+
+    it('a copy that fails (a full disk) replaces nothing and removes only its own partial copy', async () => {
+      const now = new Date();
+      const earlier = (await restore({ snapshot: snap, now })).kept?.backupId;
+      const earlierBytes = keptBytes(earlier);
+      const before = liveBytes();
+      const copyOriginals = openDb.copyRepairOriginals;
+      vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
+        if (!to.includes('pre-restore')) return copyOriginals(from, to, sidecars);
+        writeFileSync(to, 'half');
+        throw new Error('ENOSPC: no space left on device');
+      });
+      await expect(restore({ snapshot: snap, now })).rejects.toThrow(
+        /E_RESTORE_KEEP_FAILED.*ENOSPC/,
+      );
+      expect(liveBytes()).toEqual(before);
+      expect(keptBytes(earlier)).toEqual(earlierBytes);
+      expect(
+        readdirSync(backups).filter(
+          (f) => f.includes('pre-restore') && !f.includes(String(earlier)),
+        ),
+      ).toEqual([]);
+      expect(staged()).toEqual([]);
+    });
+
+    it('a holder that appears after the keep refuses, and the refusal names the kept files', async () => {
+      const before = liveBytes();
+      vi.spyOn(repairFiles, 'probeStoreHolders')
+        .mockResolvedValueOnce({ state: 'free' })
+        .mockResolvedValueOnce({ state: 'held', reason: 'Store is open; pid 4242 (tool)' });
+      await expect(restore({ snapshot: snap })).rejects.toThrow(
+        /E_RESTORE_STORE_BUSY.*pid 4242 \(tool\).*cleo\.db\.pre-restore-/,
+      );
+      expect(liveBytes()).toEqual(before);
+      const kept = readdirSync(backups).find((f) => f.startsWith('cleo.db.pre-restore-'));
+      expect(keptBytes(kept?.slice('cleo.db.'.length))).toEqual(before);
+    });
+
+    it('a store that changed after the keep is not replaced', async () => {
+      vi.spyOn(repairFiles, 'probeStoreHolders')
+        .mockResolvedValueOnce({ state: 'free' })
+        .mockImplementationOnce(async () => {
+          writeFileSync(`${live}-wal`, 'written by another program');
+          return { state: 'free' };
+        });
+      await expect(restore({ snapshot: snap })).rejects.toThrow(/E_RESTORE_RACED/);
+      expect(readFileSync(`${live}-wal`, 'utf8')).toBe('written by another program');
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'seeing nobody proves nothing for a file that other users can write (T16479)',
+    () => {
+      // /tmp itself is open to everyone; the usual test folder may not be.
+      const dir = mkdtempSync('/tmp/cleo-unseen-');
+      try {
+        const file = join(dir, 'cleo.db');
+        writeFileSync(file, '');
+        const reason = (folder: number, mode: number) => {
+          chmodSync(dir, folder);
+          chmodSync(file, mode);
+          return repairFiles.unseenHolderReason([file]);
+        };
+        expect(reason(0o755, 0o600)).toBeNull();
+        expect(reason(0o700, 0o644)).toBeNull();
+        expect(reason(0o755, 0o644)).toBeNull();
+        expect(reason(0o700, 0o666)).toBeNull();
+        expect(reason(0o755, 0o666)).toMatch(/other users can write to .*\(mode 0666\)/);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('the legacy id restore never plain-copies the live store', async () => {
     const snap = snapshot('snap.db');

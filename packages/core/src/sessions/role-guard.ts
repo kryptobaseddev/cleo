@@ -16,9 +16,12 @@ import {
   isDetachedScript,
   isQuietUnrecorded,
   isSessionProvenGone,
+  isStillSilent,
   listSessionBindingKeys,
+  readSilentHolders,
   resolveBoundSession,
   SESSION_LIVE_TTL_MS,
+  type SilentHolders,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   startOwnSession,
@@ -34,7 +37,9 @@ import {
   conversationKey,
   harnessAbove,
   isBindingProcessLive,
+  isScriptOf,
   movedOn,
+  namesNoAgent,
   resolveTerminalKeys,
   unreadAncestor,
 } from './terminal-identity.js';
@@ -152,12 +157,27 @@ async function conflicts(root: string, target?: string, quiet = false) {
       !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
     );
   };
+  // T16742: a session that was silent when another of its name started holds nothing against that
+  // one until it works again. Only what the start recorded counts.
+  const silentBy = new Map<string, SilentHolders>();
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const gaveWay = async (id: string, ids: readonly string[]): Promise<boolean> => {
+    const row = byId.get(id);
+    for (const by of target ? [target] : ids) {
+      if (!row || by === id) continue;
+      const silent = silentBy.get(by) ?? (await readSilentHolders(by, root));
+      silentBy.set(by, silent);
+      if (isStillSilent(silent, row)) return true;
+    }
+    return false;
+  };
   for (const [role, ids] of groups) {
     if (ids.length < 2) continue;
     // The checkpoint wins while active. A dead session being resumed never displaces a live one.
     const live: string[] = [];
     for (const id of ids) {
       if (target && id !== target && (await isIdle(id))) continue;
+      if (id !== target && (await gaveWay(id, ids))) continue;
       // Expiry releases only the role. A live process still holds it even while idle.
       if (expired.has(id)) {
         if ((await sessionsHeldByBindings([id], root)).get(id) !== 'live-harness') continue;
@@ -187,12 +207,24 @@ async function conflicts(root: string, target?: string, quiet = false) {
     .orderBy(sql`rowid`)
     .all();
   const harness = keys.find((k) => k.kind === 'harness');
-  // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key.
-  const unreadPid = target && !harness ? unreadAncestor() : null;
+  const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
+  const holdingKey = holdingProcess(
+    bound.map((row) => row.key),
+    keys,
+  );
+  const below =
+    target !== undefined && holdingKey !== undefined && isScriptOf(holdingKey, keys, target);
+  // T15970: a slow `ps` hides the caller's harness, and both copies share the provider key. Asked
+  // after the walk to the holder: a script's own program is known, but one above it may be unread (T16472).
+  const program = processOf(harness?.key);
+  const unreadPid =
+    target && !below && (!program || namesNoAgent({ key: program })) ? unreadAncestor() : null;
   const isUnread = (key: string) => unreadPid !== null && bindingProcess(key)?.pid === unreadPid;
-  // A detached script of the recorded conversation is its holder's, whatever name it exports: no copy.
+  // A script that the holder runs, or a detached one of the recorded conversation, whatever name it
+  // exports, is its holder's: no copy.
   const script =
-    target !== undefined && unreadPid === null && (await isDetachedScript(target, root, keys));
+    below ||
+    (target !== undefined && unreadPid === null && (await isDetachedScript(target, root, keys)));
   // The pid of the unread process is known. If the session is bound to it in this conversation,
   // this is the holder. Where no `ps` can run, the conversation alone has to do: a second copy is
   // not seen there. Either way the caller gets the key a working `ps` would give it.
@@ -211,7 +243,10 @@ async function conflicts(root: string, target?: string, quiet = false) {
       (own && { ...own, key: withoutAgent(own.key) }) ??
       keys.find((k) => k.kind === 'agent' || k.kind === 'provider'));
   if (unreadPid !== null && !isUnread(caller?.key ?? '')) {
-    const live = bound.find(({ key, kind }) => kind === 'harness' && isBindingProcessLive(key));
+    const live = bound.find(
+      ({ key, kind }) =>
+        kind === 'harness' && processOf(key) !== program && isBindingProcessLive(key),
+    );
     if (live)
       duplicates.push({
         role: [...roles.get(live.id)!][0]!,
@@ -225,13 +260,7 @@ async function conflicts(root: string, target?: string, quiet = false) {
   // caller that names it by CLEO_SESSION_ID alone has the bare key of the same process: one copy, not two (T15876).
   // Never the reverse: a caller with a name of its own is not the unnamed holder. Nor when another
   // process was recorded first: then the caller's named row is a refused copy's (T15997).
-  const processOf = (key: string | undefined) => key?.split(/[#|]/)[0];
-  const holding = processOf(
-    holdingProcess(
-      bound.map((row) => row.key),
-      keys,
-    ),
-  );
+  const holding = processOf(holdingKey);
   const beside =
     target && caller?.kind === 'harness' && holding && processOf(caller.key) !== holding;
   const named = new Set(

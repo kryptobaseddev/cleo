@@ -310,13 +310,14 @@ export const MUTATE_PROJECTION_PLANS: Readonly<Record<string, MutateProjectionPl
       // T15639: say whether the saved lead handoff was kept, replaced or retired.
       const handoff = readString(data, 'handoff');
       if (handoff) envelope['handoff'] = handoff;
+      if (data['noteHolds']) envelope['noteHolds'] = data['noteHolds'];
       if (task && typeof task === 'object') {
         const status = (task as Record<string, unknown>)['status'];
         if (typeof status === 'string') envelope['status'] = status;
       }
-      // T15717: a STOP or HOLD this save retired comes before anything else it reports.
-      const { retiredHolds } = data;
-      return Array.isArray(retiredHolds) ? { retiredHolds, ...envelope } : envelope;
+      // T16632: a STOP or HOLD the new checkpoint left standing comes before anything else.
+      const { keptHolds } = data;
+      return Array.isArray(keptHolds) ? { keptHolds, ...envelope } : envelope;
     },
   },
   'tasks.complete': {

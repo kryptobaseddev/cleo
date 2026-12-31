@@ -9,7 +9,10 @@
  * module directly or name a changed file by its path. The full import graph
  * (ci-affected-test-projects.mjs) reaches hundreds of files and needs a build.
  *
- *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref>
+ *   node scripts/ci-changed-tests.mjs <base-ref> <head-ref> [main-ref]
+ *
+ * With `main-ref` a file counts only when the head differs from both: a base older
+ * than the main that the head took in would add everything main changed (T16451).
  *
  * Runs in a checkout of the head. Writes `args=<test files>` (empty when no
  * test is near the change), their `count`, the `near` ones that could run and `not_run` (never run in CI) to
@@ -69,8 +72,8 @@ export function changedTests(tracked, changed, read) {
   return tracked.filter((f) => TEST_FILE.test(f) && (isChanged.has(f) || near(f))).sort();
 }
 
-/** A margin, not the measured capacity: one machine ran 797 of 835 files of #3860 in 60 minutes. */
-export const MOST = 300;
+/** A margin: one machine ran 332 files of #4016 in 29 minutes, and 797 of 835 of #3860 in 60. */
+export const MOST = 400;
 
 /**
  * What one machine runs of the near files: all, or above {@link MOST} only the
@@ -85,12 +88,15 @@ export function withinOneMachine(near, changed) {
 }
 
 function main() {
-  const [base, head] = process.argv.slice(2);
+  const [base, head, mainRef = base] = process.argv.slice(2);
   const git = (/** @type {string[]} */ ...args) =>
     execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
       .split('\n')
       .filter(Boolean);
-  const changed = git('diff', '--name-only', '--no-renames', `${base}...${head}`);
+  const since = (/** @type {string} */ ref) =>
+    git('diff', '--name-only', '--no-renames', `${ref}...${head}`);
+  const notMain = new Set(since(mainRef));
+  const changed = since(base).filter((f) => notMain.has(f));
   const near = changedTests(git('ls-files'), changed, (f) => readFileSync(f, 'utf8'));
   const never = new Set([
     ...quarantinedFiles(readFileSync('packages/cleo/vitest.quarantine.ts', 'utf8')),
@@ -99,6 +105,7 @@ function main() {
   const runnable = near.filter((f) => !never.has(f));
   const files = withinOneMachine(runnable, changed);
   const notRun = near.filter((f) => never.has(f));
+  console.log(`Own change: ${changed.length} files, tests: ${files.length}`);
   console.log(
     files.length === 0
       ? '::notice::No test file that runs is near this change.'

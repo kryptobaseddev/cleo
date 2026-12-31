@@ -206,6 +206,28 @@ function mimeFromAttachment(attachment: Attachment): string {
 
 // ─── Public interface ──────────────────────────────────────────────────────────
 
+/** `attached_by` of a version row that `deref` gave to an owner who stays (T16544). */
+const HANDED_OVER = 'docs-remove:handed-over';
+
+/**
+ * The registry rows an owner got only because the last other owner left the document. Read on
+ * its own: one more column in `listAllInProject` changes the index SQLite reads it from, and
+ * with it the order of the rows, which decides between equal names (T16544).
+ *
+ * @param cwd - Optional working directory for path resolution.
+ * @returns `<attachment id>|<owner type>|<owner id>` of each.
+ * @task T16544
+ */
+export async function listHandedOverRefs(cwd?: string): Promise<ReadonlySet<string>> {
+  const db = await getDb(cwd);
+  const refs = await db
+    .select()
+    .from(attachmentRefs)
+    .where(eq(attachmentRefs.attachedBy, HANDED_OVER))
+    .all();
+  return new Set(refs.map((ref) => `${ref.attachmentId}|${ref.ownerType}|${ref.ownerId}`));
+}
+
 /**
  * Content-addressed attachment store backed by tasks.db + the filesystem.
  *
@@ -400,19 +422,25 @@ export interface AttachmentStore {
    * @param ownerType    - Entity type of the ref to remove
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
+   * @param opts         - `keepVersions`: a row that is a version of a document (it has no
+   *   slug, or the one it yielded) which still has an owner goes to that owner, in the same
+   *   transaction, instead of being deleted with its last ref (T16544). `docUid`: the document
+   *   being removed, whose owners come before those of another one that had the same text
    * @returns Discriminated union:
    *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
    *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
    *     `linksCleared: true` when graph links an earlier removal left to this owner were
    *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
-   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
+   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
+   *     stays superseded (T16409)
    */
   deref(
     attachmentId: string,
     ownerType: string,
     ownerId: string,
     cwd?: string,
+    opts?: { keepVersions?: boolean; docUid?: string },
   ): Promise<DerefResult>;
 }
 
@@ -844,6 +872,19 @@ export function createAttachmentStore(): AttachmentStore {
               .set({ refCount: sql`ref_count + 1` })
               .where(eq(attachments.id, attachmentId))
               .run();
+          } else if (refExisting.attachedBy === HANDED_OVER) {
+            // The owner now adds the file itself, so its name is this owner's too (T16544).
+            await db
+              .update(attachmentRefs)
+              .set({ attachedBy: attachedBy ?? null })
+              .where(
+                and(
+                  eq(attachmentRefs.attachmentId, attachmentId),
+                  eq(attachmentRefs.ownerType, ownerTypeChecked),
+                  eq(attachmentRefs.ownerId, ownerId),
+                ),
+              )
+              .run();
           }
 
           // Write file BEFORE committing the transaction (T11997: tmp+rename ordering).
@@ -1153,8 +1194,9 @@ export function createAttachmentStore(): AttachmentStore {
       });
     },
 
-    async deref(attachmentId, ownerType, ownerId, cwd): Promise<DerefResult> {
+    async deref(attachmentId, ownerType, ownerId, cwd, opts): Promise<DerefResult> {
       let contents: string[] = [];
+      // @sync-side-effect docs.version-row.follows-owner a version row that loses its last owner goes, in this transaction, to an owner who still has the doc; the version history keeps the text whatever another device does (T16544)
       const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
@@ -1195,7 +1237,8 @@ export function createAttachmentStore(): AttachmentStore {
             eq(attachmentRefs.ownerId, ownerId),
           );
           // T16262: an owner without a ref removes nothing, not even a doc no owner holds.
-          if (!(await db.select().from(attachmentRefs).where(ownRef).get())) {
+          const removed = await db.select().from(attachmentRefs).where(ownRef).get();
+          if (!removed) {
             nativeDb.prepare('ROLLBACK').run();
             return { status: 'not-attached' };
           }
@@ -1203,9 +1246,18 @@ export function createAttachmentStore(): AttachmentStore {
           // Delete the ref row.
           await db.delete(attachmentRefs).where(ownRef).run();
 
+          // Read again: a `docs update` since the read above may have moved the slug (T16544).
+          const slug = (
+            await db
+              .select({ slug: attachments.slug })
+              .from(attachments)
+              .where(eq(attachments.id, attachmentId))
+              .get()
+          )?.slug;
+
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
-          const newCount =
+          let newCount =
             (
               await db
                 .select({ n: sql<number>`count(*)` })
@@ -1214,18 +1266,61 @@ export function createAttachmentStore(): AttachmentStore {
                 .get()
             )?.n ?? 0;
 
+          if (newCount === 0 && opts?.keepVersions) {
+            const { findOwnerOfVersion, resolveRegistryRowDocSlug } = await import(
+              './conduit-doc-history.js'
+            );
+            const isVersion = !slug || (await resolveRegistryRowDocSlug(db, attachmentId)) !== slug;
+            const heir = isVersion
+              ? await findOwnerOfVersion(db, existing.sha256, opts.docUid)
+              : undefined;
+            if (heir) {
+              const same = heir.ownerType === ownerType && heir.ownerId === ownerId;
+              await db
+                .insert(attachmentRefs)
+                .values(
+                  same
+                    ? removed
+                    : {
+                        ...heir,
+                        attachmentId,
+                        attachedAt: new Date().toISOString(),
+                        attachedBy: HANDED_OVER,
+                      },
+                )
+                .run();
+              newCount = 1;
+            }
+          }
+
           if (newCount === 0) {
+            // T16409: other docs' supersession pointers reference this row (a foreign key).
+            const { releaseSupersessionOfRemovedRow } = await import('../docs/supersede.js');
+            const { getProjectRoot } = await import('../paths.js');
+            const lostNames = await releaseSupersessionOfRemovedRow(
+              db,
+              cwd ?? getProjectRoot(),
+              attachmentId,
+            );
             // No refs remain — delete the registry row.
             await db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
 
             nativeDb.prepare('COMMIT').run();
 
+            if (lostNames?.length) {
+              const { pushWarning } = await import('../output.js');
+              for (const warning of lostNames) pushWarning(warning);
+            }
+
             // T14113: a removed doc's body links leave the graph with it
             // (post-commit and best-effort, like the put-path graph refresh).
-            if (existing.slug) {
+            if (slug) {
               try {
-                const { syncDocBodyWikilinks } = await import('../docs/wikilinks.js');
-                await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
+                const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
+                  '../docs/wikilinks.js'
+                );
+                await syncDocBodyWikilinks(slug, [], { projectRoot: cwd });
+                if (lostNames) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
               }

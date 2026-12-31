@@ -9,6 +9,8 @@
  *          Includes sentinel-index entries (T9804 — Claude Code Agent bridge).
  *
  * MUTATE operations:
+ *   create      — make the worktree and branch of a task at the one known place,
+ *                 or name the one it has already (T16743).
  *   adopt       — register an externally-created worktree (e.g. Claude Code
  *                 Agent `isolation:worktree`) in the CLEO SSoT. Writes to
  *                 `.cleo/worktrees.json` sentinel index (T9804 / D009).
@@ -167,6 +169,8 @@ export class WorktreeHandler implements DomainHandler {
    * Handle worktree mutations.
    *
    * Supported operations:
+   *  - `create` — make a task's worktree, or name the existing one. Params:
+   *              `{ taskId, base?, purpose?, finish? }`. (T16743)
    *  - `adopt` — register an externally-created worktree in the SSoT. Params:
    *              `{ worktreePath, source?, taskId?, actor?, recover? }`. Returns an
    *              {@link AdoptWorktreeResult} envelope. (T9804)
@@ -190,6 +194,36 @@ export class WorktreeHandler implements DomainHandler {
     const startTime = Date.now();
     try {
       switch (operation) {
+        case 'create': {
+          const taskId = params?.['taskId'];
+          if (typeof taskId !== 'string' || !/^T\d+$/.test(taskId)) {
+            return errorResult(
+              'mutate',
+              'worktree',
+              operation,
+              // @sync-invariant none:input-shape a malformed argument; nothing is written
+              'E_VALIDATION',
+              'Missing or malformed taskId (e.g. T16743).',
+              startTime,
+            );
+          }
+          const text = (key: string): string | undefined => {
+            const value = params?.[key];
+            return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+          };
+          const baseRef = text('base');
+          const purpose = text('purpose');
+          // Loaded here: the other worktree verbs need none of it.
+          const { createTaskWorktree } = await import('@cleocode/core/worktree/create');
+          const result = await createTaskWorktree({
+            projectRoot: getProjectRoot(),
+            taskId,
+            ...(baseRef !== undefined ? { baseRef } : {}),
+            ...(purpose !== undefined ? { purpose } : {}),
+            ...(params?.['finish'] === true ? { finish: true } : {}),
+          });
+          return wrapResult(result, 'mutate', 'worktree', operation, startTime);
+        }
         case 'adopt': {
           const worktreePath = params?.['worktreePath'];
           if (typeof worktreePath !== 'string' || worktreePath.length === 0) {
@@ -444,6 +478,7 @@ export class WorktreeHandler implements DomainHandler {
     return {
       query: ['list'],
       mutate: [
+        'create',
         'adopt',
         'destroy',
         'prune',

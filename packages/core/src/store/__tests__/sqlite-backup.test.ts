@@ -213,12 +213,17 @@ describe('sqlite-backup', () => {
       const day = String(i + 1).padStart(2, '0'); // 01..11
       writeFileSync(join(backupDir, `tasks-202601${day}-120000.db`), 'fake');
     }
+    // T16713: one somebody keeps does not count and stays.
+    writeFileSync(join(backupDir, 'tasks-20250101-120000.db'), 'fake');
+    writeFileSync(join(backupDir, 'session-end-20250101-120000.kept.json'), '{"reason":"why"}');
 
     const { vacuumIntoBackup } = await import('../sqlite-backup.js');
     await vacuumIntoBackup();
 
+    const kept = 'tasks-20250101-120000.db';
+    expect(existsSync(join(backupDir, kept))).toBe(true);
     const remaining = readdirSync(backupDir).filter(
-      (f) => f.startsWith('tasks-') && f.endsWith('.db'),
+      (f) => f.startsWith('tasks-') && f.endsWith('.db') && f !== kept,
     );
     expect(remaining.length).toBeLessThanOrEqual(10);
   });

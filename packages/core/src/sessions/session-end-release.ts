@@ -3,10 +3,17 @@
  * its AgentMBX mailbox and its project office seat (T15648).
  *
  * Neither release shares a transaction with `cleo.db`, so both run before the
- * end commits, and each is safe to run again. A release that cannot be proven
- * throws, and the session stays active.
+ * end commits, and each is safe to run again. What is not provably this
+ * session's is left as it is, and the session ends and says so (T16738). A
+ * release that AgentMBX refuses changed nothing: the session ends too, and says
+ * which conversation still holds the mailbox. Only three things keep it active:
+ * AgentMBX or the holder did not answer, or was busy; a release was sent and its outcome is
+ * unknown while its claim is not known to be over, so ending would throw away
+ * the receipt id that settles it; or the read after a verified release does not
+ * confirm it.
  *
  * @task T15648
+ * @task T16738
  */
 
 import { randomUUID } from 'node:crypto';
@@ -25,10 +32,14 @@ import { hasLeadRecords } from '../orchestrate/lead-records-dir.js';
 import {
   getSession,
   isSessionProvenGone,
+  isStillSilent,
   listSessionBindings,
   listSessions,
   readExecutorSnapshot,
   readProviderBinding,
+  readSilentHolders,
+  type SilentHolders,
+  sessionsOfConversation,
 } from '../store/session-store.js';
 import { resolveSessionIdFromEnv } from './session-id.js';
 import { resolveTerminalKeys, TERMINAL_KEY_SOURCES } from './terminal-identity.js';
@@ -55,12 +66,12 @@ export interface SessionMailboxClaim {
   receipt?: true;
   /** The receipt, and then an explicit unbound read, proved this release. */
   released?: true;
+  /** Shown to be this session's when it was saved. Releases before T16760 saved claims without that. */
+  checked?: true;
   /** Why AgentMBX's answer to the last release was not accepted. */
   refused?: string;
   /** AgentMBX's id for that release: later ends look its receipt up by it. */
   receiptId?: string;
-  /** Seen gone with no receipt. From then on only the receipt itself settles it. */
-  absent?: true;
 }
 
 /** A mailbox an ended session left held, until its holder gives it up (T16186). */
@@ -138,12 +149,15 @@ async function leadRecords(projectRoot: string, sessionId: string) {
  *
  * @param projectRoot - Project root.
  * @param session - The session being ended.
+ * @param silent - Sessions it started beside because they were silent, which contest nothing until
+ *   they work again (T16742). Only for a mailbox, which needs its conversation as proof as well.
  * @returns The reason, or null when a lead record names this session or nothing else that may
  *   still run carries the name.
  */
 export async function contestedAgentName(
   projectRoot: string,
   session: ReleasingSession,
+  silent: SilentHolders = new Map(),
 ): Promise<string | null> {
   const names = [session.agentHandle, session.agentIdentifier].flatMap((name) =>
     name ? [name.toLowerCase()] : [],
@@ -159,12 +173,18 @@ export async function contestedAgentName(
     same(other.agentHandle) || same(other.agentIdentifier) || (seatIsSame && other.id === seat);
   const why = (id: string): string =>
     `session ${id} has the same agent name, so what that name holds was left alone: a mailbox or office seat stays held`;
-  const lead = leads.others.find((one) => same(one.mailbox));
-  if (lead) return why(lead.cleoSessionId);
+  for (const lead of leads.others) {
+    if (!same(lead.mailbox)) continue;
+    const holder = silent.has(lead.cleoSessionId)
+      ? await getSession(lead.cleoSessionId, projectRoot)
+      : null;
+    if (!holder || !isStillSilent(silent, holder)) return why(lead.cleoSessionId);
+  }
   for (const other of await listSessions({ active: true }, projectRoot))
     if (
       other.id !== session.id &&
       carries(other) &&
+      !isStillSilent(silent, other) &&
       !(await isSessionProvenGone(other.id, projectRoot))
     )
       return why(other.id);
@@ -183,35 +203,68 @@ export async function contestedAgentName(
 }
 
 /**
+ * Name the mailboxes of a session recorded in another place, and touch none (T16749). AgentMBX
+ * here cannot speak for a holder there, and may not even be set up.
+ *
+ * @param projectRoot - Project root.
+ * @param session - The session being ended.
+ * @param pending - Claims an interrupted end of it saved.
+ * @returns The outcome, always `unchecked`.
+ * @task T16749
+ */
+export async function leaveSessionMailbox(
+  projectRoot: string,
+  session: ReleasingSession,
+  pending: readonly SessionMailboxClaim[] = [],
+): Promise<SessionEndMailbox> {
+  const { own } = await leadRecords(projectRoot, session.id);
+  const names = new Set([
+    ...own.flatMap((lead) => lead.mailbox ?? []),
+    ...pending.flatMap((claim) => (claim.released ? [] : claim.name)),
+    ...[session.agentHandle, session.agentIdentifier].flatMap((name) => name ?? []),
+  ]);
+  const reason = 'the session was recorded in another container or on another computer';
+  const left = [...names].map((name) => `mailbox ${name}, if this session held it: ${reason}`);
+  return { state: 'unchecked', reason, ...(left.length > 0 && { left }) };
+}
+
+/**
  * Release every mailbox a session holds, and prove each is free.
  *
- * Only a mailbox on record for this session is ever released: the one in its
- * lead record, the one its spawn named for it as a worker (T16364), the one
- * that carries its agent name, or one that an interrupted end saved (T16349). Agents share a conversation, so holding a mailbox through
- * the same one proves nothing: any other mailbox there is left alone, and a
- * session with no such record ends without reading AgentMBX at all. The agent
- * name is no such record while it is contested ({@link contestedAgentName}).
- * The harness sessions bound to it only lead to the holder. The caller's own
- * counts only when `CLEO_SESSION_ID` names this session. A recorded mailbox
- * nobody can place is refused, and so is a harness AgentMBX has no name for:
- * whether it holds one is unknown.
+ * A mailbox is released only when two things show that this session claimed it
+ * (T16760). It is on record: in its lead record, named by its spawn as a worker
+ * (T16364), or carrying its agent name (T16349). And a conversation that the
+ * store binds to this session holds it. Neither is enough alone: a successor has
+ * the same name, and agents share a conversation. The name is no record while it
+ * is contested ({@link contestedAgentName}). The caller's own conversation, when
+ * `CLEO_SESSION_ID` names this session, counts only for the mailbox of a worker
+ * and only while no other active session is recorded there. A claim that an
+ * interrupted end saved must pass the same test, or it is never used. Every
+ * other mailbox is left alone, and a session with no record ends without reading
+ * AgentMBX at all.
+ *
+ * Before a release is sent, an answer that does not prove the original claim
+ * never keeps the session open (T16738): the mailbox stays as it is and `left`
+ * names it. That covers a mailbox of another project, one claimed again since,
+ * a missing proof, and a harness that AgentMBX has no name or no clear answer for.
  *
  * A mailbox counts as released only on a verified AgentMBX receipt for that
- * claim. One an interrupted end left behind that is now free, or held by a
- * successor, stays `unresolved` until its receipt is found: every later end
- * looks it up again by id.
- * Every status read must say "unbound" outright, and even that proves nothing
- * about a claim whose release was started: a retry with no proof, AgentMBX
- * disabled included, is refused.
- * One exception ends the session with its mailbox still held, as `open`: no
- * release was started, and AgentMBX names this very conversation as the holder
- * but cannot verify its process, as from a sandbox, or calls it idle (T16186).
+ * claim. After an interrupted end, a claim that is over (the mailbox is free or
+ * held under another one) is named in `left`, never called released. One still
+ * held under the same claim stays `unresolved` until its receipt is found:
+ * every later end looks it up again by id. A status that says "unbound" proves
+ * nothing about it, and neither does a disabled AgentMBX.
+ * The session's own mailbox stays held, as `open`, when AgentMBX names this
+ * very conversation as the holder but cannot verify its process, as from a
+ * sandbox, or calls it idle (T16186), when it has no proof of that claim, and
+ * when it refuses the release while the same claim still holds it (T16738).
  *
  * @param projectRoot - Project root.
  * @param session - The session being ended.
  * @param options - Saved claims, how to save new ones, adapter and environment.
  * @returns What happened to the mailbox. `unresolved` must not end the session.
- * @throws {CleoError} When a mailbox is, or may still be, held.
+ * @throws {CleoError} When AgentMBX does not answer, or a release that was sent stays unproven.
+ *   A refused release does not throw.
  */
 export async function releaseSessionMailbox(
   projectRoot: string,
@@ -220,7 +273,7 @@ export async function releaseSessionMailbox(
 ): Promise<SessionEndMailbox> {
   const client = port ?? createAgentMbxClient();
   const rerun = `cleo session end --session ${session.id}`;
-  const claims: SessionMailboxClaim[] = [...pending];
+  const claims: SessionMailboxClaim[] = [];
   /** Never a manual release or a disabled AgentMBX: neither proves whose mailbox it was. */
   const defaultFix = (): string => {
     const shared = claims.some((claim) => !claim.released)
@@ -231,10 +284,8 @@ export async function releaseSessionMailbox(
   const refuse = (why: string, fix = defaultFix()): CleoError =>
     // @sync-invariant none:local-only the mailbox lives in AgentMBX; nothing in cleo.db was written
     new CleoError(ExitCode.GENERAL_ERROR, why, { fix });
-  const unresolved = (name: string, holder: { cli: string; session: string }): CleoError =>
-    refuse(
-      `cannot tell whether ${name}, held by ${holder.cli} session ${holder.session}, is this session's mailbox`,
-    );
+  /** What this end does not touch, and why. */
+  const left: string[] = [];
   // Absent (or disabled), or never set up in this HOME: the failures that prove
   // there is no lease to release. A timeout does not, so it refuses. A lead record
   // naming a mailbox contradicts "never set up", so that refuses too.
@@ -261,7 +312,8 @@ export async function releaseSessionMailbox(
   const { own: leads } = await leadRecords(projectRoot, session.id);
   for (const lead of leads)
     harnesses.push({ cli: lead.providerCli, session: lead.providerSessionId, own: true });
-  const contested = await contestedAgentName(projectRoot, session);
+  const silent = await readSilentHolders(session.id, projectRoot);
+  const contested = await contestedAgentName(projectRoot, session, silent);
   if (contested) names.clear();
   // T16364: a worker holds the mailbox its spawn named, not one with its session's name. That name
   // passes the same check, and it counts only where a harness of this session holds it.
@@ -277,7 +329,7 @@ export async function releaseSessionMailbox(
   for (const worker of workers) {
     if (worker.sessionId !== session.id || worker.stoppedAt !== null || !worker.mailbox) continue;
     const box = { ...session, agentHandle: worker.mailbox, agentIdentifier: null };
-    const why = await contestedAgentName(projectRoot, box);
+    const why = await contestedAgentName(projectRoot, box, silent);
     if (why) contestedBox = why;
     else workerBoxes.add(worker.mailbox);
   }
@@ -286,81 +338,137 @@ export async function releaseSessionMailbox(
     ...workerBoxes,
     ...leads.flatMap((lead) => lead.mailbox ?? []),
   ]);
-  if (recorded.size === 0 && claims.length === 0)
-    return {
-      state: 'unchecked',
-      reason: contested ?? contestedBox ?? 'no mailbox is on record for this session',
-    };
   for (const { key, kind } of await listSessionBindings(session.id, projectRoot)) {
-    const harness = harnessOf(key, kind === 'provider');
+    // A write under this session's id records its process, whoever made it (T16097).
+    if (kind === 'harness' && key.includes('|session:')) continue;
+    // Such a provider row stays with a session whose conversation went on as another one (T15649).
+    const harness = harnessOf(key, kind === 'provider' && !key.includes('|session:'));
     if (harness) harnesses.push(harness);
   }
+  const at = (one: { cli: string; session: string }): string => `${one.cli}:${one.session}`;
+  /** The conversations the store binds to this session. */
+  const bound = new Set(harnesses.map(at));
   const callerKey = resolveTerminalKeys({ env }).find((key) => key.kind === 'provider');
   const caller = callerKey ? harnessOf(callerKey.key, false) : null;
-  if (caller && resolveSessionIdFromEnv(env) === session.id) harnesses.push(caller);
+  const acting = caller && resolveSessionIdFromEnv(env) === session.id ? caller : null;
+  if (acting) harnesses.push(acting);
   harnesses.sort((a, b) => Number(b.own) - Number(a.own));
-
-  const foreign: string[] = [];
-  const claimed = (name: string): boolean =>
-    claims.some((claim) => claim.name === name && !claim.released);
-  /** Place a mailbox no record ties to this session: claim it, leave it, or refuse. */
-  const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
+  /** Why nothing proves that this session claimed the mailbox `holder` has, or null when it did. */
+  const unproven = async (
+    name: string,
+    holder: { cli: string; session: string },
+  ): Promise<string | null> => {
+    if (!recorded.has(name))
+      return contested ?? contestedBox ?? 'it is not on record as the mailbox of this session';
+    if (
+      leads.some(
+        (lead) => at({ cli: lead.providerCli, session: lead.providerSessionId }) === at(holder),
+      )
+    )
+      return null;
     const key = providerKeyOf(holder);
     const owner = key && (await readProviderBinding(key, projectRoot));
-    if (owner && owner !== session.id) {
-      if ((await getSession(owner, projectRoot))?.status === 'active') {
-        foreign.push(`${name} belongs to active session ${owner}`);
-        return;
-      }
-    }
-    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!names.has(name) && !workerBoxes.has(name)) throw unresolved(name, holder);
-    claims.push({ name, cli: holder.cli, session: holder.session });
+    if (
+      owner &&
+      owner !== session.id &&
+      (await getSession(owner, projectRoot))?.status === 'active'
+    )
+      return `it belongs to active session ${owner}`;
+    if (bound.has(at(holder))) return null;
+    if (!workerBoxes.has(name) || !acting || at(acting) !== at(holder))
+      return 'that conversation is not recorded for this session, and the same name proves nothing';
+    for (const id of key ? await sessionsOfConversation(key, projectRoot) : [])
+      if (id !== session.id && (await getSession(id, projectRoot))?.status === 'active')
+        return `session ${id} is active in that conversation`;
+    return null;
+  };
+  for (const claim of pending) {
+    const lead = leads.find(
+      (one) => one.providerCli === claim.cli && one.providerSessionId === claim.session,
+    );
+    const doubt =
+      claim.checked || claim.released || claim.receipt
+        ? null
+        : lead?.mailboxProof && lead.mailboxProof.generation !== claim.proof?.generation
+          ? 'it is not the claim this lead recorded'
+          : await unproven(claim.name, claim);
+    // An earlier release took a successor's claim for this session's own (T16760).
+    if (doubt)
+      left.push(
+        `${claim.name}: an earlier end saved a claim of ${claim.cli} session ${claim.session}, and this end did not use it: ${doubt}`,
+      );
+    else claims.push(claim);
+  }
+  const taken = claims.length;
+  if (recorded.size === 0 && claims.length === 0) {
+    const doubt = contested ?? contestedBox;
+    if (doubt && left.length === 0) left.push(doubt);
+    return {
+      state: 'unchecked',
+      reason: left.join('; ') || 'no mailbox is on record for this session',
+      ...(left.length > 0 && { left }),
+    };
+  }
+
+  const claimed = (name: string): boolean =>
+    claims.some((claim) => claim.name === name && !claim.released);
+  /** Place a mailbox held outside this session's own conversation: claim it with proof, or leave it. */
+  const place = async (name: string, holder: { cli: string; session: string }): Promise<void> => {
+    const doubt = await unproven(name, holder);
+    if (doubt) left.push(`${name} is held by ${holder.cli} session ${holder.session}: ${doubt}`);
+    else claims.push({ name, cli: holder.cli, session: holder.session });
   };
 
   const seen = new Set<string>();
+  /** A harness of this session gave no clear answer, so its agent name leads to no other holder. */
+  let unclear = false;
   for (const { cli, session: id, own, unmapped } of harnesses) {
     if (seen.has(`${cli}:${id}`)) continue;
     seen.add(`${cli}:${id}`);
     const holder = { cli, session: id };
     const status = await client.status(holder);
     if (!status.ok && absent(status.warning)) {
-      return { state: 'unchecked', reason: status.warning };
+      return { state: 'unchecked', reason: status.warning, ...(left.length > 0 && { left }) };
     }
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
     if (!status.ok) throw refuse(`could not read the mailbox: ${status.warning}`);
-    if (unmapped) {
-      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-      throw refuse(
-        `cannot tell whether ${cli} session ${id} holds a mailbox: CLEO knows no AgentMBX name for that harness`,
-      );
-    }
     const { name, state } = status.value;
-    if (name === null && state !== 'unbound') {
-      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-      throw refuse(`AgentMBX reports ${cli} session ${id} as ${state}, not as unbound`);
+    if (unmapped || (name === null && state !== 'unbound')) {
+      unclear = true;
+      left.push(
+        unmapped
+          ? `any mailbox of ${cli} session ${id}: CLEO knows no AgentMBX name for that harness`
+          : `any mailbox of ${cli} session ${id}: AgentMBX reports it as ${state}, not as unbound`,
+      );
+      continue;
     }
     if (name === null || claimed(name)) continue;
     if (!recorded.has(name)) {
-      foreign.push(`${name} is not on record as this session's mailbox`);
+      left.push(`${name} is not on record as this session's mailbox`);
       continue;
     }
     if (own) claims.push({ name, ...holder });
     else await place(name, holder);
   }
-  // The agent's own mailbox, held through a harness the store never saw.
-  for (const name of names) {
+  // Name who holds the mailbox of this agent name elsewhere.
+  for (const name of unclear ? [] : names) {
     if (claimed(name)) continue;
     const held = await client.holder(name, projectRoot);
-    if (!held.ok && absent(held.warning)) return { state: 'unchecked', reason: held.warning };
-    // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-    if (!held.ok) throw refuse(`could not read who holds ${name}: ${held.warning}`);
+    if (!held.ok && absent(held.warning)) {
+      return { state: 'unchecked', reason: held.warning, ...(left.length > 0 && { left }) };
+    }
+    if (!held.ok) {
+      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+      if (!held.refusal) throw refuse(`could not read who holds ${name}: ${held.warning}`);
+      left.push(`${name}: ${held.warning}`);
+      continue;
+    }
     if (held.value && !seen.has(`${held.value.cli}:${held.value.session}`)) {
       await place(name, held.value);
     }
   }
   if (claims.length === 0) {
-    if (foreign.length > 0) return { state: 'unchecked', reason: foreign.join('; ') };
+    if (left.length > 0) return { state: 'unchecked', reason: left.join('; '), left };
     // A free agent name does not show that no mailbox is held under another one.
     return harnesses.length > 0
       ? { state: 'not-held' }
@@ -371,51 +479,84 @@ export async function releaseSessionMailbox(
   // free, because the harness no longer names it once a release took effect.
   const open: OpenMailbox[] = [];
   const why = new Set<string>();
-  for (const claim of claims.slice(pending.length)) {
-    const held = await client.holder(claim.name, projectRoot, 'release');
-    const unverified = held.ok ? undefined : held.unverifiedHolder;
-    if (
-      unverified &&
-      [claim, caller].every(
-        (one) => one?.cli === unverified.cli && one.session === unverified.session,
-      )
-    ) {
-      const { name, cli, session: harness } = claim;
-      open.push({ sessionId: session.id, name, cli, session: harness });
-      why.add(
-        unverified.state === 'idle'
-          ? 'has seen no mailbox activity from it for a while'
-          : 'cannot verify it from here',
-      );
+  const keepOpen = ({ name, cli, session: harness }: SessionMailboxClaim, reason: string): void => {
+    open.push({ sessionId: session.id, name, cli, session: harness });
+    why.add(`${cli} session ${harness} holds it, but AgentMBX ${reason.replace(/\.$/, '')}`);
+  };
+  const holderText = (holder: { cli: string; session: string } | null): string =>
+    holder ? `held by ${holder.cli} session ${holder.session}` : 'held by nobody';
+  /** The same conversation holds the mailbox under the very claim this end read. */
+  const sameClaim = (
+    { cli, session: harness, proof }: SessionMailboxClaim,
+    now: { cli: string; session: string; releaseProof?: MbxReleaseProof } | null,
+  ): boolean =>
+    now?.cli === cli &&
+    now.session === harness &&
+    now.releaseProof?.generation === proof?.generation &&
+    now.releaseProof?.seatEpoch === proof?.seatEpoch;
+  /** End without a release that is not in doubt, when AgentMBX does not prove the claim. */
+  const leaveUnproven = (
+    claim: SessionMailboxClaim,
+    answer: Extract<Awaited<ReturnType<MailboxReleasePort['holder']>>, { ok: false }>,
+  ): void => {
+    const holder = answer.unverifiedHolder;
+    const names = (one: { cli: string; session: string } | null): boolean =>
+      one?.cli === holder?.cli && one?.session === holder?.session;
+    if (holder && names(claim) && (holder.state === 'held' || names(caller))) {
+      const reasons = {
+        held: 'cannot prove the original claim, which may have been made in another project',
+        idle: 'has seen no mailbox activity from it for a while',
+        unknown: 'cannot verify it from here',
+      };
+      keepOpen(claim, reasons[holder.state]);
+      return;
+    }
+    // @sync-invariant none:local-only no answer proves nothing; the next end asks again
+    if (!answer.refusal) throw refuse(answer.warning);
+    left.push(`${claim.name}: ${answer.warning}`);
+  };
+  for (const claim of claims.slice(taken)) {
+    /** Nothing was sent for this claim, so it can be dropped without a trace. */
+    const drop = (): void => {
       claims.splice(claims.indexOf(claim), 1);
+    };
+    const held = await client.holder(claim.name, projectRoot, 'release');
+    if (!held.ok) {
+      leaveUnproven(claim, held);
+      drop();
       continue;
     }
-    // @sync-invariant none:local-only a missing lease proof must prevent submission
-    if (!held.ok) throw refuse(held.warning);
     if (
       held.value?.cli !== claim.cli ||
       held.value.session !== claim.session ||
       !isMbxReleaseProof(held.value.releaseProof)
     ) {
-      // @sync-invariant none:local-only never infer authority from a later seat
-      throw refuse(`AgentMBX could not confirm the original lease for ${claim.name}.`);
+      left.push(`${claim.name} is ${holderText(held.value)}, so this session's claim is over`);
+      drop();
+      continue;
     }
     const proof = held.value.releaseProof;
-    for (const lead of leads) {
-      if (lead.providerCli !== claim.cli || lead.providerSessionId !== claim.session) continue;
-      if (
-        lead.mailbox !== claim.name ||
-        lead.mailboxProof?.generation !== proof.generation ||
-        lead.mailboxProof.seatEpoch !== proof.seatEpoch
-      ) {
-        // @sync-invariant none:local-only the process that checked this claim may already be gone
-        throw refuse(`The original lead claim for ${claim.name} could not be verified.`);
-      }
+    // The process that checked the claim of a lead may be gone; what it saved decides.
+    const other = leads.find(
+      (lead) =>
+        lead.providerCli === claim.cli &&
+        lead.providerSessionId === claim.session &&
+        (lead.mailbox !== claim.name ||
+          lead.mailboxProof?.generation !== proof.generation ||
+          lead.mailboxProof.seatEpoch !== proof.seatEpoch),
+    );
+    if (other) {
+      if (other.mailbox === claim.name && !other.mailboxProof)
+        keepOpen(claim, 'gave no proof of the claim when the lead started');
+      else left.push(`${claim.name} is not held under the claim this lead recorded`);
+      drop();
+      continue;
     }
     claim.proof = proof;
+    claim.checked = true;
     if (proof.callerRequestId) claim.receiptId = randomUUID();
   }
-  if (claims.length > pending.length) await save(claims);
+  if (claims.length > taken) await save(claims);
   for (const [index, claim] of claims.entries()) {
     const { name, cli, session: id, released: proven } = claim;
     if (proven) continue;
@@ -424,59 +565,52 @@ export async function releaseSessionMailbox(
       // @sync-invariant none:local-only unresolved legacy claims cannot borrow today's lease
       throw unprovable(claim, 'the saved claim has no original generation and seat epoch');
     }
+    const base = { name, cli, session: id, proof, checked: true as const };
     let requestId = proof.callerRequestId ? claim.receiptId : undefined;
     if (!claim.receipt && pending.includes(claim)) {
       const found = claim.receiptId
         ? await client.releaseReceipt(claim.receiptId, { cli, session: id }, name, proof)
         : null;
       if (found?.ok && found.value === 'proven') {
-        claims[index] = { name, cli, session: id, proof, receipt: true };
+        claims[index] = { ...base, receipt: true };
         await save(claims);
       } else {
-        const now = await client.holder(name, projectRoot, 'release');
-        // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-        if (!now.ok) throw unprovable(claim, now.warning);
-        const ours =
-          now.value?.cli === cli &&
-          now.value.session === id &&
-          now.value.releaseProof?.generation === proof.generation &&
-          now.value.releaseProof.seatEpoch === proof.seatEpoch;
-        // Absence is no release, and neither is a later claim by this harness: once
-        // gone, only the old receipt settles it. A new holder is never touched.
         // Release again only when that operation was explicitly refused or never recorded.
         // A lost response (or a crash before saving the id) leaves the
         // original request in doubt even when the same holder is visible.
         const settled = found?.ok && (found.value === 'refused' || found.value === 'missing');
+        const now = await client.holder(name, projectRoot, 'release');
+        if (!now.ok) {
+          // While the release is in doubt, only its receipt id can settle it.
+          // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+          if (!settled) throw unprovable(claim, now.warning);
+          leaveUnproven(claim, now);
+          continue;
+        }
+        const lookup = !claim.receiptId
+          ? 'AgentMBX returned no receipt id for it'
+          : found?.ok
+            ? `receipt ${claim.receiptId} is ${found.value}`
+            : (found?.warning ?? '');
+        const inDoubt = `it is ${holderText(now.value)}, but no receipt proves that this session released it: ${lookup}${claim.refused ? ` (${claim.refused})` : ''}`;
+        // The claim is over, and a release still under way is fenced to it. Absence is no
+        // release, so this never says released, and a later claim is never touched.
+        if (!sameClaim(claim, now.value)) {
+          left.push(`${name}: this session's claim is over; ${inDoubt}`);
+          continue;
+        }
         // Reuse the exact ID after a miss, even if a delayed first send races this one.
         // Only a definitive refusal allows a new request against the same lease.
-        if (
-          ours &&
-          !claim.absent &&
-          found?.ok &&
-          found.value === 'refused' &&
-          proof.callerRequestId
-        ) {
+        if (found?.ok && found.value === 'refused' && proof.callerRequestId) {
           requestId = randomUUID();
-          claims[index] = { name, cli, session: id, proof, receiptId: requestId };
+          claims[index] = { ...base, receiptId: requestId };
           await save(claims);
         }
-        if (!ours || claim.absent || !settled) {
-          if (!ours && !claim.absent) {
-            claims[index] = { ...claim, absent: true };
-            await save(claims);
-          }
-          const holder = now.value
-            ? `held by ${now.value.cli} session ${now.value.session}`
-            : 'held by nobody';
-          const lookup = !claim.receiptId
-            ? 'AgentMBX returned no receipt id for it'
-            : found?.ok
-              ? `receipt ${claim.receiptId} is ${found.value}`
-              : (found?.warning ?? '');
+        if (!settled) {
           return {
             state: 'unresolved',
             name,
-            reason: `it is ${holder}, but no receipt proves that this session released it: ${lookup}${claim.refused ? ` (${claim.refused})` : ''}`,
+            reason: inDoubt,
             ...(claim.receiptId && { receiptId: claim.receiptId }),
           };
         }
@@ -485,28 +619,48 @@ export async function releaseSessionMailbox(
     // The adapter verifies the receipt: completed, released, not co-used, and
     // for exactly this mailbox and provider session.
     if (!claims[index]?.receipt) {
-      const released = await client.release(
-        { cli, session: id },
-        name,
-        proof.seatEpoch,
-        proof.generation,
-        requestId,
-      );
+      const send = () =>
+        client.release({ cli, session: id }, name, proof.seatEpoch, proof.generation, requestId);
+      let released = await send();
+      if (!released.ok && released.refusal === 'caller-unchecked') {
+        // A loaded machine passes this at the next look. Nothing was released, so ask once more.
+        if (requestId) {
+          requestId = randomUUID();
+          claims[index] = { ...base, receiptId: requestId };
+          await save(claims);
+        }
+        released = await send();
+      }
       claims[index] = released.ok
-        ? { name, cli, session: id, proof, receipt: true }
+        ? { ...base, receipt: true }
         : {
-            name,
-            cli,
-            session: id,
-            proof,
+            ...base,
             refused: released.warning,
             ...(requestId
               ? { receiptId: requestId }
               : released.receiptId && { receiptId: released.receiptId }),
           };
       await save(claims);
-      // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
-      if (!released.ok) throw refuse(`${name} was not released: ${released.warning}`);
+      if (!released.ok) {
+        // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
+        if (!released.refusal) throw refuse(`${name} was not released: ${released.warning}`);
+        // A refusal changed nothing, but does not say who holds it: a server that only shares
+        // the mailbox answers LEAD_CLAIM_STALE just like one whose claim was replaced.
+        const now = await client.holder(name, projectRoot, 'release');
+        if (!now.ok) leaveUnproven(claim, now);
+        else if (sameClaim(claim, now.value))
+          keepOpen(
+            claim,
+            released.refusal === 'seat-moved'
+              ? 'refuses to release it because the lead seat moved since it was claimed'
+              : `refuses to release it: ${released.warning}`,
+          );
+        else
+          left.push(
+            `${name} is ${holderText(now.value)}${now.value ? ' under another claim' : ''}, so this session's claim is over`,
+          );
+        continue;
+      }
     }
     const after = await client.status({ cli, session: id });
     // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
@@ -514,7 +668,7 @@ export async function releaseSessionMailbox(
     if (after.value.name !== null || after.value.state !== 'unbound') {
       // Still bound, so that receipt proves nothing: the next try needs a new one.
       if (after.value.name !== null) {
-        claims[index] = { name, cli, session: id, proof };
+        claims[index] = { ...base };
         await save(claims);
       }
       // @sync-invariant none:local-only the mailbox lives in AgentMBX, outside cleo.db
@@ -522,16 +676,23 @@ export async function releaseSessionMailbox(
         `AgentMBX does not report this harness session as unbound after releasing ${name} (${after.value.name ?? after.value.state})`,
       );
     }
-    claims[index] = { name, cli, session: id, proof, receipt: true, released: true };
+    claims[index] = { ...base, receipt: true, released: true };
     await save(claims);
   }
-  const released = [...new Set(claims.map((claim) => claim.name))].join(', ');
-  if (open.length === 0) return { state: 'released', name: released };
+  const released = [
+    ...new Set(claims.filter((claim) => claim.released).map((claim) => claim.name)),
+  ].join(', ');
+  const untouched = left.length > 0 && { left };
+  if (open.length === 0)
+    return released
+      ? { state: 'released', name: released, ...untouched }
+      : { state: 'unchecked', reason: left.join('; '), ...untouched };
   await saveOpen(open);
   return {
     state: 'open',
     name: open.map(({ name }) => name).join(', '),
-    reason: `AgentMBX names this conversation as the holder but ${[...why].join(' and ')}${released && `; released ${released}`}`,
+    reason: `${[...why].join('; ')}${released && `; released ${released}`}`,
+    ...untouched,
   };
 }
 
@@ -593,22 +754,28 @@ export async function readSessionSeat(
 
 /**
  * Release the project's office seat at the epoch the end first saw it held.
- * The seat already left is fine; one the same agent holds at another epoch was
- * claimed again, possibly by its successor, and is refused.
+ * A seat held by somebody else, or at another epoch, has moved: it is left as it
+ * is, and that never keeps the session open (T16738).
  *
  * @param projectRoot - Project root.
  * @param agent - The session's agent identity, if it has one.
  * @param epoch - What {@link readSessionSeat} returned when the end began.
- * @returns The epoch released, or `null` when there was no seat to release.
+ * @returns The epoch released, `null` when there was no seat to release, or in `left` who holds it.
  * @throws {CleoError} When the seat could not be released.
  */
 export async function releaseSessionSeat(
   projectRoot: string,
   agent: string | null | undefined,
   epoch: number | null,
-): Promise<number | null> {
-  if (!agent || epoch === null) return null;
+): Promise<{ released: number | null; left?: string }> {
+  if (!agent || epoch === null) return { released: null };
   const office = await openProjectOffice(projectRoot);
-  if (office && office.read().holder === agent) office.release(agent, epoch);
-  return epoch;
+  const seat = office?.read();
+  if (seat?.holder && (seat.holder !== agent || seat.epoch !== epoch))
+    return {
+      released: null,
+      left: `the project office seat is held by ${seat.holder} at epoch ${seat.epoch}; this end began at epoch ${epoch}`,
+    };
+  if (seat?.holder) office?.release(agent, epoch);
+  return { released: epoch };
 }

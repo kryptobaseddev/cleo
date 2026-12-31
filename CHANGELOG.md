@@ -1,5 +1,589 @@
 # Changelog
 
+## [2026.12.34] (2026-12-31)
+
+### What is new
+
+This version repairs the sync with Cleo Nexus. It changes no database tables.
+
+- **A damaged store no longer deletes rows on your other computers.** `cleo doctor sync-journal --repair` brings back what this computer's journal still holds, and `cleo cloud sync` what the server holds. A row that nobody can bring back is named and stays marked. This version records no delete for it.
+- **Edits that wait to be sent keep their dates and old values** when a project gets a new id on this computer, and no row from the server is left out. A row that cannot be placed yet waits and is named, and ends as on your other computers, with the exception under Known.
+- **Saves and goals stay on the computer where they were made.** `cleo save` and goals can hold private text; they are no longer sent or put into snapshots. If a package of an earlier version still holds some, sending stops before it and receiving goes on. `cleo project link --rebind`, then `cleo cloud sync`, gets sending going again.
+- **A project store that was moved to another disk can send again,** also when an earlier version was already stuck there. If the first `cleo cloud sync` after the move is refused, run it once more. A store that was put back from a backup is another case: see Known.
+- **After `cleo cloud conflicts retry`** the next snapshot is accepted.
+- **An edit after a sync no longer brings back an older text** of another section of a document.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. **Update CLEO on every computer that syncs the same project, and end older CLEO processes.** An older CLEO still sends saves and what goals wait for, and puts goals into snapshots. It cannot read the snapshots this version makes: it can then neither restore nor push one until it is updated, but it still syncs changes.
+4. **Look at your `.gitignore` before and after `cleo upgrade`.** The upgrade can remove your own line that keeps `.cleo/` out of Git, and it writes issue templates to `.github/ISSUE_TEMPLATE`. Put the line back and delete the templates before the next `git add`. In a public repository, wait with `cleo upgrade` until the repair is out. This version does not need it if you ran it with v2026.12.32 or v2026.12.33.
+
+### Known
+
+- **Do not put a project that syncs back from a backup.** If the sync refuses afterwards, run `cleo cloud sync` once more, then `cleo project link` as the message says. After the same backup was put back a second time, the sync can stop for good. What is in the store stays; edits made after the backup and never sent are gone, as with every restore. The repair comes first in the next sync version.
+- **Deletes that an earlier version already recorded for missing rows are still sent.** That can be the case if you ran `cleo doctor sync-journal --repair` with v2026.12.33 or older on a damaged store and have not synced since. Do not sync that project then, and set `CLEO_DISABLE_AUTO_SYNC=1`, because other commands sync by themselves.
+- Do not link a second computer to the same Cleo Nexus project yet.
+- `cleo project link --rebind` does not retire the old id on Cleo Nexus. A CLEO process that still runs from before, or a copy with the old id, could still send a held package with private rows.
+- What earlier versions, up to v2026.12.33, already sent of saves and goals stays, encrypted, on Cleo Nexus and in the stores that received it.
+- A store that never synced and has a lost row nobody can rebuild, or an old mark on a table that no longer syncs, cannot start to sync yet.
+- In a project store, a lost or waiting row of a table with a secret column stays missing and is named.
+- A waiting label, document reference or similar link whose target was deleted waits on. Nothing is lost.
+- While a row is missing or waiting, that store makes no snapshot. The sync of changes goes on.
+- An edit older than a delete on another computer is still dropped without a conflict, and two computers that create the same row can still overwrite each other. The repair follows.
+- Sections that already went back to an older text are not repaired. `cleo docs doctor` names them.
+- `cleo doctor sync-journal --repair` may be used again on a computer with this version, after `cleo backup add`. The warning in the notes of v2026.12.33 ends with that; it still holds for older versions.
+- The other points of the notes of v2026.12.33 still hold. The repair of `mail.release` announced there for the next version is not in this one; it follows.
+
+### Fixed
+
+- Changes not sent yet keep their dates, reasons and old values when a store gets a new replica _(provenance: [T16418](https://github.com/kryptobaseddev/cleo/search?q=T16418&type=commits), [T16721](https://github.com/kryptobaseddev/cleo/search?q=T16721&type=commits))_
+- What agents save with cleo save, file copies of the write hook and stored goals stay on this computer _(provenance: [T16694](https://github.com/kryptobaseddev/cleo/search?q=T16694&type=commits))_
+- A store that got a new id can send again _(provenance: [T16699](https://github.com/kryptobaseddev/cleo/search?q=T16699&type=commits))_
+- Saves and goals an older CLEO had prepared to send no longer stop a moved or restored store from syncing _(provenance: [T16703](https://github.com/kryptobaseddev/cleo/search?q=T16703&type=commits))_
+- Rows lost to damage are no longer deleted on your other computers by a sync repair _(provenance: [T16720](https://github.com/kryptobaseddev/cleo/search?q=T16720&type=commits))_
+- An edit of a document after a sync or a restore no longer puts an older section text back _(provenance: [T16725](https://github.com/kryptobaseddev/cleo/search?q=T16725&type=commits))_
+- A cloud snapshot works again after cleo cloud conflicts retry _(provenance: [T16727](https://github.com/kryptobaseddev/cleo/search?q=T16727&type=commits))_
+
+## [2026.12.33] (2026-12-31)
+
+### What is new
+
+- **A lead that opens its conversation again** and starts with `cleo session start --agent <its name>` is no longer taken for a worker of its own old session, so `cleo goal start` works. If that session stood below one with another name, AgentMBX must name it as the lead. A worker that another agent spawned stays a worker under its own name; see Known for the exceptions.
+- **A backup you ask to keep is kept.** `cleo backup add --keep "<why>"` keeps the new backup, and `cleo backup keep <id> --reason "<why>"` keeps one you already have. No rotation or cleanup of CLEO deletes it, also after 90 days, until `cleo backup release <id> --reason "<why>"`. A plain `cleo backup add` rotates as before.
+- **`cleo login nexus` also sets up AgentMBX,** the mail between agents that comes with CLEO, on a computer that has none, and links it. In a terminal it asks once. **Without a terminal (a script, an agent, ssh) it sets AgentMBX up without asking.** It says what it installed and how to undo it: run the two commands it prints, then delete the AgentMBX command and, on a Mac, the app. With a terminal but redirected error output it installs nothing and names the command. CI installs nothing without `--yes`.
+- **`cleo docs doctor --only <class>`** shows and counts exactly the classes you name, and says what it left out.
+- **Private files inside a repository in a CLEO worktree are recognised.** The check for side files now also asks the ignore rules of the worktree around it.
+- The pilot of the AKB memory engine got its joined tests. It stays off, and nothing changes in use.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. Run `cleo upgrade` once in every project where you have not done so since v2026.12.32. This version changes no database tables.
+
+### Known
+
+- `cleo session end` can still fail at the step `mail.release` when the lead of the project changed, or when the agent holds a mailbox of another project. The repair follows in the next version.
+- Some workers or helpers that start again under a fresh name, or under a name whose last session was not a worker's, can still get a session of their own, as a lead has. A lead whose name was last used by a worker takes another name or starts with `cleo orchestrate lead <epicId>`.
+- A container or virtual machine that shares the project store with its host is not told apart from it yet: a start, `cleo resume` or `cleo claim --take-over` there can take a living session of the host for ended.
+- `cleo backup list` does not show every global copy; one it does not show cannot be kept by name.
+- `cleo goal resume` can, very rarely, wait without end for the goal engine; this is older than this version. Stop it with Ctrl-C and look at `cleo goal` before you run it again. The repair follows.
+- `cleo docs list` can still show a document twice. The repair follows.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not restore a project that syncs. Do not run `cleo doctor sync-journal --repair`. The repairs of the sync follow.
+- The other points of the notes of v2026.12.32 still hold, except those named above.
+
+### Added
+
+- The checked reader of the AKB memory pilot answers for the global store too, in the CLEO home and on the machine that the export came from _(provenance: [T16562](https://github.com/kryptobaseddev/cleo/search?q=T16562&type=commits))_
+- cleo login nexus sets up the AgentMBX that comes with CLEO, so a new computer has mail and tools for its agents without another command _(provenance: [T16649](https://github.com/kryptobaseddev/cleo/search?q=T16649&type=commits))_
+- A backup you ask CLEO to keep survives every rotation until you release it _(provenance: [T16713](https://github.com/kryptobaseddev/cleo/search?q=T16713&type=commits))_
+
+### Changed
+
+- The AKB memory pilot names documents whose stored bytes are missing or damaged, and proves which version of a document is the head _(provenance: [T16556](https://github.com/kryptobaseddev/cleo/search?q=T16556&type=commits))_
+- The AKB memory pilot is tested for failure, provider switch and rollback in both stores, and counts why it gave no answer _(provenance: [T16557](https://github.com/kryptobaseddev/cleo/search?q=T16557&type=commits))_
+- Every memory caller is listed, and the AKB pilot's differences and learning are tested _(provenance: [T16558](https://github.com/kryptobaseddev/cleo/search?q=T16558&type=commits))_
+- An ordinary search, fetch or feedback no longer makes an AKB memory export count as outdated _(provenance: [T16567](https://github.com/kryptobaseddev/cleo/search?q=T16567&type=commits))_
+
+### Fixed
+
+- `cleo docs doctor --only <class>` shows only the named classes and counts only them; it says which other classes have findings, how many, and the command that lists them. _(provenance: [T16741](https://github.com/kryptobaseddev/cleo/search?q=T16741&type=commits))_
+- A lead that opens its conversation again (`claude --resume`) is no longer taken for a worker of an old session of its own name, and `cleo goal start` works. A new start inherits the origin of the agent's last session: a helper or spawned worker stays one until AgentMBX proves it the lead of the project, and the answer says so. Limit: one conversation open in two programs at once is not told apart when the first recorded no process. _(provenance: [T16745](https://github.com/kryptobaseddev/cleo/search?q=T16745&type=commits))_
+
+## [2026.12.32] (2026-12-30)
+
+### What is new
+
+- **`cleo upgrade` no longer stops at the documents.** In projects with a change journal it ended with "docs identity migration halted: table _sync_capture: row count …". It completes that step now. If the step still halts for another reason, documents that returned to an earlier text are repaired all the same.
+- **Agents can start again after a restart of the computer.** `cleo session start --agent <name>` was refused because sessions from before the restart still counted as active. An old session is closed only when its recorded program is provably gone; its tasks can be taken back with `cleo claim adopt`. An old session nobody can check is left alone, does not block the start, and is named with the command that resumes it.
+- **Nothing gets lost in long texts.** `cleo briefing` and `cleo resume` show the new version and the next step of an edited plan, and where a split or combined goal came from, also with long names. What does not fit is named with the command that shows it.
+- **A goal that a plan names as `cleo goal resume <name>` is found,** also when it belongs to another project.
+- **`cleo session ready` names every file that exists only here:** untracked files, and changed files in a checkout several sessions share. It gives no saving command for them on purpose, because they may hold secrets or belong to somebody else.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`. **CLEO Goal 0.16.2** keeps the order of steps when goals are split or combined. A goal split with 0.16.0 or 0.16.1 does not get its order back by itself; the notes of CLEO Goal 0.16.2 say how to restore it.
+3. `cleo upgrade` once in every project. If it stopped in v2026.12.30 or v2026.12.31, run it again now.
+
+### Known
+
+- A container or virtual machine that shares the project store with its host is not told apart from it yet: a start there can close a session of the host.
+- A helper agent that was silent since before a restart of the computer and is started again by its name counts as an agent of its own, no longer as a helper. With the role of a lead it could then start a goal. The repair follows.
+- `cleo session end` can fail at the step `mail.release` when the lead of the project changed, or when the agent holds a mailbox of another project. The repair follows.
+- Do not link a second computer to the same Cleo Nexus project yet, and do not restore a project that syncs. Do not run `cleo doctor sync-journal --repair`. Repairs of the sync follow in the next version.
+- The other points of the notes of v2026.12.31 still hold, except those named above.
+
+### Fixed
+
+- `cleo session ready` names every untracked file and every changed file of a shared checkout, gives the push command for commits made there, and no longer says that nothing is known to be missing while files exist only in the checkout. The command for scratch files copies them to a folder that stays, on this computer. _(provenance: [T16612](https://github.com/kryptobaseddev/cleo/search?q=T16612&type=commits))_
+- `cleo briefing` and `cleo resume` name the new version and the next step of an edited plan, and the goals a goal came from or became, also with texts of real length: what has no room among the facts of the goal stands in its line. No size limit was raised. _(provenance: [T16617](https://github.com/kryptobaseddev/cleo/search?q=T16617&type=commits), [T16685](https://github.com/kryptobaseddev/cleo/search?q=T16685&type=commits))_
+- `cleo plan`, `cleo focus` and `cleo briefing` find the goal a plan names as `cleo goal resume <name>`, and the goal of another project that the plan names in a goal command with a task id. _(provenance: [T16683](https://github.com/kryptobaseddev/cleo/search?q=T16683&type=commits))_
+- `cleo upgrade` completes the docs identity migration on a store with an active change journal: the journal rows of the migration's own writes count as explained, any other journal row still halts it. When the migration halts, the repair of documents named by an earlier text now runs all the same. _(provenance: [T16739](https://github.com/kryptobaseddev/cleo/search?q=T16739&type=commits))_
+- After a restart of the computer `cleo session start --agent <name>` works again. An earlier session of that name whose recorded harness process is gone is closed, and its tasks can be taken back with `cleo claim adopt`. One that nothing can check is never ended: the new session starts beside it and names the command that resumes it. Limit: a container or virtual machine that shares the project store with its host is not told apart yet. _(provenance: [T16742](https://github.com/kryptobaseddev/cleo/search?q=T16742&type=commits))_
+
+## [2026.12.31] (2026-12-30)
+
+### What is new
+
+- **`cleo plan` shows your plans.** It lists the open plans of a project with their state, who works on them, the next step and what each waits for. `cleo plan save` keeps a plan with its task, and several agents can share one plan. **The priority list of tasks that `cleo plan` used to print is now `cleo next --all`.**
+- **A plan becomes a goal.** `cleo plan start` drafts the goal of a plan, and `cleo trace` shows which tasks, criteria, goals and plans belong together. When a plan is edited while its goal runs, CLEO says so.
+- **`cleo session ready` says whether a fresh session could go on,** and names what would be lost, mostly with the command that saves it. It ends nothing by itself.
+- **The goal that matters to you comes first.** With several open goals `cleo briefing` and `cleo resume` begin with the one your session holds or your task needs. Each goal shows its own progress.
+- **Goals you paste into Codex keep your full words,** not only the path of the file Codex put them in.
+- **A goal taken over from `/goal` can finish** in a project where files in `.cleo` are new or changed. For an older goal `cleo goal resume` names the way to repair it.
+- **CLEO Goal 0.16.1** splits and combines goals. CLEO shows where such a goal came from and what it became.
+- **Questions to you open even when CLEO cannot save them,** and a second question on the same task no longer fails.
+- **The side-file hook copies much less.** Its copies stay on this computer, apart from what agents saved themselves. `cleo save --forget` removes them.
+- **Notices about a task reach the agents working on it again,** with AgentMBX 0.5.115 or newer. A refused notice is shown.
+- **The first command after an update copies a big project store once,** not several times, and says what it does.
+- **A document that returns to an earlier text** is found under its name with that text again.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- If you come from a version before v2026.12.27 and use Studio, `cleo tui` or `cleo daemon serve`, follow the update order in the notes of v2026.12.27.
+
+### Update
+
+1. `npm install -g @cleocode/cleo`
+2. **Update CLEO Goal too:** `npm i -g @cleocode/goal@latest` (0.16.1 or newer). `cleo doctor goal-runtime` shows the installed version.
+3. `cleo upgrade` once in every project. It also repairs documents that returned to an earlier text; until then an update of such a document can be dropped as unchanged. On a big project the first command can take a minute or more, because it copies the store first.
+
+### Known
+
+- Splitting or combining goals (CLEO Goal 0.16.1) does not keep the order of dependent steps yet. Do not split or combine a goal whose steps depend on each other.
+- The side-file hook leaves out files that Git ignores, with one gap: in a repository inside an ignored folder of a CLEO worktree it still copies files with a clear tracking name, such as `TODO.md`, `STATUS.md`, a plan or a handover, and pages such as `report.html`. All copies of the hook go to the folder `side-files` in the CLEO home folder of this computer. They are not in the project store and not in a sync, a cloud snapshot or an export.
+- With two sessions in one checkout, a copied file can be listed under the wrong session.
+- `cleo session ready` names untracked files, and changed files in a checkout several sessions share, without a command that saves them.
+- When the texts are long, `cleo briefing` says that a plan changed but not the new version and next step, and `cleo resume` can leave out where a split or combined goal came from. `cleo goal status` shows both.
+- A goal that a plan names only as `cleo goal resume <name>` is not shown with the plan.
+- The first command after an update says what it does only when it copies the store. It can be slow for another reason and say nothing.
+- On some projects `cleo upgrade` ends with an error: "docs identity migration halted: table _sync_capture: row count …". v2026.12.30 does the same. The step is rolled back and nothing is lost, but documents that returned to an earlier text are then not repaired. Do not repeat the upgrade. Run `cleo backup add`, then `cleo docs doctor --only returned-text`, which only shows them, and the same command with `--apply` to repair them.
+- When two running goals serve the same task, `cleo goal status --task` refuses and points to `cleo goal status --open`.
+- After a plan was renamed, an edit of it is not noticed by its running goal.
+- Copies that v2026.12.29 and v2026.12.30 put into the project store stay there until you remove them. In a project that syncs they cannot be removed yet, and CLEO says so. Older backups still hold them.
+- What an agent saves with `cleo save` still syncs with the project.
+- A goal set in **Kimi** is stored and listed, but cannot be taken over yet.
+- Goals are not synced between computers yet; each computer keeps its own copy.
+- In Codex, trust the CLEO Stop hook under `/hooks` first. Kimi does not continue a goal by itself turn after turn; for Antigravity this is not confirmed.
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Added
+
+- See before a session ends whether a fresh one could go on _(provenance: [T16612](https://github.com/kryptobaseddev/cleo/search?q=T16612&type=commits))_
+- cleo plan shows, finds, saves and shares the plans of a project; an edit of the plan during a goal is named wherever the goal is read; the priority list moves to cleo next --all _(provenance: [T16617](https://github.com/kryptobaseddev/cleo/search?q=T16617&type=commits))_
+- A plan becomes a goal with cleo plan start, and cleo trace shows what belongs together _(provenance: [T16618](https://github.com/kryptobaseddev/cleo/search?q=T16618&type=commits))_
+- Goals that CLEO Goal 0.16 splits or combines show where they came from and what they became: in `cleo goal status --open`, in `cleo resume`, in the answer of `cleo goal resume`, and on their task in `cleo show`. `cleo trace` names every criterion. A new goal that nobody holds yet is shown as waiting for its first session. _(provenance: [T16685](https://github.com/kryptobaseddev/cleo/search?q=T16685&type=commits))_
+- A plan comes with its running goal and the one next step in cleo briefing, focus and plan _(provenance: [T16683](https://github.com/kryptobaseddev/cleo/search?q=T16683&type=commits))_
+
+### Changed
+
+- CLEO is built and tested against CLEO Goal 0.16.1, which splits and combines goals, changes a running goal from any harness, keeps goals with different words apart and counts no time while the computer was off. Update your own copy to get it: `npm i -g @cleocode/goal@latest`. When a message to a session had to be shortened, it now names the command that reads the goal of that session, not the newest one. A task names a goal as ended also after that goal was archived. _(provenance: [T16685](https://github.com/kryptobaseddev/cleo/search?q=T16685&type=commits))_
+
+### Fixed
+
+- Show progress for each goal in a project and skip the extra project scan when the runtime supplies counts. _(provenance: [T16416](https://github.com/kryptobaseddev/cleo/search?q=T16416&type=commits))_
+- The side-file check also reads the text of printf, of echo with a dash or a flag, and of a here-string. A state file written that way is now stored and refused like any other. _(provenance: [T16578](https://github.com/kryptobaseddev/cleo/search?q=T16578&type=commits))_
+- A state file an agent writes in a folder outside every CLEO project is stored in the last project its session worked in, and refused. A session that was never in a project writes as before. _(provenance: [T16578](https://github.com/kryptobaseddev/cleo/search?q=T16578&type=commits))_
+- A goal that was set with /goal and continued with `cleo goal resume`, or drafted with `cleo goal draft`, can be finished in a project where files in `.cleo` are new or changed. Until now each such file counted as a change in a protected path, and the goal never passed. For goals that already have this protection `cleo goal resume` names the line and the way to repair it. _(provenance: [T16662](https://github.com/kryptobaseddev/cleo/search?q=T16662&type=commits))_
+- When `cleo goal resume` could not tell which harness you are, a second try with `--harness` takes the goal at once. When CLEO Goal takes two goals for the same work, the answer also names the command that goes on with the second one where it was set. _(provenance: [T16662](https://github.com/kryptobaseddev/cleo/search?q=T16662&type=commits))_
+- Link matching harness and managed goals in the open list and show the existing task, plan and progress before any duplicate start. _(provenance: [T16668](https://github.com/kryptobaseddev/cleo/search?q=T16668&type=commits))_
+- Show AgentMBX installation and warning counts with --summary and keep diagnostic details available. _(provenance: [T16669](https://github.com/kryptobaseddev/cleo/search?q=T16669&type=commits))_
+- Show unlinked, changed and missing task criteria on goal status, briefing and resume. _(provenance: [T16670](https://github.com/kryptobaseddev/cleo/search?q=T16670&type=commits))_
+- Point to the open plans when a crowded briefing has no room to show one. _(provenance: [T16671](https://github.com/kryptobaseddev/cleo/search?q=T16671&type=commits))_
+- The first command after an update copies a big store once, says so, and the other commands wait for it _(provenance: [T16672](https://github.com/kryptobaseddev/cleo/search?q=T16672&type=commits))_
+- Reject stray words in cleo next before suggesting unrelated tasks. _(provenance: [T16678](https://github.com/kryptobaseddev/cleo/search?q=T16678&type=commits))_
+- Use the task titles as the goal outcome so unrelated drafts can run together. _(provenance: [T16681](https://github.com/kryptobaseddev/cleo/search?q=T16681&type=commits))_
+- cleo docs query ranks the current plan of the work first when it is asked for in everyday words _(provenance: [T16683](https://github.com/kryptobaseddev/cleo/search?q=T16683&type=commits))_
+- Summarize the priority board and show how to find saved plans with cleo plan --summary. _(provenance: [T16684](https://github.com/kryptobaseddev/cleo/search?q=T16684&type=commits))_
+- cleo goal status no longer asks to trust a Codex hook it reports as trusted _(provenance: [T16686](https://github.com/kryptobaseddev/cleo/search?q=T16686&type=commits))_
+- Notices about a task reach the agents working on it again with AgentMBX 0.5.115 or newer, and a refused one is shown _(provenance: [T16688](https://github.com/kryptobaseddev/cleo/search?q=T16688&type=commits))_
+- A goal pasted into Codex keeps the owner's full words in CLEO, not only the path of the file Codex put them in _(provenance: [T16689](https://github.com/kryptobaseddev/cleo/search?q=T16689&type=commits))_
+- The side-file hook copies less, and its copies stay on this computer. Nothing is stored from a folder git ignores or whose name begins with a dot, from a folder in sideFiles.exclude, or in observe mode; notes outside a repository are only counted. cleo save --list and cleo resume show what agents saved themselves first and the hook's copies apart, one for each file. cleo save --forget and --forget-folder remove copies, also those an earlier version put into the store; they remove nothing from a store with a change journal for sync, which would keep the text, and say so. _(provenance: [T16690](https://github.com/kryptobaseddev/cleo/search?q=T16690&type=commits))_
+- Show the task’s own goal and progress across CLI and MCP when several goals run at once. _(provenance: [T16691](https://github.com/kryptobaseddev/cleo/search?q=T16691&type=commits))_
+- With several open goals cleo briefing and cleo resume name the one that matters to the reader first _(provenance: [T16692](https://github.com/kryptobaseddev/cleo/search?q=T16692&type=commits))_
+- Filter saved states by task across agents and preserve which revisions were replaced. _(provenance: [T16697](https://github.com/kryptobaseddev/cleo/search?q=T16697&type=commits))_
+- Find and name a document by its current text after it returned to an earlier one _(provenance: [T16705](https://github.com/kryptobaseddev/cleo/search?q=T16705&type=commits))_
+- A question to the owner opens even when CLEO cannot save it, and helper sessions leave the conversation with its lead _(provenance: [T16711](https://github.com/kryptobaseddev/cleo/search?q=T16711&type=commits))_
+
+## [2026.12.30] (2026-12-30)
+
+### What is new
+
+- **A goal survives a restart, whoever set it.** CLEO now also keeps the goals you set with `/goal` in Claude Code, in Codex and in Kimi: the text, the state and which session had it.
+- **A second session can take such a goal over.** `cleo goal resume` continues a goal of Claude Code or Codex in another session of Claude Code, Codex, Kimi or Antigravity. Your words stay as they are, and CLEO makes up no criteria. The old session is not stopped; CLEO tells you what to do if you open it again.
+- **Goals of every git worktree of a project are found,** also when that worktree is gone. The same goal in several worktrees is listed once.
+- **A takeover brings the tasks along.** If the old session is provably gone, its claims move to the new one. If not, CLEO says why and names the command.
+- **CLEO says when nothing will continue a goal by itself,** because the program has no CLEO Stop hook, and gives the command that installs it. `cleo doctor` checks this for each installed program.
+- **Two sessions that take over the same goal at the same moment** end with one holder, not two. This needs CLEO Goal 0.15.4, see below.
+- **`cleo briefing` works in the Codex sandbox,** and `cleo web start` no longer leaves its log file open on Node 26.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- If you come from a version before v2026.12.27 and use Studio, `cleo tui` or `cleo daemon serve`, follow the update order in the notes of v2026.12.27.
+
+### Update
+
+1. `npm install -g @cleocode/cleo`
+2. **Update CLEO Goal too:** `npm i -g @cleocode/goal@latest` (0.15.4 or newer). `cleo doctor goal-runtime` shows the installed version.
+3. `cleo upgrade` once in every project.
+
+### Known
+
+- A goal set in **Kimi** is stored and listed, but cannot be taken over yet.
+- Goals are not synced between computers yet; each computer keeps its own copy.
+- In Codex, trust the CLEO Stop hook under `/hooks` first. Kimi does not continue a goal by itself turn after turn; for Antigravity this is not confirmed.
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Added
+
+- Goals set with /goal in Codex are found and stored like those of Claude Code _(provenance: [T16652](https://github.com/kryptobaseddev/cleo/search?q=T16652&type=commits))_
+- A goal set with /goal in Claude Code or Codex can be continued in Claude Code, Codex, Kimi or Antigravity with `cleo goal resume <goal>`. The owner's words become the goal, word for word, and CLEO Goal drives it from then on. No criteria are made up: the goal says that it has none and asks for proposals. The old goal is closed as continued by the new one, its name leads to it, and the answer names the last state, the last progress and the command that reopens the old conversation. A session that was active in the last 30 minutes keeps its goal until you name it with `--from`. _(provenance: [T16662](https://github.com/kryptobaseddev/cleo/search?q=T16662&type=commits))_
+- Goals set with /goal in Kimi are found and stored like those of Claude Code and Codex _(provenance: [T16664](https://github.com/kryptobaseddev/cleo/search?q=T16664&type=commits))_
+
+### Changed
+
+- CLEO is built and tested against CLEO Goal 0.15.4. It reads a contract rule with a colon in it, lets another session go on with a goal that the engine paused, and lists each criterion once in a hand-over. Update your own copy to get it: `npm i -g @cleocode/goal@latest`. _(provenance: [T16589](https://github.com/kryptobaseddev/cleo/search?q=T16589&type=commits))_
+- Check that a goal restored on another harness keeps its progress and ignores late Stops from its prior session. _(provenance: [T16658](https://github.com/kryptobaseddev/cleo/search?q=T16658&type=commits))_
+
+### Fixed
+
+- Show the missing question hook repair when crash recovery has no saved checkpoint or more specific recovery read. _(provenance: [T15984](https://github.com/kryptobaseddev/cleo/search?q=T15984&type=commits))_
+- `cleo goal store <name>` takes every goal that `cleo goal status --open` lists. The same goal text in several sessions of Claude Code or Codex is one entry, with the newest session first and the number of the others; ending it ends all of them. `cleo session start` and `cleo resume` also store goals that are only in the transcript of an ended session, in every git worktree of the project. A stopped goal says why, such as `paused (stalled)`, with the command that continues it. `cleo goal status --text <name>` prints the owner's full words, and `cleo goal status` names a goal whose folder is gone. The hand-over of CLEO Goal 0.15.4 is read too. _(provenance: [T16651](https://github.com/kryptobaseddev/cleo/search?q=T16651&type=commits))_
+- `cleo web start` closes its log file right after it started the server, also when the start fails. _(provenance: [T16653](https://github.com/kryptobaseddev/cleo/search?q=T16653&type=commits))_
+- cleo goal resume, session start, briefing, board and doctor say when a harness has no Stop hook that continues the goal _(provenance: [T16655](https://github.com/kryptobaseddev/cleo/search?q=T16655&type=commits))_
+- A goal in a git worktree is stored at each turn end, and `cleo resume`, `cleo goal status --open`, `store`, `resume` and `end` know the goals of every checkout, wherever you call them. When the worktree is gone, `cleo goal resume` brings the goal back with its last stored turn. A copy that died no longer blocks the next one for 90 seconds, and a busy one is named with the time after which it is free. `cleo goal end` ends a paused goal, and one that was quiet for 30 minutes, and records the session that did it. `cleo goal resume --harness` says which harness you are when one was started from the shell of another. _(provenance: [T16656](https://github.com/kryptobaseddev/cleo/search?q=T16656&type=commits))_
+- cleo goal resume moves the task claims of the old goal holder when it is gone, and shows the limits of the new harness first _(provenance: [T16660](https://github.com/kryptobaseddev/cleo/search?q=T16660&type=commits))_
+- Direct agents to check the goal holder after a restore collision or lost takeover reply. Reserve install guidance for unsupported runtime commands. _(provenance: [T16661](https://github.com/kryptobaseddev/cleo/search?q=T16661&type=commits))_
+- cleo briefing works in a sandbox that refuses the uptime of the machine _(provenance: [T16665](https://github.com/kryptobaseddev/cleo/search?q=T16665&type=commits))_
+
+## [2026.12.29] (2026-12-30)
+
+### What is new
+
+- **`cleo save` keeps everything an agent knows about its work, in one step.** It takes the text from an argument or from stdin and needs no session. The next `cleo resume` of the same agent starts with it.
+- **Agents no longer keep their state, handoffs and plans in loose files.** CLEO stores such a text in its own store and stops the clear cases. See "What behaves differently" for where the text goes and how to turn this off.
+- **All open goals are named, not only one,** when a session starts or resumes. `cleo goal list` shows the running goals of a project without a session.
+- **Open plans are named too,** with the command that opens each one.
+- **A STOP or HOLD stays until someone ends it.** A new checkpoint of a lead no longer removes it. Only `cleo session directive retire` with a reason does.
+- **Taking over a large goal is short now:** `cleo goal resume` answers with the next step, the rules and the open criteria first, and names what it leaves out. `--full` prints everything.
+- **Documents are easier to find.** Lists show title, owner and state, current documents stand before older versions, and `cleo docs fetch` finds a document by a few words.
+- **CLEO says when an installed agent program gets no CLEO instructions.**
+- **Public issues from `cleo issue` no longer contain your install path,** and tokens and passwords are masked.
+- **Closing tasks after a merge** needs far fewer GitHub requests, and the briefing names a merged pull request whose tasks are still open.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- If you come from a version before v2026.12.27 and use Studio, `cleo tui` or `cleo daemon serve`, follow the update order in the notes of v2026.12.27.
+
+### Update
+
+1. `npm install -g @cleocode/cleo`
+2. If you use goals: `npm i -g @cleocode/goal@latest`.
+3. `cleo upgrade` once in every project.
+4. If you use Codex: `cleo doctor heavy-command-hook --fix` adds the hook for loose files. Codex asks you to trust it under `/hooks`.
+
+### What behaves differently
+
+- **Loose files of agents:** this is on from the start. When an agent wants to write a state, handoff, plan or to-do file, CLEO first stores the text and then refuses the write in the clear cases; the agent is told where the text is. Files CLEO could not see are taken in at the end of a turn. The text is kept in the CLEO store of your project and, if you use sync, travels encrypted like a task note. Files that git already tracks are not refused, and a commit you make yourself is never held back.
+  - Store, but refuse nothing: `cleo config set sideFiles.mode observe`
+  - Turn it off: `cleo config set sideFiles.mode off`
+- **Your scripts:** with `--field` or `--output id`, `count`, `table` or `silent`, a failed command now leaves stdout empty and writes the error to stderr. Check the exit code.
+- `cleo plan` and other commands without arguments refuse wrong words and unknown flags before they run. Before, they ignored them.
+- `cleo session directive retire` needs a reason. If the hold names the owner or a decision, the reason must do so too.
+
+### Known
+
+- **Goals with several git worktrees:** a goal that was started in another worktree of the project is not always found. This comes with the next version.
+- **Goals set with `/goal` in Claude Code or in another program** cannot be taken over by a second session yet. This comes with the next version.
+- If two sessions take over the same goal at the same moment, both can believe that they hold it. This needs CLEO Goal 0.15.4, which is not out yet.
+- On Node 26, `cleo web start` can leave its log file open. A fix is ready for the next version.
+- Goals are not synced between computers yet; each computer keeps its own copy.
+- A goal that Codex, Kimi, Antigravity or OpenCode keeps by itself (their own goal command) is not read by CLEO yet; for Codex and Kimi this comes with the next version. A goal started with CLEO can be handed from one session to another with `cleo goal resume` in Claude Code, Codex, Kimi and Antigravity. In Codex, trust the CLEO Stop hook under `/hooks` first. Kimi does not continue a goal by itself turn after turn; for Antigravity this is not confirmed.
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Added
+
+- List up to 25 live project goals without a session through cleo goal list, MCP and cleo-rpc. See who started each run, who drives it and when it last made progress. A linked file affects only its own goal. _(provenance: [T16416](https://github.com/kryptobaseddev/cleo/search?q=T16416&type=commits))_
+- `cleo briefing` and the lead board name a merged pull request whose tasks are still open 15 minutes after the merge, with the command that closes them. Pull requests the merge sweep has not judged yet are counted after it. `cleo done --from-merge <pr>` now updates the waiting list of the sweep, so a pull request closed by hand is no longer named. _(provenance: [T16543](https://github.com/kryptobaseddev/cleo/search?q=T16543&type=commits))_
+- cleo resume starts with the last saved state of the asking agent, below the goal; briefing and session start name it in one line _(provenance: [T16577](https://github.com/kryptobaseddev/cleo/search?q=T16577&type=commits))_
+- cleo save keeps the whole present state of any agent in one step, from an argument or stdin, without a session _(provenance: [T16577](https://github.com/kryptobaseddev/cleo/search?q=T16577&type=commits))_
+- Core function that keeps the whole present state of any agent in one step, without a session, and gives it back by agent or id _(provenance: [T16577](https://github.com/kryptobaseddev/cleo/search?q=T16577&type=commits))_
+- The side-file hook also runs in Codex and OpenCode, and answers Kimi for entries added by hand. Codex gets a second PreToolUse entry in its user-global hooks file, only through cleo doctor heavy-command-hook --fix. CLEO now looks for Kimi's config in KIMI_CODE_HOME or ~/.kimi-code. _(provenance: [T16578](https://github.com/kryptobaseddev/cleo/search?q=T16578&type=commits))_
+- A hook for Claude Code that stores state, handoff, plan and to-do files in CLEO before an agent writes them, and refuses the clear ones. The stored text travels like a task note, in the encrypted sync. sideFiles.mode in the project or global config sets enforce, observe (stores without refusing) or off; CLEO_SIDE_FILES overrides it. Turning it off is recorded with who and when. _(provenance: [T16578](https://github.com/kryptobaseddev/cleo/search?q=T16578&type=commits))_
+- State, handoff, plan and to-do files that no tool call showed whole are found at the end of a turn and of the session. Their text goes into CLEO and the agent is told once. The pre-commit hook holds such a new file back in an agent's commit, never in a person's. A stored file is linked to the task in focus. _(provenance: [T16578](https://github.com/kryptobaseddev/cleo/search?q=T16578&type=commits))_
+- Focus, briefing and resume name the open plans _(provenance: [T16615](https://github.com/kryptobaseddev/cleo/search?q=T16615&type=commits))_
+- Documents are easier to find. Every row of `cleo docs list` has a title, its owner and its state; earlier versions and retired documents stand under the current ones and are marked. `cleo docs query` puts an exact slug or title first and never an earlier version before a current document. `cleo docs fetch` opens the one document that some words name and says so, or lists the documents they fit. `cleo find` names the plan of a task. _(provenance: [T16616](https://github.com/kryptobaseddev/cleo/search?q=T16616&type=commits))_
+
+### Changed
+
+- CI measures the module budgets of the built CLI in a job of its own, so a crossed budget no longer keeps the tests from running. _(provenance: [T16610](https://github.com/kryptobaseddev/cleo/search?q=T16610&type=commits))_
+
+### Fixed
+
+- A task merged before CI kept per-file test results closes without a local run although its test file changed since: a reviewer who is not an author accepts the newer test with cleo review verdict --commit --files, and its green run on main then proves the typed test gate. The waiting reason prints that command. _(provenance: [T15622](https://github.com/kryptobaseddev/cleo/search?q=T15622&type=commits))_
+- cleo issue no longer puts your install path in the public issue, and works outside a CLEO project. _(provenance: [T16064](https://github.com/kryptobaseddev/cleo/search?q=T16064&type=commits))_
+- A Closes: line added to a pull request after its merge now counts. The merge sweep and cleo verify judged a cached copy of the description and refused the criterion although cleo review check said ready; when the cached copy does not link the task, they now read the pull request again from GitHub. If GitHub cannot be read, the refusal of the cached copy stands and says so. The refusal for a criterion that names no file also lists the steps that help after a merge. _(provenance: [T16532](https://github.com/kryptobaseddev/cleo/search?q=T16532&type=commits))_
+- The merge sweep closes the tasks of a new merge first and uses far fewer GitHub requests. All tasks of a pull request share an answer from GitHub for at most two minutes, also the answer that the CI run is not finished. It reads the status of all open pull requests in one request, and a waiting pull request only when it has time to judge it. A pull request with many tasks goes on where the last sweep stopped, with any line added since, and a sweep that is stopped leaves its pull requests due for the next one. _(provenance: [T16533](https://github.com/kryptobaseddev/cleo/search?q=T16533&type=commits), [T16543](https://github.com/kryptobaseddev/cleo/search?q=T16543&type=commits))_
+- A failed or timed-out spawn no longer removes its worktree unannounced _(provenance: [T16591](https://github.com/kryptobaseddev/cleo/search?q=T16591&type=commits))_
+- cleo complete judges a test run by every file in its report. A run of more than 200 test files was judged by the first 200 names, so a test that passed was called "not run"; this also corrects results recorded earlier. When the report is not on this device, the message says that the list was cut and what to do, and cleo verify warns to keep such a report. _(provenance: [T16611](https://github.com/kryptobaseddev/cleo/search?q=T16611&type=commits))_
+- Reject stray words and unknown flags on cleo plan and other argument-free commands before running them. _(provenance: [T16614](https://github.com/kryptobaseddev/cleo/search?q=T16614&type=commits))_
+- cleo session start and cleo doctor say when an installed harness gets no CLEO instructions _(provenance: [T16622](https://github.com/kryptobaseddev/cleo/search?q=T16622&type=commits))_
+- cleo init and cleo doctor no longer ask for an identity file that CLEO stopped shipping _(provenance: [T16623](https://github.com/kryptobaseddev/cleo/search?q=T16623&type=commits))_
+- A refused or failed command never leaves its error in a shell variable: with --field or --output id, count, table or silent stdout stays empty and the error goes to stderr; cleo add drops a waiver it does not need with a warning _(provenance: [T16627](https://github.com/kryptobaseddev/cleo/search?q=T16627&type=commits))_
+- `cleo resume`, `cleo briefing` and the lead board name every open goal of the project by its id as far as the line has room, and give the number and `cleo goal status --open` for the rest. The goal your own session holds comes first. A crowded board shows the real state of the goal and never `withheld`. _(provenance: [T16630](https://github.com/kryptobaseddev/cleo/search?q=T16630&type=commits))_
+- A new lead checkpoint never retires a STOP or HOLD; only cleo session directive retire with a reason does _(provenance: [T16632](https://github.com/kryptobaseddev/cleo/search?q=T16632&type=commits))_
+- `cleo goal resume` answers in at most 8192 bytes beside the owner's text, also for a goal with hundreds of criteria: the next step, the outcome, every rule that binds from the first step, the counts and the first open criteria. What is left out is named. `cleo goal resume --full` prints everything, for the session that holds the goal; it takes over like `cleo goal resume`. A rule in a goal contract that has a colon in it, such as `- Never change the API: other teams use it`, was dropped silently. CLEO reads it now; CLEO Goal needs its own fix, so the text it gives an agent can still lack such a rule. CLEO also reads `autonomy.decide`, `autonomy.decide_threshold` and `owner: true` of a human check in a goal contract, and the hand-over names every key of the contract that CLEO does not know. When the session that holds the goal may still work, the refusal names `cleo goal resume --from` and says how to confirm that the session is lost. _(provenance: [T16639](https://github.com/kryptobaseddev/cleo/search?q=T16639&type=commits))_
+- Check that a refused withdrawal keeps an owner hold before simulating its loss in the recovery rehearsal. _(provenance: [T16643](https://github.com/kryptobaseddev/cleo/search?q=T16643&type=commits))_
+- Check that viewer search preserves exact matches and similarity scores when finding project plans. _(provenance: [T16644](https://github.com/kryptobaseddev/cleo/search?q=T16644&type=commits))_
+- Show the selected goal run, progress, open work and continuation warning with goal status --summary. _(provenance: [T16645](https://github.com/kryptobaseddev/cleo/search?q=T16645&type=commits))_
+
+## [2026.12.28] (2026-12-30)
+
+### What is new
+
+- **A goal survives.** CLEO now keeps a full copy of every project goal in its own store: your text, the criteria, the state and the evidence. Backups carry it. If the goal folder is gone, the goal is not.
+- **A new session finds the open goal by itself.** `cleo resume` and `cleo briefing` name it with its title, how many criteria are met, who holds it and the command that goes on. `cleo goal resume` continues it in another session.
+- **You can see whether a goal is really being worked on.** `cleo goal status` says whether the program that should continue it does so, when its last turn ended, and what to fix if not.
+- **An agent can read a project's goals through the gateway,** without changing anything.
+- **Memory search finds more:** words with a typing error, and words in Cyrillic, Greek, Arabic, Hebrew and other scripts.
+- **A change you make while a sync is running keeps its value.** Before, it could fall back to the older one until the next sync.
+- **A damaged store can be restored more safely:** `cleo restore backup` keeps the damaged file first, and the dry run says when the real run would be refused.
+- **A stopped `cleo run` ends everything it started.**
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- If you come from a version before v2026.12.27 and use Studio, `cleo tui` or `cleo daemon serve`, follow the update order in the notes of v2026.12.27.
+
+### Update
+
+1. `npm install -g @cleocode/cleo`
+2. **If you use goals, update CLEO Goal too:** `npm i -g @cleocode/goal@latest` (0.15.0 or newer). `cleo doctor goal-runtime` shows the installed version.
+3. `cleo upgrade` once in every project.
+
+### What behaves differently
+
+- `cleo add`, `update`, `verify`, `import` and `schema` without the argument they need now report one error and exit 1. Before, they printed their help and exited 0. Check your scripts.
+- `cleo safestop --commit` is refused, and CLEO no longer installs a hook that runs before a conversation is compacted.
+
+### Known
+
+- A rule in a goal that contains a colon followed by a space ("Never change the API: other teams use it") is not shown to the agent, unless you put it in quotes. CLEO Goal 0.15.1 fixes this.
+- Goals are not synced between computers yet; each computer keeps its own copy.
+- A goal that Codex, Kimi, Antigravity or OpenCode keeps by itself (their own goal command) is not read by CLEO yet. A goal started with CLEO can be handed from one session to another with `cleo goal resume` in Claude Code, Codex, Kimi and Antigravity (CLEO Goal 0.15.0 or later). In Codex, trust the CLEO Stop hook under `/hooks` first. Kimi does not continue a goal by itself turn after turn; for Antigravity this is not confirmed.
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Added
+
+- The scheduled cleo maintain checks CLEO's own integrity, restores its shipped files and reports the rest. _(provenance: [T15925](https://github.com/kryptobaseddev/cleo/search?q=T15925&type=commits))_
+- Read a project's goals over a host. goal.status, goal.progress and goal.draft.show are query operations over MCP and cleo-rpc, bound to the calling session. _(provenance: [T16332](https://github.com/kryptobaseddev/cleo/search?q=T16332&type=commits))_
+- cleo doctor knowledge --links repairs observations hidden behind a replacement that is missing or loops _(provenance: [T16390](https://github.com/kryptobaseddev/cleo/search?q=T16390&type=commits))_
+- The lead board names the worktrees CLEO removed by itself _(provenance: [T16412](https://github.com/kryptobaseddev/cleo/search?q=T16412&type=commits))_
+- cleo doctor knowledge gives replaced observations their missing end date _(provenance: [T16458](https://github.com/kryptobaseddev/cleo/search?q=T16458&type=commits))_
+- cleo memory find finds a memory when a word of the question is misspelled _(provenance: [T16467](https://github.com/kryptobaseddev/cleo/search?q=T16467&type=commits))_
+- The CLEO store holds a full copy of every goal, with its owner text, criteria, run state, ledger and evidence. Backups carry it. `cleo goal store` copies changed goals by hand; turn ends, backups and session ends do it by themselves. _(provenance: [T16589](https://github.com/kryptobaseddev/cleo/search?q=T16589&type=commits))_
+- `cleo resume` and `cleo briefing` always name the project's open goal in one line, also in a crowded lead view: title, id, criteria counts, holder and the command that goes on. A goal whose run is used up stays. `cleo goal resume` continues a goal in another session, in the folder it belongs to, and brings its files back when that folder is gone. A goal that is in two checkouts is stored once per folder, and `--folder` says which one is meant. `cleo goal end` gives a goal up and records who and when. `cleo goal status --open` lists every open goal. A goal set with `/goal` in Claude Code is taken into the store with its full text. To continue a goal in another session or bring its files back, update CLEO Goal: `npm i -g @cleocode/goal@latest` (0.15.0 or later). _(provenance: [T16589](https://github.com/kryptobaseddev/cleo/search?q=T16589&type=commits))_
+
+### Changed
+
+- Three more entry checks run at once when repeat-run.yml is started with extra, for the time when no joint run or release waits for a machine. An entry check counts only files that differ from its base and from main. _(provenance: [T16451](https://github.com/kryptobaseddev/cleo/search?q=T16451&type=commits))_
+- The release waits one look longer before it asks npm for a new tarball _(provenance: [T16474](https://github.com/kryptobaseddev/cleo/search?q=T16474&type=commits))_
+- The full macOS suite a release needs starts on the joint branch once its Linux tests are green, and only changes in packages/ and crates/ void an older green run _(provenance: [T16537](https://github.com/kryptobaseddev/cleo/search?q=T16537&type=commits))_
+- The interrupt test of the merged gate checkout sends its signal only when the gate really waits, and a command that ends early or late fails its own test instead of throwing after it. _(provenance: [T16561](https://github.com/kryptobaseddev/cleo/search?q=T16561&type=commits))_
+
+### Fixed
+
+- Keep Studio running if an update removes its assets. Show restart instructions and identify the managed Studio server on self-update. _(provenance: [T16475](https://github.com/kryptobaseddev/cleo/search?q=T16475&type=commits))_
+- An observation that names its replacement no longer shows as current memory, and restoring one no longer brings a replaced row back _(provenance: [T14732](https://github.com/kryptobaseddev/cleo/search?q=T14732&type=commits))_
+- `cleo orchestrate spawn` now writes the worker MCP profile into the worktree it makes, so a Claude Code or Codex worker started there by Orca or by hand loads only AgentMBX and the servers its task names. AgentMBX is also recognised when node runs its installed script. _(provenance: [T15081](https://github.com/kryptobaseddev/cleo/search?q=T15081&type=commits), [T15065](https://github.com/kryptobaseddev/cleo/search?q=T15065&type=commits))_
+- The heavy-command plugin CLEO writes for OpenCode loads in OpenCode 2 as well as OpenCode 1. _(provenance: [T15966](https://github.com/kryptobaseddev/cleo/search?q=T15966&type=commits))_
+- Include visible AgentMBX updates beyond the first ten tasks on recovery boards _(provenance: [T16001](https://github.com/kryptobaseddev/cleo/search?q=T16001&type=commits))_
+- Brain lays out the 3D map before showing it when motion is paused or reduced. Animated maps still open immediately. _(provenance: [T16278](https://github.com/kryptobaseddev/cleo/search?q=T16278&type=commits))_
+- cleo memory find finds memories by words in Cyrillic, Greek, Arabic, Hebrew and other scripts _(provenance: [T16337](https://github.com/kryptobaseddev/cleo/search?q=T16337&type=commits))_
+- cleo config set refuses an unknown value for brain.backend _(provenance: [T16341](https://github.com/kryptobaseddev/cleo/search?q=T16341&type=commits))_
+- docs remove of a document that replaced another works, and the replaced one stays superseded _(provenance: [T16409](https://github.com/kryptobaseddev/cleo/search?q=T16409&type=commits))_
+- `cleo add`, `update`, `verify`, `import` and `schema` called without the argument they need now exit 1 with one error envelope that names it, instead of printing their help and exiting 0. For every command, the `fix` of an argument error is now the one-line usage of the command that was called. A command that prints an error envelope no longer exits 0: 30 places printed an error and returned without an exit code, among them a bare `cleo docs audit` and a missing doc in `cleo docs view`; `cleo classify` of an unknown task did the same. `cleo docs remove` now declares `--from` as required. `--help` and a bare command group such as `cleo docs` still exit 0. A test checks every command for this; it does not cover an argument needed only in some modes when it is a named flag or stands beside a required one, a flag that is always needed but not declared so, nor call the five commands that dispatch or core refuses. _(provenance: [T16410](https://github.com/kryptobaseddev/cleo/search?q=T16410&type=commits))_
+- the pre-compact hook is gone, the briefing keeps the notes of the open session, and safestop --commit is refused _(provenance: [T16411](https://github.com/kryptobaseddev/cleo/search?q=T16411&type=commits))_
+- Read and recheck current instructions and holds outside lead roots together with cleo session board --cursor rules.all. Pages label outside holds, include every source beyond the old 50-row preview, and invalidate retained results on changed wording. Existing rules cursors and full history keep working. _(provenance: [T16449](https://github.com/kryptobaseddev/cleo/search?q=T16449&type=commits))_
+- A change made while a sync applies received changes no longer falls back to its older value _(provenance: [T16452](https://github.com/kryptobaseddev/cleo/search?q=T16452&type=commits))_
+- Allow host and job identifiers in checkpoint prose. Name the offending word when a PR reference, command or unexplained number conflicts with the target. Preserve all conditions on accepted instructions. _(provenance: [T16453](https://github.com/kryptobaseddev/cleo/search?q=T16453&type=commits))_
+- Scripts (shell, node and others) that set CLEO_AGENT_ID and CLEO_SESSION_ID keep their session from one run to the next, also after a sign-in; before, the first write of the next run was refused with E_SESSION_UNBOUND. A script that the agent program holding the session runs is no longer refused as a second copy with E_SESSION_AMBIGUOUS, with or without a conversation id. Other conversations and agent programs are still refused. _(provenance: [T16461](https://github.com/kryptobaseddev/cleo/search?q=T16461&type=commits), [T16468](https://github.com/kryptobaseddev/cleo/search?q=T16468&type=commits))_
+- Lead recovery now distinguishes a saved PR check blocker from current checks on that revision and the separate merge policy. _(provenance: [T16464](https://github.com/kryptobaseddev/cleo/search?q=T16464&type=commits))_
+- The task gateway now serves traversal, work graph audits, completion lists and completion explanations for an explicit task. _(provenance: [T16465](https://github.com/kryptobaseddev/cleo/search?q=T16465&type=commits))_
+- A caller with the conversation ids of two agent programs counts as a script of the program holding a session only when it names that session with CLEO_SESSION_ID. A script whose parent programs ps cannot read is told to run the command again instead of to work in a session of its own. _(provenance: [T16472](https://github.com/kryptobaseddev/cleo/search?q=T16472&type=commits))_
+- Show which task notes count as holds and how to record a missed instruction. _(provenance: [T16476](https://github.com/kryptobaseddev/cleo/search?q=T16476&type=commits))_
+- Session search distinguishes a saved lead from its newer child before limiting results. Only a current checkpoint with a live process changes their order. Search never grants a transfer. _(provenance: [T16477](https://github.com/kryptobaseddev/cleo/search?q=T16477&type=commits))_
+- restore backup works on a store too damaged to be probed, keeps cleo.db with its WAL byte for byte first, and the dry run says when the real run would be refused _(provenance: [T16479](https://github.com/kryptobaseddev/cleo/search?q=T16479&type=commits))_
+- the note of a session killed while ending shows in the briefing and in a bare resume _(provenance: [T16480](https://github.com/kryptobaseddev/cleo/search?q=T16480&type=commits))_
+- A damaged store exits with the code it reports, the package carries the model tables init reads, and brain.backend takes only sqlite or akb _(provenance: [T16481](https://github.com/kryptobaseddev/cleo/search?q=T16481&type=commits))_
+- Flag newer work notes on lead recovery even after an automatic checkpoint refresh. _(provenance: [T16486](https://github.com/kryptobaseddev/cleo/search?q=T16486&type=commits))_
+- Recorded verdicts start at most one waiting refresh per pull request, across processes, and a used-up GitHub limit ends a sweep at once _(provenance: [T16493](https://github.com/kryptobaseddev/cleo/search?q=T16493&type=commits))_
+- Goal status says whether a host drives the goal, and goal waits number themselves _(provenance: [T16503](https://github.com/kryptobaseddev/cleo/search?q=T16503&type=commits))_
+- Stdio MCP sends no reply to notifications so a fresh client receives the requested tool result after initialization. Unknown requests with an ID still receive an error. _(provenance: [T16528](https://github.com/kryptobaseddev/cleo/search?q=T16528&type=commits))_
+- A stopped cleo run ends every process it started before it frees its slot _(provenance: [T16534](https://github.com/kryptobaseddev/cleo/search?q=T16534&type=commits))_
+
+## [2026.12.27] (2026-12-29)
+
+### What is new
+
+- **An agent is either persistent or ephemeral.** A lead or a named role stays; a worker started for one task ends with it. A lead starts a persistent agent with `cleo orchestrate spawn-execute <taskId> --role <name>`. `cleo orchestrate status` now lists only running workers and the last run of each role, and counts the rest.
+- **The lead gets one message when a worker ends,** with its result, or that it ended without a report. A message whose arrival is not confirmed is called unconfirmed.
+- **The claim of a finished worker is released,** also when CLEO stopped at the wrong moment. Old worker records are cleaned up by themselves; open ones stay.
+- **The local gateway, Studio and `cleo tui` now sign in to each other.** They do it for you, but the order of the update matters: see below.
+- **A Codex worker can be resumed under another Codex home.**
+- **Releases are faster:** unchanged native builds come from the cache.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- **If you use Studio, `cleo tui` or `cleo daemon serve`, update in this order:**
+  1. `cleo web stop`.
+  2. End the gateway: Ctrl+C where `cleo daemon serve` runs. If CLEO started it in the background, find it with `pgrep -fl "daemon serve"` and end that process with `kill`.
+  3. Quit `cleo tui`, then install.
+  4. `cleo daemon serve` in your project, then `cleo web start`, and open the address it prints. Then start `cleo tui`.
+
+  An old Studio beside a new gateway can report a change as saved that was not.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project.
+- Studio asks the browser to sign in: run `cleo web open`. A sign-in lasts 12 hours, or until Studio restarts.
+- Your own scripts that call the gateway send the header `Authorization: Bearer <content of gateway.token>`. The file is in the CLEO home folder and changes with every start of the gateway.
+- Studio works on the computer it runs on: a reverse proxy no longer works, and an ssh tunnel needs the same port on both sides.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Known
+
+- `cleo web restart` started in another folder can show another project. Use `cleo web stop` and `cleo web start` in the folder of your project.
+- While a sync applies a large backlog, do not work in that project. A change made in that moment can show its older value until the next sync.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+
+### Added
+
+- Closed worker records are pruned by age and count _(provenance: [T14400](https://github.com/kryptobaseddev/cleo/search?q=T14400&type=commits))_
+- The lead gets one message when a worker ends, and an unconfirmed one is called unconfirmed _(provenance: [T16372](https://github.com/kryptobaseddev/cleo/search?q=T16372&type=commits))_
+- Every agent is persistent or ephemeral, and finished workers leave the current lists _(provenance: [T16374](https://github.com/kryptobaseddev/cleo/search?q=T16374&type=commits))_
+- A draft that changes a session read runs the Continuity Gate reads; a red Type Check stops a pull request run _(provenance: [T16428](https://github.com/kryptobaseddev/cleo/search?q=T16428&type=commits))_
+
+### Changed
+
+- A main commit can be published and tested as a release candidate while its CI still runs _(provenance: [T16253](https://github.com/kryptobaseddev/cleo/search?q=T16253&type=commits))_
+- The Continuity Gate runs its scenarios in three parallel CI jobs _(provenance: [T16424](https://github.com/kryptobaseddev/cleo/search?q=T16424&type=commits))_
+- Find historical stop and hold instructions without paging through empty batches of routine sessions. _(provenance: [T16435](https://github.com/kryptobaseddev/cleo/search?q=T16435&type=commits))_
+- repeat-run.yml can run the changed and nearest tests of one branch or commit once on a Linux runner, with the module budgets and the type check, and scripts/train-join.mjs refuses a member of a group whose own run is missing or red. _(provenance: [T16448](https://github.com/kryptobaseddev/cleo/search?q=T16448&type=commits), [T16451](https://github.com/kryptobaseddev/cleo/search?q=T16451&type=commits))_
+- A release with unchanged Rust source takes the verified builds of the warm client and the supervisor from the cache instead of waiting for a Mac, rests on a full macOS suite of the last 24 hours, and an automatic canary waits for joint pull requests. _(provenance: [T16450](https://github.com/kryptobaseddev/cleo/search?q=T16450&type=commits))_
+
+### Fixed
+
+- Upgrade in this order: 1. cleo web stop. 2. End the running gateway daemon: Ctrl+C where cleo daemon serve runs, or, if cleo web or cleo tui started it in the background, find it with pgrep -fl "daemon serve" and end that PID with kill (cleo daemon stop is for the cleanup daemon). 3. Quit cleo tui and update CLEO. 4. Run cleo daemon serve in your project. 5. Run cleo web start and open the address it prints. 6. Start cleo tui. Why the order matters: an old Studio beside a new daemon can report a change as saved that was not saved, and an old cleo tui can report a worker as started that was not. What changes: requests to the local gateway carry the token that the daemon writes to gateway.token in CLEO home at every start; Studio and cleo tui send it for you. Studio asks the browser to sign in: run cleo web open, or open the address from cleo web start within a minute; a sign-in lasts 12 hours, or until Studio restarts. A daemon works on one project: with another project selected, Studio saves changes itself and starts no worker, and cleo tui says which project the daemon serves. When the daemon does not accept a change, Studio and cleo tui show its reason. cleo web stop, restart, status and open act only on the Studio that CLEO started, and otherwise name the PID and what to do. Through the gateway, files and folders are named inside the project, in evidence too, and refs name a commit; use the command line for anything else. Studio answers only under the address it prints: an ssh tunnel must use the same port on both sides, a reverse proxy does not work, and an ORIGIN of your own is ignored. Studio and cleo tui no longer reach a daemon on another machine, because its token stays there; run them on that machine. cleo web start --host takes the address you will open; 0.0.0.0 is refused. A browser sends the Studio sign-in to every port of the same host, so run no server there that you do not trust. Your own scripts send the header Authorization: Bearer <content of gateway.token>, and read the file again after a restart of the daemon; GET /v1/health needs no token. _(provenance: [T16144](https://github.com/kryptobaseddev/cleo/search?q=T16144&type=commits))_
+- The claim of a finished worker is released even if CLEO died between its stop and the release _(provenance: [T16371](https://github.com/kryptobaseddev/cleo/search?q=T16371&type=commits))_
+- A lead in a shell without an agent session id is told that its lead state is not saved even when AgentMBX did not answer the first check. Until now one unanswered check kept CLEO silent for ten minutes. _(provenance: [T16398](https://github.com/kryptobaseddev/cleo/search?q=T16398&type=commits))_
+- The tests and the command of a remote run have a systemd user session, so the packed install smoke can run there _(provenance: [T16417](https://github.com/kryptobaseddev/cleo/search?q=T16417&type=commits))_
+- A Codex worker can be resumed under another Codex home. The servers CLEO switches off in a worktree carry a placeholder transport, so Codex accepts the file even when that home does not define them. _(provenance: [T16432](https://github.com/kryptobaseddev/cleo/search?q=T16432&type=commits))_
+- The release Mac smoke records a full build queue as deferred instead of failing on it _(provenance: [T16434](https://github.com/kryptobaseddev/cleo/search?q=T16434&type=commits))_
+- A skipped automatic lead checkpoint now gives the command to check an explicit save before retrying. _(provenance: [T16442](https://github.com/kryptobaseddev/cleo/search?q=T16442&type=commits))_
+
+## [2026.12.26] (2026-12-29)
+
+### What is new
+
+- **Every worker CLEO starts is on record until it ends.** `cleo orchestrate status` shows each worker, also one that a harness started by itself, with its final result. A worker stores that result with `cleo orchestrate worker-exit --report` before it stops, so nothing depends on a mail that arrived too late.
+- **A started worker has a mailbox of its own,** named after project and task, such as `myproject-t123`. The start receipt says whether mail reaches it. When the worker ends, the mailbox is given back and its lead is told about unread mail.
+- **A restarted lead finds every instruction that is in force.** `cleo session board --lead --cursor rules` reads them page by page, and a later check tells cheaply whether anything changed. The latest project goal and its progress appear in `cleo briefing` and `cleo resume`.
+- **`cleo safestop` keeps the note you give it,** or fails and says what became of it.
+- **A large backlog of your own changes comes back from Cleo Nexus in minutes, not days.** One project that fails to sync no longer hides the state of the others.
+- **`cleo memory find` says how much of your question it covered** and marks a weak match. Without the mark an answer is still not proven: read the entry.
+- **`cleo gc --report` shows what large agent scratch folders hold** and what deleting them would really free. It deletes nothing.
+- **Any project's CI can prove typed test gates** with one upload step.
+- **Agents are told one way to write to each other:** AgentMBX. `cleo mail`, `cleo mbx` and `cleo message` name it.
+
+### Before you install
+
+- **Update every computer of a project before you go on syncing it.**
+- Run `cleo backup add` in each project. The backup is your way back.
+- Stop running agents on every computer. Workers of an older release have no complete record, so let them finish first.
+
+### Everyone
+
+- Install with `npm install -g @cleocode/cleo`, then run `cleo upgrade` once in every project. Then start your agents again, and restart a Cleo Nexus listener if you run one.
+- `cleo docs remove <document> --from <owner>` now fails with `E_NOT_FOUND` when that owner does not hold the document. It used to report success. Check scripts that rely on it.
+- The earlier advice still applies: do not link a second computer to the same Cleo Nexus project yet, and do not restore a project on a second computer while it has unsent changes.
+
+### Known
+
+- While a sync applies a large backlog, do not work in that project. A change made in that moment can show its older value until the next sync.
+- A task that was finished, reopened and finished again before v2026.12.25 can show its older proof after a sync. The conflict list keeps the newer one.
+- A saved lead action is refused when a word in it contains a number that looks like a pull request. Write it without that number.
+- A backup does not yet hold the two history logs of the documents and the folder `.cleo/modernize`. Do not delete them.
+
+### Added
+
+- Include a read-only copy of the public CLEO reference in release packages _(provenance: [T15831](https://github.com/kryptobaseddev/cleo/search?q=T15831&type=commits))_
+- @cleocode/core/sync/merge exports the facts of every synced table (columns, identity, references, unique keys), so Cleo Nexus can check a push without a store _(provenance: [T16180](https://github.com/kryptobaseddev/cleo/search?q=T16180&type=commits))_
+- cleo memory find says how many words of your question its best hit holds, and marks a weak match _(provenance: [T16268](https://github.com/kryptobaseddev/cleo/search?q=T16268&type=commits))_
+- Every worker CLEO starts has a stored record and an observable end, without the lead-worker flag _(provenance: [T16366](https://github.com/kryptobaseddev/cleo/search?q=T16366&type=commits))_
+- A worker stores one final result on its record before it exits, readable without mail _(provenance: [T16367](https://github.com/kryptobaseddev/cleo/search?q=T16367&type=commits))_
+- cleo gc --report shows what large agent scratch folders hold and what deleting them really frees. _(provenance: [T16368](https://github.com/kryptobaseddev/cleo/search?q=T16368&type=commits))_
+- Any project's CI can prove typed vitest gates with one upload step, also for tasks merged before that step existed, and a waiting task says what is missing _(provenance: [T16394](https://github.com/kryptobaseddev/cleo/search?q=T16394&type=commits))_
+
+### Changed
+
+- Syncing back a large backlog of a device's own changes takes minutes, not days _(provenance: [T15193](https://github.com/kryptobaseddev/cleo/search?q=T15193&type=commits))_
+- The AKB reference scorer separates exact reads, ranked discovery and mapped queries _(provenance: [T16047](https://github.com/kryptobaseddev/cleo/search?q=T16047&type=commits))_
+- The AKB memory pilot can compare a synthetic store with its finished export, question by question _(provenance: [T16245](https://github.com/kryptobaseddev/cleo/search?q=T16245&type=commits))_
+- An export of the AKB memory pilot names its origin, and does not replace a file from elsewhere _(provenance: [T16246](https://github.com/kryptobaseddev/cleo/search?q=T16246&type=commits))_
+- Check AKB exports against two divergent synthetic copies in both scopes _(provenance: [T16247](https://github.com/kryptobaseddev/cleo/search?q=T16247&type=commits))_
+- The AKB memory pilot has one checked way to read an export, and it answers only while the export is current _(provenance: [T16300](https://github.com/kryptobaseddev/cleo/search?q=T16300&type=commits))_
+- Read current lead instructions with cleo session board --cursor rules or cleo_session_board with cursor=rules. Follow nextCursor through the last page. Use recheckCursor only while retaining those pages. A stale cursor requires a fresh read. The full directive list still includes history and holds outside the lead’s roots. _(provenance: [T16361](https://github.com/kryptobaseddev/cleo/search?q=T16361&type=commits))_
+- A pull request on its own runs four unit shards at a time and stops after the first failed one, so main, releases and joint branches get runners sooner _(provenance: [T16399](https://github.com/kryptobaseddev/cleo/search?q=T16399&type=commits))_
+- Session end checks only its own open workers for mailboxes, skipping worker loading when none are open. _(provenance: [T16437](https://github.com/kryptobaseddev/cleo/search?q=T16437&type=commits))_
+- Pull requests run only Mac-specific and changed tests on macOS, in two shards instead of ten; the full macOS suite runs on main once a night and before a release when that run is red or older than 24 hours. A macOS runner now runs two test files at a time, and creating a worktree in a temp folder no longer waits for Time Machine. _(provenance: [T16445](https://github.com/kryptobaseddev/cleo/search?q=T16445&type=commits))_
+
+### Fixed
+
+- Recover the latest project goal in briefing, resume and the lead board across harnesses. _(provenance: [T15374](https://github.com/kryptobaseddev/cleo/search?q=T15374&type=commits))_
+- cleo memory find orders hits that match the words equally by stored quality, as cleo context pull does. _(provenance: [T16285](https://github.com/kryptobaseddev/cleo/search?q=T16285&type=commits))_
+- orchestrate status lists workers that a harness started _(provenance: [T15823](https://github.com/kryptobaseddev/cleo/search?q=T15823&type=commits))_
+- Automatic cloud sync reports failed project and global streams separately and lets each linked project sync on its own schedule. _(provenance: [T15945](https://github.com/kryptobaseddev/cleo/search?q=T15945&type=commits), [T15950](https://github.com/kryptobaseddev/cleo/search?q=T15950&type=commits))_
+- Show drafts from the active goal store in cleo goal status and its task filter. _(provenance: [T15964](https://github.com/kryptobaseddev/cleo/search?q=T15964&type=commits))_
+- Briefing reports missing or damaged public instructions during optional AKB reference lookup _(provenance: [T16046](https://github.com/kryptobaseddev/cleo/search?q=T16046&type=commits))_
+- docs remove with an owner that does not hold the document now fails and names the owners that do _(provenance: [T16262](https://github.com/kryptobaseddev/cleo/search?q=T16262&type=commits))_
+- Session search finds exact agent handles and identifiers even when the title differs. Parent links distinguish a child from the original session without binding either. _(provenance: [T16307](https://github.com/kryptobaseddev/cleo/search?q=T16307&type=commits))_
+- A stored decision is no longer linked to ordinary capitalised words as if they were code symbols _(provenance: [T16327](https://github.com/kryptobaseddev/cleo/search?q=T16327&type=commits))_
+- The protocol text names project AgentMBX as the way to message another agent _(provenance: [T16351](https://github.com/kryptobaseddev/cleo/search?q=T16351&type=commits))_
+- cleo mbx, mail and message name the way to AgentMBX _(provenance: [T16351](https://github.com/kryptobaseddev/cleo/search?q=T16351&type=commits))_
+- cleo goal status says when the continuation is unproven _(provenance: [T16352](https://github.com/kryptobaseddev/cleo/search?q=T16352&type=commits))_
+- A started worker has a mailbox of its own from the start, and the start receipt says whether mail reaches it _(provenance: [T16360](https://github.com/kryptobaseddev/cleo/search?q=T16360&type=commits))_
+- The mailbox of a finished worker is given back once, and its lead is told about unread mail in it _(provenance: [T16364](https://github.com/kryptobaseddev/cleo/search?q=T16364&type=commits))_
+- Session status and show include recorded task creations, updates and completions for the selected session. Counts are lower bounds because older or pruned activity may be missing. _(provenance: [T16389](https://github.com/kryptobaseddev/cleo/search?q=T16389&type=commits))_
+- Removing one worktree no longer drops the git entries of others whose folder is missing, for example on a disconnected drive. _(provenance: [T16400](https://github.com/kryptobaseddev/cleo/search?q=T16400&type=commits))_
+- cleo safestop stores the note it is given, or fails and says what became of it _(provenance: [T16408](https://github.com/kryptobaseddev/cleo/search?q=T16408&type=commits))_
+- Keep another complete STOP visible on a full lead board by leaving the partial label in handoffState. Retain the full warning and lookup with or without worker jobs. _(provenance: [T16447](https://github.com/kryptobaseddev/cleo/search?q=T16447&type=commits))_
+
 ## [2026.12.25] (2026-12-29)
 
 ### What is new

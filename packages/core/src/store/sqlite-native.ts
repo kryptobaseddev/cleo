@@ -242,10 +242,16 @@ export function openNativeDatabase(
   // `import type { DatabaseSync } from 'node:sqlite'` and zero CLEO deps,
   // so it does not participate in the agent-resolver TDZ cycle (T1331).
   // WAL is handled separately below (with retry logic), so disable here.
-  applyPerfPragmas(db, {
-    enableWal: false, // WAL applied below with retry (T1331)
-    busyTimeoutMs: options?.timeout ?? 30000, // SSoT busy_timeout (T11363)
-  });
+  try {
+    applyPerfPragmas(db, {
+      enableWal: false, // WAL applied below with retry (T1331)
+      busyTimeoutMs: options?.timeout ?? 30000, // SSoT busy_timeout (T11363)
+    });
+  } catch (err) {
+    // A damaged file fails here; a handle left open would read as a holder of the store (T16479).
+    db.close();
+    throw err;
+  }
 
   // Enable WAL for concurrent multi-process access (ADR-006, ADR-010)
   if (options?.enableWal !== false) {

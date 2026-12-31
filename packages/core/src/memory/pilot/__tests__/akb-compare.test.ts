@@ -195,7 +195,6 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(state()).toEqual(before);
 
     expect(found).toMatchObject({ ok: true, unproven: [], disclosed: [], proof: { ok: true } });
-    expect(found.unended).toEqual([]);
     expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual(
       [],
     );
@@ -259,7 +258,7 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
 
 it.each(
   SCOPES,
-)('names what was replaced without an end date in the %s store, apart from every fault', async (kind) => {
+)('agrees that a row with a successor and no end date is replaced, in the %s store', async (kind) => {
   const storePath = join(mkdtempSync(join(root, 'copy-')), 'cleo.db');
   for (const suffix of ['', '-wal']) {
     const from = `${paths[kind]}${suffix}`;
@@ -292,18 +291,33 @@ it.each(
   const questions = questionsFor(kind);
   const added = ['O-half-new', 'O-half-old', 'O-half-lost', 'D-half-new', 'D-half-old'];
   const fetch = [...questions.fetch, ...added];
-  const ask = { backend: 'akb', storePath, scope, file } as const;
-  const found = await compareMemoryAkb({ ...ask, questions: { ...questions, fetch } });
-  // CLEO goes by the successor of a decision, so there both agree.
-  expect(found.unended).toEqual(['observation:O-half-old', 'observation:O-half-lost']);
-  expect(found).toMatchObject({ ok: false, unproven: [], disclosed: [], proof: { ok: true } });
+  // Words that the replaced rows share with the newer one.
+  const find = [...questions.find, 'half replaced', 'choice'];
+  const found = await compareMemoryAkb({
+    backend: 'akb',
+    storePath,
+    scope,
+    file,
+    questions: { ...questions, fetch, find },
+  });
+  expect(found).toMatchObject({ ok: true, unproven: [], disclosed: [], proof: { ok: true } });
   expect(found.find.flatMap(({ disclosed, outdated }) => [...disclosed, ...outdated])).toEqual([]);
   expect(found.index.differing).toEqual([]);
   for (const tallies of [found.fetch, found.fetchThroughPlan, found.neighbours, found.trace]) {
     expect(faultsOf(tallies)).toEqual({});
   }
-  // Without them nothing is wrong.
-  expect(await compareMemoryAkb({ ...ask, questions })).toMatchObject({ ok: true, unended: [] });
+  // The three replaced rows count with those of the store that have an end date.
+  expect(found.fetch.replaced.same).toBe(2 * 2 + 3);
+  const answers = found.find.slice(-2).map(({ overlap, misses, extras }) => ({
+    both: overlap.map(({ name }) => name),
+    one: [...misses.map(({ name }) => name), ...extras],
+  }));
+  expect(answers[0]?.both).toContain('observation:O-half-new');
+  expect(answers[1]?.both).toContain('decision:D-half-new');
+  const listed = answers.flatMap(({ both, one }) => [...both, ...one]);
+  for (const name of ['observation:O-half-old', 'observation:O-half-lost', 'decision:D-half-old']) {
+    expect(listed).not.toContain(name);
+  }
 }, 120_000);
 
 it('counts an index that AKB puts aside', async () => {

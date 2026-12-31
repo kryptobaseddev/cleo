@@ -335,11 +335,11 @@ export async function remainingLeadHeads(
 /** Checkpoint repair guidance. The short form drops examples after holds have been selected. @internal */
 export function targetFix(pr?: number, short = false) {
   if (pr === undefined)
-    return 'Use task IDs or write other numbers in words. Keep PR references out of a task checkpoint.';
+    return 'Keep PR references out of a task checkpoint. Write counts in words or put them in the notes.';
   const target = `Name only PR #${pr}.`;
   return short
     ? target
-    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Write other numbers in words, for example "every thirty seconds" or "three comments".`;
+    : `${target} Put later PRs after "Queue after it: #..." and conditions in --blocker. Write counts in words or put them in the notes.`;
 }
 
 // These references are for display only. Never use them for a lookup, receipt or target choice.
@@ -416,19 +416,39 @@ export function ambiguousDirection(
   };
 }
 
-// Prose and command flags cannot reliably distinguish a second PR from an
-// unrelated number. Reject ambiguity without rewriting the evidence.
+// Keep ambiguous numbers out of the action. Only ordinary prose can contain unbound identifiers.
 function checkpointConflict(action: string, pr?: number): string | undefined {
   const prefix = 'Checkpoint action conflicts with its target.';
+  const named =
+    /(?:#|\b(?:gh(?:[-_]+prs?)?|prs?|pulls?(?:[\s_-]*requests?)?)(?:[\s_-]*(?:no\.?|number))?)[\s:/(_-]*$/i;
+  const command = /\bgh\s+pr\b[^;\n|&]*$/i;
   const text = action.replace(
     /\b[TD]\d+\b|\bAC[1-9]\d*\b|\bv?\d+(?:\.\d+){1,3}(?:-[a-z][\w.-]*)?\b|\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?\b|\b\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b|\b[a-f0-9]{7,}\b/gi,
-    // Explicit references keep their digits even when they look like
-    // an acceptance criterion, version, date or short revision.
-    (token, index: number) =>
-      /(?:#|\bprs?[\s:-]*|\bpulls?\/)\s*$/i.test(action.slice(0, index)) ? token : ' ',
+    (token, index: number) => {
+      const before = action.slice(0, index);
+      // A numeric PR in a command or list can also look like a short SHA.
+      const number =
+        /^\d+$/.test(token) && (command.test(before) || /\d(?:,|\s+(?:and|or))\s*$/i.test(before));
+      return named.test(before) || number ? token : ' ';
+    },
   );
-  for (const [digits] of text.matchAll(/\d+/g)) {
-    if (digits !== pr?.toString()) return prefix + ' Unexpected number ' + digits + '.';
+  for (const word of text.matchAll(/[#\w-]+/g)) {
+    const token = word[0];
+    const firstDigit = token.search(/\d/);
+    if (firstDigit < 0) continue;
+    const before = text.slice(0, word.index);
+    const identifier =
+      /^[a-z]/i.test(token) &&
+      !token.includes('#') &&
+      !named.test(token.slice(0, firstDigit)) &&
+      !named.test(before);
+    if (identifier) {
+      if (command.test(before)) return `${prefix} Ambiguous command argument "${token}".`;
+      continue;
+    }
+    for (const [digits] of token.matchAll(/\d+/g)) {
+      if (digits !== pr?.toString()) return `${prefix} Unexpected number ${digits} in "${token}".`;
+    }
   }
   // No authenticated repository binding is available in a historical preview.
   // Treat repository overrides and qualified targets as unverifiable.
@@ -633,7 +653,14 @@ function encodeCheckpoint(
   headsDigest?: string,
   headsUnverified?: true,
 ) {
-  return JSON.stringify({ leadHandoff, queueDigest, headsDigest, headsUnverified, rootNotes });
+  return JSON.stringify({
+    leadHandoff,
+    queueDigest,
+    headsDigest,
+    headsUnverified,
+    rootNotes,
+    keepsHolds: true,
+  });
 }
 
 /** `drifted` is a saved handoff whose evidence changed: shown and labelled, never verified. */
@@ -678,7 +705,7 @@ function checkpointAction(saved: ResumeLeadCheckpoint) {
   const rest = context
     .replace(/\bv\d+\b(?:\/[\w.-]+)*/gi, ' ')
     .replace(
-      /\blane \d+\b|\b\d+ (?:(?:open|outstanding|pending) )?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?)\b/gi,
+      /(?:^|\blane \d+ has )\d+ (?:(?:open|outstanding|pending) )?(?:items?|reviews?|heads?|checks?|comments?|approvals?|workers?|jobs?|tests?)\b/gi,
       ' ',
     );
   return checkpointConflict(rest) ? { conflict } : { action, context };
@@ -1735,6 +1762,21 @@ export async function observeLeadSeat(root: string, expected: string | null, run
     return { incumbent, held: false, waitSeat, claimable: undefined };
   const held = (await callerWaitIdentity(expected)) === waitSeat.native;
   return { incumbent, held, waitSeat, claimable: undefined };
+}
+
+/**
+ * Whether AgentMBX names this agent as the live lead, in the caller's own conversation (T16745).
+ *
+ * @param root - Project root.
+ * @param name - The agent's name.
+ * @returns `false` whenever it cannot be proven.
+ * @task T16745
+ */
+export async function isVerifiedLead(root: string, name: string): Promise<boolean> {
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
+  const { held, incumbent } = await observeLeadSeat(root, projectId);
+  return held && 'head' in incumbent && incumbent.head?.agent === name;
 }
 
 /** What {@link observeLead} hands on when there is no AgentMBX to ask. */

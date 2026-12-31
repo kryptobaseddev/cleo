@@ -53,9 +53,8 @@ task's worktree and starts a harness worker in it. See the
 
 **Why**: each worker gets its own checkout and branch (`task/<taskId>`), so
 parallel workers never touch each other's files. Worktrees live under
-`<cleoHome>/worktrees/<projectHash>/<taskId>/`, where `<cleoHome>` is
-`~/.local/share/cleo` on Linux and `~/Library/Application Support/cleo` on
-macOS (`CLEO_HOME` overrides it).
+`~/Worktrees.noindex/<project>/<taskId>/`. To make one by hand, run
+`cleo worktree create <taskId>`.
 
 ```bash
 cleo orchestrate spawn T1234             # the default tier

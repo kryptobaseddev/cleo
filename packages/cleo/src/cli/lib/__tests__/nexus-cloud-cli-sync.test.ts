@@ -80,23 +80,27 @@ describe('cloud status sync clause (T13271)', () => {
     ).not.toContain('held');
   });
 
-  it('warns from 80% of the undo budget and names the scheduled rebind past it (T13253)', () => {
+  it('says from 80% of the undo budget what waits, why and what to run, never a new replica (T16418)', () => {
     const none = { count: 0, oldestAt: null, long: [], warnDays: 7 };
-    expect(
-      syncStreamClause(stream(none, { bytes: 85, budget: 100, state: 'warn', exceededAt: null })),
-    ).toContain('undo at 85% of its budget: pull to drain it');
+    const MIB = 1024 * 1024;
     expect(
       syncStreamClause(
-        stream(none, {
-          bytes: 120,
-          budget: 100,
-          state: 'exceeded',
-          exceededAt: '2026-10-05T00:00:00.000Z',
-        }),
+        stream(none, { bytes: 85 * MIB, budget: 100 * MIB, state: 'warn', exceededAt: null }),
       ),
-    ).toContain(
-      'undo budget exceeded since 2026-10-05T00:00:00.000Z: a rebind runs at the next pull',
+    ).toContain('undo takes 85.0 MiB of 100.0 MiB (85%)');
+    const full = syncStreamClause(
+      stream(none, {
+        bytes: 120 * MIB,
+        budget: 100 * MIB,
+        state: 'exceeded',
+        exceededAt: '2026-10-05T00:00:00.000Z',
+        waiting: { changes: 7, reason: 'the push is refused', command: 'cleo cloud sync' },
+      }),
     );
+    expect(full).toContain(
+      '7 local change(s) wait to be sent and their undo takes 120.0 MiB of 100.0 MiB (120%, full since 2026-10-05T00:00:00.000Z): the push is refused. Nothing is dropped and work here goes on; run `cleo cloud sync`',
+    );
+    expect(full).not.toMatch(/rebind|replica/);
     expect(syncStreamClause(stream(none))).not.toContain('undo');
   });
 });

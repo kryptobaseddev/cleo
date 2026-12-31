@@ -912,6 +912,31 @@ mod unix_supervise {
     }
 }
 
+/// Whether stdout is made for a shell variable (`--field`, or an `--output` that is no
+/// envelope), as `bin/launcher.sh` decides it.
+#[cfg(unix)]
+fn scalar_form_asked() -> bool {
+    let mut after_output = false;
+    for arg in std::env::args_os().skip(1) {
+        let arg = arg.to_string_lossy();
+        let mode = if after_output {
+            Some(arg.as_ref())
+        } else if arg == "--" {
+            return false;
+        } else {
+            arg.strip_prefix("--output=")
+        };
+        if arg == "--field"
+            || arg.starts_with("--field=")
+            || matches!(mode, Some("id" | "table" | "count" | "silent"))
+        {
+            return true;
+        }
+        after_output = arg == "--output";
+    }
+    false
+}
+
 /// Supervise the fallback `node` process so `exec cleo-warm` keeps full
 /// signal-forwarding and `E_CLI_ABORTED` parity with `bin/launcher.sh`.
 #[cfg(unix)]
@@ -985,7 +1010,12 @@ fn supervise_direct(
                     "retryable": false,
                 }
             });
-            println!("{envelope}");
+            // ADR-086 §2.2 (T16627): with a scalar form stdout stays empty.
+            if scalar_form_asked() {
+                eprintln!("{envelope}");
+            } else {
+                println!("{envelope}");
+            }
             eprintln!("cleo: E_CLI_ABORTED: {msg} {fix}");
             return ExitCode::from(1);
         }
