@@ -292,7 +292,17 @@ describe('restoreStoreSnapshot (T13240)', () => {
       else {
         expect(result).toMatchObject({ undo: null, damaged: { files: kept } });
         expect(result.damaged?.next).toContain(`\`${undo}\` would refuse it`);
-        expect(result.damaged?.next).toMatch(/sqlite3 <copy> \.recover.*/);
+        // .recover saves nothing from a file without its header, so there it is not advised.
+        const helps = /sqlite3 <copy> \.recover \| sqlite3 <new file>.*count the rows/;
+        if (part === 'header destroyed') {
+          expect(result.damaged?.next).toContain(
+            `\`sqlite3 .recover\` does not help for ${result.kept?.path}: the file is empty or its header is destroyed`,
+          );
+          expect(result.damaged?.next).not.toMatch(helps);
+        } else {
+          expect(result.damaged?.next).toContain(`To save what is left in ${result.kept?.path}`);
+          expect(result.damaged?.next).toMatch(helps);
+        }
       }
       // Asking left the kept files as they were, and nothing beside them.
       expect(keptBytes(result.kept?.backupId)).toEqual(damaged);
