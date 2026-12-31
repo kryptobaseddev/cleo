@@ -1,5 +1,51 @@
 # Changelog
 
+## [2026.12.34] (2026-12-31)
+
+### What is new
+
+This version repairs the sync with Cleo Nexus. It changes no database tables.
+
+- **A damaged store no longer deletes rows on your other computers.** `cleo doctor sync-journal --repair` brings back what this computer's journal still holds, and `cleo cloud sync` what the server holds. A row that nobody can bring back is named and stays marked. This version records no delete for it.
+- **Edits that wait to be sent keep their dates and old values** when a project gets a new id on this computer, and no row from the server is left out. A row that cannot be placed yet waits and is named, and ends as on your other computers, with the exception under Known.
+- **Saves and goals stay on the computer where they were made.** `cleo save` and goals can hold private text; they are no longer sent or put into snapshots. If a package of an earlier version still holds some, sending stops before it and receiving goes on. `cleo project link --rebind`, then `cleo cloud sync`, gets sending going again.
+- **A project store that was moved to another disk can send again,** also when an earlier version was already stuck there. If the first `cleo cloud sync` after the move is refused, run it once more. A store that was put back from a backup is another case: see Known.
+- **After `cleo cloud conflicts retry`** the next snapshot is accepted.
+- **An edit after a sync no longer brings back an older text** of another section of a document.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo @cleocode/goal@latest`.
+3. **Update CLEO on every computer that syncs the same project, and end older CLEO processes.** An older CLEO still sends saves and what goals wait for, and puts goals into snapshots. It cannot read the snapshots this version makes: it can then neither restore nor push one until it is updated, but it still syncs changes.
+4. **Look at your `.gitignore` before and after `cleo upgrade`.** The upgrade can remove your own line that keeps `.cleo/` out of Git, and it writes issue templates to `.github/ISSUE_TEMPLATE`. Put the line back and delete the templates before the next `git add`. In a public repository, wait with `cleo upgrade` until the repair is out. This version does not need it if you ran it with v2026.12.32 or v2026.12.33.
+
+### Known
+
+- **Do not put a project that syncs back from a backup.** If the sync refuses afterwards, run `cleo cloud sync` once more, then `cleo project link` as the message says. After the same backup was put back a second time, the sync can stop for good. What is in the store stays; edits made after the backup and never sent are gone, as with every restore. The repair comes first in the next sync version.
+- **Deletes that an earlier version already recorded for missing rows are still sent.** That can be the case if you ran `cleo doctor sync-journal --repair` with v2026.12.33 or older on a damaged store and have not synced since. Do not sync that project then, and set `CLEO_DISABLE_AUTO_SYNC=1`, because other commands sync by themselves.
+- Do not link a second computer to the same Cleo Nexus project yet.
+- `cleo project link --rebind` does not retire the old id on Cleo Nexus. A CLEO process that still runs from before, or a copy with the old id, could still send a held package with private rows.
+- What earlier versions, up to v2026.12.33, already sent of saves and goals stays, encrypted, on Cleo Nexus and in the stores that received it.
+- A store that never synced and has a lost row nobody can rebuild, or an old mark on a table that no longer syncs, cannot start to sync yet.
+- In a project store, a lost or waiting row of a table with a secret column stays missing and is named.
+- A waiting label, document reference or similar link whose target was deleted waits on. Nothing is lost.
+- While a row is missing or waiting, that store makes no snapshot. The sync of changes goes on.
+- An edit older than a delete on another computer is still dropped without a conflict, and two computers that create the same row can still overwrite each other. The repair follows.
+- Sections that already went back to an older text are not repaired. `cleo docs doctor` names them.
+- `cleo doctor sync-journal --repair` may be used again on a computer with this version, after `cleo backup add`. The warning in the notes of v2026.12.33 ends with that; it still holds for older versions.
+- The other points of the notes of v2026.12.33 still hold. The repair of `mail.release` announced there for the next version is not in this one; it follows.
+
+### Fixed
+
+- Changes not sent yet keep their dates, reasons and old values when a store gets a new replica _(provenance: [T16418](https://github.com/kryptobaseddev/cleo/search?q=T16418&type=commits), [T16721](https://github.com/kryptobaseddev/cleo/search?q=T16721&type=commits))_
+- What agents save with cleo save, file copies of the write hook and stored goals stay on this computer _(provenance: [T16694](https://github.com/kryptobaseddev/cleo/search?q=T16694&type=commits))_
+- A store that got a new id can send again _(provenance: [T16699](https://github.com/kryptobaseddev/cleo/search?q=T16699&type=commits))_
+- Saves and goals an older CLEO had prepared to send no longer stop a moved or restored store from syncing _(provenance: [T16703](https://github.com/kryptobaseddev/cleo/search?q=T16703&type=commits))_
+- Rows lost to damage are no longer deleted on your other computers by a sync repair _(provenance: [T16720](https://github.com/kryptobaseddev/cleo/search?q=T16720&type=commits))_
+- An edit of a document after a sync or a restore no longer puts an older section text back _(provenance: [T16725](https://github.com/kryptobaseddev/cleo/search?q=T16725&type=commits))_
+- A cloud snapshot works again after cleo cloud conflicts retry _(provenance: [T16727](https://github.com/kryptobaseddev/cleo/search?q=T16727&type=commits))_
+
 ## [2026.12.33] (2026-12-31)
 
 ### What is new
