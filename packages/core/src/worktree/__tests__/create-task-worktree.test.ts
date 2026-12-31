@@ -240,6 +240,8 @@ it('attaches a branch left from before as it is, with or without commits of its 
   });
   if (!own.success) throw new Error('unreachable');
   expect(own.data.note).toContain('task/T43');
+  expect(own.data.note).toContain('1 commit(s) of its own, 0 behind main');
+  if (plain.success) expect(plain.data.note).toContain('0 commit(s) of its own');
   expect(git('-C', own.data.path, 'rev-parse', 'HEAD')).toBe(work);
 });
 

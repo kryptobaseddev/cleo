@@ -6,9 +6,9 @@
  * @task T16743
  */
 
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { DEFAULT_GIT_TIMEOUT_MS, gitSync } from './git.js';
+import { DEFAULT_GIT_TIMEOUT_MS, gitSilent, gitSync } from './git.js';
 
 /** Error code for a worktree that is being made or was cut off. */
 export const E_WORKTREE_HALF_MADE = 'E_WORKTREE_HALF_MADE';
@@ -52,7 +52,10 @@ export function halfMadeError(path: string, taskId: string): Error {
       fix: `cleo worktree create ${taskId} --finish`,
       alternatives: [
         { action: 'finish it', command: `cleo worktree create ${taskId} --finish` },
-        { action: 'remove it', command: `git worktree remove -f -f '${path}'` },
+        {
+          action: 'remove it with everything in it, edits too',
+          command: `git worktree remove -f -f '${path}'`,
+        },
       ],
     },
   );
@@ -60,6 +63,9 @@ export function halfMadeError(path: string, taskId: string): Error {
 
 /**
  * Complete the checkout of a half-made worktree and take git's lock away.
+ * Only files that are missing are written. The kill may have come after the
+ * checkout, and somebody may work in the folder since: while a tracked file
+ * differs, or a change is staged, it is refused and the files are named.
  * Refused while the `git worktree add` may still run: CLEO stops that command
  * after {@link DEFAULT_GIT_TIMEOUT_MS}.
  *
@@ -78,12 +84,30 @@ export function finishHalfMadeWorktree(gitRoot: string, path: string, taskId: st
         : ` It was begun ${Math.round(age / 1000)} s ago; try again after ${DEFAULT_GIT_TIMEOUT_MS / 1000} s.`;
     throw error;
   }
+  let edited: string;
   try {
-    gitSync(['reset', '--hard', '--quiet', 'HEAD'], path);
-    gitSync(['worktree', 'unlock', path], gitRoot);
+    const admin = adminDir(path);
+    if (admin !== null && !existsSync(join(admin, 'index'))) {
+      // The cut-off checkout never wrote its index; a lock beside it is its own.
+      rmSync(join(admin, 'index.lock'), { force: true });
+      gitSync(['read-tree', 'HEAD'], path);
+    }
+    // Without -f a file that is there stays as it is; git then exits with an error.
+    gitSilent(['checkout-index', '--all', '--quiet', '--index'], path);
+    edited = gitSync(['status', '--porcelain', '--untracked-files=no'], path);
+    if (edited === '') gitSync(['worktree', 'unlock', path], gitRoot);
   } catch (err) {
     const error = halfMadeError(path, taskId);
     error.message += ` It could not be finished: ${err instanceof Error ? err.message : String(err)}`;
+    throw error;
+  }
+  if (edited !== '') {
+    const error = halfMadeError(path, taskId);
+    const files = edited.split('\n');
+    error.message =
+      `${E_WORKTREE_HALF_MADE}: somebody changed ${files.length} file(s) in the half-made worktree of ${taskId} ` +
+      `at ${path}: ${files.slice(0, 10).join(', ')}${files.length > 10 ? ', …' : ''}. Missing files were ` +
+      'filled in; nothing was overwritten. Commit these there, then finish it again.';
     throw error;
   }
 }

@@ -7,7 +7,8 @@
  * @task T16743
  */
 
-import { existsSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
   CreateTaskWorktreeOpts,
   CreateTaskWorktreeResult,
@@ -17,6 +18,8 @@ import { BRANCH_LOCK_ERROR_CODES } from '@cleocode/contracts/branch-lock.js';
 import { engineError, engineSuccess } from '@cleocode/contracts/engine-result.js';
 import { clearQueryCache, computeProjectHash } from '@cleocode/paths';
 import {
+  addWorktreeToSentinelIndex,
+  appendWorktreeAuditLog,
   createWorktree,
   E_WORKTREE_HALF_MADE,
   finishHalfMadeWorktree,
@@ -27,6 +30,7 @@ import {
   listRegisteredWorktrees,
   readRecordedWorktreeBase,
   readWorktreeTaskLock,
+  workerInstallCommand,
 } from '@cleocode/worktree';
 import { resolveBaseRef } from '../git/base-ref.js';
 import { resolveSpawnLockHolder } from '../spawn/worktree-lock-holder.js';
@@ -75,6 +79,21 @@ function defaultBase(root: string): { base: Base; note?: string } | null {
       `The default branch was not fetched (${remote ? 'the remote did not answer' : 'there is no remote'}); ` +
       `the worktree starts from ${base.ref} at ${base.commit.slice(0, 10)}, ${days} day${days === 1 ? '' : 's'} old.`,
   };
+}
+
+/** What a branch left from before holds, against where a new worktree would start. */
+function leftBranchNote(root: string, kept: Base): string {
+  const start = defaultBase(root)?.base;
+  const count = (range: string): string | null => ask(root, 'rev-list', '--count', range);
+  const own = start ? count(`${start.commit}..${kept.commit}`) : null;
+  const behind = start ? count(`${kept.commit}..${start.commit}`) : null;
+  return (
+    `The branch ${kept.ref} was there before, at ${kept.commit.slice(0, 10)}` +
+    (start && own !== null && behind !== null
+      ? `: ${own} commit(s) of its own, ${behind} behind ${start.ref}`
+      : '') +
+    '. The worktree shows it as it is; nothing was rebased or dropped.'
+  );
 }
 
 /** The answer for a task that has a worktree already. Changes nothing. */
@@ -131,6 +150,45 @@ function halfMade(error: unknown): EngineResult<CreateTaskWorktreeResult> {
   });
 }
 
+/** Record a finished worktree like a created one; its creation was cut off before that. */
+function recordFinished(
+  opts: CreateTaskWorktreeOpts,
+  root: string,
+  { path, branch }: LocatedWorktree,
+): CreateTaskWorktreeResult {
+  const { projectRoot, taskId, purpose } = opts;
+  const info = join('.cleo', 'project-info.json');
+  if (existsSync(join(projectRoot, info)) && !existsSync(join(path, info))) {
+    mkdirSync(join(path, '.cleo'), { recursive: true });
+    copyFileSync(join(projectRoot, info), join(path, info));
+  }
+  const base = baseOf(path, 'HEAD', false);
+  appendWorktreeAuditLog(projectRoot, {
+    action: 'create',
+    xdgPath: path,
+    taskId,
+    ...(branch !== null ? { branch } : {}),
+    reason: 'finished',
+    ...(purpose !== undefined ? { purpose } : {}),
+    ...(base ? { baseSha: base.commit } : {}),
+    success: true,
+  });
+  if (branch !== null)
+    addWorktreeToSentinelIndex(root, taskId, { path, branch, createdAt: new Date().toISOString() });
+  return {
+    taskId,
+    path,
+    branch,
+    created: true,
+    ...(base ? { base } : {}),
+    ...(purpose !== undefined ? { purpose } : {}),
+    note: 'The worktree is complete now. Files named in .worktreeinclude were not copied.',
+    ...(existsSync(join(path, 'pnpm-lock.yaml'))
+      ? { installCommand: workerInstallCommand(path) }
+      : {}),
+  };
+}
+
 /**
  * Create the worktree and branch of a task, or name the one it has already.
  *
@@ -175,22 +233,15 @@ export async function createTaskWorktree(
     } catch (error) {
       return halfMade(error);
     }
-    const base = baseOf(existing.path, 'HEAD', false);
-    return engineSuccess({
-      taskId,
-      path: existing.path,
-      branch: existing.branch,
-      created: true,
-      ...(base ? { base } : {}),
-    });
+    return engineSuccess(recordFinished(opts, root, existing));
   }
   if (existing !== undefined) return existingWorktree(opts, root, existing);
 
-  // A branch from before keeps its tip: the engine attaches it, or refuses it with its commits.
-  const kept = opts.baseRef === undefined ? baseOf(root, `refs/heads/task/${taskId}`, false) : null;
+  // A branch from before is attached as it is: its commits may be somebody's work.
+  const kept = opts.baseRef === undefined ? baseOf(root, `task/${taskId}`, false) : null;
   const start =
     kept !== null
-      ? { base: kept }
+      ? { base: kept, note: leftBranchNote(root, kept) }
       : opts.baseRef !== undefined
         ? { base: baseOf(root, opts.baseRef, false) }
         : defaultBase(root);
@@ -204,7 +255,7 @@ export async function createTaskWorktree(
     }),
     lockWorktree: false,
     skipInstall: true,
-    ...(kept === null ? { baseRef: start.base.commit } : {}),
+    ...(kept === null ? { baseRef: start.base.commit } : { attachBranch: true }),
     ...(opts.purpose !== undefined ? { purpose: opts.purpose } : {}),
   });
   return engineSuccess({

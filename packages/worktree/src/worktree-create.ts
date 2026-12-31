@@ -697,7 +697,9 @@ async function provisionUnderLock(
       // T1927: detect orphan history — commits on task/<taskId> that are not
       // reachable from baseRef. Merging such a branch would import garbage
       // history into the integration base.
-      const orphanLog = gitSync(['log', '--format=%H', `${baseRef}..${branch}`], gitRoot).trim();
+      const orphanLog = options.attachBranch
+        ? ''
+        : gitSync(['log', '--format=%H', `${baseRef}..${branch}`], gitRoot).trim();
       const orphanCommits = orphanLog
         .split('\n')
         .map((s) => s.trim())

@@ -294,6 +294,14 @@ export interface CreateWorktreeOptions {
    */
   forceReset?: boolean;
   /**
+   * Attach a `task/<taskId>` branch that exists without a worktree as it is,
+   * with whatever commits it has, instead of refusing it with `E_DIRTY_BRANCH`.
+   *
+   * @default false
+   * @task T16743
+   */
+  attachBranch?: boolean;
+  /**
    * Sparse-checkout scope pattern (T9807). When set, `createWorktree` runs
    * `git sparse-checkout init --cone` followed by
    * `git sparse-checkout set <spawnScope>` after `git worktree add` completes,
