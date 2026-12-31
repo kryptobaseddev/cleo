@@ -238,7 +238,12 @@ function projectOf(repo: string): string | null {
 }
 
 /** A file, and the folder above which the next repository is looked for. */
-type Way = { readonly file: string; readonly below: string };
+type Way = {
+  readonly file: string;
+  readonly below: string;
+  /** Only the ignore rules count there: what holds CLEO's folder may be the home folder, where the file never lay. */
+  readonly rulesOnly?: boolean;
+};
 
 /**
  * The ways on from a repository. A worktree of CLEO is an ordinary checkout, although its project
@@ -251,9 +256,11 @@ function waysAbove(repo: string, file: string): Way[] {
   const [folder, holder] = CLEO_WORKTREE.exec(place) ?? [];
   const tree = folder !== undefined && !place.slice(folder.length).includes('/');
   const project = projectOf(repo);
-  const next = [...(tree ? [holder || sep] : []), ...(project === null ? [] : [project])];
-  const ways = next.flatMap((dir) => waysAbove(dir, join(dir, relative(repo, file))));
-  return tree ? ways : [{ file, below: repo }, ...ways];
+  const above = (dir: string) => waysAbove(dir, join(dir, relative(repo, file)));
+  const ways = project === null ? [] : above(project);
+  if (!tree) return [{ file, below: repo }, ...ways];
+  const held = (holder || sep) === project ? [] : above(holder || sep);
+  return [...ways, ...held.map((way) => ({ ...way, rulesOnly: true }))];
 }
 
 /** A place of a file, with the repository to ask about it, if any. */
@@ -268,14 +275,24 @@ function placesOf(path: string): Place[] {
   const ways: Way[] = [{ file: path, below: path }];
   for (const way of ways) {
     const repo = repositoryOf(way.below);
-    if (places.some((place) => place.repo === repo && place.file === way.file)) continue;
+    if (
+      places.some(
+        (place) =>
+          place.repo === repo && place.file === way.file && (!place.rulesOnly || way.rulesOnly),
+      )
+    )
+      continue;
     // Projects and worktrees that lie in each other have no end.
     // @sync-invariant none:local-only caught in this file: the side file is not copied; no row is written
     if (places.length === 20) throw new Error(`${path} lies in too many repositories`);
     places.push({ ...way, repo });
     // A repository at the root of the disk, as in some containers: nothing lies above it.
     if (repo !== null)
-      ways.push(...waysAbove(repo, way.file).filter(({ below }) => dirname(below) !== below));
+      ways.push(
+        ...waysAbove(repo, way.file)
+          .filter(({ below }) => dirname(below) !== below)
+          .map((next) => (way.rulesOnly ? { ...next, rulesOnly: true } : next)),
+      );
   }
   return places;
 }
@@ -310,7 +327,7 @@ async function isPrivateAbove(path: string, beyond = ''): Promise<boolean> {
 function isKeptByPerson(path: string, folders: readonly (string | null)[], env: Env): boolean {
   let places: Place[];
   try {
-    places = placesOf(path);
+    places = placesOf(path).filter(({ rulesOnly }) => !rulesOnly);
   } catch {
     // Then nothing is copied either, see isPrivateAbove.
     return isVault(path);
@@ -365,7 +382,7 @@ export function isExcluded(path: string, folders: readonly string[] | null): boo
   if (folders === null) return true;
   if (folders.length === 0) return false;
   try {
-    const places = placesOf(path);
+    const places = placesOf(path).filter(({ rulesOnly }) => !rulesOnly);
     return folders.map(realPath).some((folder) =>
       places.some(({ file }) => {
         const inside = relative(folder, file);

@@ -328,6 +328,20 @@ describe('captureSideFiles', () => {
     expect(saved).toEqual([]);
   });
 
+  it('takes no folder of a worktree in the home folder for one of the person (T16765)', async () => {
+    const tree = 'home/.local/share/cleo/worktrees/p/T9';
+    worktree('repo', tree);
+    mkdirSync(join(home, 'notes', '.obsidian'), { recursive: true });
+    mkdirSync(join(repo, '.cleo'));
+    const exclude = [join(home, 'own')];
+    writeFileSync(join(repo, '.cleo', 'config.json'), JSON.stringify({ sideFiles: { exclude } }));
+    for (const folder of ['desktop', 'documents', 'notes', 'own'])
+      expect(
+        await capture({ file_path: join(root, tree, folder, 'RESUME.md'), content: folder }),
+      ).toMatchObject([{ id: expect.any(String) }]);
+    expect(saved).toHaveLength(4);
+  });
+
   it('still keeps the work of a session in a worktree of a project below Documents (T16765)', async () => {
     const [tree = ''] = TREES;
     repositories({ 'home/Documents/app': '' });
