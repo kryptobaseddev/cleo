@@ -581,6 +581,37 @@ function recordRefusal(conn: NexusVaultConnection, t: VaultTarget, err: unknown)
   });
 }
 
+/** Of a snapshot's files, those only snapshots carry: not git's, not this machine's (T16798). */
+function snapshotsOwn(
+  t: VaultTarget,
+  git: GitTracking,
+  synced: VaultStreamState | null,
+  paths: readonly string[],
+): string[] {
+  const marked = new Set(syncedMarks(t, synced));
+  return paths.filter(
+    (p) =>
+      !inventoryExcluded(p) &&
+      !staysHere(t, p) &&
+      !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
+  );
+}
+
+/**
+ * Whether a store that writes the journal lacks files of the snapshot it last
+ * synced: a pull of that same snapshot brings them back (T16798).
+ */
+async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boolean> {
+  if (synced.files === undefined || !fs.existsSync(t.dbPath)) return false;
+  if ((await readGenesisCut(t.dbPath, t.streamId)) === undefined) return false;
+  const git = gitTracking(t);
+  if (git.mode === 'unknown') return false;
+  const { sectionRoot } = sectionScan(t);
+  return snapshotsOwn(t, git, synced, Object.keys(synced.files)).some(
+    (p) => !fs.existsSync(path.join(sectionRoot, p)),
+  );
+}
+
 /**
  * Compare the files of the next snapshot by name with the last one this store
  * synced (T16798), before anything is uploaded. Bytes the store still refers to
@@ -622,13 +653,7 @@ async function checkMissingFiles(a: {
       return synced?.missing ?? null;
     }
   }
-  const marked = new Set(syncedMarks(t, synced));
-  const known = listed.filter(
-    (p) =>
-      !inventoryExcluded(p) &&
-      !staysHere(t, p) &&
-      !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
-  );
+  const known = snapshotsOwn(t, git, synced, listed);
   const { sectionRoot } = sectionScan(t);
   // A file still on disk is not lost: a newer CLEO may keep its kind here.
   const now = new Set([
@@ -4751,7 +4776,12 @@ async function restoreNexusVaultImpl(
     });
   }
   const names = await deviceNames(conn);
-  if (opts.mode === 'pull' && synced?.lastCheckpointId === target && opts.force !== true) {
+  if (
+    opts.mode === 'pull' &&
+    synced?.lastCheckpointId === target &&
+    opts.force !== true &&
+    !(await lacksFiles(t, synced))
+  ) {
     const cp = cps.find((c) => c.checkpointId === target) ?? null;
     const unread =
       target === head.headCheckpointId
