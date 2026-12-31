@@ -6944,7 +6944,8 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
   });
 
   it('T16798: resume checks the exact older saved cut, not the repaired live DB or files', async () => {
-    const { m, dbPath, body, sha, oldPath, newPath, newBody, prior } = await knownBlobBeforeGenesis();
+    const { m, dbPath, body, sha, oldPath, newPath, newBody, prior } =
+      await knownBlobBeforeGenesis();
     fs.unlinkSync(oldPath);
     fs.writeFileSync(newPath, newBody);
     // Simulate the older client's inventory-blind cut, then an interrupted upload.
@@ -6955,9 +6956,13 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     });
     fake.beforeCheckpoint = {
       deviceId: DEVICE_A,
-      run: async () => { throw new ApiFail(403, 'E_FORBIDDEN'); },
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
     };
-    await expect(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })))).rejects.toThrow();
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
     const cut = await on(m, async () => {
       const db = await storeOf(dbPath);
       expect(genesisPending(db, STREAM)).toBe(true);
@@ -6997,37 +7002,41 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fs.readFileSync(newPath, 'utf8')).toBe(newBody);
   });
 
-  it.each(['delete-reference', 'verified-keep'] as const)(
-    'T16798: resume permits a valid saved cut with %s',
-    async (intent) => {
-      const { m, dbPath, body, sha, oldPath, newPath, newBody } = await knownBlobBeforeGenesis();
-      fs.unlinkSync(oldPath);
-      fs.writeFileSync(newPath, newBody);
-      if (intent === 'delete-reference') {
-        await on(m, async () => {
-          (await storeOf(dbPath)).exec("DELETE FROM docs_attachments WHERE id = 'doc-before'");
-        });
-      } else {
-        const keep = path.join(m.root, '.cleo', 'attachments', 'keep', sha.slice(0, 2), sha.slice(2));
-        fs.mkdirSync(path.dirname(keep), { recursive: true });
-        fs.writeFileSync(keep, body);
-      }
-      fake.beforeCheckpoint = {
-        deviceId: DEVICE_A,
-        run: async () => { throw new ApiFail(403, 'E_FORBIDDEN'); },
-      };
-      await expect(on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })))).rejects.toThrow();
-      const cut = await on(m, async () => {
-        const db = await storeOf(dbPath);
-        expect(genesisPending(db, STREAM)).toBe(true);
-        return genesisCutOf(db, STREAM);
+  it.each([
+    'delete-reference',
+    'verified-keep',
+  ] as const)('T16798: resume permits a valid saved cut with %s', async (intent) => {
+    const { m, dbPath, body, sha, oldPath, newPath, newBody } = await knownBlobBeforeGenesis();
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newBody);
+    if (intent === 'delete-reference') {
+      await on(m, async () => {
+        (await storeOf(dbPath)).exec("DELETE FROM docs_attachments WHERE id = 'doc-before'");
       });
-      const resumed = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
-      expect(resumed.status).toBe('resumed');
-      expect(resumed.cut).toBe(cut);
-      expect(fake.leases.size).toBe(0);
-    },
-  );
+    } else {
+      const keep = path.join(m.root, '.cleo', 'attachments', 'keep', sha.slice(0, 2), sha.slice(2));
+      fs.mkdirSync(path.dirname(keep), { recursive: true });
+      fs.writeFileSync(keep, body);
+    }
+    fake.beforeCheckpoint = {
+      deviceId: DEVICE_A,
+      run: async () => {
+        throw new ApiFail(403, 'E_FORBIDDEN');
+      },
+    };
+    await expect(
+      on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true }))),
+    ).rejects.toThrow();
+    const cut = await on(m, async () => {
+      const db = await storeOf(dbPath);
+      expect(genesisPending(db, STREAM)).toBe(true);
+      return genesisCutOf(db, STREAM);
+    });
+    const resumed = await on(m, () => enableSyncPush(vopts(m, { allowUnreleased: true })));
+    expect(resumed.status).toBe('resumed');
+    expect(resumed.cut).toBe(cut);
+    expect(fake.leases.size).toBe(0);
+  });
 
   it('a cut that crashed before its bundle was saved is snapshotted at that cut and pushed (T13301)', async () => {
     const { m, dbPath } = await journalMachine();
@@ -8983,7 +8992,9 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).not.toBe(head?.checkpointId);
     expect(
       await on(a, async () =>
-        (await storeOf(aDb)).prepare("SELECT sha256 FROM docs_attachments WHERE id = 'doc-loss'").get(),
+        (await storeOf(aDb))
+          .prepare("SELECT sha256 FROM docs_attachments WHERE id = 'doc-loss'")
+          .get(),
       ),
     ).toEqual({ sha256: sha });
   });
