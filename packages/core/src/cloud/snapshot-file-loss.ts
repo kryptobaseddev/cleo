@@ -108,12 +108,7 @@ export function missingSnapshotDocumentBlobs(
       }
     }
     if (
-      hasColumns(db, 'conduit_attachment_versions', [
-        'id',
-        'slug',
-        'storage_key',
-        'content_hash',
-      ])
+      hasColumns(db, 'conduit_attachment_versions', ['id', 'slug', 'storage_key', 'content_hash'])
     ) {
       // Include earlier versions, not only the current head. A newer doc
       // version does not authorize deletion of still-referenced history.
