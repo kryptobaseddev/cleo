@@ -1201,6 +1201,10 @@ describe('runDocsDoctor — scoped apply (--only, T14174)', () => {
     expect(res.report.repairCounts).toEqual({ 'doc-version-skew': { planned: 1, applied: 0 } });
     expect(diagnostic(res.report, 'dangling-pointers').count).toBe(1);
     expect(res.report.summary).toMatch(/\(only: doc-version-skew\)/);
+    // The line counts the named class. What the others hold is said apart (T16741).
+    expect(res.report.summary).toMatch(
+      /^docs doctor found 1 finding\(s\); .*\d+ finding\(s\) in other classes/,
+    );
   });
 
   it('a scoped apply writes only its class and leaves the others untouched', async () => {

@@ -1764,6 +1764,21 @@ export async function observeLeadSeat(root: string, expected: string | null, run
   return { incumbent, held, waitSeat, claimable: undefined };
 }
 
+/**
+ * Whether AgentMBX names this agent as the live lead, in the caller's own conversation (T16745).
+ *
+ * @param root - Project root.
+ * @param name - The agent's name.
+ * @returns `false` whenever it cannot be proven.
+ * @task T16745
+ */
+export async function isVerifiedLead(root: string, name: string): Promise<boolean> {
+  const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
+  const projectId = readDeclaredProjectIdentity(root)?.projectId ?? null;
+  const { held, incumbent } = await observeLeadSeat(root, projectId);
+  return held && 'head' in incumbent && incumbent.head?.agent === name;
+}
+
 /** What {@link observeLead} hands on when there is no AgentMBX to ask. */
 const NOT_INSTALLED = 'not-installed';
 

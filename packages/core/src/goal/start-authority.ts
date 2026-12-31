@@ -20,8 +20,10 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import {
   getSession,
   getSessionOwnerAuth,
+  hasSpawnedAncestor,
   isChildSession,
   isImplicitSession,
+  isParentOver,
   listProviderSessions,
   readProviderBinding,
   resolveBoundSession,
@@ -56,6 +58,7 @@ async function recordedAuthority(
   root: string,
   session: Session,
   seen: ReadonlySet<string> = new Set(),
+  isOwnRoot = false,
 ): Promise<GoalStartAuthority | null> {
   if (seen.has(session.id)) return null;
   const spawned = isSpawnedWorkerSession(session);
@@ -90,7 +93,7 @@ async function recordedAuthority(
       delegation: { kind: 'lead-record', epicId: record.epicId },
     };
   // A session that names a parent no spawn recorded is somebody's child, not a root.
-  if (session.parentSessionId) return null;
+  if (session.parentSessionId && !isOwnRoot) return null;
   if (isOwnerSessionMark((await getSessionOwnerAuth(session.id, root))?.token))
     return {
       actor: { sessionId: session.id, role: 'owner' },
@@ -108,19 +111,6 @@ async function recordedAuthority(
         delegation: { kind: 'spawned-sessions', epicId: null },
       }
     : null;
-}
-
-/** Whether a spawned session is anywhere above this one: a worker's successor stays a worker (T15825). */
-async function hasSpawnedAncestor(root: string, session: Session): Promise<boolean> {
-  const seen = new Set([session.id]);
-  let id = session.parentSessionId;
-  while (id && !seen.has(id)) {
-    seen.add(id);
-    const parent = await getSession(id, root);
-    if (parent && isSpawnedWorkerSession(parent)) return true;
-    id = parent?.parentSessionId;
-  }
-  return false;
 }
 
 /**
@@ -379,7 +369,9 @@ export async function resolveGoalStartAuthority(
   // An agent that only adopted a human's tab has none of that session's standing.
   if (bound.adopted) return { allowed: false, reason: 'adopted', ...refused };
 
-  const child = isChildSession(session);
+  // T16745: its parent is an earlier session of the same agent, or AgentMBX proves it the lead.
+  const isOwnRoot = await isParentOver(session, projectRoot);
+  const child = isChildSession(session) && !isOwnRoot;
   // T16228: such a session counts as a root one, but only for its own conversation.
   const owns =
     (child || isImplicitSession(session)) &&
@@ -389,7 +381,7 @@ export async function resolveGoalStartAuthority(
   if (isImplicitSession(session) && !owns)
     return { allowed: false, reason: 'implicit', ...refused };
 
-  const authority = await recordedAuthority(projectRoot, session);
+  const authority = await recordedAuthority(projectRoot, session, undefined, isOwnRoot);
   if (authority) return { allowed: true, authority, harnessSessionId, provider };
   const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
   // A declared role is inherited by every child process, so it counts only in a harness no
