@@ -97,9 +97,11 @@ import { activeReplica, ensureProjectReplica, rebindReplica, reconcileDue } from
 import { ReplicaRegistry } from '../replica-registry.js';
 import { readRowMetaFull, restoreRowMeta } from '../row-meta.js';
 import { rowChash, type SecretSeals, sealPending } from '../sealer.js';
+import { buildSegment } from '../segments.js';
 import { markSuspect } from '../structural.js';
 import { firstBadTxnSignature, signTxn } from '../txn-signing.js';
 import { describeUndoBudget } from '../undo-waiting.js';
+import { countDeletes, unrecordedDeletes } from '../unrecorded-deletes.js';
 
 const SYNC_SCHEMA = resolve(import.meta.dirname, '../../../../migrations/sync-journal');
 const STREAM = 'project:0192ffff-7f00-7000-8000-0000000013a1';
@@ -1713,6 +1715,201 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
     await settleAll(a, b, stream);
     expect(stream.segments.slice(before).flatMap(decode)).toEqual([]);
     for (const r of [a, b]) expect(contentChecksums(r.db)).toEqual(want);
+  });
+
+  describe('deletes an older CLEO recorded for rows that were only missing (T16784)', () => {
+    const AC = 'tasks_task_acceptance_criteria';
+    const CRITERIA = Array.from({ length: 19 }, (_, i) => `ac-${i + 1}`);
+
+    /** Both devices hold 19 criteria of T1, and the stream has them. */
+    async function withCriteria() {
+      const s = await sharedRows();
+      write(
+        s.a.db,
+        CRITERIA.map(
+          (id, i) =>
+            `INSERT INTO ${AC} (id, task_id, ordinal, text, uid, birth_fp)
+             VALUES ('${id}', 'T1', ${i + 1}, 'criterion ${i + 1}', 'uid-${id}', 'fp-${id}');`,
+        ).join('\n'),
+      );
+      await settleAll(s.a, s.b, s.stream);
+      return s;
+    }
+
+    /** The deletes v2026.12.33 sealed for rows gone from a table: a repair's, or those of a new replica id. */
+    function oldDeletes(r: Replica, table: string, uids: readonly string[], kind = 'repair'): void {
+      dropCaptureTriggers(r.db);
+      for (const uid of uids) r.db.prepare(`DELETE FROM ${table} WHERE uid = ?`).run(uid);
+      installCaptureTriggers(r.db, 'project');
+      const frame = randomUUID();
+      const first = Number(
+        r.db.prepare('SELECT coalesce(max(seq), 0) + 1 AS n FROM _sync_capture').get()?.n,
+      );
+      r.db
+        .prepare('INSERT INTO _sync_frame (frame, kind, actor, first_seq) VALUES (?, ?, NULL, ?)')
+        .run(frame, kind, first);
+      for (const uid of uids) {
+        r.db
+          .prepare(
+            `INSERT INTO _sync_capture (tbl, op, rk, uid, img, at_ms, frame, kind)
+             VALUES (?, 'D', ?, ?, '{}', ?, ?, ?)`,
+          )
+          .run(table, JSON.stringify(['<orphan>', uid]), uid, nextClock(), frame, kind);
+        r.db
+          .prepare(
+            `INSERT INTO _sync_undo (seq, txn_local, kind, tbl, rk, uid, op)
+             SELECT seq, frame, 'repair', tbl, rk, uid, op FROM _sync_capture WHERE seq = last_insert_rowid()`,
+          )
+          .run();
+      }
+      settle(r);
+    }
+
+    const criteria = (r: Replica): number =>
+      Number(r.db.prepare(`SELECT count(*) AS n FROM ${AC} WHERE task_id = 'T1'`).get()?.n);
+    /** Not the task: the criteria are written without its acceptance text, which B rebuilds. */
+    const criteriaSum = (r: Replica): string => contentChecksums(r.db)[AC] ?? '';
+    const deletesIn = (stream: Stream, from: number): string[] =>
+      stream.segments
+        .slice(from)
+        .flatMap(decode)
+        .flatMap((t) => t.ops.filter((o) => o.o === 'D').map((o) => o.u))
+        .sort();
+    const packOld = (r: Replica) =>
+      buildSegment(r.db, {
+        stream: STREAM,
+        replica: replicaOf(r),
+        scope: 'project',
+        project: null,
+        sealer: (_seq, plaintext) => Buffer.from(plaintext),
+        signTxn: (st, txn) => signTxn(KEYS[r.device], st, txn),
+        nowIso: new Date(nextClock()).toISOString(),
+      });
+
+    it('they are named, taken out before the push, and the rows come back; real deletes go out', async () => {
+      const { a, b, stream } = await withCriteria();
+      write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T5'"); // a person's
+      oldDeletes(
+        a,
+        AC,
+        CRITERIA.map((id) => `uid-${id}`),
+      );
+      retitle(a, 'T4', 'edited since');
+      settle(a);
+
+      // Shown without changing anything.
+      const journal = () => a.db.prepare('SELECT txn, idx, body FROM _sync_op').all();
+      const before = journal();
+      const found = unrecordedDeletes(a.db);
+      expect(countDeletes(found)).toEqual([{ table: AC, rows: 19, why: 'missing' }]);
+      expect(journal()).toEqual(before);
+
+      const from = stream.segments.length;
+      const out = await push(a, stream);
+      await pull(b, stream);
+      expect(criteria(b), 'B lost rows that nobody deleted').toBe(19);
+      expect(out.heldDeletes).toEqual([{ table: AC, rows: 19, why: 'missing' }]);
+      expect(unrecordedDeletes(a.db)).toEqual([]);
+      expect(missingRows(a.db, 'project')).toMatchObject([{ table: AC, fetchable: true }]);
+      expect(restoreOf(a, AC)[0]?.uids).toHaveLength(19);
+      expect(repairOf(a).tables[0]).toMatchObject({ cleared: true, ledger: null });
+      await settleAll(a, b, stream);
+      expect(deletesIn(stream, from)).toEqual(['uid-T5']);
+      for (const r of [a, b]) {
+        expect([criteria(r), titleOf(r, 'T4'), titleOf(r, 'T5')]).toEqual([
+          19,
+          'edited since',
+          undefined,
+        ]);
+      }
+      expect(criteriaSum(a)).toBe(criteriaSum(b));
+
+      // One that was meant is deleted again, by a person.
+      write(a.db, `DELETE FROM ${AC} WHERE id = 'ac-19'`);
+      await settleAll(a, b, stream);
+      for (const r of [a, b]) expect(criteria(r)).toBe(18);
+    });
+
+    it('without undo the row comes back from the stream, with its clocks', async () => {
+      const { a, b, stream } = await withCriteria();
+      oldDeletes(a, AC, ['uid-ac-1']);
+      a.db.exec('DELETE FROM _sync_row_undo; DELETE FROM _sync_undo');
+      expect((await push(a, stream)).heldDeletes).toMatchObject([{ rows: 1 }]);
+      expect(restoreOf(a, AC, await mergedState(stream))[0]?.uids).toEqual(['uid-ac-1']);
+      const meta = (r: Replica) => {
+        const { hlc, fhlc } = readRowMetaFull(r.db, AC, 'uid-ac-1') ?? {};
+        return { hlc, fhlc };
+      };
+      expect(meta(a)).toEqual(meta(b));
+      await settleAll(a, b, stream);
+      expect(criteriaSum(a)).toBe(criteriaSum(b));
+    });
+
+    it('after a new replica id, one with an earlier real delete is sent; one without a sign is held', async () => {
+      const { a, b, stream } = await withCriteria();
+      write(a.db, "DELETE FROM tasks_tasks WHERE id = 'T5'");
+      settle(a);
+      // The old reconcile sent the real one again beside the missing one.
+      a.db.exec("UPDATE _sync_row_meta SET deleted = 0 WHERE uid = 'uid-T5'");
+      oldDeletes(a, 'tasks_tasks', ['uid-T5'], 'rebind');
+      oldDeletes(a, AC, ['uid-ac-1'], 'rebind');
+      expect(countDeletes(unrecordedDeletes(a.db))).toEqual([
+        { table: AC, rows: 1, why: 'unknown' },
+      ]);
+      const from = stream.segments.length;
+      await push(a, stream);
+      expect([...new Set(deletesIn(stream, from))]).toEqual(['uid-T5']);
+      await pull(b, stream);
+      expect([criteria(b), titleOf(b, 'T5')]).toEqual([19, undefined]);
+    });
+
+    it('a package that holds them stops the push before it; a new replica id sends the rest', async () => {
+      const { a, b, stream } = await withCriteria();
+      oldDeletes(
+        a,
+        AC,
+        CRITERIA.map((id) => `uid-${id}`),
+      );
+      retitle(a, 'T4', 'waits in the package');
+      settle(a);
+      const seg = packOld(a);
+      retitle(b, 'T1', 'from B');
+      await push(b, stream);
+      const from = stream.segments.length;
+      const refused = await pushStream(a.db, {
+        scope: 'project',
+        stream: STREAM,
+        replica: replicaOf(a),
+        project: null,
+        sealer: (_seq, plaintext) => Buffer.from(plaintext),
+        signTxn: (st, txn) => signTxn(KEYS[a.device], st, txn),
+        upload: () => Promise.reject(new Error('nothing may be sent')),
+        serverOffsetMs: 0,
+        serverLastReplicaSeq: null,
+        now: nextClock,
+        env: {},
+        allowUnreleased: true,
+      });
+      expect(refused).toMatchObject({ refusedKind: 'unrecorded-deletes', pushed: 0 });
+      expect(refused.refused).toContain(`change package ${seg?.replicaSeq} of`);
+      expect(refused.refused).toContain(`${AC} 19`);
+      expect(refused.refused).toContain('cleo project link --rebind');
+      expect(unrecordedDeletes(a.db).every((d) => d.packedIn === seg?.replicaSeq)).toBe(true);
+      // Receiving goes on.
+      await pull(a, stream);
+      expect(titleOf(a, 'T1')).toBe('from B');
+
+      const report = await (WAYS[1] as (typeof WAYS)[number]).change(a, stream);
+      expect(report?.heldDeletes).toEqual([{ table: AC, rows: 19, why: 'missing' }]);
+      expect(criteria(a)).toBe(19);
+      await settleAll(a, b, stream);
+      expect(deletesIn(stream, from)).toEqual([]);
+      for (const r of [a, b]) {
+        expect([criteria(r), titleOf(r, 'T4')]).toEqual([19, 'waits in the package']);
+      }
+      expect(criteriaSum(a)).toBe(criteriaSum(b));
+      expect(repairOf(a).tables.every((t) => t.cleared)).toBe(true);
+    });
   });
 
   it('a lost row with a secret comes back only with its secret (T16720)', async () => {
