@@ -348,6 +348,25 @@ describe('T363 cleo backup inspect', () => {
       expect(process.exitCode).toBe(0);
     });
 
+    it('writes nothing to disk while it reads an encrypted bundle (T16795)', async () => {
+      const { encryptBundle } = await import('@cleocode/core/internal');
+      const bundlePath = path.join(tmpDir, 'test.enc.cleobundle.tar.gz');
+      fs.writeFileSync(bundlePath, encryptBundle(buildTarGz(buildManifest()), 'pw'));
+      process.env['CLEO_BACKUP_PASSPHRASE'] = 'pw';
+      const before = fs.readdirSync(tmpDir);
+      // A temp folder that is not there: whoever writes into it fails.
+      for (const name of ['TMPDIR', 'TEMP', 'TMP'])
+        vi.stubEnv(name, path.join(tmpDir, 'no-temp-folder'));
+      try {
+        await runInspect(bundlePath);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(stdoutParts.join('\n')).toContain('tasks.db');
+      expect(process.exitCode).toBe(0);
+      expect(fs.readdirSync(tmpDir)).toEqual(before);
+    });
+
     it('sets exitCode=70 and prints error when passphrase is wrong', async () => {
       const { encryptBundle } = await import('@cleocode/core/internal');
       const manifest = buildManifest();
