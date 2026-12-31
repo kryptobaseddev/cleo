@@ -473,6 +473,8 @@ class FakeNexus {
   /** `${streamId}|${ref}` -> the recorded blob (E32), first writer wins (T13721). */
   attachments = new Map<string, { blobSha256: string; sizeBytes: number }>();
   leases = new Map<string, FakeLease>();
+  /** replicaId -> its retirement (E31). */
+  retirements = new Map<string, { successor: string; lastReplicaSeq: number | null }>();
   activity: FakeActivity[] = [];
   /** Every mutating API request (method and path), in order. */
   writes: string[] = [];
@@ -1260,6 +1262,10 @@ class FakeNexus {
         throw new ApiFail(403, 'E_FORBIDDEN', { reason: 'bad-segment-signature' });
       }
       const replicaId = req.replicaId;
+      const retired = this.retirements.get(replicaId);
+      if (retired && req.replicaSeq > (retired.lastReplicaSeq ?? -1)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'replica-retired', ...retired });
+      }
       const dup = s.segments.find(
         (x) => x.replicaId === replicaId && x.segmentHash === body['segmentHash'],
       );
@@ -1464,6 +1470,34 @@ class FakeNexus {
         sha256: cp.blobSha256,
         sizeBytes: cp.sizeBytes,
         expiresInSeconds: 300,
+      });
+    }
+    m = route.match(/^POST \/replicas\/([^/]+)\/retirements$/);
+    if (m) {
+      // As cleo-nexus T123: never below what it holds, one per replica.
+      const replicaId = m[1] ?? '';
+      const lastReplicaSeq = body['lastReplicaSeq'] as number | null;
+      const successor = body['successor'] as string;
+      const stored = this.retirements.get(replicaId);
+      if (stored && (stored.successor !== successor || stored.lastReplicaSeq !== lastReplicaSeq)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'retired', ...stored });
+      }
+      const head = s.segments.filter((x) => x.replicaId === replicaId).at(-1)?.replicaSeq;
+      if (head !== undefined && (lastReplicaSeq === null || lastReplicaSeq < head)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'retire-below-head', head });
+      }
+      this.retirements.set(replicaId, { successor, lastReplicaSeq });
+      return this.ok({
+        retirement: {
+          streamId,
+          replicaId,
+          successor,
+          lastReplicaSeq,
+          signerDeviceId: dev.deviceId,
+          txnId: body['txnId'],
+          signature: body['signature'],
+          retiredAt: NOW,
+        },
       });
     }
     if (route === 'POST /leases') {
@@ -7485,6 +7519,12 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const sent = s.segments.slice(before);
       expect(sent.map((x) => x.replicaId)).not.toContain(old);
       expect(sent.flatMap((x) => Object.keys(x.deltas))).not.toContain('tasks_saved_records');
+      // T16747: the old id ends at the last package the server took, so nobody delivers the held one.
+      const last = s.segments.filter((x) => x.replicaId === old).at(-1)?.replicaSeq ?? -1;
+      expect(fake.retirements.get(old)).toEqual({ successor: a.replicaId, lastReplicaSeq: last });
+      await expect(on(a, () => tail({ ...a, replicaId: old }, last + 1))).rejects.toMatchObject({
+        code: 'E_CONFLICT',
+      });
 
       await sync(b);
       expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T20'")).toEqual([
@@ -7495,6 +7535,125 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await sync(a);
       expect(sql(a, "SELECT title FROM tasks_tasks WHERE id = 'T23'")).toHaveLength(1);
       expect(sql(b, 'SELECT id FROM _sync_conflict')).toEqual([]);
+    }, 120_000);
+
+    /** Two journalling computers, and a backup of A's file that can be put back over it. */
+    async function withBackup(beforeBackup = '') {
+      const { a, aDb, b, bDb } = await journalDevices(true);
+      if (!b || !bDb) throw new Error('no B');
+      const write = (m: Machine, statement: string) =>
+        on(m, async () => (await storeOf(m === a ? aDb : bDb)).exec(statement));
+      if (beforeBackup) await write(a, beforeBackup);
+      const old = a.replicaId;
+      const backup = path.join(base, 'backup.db');
+      await on(a, async () => {
+        (await storeOf(aDb)).exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      });
+      fs.copyFileSync(aDb, backup);
+      const putBack = async () => {
+        _resetDualScopeDbCache();
+        for (const s of ['', '-wal', '-shm']) fs.rmSync(`${aDb}${s}`, { force: true });
+        fs.copyFileSync(backup, aDb);
+        a.replicaId = await on(
+          a,
+          async () =>
+            ensureProjectReplica(await storeOf(aDb), { dbPath: aDb, mode: 'live' }).replicaId,
+        );
+        expect(a.replicaId).not.toBe(old);
+      };
+      return { a, b, old, write, putBack };
+    }
+
+    it.each([
+      ['the same backup, twice', false],
+      ['a backup from before link --rebind', true],
+    ])(
+      'T16781: %s: the store syncs both ways again',
+      async (_what, rebindFirst) => {
+        const { a, b, old, write, putBack } = await withBackup();
+        // Sent after the backup, so the file that is put back is behind its own id.
+        await write(a, insertTask('TA0', 'from A 0'));
+        await sync(a);
+        const goesOn = async (n: number) => {
+          await write(a, insertTask(`TA${n}`, `from A ${n}`));
+          await write(b, insertTask(`TB${n}`, `from B ${n}`));
+          for (const m of [a, b, a, b]) await sync(m);
+          for (const m of [a, b]) {
+            expect(
+              sql(m, `SELECT id FROM tasks_tasks WHERE id IN ('TA${n}', 'TB${n}') ORDER BY id`),
+            ).toEqual([{ id: `TA${n}` }, { id: `TB${n}` }]);
+          }
+        };
+
+        if (rebindFirst) {
+          const attached = await on(a, () =>
+            attachProjectReplica({
+              apiUrl: API,
+              bearer: a.token,
+              deviceId: a.deviceId,
+              projectId: REMOTE_PROJECT,
+              projectRoot: a.root,
+              cliVersion: '2026.12.35',
+              rebind: true,
+              fetch: fake.fetch,
+            }),
+          );
+          a.replicaId = attached.replica.replicaId;
+          link(a);
+        } else await putBack();
+        await goesOn(1);
+        const first = a.replicaId;
+        expect(fake.retirements.get(old)?.successor).toBe(first);
+
+        await putBack();
+        expect(a.replicaId).not.toBe(first);
+        await goesOn(2);
+        // The first retirement stands, and no store was told of another one.
+        expect(fake.retirements.get(old)?.successor).toBe(first);
+        for (const m of [a, b]) {
+          expect(
+            sql(m, `SELECT successor FROM _sync_retired WHERE replica_id = '${old}'`),
+            m.name,
+          ).toEqual([{ successor: first }]);
+          expect(sql(m, 'SELECT id FROM _sync_conflict'), m.name).toEqual([]);
+        }
+        // What A sent before the backup was put back is there, too.
+        expect(
+          sql(a, "SELECT id FROM tasks_tasks WHERE id IN ('TA0', 'TA1') ORDER BY id"),
+        ).toHaveLength(2);
+      },
+      120_000,
+    );
+
+    it.each([
+      'uid-A100',
+      'uid-Z100',
+    ])('T16721: an older backup whose unsent task has the number of a row on the stream (%s): none is left out', async (own) => {
+      const hundred = (uid: string, title: string) =>
+        insertTask('T100', title)
+          .replace("'uid-T100'", `'${uid}'`)
+          .replace("'fp-T100'", `'${uid}-fp'`);
+      const { a, b, write, putBack } = await withBackup(hundred(own, 'on A'));
+      await write(b, hundred('uid-M100', 'on B'));
+      const settle = async () => {
+        for (const m of [a, b, a, b, a, b]) await sync(m);
+      };
+      await settle();
+      const both = (m: Machine) =>
+        sql<{ uid: string; id: string; title: string }>(
+          m,
+          "SELECT uid, id, title FROM tasks_tasks WHERE uid LIKE 'uid-_100' ORDER BY uid",
+        );
+      const shared = both(b);
+      expect(shared.map((r) => r.title).sort()).toEqual(['on A', 'on B']);
+      expect(new Set(shared.map((r) => r.id)).size).toBe(2);
+
+      await putBack();
+      expect(both(a)).toEqual([{ uid: own, id: 'T100', title: 'on A' }]);
+      await settle();
+      expect(both(b)).toEqual(shared);
+      expect(both(a)).toEqual(shared);
+      expect(sql(a, "SELECT seq FROM _sync_inbox WHERE status = 'pending'")).toEqual([]);
     }, 120_000);
 
     /** SQL that change capture does not see: a write outside the journal. */
