@@ -1514,8 +1514,6 @@ interface OwnerDocument {
   readonly blobs: BlobListEntry[];
   /** Its newest manifest entry, when no row or version records that text (`docs sync`). */
   synced?: BlobListEntry;
-  /** Only the file entry is left: `docs remove` took the document from this owner. */
-  readonly removed: boolean;
 }
 
 /** Whether the project has a doc registry to read; asking must not create one. */
@@ -1537,16 +1535,15 @@ async function listOwnerDocuments(
   blobs: readonly BlobListEntry[],
   root: string,
 ): Promise<OwnerDocument[]> {
-  const fileEntry = (blob: BlobListEntry, removed: boolean): OwnerDocument => ({
+  const fileEntry = (blob: BlobListEntry): OwnerDocument => ({
     name: blob.name,
     slug: null,
     fileNames: new Set([blob.name]),
     storeNames: new Set(),
     blobs: [blob],
     synced: blob,
-    removed,
   });
-  if (!(await hasDocRegistry(root))) return blobs.map((blob) => fileEntry(blob, false));
+  if (!(await hasDocRegistry(root))) return blobs.map(fileEntry);
 
   const store = createAttachmentStore();
   const owned = await store.listAllInProject(root, { ownerId });
@@ -1600,7 +1597,6 @@ async function listOwnerDocuments(
         fileNames: new Set(),
         storeNames: new Set(),
         blobs: [],
-        removed: false,
       };
       documents.push(document);
       if (live !== null) bySlug.set(live, document);
@@ -1612,7 +1608,6 @@ async function listOwnerDocuments(
     bySha.set(sha256, document);
   }
 
-  const { isTombstoned } = await import('../store/blob-keep.js');
   const { listDocSlugs, resolveDocRef } = await import('./slug-rename.js');
   /** Whether an entry with one of the document's texts has a name the store gave the document. */
   const isNamed = async (
@@ -1634,12 +1629,7 @@ async function listOwnerDocuments(
     );
     let document = bySlug.get(blob.name);
     for (const holder of holders) if (!document && (await isNamed(holder, blob))) document = holder;
-    // The last removal of a text leaves a tombstone; that another owner has it says nothing here.
-    const removed =
-      holders.length === 0 &&
-      isTombstoned(resolveCleoDir(root), blob.sha256) &&
-      (await store.getMetadata(blob.sha256, root)) === null;
-    if (!document && !removed) {
+    if (!document) {
       // `docs sync` stores a new version under the file name, without a row.
       const sameFile = documentsNamed(documents, blob.name).filter((d) => d.row !== undefined);
       if (sameFile.length === 1) document = sameFile[0];
@@ -1647,7 +1637,7 @@ async function listOwnerDocuments(
     for (const holder of holders)
       if (!document && (await isCurrent(holder, blob.sha256))) document = holder;
     if (!document) {
-      documents.push(fileEntry(blob, removed));
+      documents.push(fileEntry(blob));
       continue;
     }
     document.blobs.push(blob);
@@ -1689,28 +1679,23 @@ function refuseAmbiguous(
   documents: readonly OwnerDocument[],
 ): never {
   const names = documents.map(({ name }) => name).sort();
-  const removed = documents
-    .filter((d) => d.removed)
-    .map(({ name }) => name)
-    .sort();
-  const commands = names
-    .filter((name) => !removed.includes(name))
-    .map((name) => ({ action: `Publish ${name}`, command: publishCommandFor(opts, name) }));
+  const commands = names.map((name) => ({
+    action: `Publish ${name}`,
+    command: publishCommandFor(opts, name),
+  }));
   // @sync-invariant none:input-shape the caller must name one of several documents; refused before anything is written
   throw new CleoError(
     ExitCode.VALIDATION_ERROR,
-    `publishDocs: owner "${opts.ownerId}" has ${names.length} documents, name the one to publish: ${names.join(', ')}` +
-      (removed.length ? ` (removed, but their file is still stored: ${removed.join(', ')})` : ''),
+    `publishDocs: owner "${opts.ownerId}" has ${names.length} documents, name the one to publish: ${names.join(', ')}`,
     {
       codeName: 'E_DOC_AMBIGUOUS',
-      fix: `Name one of them, for example: ${commands[0]?.command ?? publishCommandFor(opts, names[0] ?? '')}`,
-      ...(commands.length ? { alternatives: commands } : {}),
+      fix: `Name one of them, for example: ${publishCommandFor(opts, names[0] ?? '')}`,
+      alternatives: commands,
       details: {
         field: 'attachmentId',
         expected: 'the name of one document of the owner',
         ownerId: opts.ownerId,
         documents: names,
-        ...(removed.length ? { removed } : {}),
       },
     },
   );
@@ -1827,17 +1812,6 @@ export async function publishDocs(opts: {
     }
     if (matches.length > 1) refuseAmbiguous(opts, matches);
     const document = matches[0];
-    if (document?.removed && !reference) {
-      // @sync-invariant none:input-shape a removed document is published only when the caller names it; refused before anything is written
-      throw new CleoError(
-        ExitCode.NOT_FOUND,
-        `publishDocs: owner "${opts.ownerId}" has no document left; "${document.name}" was removed, but its file is still stored`,
-        {
-          fix: `To publish the removed text anyway, name it: ${publishCommandFor(opts, document.name)}`,
-          details: { field: 'attachmentId', documents: [document.name], removed: [document.name] },
-        },
-      );
-    }
 
     // The registry says what the current version is (T14288: a slug resolves to
     // the doc's head). Text it never recorded comes from the manifest, when it

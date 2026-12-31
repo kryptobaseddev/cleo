@@ -544,12 +544,11 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
     it('T16569: every name a refusal prints is accepted', { timeout: 240_000 }, async () => {
       const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n', { slug: 'gone-notes' });
       docs('remove', gone.attachmentId, '--from', 'T99999');
+      await leaveFile('gone-notes.md', '# Gone\n');
       await addDocFile(projectRoot, 'T99999', '# G\n', { slug: 'g-guide' });
-      // The removed text now stands under the file name of the other doc.
-      await leaveFile('g-guide.md', '# Gone\n');
       const texts = new Map([
         ['g-guide', '# G\n'],
-        ['g-guide.md', '# Gone\n'],
+        ['gone-notes.md', '# Gone\n'],
       ]);
       for (const dir of ['a', 'b']) {
         await mkdir(join(projectRoot, dir));
@@ -594,7 +593,7 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       }
     });
 
-    it('T16569: a removed doc whose file is still stored is refused by name, never chosen', {
+    it('T16569: a file entry that an older docs remove left is a doc like any other', {
       timeout: 180_000,
     }, async () => {
       const gone = await addDocFile(projectRoot, 'T99999', '# Gone\n\nOne.\n', {
@@ -602,15 +601,14 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       });
       docs('remove', gone.attachmentId, '--from', 'T99999');
       await leaveFile('gone-notes.md', '# Gone\n\nOne.\n');
-      expect(refusal(publishTo('docs/out.md'))).toMatchObject({
-        codeName: 'E_NOT_FOUND',
-        details: { removed: ['gone-notes.md'] },
-      });
+      const only = publishTo('left.md');
+      expect(only.status, only.stdout + only.stderr).toBe(0);
+      expect(await published('left.md')).toBe('# Gone\n\nOne.\n');
 
       await addDocFile(projectRoot, 'T99999', '# Kept\n\nWords.\n', { slug: 'kept-guide' });
       expect(refusal(publishTo('docs/out.md'))).toMatchObject({
         codeName: 'E_DOC_AMBIGUOUS',
-        details: { documents: ['gone-notes.md', 'kept-guide'], removed: ['gone-notes.md'] },
+        details: { documents: ['gone-notes.md', 'kept-guide'] },
       });
       expect(existsSync(join(projectRoot, 'docs'))).toBe(false);
       expect(publishTo('docs/kept.md', 'kept-guide').status).toBe(0);
