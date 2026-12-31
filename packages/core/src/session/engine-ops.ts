@@ -1207,6 +1207,7 @@ export async function sessionEnd(
   params?: SessionEndOptions,
 ): Promise<EngineResult<SessionEndResult>> {
   let target: Session;
+  let elsewhere = false;
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -1226,7 +1227,7 @@ export async function sessionEnd(
           { fix: "Use 'cleo session list --all' to see available sessions." },
         );
       }
-      await checkSessionSelection(activeSession, projectRoot, 'end');
+      elsewhere = await checkSessionSelection(activeSession, projectRoot, 'end', true);
     } else {
       // T12500 — the caller's BOUND session only. The newest active row is
       // another agent's session whenever this terminal never bound one.
@@ -1287,7 +1288,7 @@ export async function sessionEnd(
       engineError('E_NOT_INITIALIZED', 'Task database not initialized', { fix: 'cleo doctor' })
     );
   }
-  return endResolvedSession(projectRoot, target, notes, params);
+  return endResolvedSession(projectRoot, target, notes, params, elsewhere);
 }
 
 /** Mailboxes ended sessions left held (T16186): `tasks_schema_meta` key of an {@link OpenMailbox} list. */
@@ -1318,6 +1319,10 @@ function endFailureCause(err: unknown): string {
  * content already saved: until the commit the session is honestly active, and
  * rerunning `cleo session end` skips what is already proven done.
  *
+ * A session recorded in another place (T16749, `elsewhere`) may still work, so
+ * nothing of it is touched before the commit judges it again: its mailbox and
+ * the seat stay as they are, and nothing is saved that its own end would read.
+ *
  * @returns `ended: true` only after the committed state was read back; any
  *   failed step is an error whose details name it.
  */
@@ -1326,6 +1331,7 @@ async function endResolvedSession(
   session: Session,
   notes: string | undefined,
   params: SessionEndOptions | undefined,
+  elsewhere: boolean,
 ): Promise<EngineResult<SessionEndResult>> {
   const sessionId = session.id;
   const savedKey = savedSessionEndKey(sessionId);
@@ -1369,6 +1375,7 @@ async function endResolvedSession(
       }
     }
     const save = async (next: SavedSessionEnd): Promise<void> => {
+      if (elsewhere) return;
       await accessor.setMetaValue(savedKey, next);
     };
     const mailboxes = interrupted?.mailboxes;
@@ -1379,7 +1386,7 @@ async function endResolvedSession(
       ...(seatEpoch !== null && { seatEpoch }),
     });
     await save({ inputs, savedAt, ...releases() });
-    saved = true;
+    saved = !elsewhere;
     step = 'prepare';
     debrief = await computeDebrief(projectRoot, {
       sessionId,
@@ -1407,12 +1414,18 @@ async function endResolvedSession(
       warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
     }
 
-    const { contestedAgentName, readSessionSeat, releaseSessionMailbox, releaseSessionSeat } =
-      await import('../sessions/session-end-release.js');
+    const {
+      contestedAgentName,
+      leaveSessionMailbox,
+      readSessionSeat,
+      releaseSessionMailbox,
+      releaseSessionSeat,
+    } = await import('../sessions/session-end-release.js');
     // The seat goes by the agent name alone, which a helper may have inherited (T16349).
-    const seatAgent = (await contestedAgentName(projectRoot, session))
-      ? null
-      : (session.agentHandle ?? session.agentIdentifier);
+    const seatAgent =
+      elsewhere || (await contestedAgentName(projectRoot, session))
+        ? null
+        : (session.agentHandle ?? session.agentIdentifier);
     step = 'seat.release';
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 
@@ -1421,7 +1434,10 @@ async function endResolvedSession(
     const complete: SavedSessionEnd = { ...content, ...releases() };
     await save(complete);
     step = 'save.verify';
-    if (readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)) {
+    if (
+      !elsewhere &&
+      readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)
+    ) {
       // @sync-invariant none:local-only the saved copy is a machine-local meta row
       throw new CleoError(ExitCode.GENERAL_ERROR, 'the saved handoff did not read back the same', {
         fix: `cleo session end --session ${sessionId}`,
@@ -1429,18 +1445,21 @@ async function endResolvedSession(
     }
 
     step = 'mail.release';
-    mailbox = await releaseSessionMailbox(projectRoot, session, {
-      pending: mailboxes,
-      save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
-      saveOpen: (open) =>
-        accessor.transaction(async (tx) => {
-          const earlier = (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
-          await tx.setMetaValue(OPEN_MAILBOXES_KEY, [
-            ...earlier.filter((entry) => entry.sessionId !== sessionId),
-            ...open,
-          ]);
-        }),
-    });
+    mailbox = elsewhere
+      ? await leaveSessionMailbox(projectRoot, session, mailboxes)
+      : await releaseSessionMailbox(projectRoot, session, {
+          pending: mailboxes,
+          save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+          saveOpen: (open) =>
+            accessor.transaction(async (tx) => {
+              const earlier =
+                (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
+              await tx.setMetaValue(OPEN_MAILBOXES_KEY, [
+                ...earlier.filter((entry) => entry.sessionId !== sessionId),
+                ...open,
+              ]);
+            }),
+        });
     if (mailbox.state === 'unresolved') {
       const lookup = mailbox.receiptId
         ? 'it looks the receipt up again by itself'
@@ -1466,6 +1485,7 @@ async function endResolvedSession(
         {
           endedAt,
           savedKey,
+          elsewhere,
           serialize: (claimedTaskIds) => {
             if (claimedTaskIds.length > 0) debrief.handoff.claimedTaskIdsAtEnd = claimedTaskIds;
             return {
