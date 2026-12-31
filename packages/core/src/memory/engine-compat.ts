@@ -638,6 +638,8 @@ async function supersedeOutcome(
  * that is not accepted: that replacement is held (`heldSupersedeId`) until the
  * same decision is stored again as accepted (T15658).
  *
+ * An unknown or malformed `taskId` is refused before anything is stored (T16190).
+ *
  * @example
  * ```typescript
  * const result = await memoryDecisionStore({ title: 'Use SQLite', rationale: 'Embedded, fast' }, '/project');

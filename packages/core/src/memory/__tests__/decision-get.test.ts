@@ -311,6 +311,37 @@ describe('a repeated decision and the task it names (T16184)', () => {
     expect((await getLinkedDecisions(env.tempDir, 'T002')).map((d) => d.id)).toEqual([id]);
   });
 
+  it('refuses an unknown task and leaves the stored decision as it was (T16190)', async () => {
+    callAs(SESSION, 'worker');
+    const id = await store({ taskId: 'T001' });
+    const brain = await getBrainAccessor(env.tempDir);
+    const before = await brain.getDecision(id);
+    const refused = await memoryDecisionStore(
+      {
+        decision: 'Use SQLite',
+        rationale: 'Rewritten',
+        taskId: 'T999',
+        confirmationState: 'accepted',
+      },
+      env.tempDir,
+    );
+    expect(refused).toMatchObject({
+      success: false,
+      error: { code: 'E_NOT_FOUND', exitCode: 4, details: { id: 'T999', stored: false } },
+    });
+    expect(await brain.findDecisions({})).toEqual([before]);
+  });
+
+  it.each([
+    'done',
+    'cancelled',
+    'archived',
+  ] as const)('takes a task that is %s (T16190)', async (status) => {
+    callAs(SESSION, 'worker');
+    await seedTasks(env.accessor, [{ id: 'T003', title: 'Closed', status }]);
+    expect(await read(await store({ taskId: 'T003' }))).toMatchObject({ linkedTask: 'T003' });
+  });
+
   it('adds no second link for a task it already has', async () => {
     callAs(SESSION, 'worker');
     const id = await store({ taskId: 'T001' });

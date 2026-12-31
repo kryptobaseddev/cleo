@@ -569,19 +569,32 @@ describe('origin of a CLI memory write (T16078)', () => {
     });
   });
 
-  it('refuses a decision linked to an unknown task by CLI and gateway, and stores nothing (T16190)', async () => {
-    vi.spyOn(exits, 'settleThenExit').mockRejectedValue(new Error('exit after refusal'));
+  it('refuses a decision for an unknown task by CLI and gateway, and stores nothing (T16190)', async () => {
+    const exit = vi
+      .spyOn(exits, 'settleThenExit')
+      .mockRejectedValue(new Error('exit after refusal'));
     const decision = 'Keep one store';
     const rationale = 'One file to back up';
     const named = ['--decision', decision, '--rationale', rationale, '--linked-task', 'T999'];
     await scoped(async () => {
       expect(await run(['decision-store', ...named])).toMatchObject({
         success: false,
-        error: { codeName: 'E_NOT_FOUND' },
+        error: {
+          codeName: 'E_NOT_FOUND',
+          message: expect.stringContaining('T999'),
+          fix: expect.stringContaining('store the entry without it'),
+        },
       });
-      expect(
-        await new MemoryHandler().mutate('decision.store', { decision, rationale, taskId: 'T999' }),
-      ).toMatchObject({ success: false, error: { code: 'E_NOT_FOUND' } });
+      expect(exit).toHaveBeenCalledWith(4);
+      for (const [taskId, code] of [
+        ['T999', 'E_NOT_FOUND'],
+        ['t1', 'E_VALIDATION'],
+        ['', 'E_VALIDATION'],
+      ]) {
+        expect(
+          await new MemoryHandler().mutate('decision.store', { decision, rationale, taskId }),
+        ).toMatchObject({ success: false, error: { code } });
+      }
       expect(db.prepare('SELECT id FROM main.brain_decisions').all()).toEqual([]);
     });
   });
