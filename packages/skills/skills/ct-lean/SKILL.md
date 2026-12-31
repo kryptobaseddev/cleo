@@ -50,7 +50,8 @@ Agent-tool ones through the SubagentStart hook (`cleo hook subagent-start`, inst
 heavy-command hook; scope it with `CLEO_LEAN_SUBAGENT_MATCHER`, a regex over the agent type).
 Both also carry the scratch rule at every level: heavy copies on the server, one store copy at a
 time, evidence on the task (`cleo docs add <taskId>`, or the folder `cleo save --evidence <taskId>`
-prints for what is no text), and your own scratch folder cleaned up at the end.
+prints for what is no text). `cleo docs add` is synced, so a private text goes into the folder; no secrets, no
+customer data, no store copies and no build output in either. Your own scratch folder is cleaned up at the end.
 
 ## Before you write
 
