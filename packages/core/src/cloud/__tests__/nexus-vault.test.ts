@@ -8070,12 +8070,30 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           order.push('released');
           holder.close();
         },
+        // The placed store has a new id; `cleo cloud pull` attaches it, which is done by hand here.
+        relink: async () => {
+          order.push('attached');
+          b.replicaId =
+            sql<{ replica_id: string }>(
+              b,
+              'SELECT replica_id FROM _sync_replica WHERE retired_at IS NULL',
+            )[0]?.replica_id ?? '';
+          fake.replicas.get(REMOTE_PROJECT)?.set(b.replicaId, DEVICE_B);
+          link(b);
+          return [];
+        },
       });
-      expect(order).toEqual(['released', 'said']);
+      expect(order).toEqual(['released', 'said', 'attached']);
       expect(pulled.status).toBe('restored');
       expect(pulled.safetyBackup).not.toBeNull();
       expect(fs.existsSync(`${bDb}.restoring`)).toBe(false);
       expect(fs.readFileSync(file, 'utf8')).toBe('# one\n');
+      expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
+
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T44', 'after the way back')));
+      const pushed = await push();
+      expect(pushed.status).toBe('pushed');
+      expect(pushed.forked).toBe(false);
       expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
     }, 120_000);
 
