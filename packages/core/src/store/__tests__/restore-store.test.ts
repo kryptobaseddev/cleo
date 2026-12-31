@@ -34,6 +34,7 @@ import { listSystemBackups, restoreBackup } from '../../system/backup.js';
 import * as lock from '../lock.js';
 import * as openDb from '../open-cleo-db.js';
 import * as repairFiles from '../repair-store-files.js';
+import * as restoreMarker from '../restore-marker.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
@@ -813,6 +814,49 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(liveBytes()).toEqual(before);
       const kept = readdirSync(backups).find((f) => f.startsWith('cleo.db.pre-restore-'));
       expect(keptBytes(kept?.slice('cleo.db.'.length))).toEqual(before);
+    });
+
+    it('a swap that fails puts the live WAL back and names the kept files', async () => {
+      writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+      writeFileSync(`${live}-wal`, 'commits');
+      const before = liveBytes();
+      const refused = restoreStoreSnapshot({
+        projectRoot: env.tempDir,
+        cwd: env.tempDir,
+        snapshot: snap,
+        beforeSwap: () => {
+          expect(existsSync(`${live}-wal`)).toBe(false);
+          throw new Error('rename refused');
+        },
+      });
+      await expect(refused).rejects.toThrow(
+        /rename refused; nothing was replaced, and the store as it was is kept as backup pre-restore-.*cleo\.db-wal\.pre-restore-/,
+      );
+      expect(liveBytes()).toEqual(before);
+      expect(staged()).toEqual([]);
+    });
+
+    it('a failure after the swap says that the store was replaced and where it is kept', async () => {
+      const write = restoreMarker.writeStoreRestoreIntentMarker;
+      vi.spyOn(restoreMarker, 'writeStoreRestoreIntentMarker').mockImplementation((marker) => {
+        if (marker.state === 'committed') throw diskError('ENOSPC', live);
+        write(marker);
+      });
+      await expect(restore({ snapshot: snap })).rejects.toThrow(
+        /ENOSPC.*cleo\.db was already replaced from .*, and the store as it was is kept as backup pre-restore-/,
+      );
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it('an emptied store beside its WAL is called damaged, and no undo is offered', async () => {
+      writeFileSync(live, '');
+      writeFileSync(`${live}-wal`, Buffer.alloc(4096, 1));
+      const before = liveBytes();
+      const result = await restore({ snapshot: snap });
+      expect(result).toMatchObject({ restored: true, undo: null });
+      expect(result.undoNote).toBeUndefined();
+      expect(result.damaged?.next).not.toContain('nothing was replaced');
+      expect(keptBytes(result.kept?.backupId)).toEqual(before);
     });
 
     it('a store that changed after the keep is not replaced', async () => {

@@ -17,5 +17,9 @@ whole store was refused as "another process has it open".
   opening folds the WAL in. The raw copies of a damaged database stay beside the
   `pre-restore-*` backup, also when SQLite could still copy it, and the answer
   names them in `damaged`. If a copy fails, nothing is replaced.
+- A docs database whose WAL holds commits that SQLite drops without an error (an
+  emptied file, a broken WAL header or checksum) counts as damaged too.
+- A live docs byte file that cannot be read stops the restore. It used to be
+  replaced without a copy.
 - When the restore fails after SQLite opened the live files, all raw copies stay,
   and the error names them.

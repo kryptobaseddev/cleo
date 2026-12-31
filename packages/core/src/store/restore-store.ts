@@ -25,8 +25,10 @@
  *    in then, in the private copy). A copy that fails replaces nothing.
  * 5. Check once more that nobody opened the store and that no byte changed
  *    since the keep, and probe SQLite's locks on the live store if its copy
- *    can be probed; a refusal here names the kept files. Then remove the live `-wal`/`-shm`/`-journal` (they belong to the replaced
- *    file), rename the verified copy over `cleo.db`, and check the result.
+ *    can be probed; a refusal here names the kept files. Then move the live
+ *    `-wal`/`-shm`/`-journal` aside (they belong to the replaced file; they
+ *    go back if the swap fails), rename the verified copy over `cleo.db`, and
+ *    check the result. A later failure says that the store was replaced.
  * 6. For a backup id that captured the docs byte surfaces (T13708): before
  *    step 4's lock, refuse while a docs database is open elsewhere (asked as
  *    in steps 3 and 5) and keep the live docs bytes under the same
@@ -61,7 +63,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -96,6 +97,7 @@ import {
   captureStoreRestoreIntent,
   copyingInto,
   copyRepairOriginals,
+  copyRepairWalView,
   openCleoDbSnapshot,
   prepareStoreRestoreIntent,
   repairFileHash,
@@ -174,6 +176,8 @@ const NOT_DAMAGE = new Set([5, 6, 7, 8, 10, 13, 14]);
 /** Whether a failed verification found the bytes damaged, not a disk, memory or lock in the way. */
 function foundDamage(err: unknown): boolean {
   if (err instanceof CleoError) {
+    // An emptied store beside its WAL is refused before SQLite opens it (T15933).
+    if (err.codeName === 'E_DB_CORRUPT') return true;
     if (err.cause !== undefined) return foundDamage(err.cause);
     return /^E_RESTORE_SNAPSHOT_(?:CORRUPT|SHAPE):/.test(err.message);
   }
@@ -567,8 +571,8 @@ function stageSource(source: string, to: string): void {
   throw restoreError(
     ExitCode.FILE_ERROR,
     'E_RESTORE_SNAPSHOT_INCOMPLETE',
-    `the commits in ${commits.map((s) => keptSidecar(source, s)).join(', ')} could not be folded into a copy of ${source}, so nothing was replaced: ${failure ?? `${basename(String(pending))} still has content`}`,
-    `check the free disk space of ${dirname(to)} and run the restore again; if the kept store itself is damaged, choose another backup with \`cleo backup list\``,
+    `the commits in ${commits.map((s) => keptSidecar(source, s)).join(', ')} could not be folded into a copy of ${source}: ${failure ?? `${basename(String(pending))} still has content`}`,
+    `Nothing was replaced. Check the free disk space of ${dirname(to)} and run the restore again; if the kept store itself is damaged, choose another backup with \`cleo backup list\``,
     cause,
   );
 }
@@ -808,8 +812,8 @@ async function keepLiveDocs(
       restoreError(
         ExitCode.FILE_ERROR,
         'E_RESTORE_KEEP_FAILED',
-        `the live docs databases could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
-        `make room for a copy of them in ${sqliteDir} and stop what may write to them, then run the restore again`,
+        `the live docs could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
+        `make sure that they can be read and that ${sqliteDir} has room for a copy, stop what may write to them, then run the restore again`,
         err,
       ),
       raw,
@@ -821,6 +825,34 @@ async function keepLiveDocs(
 function namingRaw(err: unknown, raw: readonly string[]): unknown {
   if (err instanceof Error && raw.length > 0)
     err.message += `; the docs databases as they were are kept in ${raw.join(', ')}`;
+  return err;
+}
+
+/** How far a restore came, for the error when it fails. */
+interface RestoreProgress {
+  kept: StoreRestoreKept | null;
+  /** The live store file is the restored one. */
+  replaced: boolean;
+  /** It is, and the docs bytes of the backup are not placed yet. */
+  docsMissing: boolean;
+}
+
+/** The same error, saying what was replaced and where the store as it was is kept. */
+function namingReplaced(
+  err: unknown,
+  target: string,
+  source: string,
+  { kept, replaced, docsMissing }: RestoreProgress,
+): unknown {
+  if (!(err instanceof Error)) return err;
+  const where =
+    kept === null || err.message.includes(`is kept as backup ${kept.backupId}`)
+      ? ''
+      : `, and the store as it was is kept as backup ${kept.backupId} (${[kept.path, ...kept.sidecars].join(', ')})`;
+  if (replaced)
+    err.message += `; ${target} was already replaced from ${source}${docsMissing ? ', the docs bytes of the backup were not placed' : ''}${where}`;
+  else if (where !== '' || !(err instanceof CleoError))
+    err.message += `; nothing was replaced${where}`;
   return err;
 }
 
@@ -839,13 +871,33 @@ function dropSoundRaw(docs: KeptDocs | null, placed: StoreRestoreDocsBytes | nul
   return [];
 }
 
+/**
+ * Whether SQLite reads less from a private copy than its WAL holds. It skips a WAL
+ * whose header or checksums are broken, and deletes one beside an emptied file, all
+ * without an error: only the raw copy then still has those commits.
+ */
+function losesWalCommits(copy: string): boolean {
+  const walBytes = statSync(`${copy}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+  if (walBytes === 0) return false;
+  const view = `${copy}.wal-view`;
+  const commits = copyingInto([copy, `${copy}-wal`], () => copyRepairWalView(copy, view));
+  // None found in more than a header: that header may be the damaged part.
+  if (commits === 0) return walBytes > 32;
+  const { db, close } = openCleoDbSnapshot(view, { readOnly: false, applyPragmas: false });
+  try {
+    return Number(db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()?.['log']) < commits;
+  } finally {
+    close();
+  }
+}
+
 /** Whether a database kept as raw files is damaged, asked on a private copy. */
 async function isDamaged(kept: string): Promise<boolean> {
   return onPrivateCopy(
     (s) => keptSidecar(kept, s),
     (copy) => {
       try {
-        return integrityCheck(copy) !== 'ok';
+        return losesWalCommits(copy) || integrityCheck(copy) !== 'ok';
       } catch (err) {
         if (!foundDamage(err)) throw err;
         return true;
@@ -857,7 +909,7 @@ async function isDamaged(kept: string): Promise<boolean> {
 /** What the answer says about replaced files that no `--id` brings back. */
 function damagedNote(
   files: readonly string[],
-  why = 'These replaced files were damaged: a backup id brings back at most what SQLite could still copy.',
+  why = 'These files were damaged before the restore: a backup id brings back at most what SQLite could still copy.',
   then = '',
 ): Pick<StoreRestoreResult, 'damaged'> {
   if (files.length === 0) return {};
@@ -1110,6 +1162,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   const staged = `${target}.restore-${process.pid}-${randomUUID()}`;
   const vouched = opts.assumeStoppedIfUnverifiable === true;
   let docsKept: KeptDocs | null = null;
+  const done: RestoreProgress = { kept: null, replaced: false, docsMissing: false };
   try {
     stageSource(source.path, staged);
     const verification = verifySnapshot(staged, scope);
@@ -1137,6 +1190,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
         try {
           const keep = existsSync(target) ? keepLiveStore(target, sqliteDir, keepId, now) : null;
           const kept = keep?.kept ?? null;
+          done.kept = kept;
           if (kept === null && docsKept) {
             writePreRestoreMeta(
               sqliteDir,
@@ -1149,18 +1203,26 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
           const intent = captureStoreRestoreIntent(target, source.path, now.toISOString());
           const intentMarker = prepareStoreRestoreIntent(target, intent, repairFileHash(staged));
           if (keep) await assertUnchangedSinceKept(target, keep, vouched, scope);
-          const removed: string[] = [];
-          for (const s of SIDECARS) {
-            if (existsSync(target + s)) {
-              unlinkSync(target + s);
-              removed.push(target + s);
+          const aside: string[] = [];
+          try {
+            for (const s of SIDECARS) {
+              if (!existsSync(target + s)) continue;
+              renameSync(target + s, `${staged}.live${s}`);
+              aside.push(s);
             }
+            opts.beforeSwap?.();
+            renameSync(staged, target);
+          } catch (err) {
+            // Its WAL may hold commits the live file lacks.
+            for (const s of aside) renameSync(`${staged}.live${s}`, target + s);
+            throw err;
           }
-          opts.beforeSwap?.();
-          renameSync(staged, target);
+          done.replaced = true;
+          done.docsMissing = docsFrom !== null;
+          for (const s of aside) rmSync(`${staged}.live${s}`, { force: true });
           writeStoreRestoreIntentMarker({ ...intentMarker, state: 'committed' });
           assertNoStraySidecars(target, kept);
-          return { kept, removed };
+          return { kept, removed: aside.map((s) => target + s) };
         } finally {
           release();
         }
@@ -1178,6 +1240,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
             assertDocsDbFree(file, vouched),
           )
         : null;
+    done.docsMissing = false;
     const warnings = [
       ...captureWarnings,
       ...(docsBytes?.failed.map((f) => `docs bytes not restored: ${f}`) ?? []),
@@ -1200,8 +1263,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       ...(warnings.length > 0 ? { partial: true, warnings } : {}),
     };
   } catch (err) {
-    // @sync-invariant none:local-only the same error, naming the raw docs copies
-    throw namingRaw(err, docsKept?.raw ?? []);
+    // @sync-invariant none:local-only the same error, naming what was replaced and kept
+    throw namingRaw(namingReplaced(err, target, source.path, done), docsKept?.raw ?? []);
   } finally {
     // Verifying a WAL-mode copy can leave its own sidecars beside it.
     for (const p of [staged, ...SIDECARS.map((x) => staged + x)]) rmSync(p, { force: true });

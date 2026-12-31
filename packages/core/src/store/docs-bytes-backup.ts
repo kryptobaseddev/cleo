@@ -94,7 +94,7 @@ export interface DocsBytesBackupSummary {
   readonly pooled: number;
   /** What could not be captured. */
   readonly skipped: readonly string[];
-  /** The first byte file that could not be written to the pool, and why (T16490). */
+  /** The first byte file that was not captured, and why (T16490). */
   readonly unpooled?: { readonly file: string; readonly error: unknown };
 }
 
@@ -218,6 +218,7 @@ export function backupDocsBytes(
     let unpooled: DocsBytesBackupSummary['unpooled'];
     for (const rel of files) {
       if (isDocsDbFile(rel)) continue;
+      const abs = join(cleoDir, rel);
       try {
         // A content-addressed name already in the pool was verified when it
         // was written: reference it without reading the live file again.
@@ -226,20 +227,15 @@ export function backupDocsBytes(
           sidecar.files.push({ path: rel, sha256: claimed });
           continue;
         }
-        const abs = join(cleoDir, rel);
         const sha256 = sha256OfFile(abs);
         if (!existsSync(join(pool, sha256))) {
-          try {
-            copyAtomic(abs, join(pool, sha256));
-          } catch (error) {
-            unpooled ??= { file: abs, error };
-            throw error;
-          }
+          copyAtomic(abs, join(pool, sha256));
           pooled++;
         }
         sidecar.files.push({ path: rel, sha256 });
-      } catch (err) {
-        skipped.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      } catch (error) {
+        unpooled ??= { file: abs, error };
+        skipped.push(`${rel}: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
 

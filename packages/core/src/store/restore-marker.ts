@@ -341,6 +341,10 @@ export function holdRestoreMarker(dbPath: string, kind: RestoreMarker['kind']): 
   const fd = openSync(file, 'wx');
   try {
     writeSync(fd, body);
+  } catch (err) {
+    // A full disk: an empty marker would refuse every open of the store.
+    rmSync(file, { force: true });
+    throw err;
   } finally {
     closeSync(fd);
   }

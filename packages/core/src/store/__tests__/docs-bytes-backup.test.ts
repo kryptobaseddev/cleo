@@ -614,7 +614,7 @@ describe('a damaged live docs database (T16488)', () => {
     expect(keptFiles().filter((f) => f.startsWith('blobs.manifest.raw'))).toEqual([]);
     // The store is sound: --id brings it back with the other docs database (T16489).
     expect(result.undo).toBe(`cleo restore backup --id ${keepId}`);
-    expect(result.damaged?.next).toContain('These replaced files were damaged');
+    expect(result.damaged?.next).toContain('These files were damaged before the restore');
     expect(sidecarOf(keepId).dbs.map((d) => d.label)).toEqual(
       part === 'free list' ? ['blobs.manifest.db', 'attachments.index.db'] : ['blobs.manifest.db'],
     );
@@ -663,6 +663,44 @@ describe('a damaged live docs database (T16488)', () => {
         chmodSync(pool, 0o755);
       }
       expect(readFileSync(index).equals(main)).toBe(true);
+      expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
+    },
+  );
+
+  it.each([
+    'the file emptied',
+    'a checksum of the WAL broken',
+  ])('%s: SQLite drops the commits without an error, so the raw files stay', async (part) => {
+    const db = new DatabaseSync(index);
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;');
+    db.exec("INSERT INTO t (v) VALUES ('only in the WAL')");
+    const [main, wal] = [readFileSync(index), readFileSync(`${index}-wal`)];
+    db.close();
+    const emptied = part === 'the file emptied';
+    if (!emptied) wal.fill(0, 32 + 16, 32 + 24);
+    writeFileSync(index, emptied ? '' : main);
+    writeFileSync(`${index}-wal`, wal);
+    const before = live();
+
+    const result = await restore();
+    const keepId = String(result.kept?.backupId);
+    expect(result.damaged?.files).toEqual(rawFiles(keepId));
+    expect(filesOf((s) => join(backupDir, `attachments.index.raw.db${s}.${keepId}`))).toEqual(
+      before,
+    );
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'a live byte file that cannot be read stops the restore, or it would be replaced unkept',
+    async () => {
+      const file = join(cleoDir, 'blobs', 'blobs', addBlob('# only live\n'));
+      const store = readFileSync(join(cleoDir, 'cleo.db'));
+      chmodSync(file, 0o000);
+      try {
+        await expect(restore()).rejects.toThrow(`permission denied, open '${file}'`);
+      } finally {
+        chmodSync(file, 0o644);
+      }
       expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
     },
   );

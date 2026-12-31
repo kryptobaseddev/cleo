@@ -15,3 +15,7 @@ advised to stop every process.
   the pool of docs bytes. The dry run reports it in `blocked`.
 - Nothing is replaced then. A live docs byte file that could not be written to
   the pool used to be left out of the kept backup without a word.
+- When the swap fails, the live WAL goes back to its place. An error after the
+  swap says that the store was already replaced and where the old one is kept.
+- A restore marker that a full disk leaves empty is removed. It used to refuse
+  every later open of the store.
