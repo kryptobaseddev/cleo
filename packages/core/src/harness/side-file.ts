@@ -84,7 +84,7 @@ export interface SideFileWrite {
   readonly named: boolean;
   /** The file lies in the folder the session works in. */
   readonly workspace?: boolean;
-  /** The file lies in a person's notes vault. */
+  /** The file lies in a person's notes vault, or its worktree belongs to a project a person keeps to themselves. */
   readonly vault?: boolean;
   /** Git ignores the file, or it is reached through a private folder, so nobody meant to share it. */
   readonly ignored?: boolean;
@@ -329,7 +329,10 @@ function isPrivateFolder(write: SideFileWrite): boolean {
  * vault, or a place marked private. Nothing is stored from there, whatever the
  * name says. A repository the session works in is work, also below `Documents`.
  */
-function isPersonal(write: SideFileWrite, home: string | undefined): boolean {
+export function isPersonal(
+  write: Pick<SideFileWrite, 'path' | 'repo' | 'vault' | 'workspace'>,
+  home: string | undefined,
+): boolean {
   const { path, repo, vault, workspace } = write;
   if (vault || PRIVATE.test(path.split(sep).join('/'))) return true;
   return home !== undefined && PERSONAL.test(placeOf(path, home)) && !(repo !== null && workspace);
