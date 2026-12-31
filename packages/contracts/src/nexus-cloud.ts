@@ -313,6 +313,8 @@ export const nexusCloudStatusSchema = z.object({
       lastSyncAt: isoTime.nullable(),
       presenceAt: isoTime.nullable(),
       lastReplicaSeq: z.number().int().nonnegative().nullable().optional(),
+      /** When the replica was retired, or null; absent from older servers (T16797). */
+      retiredAt: isoTime.nullable().optional(),
     })
     .nullable(),
   stream: z
