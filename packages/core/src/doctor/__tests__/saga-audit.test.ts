@@ -204,6 +204,29 @@ describe('auditSagaHierarchy (T10119)', () => {
     expect(check?.message).toContain('cleo saga repair T9302');
   });
 
+  it('audits every saga and member, not one page of them (T16481)', async () => {
+    const { getNativeDb } = await import('../../store/sqlite.js');
+    const db = getNativeDb() as NativeDbForTest | null;
+    if (!db) throw new Error('nativeDb not initialized');
+
+    insertTask(db, { id: 'T8000', title: 'Epic', type: 'epic' });
+    for (let i = 1; i <= 41; i++)
+      insertTask(db, { id: `T80${10 + i}`, title: 'Saga', type: 'saga' });
+    linkMember(db, 'T8000', 'T8051');
+    for (let i = 1; i <= 12; i++) {
+      insertTask(db, { id: `T81${10 + i}`, title: 'Epic', type: 'epic' });
+      linkMember(db, 'T8011', `T81${10 + i}`);
+    }
+
+    const { auditSagaHierarchy } = await import('../saga-audit.js');
+    const result = await auditSagaHierarchy(tempDir);
+    expect(result.sagas).toHaveLength(41);
+    expect(result.sagas.find((s) => s.sagaId === 'T8011')?.memberCount).toBe(12);
+    expect(result.sagas.flatMap((s) => s.violations.map((v) => v.repairCommand))).toEqual([
+      'cleo saga repair T8051',
+    ]);
+  });
+
   it('detects I7 violation when a saga member is itself a saga', async () => {
     const { getNativeDb } = await import('../../store/sqlite.js');
     const db = getNativeDb() as NativeDbForTest | null;

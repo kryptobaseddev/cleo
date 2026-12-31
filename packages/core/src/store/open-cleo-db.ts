@@ -55,6 +55,7 @@
  */
 
 import {
+  chmodSync,
   closeSync,
   constants,
   copyFileSync,
@@ -707,6 +708,8 @@ function copyDoctorView(target: string, file: string): void {
           file + suffix,
           constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
         );
+        // A read-only store gives a read-only copy, whose WAL SQLite cannot open (T16481).
+        chmodSync(file + suffix, 0o600);
       }
       if (
         shm === sidecar(`${file}-shm`) &&
