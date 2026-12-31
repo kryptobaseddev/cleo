@@ -17,34 +17,46 @@ import {
   createAttachmentBlobStore,
   createAttachmentStore,
   type DerefResult,
+  listHandedOverRefs,
 } from '../store/attachment-store.js';
 import { readVerifiedBlobBytes } from '../store/blob-keep.js';
-import { blobList } from '../store/blob-ops.js';
 import {
   listConduitDocAliases,
   listConduitVersionDocs,
   resolveRegistryRowDocSlug,
 } from '../store/conduit-doc-history.js';
-import { extractBlobName } from './docs-read-model.js';
+import { extractBlobName, type ResolvedDoc } from './docs-read-model.js';
+import type { DocRef } from './slug-rename.js';
 
 /** The copies the registry's documents account for. */
 export interface DocumentCopies {
   /**
    * Whether this mirror entry is a copy of a registry document of its owner: the bytes of one
    * of its versions, under a name the store gives the document. Any other entry is a text of
-   * its own, also when its bytes are the same.
+   * its own, also when its bytes are the same. For a removal; a list goes by what it shows
+   * ({@link entriesNotShown}).
    */
   isCopy(ownerId: string, name: string, sha256: string): boolean;
   /** Whether this owner's mirror entry is a copy of the document at this registry row. */
   isCopyOf(ownerId: string, attachmentId: string, name: string, sha256: string): boolean;
-  /** Whether the store gives the bytes of this row this name by itself, not by a sync. */
-  isNameOf(attachmentId: string, name: string): boolean;
   /** The owner's rows that are versions of the document at this row, and of no other it has. */
   versionRowsOf(ownerId: string, attachmentId: string): string[];
-  /** The document's own name at this registry row: its slug, else the file it was added from. */
-  nameOf(attachmentId: string): string | null;
+  /** The document whose row this is: the row has its slug, or an earlier one of it. */
+  documentAt(attachmentId: string): DocRef | undefined;
   /** Whether some document's version history records these bytes. */
   recorded(sha256: string): boolean;
+}
+
+/** Every registry row of every owner; `handedOver`: the last other owner left it to this one. */
+async function ownedRows(projectRoot: string) {
+  const [rows, handedOver] = await Promise.all([
+    createAttachmentStore().listAllInProject(projectRoot),
+    listHandedOverRefs(projectRoot),
+  ]);
+  return rows.map((row) => ({
+    ...row,
+    handedOver: handedOver.has(`${row.metadata.id}|${row.ownerType}|${row.ownerId}`),
+  }));
 }
 
 /**
@@ -57,7 +69,7 @@ export interface DocumentCopies {
 export async function readDocumentCopies(projectRoot: string): Promise<DocumentCopies> {
   const { listDocRefs } = await import('./slug-rename.js');
   const [rows, refs, docsByHash, aliases] = await Promise.all([
-    createAttachmentStore().listAllInProject(projectRoot),
+    ownedRows(projectRoot),
     listDocRefs(projectRoot),
     listConduitVersionDocs(projectRoot),
     listConduitDocAliases(projectRoot),
@@ -72,11 +84,16 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
     ref.slug,
     ...((ref.docUid && aliases.get(ref.docUid)) || []),
   ];
-  const refByRow = new Map(
-    refs
-      .filter((ref) => ref.ownRow.slug && slugsOf(ref).includes(ref.ownRow.slug))
-      .map((ref) => [ref.ownRow.id, ref]),
-  );
+  // Several documents can resolve to one row (one text). It is the row of the one with its slug;
+  // a row that still has a renamed document's earlier slug resolves without history as well.
+  const refByRow = new Map<string, DocRef>();
+  const live = new Set(refs.flatMap((ref) => (ref.docUid ? [ref.slug] : [])));
+  for (const ref of refs) {
+    const { id, slug } = ref.ownRow;
+    if (!slug || !slugsOf(ref).includes(slug)) continue;
+    if (ref.slug !== slug && live.has(slug)) continue;
+    if (ref.docUid || !refByRow.has(id)) refByRow.set(id, ref);
+  }
   const rowById = new Map(rows.map((row) => [row.metadata.id, row]));
   const key = (...parts: string[]): string => parts.join('\0');
 
@@ -160,56 +177,78 @@ export async function readDocumentCopies(projectRoot: string): Promise<DocumentC
     isCopy: (owner, name, sha256) => held.has(key(owner, sha256, name)),
     isCopyOf: (owner, attachmentId, name, sha256) =>
       copiesByRow.get(key(owner, attachmentId))?.has(key(sha256, name)) ?? false,
-    isNameOf: (attachmentId, name) => {
-      const row = rowById.get(attachmentId)?.metadata;
-      if (!row) return false;
-      return (
-        name === extractBlobName(row) ||
-        (namesByRow.get(attachmentId)?.has(key(row.sha256, name)) ?? false)
-      );
-    },
     versionRowsOf: (owner, attachmentId) => {
       const docUid = refByRow.get(attachmentId)?.docUid;
       return [...versionRows.values()]
         .filter((row) => row.owner === owner && row.docs.every((doc) => doc === docUid))
         .map((row) => row.id);
     },
-    nameOf: (attachmentId) => {
-      const row = rowById.get(attachmentId);
-      return refByRow.get(attachmentId)?.slug ?? (row ? extractBlobName(row.metadata) : null);
-    },
+    documentAt: (attachmentId) => refByRow.get(attachmentId),
     recorded: (sha256) => docsByHash.has(sha256),
   };
 }
 
 /**
- * The name for the mirror entry of a file just added. Bytes that already were a document get
- * that document's own name, so that list and remove know the entry as its copy; the name of
- * this file is then only an alias. Never a name under which the owner has another text.
+ * The file entries a list shows beside its registry rows. An entry is left out only when the list
+ * shows its text already: a row of the same owner with the same bytes, for a document that has
+ * the entry's name (its slug, an earlier slug, the row's id or the file it was added from).
  *
  * @param projectRoot - Absolute project root.
- * @param ownerId - The owner the file was added to.
- * @param attachmentId - The registry row that holds the bytes.
- * @param sha256 - Content hash of the bytes.
- * @param fileName - Name of the added file.
- * @returns The name.
+ * @param shown - The registry rows of the list.
+ * @param entries - The owners' file entries.
+ * @returns The entries to list.
  * @task T16544
  */
-export async function mirrorNameOf(
+export async function entriesNotShown(
   projectRoot: string,
-  ownerId: string,
-  attachmentId: string,
-  sha256: string,
-  fileName: string,
-): Promise<string> {
-  const copies = await readDocumentCopies(projectRoot);
-  if (copies.isNameOf(attachmentId, fileName)) return fileName;
-  const start = sha256.slice(0, 12);
-  const own = copies.nameOf(attachmentId) ?? start;
-  const taken = (await blobList(ownerId, projectRoot)).some(
-    (entry) => entry.name === own && entry.sha256 !== sha256,
-  );
-  return taken ? start : own;
+  shown: readonly ResolvedDoc[],
+  entries: readonly ResolvedDoc[],
+): Promise<ResolvedDoc[]> {
+  if (entries.length === 0) return [];
+  const { listDocRefs } = await import('./slug-rename.js');
+  const [rows, refs, docsByHash, aliases] = await Promise.all([
+    ownedRows(projectRoot),
+    listDocRefs(projectRoot),
+    listConduitVersionDocs(projectRoot),
+    listConduitDocAliases(projectRoot),
+  ]);
+  const uids = new Map(refs.map((ref) => [ref.slug, ref.docUid ?? '']));
+  const rowsById = new Map<string, typeof rows>();
+  for (const row of rows) {
+    rowsById.set(row.metadata.id, [...(rowsById.get(row.metadata.id) ?? []), row]);
+  }
+  const key = (...parts: string[]): string => parts.join('\0');
+  const copies = new Set<string>();
+  // The texts shown of each owner's document, and the files its versions were added from.
+  const held = new Map<string, { owner: string; texts: string[]; files: string[] }>();
+  for (const doc of shown) {
+    const slug = doc.slug ?? doc.revisionOf;
+    for (const { metadata, slug: rowSlug, ownerId: owner, handedOver } of rowsById.get(doc.id) ??
+      []) {
+      const names = [slug, ...(aliases.get(uids.get(slug ?? '') ?? '') ?? []), rowSlug, doc.id];
+      for (const name of names) {
+        if (!name) continue;
+        copies.add(key(owner, doc.sha256, name));
+        copies.add(key(owner, doc.sha256, `${name}.md`));
+      }
+      copies.add(key(owner, doc.sha256, doc.sha256.slice(0, 12)));
+      const file = handedOver ? null : extractBlobName(metadata);
+      if (file && metadata.sha256 === doc.sha256) copies.add(key(owner, doc.sha256, file));
+      if (!slug) continue;
+      const of = held.get(key(owner, slug)) ?? { owner, texts: [], files: [] };
+      held.set(key(owner, slug), of);
+      of.texts.push(doc.sha256);
+      // `docs sync` keeps the name of the file, so that file can hold the text of any other
+      // version. A row that several documents record gives none of them its name.
+      if (file && metadata.attachment.kind === 'local-file') {
+        if (docsByHash.get(metadata.sha256)?.size === 1) of.files.push(file);
+      }
+    }
+  }
+  for (const { owner, texts, files } of held.values()) {
+    for (const sha256 of texts) for (const file of files) copies.add(key(owner, sha256, file));
+  }
+  return entries.filter((entry) => !copies.has(key(entry.ownerId, entry.sha256, entry.blobName)));
 }
 
 /** What {@link removeDocument} did. */
@@ -251,9 +290,8 @@ export async function removeDocument(
     return { deref, versionsRemoved: [], bytes: null };
   }
 
-  const { listDocRefs } = await import('./slug-rename.js');
-  const doc = (await listDocRefs(projectRoot)).find((ref) => ref.ownRow.id === attachmentId);
   const before = await readDocumentCopies(projectRoot);
+  const doc = before.documentAt(attachmentId);
   const versionsRemoved = before.versionRowsOf(ownerId, attachmentId);
   // The document first: only then does each version's own transaction see who still has it.
   // Stopping half way leaves rows too many, never too few.

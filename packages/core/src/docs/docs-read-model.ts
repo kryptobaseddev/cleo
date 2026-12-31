@@ -276,8 +276,8 @@ export class DocsReadModel {
    * Resolve all documents owned by a given entity.
    *
    * Merges results from both tasks.db (via `listByOwner`) and manifest.db
-   * (via `blobList`). A manifest entry that is a copy of a document of this owner, by
-   * bytes and name, is not listed again (T16544).
+   * (via `blobList`). A manifest entry whose text a listed row of this owner already
+   * shows, for the document that has its name, is not listed again (T16544).
    *
    * @param ownerId - Task, session, or observation ID (e.g. "T11049").
    * @param opts.ownerType - Owner type. Defaults to 'task'.
@@ -291,16 +291,15 @@ export class DocsReadModel {
     const ownerType = opts?.ownerType ?? 'task';
     const kindFilter = opts?.kind ?? null;
 
-    const { readDocumentCopies } = await import('./document-copies.js');
-    const [attachmentDocs, blobDocs, copies] = await Promise.all([
+    const { entriesNotShown } = await import('./document-copies.js');
+    const [attachmentDocs, blobDocs] = await Promise.all([
       this.resolveFromTasksDbByOwner(ownerId, ownerType),
       this.resolveFromManifestByOwner(ownerId),
-      readDocumentCopies(this.projectRoot),
     ]);
 
     let results = [
       ...attachmentDocs,
-      ...blobDocs.filter((doc) => !copies.isCopy(ownerId, doc.blobName, doc.sha256)),
+      ...(await entriesNotShown(this.projectRoot, attachmentDocs, blobDocs)),
     ];
     if (kindFilter) results = results.filter((d) => d.kind === kindFilter);
     return results;
@@ -386,22 +385,29 @@ export class DocsReadModel {
    *
    * Each registry document is listed once, whatever its owners, and each of its
    * earlier versions once, marked with `revisionOf` (T16616). A blob store entry
-   * is listed unless it is a copy, by bytes and name, of a document of its owner or
-   * of one of its versions (T16544).
+   * is left out only when a listed row of its owner already shows its text, for the
+   * document that has its name (T16544); its name still opens ({@link resolveRef}).
    *
    * @param opts - Optional filters and pagination.
    * @returns Array of resolved docs sorted by creation date (newest first).
    */
   async listProjectDocs(opts?: ListProjectDocsOpts): Promise<ResolvedDoc[]> {
+    return this.projectDocs(opts, false);
+  }
+
+  /** The project's documents; with `everyEntry`, also the file entries a list leaves out. */
+  private async projectDocs(
+    opts: ListProjectDocsOpts | undefined,
+    everyEntry: boolean,
+  ): Promise<ResolvedDoc[]> {
     const limit = opts?.limit !== undefined && opts.limit > 0 ? opts.limit : undefined;
     const kindFilter = opts?.kind ?? null;
 
-    const { readDocumentCopies } = await import('./document-copies.js');
-    const [attachmentDocs, blobDocs, publications, copies] = await Promise.all([
+    const { entriesNotShown } = await import('./document-copies.js');
+    const [attachmentDocs, blobDocs, publications] = await Promise.all([
       this.resolveAllFromTasksDb(),
       this.resolveAllFromManifest(),
       this.loadPublications(),
-      readDocumentCopies(this.projectRoot),
     ]);
 
     // One entry per document: a slugless one has a row here for each of its owners.
@@ -412,11 +418,10 @@ export class DocsReadModel {
       if (!merged.has(key)) merged.set(key, doc);
     }
 
-    for (const doc of blobDocs) {
-      if (!copies.isCopy(doc.ownerId, doc.blobName, doc.sha256)) {
-        merged.set(`${doc.ownerId}:${doc.blobName}`, doc);
-      }
-    }
+    const entries = everyEntry
+      ? await this.entriesThatOpen(attachmentDocs, blobDocs)
+      : await entriesNotShown(this.projectRoot, [...merged.values()], blobDocs);
+    for (const doc of entries) merged.set(`${doc.ownerId}:${doc.blobName}`, doc);
 
     // Annotate with publication status
     for (const [, doc] of merged) {
@@ -442,6 +447,24 @@ export class DocsReadModel {
     // Sort by createdAt descending
     results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     return limit === undefined ? results : results.slice(0, limit);
+  }
+
+  /**
+   * The file entries whose name can open. The file name of a row without a slug opens nothing:
+   * it can be an earlier version's. A row that yielded its slug hides no name (T16544).
+   */
+  private async entriesThatOpen(
+    attachmentDocs: readonly ResolvedDoc[],
+    entries: readonly ResolvedDoc[],
+  ): Promise<ResolvedDoc[]> {
+    const rows = await createAttachmentStore().listAllInProject(this.projectRoot);
+    const unnamed = new Set(rows.flatMap((row) => (row.slug === null ? [row.metadata.id] : [])));
+    const rowNames = new Set(
+      attachmentDocs.flatMap((doc) =>
+        doc.slug === null && unnamed.has(doc.id) ? [`${doc.ownerId}:${doc.blobName}`] : [],
+      ),
+    );
+    return entries.filter((doc) => !rowNames.has(`${doc.ownerId}:${doc.blobName}`));
   }
 
   // -----------------------------------------------------------------------
@@ -512,8 +535,9 @@ export class DocsReadModel {
    *
    * Order: the doc registry by slug ({@link resolveBySlug}), then attachment
    * ID / SHA-256 ({@link resolveByAttachmentId}). Only on a miss does it read
-   * {@link listProjectDocs}, so every slug `cleo docs list` shows resolves,
-   * including manifest-only blob entries with no registry row; a unique
+   * the project's documents and file entries, so every slug `cleo docs list`
+   * shows resolves, and so does the slug of a file entry the list leaves out as
+   * the copy of a document it shows (T16544); a unique
    * case-insensitive slug match resolves too, with a `note`. Plain words
    * resolve the same way when they name one current doc (T16616). Otherwise it
    * returns the docs the words fit, or the nearest listed slugs.
@@ -525,32 +549,20 @@ export class DocsReadModel {
     const direct = (await this.resolveBySlug(ref)) ?? (await this.resolveByAttachmentId(ref));
     if (direct) return { ok: true, doc: direct };
 
-    const listed = (await this.listProjectDocs()).filter(
+    const listed = (await this.projectDocs(undefined, true)).filter(
       (d): d is ResolvedDoc & { slug: string } => d.slug !== null,
     );
-    const exact = listed.find((d) => d.slug === ref);
-    if (exact) return { ok: true, doc: exact };
-
-    const lower = ref.toLowerCase();
-    const folded = [
-      ...new Set(listed.filter((d) => d.slug.toLowerCase() === lower).map((d) => d.slug)),
-    ];
-    if (folded.length === 1) {
-      const slug = folded[0] as string;
-      const doc = (await this.resolveBySlug(slug)) ?? listed.find((d) => d.slug === slug);
-      if (doc) {
-        return { ok: true, doc, note: `resolved '${ref}' to slug '${slug}' (case-insensitive)` };
-      }
+    // Entries of an owner that only the blob store names count when nothing else fits (T16544).
+    const owners = await this.recordedOwners();
+    const recorded = listed.filter((d) => d.source !== 'manifest-db' || owners.has(d.ownerId));
+    let found = await this.findNamed(ref, recorded);
+    if (found.doc === undefined && found.fits.length === 0 && recorded.length < listed.length) {
+      found = await this.findNamed(ref, listed);
     }
+    const { doc, note, fits } = found;
+    if (doc !== undefined) return { ok: true, doc, ...(note !== undefined ? { note } : {}) };
 
     const isFilePath = isFilePathRef(ref);
-    // Only words, never a mistyped slug: `adr-12` must not open `adr-123`.
-    const fits = !isFilePath && /\S\s+\S/.test(ref) ? await this.docsNamed(ref, listed) : [];
-    const [only] = fits;
-    if (only !== undefined && fits.length === 1) {
-      const doc = (await this.resolveBySlug(only)) ?? listed.find((d) => d.slug === only);
-      if (doc) return { ok: true, doc, note: `resolved '${ref}' to slug '${only}' (its name)` };
-    }
     if (fits.length > 1)
       return { ok: false, candidates: fits.slice(0, MAX_DOC_REF_CANDIDATES), isFilePath };
     return {
@@ -563,10 +575,41 @@ export class DocsReadModel {
     };
   }
 
+  /** The doc a name opens among these: its slug, in another case, or the words of its name. */
+  private async findNamed(
+    ref: string,
+    listed: ReadonlyArray<ResolvedDoc & { slug: string }>,
+  ): Promise<{ doc?: ResolvedDoc; note?: string; fits: string[] }> {
+    const exact = listed.find((d) => d.slug === ref);
+    if (exact) return { doc: exact, fits: [] };
+
+    const lower = ref.toLowerCase();
+    const folded = [
+      ...new Set(listed.filter((d) => d.slug.toLowerCase() === lower).map((d) => d.slug)),
+    ];
+    if (folded.length === 1) {
+      const slug = folded[0] as string;
+      const doc = (await this.resolveBySlug(slug)) ?? listed.find((d) => d.slug === slug);
+      const note = `resolved '${ref}' to slug '${slug}' (case-insensitive)`;
+      if (doc) return { doc, note, fits: [] };
+    }
+
+    // Only words, never a mistyped slug: `adr-12` must not open `adr-123`.
+    const words = !isFilePathRef(ref) && /\S\s+\S/.test(ref);
+    const fits = words ? await this.docsNamed(ref, listed) : [];
+    const [only] = fits;
+    if (only !== undefined && fits.length === 1) {
+      const doc = (await this.resolveBySlug(only)) ?? listed.find((d) => d.slug === only);
+      if (doc) return { doc, note: `resolved '${ref}' to slug '${only}' (its name)`, fits };
+    }
+    return { fits };
+  }
+
   /**
    * The current docs whose name holds every word (T16616): the one whose slug
    * or title is exactly these words, else those with all of them in the slug
-   * or in the title.
+   * or in the title. Where docs of the registry fit as well as file entries,
+   * the entries do not count (T16544).
    */
   private async docsNamed(
     words: string,
@@ -581,8 +624,13 @@ export class DocsReadModel {
     };
     const live = new Map(listed.flatMap((d) => (isOlderDoc(d) ? [] : [[d.slug, d] as const])));
     const slugs = [...live.keys()];
+    const registry = new Set(listed.flatMap((d) => (d.source === 'manifest-db' ? [] : [d.slug])));
+    const best = (fits: string[]): string[] => {
+      const docs = fits.filter((slug) => registry.has(slug));
+      return docs.length > 0 ? docs : fits;
+    };
     const exact = slugs.filter((slug) => foldDocName(slug) === wanted);
-    if (exact.length > 0) return exact;
+    if (exact.length > 0) return best(exact);
     const { searchDocsFts } = await import('./docs-fts.js');
     const titles = new Map<string, string>();
     for (const slug of (await searchDocsFts(this.projectRoot, words, TITLE_PROBE)) ?? []) {
@@ -590,9 +638,9 @@ export class DocsReadModel {
       if (doc) titles.set(slug, await this.titleOf(doc));
     }
     const titled = [...titles].filter(([, title]) => foldDocName(title) === wanted);
-    if (titled.length > 0) return titled.map(([slug]) => slug);
+    if (titled.length > 0) return best(titled.map(([slug]) => slug));
     const byTitle = [...titles].flatMap(([slug, title]) => (holds(title) ? [slug] : []));
-    return [...new Set([...slugs.filter(holds), ...byTitle])];
+    return best([...new Set([...slugs.filter(holds), ...byTitle])]);
   }
 
   /**
@@ -795,13 +843,31 @@ export class DocsReadModel {
   }
 
   /**
-   * Resolve ALL docs from manifest.db, across the owners the manifest itself
-   * names: an owner whose last registry document was removed keeps the docs
-   * that exist only here (T16544).
+   * The owners to look up in manifest.db: those of the registry and the
+   * publications ledger, then the others the manifest itself names. An owner
+   * whose last registry document was removed keeps the docs that exist only
+   * there (T16544).
    */
+  private async manifestOwners(): Promise<Set<string>> {
+    return new Set([
+      ...(await this.recordedOwners()),
+      ...(await blobOwners(this.projectRoot).catch(() => [])),
+    ]);
+  }
+
+  /** The owners the registry and the publications ledger name. */
+  private async recordedOwners(): Promise<Set<string>> {
+    const rows = await createAttachmentStore().listAllInProject(this.projectRoot);
+    return new Set([
+      ...rows.map((row) => row.ownerId),
+      ...(await this.loadPublications()).map((pub) => pub.ownerId),
+    ]);
+  }
+
+  /** Resolve ALL docs from manifest.db, across all its owners. */
   private async resolveAllFromManifest(): Promise<ResolvedDoc[]> {
     const results: ResolvedDoc[] = [];
-    for (const ownerId of await blobOwners(this.projectRoot).catch(() => [])) {
+    for (const ownerId of await this.manifestOwners()) {
       const blobs = await blobList(ownerId, this.projectRoot).catch(() => []);
       for (const b of blobs) {
         results.push(this.buildResolvedDocFromBlob(ownerId, b));
@@ -817,7 +883,7 @@ export class DocsReadModel {
    * For large projects this is expensive — prefer attachment-ID lookup.
    */
   private async resolveFromBlobStoreBySha(sha256: string): Promise<ResolvedDoc | null> {
-    for (const ownerId of await blobOwners(this.projectRoot).catch(() => [])) {
+    for (const ownerId of await this.manifestOwners()) {
       const blobs = await blobList(ownerId, this.projectRoot).catch(() => []);
       const match = blobs.find((b) => b.sha256 === sha256);
       if (match) return this.buildResolvedDocFromBlob(ownerId, match);

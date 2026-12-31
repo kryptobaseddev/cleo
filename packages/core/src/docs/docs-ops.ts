@@ -2145,8 +2145,7 @@ export interface DocsSyncFromGitResult {
    * What happened during ingest:
    *   - `created` — first time this `(ownerId, name)` pair was seen.
    *   - `updated` — content differs from the latest stored blob.
-   *   - `noop`    — content sha matches the latest stored blob, or the name is new and the owner
-   *     already has these bytes as a document, which `blobName` then names; no new blob was written.
+   *   - `noop`    — content sha matches the latest stored blob; no new blob was written.
    */
   readonly action: 'created' | 'updated' | 'noop';
 }
@@ -2156,9 +2155,7 @@ export interface DocsSyncFromGitResult {
  *
  * Reads `fromPath`, computes its SHA-256, and:
  *   - Returns `{action: 'noop'}` when the latest stored blob for
- *     `(ownerId, blobName)` already matches the content sha (idempotency), or when the
- *     name is new and the owner already has these bytes as a document, whose name is then
- *     answered (T16544).
+ *     `(ownerId, blobName)` already matches the content sha (idempotency).
  *   - Otherwise attaches a new blob via `CleoBlobStore.attach` and returns
  *     `{action: 'created' | 'updated', newSha, oldSha?}`.
  *
@@ -2220,26 +2217,6 @@ export async function syncFromGit(opts: {
       sourcePath: sourceRel,
       newSha,
       oldSha,
-      bytes: bytes.byteLength,
-      action: 'noop',
-    };
-  }
-
-  // T16544: bytes the owner already has as a document need no second entry under a new name.
-  // An entry that has this name follows the file, also back to earlier bytes.
-  const held = latest
-    ? undefined
-    : (await createAttachmentStore().listAllInProject(root, { ownerId: opts.ownerId })).find(
-        ({ metadata }) => metadata.sha256 === newSha,
-      );
-  if (held) {
-    const { extractBlobName } = await import('./docs-read-model.js');
-    return {
-      ownerId: opts.ownerId,
-      blobName: held.slug ?? extractBlobName(held.metadata) ?? newSha.slice(0, 12),
-      sourcePath: sourceRel,
-      newSha,
-      oldSha: newSha,
       bytes: bytes.byteLength,
       action: 'noop',
     };

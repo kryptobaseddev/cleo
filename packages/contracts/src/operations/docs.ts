@@ -822,11 +822,6 @@ export interface DocsAddResult {
   ownerId: string;
   /** Inferred owner type. */
   ownerType: AttachmentOwnerType;
-  /**
-   * Present when the bytes already were a document: `name` is the added file's name, `of` the
-   * name the document is stored and listed under for this owner (T16544).
-   */
-  alias?: { name: string; of: string };
   /** URL if `kind === 'url'` (otherwise omitted). */
   url?: string;
   /** Current attachment backend in use. */
@@ -1303,8 +1298,10 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All ten diagnostics, in declaration order. */
+  /** Every diagnostic, in declaration order; with `only`, the named ones (T16741). */
   diagnostics: readonly DocsDoctorDiagnostic[];
+  /** With `only`: the other classes that have findings, how many, and what lists them (T16741). */
+  leftOut?: { classes: DocsDoctorDiagnostic['kind'][]; findings: number; read: string };
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
   /** Repairs per class: planned entries and those written (T14174). */

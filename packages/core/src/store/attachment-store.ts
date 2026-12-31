@@ -210,6 +210,25 @@ function mimeFromAttachment(attachment: Attachment): string {
 const HANDED_OVER = 'docs-remove:handed-over';
 
 /**
+ * The registry rows an owner got only because the last other owner left the document. Read on
+ * its own: one more column in `listAllInProject` changes the index SQLite reads it from, and
+ * with it the order of the rows, which decides between equal names (T16544).
+ *
+ * @param cwd - Optional working directory for path resolution.
+ * @returns `<attachment id>|<owner type>|<owner id>` of each.
+ * @task T16544
+ */
+export async function listHandedOverRefs(cwd?: string): Promise<ReadonlySet<string>> {
+  const db = await getDb(cwd);
+  const refs = await db
+    .select()
+    .from(attachmentRefs)
+    .where(eq(attachmentRefs.attachedBy, HANDED_OVER))
+    .all();
+  return new Set(refs.map((ref) => `${ref.attachmentId}|${ref.ownerType}|${ref.ownerId}`));
+}
+
+/**
  * Content-addressed attachment store backed by tasks.db + the filesystem.
  *
  * All methods accept an optional `cwd` parameter for path resolution — the
@@ -322,8 +341,6 @@ export interface AttachmentStore {
       lifecycleStatus: AttachmentLifecycleStatus;
       /** Stored display-alias number (T11875), or `null` when unset. */
       displayAlias: number | null;
-      /** The owner got this row when the last other owner left the document (T16544). */
-      handedOver?: true;
     }>
   >;
 
@@ -1047,7 +1064,6 @@ export function createAttachmentStore(): AttachmentStore {
           row: attachments,
           ownerType: attachmentRefs.ownerType,
           ownerId: attachmentRefs.ownerId,
-          attachedBy: attachmentRefs.attachedBy,
         })
         .from(attachmentRefs)
         .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
@@ -1059,8 +1075,7 @@ export function createAttachmentStore(): AttachmentStore {
         )
         .all();
 
-      return rows.map(({ row, ownerId, ownerType, attachedBy }) => ({
-        ...(attachedBy === HANDED_OVER ? { handedOver: true as const } : {}),
+      return rows.map(({ row, ownerId, ownerType }) => ({
         metadata: rowToMetadata(row),
         slug: row.slug ?? null,
         type: row.type ?? null,

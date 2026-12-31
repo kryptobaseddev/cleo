@@ -903,14 +903,16 @@ export async function findOwnerOfVersion(
     .orderBy(asc(conduitAttachments.uid))
     .all();
   const { resolveDocRef } = await import('../docs/slug-rename.js');
-  for (const { slug } of [
+  for (const { uid, slug } of [
     ...docs.filter((doc) => doc.uid === docUid),
     ...docs.filter((doc) => doc.uid !== docUid),
   ]) {
     if (!slug) continue;
-    // The one rule for a doc's row: with its live slug, or an earlier one no other doc has now.
+    // The doc's own row has its live slug, or an earlier one no other doc has now. A doc can
+    // also resolve to another doc's row with the same text, whose owners are not its own.
     const own = (await resolveDocRef(db, slug, { quiet: true }))?.ownRow;
     if (!own?.slug || isYieldedDocSlug(own.slug, own.uid)) continue;
+    if ((await resolveConduitDocUid(db, own.slug)) !== uid) continue;
     const owner = await db
       .select({ ownerType: docsAttachmentRefs.ownerType, ownerId: docsAttachmentRefs.ownerId })
       .from(docsAttachmentRefs)

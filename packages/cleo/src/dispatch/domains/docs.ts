@@ -40,6 +40,7 @@ import type {
   DocsAttachmentRow,
   DocsDecisionLinkParams,
   DocsDecisionLinkResult,
+  DocsDoctorDiagnostic,
   DocsDoctorParams,
   DocsDoctorResult,
   DocsFetchParams,
@@ -981,7 +982,24 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     if (!result.ok) {
       return lafsError(result.error.code, result.error.message, 'doctor');
     }
-    return lafsSuccess<DocsDoctorResult>(result.report, 'doctor');
+    const { only, diagnostics } = result.report;
+    if (!only) return lafsSuccess<DocsDoctorResult>(result.report, 'doctor');
+    // T16741: core checks every class; the answer holds what was asked for, and names the rest.
+    const isNamed = ({ kind }: DocsDoctorDiagnostic): boolean => only.some((name) => name === kind);
+    const others = diagnostics.filter((d) => !isNamed(d) && d.count > 0);
+    const leftOut = {
+      classes: others.map(({ kind }) => kind),
+      findings: others.reduce((sum, { count }) => sum + count, 0),
+      read: 'cleo docs doctor',
+    };
+    return lafsSuccess<DocsDoctorResult>(
+      {
+        ...result.report,
+        diagnostics: diagnostics.filter(isNamed),
+        ...(others.length > 0 && { leftOut }),
+      },
+      'doctor',
+    );
   },
 
   // ── docs.migrate (T13360 — spec §5 honest legacy docs import) ─────────────
@@ -1750,14 +1768,10 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
             // The legacy store write above remains for slug/refcount/lifecycle
             // support in tasks.db; the mirror keeps manifest.db in sync.
             let backend: AttachmentBackend = 'llmtxt';
-            const fileName = absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12);
-            let mirrorName = fileName;
             try {
-              const { mirrorNameOf } = await import('@cleocode/core/docs/document-copies');
-              mirrorName = await mirrorNameOf(projectRoot, ownerId, meta.id, meta.sha256, fileName);
               const blobMirror = createAttachmentBlobStore(projectRoot);
               const mirrorResult = await blobMirror.put(ownerId, {
-                name: mirrorName,
+                name: absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12),
                 data: new Uint8Array(bytes),
                 contentType: mime,
               });
@@ -1774,7 +1788,7 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                     sha256: meta.sha256,
                     ownerId,
                     ownerType,
-                    label: fileName,
+                    label: absPath.split(/[\\/]/).pop() ?? meta.sha256.slice(0, 12),
                   })
                 : projectionCapture.outcome;
 
@@ -1802,7 +1816,6 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
                 kind: 'local-file',
                 ownerId,
                 ownerType,
-                ...(mirrorName !== fileName ? { alias: { name: fileName, of: mirrorName } } : {}),
                 // Cast: core returns 'llmtxt'|'legacy'; contracts uses 'legacy'|'llmstxt-v2' (T1529)
                 attachmentBackend: backend as DocsAddResult['attachmentBackend'],
                 ...(slug !== undefined ? { slug } : {}),

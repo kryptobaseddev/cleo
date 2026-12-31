@@ -67,6 +67,11 @@ function refuseUndelegated(
       `Session ${refused.sessionId} is a worker: it may request goal ${slug} but not start it. ${lead} can start or delegate it.`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
+        // T16745: a lead whose session follows a helper's looks like one until it is proven.
+        details: {
+          ifYouLead:
+            'Claim the lead of this project in AgentMBX under the name of this session (cleo session board --lead shows who holds it), then run it again. The lead of one epic starts from the session cleo orchestrate lead <epicId> gives it.',
+        },
         fix: route?.taskId
           ? `Request it: cleo ask ${route.taskId} --request '${request}'`
           : `Neither this session nor goal ${slug} names a task to ask on. Run cleo focus on the task this is for, then ${start} again for the exact request.`,
