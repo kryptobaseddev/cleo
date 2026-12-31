@@ -152,7 +152,12 @@ export interface AgentMbxRelayModule extends AgentMbxTaskModule {
 /** Minimal fetch shape (tests inject). */
 export type RelayDirectFetch = (
   url: string,
-  init: { method: string; headers: Record<string, string>; redirect?: 'error' },
+  init: {
+    method: string;
+    headers: Record<string, string>;
+    redirect?: 'error';
+    signal?: AbortSignal;
+  },
 ) => Promise<{ status: number; json(): Promise<unknown> }>;
 
 /** A Nexus grant_v1 for this host, with its refresh time (unix seconds). */
@@ -175,6 +180,8 @@ export interface NexusHostGrantSourceOptions {
   now?: () => number;
   /** Random nonce (16-128 base64url chars). */
   nonce?: () => string;
+  /** Deadline covers signing, response headers and body; defaults to 15s. */
+  fetchTimeoutMs?: number;
 }
 
 const toB64url = (s: string): string =>
@@ -186,6 +193,36 @@ function defaultNonce(): string {
   return toB64url(Buffer.from(b).toString('base64'));
 }
 
+const GRANT_EXPIRY_MARGIN_SECONDS = 60;
+const GRANT_FETCH_TIMEOUT_MS = 15_000;
+const GRANT_RETRY_MIN_MS = 15_000;
+const GRANT_RETRY_MAX_MS = 300_000;
+
+// Only documented host route reasons are useful in logs. An arbitrary response
+// field may contain a secret; do not let reason/code become an error echo.
+const HOST_GRANT_REASONS = new Set([
+  'account-disabled',
+  'host-revoked',
+  'host-pending',
+  'host-owner-left',
+  'host-signature-malformed',
+  'host-signature-expired',
+  'host-signature-invalid',
+  'host-signature-replayed',
+  'ambiguous-credentials',
+  'not-self',
+  'two-factor-required',
+  'enrolment-revoked',
+  'enrolment-pending',
+  'relay-signing-not-configured',
+  'grant-fetch-timeout',
+  'invalid-grant-response',
+  'E_FORBIDDEN',
+  'E_UNAUTHENTICATED',
+  'E_NOT_FOUND',
+  'E_RATE_LIMIT',
+]);
+
 /** A grant fetch failure (no grant: the listener backs off). */
 export class NexusHostGrantError extends Error {
   /** HTTP status, 0 for a transport failure. */
@@ -193,14 +230,15 @@ export class NexusHostGrantError extends Error {
   /** Nexus reason, when it sent one. */
   readonly reason: string | null;
   constructor(status: number, reason: string | null) {
+    const safeReason = reason !== null && HOST_GRANT_REASONS.has(reason) ? reason : null;
     super(
       'Nexus host grant unavailable (' +
         (status || 'transport') +
-        (reason ? ': ' + reason : '') +
+        (safeReason ? ': ' + safeReason : '') +
         ')',
     );
     this.status = status;
-    this.reason = reason;
+    this.reason = safeReason;
   }
 }
 
@@ -225,37 +263,53 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
   const target = '/v1/host/enrolments/' + o.enrolmentId + '/grant';
   let cached: NexusHostGrant | null = null;
   let inflight: Promise<NexusHostGrant> | null = null;
-  async function fetchGrant(): Promise<NexusHostGrant> {
+  let lastFailure: NexusHostGrantError | null = null;
+  let retryAt = 0;
+  let failures = 0;
+  const configuredTimeout = o.fetchTimeoutMs ?? GRANT_FETCH_TIMEOUT_MS;
+  const timeoutMs = Number.isSafeInteger(configuredTimeout)
+    ? Math.min(60_000, Math.max(1, configuredTimeout))
+    : GRANT_FETCH_TIMEOUT_MS;
+
+  const usable = (grant: NexusHostGrant | null, at: number): grant is NexusHostGrant =>
+    grant !== null && Math.floor(at / 1000) < grant.exp - GRANT_EXPIRY_MARGIN_SECONDS;
+  const transient = (err: NexusHostGrantError): boolean =>
+    err.status === 0 ||
+    err.status === 408 ||
+    err.status === 429 ||
+    (err.status >= 500 && err.status < 600);
+  const authorityRefusal = (status: number): boolean =>
+    status >= 400 && status < 500 && status !== 408 && status !== 429;
+
+  async function fetchGrant(
+    signal: AbortSignal,
+    onStatus: (status: number) => void,
+  ): Promise<NexusHostGrant> {
     const timestamp = String(Math.floor(now() / 1000));
     const nonce = (o.nonce ?? defaultNonce)();
     const message = ['nexus-host-request/v1', 'GET', target, timestamp, nonce].join('\n');
     const signature = toB64url(await o.sign(message));
-    let res: { status: number; json(): Promise<unknown> };
-    try {
-      res = await f(base + target, {
-        method: 'GET',
-        redirect: 'error',
-        headers: {
-          accept: 'application/json',
-          'x-nexus-host-enrolment': o.enrolmentId,
-          'x-nexus-host-timestamp': timestamp,
-          'x-nexus-host-nonce': nonce,
-          'x-nexus-host-signature': signature,
-        },
-      });
-    } catch {
-      throw new NexusHostGrantError(0, null);
-    }
+    // A signer that returned after the deadline must not start a late request.
+    signal.throwIfAborted();
+    const res = await f(base + target, {
+      method: 'GET',
+      redirect: 'error',
+      signal,
+      headers: {
+        accept: 'application/json',
+        'x-nexus-host-enrolment': o.enrolmentId,
+        'x-nexus-host-timestamp': timestamp,
+        'x-nexus-host-nonce': nonce,
+        'x-nexus-host-signature': signature,
+      },
+    });
+    onStatus(res.status);
     const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    signal.throwIfAborted();
     const data = (
       body && typeof body.data === 'object' && body.data !== null ? body.data : body
     ) as Record<string, unknown> | null;
-    if (
-      res.status !== 200 ||
-      !data ||
-      typeof data.grant !== 'string' ||
-      typeof data.exp !== 'number'
-    ) {
+    if (res.status !== 200) {
       const err =
         body && typeof body.error === 'object' && body.error !== null
           ? (body.error as Record<string, unknown>)
@@ -272,25 +326,99 @@ export function createNexusHostGrantSource(o: NexusHostGrantSourceOptions): {
             : null;
       throw new NexusHostGrantError(res.status, reason);
     }
-    const refreshAfter =
-      typeof data.refresh_after === 'number' ? data.refresh_after : data.exp - 6 * 3600;
-    return { grant: data.grant, exp: data.exp, refreshAfter };
+    const exp = data?.exp;
+    if (
+      !data ||
+      typeof data.grant !== 'string' ||
+      data.grant.length === 0 ||
+      typeof exp !== 'number' ||
+      !Number.isSafeInteger(exp) ||
+      exp <= Math.floor(now() / 1000) + GRANT_EXPIRY_MARGIN_SECONDS ||
+      (data.refresh_after !== undefined &&
+        (typeof data.refresh_after !== 'number' || !Number.isSafeInteger(data.refresh_after)))
+    ) {
+      throw new NexusHostGrantError(200, 'invalid-grant-response');
+    }
+    const refreshAfter = Math.min(
+      typeof data.refresh_after === 'number' ? data.refresh_after : exp - 6 * 3600,
+      exp - GRANT_EXPIRY_MARGIN_SECONDS,
+    );
+    return { grant: data.grant, exp, refreshAfter };
   }
+
+  async function refresh(): Promise<NexusHostGrant> {
+    const ctl = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let observedStatus = 0;
+    try {
+      const deadline = new Promise<never>((_, refuse) => {
+        timer = setTimeout(() => {
+          // A stalled error body must not turn a known authority refusal into a retryable outage.
+          const status = authorityRefusal(observedStatus) ? observedStatus : 0;
+          refuse(new NexusHostGrantError(status, 'grant-fetch-timeout'));
+          ctl.abort();
+        }, timeoutMs);
+      });
+      // Promise.race also bounds an injected transport/body that ignores the
+      // signal. A late response cannot update the cache.
+      cached = await Promise.race([
+        fetchGrant(ctl.signal, (status) => {
+          observedStatus = status;
+        }),
+        deadline,
+      ]);
+      failures = 0;
+      lastFailure = null;
+      retryAt = 0;
+      return cached;
+    } catch (error) {
+      const err =
+        error instanceof NexusHostGrantError
+          ? error
+          : new NexusHostGrantError(authorityRefusal(observedStatus) ? observedStatus : 0, null);
+      lastFailure = err;
+      const at = now();
+      if (!transient(err) || !usable(cached, at)) cached = null;
+      failures = Math.min(failures + 1, 6);
+      const delay = Math.min(GRANT_RETRY_MAX_MS, GRANT_RETRY_MIN_MS * 2 ** (failures - 1));
+      retryAt = at + delay;
+      if (cached) retryAt = Math.min(retryAt, (cached.exp - GRANT_EXPIRY_MARGIN_SECONDS) * 1000);
+      throw err;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   return {
     async get(force = false): Promise<NexusHostGrant> {
-      const nowS = Math.floor(now() / 1000);
-      if (!force && cached && nowS < cached.refreshAfter && nowS < cached.exp - 60) return cached;
-      inflight ??= fetchGrant().finally(() => {
-        inflight = null;
-      });
+      const at = now();
+      // Forced renewal may follow a relay rejection: do not reuse the old value.
+      if (force) cached = null;
+      if (!inflight) {
+        if (!force && usable(cached, at) && Math.floor(at / 1000) < cached.refreshAfter)
+          return cached;
+        if (!force && lastFailure && at < retryAt) {
+          if (transient(lastFailure) && usable(cached, at)) return cached;
+          throw lastFailure;
+        }
+        inflight = refresh().finally(() => {
+          inflight = null;
+        });
+      }
       try {
-        cached = await inflight;
+        const grant = await inflight;
+        if (!usable(grant, now())) {
+          cached = null;
+          throw new NexusHostGrantError(200, 'invalid-grant-response');
+        }
+        return grant;
       } catch (err) {
-        // A failed refresh keeps serving a grant that is still in date.
-        if (cached && nowS < cached.exp - 60) return cached;
+        // An auth/validation refusal is not an outage. Do not serve an old
+        // grant after it, or use a grant past its margin on the *new* clock.
+        if (!force && err instanceof NexusHostGrantError && transient(err) && usable(cached, now()))
+          return cached;
         throw err;
       }
-      return cached;
     },
   };
 }
