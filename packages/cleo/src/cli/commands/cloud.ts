@@ -206,6 +206,11 @@ const pushSubCommand = rejectPositionals(
         description:
           'Keep the write lease after the push (another device cannot push until it expires or `cleo cloud lease release`).',
       },
+      'confirm-missing': {
+        type: 'boolean',
+        description:
+          'Say that the files which are gone from this store since its last snapshot were removed on purpose. Without it, missing document bytes or a sudden large loss stop the snapshot, and other missing files stay a warning.',
+      },
       'api-url': NEXUS_API_URL_ARG,
       json: JSON_ARG,
     },

@@ -247,7 +247,12 @@ import {
   nexusProjectDataKey,
   unlockNexusAccountKey,
 } from './nexus-vault-keys.js';
-import { snapshotRefusedWarning, type VaultStreamState } from './nexus-vault-state.js';
+import {
+  filesMissingWarning,
+  missingSchema,
+  snapshotRefusedWarning,
+  type VaultStreamState,
+} from './nexus-vault-state.js';
 import { completeOwedRebinds } from './replica-rebind.js';
 import {
   acceptSignedOutHistory,
@@ -569,12 +574,196 @@ function otherReplicaError(
 }
 
 /** Keep a refused snapshot for `cloud status` and `cloud verify` (T16797). */
-function recordRefusal(conn: NexusVaultConnection, t: VaultTarget, err: unknown): void {
+function recordRefusal(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  err: unknown,
+  files: readonly string[] = [],
+): void {
   if (!(err instanceof NexusAccountError) || err.code !== 'E_NEXUS_VAULT_REFUSED') return;
   conn.state.saveRefusal(conn.apiUrl, conn.userId, t.streamId, t.storeRoot, {
     reason: err.message,
     fix: err.fix ?? '',
+    ...(files.length > 0 ? { files: [...files].sort() } : {}),
   });
+}
+
+/** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
+const bringsFilesBack = (syncs: boolean): string =>
+  syncs
+    ? '`cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here'
+    : '`cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before';
+
+/** The command that says missing files were removed on purpose (T16798). */
+const CONFIRM_MISSING = 'If they were removed on purpose, run `cleo cloud push --confirm-missing`';
+
+/** Of a snapshot's files, those only snapshots carry: not git's, not this machine's (T16798). */
+function snapshotsOwn(
+  t: VaultTarget,
+  git: GitTracking,
+  synced: VaultStreamState | null,
+  paths: readonly string[],
+): string[] {
+  const marked = new Set(syncedMarks(t, synced));
+  return paths.filter(
+    (p) =>
+      !inventoryExcluded(p) &&
+      !staysHere(t, p) &&
+      !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
+  );
+}
+
+/**
+ * Whether a store that writes the journal lacks files of the snapshot it last
+ * synced: a pull of that same snapshot brings them back (T16798).
+ */
+async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boolean> {
+  if (synced.files === undefined || !fs.existsSync(t.dbPath)) return false;
+  if ((await readGenesisCut(t.dbPath, t.streamId)) === undefined) return false;
+  const git = gitTracking(t);
+  if (git.mode === 'unknown') return false;
+  const { sectionRoot } = sectionScan(t);
+  const { readRemovedFiles } = await import('../store/snapshot-files.js');
+  const removed = readRemovedFiles(sectionRoot);
+  return snapshotsOwn(t, git, synced, Object.keys(synced.files)).some(
+    (p) => !removed.has(p) && !fs.existsSync(path.join(sectionRoot, p)),
+  );
+}
+
+/** What {@link checkMissingFiles} found, for the snapshot that may go up. */
+interface MissingChecked {
+  /** What to record with the snapshot: the files it lacks, or null for none. */
+  readonly missing: NonNullable<VaultStreamState['missing']> | null;
+  /** The person confirmed that files are gone, so the server may take fewer. */
+  readonly confirmed: boolean;
+}
+
+/** The files a person was told are missing: only these does `--confirm-missing` confirm (T16798). */
+const toldMissing = (synced: VaultStreamState | null): string[] => [
+  ...new Set([...(synced?.missing?.files ?? []), ...(synced?.refused?.files ?? [])]),
+];
+
+/** Say which files `--confirm-missing` confirmed. */
+async function sayConfirmed(warnings: CloudWarning[], files: readonly string[]): Promise<void> {
+  const { namedByFolder } = await import('../store/snapshot-files.js');
+  warnings.push({
+    code: 'W_NEXUS_FILES_CONFIRMED',
+    message:
+      files.length > 0
+        ? `confirmed as removed on purpose: ${namedByFolder(files)}`
+        : 'nothing to confirm: no missing file was named before',
+  });
+}
+
+/**
+ * Compare the files of the next snapshot by name with the last one this store
+ * synced (T16798), before anything is uploaded. Bytes the store still refers to
+ * and a sudden large loss stop the snapshot. Other missing files are a warning
+ * that is kept until they are back or `--confirm-missing` ends it. That confirms
+ * only what was named before; a file nobody was told about is judged as ever.
+ *
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED`, which names the files and the way back.
+ */
+async function checkMissingFiles(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint | null;
+  readonly synced: VaultStreamState | null;
+  readonly git: GitTracking;
+  /** The paths of the next snapshot's plain files, and its `cleo.db`. */
+  readonly files: ReadonlySet<string>;
+  readonly dbPath: string;
+  readonly confirm: boolean;
+  readonly warnings: CloudWarning[];
+}): Promise<MissingChecked> {
+  const { conn, t, parent, synced, git } = a;
+  if (parent === null) return { missing: null, confirmed: false };
+  let listed = synced?.files && Object.keys(synced.files);
+  if (listed === undefined) {
+    try {
+      listed = await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) =>
+        ((t.scope === 'global' ? manifest.global?.home : manifest.projects[0])?.files ?? [])
+          .filter((f) => !f.secret && f.gitTracked !== true)
+          .map((f) => f.relPath),
+      );
+    } catch (err) {
+      a.warnings.push({
+        code: 'W_NEXUS_FILES_NOT_COMPARED',
+        message: `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it (${failureText(err)}), so a file that is gone from here is not noticed this time`,
+      });
+      return { missing: synced?.missing ?? null, confirmed: false };
+    }
+  }
+  const { sectionRoot } = sectionScan(t);
+  const before = synced?.missing;
+  const own = snapshotsOwn(t, git, synced, listed);
+  // A file still on disk is not lost: a newer CLEO may keep its kind here.
+  const now = new Set([
+    ...a.files,
+    ...[...own, ...(before?.files ?? [])].filter((p) => fs.existsSync(path.join(sectionRoot, p))),
+  ]);
+  const { documentsByContent, missingFromSnapshot, namedByFolder, readRemovedFiles } = await import(
+    '../store/snapshot-files.js'
+  );
+  const { openNativeDatabase } = await import('../store/sqlite-native.js');
+  const db = openNativeDatabase(a.dbPath, { readonly: true, enableWal: false });
+  const told = new Set(a.confirm ? toldMissing(synced).filter((p) => !now.has(p)) : []);
+  let all: ReturnType<typeof missingFromSnapshot>;
+  let left: ReturnType<typeof missingFromSnapshot>;
+  try {
+    const removed = readRemovedFiles(sectionRoot);
+    const documentOf = documentsByContent(db);
+    const compare = (known: readonly string[]) =>
+      missingFromSnapshot({ known, now, documentOf, removed });
+    all = compare(own);
+    left = told.size > 0 ? compare(own.filter((p) => !told.has(p))) : all;
+  } finally {
+    db.close();
+  }
+  if (a.confirm) await sayConfirmed(a.warnings, [...told].sort());
+  const { referred, other, large } = left;
+  if (referred.length > 0 || large !== null) {
+    const documents = referred.slice(0, 10).map((r) => `${r.path} (document ${r.document})`);
+    const err = vaultError(
+      'E_NEXUS_VAULT_REFUSED',
+      [
+        referred.length > 0
+          ? `${referred.length} file(s) this store still refers to are gone: ${documents.join(', ')}${referred.length > documents.length ? ', …' : ''}`
+          : '',
+        large !== null
+          ? `much of the last snapshot is gone at once: ${large}. ${namedByFolder([...referred.map((r) => r.path), ...other])}`
+          : other.length > 0
+            ? `also gone: ${namedByFolder(other)}`
+            : '',
+      ]
+        .filter(Boolean)
+        .join('. '),
+      `no snapshot was written${isJournalSnapshot(parent) ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(isJournalSnapshot(parent))}. ${CONFIRM_MISSING}`,
+    );
+    recordRefusal(conn, t, err, all.paths);
+    throw err;
+  }
+  const confirmed = told.size > 0;
+  const files = [...new Set([...(before?.files ?? []), ...other])].filter(
+    (p) => !now.has(p) && !told.has(p),
+  );
+  if (files.length === 0) return { missing: null, confirmed };
+  const missing = {
+    since: before?.since ?? new Date().toISOString(),
+    snapshot: before?.snapshot ?? synced?.lastCheckpointId ?? parent.checkpointId,
+    files: files.sort(),
+  };
+  const warning = synced && filesMissingWarning({ ...synced, missing });
+  if (warning) a.warnings.push(warning);
+  return { missing, confirmed };
+}
+
+/** The stored snapshot has settled what CLEO commands said they removed (T16798). */
+async function forgetRemoved(t: VaultTarget): Promise<void> {
+  const { forgetRemovedFiles } = await import('../store/snapshot-files.js');
+  forgetRemovedFiles(sectionScan(t).sectionRoot);
 }
 
 /** Take (or renew) the stream's writer lease; `force` takes it from a live holder (a labelled fork). */
@@ -908,6 +1097,8 @@ function syncedState(
     // The mark carries the pushed snapshot's marks and digests (#1773 R6).
     const pushed = recorded.pushInFlight;
     const gitTracked = pushed.gitTracked ?? recorded.gitTracked;
+    // An older CLEO's mark says nothing of missing files: what was recorded stays (T16798).
+    const missing = pushed.missing === undefined ? recorded.missing : pushed.missing;
     return {
       state: {
         lastCheckpointId: head.checkpointId,
@@ -915,6 +1106,7 @@ function syncedState(
         updatedAt: head.createdAt,
         ...(gitTracked !== undefined ? { gitTracked } : {}),
         ...(pushed.files !== undefined ? { files: pushed.files } : {}),
+        ...(missing ? { missing } : {}),
       },
       adopted: head,
     };
@@ -930,6 +1122,8 @@ interface SyncRecord {
   files?: Readonly<Record<string, string>>;
   /** Only files were taken, so a refused snapshot of this store stays refused (T16797). */
   keepRefused?: true;
+  /** What the snapshot lacks of earlier ones (T16798); null once confirmed. */
+  missing?: VaultStreamState['missing'] | null;
   /** Another stream key to record it under (the stream a project's link names). */
   streamId?: string;
 }
@@ -955,6 +1149,7 @@ function saveSynced(
     gitTracked: t.scope === 'project' ? record.gitTracked : [],
     ...(record.files !== undefined ? { files: record.files } : {}),
     ...(record.keepRefused ? { keepRefused: true } : {}),
+    ...(record.missing !== undefined ? { missing: record.missing } : {}),
   });
 }
 
@@ -1462,9 +1657,17 @@ async function appendCheckpoint(a: {
   readonly onReplay?: (replay: { readonly maxSchemaVersion: number }) => void;
   /** Mints each attempt's checkpoint id before its upload (a genesis records them, T13302). */
   readonly mintCheckpointId?: () => string;
+  /** The files the snapshot lacks, and whether the person confirmed any (T16798). */
+  readonly missing?: MissingChecked['missing'];
+  readonly confirmed?: boolean;
 }): Promise<{ cp: Checkpoint; deltaSegmentSeq: number | null; cursor: PullCursor }> {
   const { conn, t, journal, parent, manifest, bundlePath, replicaId } = a;
-  const meansToDrop = await goalPartsLeftOut({ ...a, tables: manifest.tables });
+  const meansToDrop = [
+    ...new Set([
+      ...(await goalPartsLeftOut({ ...a, tables: manifest.tables })),
+      ...(a.confirmed ? [VAULT_FILES_KEY] : []),
+    ]),
+  ];
   let deltaSegmentSeq: number | null = null;
   let cp: Checkpoint | null = null;
   let pushedWith: PullCursor | null = null;
@@ -1574,7 +1777,7 @@ async function appendCheckpoint(a: {
         err instanceof NexusError && (err.code === 'E_REGRESSION' || err.code === 'E_VALIDATION');
       if (countRefusal && attempt === 0) continue;
       if (countRefusal) {
-        throw snapshotRefusedError(err, undefined);
+        throw snapshotRefusedError(err, undefined, false, await namedMissing(a.missing));
       }
       throw err;
     }
@@ -1586,16 +1789,28 @@ async function appendCheckpoint(a: {
   return { cp, deltaSegmentSeq, cursor: pushedWith };
 }
 
+/** The files a snapshot lacks, by name, or nothing. */
+async function namedMissing(missing: MissingChecked['missing'] | undefined): Promise<string> {
+  if (!missing) return '';
+  const { namedByFolder } = await import('../store/snapshot-files.js');
+  return namedByFolder(missing.files);
+}
+
 /** A snapshot Cleo Nexus refused: its own reason and advice, else `fallback` (T16797). */
-function snapshotRefusedError(err: NexusError, fallback: string | undefined): NexusAccountError {
+function snapshotRefusedError(
+  err: NexusError,
+  fallback: string | undefined,
+  syncs: boolean,
+  gone: string,
+): NexusAccountError {
   const advice = serverAdvice(err);
   return vaultError(
     'E_NEXUS_VAULT_REFUSED',
-    `the server refused the snapshot: ${err.message}`,
+    `the server refused the snapshot: ${err.message}${gone ? `. Gone from this store: ${gone}` : ''}`,
     advice === null
       ? fallback
       : err.details?.['refusal'] === 'snapshot-drops'
-        ? `${advice} If this copy only lost files, \`cleo cloud pull --force\` brings them back from the newest snapshot: it says first what it replaces, and saves this copy before.`
+        ? `${advice} If this copy only lost files, ${bringsFilesBack(syncs)}.${gone ? ` ${CONFIRM_MISSING}.` : ''}`
         : advice,
   );
 }
@@ -1866,7 +2081,12 @@ async function snapshotAuthoritativeTables(
 async function pushJournalCheckpoint(
   conn: NexusVaultConnection,
   key: NexusAccountKey,
-  opts: NexusVaultCommandOptions & { force?: boolean; hold?: boolean; allowUnreleased?: boolean },
+  opts: NexusVaultCommandOptions & {
+    force?: boolean;
+    hold?: boolean;
+    allowUnreleased?: boolean;
+    confirmMissing?: boolean;
+  },
   scope: CloudVaultScope,
   warnings: CloudWarning[],
 ): Promise<CloudPushResult> {
@@ -1953,7 +2173,7 @@ async function pushJournalCheckpoint(
         } | null;
       };
       let snap: Taken | null = null;
-      const { bundlePath, vault, gitTracked, files } = await exportAndRead(
+      const { bundlePath, vault, gitTracked, files, dbPath } = await exportAndRead(
         t,
         work,
         `cloud-vault-${scope}`,
@@ -2051,7 +2271,12 @@ async function pushJournalCheckpoint(
         window.txns.length === 0 &&
         compareVaultManifests(vault, comparable(parent.manifest, git)).every((r) => r.match)
       ) {
-        saveSynced(conn, t, parent, { gitTracked, files: syncFiles(files) });
+        saveSynced(conn, t, parent, {
+          gitTracked,
+          files: syncFiles(files),
+          ...(opts.confirmMissing ? { missing: null } : {}),
+        });
+        if (opts.confirmMissing) await sayConfirmed(warnings, toldMissing(synced));
         warnings.push(...conn.state.drainWarnings());
         return {
           apiUrl: conn.apiUrl,
@@ -2066,6 +2291,19 @@ async function pushJournalCheckpoint(
           warnings,
         };
       }
+      const { missing, confirmed } = await checkMissingFiles({
+        conn,
+        t,
+        journal,
+        signers: key.signers,
+        parent,
+        synced,
+        git,
+        files: new Set(files.keys()),
+        dbPath,
+        confirm: opts.confirmMissing === true,
+        warnings,
+      });
       const tables: Manifest['tables'] = {
         ...vault.tables,
         [VAULT_FORMAT_KEY]: vaultFormatEntry(hashKeyOf(t.dataKey)),
@@ -2147,7 +2385,11 @@ async function pushJournalCheckpoint(
           t.streamId,
           t.storeRoot,
           parent.checkpointId,
-          { gitTracked: t.scope === 'project' ? gitTracked : [], files: syncFiles(files) },
+          {
+            gitTracked: t.scope === 'project' ? gitTracked : [],
+            files: syncFiles(files),
+            missing,
+          },
         );
         let cp: Checkpoint;
         try {
@@ -2169,7 +2411,7 @@ async function pushJournalCheckpoint(
               replicas: { ...cursor.replicas },
             },
             parentCheckpointId: parent.checkpointId,
-            meansToDrop,
+            meansToDrop: [...new Set([...meansToDrop, ...(confirmed ? [VAULT_FILES_KEY] : [])])],
           });
         } catch (err) {
           if (err instanceof NexusError && err.code === 'E_LINEAGE') {
@@ -2195,11 +2437,14 @@ async function pushJournalCheckpoint(
               vaultOnlyChanged
                 ? 'nothing was written; this snapshot changed files or databases the journal never carries, and a Cleo Nexus server without snapshot-authoritative keys (T12999) reconciles them against the journal: upgrade the server, then push again (if another device wrote during the push, `cleo cloud sync` first)'
                 : 'nothing was written; another device may have written during the push: run `cleo cloud sync`, then push again',
+              true,
+              await namedMissing(missing),
             );
           }
           throw err;
         }
-        saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
+        saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files), missing });
+        await forgetRemoved(t);
         if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
         warnings.push(...conn.state.drainWarnings());
         return {
@@ -2216,7 +2461,7 @@ async function pushJournalCheckpoint(
         };
       } catch (err) {
         await releaseLeaseQuietly(conn, t);
-        recordRefusal(conn, t, err);
+        recordRefusal(conn, t, err, missing?.files);
         throw err;
       }
     } finally {
@@ -2229,6 +2474,7 @@ async function pushNexusVaultImpl(
   opts: NexusVaultCommandOptions & {
     force?: boolean;
     hold?: boolean;
+    confirmMissing?: boolean;
     allowUnreleased?: boolean;
   } = {},
 ): Promise<CloudPushResult> {
@@ -2289,6 +2535,7 @@ async function pushNexusVaultImpl(
     saveSynced(conn, t, adopted, {
       gitTracked: syncedMarks(t, synced),
       ...(synced?.files !== undefined ? { files: synced.files } : {}),
+      missing: synced?.missing ?? null,
     });
   }
   // Another device pushed since this store last synced: only `--force` pushes
@@ -2309,7 +2556,7 @@ async function pushNexusVaultImpl(
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
   const work = tempDir('cleo-vault-push-');
   try {
-    const { bundlePath, vault, gitTracked, files } = await exportAndRead(
+    const { bundlePath, vault, gitTracked, files, dbPath } = await exportAndRead(
       t,
       work,
       `cloud-vault-${scope}`,
@@ -2334,7 +2581,12 @@ async function pushNexusVaultImpl(
         r.table === VAULT_FILES_KEY && changes !== null ? changes.length === 0 : r.match,
       );
     if (parent && unchanged) {
-      saveSynced(conn, t, parent, { gitTracked, files: syncFiles(files) });
+      saveSynced(conn, t, parent, {
+        gitTracked,
+        files: syncFiles(files),
+        ...(opts.confirmMissing ? { missing: null } : {}),
+      });
+      if (opts.confirmMissing) await sayConfirmed(warnings, toldMissing(synced));
       warnings.push(...conn.state.drainWarnings());
       return {
         apiUrl: conn.apiUrl,
@@ -2351,6 +2603,19 @@ async function pushNexusVaultImpl(
     }
     // A change onto a checkpoint/v3 head: refused before the lease (T13034).
     if (parent && isJournalSnapshot(parent)) throw journalStreamRefusal(t, parent);
+    const { missing, confirmed } = await checkMissingFiles({
+      conn,
+      t,
+      journal,
+      signers: key.signers,
+      parent,
+      synced,
+      git,
+      files: new Set(files.keys()),
+      dbPath,
+      confirm: opts.confirmMissing === true,
+      warnings,
+    });
 
     // A table the parent lists must stay listed (0 rows when it is gone); the
     // parent's annotations (fork label, format record) are not tables and are
@@ -2390,7 +2655,11 @@ async function pushNexusVaultImpl(
         t.streamId,
         t.storeRoot,
         parent?.checkpointId ?? null,
-        { gitTracked: t.scope === 'project' ? gitTracked : [], files: syncFiles(files) },
+        {
+          gitTracked: t.scope === 'project' ? gitTracked : [],
+          files: syncFiles(files),
+          missing,
+        },
       );
       const { cp, deltaSegmentSeq } = await appendCheckpoint({
         conn,
@@ -2402,8 +2671,11 @@ async function pushNexusVaultImpl(
         bundlePath,
         replicaId,
         files: new Set(files.keys()),
+        missing,
+        confirmed,
       });
-      saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
+      saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files), missing });
+      await forgetRemoved(t);
       if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
       warnings.push(...conn.state.drainWarnings());
       return {
@@ -2420,7 +2692,7 @@ async function pushNexusVaultImpl(
       };
     } catch (err) {
       await releaseLeaseQuietly(conn, t);
-      recordRefusal(conn, t, err);
+      recordRefusal(conn, t, err, missing?.files);
       throw err;
     }
   } finally {
@@ -2452,6 +2724,8 @@ const GenesisSaved = z.object({
   replayPin: ReplayPin,
   gitTracked: z.array(z.string()),
   files: z.record(z.string(), z.string()),
+  /** What the snapshot lacks of earlier ones (T16798). */
+  missing: missingSchema.nullish(),
   /** Every checkpoint id an upload of this genesis was attempted under (T13302). */
   checkpointIds: z.array(z.string()).default([]),
 });
@@ -2592,7 +2866,11 @@ async function enableSyncPushImpl(
     if (stored) {
       journal.verifyCheckpoint(stored, key.signers);
       const replicaSeqFloor = stored.replicas[replicaId]?.lastReplicaSeq ?? null;
-      saveSynced(conn, t, stored, { gitTracked: kept?.gitTracked ?? [], files: kept?.files ?? {} });
+      saveSynced(conn, t, stored, {
+        gitTracked: kept?.gitTracked ?? [],
+        files: kept?.files ?? {},
+        ...(kept?.missing !== undefined ? { missing: kept.missing } : {}),
+      });
       completeGenesis(db, {
         stream: t.streamId,
         replica: replicaId,
@@ -2821,6 +3099,19 @@ async function enableSyncPushImpl(
               trackedForPush(t, git, synced),
               { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
             );
+            const { missing } = await checkMissingFiles({
+              conn,
+              t,
+              journal,
+              signers: key.signers,
+              parent,
+              synced,
+              git,
+              files: new Set(exported.files.keys()),
+              dbPath: exported.dbPath,
+              confirm: false,
+              warnings,
+            });
             snap.taken = {
               bundlePath: exported.bundlePath,
               record: {
@@ -2829,6 +3120,7 @@ async function enableSyncPushImpl(
                 replayPin: replayPinOf(db),
                 gitTracked: exported.gitTracked,
                 files: syncFiles(exported.files),
+                missing,
                 checkpointIds: [],
               },
             };
@@ -2930,7 +3222,11 @@ async function enableSyncPushImpl(
     const replicaSeqFloor = cursor.replicas[replicaId]?.replicaSeq ?? null;
     // Synced first: a crash before completeGenesis leaves the cut pending,
     // and the next run adopts this checkpoint by its recorded id (T13302).
-    saveSynced(conn, t, cp, { gitTracked: record.gitTracked, files: record.files });
+    saveSynced(conn, t, cp, {
+      gitTracked: record.gitTracked,
+      files: record.files,
+      ...(record.missing !== undefined ? { missing: record.missing } : {}),
+    });
     completeGenesis(db, {
       stream: t.streamId,
       replica: replicaId,
@@ -4355,8 +4651,10 @@ function keepGlobalConfigLocalKeys(
  * `cleo.db` is never touched. Refused when this store's own files or databases
  * changed since its last sync, unless each change already equals the head's
  * copy (a doc body the journal delivered, T13813); a store that never synced
- * keeps the files it has (T13020). The head is then recorded as synced, so a
- * journal push follows it.
+ * keeps the files it has (T13020). When this store already synced the head, only
+ * what is missing here is placed and nothing is replaced: its own edits are
+ * newer (T16798). The head is then recorded as synced, so a journal push
+ * follows it.
  */
 async function pullVaultOnlyEntries(a: {
   readonly conn: NexusVaultConnection;
@@ -4372,6 +4670,7 @@ async function pullVaultOnlyEntries(a: {
   readonly releaseStore?: () => Promise<void>;
 }): Promise<CloudRestoreResult> {
   const { conn, key, t, journal, target, last, git, synced, warnings } = a;
+  const onlyMissing = last?.checkpointId === target.checkpointId;
   const read = await localManifest(t, git, untrackedComparison(t, git, synced), last?.manifest);
   // Local changes since the last sync, judged against the head once its files are read (T13813).
   const fileChanges =
@@ -4385,7 +4684,9 @@ async function pullVaultOnlyEntries(a: {
           .filter(
             (k) =>
               k === VAULT_FILES_KEY ||
-              read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash,
+              // Gone here is no edit to protect: the pull brings it back (T16798).
+              (read.manifest.tables[k] !== undefined &&
+                read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash),
           )
       : [];
   const work = tempDir('cleo-vault-pull-');
@@ -4411,9 +4712,10 @@ async function pullVaultOnlyEntries(a: {
       );
     }
     // A changed file the head holds byte for byte (a doc body the journal delivered) is no change to keep,
-    // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot.
+    // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot. A file
+    // that is only gone here is brought back (T16798).
     const ownFiles = (fileChanges ?? []).filter(
-      (p) => staged.files.has(p) && read?.files.get(p) !== staged.files.get(p),
+      (p) => staged.files.has(p) && read?.files.has(p) && read.files.get(p) !== staged.files.get(p),
     );
     const changed = changedKeys.flatMap((k) =>
       k !== VAULT_FILES_KEY
@@ -4424,7 +4726,7 @@ async function pullVaultOnlyEntries(a: {
             ? [`${k}: ${ownFiles.slice(0, 5).join(', ')}${ownFiles.length > 5 ? ', …' : ''}`]
             : [],
     );
-    if (changed.length > 0) {
+    if (changed.length > 0 && !onlyMissing) {
       throw vaultError(
         'E_NEXUS_VAULT_LOCAL_CHANGES',
         `this store's files or databases changed since its last cloud sync (${changed.slice(0, 8).join(', ')}); pulling the snapshot's would overwrite them`,
@@ -4443,13 +4745,28 @@ async function pullVaultOnlyEntries(a: {
       globalConfig !== null && fs.existsSync(globalConfig)
         ? readGlobalConfigLocalKeys(globalConfig)
         : new Map<string, string | null>();
+    const { missingFromSnapshot, namedByFolder, readRemovedFiles } = await import(
+      '../store/snapshot-files.js'
+    );
+    const removed = readRemovedFiles(sectionRoot);
+    const isHere = (rel: string) => fs.existsSync(path.join(sectionRoot, rel));
+    const known = snapshotsOwn(t, git, synced, Object.keys(synced?.files ?? {}));
+    // Files this store lost and the snapshot does not have either: only the list still knows them (T16798).
+    const lost = missingFromSnapshot({
+      known: known.filter((p) => !staged.files.has(p)),
+      now: new Set([...(read?.files.keys() ?? []), ...known.filter(isHere)]),
+      documentOf: () => null,
+      removed,
+    }).other;
+    const broughtBack = known.filter((p) => staged.files.has(p) && !isHere(p) && !removed.has(p));
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
       !staysHere(t, rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
-      (last !== undefined || !fs.existsSync(path.join(sectionRoot, rel)));
+      // What a CLEO command removed here on purpose stays away (T16798).
+      (isHere(rel) ? last !== undefined && !onlyMissing : !removed.has(rel));
     for (const f of section?.files ?? []) {
       if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
       const dst = path.join(sectionRoot, f.relPath);
@@ -4472,7 +4789,23 @@ async function pullVaultOnlyEntries(a: {
       gitTracked: snapshotGitTracked(manifest, t),
       files: syncFiles(staged.files),
       keepRefused: true,
+      ...(lost.length > 0
+        ? {
+            missing: {
+              since: synced?.missing?.since ?? new Date().toISOString(),
+              snapshot:
+                synced?.missing?.snapshot ?? synced?.lastCheckpointId ?? target.checkpointId,
+              files: [...new Set([...(synced?.missing?.files ?? []), ...lost])].sort(),
+            },
+          }
+        : {}),
     });
+    if (broughtBack.length > 0) {
+      warnings.push({
+        code: 'W_NEXUS_FILES_BROUGHT_BACK',
+        message: `these files were gone from this store and are back from the snapshot: ${namedByFolder(broughtBack)}. If you deleted one on purpose, delete it again: the next \`cleo cloud push\` names it and says how to confirm`,
+      });
+    }
     return {
       apiUrl: conn.apiUrl,
       scope: t.scope,
@@ -4565,10 +4898,16 @@ async function restoreNexusVaultImpl(
     saveSynced(conn, t, adopted, {
       gitTracked: syncedMarks(t, synced),
       ...(synced?.files !== undefined ? { files: synced.files } : {}),
+      missing: synced?.missing ?? null,
     });
   }
   const names = await deviceNames(conn);
-  if (opts.mode === 'pull' && synced?.lastCheckpointId === target && opts.force !== true) {
+  if (
+    opts.mode === 'pull' &&
+    synced?.lastCheckpointId === target &&
+    opts.force !== true &&
+    !(await lacksFiles(t, synced))
+  ) {
     const cp = cps.find((c) => c.checkpointId === target) ?? null;
     const unread =
       target === head.headCheckpointId
@@ -5392,6 +5731,8 @@ export function pushNexusVault(
   opts: NexusVaultCommandOptions & {
     force?: boolean;
     hold?: boolean;
+    /** The files that are gone from this store were removed on purpose (T16798). */
+    confirmMissing?: boolean;
     /** Push the journal although `sync.push` is unreleased (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
   } = {},

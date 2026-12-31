@@ -85,7 +85,7 @@ function activityLimitArg(args: Args): number | undefined {
 }
 
 /**
- * `cleo cloud push [--scope] [--force] [--hold]`.
+ * `cleo cloud push [--scope] [--force] [--hold] [--confirm-missing]`.
  *
  * @param args - Parsed args.
  */
@@ -97,6 +97,7 @@ export async function runCloudPush(args: Args): Promise<void> {
         ...common(args, 'cloud.push'),
         force: args['force'] === true,
         hold: args['hold'] === true,
+        confirmMissing: args['confirm-missing'] === true,
       }),
     (r) =>
       r.status === 'up-to-date'

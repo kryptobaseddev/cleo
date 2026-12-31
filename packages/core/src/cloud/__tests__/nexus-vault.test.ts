@@ -7987,7 +7987,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
       expect(refused.message).toContain('this one has less of zz_vault_files');
       expect(refused.fix).toContain('This one was not stored, so nothing is lost.');
-      expect(refused.fix).toContain('cleo cloud pull --force');
+      expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
       expect(refused.fix).not.toContain('upgrade');
 
       const said = async () => {
@@ -8095,6 +8095,242 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(pushed.status).toBe('pushed');
       expect(pushed.forked).toBe(false);
       expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
+    }, 120_000);
+
+    /** One journalling computer with a document, some notes, and a snapshot of them. */
+    async function withFiles(bodiesOnStream = false) {
+      // With them a sync brings a lost body back by itself.
+      fake.attachmentRoutes = bodiesOnStream;
+      const { a, aDb } = await journalDevices(false);
+      const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
+      const text = Buffer.from('# the guide\n');
+      const sha = createHash('sha256').update(text).digest('hex');
+      const at = (rel: string) => path.join(a.root, '.cleo', rel);
+      const put = (rel: string, body: string | Buffer = `text of ${rel}`) => {
+        fs.mkdirSync(path.dirname(at(rel)), { recursive: true });
+        fs.writeFileSync(at(rel), body);
+      };
+      const write = (statement: string) => on(a, async () => (await storeOf(aDb)).exec(statement));
+      await write(
+        `INSERT INTO docs_attachments (id, sha256, attachment_json, slug) VALUES ('d1', '${sha}', '{"kind":"blob"}', 'the-guide')`,
+      );
+      const bytes = `blobs/blobs/${sha}`;
+      put(bytes, text);
+      for (let i = 0; i < 60; i++) put(`notes/n${i}.md`);
+      for (let i = 0; i < 12; i++) put(`plans/p${i}.md`);
+      const push = (extra: Record<string, unknown> = {}) =>
+        on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true, ...extra })));
+      expect((await push()).status).toBe('pushed');
+      fake.statusInFull = true;
+      const codes = async () =>
+        (await on(a, () => getNexusCloudStatus(vopts(a)))).warnings.map((w) => w.code);
+      const snapshots = () => fake.stream(STREAM).checkpoints.length;
+      return { a, aDb, at, put, write, bytes, push, codes, snapshots };
+    }
+    const MISSING = 'W_NEXUS_FILES_MISSING';
+
+    it('T16798: a lost document stops the snapshot although the count is the same; changes sync, and the pull brings it back', async () => {
+      const { a, at, put, write, bytes, push, codes, snapshots } = await withFiles();
+      fs.rmSync(at(bytes));
+      put('notes/new.md');
+      await write(insertTask('T60', 'sent all the same'));
+      const before = snapshots();
+      const refused = await failure(push());
+      expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refused.message).toContain(`${bytes} (document the-guide)`);
+      expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
+      expect(refused.fix).toContain('cleo cloud push --confirm-missing');
+      expect(snapshots()).toBe(before);
+      const sent = fake.stream(STREAM).segments.flatMap((x) => Object.entries(x.deltas));
+      expect(sent.at(-1)).toEqual(['tasks_tasks', { created: 1, deleted: 0 }]);
+      expect(await codes()).toContain(REFUSED);
+
+      put('notes/n1.md', 'edited since');
+      const pulled = await on(a, () =>
+        restoreNexusVault(vopts(a, { mode: 'pull', releaseStore: async () => {} })),
+      );
+      expect(pulled).toMatchObject({ status: 'restored', replica: null });
+      expect(fs.readFileSync(at(bytes), 'utf8')).toBe('# the guide\n');
+      expect(
+        pulled.warnings.find((w) => w.code === 'W_NEXUS_FILES_BROUGHT_BACK')?.message,
+      ).toContain(bytes);
+      expect(fs.readFileSync(at('notes/n1.md'), 'utf8')).toBe('edited since');
+      expect(fs.existsSync(at('notes/new.md'))).toBe(true);
+      await write(insertTask('T61', 'after'));
+      expect((await push()).status).toBe('pushed');
+      expect(await codes()).not.toContain(REFUSED);
+    }, 120_000);
+
+    it('T16798: a lost document whose bytes are on the stream comes back with the sync of the push', async () => {
+      const { at, bytes, put, push } = await withFiles(true);
+      fs.rmSync(at(bytes));
+      put('notes/new.md');
+      expect((await push()).status).toBe('pushed');
+      expect(fs.readFileSync(at(bytes), 'utf8')).toBe('# the guide\n');
+    }, 120_000);
+
+    it('T16798: another missing file is a warning that stays until it is back or confirmed', async () => {
+      const { at, put, write, push, codes } = await withFiles();
+      const gone = ['notes/n1.md', 'notes/n2.md'];
+      for (const rel of gone) fs.rmSync(at(rel));
+      const first = await push();
+      expect(first.status).toBe('pushed');
+      const said = first.warnings.find((w) => w.code === MISSING)?.message ?? '';
+      expect(said).toContain('notes: 2 (notes/n1.md, notes/n2.md)');
+      expect(said).toContain(first.parentCheckpointId ?? 'no parent');
+      expect(await codes()).toContain(MISSING);
+
+      // The next snapshots do not have them either: still told, still that snapshot.
+      put('notes/n1.md');
+      await write(insertTask('T62', 'later'));
+      const second = await push();
+      const still = second.warnings.find((w) => w.code === MISSING)?.message ?? '';
+      expect(still).toContain('notes: 1 (notes/n2.md)');
+      expect(still).toContain(first.parentCheckpointId ?? 'no parent');
+
+      // Confirmed when nothing else is new, too.
+      expect((await push({ confirmMissing: true })).status).toBe('up-to-date');
+      expect(await codes()).not.toContain(MISSING);
+    }, 120_000);
+
+    it('T16798: --confirm-missing confirms only what was named, and says what that is', async () => {
+      const { at, write, bytes, push, codes, snapshots } = await withFiles();
+      const confirmed = (r: { warnings: Array<{ code: string; message: string }> }) =>
+        r.warnings.find((w) => w.code === 'W_NEXUS_FILES_CONFIRMED')?.message;
+      fs.rmSync(at('notes/n1.md'));
+      expect((await push()).status).toBe('pushed');
+      // Nobody was told of these two yet.
+      fs.rmSync(at(bytes));
+      const before = snapshots();
+      const stopped = await failure(push({ confirmMissing: true }));
+      expect(stopped.message).toContain(`${bytes} (document the-guide)`);
+      expect(snapshots()).toBe(before);
+      expect(await codes()).toContain(MISSING);
+
+      // Named now, so confirmed with the note; a note lost since is still named.
+      fs.rmSync(at('notes/n2.md'));
+      const second = await push({ confirmMissing: true });
+      expect(second.status).toBe('pushed');
+      expect(confirmed(second)).toContain('notes: 1 (notes/n1.md)');
+      expect(confirmed(second)).toContain(bytes);
+      expect(second.warnings.find((w) => w.code === MISSING)?.message).toContain(
+        'notes: 1 (notes/n2.md)',
+      );
+      expect(fake.meantDrops.at(-1)).toEqual(['zz_vault_files']);
+      await write(insertTask('T64', 'after'));
+      expect(confirmed(await push({ confirmMissing: true }))).toContain('notes/n2.md');
+      expect(await codes()).not.toContain(MISSING);
+    }, 120_000);
+
+    it('T16798: a push whose answer was lost still knows what its snapshot lacks', async () => {
+      const { a, at, write, push, codes } = await withFiles();
+      fs.rmSync(at('notes/n1.md'));
+      let marked = '';
+      fake.afterCheckpoint = {
+        deviceId: a.deviceId,
+        run: async () => {
+          marked = fs.readFileSync(a.state.path, 'utf8');
+        },
+      };
+      await push();
+      // The process died before it recorded the stored snapshot.
+      expect(marked).toContain('pushInFlight');
+      fs.writeFileSync(a.state.path, marked);
+      await write(insertTask('T65', 'go on'));
+      const next = await push();
+      expect(next.warnings.find((w) => w.code === MISSING)?.message).toContain('notes/n1.md');
+      expect(await codes()).toContain(MISSING);
+    }, 120_000);
+
+    it("T16798: a plain pull brings a lost document back from another computer's snapshot, too", async () => {
+      const { a, b, bDb, file: note } = await lostFile();
+      fake.refuseDrops = false;
+      fake.attachmentRoutes = false;
+      const text = Buffer.from('# shared\n');
+      const sha = createHash('sha256').update(text).digest('hex');
+      const rel = path.join('.cleo', 'blobs', 'blobs', sha);
+      const push = (m: Machine) => on(m, () => pushNexusVault(vopts(m, { allowUnreleased: true })));
+      const aDb = path.join(a.root, '.cleo', 'cleo.db');
+      fs.mkdirSync(path.dirname(path.join(b.root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(b.root, rel), text);
+      await on(b, async () =>
+        (await storeOf(bDb)).exec(
+          `INSERT INTO docs_attachments (id, sha256, attachment_json, slug) VALUES ('d1', '${sha}', '{"kind":"blob"}', 'shared')`,
+        ),
+      );
+      expect((await push(b)).status).toBe('pushed');
+      await sync(a);
+      await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+      expect(fs.existsSync(path.join(a.root, rel))).toBe(true);
+      // Only rows change in B's next snapshot, so A may push over it.
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T66', 'rows only')));
+      expect((await push(b)).status).toBe('pushed');
+
+      fs.rmSync(path.join(a.root, rel));
+      await on(a, async () => (await storeOf(aDb)).exec(insertTask('T67', 'from A')));
+      const refused = await failure(push(a));
+      expect(refused.message).toContain('document shared');
+      expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
+      const pulled = await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+      expect(pulled).toMatchObject({ status: 'restored', replica: null });
+      expect(fs.readFileSync(path.join(a.root, rel), 'utf8')).toBe('# shared\n');
+      expect((await push(a)).status).toBe('pushed');
+      expect(fs.existsSync(note)).toBe(true);
+    }, 120_000);
+
+    it('T16798: a sudden large loss stops the snapshot, unless a CLEO command said that it removed the files', async () => {
+      const { a, at, push, codes, snapshots } = await withFiles();
+      const before = snapshots();
+      fs.rmSync(at('plans'), { recursive: true });
+      const folder = await failure(push());
+      expect(folder.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(folder.message).toContain('the whole folder plans (12 files)');
+      for (let i = 0; i < 20; i++) fs.rmSync(at(`notes/n${i}.md`));
+      expect((await failure(push())).message).toContain('plans (12 files)');
+      expect(snapshots()).toBe(before);
+
+      const { noteRemovedFiles, readRemovedFiles } = await import('../../store/snapshot-files.js');
+      const cleo = path.join(a.root, '.cleo');
+      noteRemovedFiles(
+        cleo,
+        Array.from({ length: 12 }, (_, i) => at(`plans/p${i}.md`)),
+      );
+      expect((await failure(push())).message).toContain('20 of 7');
+      noteRemovedFiles(
+        cleo,
+        Array.from({ length: 20 }, (_, i) => at(`notes/n${i}.md`)),
+      );
+      expect((await push()).status).toBe('pushed');
+      expect(await codes()).not.toContain(MISSING);
+      expect(readRemovedFiles(cleo).size).toBe(0);
+    }, 120_000);
+
+    it('T16798: without a list of the last snapshot it is read from the snapshot, or the push says that it cannot compare', async () => {
+      const { a, at, bytes, write, push } = await withFiles();
+      const forget = () => {
+        const state = JSON.parse(fs.readFileSync(a.state.path, 'utf8'));
+        for (const account of Object.values<{ streams: Record<string, { files?: unknown }> }>(
+          state.accounts,
+        )) {
+          for (const stream of Object.values(account.streams)) delete stream.files;
+        }
+        fs.writeFileSync(a.state.path, JSON.stringify(state));
+      };
+      forget();
+      const kept = fs.readFileSync(at(bytes));
+      fs.rmSync(at(bytes));
+      expect((await failure(push())).message).toContain('document the-guide');
+
+      fs.writeFileSync(at(bytes), kept);
+      fs.rmSync(at('notes/n1.md'));
+      const head = fake.stream(STREAM).checkpoints.at(-1);
+      const blob = fake.blobs.get(head?.blobSha256 ?? '');
+      if (!blob) throw new Error('fixture: no snapshot bytes');
+      blob.bytes = null;
+      await write(insertTask('T63', 'go on'));
+      const pushed = await push();
+      expect(pushed.status).toBe('pushed');
+      expect(pushed.warnings.map((w) => w.code)).toContain('W_NEXUS_FILES_NOT_COMPARED');
     }, 120_000);
 
     it('T16797: a retired store names the command that sends what it still holds, and it does', async () => {

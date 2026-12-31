@@ -43,6 +43,7 @@ import {
 } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { noteRemovedFiles } from './snapshot-files.js';
 
 /**
  * Minimal MIME-to-extension map for common attachment types.
@@ -298,6 +299,7 @@ export function collectBlobGarbage(
 ): BlobGarbageResult {
   const root = join(cleoDir, 'attachments', 'keep');
   const result = { deleted: [] as string[], waiting: 0, revived: 0 };
+  const removed: string[] = [];
   if (!existsSync(root)) return result;
   for (const prefix of readdirSync(root)) {
     let names: string[];
@@ -346,9 +348,11 @@ export function collectBlobGarbage(
         if (primary) rmSync(primary, { force: true });
         rmSync(keep, { force: true });
         rmSync(tomb, { force: true });
+        removed.push(...[primary, keep].filter(Boolean));
       }
     }
   }
+  noteRemovedFiles(cleoDir, removed);
   return result;
 }
 
