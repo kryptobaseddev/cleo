@@ -1487,7 +1487,7 @@ export class NexusDeviceStore {
         snap.fingerprint,
         () => this.assertRecoveryDirectory(directoryIdentity),
       );
-    }, false);
+    }, directoryIdentity);
   }
 
   /**
@@ -1563,7 +1563,7 @@ export class NexusDeviceStore {
 
   private async withLock<R>(
     fn: (signal: AbortSignal, warnings: string[]) => Promise<R>,
-    allowCreate = true,
+    recoveryDirectoryIdentity?: readonly string[],
   ): Promise<R> {
     const held = heldLocks.getStore();
     if (held?.has(this.location)) {
@@ -1573,13 +1573,13 @@ export class NexusDeviceStore {
       );
     }
     const warnings: string[] = [];
-    if (allowCreate) {
+    if (recoveryDirectoryIdentity === undefined) {
       const tightened = this.prepareDirectory();
       if (tightened !== null) warnings.push(tightened);
       this.seed();
     } else {
       // A recovery hold must not seed or chmod a missing/replaced home.
-      this.assertRecoveryDirectory();
+      this.assertRecoveryDirectory(recoveryDirectoryIdentity);
       if (this.readPrivate() === null) {
         throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
       }
@@ -1588,6 +1588,9 @@ export class NexusDeviceStore {
     const controller = new AbortController();
     let release: () => Promise<void>;
     try {
+      if (recoveryDirectoryIdentity !== undefined) {
+        this.assertRecoveryDirectory(recoveryDirectoryIdentity);
+      }
       release = await lockfile.lock(this.location, {
         stale: this.#lockStaleMs,
         retries: {
