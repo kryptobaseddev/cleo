@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.40.0
+version: 3.41.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.40.0
+  version: 3.41.0
   tier: core
   install: harness
   covers:
@@ -171,7 +171,9 @@ the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about 
 `cleo init` and `cleo upgrade` no longer seed the CleoOS hub (Pi extensions, CANT
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
 `cleo admin scaffold-hub` still does. `cleo init` no longer looks for `CLEOOS-IDENTITY.md`, which
-the package stopped shipping; a file of your own is still read (T16623).
+the package stopped shipping; a file of your own is still read (T16623). A file that `cleo init` reads
+from a package must be in that package: `scripts/packed-install-smoke.mjs` records every lookup and
+fails on one that only the repository has, and on an unknown warning of init (T16481).
 `cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
 (`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
 declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other
