@@ -14,6 +14,7 @@
  */
 
 import type { CodeReasonTrace, ReasonTraceStep } from '@cleocode/contracts';
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import {
   assessKnowledgeCoverage,
   KnowledgeSymbolAmbiguityError,
@@ -32,8 +33,8 @@ import {
   loadReadinessDependencyLookup,
 } from '../tasks/dependency-check.js';
 import type { BrainDecisionNode } from './brain-row-types.js';
-import { searchBrain } from './brain-search.js';
-import { searchSimilar } from './brain-similarity.js';
+import { searchBrain, warnNotByMeaning } from './brain-search.js';
+import { searchesWithProvider, searchSimilarAfterWords } from './brain-similarity.js';
 import { isCurrentDecisionCodeEvidence } from './decision-cross-link.js';
 import { EDGE_TYPES, liveEdgeSql } from './edge-types.js';
 import { graphMemoryAuthority } from './eligibility.js';
@@ -433,7 +434,10 @@ async function getTaskTitleFromBrain(
 
 export interface SimilarEntry {
   id: string;
+  /** No measure when `byWords` is set: then it is always 0. */
   distance: number;
+  /** Found by shared words, not by meaning (T16150). */
+  byWords?: true;
   type: string;
   title: string;
   text: string;
@@ -443,20 +447,47 @@ export interface SimilarEntry {
  * Find entries similar to a given brain.db entry.
  *
  * 1. Loads the source entry's text from brain.db.
- * 2. Calls searchSimilar() for vector-based similarity if embeddings exist.
+ * 2. Searches the stored vectors if embeddings exist.
  * 3. Falls back to FTS5 keyword search if no embeddings are available.
  * 4. Filters out the source entry itself.
  *
  * @param entryId - ID of the brain.db entry to find similar entries for
  * @param projectRoot - Project root directory
  * @param limit - Maximum results to return (default 10)
- * @returns Array of similar entries ranked by distance/relevance
+ * @returns Array of similar entries ranked by distance/relevance; use
+ *   {@link reasonSimilarWithStatus} to learn what became of the vectors.
  */
 export async function reasonSimilar(
   entryId: string,
   projectRoot: string,
   limit?: number,
 ): Promise<SimilarEntry[]> {
+  return (await reasonSimilarWithStatus(entryId, projectRoot, limit)).results;
+}
+
+/**
+ * {@link reasonSimilar} that also says what became of the vectors (T16150).
+ *
+ * Words never count as enough here, unlike in every other search: this one asks for
+ * meaning and is run on purpose. So a process without an embedding provider loads the
+ * cached model whenever vectors of it are stored.
+ *
+ * @param entryId - ID of the brain.db entry to find similar entries for
+ * @param projectRoot - Project root directory
+ * @param limit - Maximum results to return (default 10)
+ * @returns The similar entries, and `meaningSearch` unless the entry has no text. A
+ *   warning names the reason when the vectors could not be searched.
+ * @example
+ * ```ts
+ * const { results, meaningSearch } = await reasonSimilarWithStatus('O-abc123', root);
+ * ```
+ * @task T16150
+ */
+export async function reasonSimilarWithStatus(
+  entryId: string,
+  projectRoot: string,
+  limit?: number,
+): Promise<{ results: SimilarEntry[]; meaningSearch?: MeaningSearchStatus }> {
   const maxResults = limit ?? 10;
 
   // Load the source entry's text — initialize brain.db before accessor use
@@ -480,14 +511,16 @@ export async function reasonSimilar(
     if (row) sourceText = row.narrative ?? row.title;
   }
 
-  if (!sourceText) return [];
+  if (!sourceText) return { results: [] };
 
   // Try vector similarity first
-  const vecResults = await searchSimilar(sourceText, projectRoot, maxResults + 1);
-
-  if (vecResults.length > 0) {
-    return vecResults.filter((r) => r.id !== entryId).slice(0, maxResults);
-  }
+  const near = await searchSimilarAfterWords(sourceText, projectRoot, maxResults + 1, () => false);
+  if (near.unavailable) warnNotByMeaning(near.unavailable);
+  const meaningSearch = near.status;
+  const others = near.results.filter((r) => r.id !== entryId).slice(0, maxResults);
+  // Loaded on demand, the vectors leave out what is far: then the words may still know one.
+  if (others.length > 0 || (near.results.length > 0 && searchesWithProvider()))
+    return { results: others, meaningSearch };
 
   // FTS5 fallback: extract key terms and search
   const terms = sourceText
@@ -496,17 +529,19 @@ export async function reasonSimilar(
     .slice(0, 5)
     .join(' ');
 
-  if (!terms) return [];
+  if (!terms) return { results: [], meaningSearch };
 
   const ftsResults = await searchBrain(projectRoot, terms, { limit: maxResults + 5 });
 
   const entries: SimilarEntry[] = [];
+  // The contract wants a number, and words measure none: the mark says so (T16150).
+  const byWords = { distance: 0, byWords: true } as const;
 
   for (const d of ftsResults.decisions) {
     if (d.id === entryId) continue;
     entries.push({
       id: d.id,
-      distance: 0,
+      ...byWords,
       type: 'decision',
       title: d.decision,
       text: `${d.decision} — ${d.rationale}`,
@@ -517,7 +552,7 @@ export async function reasonSimilar(
     if (p.id === entryId) continue;
     entries.push({
       id: p.id,
-      distance: 0,
+      ...byWords,
       type: 'pattern',
       title: p.pattern,
       text: `${p.pattern} — ${p.context}`,
@@ -528,7 +563,7 @@ export async function reasonSimilar(
     if (l.id === entryId) continue;
     entries.push({
       id: l.id,
-      distance: 0,
+      ...byWords,
       type: 'learning',
       title: l.insight,
       text: `${l.insight} (source: ${l.source})`,
@@ -539,12 +574,12 @@ export async function reasonSimilar(
     if (o.id === entryId) continue;
     entries.push({
       id: o.id,
-      distance: 0,
+      ...byWords,
       type: 'observation',
       title: o.title,
       text: o.narrative ?? o.title,
     });
   }
 
-  return entries.slice(0, maxResults);
+  return { results: entries.slice(0, maxResults), meaningSearch };
 }
