@@ -120,6 +120,7 @@ export const MEMORY_CALLERS: Readonly<
     'packages/cleo/src/viewer/server.ts',
     'packages/cleo/templates/cleoos-hub/pi-extensions/cleo-cant-bridge.ts',
     'packages/core/src/cloud/doc-bytes.ts',
+    'packages/core/src/cloud/snapshot-file-loss.ts',
     'packages/core/src/decide/bench/source.ts',
     'packages/core/src/doctor/db-substrate.ts',
     'packages/core/src/doctor/superseded-store.ts',

@@ -34,9 +34,12 @@
 
 import { resolve } from 'node:path';
 import { CleoError, diagnoseUpgrade, runUpgrade, upgradeWorkflows } from '@cleocode/core/internal';
+import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from 'citty';
 import { cantParses } from '../lib/cant-parses.js';
 import { negatedFlag } from '../lib/negated-flag.js';
+import { isCiEnv } from '../lib/prompt-allowed.js';
+import { terminalSafe } from '../lib/terminal-safe.js';
 import { createUpgradeProgress } from '../progress.js';
 import { cliError, cliOutput } from '../renderers/index.js';
 import { getWorkflowTemplatesDir } from './init.js';
@@ -320,6 +323,37 @@ export const upgradeCommand = defineCommand({
         ? undefined
         : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
 
+      // `cleo upgrade` is the explicit maintenance entrypoint; existing installs below
+      // the managed floor are updated in place, never fresh-installed here.
+      const agentmbxMaintenance =
+        !isDryRun && result.success && !isCiEnv(process.env)
+          ? await (
+              await import('@cleocode/core/orchestrate/agentmbx-host')
+            ).maintainExistingAgentMbx({
+              confirm: async () => true,
+              onStart: () =>
+                pushWarning({
+                  code: 'W_AGENTMBX_MAINTENANCE_STARTED',
+                  message: 'Updating AgentMBX in place.',
+                  severity: 'info',
+                }),
+            })
+          : null;
+      if (agentmbxMaintenance) {
+        if (agentmbxMaintenance.state === 'done') {
+          pushWarning({
+            code: 'W_AGENTMBX_MAINTENANCE_DONE',
+            message: `AgentMBX updated in place to ${terminalSafe(agentmbxMaintenance.version ?? 'unknown')}; no new policy requested. Restart affected harness sessions if needed.`,
+            severity: 'info',
+          });
+        } else {
+          pushWarning({
+            code: 'W_AGENTMBX_MAINTENANCE_INCOMPLETE',
+            message: `AgentMBX maintenance incomplete: ${terminalSafe(agentmbxMaintenance.reason ?? 'unknown')}. Next: ${terminalSafe(agentmbxMaintenance.fix ?? 'agentmbx doctor')}`,
+            severity: 'warn',
+          });
+        }
+      }
       cliOutput(
         {
           upToDate: result.upToDate,
@@ -332,6 +366,7 @@ export const upgradeCommand = defineCommand({
           // T13409: every changed project file with the backup of its previous bytes.
           fileChanges: result.fileChanges,
           stewardUnit,
+          ...(agentmbxMaintenance && { agentmbxMaintenance }),
         },
         { command: 'upgrade' },
       );
@@ -341,7 +376,13 @@ export const upgradeCommand = defineCommand({
         process.exit(1);
       }
 
-      progress.complete(isDryRun ? 'Preview complete' : 'Upgrade complete');
+      progress.complete(
+        isDryRun
+          ? 'Preview complete'
+          : agentmbxMaintenance?.state === 'failed'
+            ? 'Project upgrade complete; AgentMBX needs attention'
+            : 'Upgrade complete',
+      );
     } catch (err) {
       if (err instanceof CleoError) {
         progress.error(err.message);
