@@ -154,6 +154,25 @@ describe('the work of the current plan (T16683)', () => {
     expect((await readOpenPlans(root))?.current?.goal).toMatch(/^keep-going /);
   });
 
+  it('finds the goal a plan names in the commands CLEO prints', async () => {
+    goal(root, 'keep-going', 'T002');
+    for (const [i, text] of [
+      'cleo goal resume keep-going',
+      'cleo-goal resume keep-going.',
+      'cleo goal status --task T002',
+      'cleo goal resume t002',
+      'cleo goal status --text keep-going',
+      'cleo-goal import --finish keep-going',
+    ].entries()) {
+      await plan('T001', `# Recovery ${i}\n\nGo on with ${text}\n`, `recovery-${i}`);
+      expect((await readOpenPlans(root, 'T001'))?.current?.goal, text).toBe(
+        'keep-going (running): cleo goal resume keep-going',
+      );
+    }
+    await plan('T001', '# Last\n\nRun cleo goal resume keep-going-not.\n', 'last');
+    expect((await readOpenPlans(root, 'T001'))?.current?.goal).toBeUndefined();
+  });
+
   describe('a goal of another project', () => {
     let other: string;
     const local = (task: string) =>
@@ -196,6 +215,126 @@ describe('the work of the current plan (T16683)', () => {
       }
       await plan('T001', '# Other\n\nThe goal of thatproject:T15098 goes on.\n', 'written-out');
       expect((await local('T001'))?.goal).toMatch(/^t15098 /);
+    });
+
+    it('is found by a goal command in the plan, with its name or a task of that project', async () => {
+      const found = async (text: string, slug: string) => {
+        await plan('T001', `# Recovery\n\n${text}\n`, slug);
+        return (await local('T001'))?.goal;
+      };
+      for (const [i, text] of [
+        'In That Project: cleo goal resume t15098',
+        `cd ${other} && cleo goal resume t15098`,
+      ].entries())
+        expect(await found(text, `named-${i}`), text).toMatch(/^t15098 \(running, project that/);
+      goal(other, 'count-the-stock', 'T777');
+      for (const [i, text] of [
+        `cd ${other} && cleo goal status --task T777`,
+        'The work is in That Project.\n\nRun cleo goal status --task T777 there.',
+      ].entries())
+        expect(await found(text, `task-${i}`), text).toMatch(/^count-the-stock \(running, /);
+
+      // T2 is a task of this project too: only a line that names the other one means its T2.
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has no goal yet' }]);
+      goal(other, 'move-the-shop', 'T2');
+      expect(
+        await found('Like That Project does.\n\nThen cleo goal start T2.', 'own-number'),
+      ).toBeUndefined();
+      expect(await found('That Project: cleo goal status --task T2', 'its-number')).toMatch(
+        /^move-the-shop /,
+      );
+    });
+
+    it('is meant by a line that names its project, also when this project has the same name or number', async () => {
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has a goal here too' }]);
+      goal(root, 'local-goal', 'T2');
+      goal(root, 't15098', 'T002');
+      goal(other, 'move-the-shop', 'T2');
+      const found = async (text: string, slug: string) => {
+        await plan('T001', `# Recovery\n\n${text}\n`, slug);
+        return (await local('T001'))?.goal;
+      };
+      expect(await found(`cd ${other} && cleo goal status --task T2`, 'number')).toMatch(
+        /^move-the-shop \(running, project that/,
+      );
+      expect(await found(`cd ${other} && cleo goal resume t15098`, 'name')).toContain(
+        `cd ${other} && cleo goal resume t15098`,
+      );
+      // Without the other project on the line it is the goal of this one.
+      expect(await found('That Project did so.\n\nRun cleo goal status --task T2.', 'mine')).toBe(
+        'local-goal (running): cleo goal resume local-goal',
+      );
+      // The project on the line has no such goal: no other one stands in for it.
+      const none = `none found in project thatproject: cd ${other} && cleo goal status --open`;
+      expect(await found(`cd ${other} && cleo goal resume local-goal`, 'nowhere')).toBe(none);
+      const registry = await import('../../nexus/registry.js');
+      const third = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-plan-third-')));
+      extra.push(third);
+      goal(third, 'count-the-stock', 'T777');
+      const rows = [
+        { name: 'thatproject', path: other },
+        { name: 'thirdproject', path: third },
+      ];
+      vi.mocked(registry.nexusList).mockImplementation(
+        async () => rows as Awaited<ReturnType<typeof registry.nexusList>>,
+      );
+      expect(
+        await found(`Like Third Project.\n\ncd ${other} && cleo goal status --task T777`, 'third'),
+      ).toBe(none);
+    });
+
+    it('gives a line with the folder of a project inside this one to that project', async () => {
+      const inner = join(root, 'packages', 'lafs');
+      mkdirSync(inner, { recursive: true });
+      await seedTasks(env.accessor, [{ id: 'T2', title: 'Has a goal here too' }]);
+      goal(root, 'keep-going', 'T2');
+      goal(inner, 'mend-the-envelope', 'T2');
+      const registry = await import('../../nexus/registry.js');
+      vi.mocked(registry.nexusList).mockImplementation(
+        async () =>
+          [{ name: 'lafs', path: inner }] as Awaited<ReturnType<typeof registry.nexusList>>,
+      );
+      await plan('T001', `# Recovery\n\ncd ${inner} && cleo goal status --task T2\n`, 'inner');
+      expect((await local('T001'))?.goal).toMatch(/^mend-the-envelope \(running, project lafs/);
+      await plan('T001', `# Recovery\n\ncd ${root} && cleo goal status --task T2\n`, 'outer');
+      expect((await local('T001'))?.goal).toMatch(/^keep-going \(running\)/);
+    });
+
+    it('leaves a command to this project when a project is called like a word of its line', async () => {
+      goal(root, 'keep-going', 'T002');
+      goal(root, 'mend-the-door', 'T002');
+      const registry = await import('../../nexus/registry.js');
+      const rows = ['cleo', 'cleo-goal', 'project', 'thatproject'].map((name) => {
+        const path = realpathSync(mkdtempSync(join(tmpdir(), `cleo-plan-${name}-`)));
+        extra.push(path);
+        return { name, path };
+      });
+      vi.mocked(registry.nexusList).mockImplementation(
+        async () => rows as Awaited<ReturnType<typeof registry.nexusList>>,
+      );
+      for (const [i, text] of [
+        'Run cleo goal resume keep-going',
+        'cleo-goal resume keep-going',
+        'In this project: cleo goal resume keep-going',
+        'Project: cleo goal resume keep-going',
+        'That Project reported it, so run cleo goal resume keep-going',
+        `cd ${root} && cleo goal resume keep-going # as in project thatproject`,
+      ].entries()) {
+        await plan('T001', `# Recovery\n\n${text}\n`, `word-${i}`);
+        expect((await local('T001'))?.goal, text).toBe(
+          'keep-going (running): cleo goal resume keep-going',
+        );
+      }
+      // A command that names no goal misses none.
+      const there = rows[3]?.path;
+      await plan('T001', `# Recovery\n\ncd ${there} && cleo goal status --open\n`, 'list');
+      expect((await local('T001'))?.goal).toBeUndefined();
+      await plan(
+        'T001',
+        '# Recovery\n\nIn project thatproject: cleo goal resume keep-going\n',
+        'form',
+      );
+      expect((await local('T001'))?.goal).toContain('none found in project thatproject');
     });
 
     it('is told to somebody who asks for a task number that is not one of this project', async () => {

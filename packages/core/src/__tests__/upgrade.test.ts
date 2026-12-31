@@ -892,6 +892,72 @@ describe('runUpgrade gives legacy docs their identity (T14288)', () => {
     const again = await runUpgrade({ cwd: tmpDir, dryRun: false });
     expect(again.actions.some((a) => a.action === 'docs_migrate')).toBe(false);
   });
+
+  it('with a change journal it migrates; when the migration halts, returned texts are still repaired (T16739)', async () => {
+    const { getDb, getNativeDb } = await import('../store/sqlite.js');
+    const { setCaptureEnabled } = await import('../store/sync/capture.js');
+    const { createAttachmentStore } = await import('../store/attachment-store.js');
+    const { updateDocBySlug } = await import('../docs/docs-update.js');
+    const { findReturnedDocs } = await import('../docs/returned-row.js');
+    await getDb(tmpDir);
+
+    const put = (slug: string, body: string) => {
+      const bytes = Buffer.from(body, 'utf-8');
+      return createAttachmentStore().put(
+        bytes,
+        { kind: 'blob', storageKey: '', mime: 'text/markdown', size: bytes.byteLength },
+        'task',
+        'T1',
+        'test',
+        tmpDir,
+        { slug, type: 'plan' },
+      );
+    };
+    // A doc that went from A to B and back to A, as v2026.12.30 left it.
+    const a = (await put('returned-plan', '# Plan\n\ntext A\n')).id;
+    const updated = await updateDocBySlug(tmpDir, {
+      slug: 'returned-plan',
+      content: '# Plan\n\ntext B\n',
+    });
+    if (!updated.ok) throw new Error(JSON.stringify(updated));
+    const b = updated.result.attachmentId;
+    await updateDocBySlug(tmpDir, { slug: 'returned-plan', content: '# Plan\n\ntext A\n' });
+    const db = getNativeDb(tmpDir);
+    if (!db) throw new Error('expected a native handle');
+    db.prepare('UPDATE docs_attachments SET slug = NULL WHERE id = ?').run(a);
+    db.prepare("UPDATE docs_attachments SET slug = 'returned-plan' WHERE id = ?").run(b);
+    expect(await findReturnedDocs(tmpDir)).toHaveLength(1);
+    // A doc that waits for its identity, whose text is gone.
+    db.prepare(
+      `INSERT INTO docs_attachments (id, sha256, attachment_json, slug, created_at)
+       VALUES ('att-waiting', ?, ?, 'waiting-doc', '2026-09-01T00:00:00.000Z')`,
+    ).run('f'.repeat(64), JSON.stringify({ kind: 'local-file', path: '/nonexistent-gone/a.md' }));
+    setCaptureEnabled(db, 'project', true, {
+      schemaRoot: join(import.meta.dirname, '../../migrations/sync-journal'),
+    });
+    db.exec(
+      `CREATE TRIGGER stop_docs_migration BEFORE INSERT ON conduit_doc_migration_ledger
+       BEGIN SELECT RAISE(ABORT, 'stopped by the test'); END`,
+    );
+
+    const docsActions = async () =>
+      (await runUpgrade({ cwd: tmpDir, dryRun: false })).actions.filter((x) =>
+        x.action.startsWith('docs_'),
+      );
+    const halted = await docsActions();
+    expect(halted).toContainEqual(
+      expect.objectContaining({ action: 'docs_migrate', status: 'error' }),
+    );
+    expect(halted).toContainEqual(
+      expect.objectContaining({ action: 'docs_returned_text', status: 'applied' }),
+    );
+    expect(await findReturnedDocs(tmpDir)).toEqual([]);
+
+    getNativeDb(tmpDir)?.exec('DROP TRIGGER stop_docs_migration');
+    expect(await docsActions()).toContainEqual(
+      expect.objectContaining({ action: 'docs_migrate', status: 'applied' }),
+    );
+  });
 });
 
 // T14655: `cleo upgrade` passes the CANT parser, so a seed that no longer
