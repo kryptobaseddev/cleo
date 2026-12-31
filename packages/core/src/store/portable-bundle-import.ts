@@ -40,7 +40,7 @@ import type {
   PortableTableComparison,
 } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { type ReadEntry, extract as tarExtract, list as tarList } from 'tar';
+import { Parser, type ReadEntry, extract as tarExtract, list as tarList } from 'tar';
 import { generateProjectHash } from '../nexus/hash.js';
 import { allocateScratch, getCleoConfigDir, getCleoHome, releaseScratch } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
@@ -213,7 +213,7 @@ export async function readEncryptedManifest(
   passphrase: string,
 ): Promise<string | null> {
   const found: { text: string | null } = { text: null };
-  const parser = tarList(collectManifest(found));
+  const parser = new Parser(collectManifest(found));
   // A wrong passphrase turns the archive into noise. Authentication below reports that.
   let broken = false;
   parser.on('error', () => {

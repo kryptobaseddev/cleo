@@ -132,10 +132,26 @@ function printInspectReport(
   humanLine(lines.join('\n'));
 }
 
+/** One section of a portable bundle: its stores with their key counts, and its files. */
+function portableSectionLines(
+  title: string,
+  section: PortableSectionBase,
+  pickCounts: (rowCounts: Record<string, number>) => Record<string, number>,
+): string[] {
+  const stores = section.databases.map((db) => {
+    const counts = Object.entries(pickCounts(db.rowCounts))
+      .map(([table, count]) => `${table}: ${count}`)
+      .join(', ');
+    return `  ${db.relPath.padEnd(20)} ${fmtBytes(db.size).padEnd(10)} ${counts}`.trimEnd();
+  });
+  const bytes = section.files.reduce((sum, file) => sum + file.size, 0);
+  const files = `  Files: ${section.files.length} (${fmtBytes(bytes)})`;
+  return ['', `${title} (${section.originalRoot})`, ...stores, files];
+}
+
 /**
  * Renders the report of a portable (manifest v2) bundle, which is what
- * `cleo backup export` makes today: every section with its stores, their key
- * counts and its files.
+ * `cleo backup export` makes today.
  *
  * @param bundlePath - Path to the bundle file (for display).
  * @param bundleSize - Total byte size of the bundle file on disk.
@@ -143,7 +159,6 @@ function printInspectReport(
  * @param integrityOk - Result of the manifest hash check.
  * @task T16801
  */
-// cli-boundary-ok: pure stdout renderer using humanLine (CLI-only)
 async function printPortableReport(
   bundlePath: string,
   bundleSize: number,
@@ -152,11 +167,6 @@ async function printPortableReport(
 ): Promise<void> {
   const { pickKeyCounts } = await import('@cleocode/core/store/portable-bundle-scan.js');
   const { backup, global, projects, skippedProjects } = manifest;
-  const sections: Array<[string, PortableSectionBase]> = [];
-  if (global) sections.push(['Global home', global.home]);
-  if (global?.config) sections.push(['Global config', global.config]);
-  for (const project of projects) sections.push([`Project ${project.name}`, project]);
-
   const lines: string[] = [
     `Bundle:         ${bundlePath} (${fmtBytes(bundleSize)})`,
     `Format:         CLEO Backup Bundle v${manifest.manifestVersion}`,
@@ -166,23 +176,14 @@ async function printPortableReport(
     `Secrets:        ${backup.secretsIncluded ? 'included' : 'left out'}`,
     `Source machine: ${backup.sourceHost}`,
   ];
-  for (const [title, section] of sections) {
-    lines.push('', `${title} (${section.originalRoot})`);
-    for (const db of section.databases) {
-      const counts = Object.entries(pickKeyCounts(db.rowCounts))
-        .map(([table, count]) => `${table}: ${count}`)
-        .join(', ');
-      lines.push(`  ${db.relPath.padEnd(20)} ${fmtBytes(db.size).padEnd(10)} ${counts}`.trimEnd());
-    }
-    const bytes = section.files.reduce((sum, file) => sum + file.size, 0);
-    lines.push(`  Files: ${section.files.length} (${fmtBytes(bytes)})`);
-  }
-  if (skippedProjects.length > 0) {
-    lines.push('', 'Projects left out:');
-    for (const skipped of skippedProjects) lines.push(`  ${skipped.path} (${skipped.reason})`);
-  }
-  lines.push('', `Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`);
-  humanLine(lines.join('\n'));
+  if (global) lines.push(...portableSectionLines('Global home', global.home, pickKeyCounts));
+  if (global?.config)
+    lines.push(...portableSectionLines('Global config', global.config, pickKeyCounts));
+  for (const project of projects)
+    lines.push(...portableSectionLines(`Project ${project.name}`, project, pickKeyCounts));
+  if (skippedProjects.length > 0) lines.push('', 'Projects left out:');
+  for (const skipped of skippedProjects) lines.push(`  ${skipped.path} (${skipped.reason})`);
+  humanLine([...lines, '', `Manifest integrity: [${integrityOk ? 'OK' : 'TAMPERED'}]`].join('\n'));
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +341,6 @@ async function inspectTarball(
  * @param encrypted - Whether the bundle is encrypted.
  */
 async function reportManifest(
-  // cli-boundary-ok: picks the CLI renderer; parsing and hashing are core primitives
   manifestContent: string | null,
   displayPath: string,
   encrypted: boolean,
@@ -365,8 +365,7 @@ async function reportManifest(
 
   const { size } = fs.statSync(displayPath);
   if (manifest['format'] === 'cleo-portable-bundle') {
-    const portable = JSON.parse(manifestContent) as PortableBundleManifest;
-    await printPortableReport(displayPath, size, portable, integrityOk);
+    await printPortableReport(displayPath, size, JSON.parse(manifestContent), integrityOk);
   } else {
     printInspectReport(displayPath, size, encrypted, manifest, integrityOk);
   }
