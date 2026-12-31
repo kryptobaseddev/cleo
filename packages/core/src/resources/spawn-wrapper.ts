@@ -725,6 +725,65 @@ const captureFrameSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+/** Bounded manager observation after an owned transient scope was killed. */
+interface ScopeShowResult {
+  status: number | null;
+  signal?: string | null;
+  error?: Error;
+  stdout?: string | null;
+  stderr?: string | null;
+}
+
+/** @internal Exposed for deterministic cleanup tests; no scope is discovered or killed here. */
+export function verifyOwnedScopeTerminal(
+  observe: (timeoutMs: number) => ScopeShowResult,
+  now: () => number = () => performance.now(),
+  pause: (ms: number) => void = (ms) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  },
+): { terminal: boolean; detail: string } {
+  const deadline = now() + 1000;
+  let detail = 'no manager observation';
+  // Reaping the process group does not synchronously unload its systemd scope.
+  // Re-observe only the exact owned unit, within one bounded cleanup budget.
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const remaining = Math.floor(deadline - now());
+    if (remaining < 1) break;
+    const result = observe(remaining);
+    const stdout = result.stdout?.trim() ?? '';
+    const lines = stdout.split(/\r?\n/);
+    const property = (name: string): string | null => {
+      const values = lines.filter((line) => line.startsWith(`${name}=`));
+      if (values.length !== 1) return null;
+      const value = values[0]?.slice(name.length + 1) ?? '';
+      return /^[a-z-]+$/.test(value) ? value : null;
+    };
+    const load = property('LoadState');
+    const active = property('ActiveState');
+    const terminal =
+      !result.error &&
+      result.status === 0 &&
+      (load === 'loaded' || load === 'not-found') &&
+      (active === 'inactive' || active === 'failed');
+    if (terminal) return { terminal: true, detail: `LoadState=${load} ActiveState=${active}` };
+    // Blank stderr is not evidence. Preserve the manager exit/state and any
+    // nonempty diagnostic, including partial/contradictory observations.
+    detail = [
+      `status=${result.status ?? 'unknown'} LoadState=${load ?? 'unknown'} ActiveState=${active ?? 'unknown'}`,
+      result.signal ? `signal=${result.signal}` : '',
+      result.error?.message,
+      result.stderr?.trim().slice(0, 512),
+      stdout && (!load || !active) ? `stdout=${stdout.replace(/\s+/g, ' ').slice(0, 256)}` : '',
+    ]
+      .filter(Boolean)
+      .join('; ');
+    const delay = Math.min(25 * 2 ** attempt, Math.floor(deadline - now()));
+    if (attempt === 4 || delay < 1) break;
+    pause(delay);
+  }
+  return { terminal: false, detail };
+}
+
 /**
  * Capture an owned process with a shared deadline, cancellation and bounded output.
  * @param command - Exact executable; never interpreted as a shell expression.
@@ -858,35 +917,30 @@ export async function captureWrapped(
             encoding: 'utf8',
           },
         );
-        const observation = spawnSync(
-          'systemctl',
-          ['--user', 'show', owned.unitName, '--property=LoadState', '--property=ActiveState'],
-          {
-            env: managerEnvironment(systemdControl, env),
-            timeout: 1000,
-            maxBuffer: 4096,
-            encoding: 'utf8',
-          },
+        const observation = verifyOwnedScopeTerminal((timeoutMs) =>
+          spawnSync(
+            'systemctl',
+            ['--user', 'show', owned.unitName as string, '--property=LoadState', '--property=ActiveState'],
+            {
+              env: managerEnvironment(systemdControl, env),
+              timeout: timeoutMs,
+              maxBuffer: 4096,
+              encoding: 'utf8',
+            },
+          ),
         );
-        const inactive = observation.stdout
-          ?.split('\n')
-          .some(
-            (line) =>
-              line === 'LoadState=not-found' ||
-              line === 'ActiveState=inactive' ||
-              line === 'ActiveState=failed',
-          );
-        if (!observation.error && inactive) cleanupObservation = 'scope-terminal';
-        if (observation.error || !inactive)
-          cleanupErrors.push(
-            `Scope cleanup unverified: ${
-              observation.error?.message ??
-              observation.stderr?.trim() ??
-              cleanup.error?.message ??
-              cleanup.stderr?.trim() ??
-              'scope remains active'
-            }`,
-          );
+        if (observation.terminal) {
+          cleanupObservation = 'scope-terminal';
+        } else {
+          const killDiagnostic = [
+            `kill status=${cleanup.status ?? 'unknown'}`,
+            cleanup.error?.message,
+            cleanup.stderr?.trim().slice(0, 512),
+          ]
+            .filter(Boolean)
+            .join('; ');
+          cleanupErrors.push(`Scope cleanup unverified: ${observation.detail}; ${killDiagnostic}`);
+        }
       }
     };
     const stop = (reason: ProcessCaptureStop, diagnostic?: string) => {
