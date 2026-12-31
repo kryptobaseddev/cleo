@@ -70,7 +70,8 @@ export function formatBackupTimestamp(d: Date): string {
  * cannot be read (malformed, or the store busy), which snapshot it names is
  * unknown: every `migration` backup is kept and a warning is logged, while
  * other backup types still rotate (pre-collapse snapshots are always
- * `migration` backups). `cleo doctor` names an unreadable marker.
+ * `migration` backups). `cleo doctor` names an unreadable marker. What
+ * {@link readHeldBackups} holds is kept past the cap as well.
  *
  * @task T9194
  * @task T10315 — added scoping predicate so rotation never reaches
@@ -135,8 +136,12 @@ export function rotateBackupDir(
             error: markers.error,
           };
       }
-      for (let i = files.length - 1; i >= 0; i--)
-        if (files[i]?.names.some((n) => markers.names.has(n))) files.splice(i, 1);
+      const held = readHeldBackups(backupDir);
+      for (let i = files.length - 1; i >= 0; i--) {
+        const names = files[i]?.names ?? [];
+        const id = backupIdOf(names[0] ?? '', backupType) ?? '';
+        if (held.reason(id) !== null || names.some((n) => markers.names.has(n))) files.splice(i, 1);
+      }
     }
 
     while (files.length > maxSnapshots) {
@@ -532,6 +537,253 @@ export function pinBackup(snapshotPath: string, backupType: string, reason: stri
   }
 }
 
+/** The id `cleo backup list` gives a session-end run; group 1 is its stamp. */
+const SESSION_END_ID = /^session-end-(\d{8}-\d{6})$/;
+
+/** The mark that keeps a session-end run, whose copies have no sidecar (T16713). */
+function sessionEndMark(backupDir: string, stamp: string): string {
+  return join(backupDir, `session-end-${stamp}.kept.json`);
+}
+
+/**
+ * Why somebody keeps the session-end run of `stamp`, or `null` when nobody
+ * does. A mark that cannot be read still keeps the run.
+ *
+ * @param backupDir - The backup directory.
+ * @param stamp - `YYYYMMDD-HHmmss` of the run.
+ * @task T16713
+ */
+export function sessionEndKeptReason(backupDir: string, stamp: string): string | null {
+  const mark = sessionEndMark(backupDir, stamp);
+  if (!existsSync(mark)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(mark, 'utf-8')) as { reason?: unknown } | null;
+    if (typeof parsed?.reason === 'string') return parsed.reason;
+  } catch {
+    // unreadable: kept all the same
+  }
+  return 'kept (the reason cannot be read)';
+}
+
+/** The files of a backup id that are present in `backupDir`, sidecar and marks left out. */
+function filesOfBackup(backupDir: string, backupId: string): string[] {
+  if (!existsSync(backupDir)) return [];
+  const stamp = SESSION_END_ID.exec(backupId)?.[1];
+  return readdirSync(backupDir).filter((name) =>
+    stamp === undefined
+      ? name.endsWith(`.${backupId}`)
+      : /^[a-z][a-z0-9_-]*-\d{8}-\d{6}\.db$/.test(name) && name.endsWith(`-${stamp}.db`),
+  );
+}
+
+/**
+ * Keep a whole backup from every rotation until {@link releaseBackupSet}
+ * (T16713): a pin in the sidecar, or for a session-end run a mark beside its
+ * copies. A backup that is pinned already keeps its first reason.
+ *
+ * @param backupDir - The backup directory.
+ * @param backupId - The id `cleo backup list` shows.
+ * @param reason - Why it is kept.
+ * @returns The reason in force, or `null` when the directory has no such backup.
+ * @throws When the mark cannot be written, or the backup went away meanwhile.
+ * @task T16713
+ */
+export function keepBackupSet(backupDir: string, backupId: string, reason: string): string | null {
+  if (filesOfBackup(backupDir, backupId).length === 0) return null;
+  const stamp = SESSION_END_ID.exec(backupId)?.[1];
+  if (stamp !== undefined) {
+    const present = sessionEndKeptReason(backupDir, stamp);
+    if (present !== null) return present;
+    const mark = sessionEndMark(backupDir, stamp);
+    const tmp = `${mark}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ backupId, reason, at: new Date().toISOString() }));
+    renameSync(tmp, mark);
+  } else {
+    const current = readSidecar(backupDir, backupId);
+    if (current === null) return null;
+    if (current.pinned === true) return current.pinnedReason ?? 'pinned';
+    const { releasedAt: _at, releasedReason: _why, ...kept } = current;
+    writeBackupSidecar(backupDir, { ...kept, pinned: true, pinnedReason: reason });
+  }
+  // A rotation that started before the mark can still have removed it.
+  if (filesOfBackup(backupDir, backupId).length === 0)
+    // @sync-invariant none:local-only a local backup file is gone; no synced row is written
+    throw new Error(`backup ${backupId} was rotated away before it could be kept`);
+  return reason;
+}
+
+/**
+ * Give a kept backup back to the rotation (T16713). Removes no backup.
+ *
+ * @param backupDir - The backup directory.
+ * @param backupId - The id `cleo backup list` shows.
+ * @param reason - Why it is released (recorded in the sidecar).
+ * @returns `released`, `not-kept` (nothing changed), or `null` when the directory has no such backup.
+ * @task T16713
+ */
+export function releaseBackupSet(
+  backupDir: string,
+  backupId: string,
+  reason: string,
+): 'released' | 'not-kept' | null {
+  const stamp = SESSION_END_ID.exec(backupId)?.[1];
+  if (stamp !== undefined) {
+    if (sessionEndKeptReason(backupDir, stamp) !== null) {
+      unlinkSync(sessionEndMark(backupDir, stamp));
+      return 'released';
+    }
+    return filesOfBackup(backupDir, backupId).length > 0 ? 'not-kept' : null;
+  }
+  const current = readSidecar(backupDir, backupId);
+  if (current === null) return null;
+  if (current.pinned !== true) return 'not-kept';
+  unpinBackup(join(backupDir, `cleo.db.${backupId}`), current.type, reason);
+  return 'released';
+}
+
+/** The files of every backup somebody keeps, sidecar and mark included, by backup id. */
+function keptBackupFiles(backupDir: string): Map<string, string[]> {
+  const kept = new Map<string, string[]>();
+  if (!existsSync(backupDir)) return kept;
+  for (const name of readdirSync(backupDir)) {
+    const id = /^(.+)\.(?:meta|kept)\.json$/.exec(name)?.[1];
+    if (id === undefined) continue;
+    if (name.endsWith('.meta.json') && readSidecar(backupDir, id)?.pinned !== true) continue;
+    kept.set(id, [name, ...filesOfBackup(backupDir, id)]);
+  }
+  return kept;
+}
+
+/**
+ * How many backups of a directory are kept from every rotation, and their size (T16713).
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`, or its global counterpart.
+ * @returns Number, bytes and the stamp of the oldest one.
+ * @task T16713
+ */
+export function keptBackupUsage(backupDir: string): {
+  sets: number;
+  bytes: number;
+  oldest: string | null;
+} {
+  const kept = keptBackupFiles(backupDir);
+  let bytes = 0;
+  for (const name of [...kept.values()].flat()) {
+    try {
+      bytes += lstatSync(join(backupDir, name)).size;
+    } catch {
+      // released or removed meanwhile
+    }
+  }
+  const stamps = [...kept.keys()].flatMap((id) => /\d{8}-\d{6}/.exec(id)?.[0] ?? []);
+  return { sets: kept.size, bytes, oldest: stamps.sort()[0] ?? null };
+}
+
+/**
+ * A test for files a cleanup outside the rotation must leave alone: files of a
+ * kept backup, and of one {@link readHeldBackups} holds. Reads each directory once.
+ *
+ * @task T16713
+ */
+export function keptFileTest(): (path: string) => boolean {
+  const seen = new Map<string, { names: ReadonlySet<string>; held: HeldBackups }>();
+  return (path) => {
+    const dir = dirname(path);
+    let known = seen.get(dir);
+    if (known === undefined) {
+      known = {
+        names: new Set([...keptBackupFiles(dir).values()].flat()),
+        held: readHeldBackups(dir),
+      };
+      seen.set(dir, known);
+    }
+    const id = /\.([a-z]+-\d{8}-\d{6})$/.exec(path)?.[1];
+    return known.names.has(basename(path)) || (id !== undefined && known.held.reason(id) !== null);
+  };
+}
+
+/**
+ * When the oldest sync conflict that is still open was recorded, as a backup
+ * stamp; `null` without one.
+ *
+ * @throws When the store cannot be read.
+ */
+function firstOpenConflictStamp(backupDir: string): string | null {
+  const store = join(backupDir, '..', '..', 'cleo.db');
+  if (!existsSync(store)) return null;
+  const { DatabaseSync: Ctor } = createRequire(import.meta.url)('node:sqlite') as {
+    DatabaseSync: new (path: string, opts: { readOnly: boolean }) => DatabaseSync;
+  };
+  const db = new Ctor(store, { readOnly: true }); // db-open-allowed: leaf module; read-only conflict read during rotation
+  try {
+    if (
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sync_conflict'")
+        .get() === undefined
+    )
+      return null;
+    const row = db
+      .prepare('SELECT min(created_at) AS at FROM _sync_conflict WHERE resolved_at IS NULL')
+      .get() as { at: string | null };
+    return row.at === null ? null : formatBackupTimestamp(new Date(row.at));
+  } finally {
+    db.close();
+  }
+}
+
+/** Which backups a rotation must leave alone ({@link readHeldBackups}). */
+export interface HeldBackups {
+  /**
+   * Why a backup is held, or `null` when it may rotate.
+   *
+   * @param id - `<type>-<stamp>`, or `session-end-<stamp>` for a session-end run.
+   */
+  readonly reason: (id: string) => string | null;
+}
+
+/**
+ * The backups no rotation may remove although nothing in their sidecar says
+ * so (T16713): a session-end run somebody keeps, and, while the store has open
+ * sync conflicts, the newest readable copy of it from before the first of
+ * them. Every rotation asks here. When the conflicts cannot be read, every
+ * backup is held.
+ *
+ * @param backupDir - `<root>/.cleo/backups/sqlite`, or its global counterpart.
+ * @task T16713
+ */
+export function readHeldBackups(backupDir: string): HeldBackups {
+  let error: string | null = null;
+  let baseline: string | null = null;
+  try {
+    const before = firstOpenConflictStamp(backupDir);
+    if (before !== null) {
+      baseline =
+        readdirSync(backupDir)
+          .flatMap((name) => {
+            const m = /^(?:tasks-(\d{8}-\d{6})\.db|(?:cleo|tasks)\.db\.(.+-(\d{8}-\d{6})))$/.exec(
+              name,
+            );
+            const stamp = m?.[1] ?? m?.[3];
+            if (stamp === undefined || stamp >= before) return [];
+            return [{ name, stamp, id: m?.[2] ?? `session-end-${stamp}` }];
+          })
+          .sort((a, b) => (a.stamp < b.stamp ? 1 : -1))
+          .find(({ name }) => copyVerified(join(backupDir, name)))?.id ?? null;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : String(err);
+  }
+  return {
+    reason: (id) => {
+      const stamp = SESSION_END_ID.exec(id)?.[1];
+      const kept = stamp === undefined ? null : sessionEndKeptReason(backupDir, stamp);
+      if (kept !== null) return `kept: ${kept}`;
+      if (error !== null) return `open sync conflicts cannot be read (${error})`;
+      return id === baseline ? 'newest copy from before the first open sync conflict' : null;
+    },
+  };
+}
+
 /**
  * Release a backup's pin (T12767) so rotation treats it as any other backup:
  * rewrites its sidecar with `pinned: false`, `releasedAt` and
@@ -848,11 +1100,13 @@ function backupSets(names: readonly string[]): Map<string, BackupSet> {
  * verified copy of every role is never removed. Project-store recovery rows must
  * also be present in live before their snapshot can go. Also never removed: a pinned
  * backup (T12535), a pre-collapse snapshot a twin-collapse marker references,
- * any migration set while the markers cannot be read, a rollback point a
+ * any migration set while the markers cannot be read, what
+ * {@link readHeldBackups} holds, a rollback point a
  * receipt under `.cleo/audit/` names ({@link readReceiptReferences}), and
  * every set while a receipt cannot be read. Oldest sets go
  * first, only while the directory is over the cap; each removal is appended
- * to `<backupDir>/rotation.jsonl` with its covering file per role.
+ * to `<backupDir>/rotation.jsonl` with its covering file per role. Backups
+ * somebody keeps do not count toward the cap; `cleo doctor` shows their size.
  *
  * @param backupDir - `<root>/.cleo/backups/sqlite`.
  * @param maxBytes - The cap.
@@ -892,8 +1146,10 @@ export function enforceBackupByteCap(
     }
   };
   const sets = backupSets(names);
+  // What somebody keeps takes no room of the normal history (T16713).
+  const keptNames = new Set([...keptBackupFiles(backupDir).values()].flat());
   let total = 0;
-  for (const name of names) total += size(name);
+  for (const name of names) if (!keptNames.has(name)) total += size(name);
   for (const set of sets.values()) set.bytes = set.files.reduce((n, f) => n + size(f.name), 0);
   const totalBefore = total;
   const removed: ByteCapRemoval[] = [];
@@ -929,6 +1185,7 @@ export function enforceBackupByteCap(
     for (const f of set.files) lookFor.add(f.name);
   }
   const receipts = readReceiptReferences(backupDir, lookFor);
+  const held = readHeldBackups(backupDir);
   const oldestFirst = [...sets.values()].sort((a, b) => (a.stamp < b.stamp ? -1 : 1));
   for (const set of oldestFirst) {
     if (total <= maxBytes) break;
@@ -958,6 +1215,11 @@ export function enforceBackupByteCap(
       set.files.some((f) => isPinnedBackup(backupDir, f.name, set.kind))
     ) {
       keep('pinned');
+      continue;
+    }
+    const why = held.reason(set.kind === 'vacuum' ? `session-end-${set.stamp}` : set.key);
+    if (why !== null) {
+      keep(why);
       continue;
     }
     const recovery = set.files
