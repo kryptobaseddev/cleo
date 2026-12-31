@@ -59,10 +59,17 @@ import { fetchGlobalBrain, findGlobalBrain } from '../global-brain.js';
 import { traceBrainGraph } from '../graph-queries.js';
 import { fetchBrainEntries } from '../retrieval/fetch.js';
 import { parseIdPrefix } from '../retrieval/timeline.js';
-import { loadAkbEngine } from './akb-engine.js';
+import { AKB_ENGINE_SHA256, loadAkbEngine } from './akb-engine.js';
 import { type MemoryAkbExportOptions, refuseRealStore } from './akb-export.js';
 import { entryText, graphName, memorySpace, planAkbEntries, textOf } from './akb-plan.js';
-import { type Holdings, heldRow, memoryReader, proveMemoryAkb, readHoldings } from './akb-proof.js';
+import {
+  type Holdings,
+  heldRow,
+  memoryReader,
+  proveMemoryAkb,
+  readHoldings,
+  readMemoryOrigin,
+} from './akb-proof.js';
 import { exportMemoryTables } from './export.js';
 
 /** The product's default depth of a trace. */
@@ -356,6 +363,8 @@ export async function compareMemoryAkb({
       const report = exportMemoryTables(storePath, scope.scope, (row) => rows.push(row), db);
       const plan = planAkbEntries(rows, scope);
       const proof = await proveMemoryAkb(reader, scope, { report, plan });
+      // The proof takes the engine from the file. Without an origin it has failed already.
+      const origin = await readMemoryOrigin(reader);
       const { memories, kindOf } = plannedRows(plan);
       const byKey = new Map(plan.entries.map((entry) => [entry.key, entry]));
       const holdings = await readHoldings(reader, (_name, data) => {
@@ -555,6 +564,9 @@ export async function compareMemoryAkb({
         (tallies: MemoryAnswerTallies) => KINDS.map((kind) => tallies[kind]),
       );
       const unproven = [
+        ...(origin && origin.engine !== AKB_ENGINE_SHA256
+          ? [`engine: the file was made by ${origin.engine ?? 'one that it does not name'}`]
+          : []),
         ...KINDS.filter(
           (kind) => compared(fetch[kind]) + fetch[kind].staysInSqlite.length === 0,
         ).map((kind) => `fetch: nothing ${kind} was asked for`),

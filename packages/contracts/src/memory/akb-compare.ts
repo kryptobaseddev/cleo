@@ -148,7 +148,7 @@ export interface MemoryComparison {
   readonly ok: boolean;
   /** The proof of the whole file, also of the rows that no question asks for. */
   readonly proof: MemoryProofReport;
-  /** What was not asked, or compared no row. */
+  /** What was not asked, or compared no row, and the engine of a file that another one made. */
   readonly unproven: readonly string[];
   /** Entries of the file that the plan does not carry, such as a private row: by graph id, or by key. */
   readonly disclosed: readonly string[];

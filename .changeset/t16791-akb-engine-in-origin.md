@@ -9,4 +9,11 @@ Off by default, and no command reaches it. After a change of the pinned engine, 
 the older one still counted as current, although its entries, keys or words may differ. Every
 change in a file now names the SHA-256 of its engine. A file of another engine, or one that
 names none, gives no answer, and the refusal is counted as `file of another engine`. Its proof
-and the recovery of its rows still read it, and a new export replaces it.
+and the recovery of its rows still read it, and a new export replaces it. A comparison is not
+ok for such a file and says which engine made it.
+
+The way back: a CLEO from before this change cannot read the origin of a file that names its
+engine. It withholds the file as `file from elsewhere`, the proof of the file fails, and an
+export does not replace it. After going back, move the file and its `.index.json` away by hand
+and export again. No memory is lost: SQLite has them all, and the older version can still take
+the rows back from the file.
