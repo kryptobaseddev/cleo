@@ -426,6 +426,79 @@ describe('adoptHostAgentMbx', () => {
   });
 
   it.each([
+    ['changed prefix', '0.5.132', { bin: '/other/lib/node_modules/agentmbx/bin/agentmbx.js' }],
+    [
+      'changed entry under same prefix',
+      '0.5.132',
+      { bin: '/opt/homebrew/lib/node_modules/agentmbx/bin/other.js' },
+    ],
+    ['foreign installer', '0.5.132', { install_kind: 'sea', bin: NPM_BIN }],
+    ['unknown entry', '0.5.132', { bin: null }],
+    ['below floor', '0.5.131', {}],
+    ['above ceiling', '0.6.0', {}],
+  ] as const)('refuses setup after npm succeeds with %s', async (_label, version, extra) => {
+    const calls: string[][] = [];
+    const steps: string[][] = [];
+    const result = await adoptHostAgentMbx({
+      runner: fakeRunner(
+        { 'version --json': [ok(versionDoc('0.5.131')), ok(versionDoc(version, extra))] },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew' : '', stderr: '' };
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.versionAfter).toBe(version);
+    expect(result.doctor).toBeNull();
+    expect(result.ran.at(-1)).toMatchObject({
+      command: 'agentmbx version --json',
+      exitCode: 1,
+      stderr: expect.stringContaining('setup was not run'),
+    });
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['version', '--json'],
+    ]);
+    expect(steps).toEqual([
+      ['npm', 'prefix', '-g'],
+      ['npm', 'install', '-g', '--prefix', '/opt/homebrew', 'agentmbx@^0.5.132'],
+    ]);
+  });
+
+  it('refuses same-prefix entry drift between approval and executing npm', async () => {
+    const calls: string[][] = [];
+    const result = await maintainExistingAgentMbx({
+      env: {},
+      homeRedirected: () => false,
+      runner: fakeRunner(
+        {
+          'version --json': [
+            ok(versionDoc('0.5.131')),
+            ok(
+              versionDoc('0.5.131', {
+                bin: '/opt/homebrew/lib/node_modules/agentmbx/bin/other.js',
+              }),
+            ),
+          ],
+        },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        expect(argv).toEqual(['npm', 'prefix', '-g']);
+        return { exitCode: 0, stdout: '/opt/homebrew', stderr: '' };
+      },
+      confirm: async () => true,
+    });
+    expect(result).toMatchObject({ state: 'failed', installed: false });
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['version', '--json'],
+    ]);
+  });
+
+  it.each([
     'warn',
     'fail',
     'missing',

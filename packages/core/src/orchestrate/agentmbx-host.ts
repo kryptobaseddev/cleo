@@ -285,6 +285,8 @@ export interface AgentMbxAdoptionPlan {
   reason: string;
   /** The argv lists to run, in order (empty when CLEO runs nothing). */
   steps: string[][];
+  /** Normalized, verified npm install identity carried through approval and post-upgrade re-probe. */
+  upgradeTarget?: { prefix: string; bin: string };
   /** Other real installs (`other_installs` with a version; shims excluded): CLEO never adds to these. */
   secondInstalls: string[];
 }
@@ -379,7 +381,7 @@ function belowRangePlan(
   const base = { version, secondInstalls };
   const inNodeModules = (bin ?? '').replace(/\\/g, '/').includes(NODE_MODULES_AGENTMBX);
   const prefix = kind === 'npm' ? npmGlobalInstallPrefix(bin, npmGlobalPrefix) : null;
-  if (prefix === null) {
+  if (prefix === null || bin === null) {
     const how =
       kind === 'npm' || inNodeModules
         ? `${bin} is not the global npm install under \`npm prefix -g\` (${npmGlobalPrefix ?? 'unknown'}); it looks like a pnpm, yarn, bun or project-local install: upgrade it with the package manager that installed it`
@@ -400,6 +402,7 @@ function belowRangePlan(
   return {
     ...base,
     action: 'upgrade',
+    upgradeTarget: { prefix: samePrefixForm(prefix), bin: samePrefixForm(bin) },
     reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; upgrading the npm install under ${prefix} in place`,
     steps: [
       ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
@@ -741,10 +744,25 @@ export async function adoptHostAgentMbx(
     if (argv[0] === 'npm') {
       const after = await probeAgentMbxHost(runner, opts.locate);
       result.versionAfter = after.state === 'found' ? after.host.version : null;
-      if (
-        result.versionAfter === null ||
-        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_MANAGED_MIN)
-      ) {
+      const target = plan.upgradeTarget;
+      const host = after.state === 'found' ? after.host : null;
+      // npm can exit 0 while a changed PATH/launcher resolves another install.
+      // Check the exact approved real entry and global prefix before setup,
+      // not merely the version of whichever executable now answers.
+      const failure =
+        !host ||
+        !target ||
+        host.installKind !== 'npm' ||
+        host.bin === null ||
+        npmGlobalInstallPrefix(host.bin, target.prefix) === null ||
+        samePrefixForm(host.bin) !== target.bin
+          ? 'AgentMBX post-upgrade install identity differs from the verified npm target; setup was not run'
+          : !mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN) ||
+              mbxVersionAtLeast(host.version, AGENTMBX_TESTED_CEILING)
+            ? 'AgentMBX post-upgrade version is outside the managed range; setup was not run'
+            : null;
+      if (failure !== null) {
+        result.ran.push({ command: 'agentmbx version --json', exitCode: 1, stderr: failure });
         result.ok = false;
         return result;
       }
