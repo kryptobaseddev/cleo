@@ -28,7 +28,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import type { BackupManifest } from '@cleocode/contracts';
@@ -313,6 +312,16 @@ function compareSchemaVersions(dbName: string, bundleVersion: string): SchemaCom
 // Public API
 // ---------------------------------------------------------------------------
 
+/** Unpack a tar.gz held in memory. Rejects like the file form does: cut off, damaged, no archive. */
+function extractBuffer(archive: Buffer, cwd: string): Promise<void> {
+  return new Promise((done, fail) => {
+    const sink = tarExtract({ cwd });
+    sink.on('close', done);
+    sink.on('error', fail);
+    sink.end(archive);
+  });
+}
+
 /**
  * Extract a `.cleobundle.tar.gz` to a temp staging directory and verify all
  * 6 integrity layers in strict sequence (ADR-038 §4.2).
@@ -344,8 +353,9 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
 
   // ----- Step 3: Decrypt if needed ------------------------------------------
   let encryptionAuth = false;
-  let tarPath: string;
-  let tmpDecryptedPath: string | null = null;
+  // T15068: the decrypted bundle stays in memory. It holds every row of the stores, so it
+  // is never written to a shared temp folder, where a crash would leave it behind.
+  let decrypted: Buffer | null = null;
 
   if (encrypted) {
     if (!passphrase || passphrase.length === 0) {
@@ -356,20 +366,14 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
       );
     }
     const encryptedBuf = fs.readFileSync(bundlePath);
-    let decrypted: Buffer;
     try {
       decrypted = decryptBundle(encryptedBuf, passphrase);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new BundleError(70, 'E_BUNDLE_DECRYPT', `Decryption failed: ${msg}`);
     }
-    // Write decrypted tar.gz to a temp file for extraction
-    tmpDecryptedPath = path.join(os.tmpdir(), `cleo-unpack-dec-${Date.now()}.tar.gz`);
-    fs.writeFileSync(tmpDecryptedPath, decrypted);
-    tarPath = tmpDecryptedPath;
     encryptionAuth = true;
   } else {
-    tarPath = bundlePath;
     // unencrypted: auth is N/A — report true (not applicable = pass)
     encryptionAuth = true;
   }
@@ -377,28 +381,20 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
   // ----- Step 4: Create staging directory -----------------------------------
   const stagingDir = allocateScratch({ owner: 'store/backup-unpack', purpose: 'staging' });
 
-  // From here on, any failure must clean up stagingDir (and tmpDecryptedPath).
+  // From here on, any failure must clean up stagingDir.
   const cleanup = (): void => {
     try {
       releaseScratch(stagingDir);
     } catch {
       // best-effort
     }
-    if (tmpDecryptedPath !== null) {
-      try {
-        if (fs.existsSync(tmpDecryptedPath)) {
-          fs.unlinkSync(tmpDecryptedPath);
-        }
-      } catch {
-        // best-effort
-      }
-    }
   };
 
   try {
     // ----- Step 5: Extract tarball ------------------------------------------
     try {
-      await tarExtract({ file: tarPath, cwd: stagingDir });
+      if (decrypted === null) await tarExtract({ file: bundlePath, cwd: stagingDir });
+      else await extractBuffer(decrypted, stagingDir);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // Tar extraction failure is most likely due to corruption — treat as
@@ -535,17 +531,6 @@ export async function unpackBundle(input: UnpackBundleInput): Promise<UnpackBund
       const warning = compareSchemaVersions(dbEntry.name, dbEntry.schemaVersion);
       if (warning !== null) {
         warnings.push(warning);
-      }
-    }
-
-    // ----- Step 13: Clean up temp decrypted file if any ----------------------
-    if (tmpDecryptedPath !== null) {
-      try {
-        if (fs.existsSync(tmpDecryptedPath)) {
-          fs.unlinkSync(tmpDecryptedPath);
-        }
-      } catch {
-        // best-effort
       }
     }
 
