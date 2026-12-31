@@ -26,7 +26,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import type { CopyInput } from '../sessions/saved-copies.js';
@@ -178,7 +178,8 @@ function isIgnoredAbove(path: string): boolean {
   for (let repo = repositoryOf(inner); repo !== null; repo = repositoryOf(inner)) {
     if (isIgnored(repo, inner)) return true;
     // A worktree of CLEO is an ordinary checkout, although its project ignores the folder.
-    if (CLEO_WORKTREE.test(repo)) return false;
+    // The pattern ends before the worktree's own name: a repository further down is not one.
+    if (!repo.split(sep).join('/').replace(CLEO_WORKTREE, '').includes('/')) return false;
     inner = repo;
   }
   return false;
