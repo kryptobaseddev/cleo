@@ -606,9 +606,15 @@ export async function getNexusAccountStatus(
         checks.push(checkDevice(d, bearer, opts));
       }
     } catch (err) {
-      // Recovery holds intentionally block even a leftover legacy session's
-      // status probe. Other unreadable stores still preserve the old behavior.
-      if (err instanceof NexusDeviceStoreError && err.code === 'E_NEXUS_DEVICE_RECOVERY_HELD') {
+      // A hold, an unknown format, or corrupt JSON might conceal quarantine.
+      // Do not fall back to a legacy session's network status probe. Valid
+      // v1 stores and ordinary unseal failures retain their old behavior.
+      if (
+        err instanceof NexusDeviceStoreError &&
+        (err.code === 'E_NEXUS_DEVICE_RECOVERY_HELD' ||
+          err.code === 'E_NEXUS_DEVICE_FILE_INVALID' ||
+          err.code === 'E_NEXUS_DEVICE_FILE_NEWER')
+      ) {
         return [
           {
             apiUrl: only ?? resolveNexusApiUrl(),
