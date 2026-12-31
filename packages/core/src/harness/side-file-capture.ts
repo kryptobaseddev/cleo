@@ -208,6 +208,7 @@ function projectOf(repo: string): string | null {
   if (['.git', '.bare'].includes(basename(folder))) return dirname(folder);
   // Other repositories have a checkout somewhere, such as a submodule; a bare one has none.
   if (/^\s*bare\s*=\s*true\s*$/m.test(readFileSync(join(folder, 'config'), 'utf-8'))) return folder;
+  // @sync-invariant none:local-only caught in this file: the side file is not copied; no row is written
   throw new Error(`${repo} belongs to a project nobody can name`);
 }
 
