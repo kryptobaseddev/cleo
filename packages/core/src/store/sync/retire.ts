@@ -130,25 +130,6 @@ export function correctRetireTxn(
 }
 
 /**
- * Take back a queued `retire` transaction that is not packed yet, with the
- * store's own record of it (T16781). A receiver allows the gap in the numbers.
- *
- * @param db - The store, inside a transaction.
- * @param stream - The stream it was to be announced on.
- * @param txn - The transaction.
- */
-export function withdrawRetireTxn(db: DatabaseSync, stream: string, txn: string): void {
-  const gone = db
-    .prepare("DELETE FROM _sync_txn WHERE txn = ? AND kind = 'retire' AND state = 'sealed'")
-    .run(txn);
-  if (Number(gone.changes) === 0) return;
-  db.prepare('DELETE FROM _sync_retired WHERE stream = ? AND txn = ? AND seq IS NULL').run(
-    stream,
-    txn,
-  );
-}
-
-/**
  * Record a retirement a stream carries (staging), or this replica's own
  * before its echo. The first retirement of a replica stands; a later record
  * of the same retire transaction only fills its seq.

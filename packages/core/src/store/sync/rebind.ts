@@ -24,7 +24,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { withImmediateTransaction } from './clock-store.js';
 import { activeReplica, RETIRE_DUE_KEY, retireDue } from './replica.js';
-import { correctRetireTxn, queueRetireTxn, withdrawRetireTxn } from './retire.js';
+import { correctRetireTxn, queueRetireTxn } from './retire.js';
 import { GENESIS_CUT_KEY_PREFIX, hasTable } from './schema.js';
 
 /**
@@ -75,13 +75,9 @@ export function pendingRebind(db: DatabaseSync): PendingRebind | null {
  *
  * @param db - The store, outside a transaction.
  * @param to - The replica the completed rebind bound; a newer pending rebind is kept.
- * @param refused - The rebind whose retirement the server did not take, because it has another
- *   one of the old replica, or because that is not this device's (T16781). Every store keeps the
- *   first `retire` it receives, so the queued one, which is not true, is taken back.
  */
-export function clearPendingRebind(db: DatabaseSync, to: string, refused?: PendingRebind): void {
+export function clearPendingRebind(db: DatabaseSync, to: string): void {
   withImmediateTransaction(db, () => {
-    if (refused?.retireTxn) withdrawRetireTxn(db, refused.stream, refused.retireTxn);
     const now = pendingRebind(db);
     if (now !== null && now.to === to) {
       db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(REBIND_PENDING_KEY);
