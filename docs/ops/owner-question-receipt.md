@@ -1,11 +1,10 @@
 # Detached owner-question receipt contract
 
-**Status: verification foundation, not a working remote-answer route.** Existing
+**Status: detached local request and receipt transaction draft, not a working mobile or native-answer route.** Existing
 CLEO work: T14459 AC2–4 (owner-question route, park independent work, authenticated
 correlation), T14302 (park-and-continue), T15989 (exact task block), T15699 (native
 wait lifecycle), T16696 (multiple questions), T16821 AC6–7 (deduplicated escalation
-and opaque events). This is a partial implementation; those acceptance criteria
-are not closed.
+and opaque events). This is a partial implementation; those acceptance criteria are not closed. CI and independent review remain gates.
 
 ## Known gap
 
@@ -20,8 +19,8 @@ provider response or resume.
 
 ## Contract and implementation stages
 
-1. Use existing `cleo ask <task>` to persist/park the explicit question. A
-   new local preparation entrypoint must verify the active main bound session,
+1. Use existing `cleo ask <task>` to persist/park the explicit question. The
+   `cleo ask relay <decisionId>` local preparation entrypoint verifies the active main bound session,
    exact proposed D-record, project ID/owner enrollment, provider/generation,
    offered options and matching task hold. Persist a random UUID request ID,
    immutable request hash, issue/expiry (at most 24h), and pending state before
@@ -41,19 +40,16 @@ provider response or resume.
    decision/project/session/generation/nonce/option/expiry matching and actual
    Ed25519 verification. It receives current trusted owner key and current
    persisted request from the local authority layer, never from caller-supplied
-   answer metadata. Outer envelope verification remains a mandatory separate
-   gate: run local AgentMBX CLI for exact source ID; verify direct OWNER trust,
+   answer metadata. The local consumer separately reads the exact source through AgentMBX CLI and checks direct OWNER trust,
    matching framed boundary, no unrelated/external taint, strict structured
    body. Do not parse untrusted content as header.
-4. Consume only inside the durable current decision/task transaction: re-read
+4. The local consumer uses the project transaction to re-read
    current request and expiry, current owner key and session generation, exact
    question/option snapshot, native wait state, and atomically compare-and-set
    unused nonce. Store signed choice and provenance, close only that question
    and release only its own task block; leave unrelated/newer task holds intact.
    Reject replay, replacement, revocation, changed generation or expired request
-   without any ledger write. Crash before commit leaves receipt retryable;
-   crash/lost response after commit returns existing proof rather than applying
-   again. No database transaction held over AgentMBX network reads.
+   without any ledger write. Crash before commit should leave the receipt retryable; replay after commit refuses rather than applying twice. A future response recovery interface should return the existing proof without re-applying. No database transaction held over AgentMBX network reads.
 5. Ledger response says owner choice recorded and `nativeResolution: not-proven`.
    Native adapter may independently establish an exact prompt ID/generation
    acknowledgement, only using a supported provider mechanism from an explicit
@@ -74,19 +70,13 @@ provider response or resume.
 - Native pending and provider unsupported explicitly refuse remote native
   resolution. Verify independent work continues when supported, without prompt
   input. Actual native hook response is a distinct test.
-- Existing `--via mbx-owner` source gate must be replaced or disabled for
-  arbitrary header-only answers when the structured receipt path ships. Prepared
-  requests must not be bypassable with manually asserted `--via ask-tool`;
+- Existing `--via mbx-owner` now requires a prepared exact receipt in this draft, not header-only authority. Prepared requests must not be bypassable with manually asserted `--via ask-tool`;
   actual native hook matching stays explicit. Document behavior to both agents
   and owner; never default a choice.
-- Owner mobile signer, event delivery/ack, current owner enrollment resolution,
-  idempotent ledger transaction, and native acknowledgement are not wired by
-  this foundation. No live owner prompt, grant, mail, or task has been changed.
+- Owner mobile signer, event delivery/ack, response recovery after lost response, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
 
 ## Cryptographic fixture
 
 The included Vitest fixture uses real generated Ed25519 owner/foreign keys and
 signed exact/incorrect claims; it covers mismatched binding, altered options,
-wrong owner, expiry, unrelated notice and tampering. It does **not** prove the
-durable consume or native provider path. The helper intentionally remains pure
-and has no call sites until the authority and transaction layer is implemented.
+wrong owner, expiry, unrelated notice and tampering. It does **not** prove the native provider path. The DB tests exercise concurrent receipt application and prepared ask-tool bypass against the local consumer; execution remains pending.
