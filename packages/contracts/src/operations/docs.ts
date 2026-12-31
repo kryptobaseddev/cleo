@@ -1281,8 +1281,10 @@ export interface DocsDoctorResult {
   olderThanDays: number;
   /** Backup receipt that authorised this run (null on dry runs). */
   backupReceiptPath: string | null;
-  /** All ten diagnostics, in declaration order. */
+  /** Every diagnostic, in declaration order; with `only`, the named ones (T16741). */
   diagnostics: readonly DocsDoctorDiagnostic[];
+  /** With `only`: the other classes that have findings, how many, and what lists them (T16741). */
+  leftOut?: { classes: DocsDoctorDiagnostic['kind'][]; findings: number; read: string };
   /** Repair plan (dry run) or executed repairs (apply). */
   repairs: readonly DocsDoctorRepairAction[];
   /** Repairs per class: planned entries and those written (T14174). */

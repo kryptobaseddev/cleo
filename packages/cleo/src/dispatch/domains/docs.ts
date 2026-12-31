@@ -40,6 +40,7 @@ import type {
   DocsAttachmentRow,
   DocsDecisionLinkParams,
   DocsDecisionLinkResult,
+  DocsDoctorDiagnostic,
   DocsDoctorParams,
   DocsDoctorResult,
   DocsFetchParams,
@@ -982,7 +983,24 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     if (!result.ok) {
       return lafsError(result.error.code, result.error.message, 'doctor');
     }
-    return lafsSuccess<DocsDoctorResult>(result.report, 'doctor');
+    const { only, diagnostics } = result.report;
+    if (!only) return lafsSuccess<DocsDoctorResult>(result.report, 'doctor');
+    // T16741: core checks every class; the answer holds what was asked for, and names the rest.
+    const isNamed = ({ kind }: DocsDoctorDiagnostic): boolean => only.some((name) => name === kind);
+    const others = diagnostics.filter((d) => !isNamed(d) && d.count > 0);
+    const leftOut = {
+      classes: others.map(({ kind }) => kind),
+      findings: others.reduce((sum, { count }) => sum + count, 0),
+      read: 'cleo docs doctor',
+    };
+    return lafsSuccess<DocsDoctorResult>(
+      {
+        ...result.report,
+        diagnostics: diagnostics.filter(isNamed),
+        ...(others.length > 0 && { leftOut }),
+      },
+      'doctor',
+    );
   },
 
   // ── docs.migrate (T13360 — spec §5 honest legacy docs import) ─────────────

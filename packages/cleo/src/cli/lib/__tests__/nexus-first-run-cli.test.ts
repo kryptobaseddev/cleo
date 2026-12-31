@@ -38,6 +38,13 @@ vi.mock('@cleocode/core/cloud/nexus-first-run.js', () => ({
 const ensureAgentMbxLinked = vi.fn();
 vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ ensureAgentMbxLinked }));
 
+const setUpBundledAgentMbx = vi.fn();
+const isHomeRedirected = vi.fn();
+vi.mock('@cleocode/core/orchestrate/agentmbx-host', () => ({
+  isHomeRedirected,
+  setUpBundledAgentMbx,
+}));
+
 const runNexusLogin = vi.fn();
 vi.mock('../nexus-account-cli.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-account-cli.js')>();
@@ -124,6 +131,8 @@ beforeEach(() => {
   ensureAgentMbxLinked
     .mockReset()
     .mockResolvedValue({ state: 'skipped', reason: 'agentmbx is not installed', hostId: null });
+  setUpBundledAgentMbx.mockReset().mockResolvedValue(null);
+  isHomeRedirected.mockReset().mockReturnValue(false);
   runNexusFirstRun
     .mockReset()
     .mockResolvedValue(
@@ -358,6 +367,122 @@ describe('AgentMBX link after sign-in (T14917)', () => {
       /^exit:1$/,
     );
     expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
+  });
+});
+
+describe('first set-up of the bundled AgentMBX (T16649)', () => {
+  const DONE = {
+    state: 'done',
+    installed: true,
+    version: '0.5.131',
+    reason: null,
+    restart: ['Claude Code', 'Codex'],
+    command: '/h/agentmbx',
+    app: '~/Applications/AgentMBX.app',
+    undo: '"/h/agentmbx" setup --uninstall --yes',
+  } as const;
+  const LINKED = { state: 'linked', reason: null, hostId: 'hst_01' } as const;
+  type Confirm = { confirm: () => Promise<boolean> };
+  const NOT_DONE = { installed: false, version: '0.5.131', restart: [] };
+  /** As core does it: asks, then sets up or reports the no. */
+  const asks = async (o: Confirm) =>
+    (await o.confirm())
+      ? DONE
+      : {
+          ...NOT_DONE,
+          state: 'declined',
+          reason: 'AgentMBX was not set up',
+          fix: 'cleo login nexus',
+        };
+  const login = (args: Record<string, unknown> = {}) =>
+    runNexusLoginCommand({ provider: 'nexus', ...args }, 'login.run', vi.fn());
+
+  it('an unattended sign-in sets it up unasked, then links it and names the agents to restart', async () => {
+    setUpBundledAgentMbx.mockImplementationOnce(asks);
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login();
+    expect(ioCreated).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: DONE });
+    const note =
+      'Restart these agents if they are running, so that they load AgentMBX: Claude Code, Codex. Codex asks once whether to trust the new AgentMBX hooks';
+    expect(err()).toContain(`note: ${note}`);
+    const summary = agentMbxLinkSummary({
+      ...LINKED,
+      setup: { ...DONE, restart: [...DONE.restart] },
+    });
+    expect(summary).toContain('AgentMBX is set up and linked to the same account (host hst_01).');
+    expect(summary).toContain(note);
+    expect(summary).toContain(
+      'AgentMBX 0.5.131 was installed: its command at /h/agentmbx, a background service for this computer only, the app ~/Applications/AgentMBX.app, mail tools in Claude Code, Codex. To undo it: "/h/agentmbx" setup --uninstall --yes',
+    );
+  });
+
+  it('a terminal is asked once, and a no installs and links nothing', async () => {
+    setTTY(true);
+    confirm.mockResolvedValueOnce(false);
+    setUpBundledAgentMbx.mockImplementationOnce(asks);
+    await login();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0]?.[0]).includes('AgentMBX.app to ~/Applications')).toBe(
+      process.platform === 'darwin',
+    );
+    // The first run opened a prompt of its own; both are closed.
+    expect(close).toHaveBeenCalledTimes(ioCreated.mock.calls.length);
+    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
+    expect(exit).not.toHaveBeenCalled();
+    expect(envelope()).toMatchObject({ success: true, data: { agentmbx: { state: 'skipped' } } });
+    expect(err()).toContain('repair: cleo login nexus\n');
+  });
+
+  it.each([
+    ['CI', () => vi.stubEnv('CI', 'true'), {}],
+    ['a redirected stderr', () => setTTY(true, false), {}],
+    ['a read-only sign-in', () => undefined, { 'read-only': true }],
+  ])('%s installs nothing and is not asked', async (_, prepare, args) => {
+    prepare();
+    setUpBundledAgentMbx.mockImplementationOnce(asks);
+    await login(args);
+    expect(ioCreated).not.toHaveBeenCalled();
+    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx.setup.state).toBe('declined');
+    expect(err()).toContain('repair: cleo login nexus --yes\n');
+    vi.unstubAllEnvs();
+  });
+
+  it('with a redirected CLEO home an unattended sign-in installs nothing, --yes and a person do', async () => {
+    isHomeRedirected.mockReturnValue(true);
+    setUpBundledAgentMbx.mockImplementation(asks);
+    ensureAgentMbxLinked.mockResolvedValue(LINKED);
+    await login();
+    expect(envelope().data.agentmbx).toMatchObject({
+      state: 'skipped',
+      reason: expect.stringContaining('another CLEO home'),
+      fix: 'cleo login nexus --yes',
+    });
+    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
+    await login({ yes: true });
+    expect(envelope().data.agentmbx.setup.state).toBe('done');
+    setTTY(true);
+    await login();
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(envelope().data.agentmbx.setup.state).toBe('done');
+  });
+
+  it('a failed set-up warns once with its next step, and the sign-in succeeds', async () => {
+    const failed = { state: 'failed', reason: 'no space', fix: 'cleo login nexus' };
+    setUpBundledAgentMbx.mockResolvedValueOnce({ ...NOT_DONE, ...failed });
+    await login();
+    expect(exit).not.toHaveBeenCalled();
+    expect(envelope().success).toBe(true);
+    expect(err()).toContain(
+      'warning: AgentMBX is not linked: no space (W_AGENTMBX_LINK); repair: cleo login nexus\n',
+    );
+    // One that left a usable command is still linked.
+    setUpBundledAgentMbx.mockResolvedValueOnce({ ...DONE, ...failed, fix: '"/l" setup' });
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login();
+    expect(envelope().data.agentmbx.state).toBe('linked');
+    expect(err()).toContain('not wholly set up: no space (W_AGENTMBX_SETUP); repair: "/l" setup\n');
   });
 });
 
