@@ -1544,11 +1544,16 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
     // Stop runs independently of the prompt marker. A lost hint must not
     // leave an escaped question pending or prevent goal/ask enforcement.
     if (provider === 'claude-code') await observeQuestion(stdin, io, true).catch(() => undefined);
-    const answer = await entry.stopDispatch(stdin, io.env, deps);
+    // Without its session a Stop must not drive a goal: it could be another session's (T16789).
+    const undriven = read.lost === true && deps.hasGoalWorkspace(stdin);
+    const answer = await entry.stopDispatch(
+      stdin,
+      io.env,
+      undriven ? { ...deps, hasGoalWorkspace: () => false } : deps,
+    );
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
-    // Only a log would know that a goal of this session is not driven any more (T16789).
-    else if (read.lost && deps.hasGoalWorkspace(stdin))
-      io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
+    // Else only a log would know that the goal is not driven any more.
+    else if (undriven) io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
     if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {
