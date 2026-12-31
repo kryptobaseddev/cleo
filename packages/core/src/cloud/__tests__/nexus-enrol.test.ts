@@ -36,7 +36,7 @@ import { generateEd25519, generateX25519, sealTo, verifyEd25519 } from '../crypt
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
 import { masterKeyVerifier } from '../keys.js';
-import { NexusAccountError } from '../nexus-auth.js';
+import { getNexusAccountStatus, NexusAccountError } from '../nexus-auth.js';
 import type { NexusTokenStore } from '../nexus-credentials.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import {
@@ -1923,6 +1923,15 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     ]) {
       await expect(call()).rejects.toMatchObject({ code: 'E_NEXUS_DEVICE_RECOVERY_HELD' });
     }
+    // Even a leftover legacy session must not be probed by default status.
+    await copied.sessions.put(API, {
+      token: server.session(false),
+      tokenType: 'Bearer',
+      expiresAt: null,
+      user: { id: USER, email: EMAIL },
+      organization: null,
+    });
+    expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
     expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
     expect(readFileSync(path, 'utf-8')).toBe(held);
     expect(server.calls.slice(receiptStart)).toEqual([]);
