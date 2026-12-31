@@ -9,7 +9,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { probeProcess } from '@cleocode/worktree';
 import { z } from 'zod';
-import { createAgentMbxClient, isMbxReleaseProof } from '../orchestrate/agentmbx.js';
+import {
+  type AgentMbxClient,
+  createAgentMbxClient,
+  isMbxReleaseProof,
+} from '../orchestrate/agentmbx.js';
 import { listLeadRecords } from '../orchestrate/lead-records.js';
 import { leadRecordsDir } from '../orchestrate/lead-records-dir.js';
 
@@ -100,6 +104,12 @@ export function currentDetachedLeadDigest(root: string, sessionId: string): stri
   return localProof(root, sessionId)?.digest ?? null;
 }
 
+/** The same exact local admitted record's epic, never inferred from a task title. */
+export function currentDetachedLeadScope(root: string, sessionId: string) {
+  const local = localProof(root, sessionId);
+  return local ? { digest: local.digest, epicId: local.record.epicId } : null;
+}
+
 /**
  * Check live process birth, role and exact pinned AgentMBX holder. Read-only,
  * outside the task DB transaction. Remote holder proof is statement-time
@@ -108,6 +118,7 @@ export function currentDetachedLeadDigest(root: string, sessionId: string): stri
 export async function verifiedDetachedLeadDigest(
   root: string,
   sessionId: string,
+  clientOverride?: Pick<AgentMbxClient, 'status' | 'holder'>,
 ): Promise<string | null> {
   const local = localProof(root, sessionId);
   if (!local) return null;
@@ -117,7 +128,7 @@ export async function verifiedDetachedLeadDigest(
   };
   if (!live()) return null;
   try {
-    const client = createAgentMbxClient();
+    const client = clientOverride ?? createAgentMbxClient();
     const { record } = local;
     const status = await client.status({
       cli: record.providerCli,

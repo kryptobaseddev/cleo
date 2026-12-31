@@ -30,6 +30,7 @@ import {
 import { closeAllDatabases } from '../../store/sqlite.js';
 import {
   answerOwner,
+  askDetachedOwner,
   askOwner,
   askOwnerUnparked,
   listOpenOwnerQuestions,
@@ -796,6 +797,32 @@ describe('--via mbx-owner verifies its source (D11232, #2726 review)', () => {
       ),
     ).rejects.toThrow(/not signed by the owner directly/);
     expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('blocked');
+  });
+
+  it('parks only a valid bounded task question within the admitted lead epic', async () => {
+    installLeadFixture();
+    for (const bad of [
+      { ...request, extra: 'not permitted' },
+      { ...request, recommended: 'unknown' },
+    ]) {
+      await expect(askDetachedOwner(env.tempDir, 'T001', bad, headless(ASKER))).rejects.toThrow(
+        /invalid or oversized request/,
+      );
+    }
+    await expect(askDetachedOwner(env.tempDir, 'T002', request, headless(ASKER))).rejects.toThrow(
+      /outside the admitted lead epic/,
+    );
+    await expect(
+      askDetachedOwner(env.tempDir, 'T001', request, {
+        ...headless(ASKER),
+        CLEO_AGENT_ROLE: 'worker',
+      }),
+    ).rejects.toThrow(/not a worker/);
+    expect((await env.accessor.loadSingleTask('T002'))?.status).toBe('pending');
+    const parked = await askDetachedOwner(env.tempDir, 'T001', request, headless(ASKER));
+    expect((await env.accessor.loadSingleTask('T001'))?.blockedBy).toBe(
+      `owner decision ${parked.decisionId}`,
+    );
   });
 
   it('T15069: a question that parks no task is listed, answered, and read back', async () => {

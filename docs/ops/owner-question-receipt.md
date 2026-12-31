@@ -73,7 +73,7 @@ provider response or resume.
 - Existing `--via mbx-owner` now requires a prepared exact receipt in this draft, not header-only authority. Prepared requests must not be bypassable with manually asserted `--via ask-tool`;
   actual native hook matching stays explicit. Document behavior to both agents
   and owner; never default a choice.
-- The detached lead no-hands command-runner allow-list still needs narrowly scoped explicit receipt verbs (no manual ask-tool/local authority), and the owner mobile signer, event delivery/ack, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
+- The paired no-hands runner source accepts only `cleo ask request <taskId> --request <json>`, `cleo ask relay <decisionId>`, and `cleo ask answer <decisionId> --via mbx-owner --source <id> --option <label>`. It verifies the active admitted lead, current holder and own epic/decision before process start; the local transaction repeats scope and receipt checks. No other args, global flags, paths, manual ask-tool or local-owner modes are allowed on these verbs. A real launched detached lead is still a staged acceptance gate. Owner mobile signer, event delivery/ack, and native acknowledgement are still missing. The local consumer calls the existing enrolled-owner authority resolver; real enrollment and transaction behavior require CI fixtures and staged acceptance. No live owner prompt, grant, mail, or task has been changed.
 
 ## Cryptographic fixture
 
@@ -82,3 +82,7 @@ signed exact/incorrect claims; it covers mismatched binding, altered options,
 wrong owner, expiry, unrelated notice and tampering. It does **not** prove the native provider path. The isolated DB tests exercise concurrent exact receipt application/cold recovery, rollback, prepared ask-tool bypass, and synthetic admitted lead records with actual process birth and mocked holder/enrollment. A real staged lead, owner mobile signer and remote provider acknowledgement remain separate gates.
 
 Focused isolated Vitest run: 38 owner-ask DB tests and 15 receipt crypto tests passed (53/53). The owner enrollment and AgentMBX holder/frame are synthetic fixtures; actual process birth and project SQLite transactions are real. No claim of a live owner receipt or staged provider run.
+
+The no-hands agent should park the dependent task, send the exact prepared request to the encrypted owner mailbox only, and continue unrelated tasks. If the owner signer or holder proof is unavailable, leave the question parked: generic owner headers and unrelated approvals are not valid choices, and retry loops do not help. Interactive native prompt guidance is unchanged.
+
+Paired runner source focused tests: 88 runner tests (including exact fake-exec captures), 39 project SQLite owner-ask tests, and 15 receipt cryptography tests all passed (142/142); the detached prompt contract passed separately (1/1, other lead tests not run). These are isolated synthetic runtime fixtures, not a live launched lead or owner signer.
