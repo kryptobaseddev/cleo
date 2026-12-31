@@ -142,6 +142,9 @@ export interface DiagnoseResult {
  * @param options.cantParses  Whether a `.cant` file parses with the current CANT grammar. Core does not
  *   depend on `@cleocode/cant`, so the CLI supplies it; with it the agent registry sync reports
  *   unparseable agents (D-007) and refreshes unedited seeds from their packaged templates (T14655).
+ * @param options.trackCleoFiles  Remove the project's own ignore rule for `.cleo/`, so the CLEO files
+ *   can be tracked (T16780). Without it that rule is left alone.
+ * @param options.githubTemplates  Write the missing GitHub issue and PR templates (T16780)
  * @param options.cwd  Project directory override
  */
 export async function runUpgrade(
@@ -155,6 +158,8 @@ export async function runUpgrade(
     migrateHierarchyDefaults?: boolean;
     agentMbxRunner?: MbxRunner;
     cantParses?: (cantPath: string) => Promise<boolean>;
+    trackCleoFiles?: boolean;
+    githubTemplates?: boolean;
     cwd?: string;
   } = {},
 ): Promise<UpgradeResult> {
@@ -862,6 +867,15 @@ export async function runUpgrade(
         });
       }
     } else {
+      if (options.trackCleoFiles) {
+        const { removed } = await removeCleoFromRootGitignore(projectRoot, journal);
+        if (removed)
+          actions.push({
+            action: 'root_gitignore_cleanup',
+            status: 'applied',
+            details: '.cleo/ removed from root .gitignore, as asked',
+          });
+      }
       const gitignoreResult = await ensureGitignore(projectRoot, { journal });
       actions.push({
         action: 'gitignore_integrity',
@@ -871,6 +885,22 @@ export async function runUpgrade(
     }
   } catch {
     // Gitignore repair is best-effort
+  }
+
+  // T16780: the project's own rule for .cleo/ is its setting. Say once what it leaves out.
+  try {
+    const { ownCleoIgnoreNotice, ownCleoIgnoreRule } = await import(
+      './doctor/cleo-runtime-tracking.js'
+    );
+    const rule = ownCleoIgnoreRule(getProjectRoot(options.cwd));
+    if (rule)
+      actions.push({
+        action: 'root_gitignore',
+        status: 'skipped',
+        details: ownCleoIgnoreNotice(rule),
+      });
+  } catch {
+    // Advisory; `cleo doctor` says the same.
   }
 
   // ── Step 4b: git-tracked .cleo runtime files (T14549) ─────────────
@@ -1336,25 +1366,6 @@ export async function runUpgrade(
       });
     }
 
-    // Remove .cleo/ from root .gitignore if present
-    try {
-      const rootGitignoreResult = await removeCleoFromRootGitignore(projectRootForMaint);
-      if (rootGitignoreResult.removed) {
-        actions.push({
-          action: 'root_gitignore_cleanup',
-          status: 'applied',
-          details: '.cleo/ removed from root .gitignore',
-        });
-      }
-    } catch (err) {
-      actions.push({
-        action: 'root_gitignore_cleanup',
-        status: 'error',
-        details: `Root .gitignore cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
-      });
-    }
-
     // T14378: canonical lead + worker agent files for every detected provider.
     // Replaced files are backed up through the journal; unsupported providers
     // and user-owned files are reported, not skipped silently.
@@ -1592,7 +1603,7 @@ export async function runUpgrade(
       }
     }
 
-    // GitHub issue/PR templates — install missing ones, warn if absent
+    // GitHub issue/PR templates — only when asked (T16780)
     try {
       const { existsSync: fsExistsSync } = await import('node:fs');
       const { join: pathJoin } = await import('node:path');
@@ -1601,7 +1612,7 @@ export async function runUpgrade(
         pathJoin(projectRootForMaint, '.github', 'ISSUE_TEMPLATE'),
       );
 
-      if (hasGit && !hasGitHubTemplates) {
+      if (options.githubTemplates && hasGit && !hasGitHubTemplates) {
         const ghCreated: string[] = [];
         const ghSkipped: string[] = [];
         await installGitHubTemplates(projectRootForMaint, ghCreated, ghSkipped);
@@ -1678,13 +1689,12 @@ export async function runUpgrade(
     const hasGitHubTemplates = fsExistsSync(
       pathJoin(getProjectRoot(options.cwd), '.github', 'ISSUE_TEMPLATE'),
     );
-    if (hasGit && !hasGitHubTemplates) {
+    if (options.githubTemplates && hasGit && !hasGitHubTemplates) {
       actions.push({
         action: 'github_templates',
         status: 'preview',
-        details:
-          'Would install GitHub issue/PR templates to .github/ — run `cleo init` or `cleo upgrade --fix` to apply',
-        fix: 'cleo upgrade',
+        details: 'Would install GitHub issue/PR templates to .github/',
+        fix: 'cleo upgrade --github-templates',
       });
     }
 

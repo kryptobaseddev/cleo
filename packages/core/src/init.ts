@@ -48,6 +48,8 @@ import type { GitHookInstallOptions } from '@cleocode/contracts/git-hooks.js';
 import { isAbsolutePath } from '@cleocode/paths';
 import { classifyProject, type ProjectClassification } from './discovery.js';
 import {
+  ownCleoIgnoreNotice,
+  ownCleoIgnoreRule,
   scanTrackedCleoRuntimeFiles,
   trackedCleoRuntimeWarning,
 } from './doctor/cleo-runtime-tracking.js';
@@ -83,7 +85,6 @@ import {
   ensureProjectInfo,
   ensureWorktreeInclude,
   getPackageRoot,
-  removeCleoFromRootGitignore,
 } from './scaffold.js';
 import { ensureGlobalSchemas } from './schema-management.js';
 import { readJson } from './store/json.js';
@@ -1856,13 +1857,9 @@ async function scaffoldInitTarget(
     warnings.push(`Handoff redirect stubs: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // Remove .cleo/ from root .gitignore if present
-  const rootGitignoreResult = await removeCleoFromRootGitignore(projRoot);
-  if (rootGitignoreResult.removed) {
-    warnings.push(
-      '.cleo/ was found in root .gitignore and has been removed. CLEO uses .cleo/.gitignore for selective tracking.',
-    );
-  }
+  // T16780: the project's own rule for .cleo/ is its setting.
+  const ownRule = ownCleoIgnoreRule(projRoot);
+  if (ownRule) warnings.push(ownCleoIgnoreNotice(ownRule));
 
   // T441: Deploy starter CANT bundle (team + agents) to project-tier .cleo/cant/
   // This gives the CANT bridge a working team topology on first `cleoos` run.

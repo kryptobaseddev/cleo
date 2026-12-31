@@ -66,6 +66,7 @@ import {
   ensurePortableProjectId,
 } from '../scaffold/project-identity.js';
 import { detectRelocatedRoot } from '../store/relocated-store-guard.js';
+import { ownCleoIgnoreRule } from './cleo-runtime-tracking.js';
 
 /** Command that reports identity state; the prefix of every remedy below. */
 const IDENTITY_COMMAND = 'cleo doctor project-identity';
@@ -247,7 +248,10 @@ function findDerivedFields(projectRoot: string): DerivedFieldFinding[] {
   return found;
 }
 
-/** Git's view of a tracked identity file: `null` when this is not a git work tree. */
+/**
+ * Git's view of a tracked identity file: `null` when this is not a git work tree, or when the
+ * project keeps `.cleo/` out of git by its own rule (T16780).
+ */
 function gitFileState(
   projectRoot: string,
   file: TrackedIdentityFile = PROJECT_MANIFEST_FILE,
@@ -267,6 +271,7 @@ function gitFileState(
   };
   if (!run(['rev-parse', '--is-inside-work-tree'])) return null;
   if (run(['ls-files', '--error-unmatch', rel])) return 'tracked';
+  if (ownCleoIgnoreRule(projectRoot)) return null;
   if (run(['check-ignore', '-q', rel])) return 'ignored';
   return 'untracked';
 }
@@ -614,6 +619,7 @@ function allowManifestInGitignore(
   projectRoot: string,
   dryRun: boolean,
 ): IdentityResolutionStep | { refused: string } | null {
+  if (ownCleoIgnoreRule(projectRoot)) return null; // the project's setting (T16780)
   const rel = `.cleo/${PROJECT_MANIFEST_FILE}`;
   let source: string;
   try {

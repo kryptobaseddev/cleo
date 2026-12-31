@@ -16,6 +16,8 @@
  * @task T14549
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CheckResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { execGitSync, PORTABLE_PROJECT_ID_FILE, PROJECT_MANIFEST_FILE } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
@@ -235,6 +237,73 @@ export function trackedCleoRuntimeWarning(projectRoot: string): string | null {
     'its WAL stays behind (ADR-013 §9). Fix: cleo doctor --fix (untracks them with git rm ' +
     '--cached; files stay on disk)'
   );
+}
+
+/** A line that keeps all of `.cleo/` out of git: `.cleo`, `.cleo/`, `/.cleo/*` and the like. */
+const CLEO_DIR_RULE = /^\/?\.cleo\/?\*{0,2}$/;
+
+/**
+ * Whether a `.gitignore` line keeps all of `.cleo/` out of git (T16780).
+ *
+ * @param line - One line of an ignore file.
+ */
+export function isCleoDirRule(line: string): boolean {
+  return CLEO_DIR_RULE.test(line.trim());
+}
+
+/**
+ * The project's own rule that keeps `.cleo/` out of git, or `null` (T16780). That line is the
+ * setting: CLEO leaves it alone and writes no allow rules beside it. A rule in
+ * `.cleo/.gitignore`, which CLEO manages, is not one.
+ *
+ * @param projectRoot - Project root.
+ * @returns Where the rule stands, such as `.gitignore:3:.cleo/`.
+ * @task T16780
+ */
+export function ownCleoIgnoreRule(projectRoot: string): string | null {
+  const file = join(projectRoot, '.gitignore');
+  if (existsSync(file)) {
+    // Read directly: under `/.cleo/*` an allow rule in `.cleo/.gitignore` hides it from git's answer.
+    const lines = readFileSync(file, 'utf-8').split('\n');
+    const at = lines.findIndex(isCleoDirRule);
+    if (at >= 0) return `.gitignore:${at + 1}:${lines[at]?.trim()}`;
+  }
+  const run = runGit(projectRoot, ['check-ignore', '-v', '.cleo/project-id']);
+  const rule = run.ok ? (run.out.split('\t')[0]?.trim() ?? '') : '';
+  const [source = '', , pattern = ''] = rule.split(':');
+  return rule === '' || pattern.startsWith('!') || source.endsWith('.cleo/.gitignore')
+    ? null
+    : rule;
+}
+
+/**
+ * What a project with {@link ownCleoIgnoreRule} is told, once per command (T16780).
+ *
+ * @param rule - Where the rule stands.
+ */
+export function ownCleoIgnoreNotice(rule: string): string {
+  return (
+    `The project keeps .cleo/ out of git (${rule}), and CLEO leaves that rule as it is. A tracked ` +
+    '.cleo/project-id would give every clone the same project identity. To track the CLEO files, ' +
+    'run: cleo upgrade --track-cleo-files'
+  );
+}
+
+/**
+ * Write `.cleo/.gitignore` when the store lies in a git checkout and no rule covers it (T16780):
+ * one `git add` would stage the database, its backups and blobs.
+ *
+ * @param projectRoot - Project root.
+ * @returns What was done, or `null` when the store was covered or this is no git checkout.
+ * @task T16780
+ */
+export async function coverUnprotectedStore(projectRoot: string): Promise<string | null> {
+  const covered = ['check-ignore', '--no-index', '-q', '.cleo/cleo.db'];
+  if (runGit(projectRoot, covered).ok) return null;
+  if (!runGit(projectRoot, ['rev-parse', '--is-inside-work-tree']).ok) return null;
+  const written = await ensureGitignore(projectRoot, { checkoutOnly: true });
+  if (written.action === 'skipped') return null;
+  return 'No rule kept the CLEO store out of git, so CLEO wrote .cleo/.gitignore. It keeps databases, backups and logs out.';
 }
 
 /**
