@@ -569,6 +569,39 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
       }
     });
 
+    it('T16569: a file name works without .md, and says when the file holds an earlier text', {
+      timeout: 180_000,
+    }, async () => {
+      const path = join(projectRoot, 'handoff-van.md');
+      await writeFile(path, '# Van\n\nOne.\n', 'utf-8');
+      const { sha256 } = docs('add', 'T99999', path, '--slug', 'van-notes');
+      const warnings = (result: CliResult): unknown => {
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        return parseEnvelope(result.stdout).meta?.['warnings'] ?? [];
+      };
+      const current = { code: 'W_DOC_CURRENT_VERSION_PUBLISHED' };
+      expect(warnings(publishTo('docs/first.md', 'handoff-van'))).not.toContainEqual(
+        expect.objectContaining(current),
+      );
+      expect(await published('docs/first.md')).toBe('# Van\n\nOne.\n');
+
+      await updateDoc('van-notes', '# Van\n\nTwo.\n');
+      for (const name of ['handoff-van', 'handoff-van.md']) {
+        expect(warnings(publishTo('docs/van.md', name))).toContainEqual(
+          expect.objectContaining({
+            ...current,
+            message: expect.stringContaining(`cleo docs publish ${String(sha256)} --for`),
+          }),
+        );
+        expect(await published('docs/van.md')).toBe('# Van\n\nTwo.\n');
+      }
+      expect(warnings(publishTo('docs/van.md', 'van-notes'))).not.toContainEqual(
+        expect.objectContaining(current),
+      );
+      expect(publishTo('docs/old.md', String(sha256)).status).toBe(0);
+      expect(await published('docs/old.md')).toBe('# Van\n\nOne.\n');
+    });
+
     it('T16569: two docs without slugs that share a file name are two docs', {
       timeout: 180_000,
     }, async () => {
@@ -580,7 +613,7 @@ describe.runIf(CLI_DIST_AVAILABLE)('docs canonical six-verb CLI integration', ()
         ids.push(String(docs('add', 'T99999', path)['attachmentId']));
       }
 
-      for (const form of [[], ['README.md']])
+      for (const form of [[], ['README.md'], ['README']])
         expect(refusal(publishTo('docs/readme.md', ...form))).toMatchObject({
           codeName: 'E_DOC_AMBIGUOUS',
           details: { documents: [...ids].sort() },

@@ -1514,6 +1514,8 @@ interface OwnerDocument {
   readonly blobs: BlobListEntry[];
   /** Its newest manifest entry, when no row or version records that text (`docs sync`). */
   synced?: BlobListEntry;
+  /** Every manifest entry of it whose text no row or version records. */
+  unrecorded: readonly BlobListEntry[];
 }
 
 /** Whether the project has a doc registry to read; asking must not create one. */
@@ -1542,6 +1544,7 @@ async function listOwnerDocuments(
     storeNames: new Set(),
     blobs: [blob],
     synced: blob,
+    unrecorded: [blob],
   });
   if (!(await hasDocRegistry(root))) return blobs.map(fileEntry);
 
@@ -1597,6 +1600,7 @@ async function listOwnerDocuments(
         fileNames: new Set(),
         storeNames: new Set(),
         blobs: [],
+        unrecorded: [],
       };
       documents.push(document);
       if (live !== null) bySlug.set(live, document);
@@ -1658,11 +1662,11 @@ async function listOwnerDocuments(
       (latest, b) => (latest && (b.uploadedAt ?? 0) <= (latest.uploadedAt ?? 0) ? latest : b),
       undefined,
     );
-    const recorded =
-      newest === undefined ||
-      bySha.get(newest.sha256) === document ||
-      (slug !== null && history.get(newest.sha256)?.includes(slug));
-    if (!recorded) document.synced = newest;
+    document.unrecorded = document.blobs.filter(
+      ({ sha256 }) =>
+        bySha.get(sha256) !== document && !(slug !== null && history.get(sha256)?.includes(slug)),
+    );
+    if (newest && document.unrecorded.includes(newest)) document.synced = newest;
   });
   return documents;
 }
@@ -1793,8 +1797,8 @@ export async function publishDocs(opts: {
   let canonicalBytes: Uint8Array | undefined;
   // The document the reference is a slug of, which is what `docs fetch` opens by it.
   let fetched: DocRef | null = null;
-  // The command for the text `docs fetch` shows, when another one is published.
-  let fetchedText: string | undefined;
+  // Which text is published, when `docs fetch` shows another one, and how to get that one.
+  let warning: Parameters<typeof pushWarning>[0] | undefined;
   if (!target) {
     documents = await listOwnerDocuments(opts.ownerId, blobs, root);
     const registry = await hasDocRegistry(root);
@@ -1809,13 +1813,39 @@ export async function publishDocs(opts: {
         documents.find((d) => d.name === reference) ??
         documents.find((d) => live !== null && d.slug === live);
       matches = exact ? [exact] : live === null ? documentsNamed(documents, reference) : [];
+      // `docs list` shows a file entry without `.md`; an attachment id comes first.
+      if (matches.length === 0 && live === null) {
+        const byId = registry && (await createAttachmentStore().getMetadata(reference, root));
+        if (!byId) matches = documents.filter((d) => d.fileNames.has(`${reference}.md`));
+      }
     }
     if (matches.length > 1) refuseAmbiguous(opts, matches);
     const document = matches[0];
+    // The file entry the reference names, when it is no slug: `docs fetch` shows its own text.
+    const named =
+      reference && fetched === null
+        ? (document?.blobs.find(({ name }) => name === reference) ??
+          document?.blobs.find(({ name }) => name === `${reference}.md`))
+        : undefined;
+    const synced = named && document?.unrecorded.includes(named) ? named : document?.synced;
+    const publishesSynced = (entry: BlobListEntry, doc: string, current: string): void => {
+      target = entry;
+      const [shown, other] =
+        reference && named && named !== entry
+          ? [reference, publishCommandFor(opts, named.sha256)]
+          : [doc, current];
+      warning = {
+        // @sync-invariant none:local-only the warning only says which of two stored texts is published; it rejects nothing
+        code: 'W_DOC_SYNCED_TEXT_PUBLISHED',
+        message:
+          `the published text is the one \`docs sync\` stored as '${entry.name}', which no version of the document records; ` +
+          `\`docs fetch ${shown}\` shows another one. For that text: \`${other}\``,
+      };
+    };
 
     // The registry says what the current version is (T14288: a slug resolves to
     // the doc's head). Text it never recorded comes from the manifest, when it
-    // is newer than the head version; a head without a time wins.
+    // is newer than the head version or its file is named; a head without a time wins.
     const store = createAttachmentStore();
     let head: { id: string; sha256: string } | undefined;
     if (document?.slug) {
@@ -1835,17 +1865,18 @@ export async function publishDocs(opts: {
             ? version?.createdAt
             : undefined;
       const recordedAt = Date.parse(canonicalStoreTimestamp(written ?? '') ?? '');
-      if (document.synced && (document.synced.uploadedAt ?? 0) > recordedAt) {
-        target = document.synced;
+      if (synced && (synced === named || (synced.uploadedAt ?? 0) > recordedAt)) {
         // The head's text can stand in another doc's row, which this owner cannot name.
-        fetchedText =
+        const other =
           ref && ref.ownRow.sha256 === ref.sha256
             ? publishCommandFor(opts, ref.ownRow.id)
             : `cleo docs fetch ${shellQuote(document.slug)}`;
+        publishesSynced(synced, document.slug, other);
       } else head = ref ? { id: ref.ownRow.id, sha256: ref.sha256 } : document.row;
-    } else if (document?.synced) {
-      target = document.synced;
-      if (document.row) fetchedText = publishCommandFor(opts, document.row.id);
+    } else if (document && synced) {
+      const { row } = document;
+      if (row) publishesSynced(synced, row.id, publishCommandFor(opts, row.id));
+      else target = synced;
     } else if (document) {
       head = document.row;
     } else if (reference && registry) {
@@ -1874,6 +1905,14 @@ export async function publishDocs(opts: {
             : (document?.slug ?? (await store.getExtras(id, root))?.slug ?? id)),
         sha256,
       };
+      if (named && named.sha256 !== sha256)
+        warning = {
+          // @sync-invariant none:local-only the warning only says which of two stored texts is published; it rejects nothing
+          code: 'W_DOC_CURRENT_VERSION_PUBLISHED',
+          message:
+            `the published text is the current version of '${document?.name}'; the file entry '${named.name}' holds an earlier one. ` +
+            `For that text: \`${publishCommandFor(opts, named.sha256)}\``,
+        };
     }
   }
 
@@ -1957,15 +1996,7 @@ export async function publishDocs(opts: {
     publicationOrigin = validated.origin;
   }
 
-  if (fetchedText !== undefined) {
-    pushWarning({
-      // @sync-invariant none:local-only the warning only says which of two stored texts is published; it rejects nothing
-      code: 'W_DOC_SYNCED_TEXT_PUBLISHED',
-      message:
-        `the published text is the one \`docs sync\` stored as '${target.name}', which is newer than the current version; ` +
-        `\`docs fetch\` does not show it. For the text it shows: \`${fetchedText}\``,
-    });
-  }
+  if (warning) pushWarning(warning);
 
   if (opts.dryRun === true) {
     return {

@@ -10,3 +10,5 @@ summary: "cleo docs publish --for <owner> --to <path> works as documented, and p
 A document named by slug, file name, attachment id or SHA-256 is now the one that is published. Before, `cleo docs publish <slug> --for <owner> --to <path>` ignored the name and published the newest document. Naming one document and passing another with `--attachment` is refused.
 
 The registry decides which version is current, so a document that took the text of another one, returned to an earlier text or was merged is published as `cleo docs fetch` shows it. A registry that cannot be read is an error.
+
+A file name also works without `.md`, as `cleo docs list` shows it. When the named file holds an earlier text of its document, or `cleo docs sync` stored a text no version records, a warning says which text was published and gives the command for the other one.
