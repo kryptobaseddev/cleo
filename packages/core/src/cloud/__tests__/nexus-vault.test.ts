@@ -2398,6 +2398,55 @@ describe('cloud vault snapshot coverage beyond cleo.db (T12969)', () => {
   });
 });
 
+describe('snapshot known referenced document-file loss (T16798)', () => {
+  it('refuses a still-referenced lost blob even when an unrelated added file preserves the count', async () => {
+    const { a } = await twoMachines();
+    const old = '# old referenced bytes\n';
+    const newer = '# unrelated new bytes\n';
+    const sha = sha256Hex(Buffer.from(old));
+    const newSha = sha256Hex(Buffer.from(newer));
+    const relative = `blobs/blobs/${sha}`;
+    const oldPath = path.join(a.root, '.cleo', relative);
+    const newPath = path.join(a.root, '.cleo', 'blobs', 'blobs', newSha);
+    fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+    fs.writeFileSync(oldPath, old);
+    exec(
+      a,
+      `CREATE TABLE docs_attachments (id TEXT PRIMARY KEY, sha256 TEXT, slug TEXT, attachment_json TEXT);
+       INSERT INTO docs_attachments VALUES ('doc-old', '${sha}', 'keep-this-doc', '{"kind":"blob"}');`,
+    );
+    const first = await on(a, () => pushNexusVault(vopts(a)));
+    expect(first.status).toBe('pushed');
+    const previous = fake.stream(STREAM).checkpoints.at(-1);
+    expect(previous?.manifest.tables.zz_vault_files?.rows).toBeGreaterThan(0);
+    const blobs = fake.blobs.size;
+    const activityBefore = fake.activity.length;
+
+    fs.unlinkSync(oldPath);
+    fs.writeFileSync(newPath, newer);
+    for (const force of [false, true]) {
+      const refusal = await failure(on(a, () => pushNexusVault(vopts(a, { force }))));
+      expect(refusal.code).toBe('E_NEXUS_VAULT_REFUSED');
+      expect(refusal.message).toContain(relative);
+      expect(refusal.message).toContain('keep-this-doc');
+    }
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(previous?.checkpointId);
+    expect(fake.blobs.size).toBe(blobs);
+    expect(fake.activity.slice(activityBefore).some((e) => e.action === 'lease.acquire')).toBe(false);
+    expect(fs.readFileSync(newPath, 'utf8')).toBe(newer);
+    expect(sql(a, 'SELECT id FROM docs_attachments')).toEqual([{ id: 'doc-old' }]);
+
+    // Removing the authoritative reference is different from losing bytes.
+    // This guard is not a veto of an ordinary explicit document deletion.
+    exec(a, "DELETE FROM docs_attachments WHERE id = 'doc-old'");
+    const intentional = await on(a, () => pushNexusVault(vopts(a)));
+    expect(intentional.status).toBe('pushed');
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.manifest.tables.zz_vault_files?.rows).toBe(
+      previous?.manifest.tables.zz_vault_files?.rows,
+    );
+  });
+});
+
 describe('cloud vault snapshots carry the docs bytes (T13704)', () => {
   /** A doc in A's blob store, a legacy attachment byte file and its index; A pushes. */
   async function pushDocsFromA(a: Machine): Promise<{ legacyRel: string; legacy: string }> {
