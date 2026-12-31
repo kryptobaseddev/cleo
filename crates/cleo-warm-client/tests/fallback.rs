@@ -1510,6 +1510,37 @@ fn native_stop_falls_back_on_unpaired_surrogates_and_unparseable_stdin_or_transc
     assert!(out_empty.stdout.is_empty());
 }
 
+/// A payload over the 1 MiB limit still reaches Node with its session, folder and transcript, which
+/// every harness writes before the answer (T16789). Node reads them from the cut text.
+#[test]
+fn native_stop_hands_node_the_start_of_an_oversized_payload() {
+    let f = StopFixture::new();
+    let goal = f.real_home.join("goal-project");
+    std::fs::create_dir_all(goal.join(".cleo/goals")).unwrap();
+    let head = format!(
+        "{{\"session_id\":\"s-big\",\"transcript_path\":\"/t.jsonl\",\"cwd\":\"{}\",",
+        goal.display()
+    );
+    // What is left over fits the pipe, so the writer never blocks.
+    let payload = format!(
+        "{head}\"last_assistant_message\":\"{}\"}}",
+        "a".repeat(1024 * 1024)
+    );
+    for provider in ["claude-code", "codex", "kimi"] {
+        let out = f.run_stop(
+            &["hook", "stop", "--provider", provider],
+            &goal,
+            &payload,
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(7));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let handed = stdout.split("NODE_STDIN=").nth(1).unwrap().trim_end();
+        assert!(handed.starts_with(&head));
+        assert_eq!(handed.len(), 1024 * 1024 + 1);
+    }
+}
+
 /// Which session a Stop belongs to is Node's decision (T15876): native names none
 /// in the refresh it starts, writes nothing, and starts none for a caller whose
 /// conversation holds no session.

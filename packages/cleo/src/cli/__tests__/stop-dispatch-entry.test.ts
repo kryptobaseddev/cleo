@@ -31,6 +31,7 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
 import { SCRATCH_ORPHAN_GRACE_MS, sweepScratch } from '@cleocode/core/paths.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readStopStream, runHookCli } from '../hook-entry.js';
 import {
   ASK_ENFORCE_DEADLINE_MS,
   askEnforceOptedOut,
@@ -1837,5 +1838,129 @@ describe("Codex's user-global Stop hook acts only inside a CLEO project (T14999)
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
+  const SECRET = 'the answer nobody may repeat';
+  /** What the native start hands on: it reads 1 MiB plus one byte (`native_stop.rs`). */
+  const native = (text: string) =>
+    Buffer.from(text)
+      .subarray(0, 1024 * 1024 + 1)
+      .toString('utf8');
+  /** The members in the order each harness writes them: the answer comes last. */
+  const payload = (provider: string, cwd: string, answer: string) =>
+    JSON.stringify(
+      provider === 'kimi'
+        ? {
+            hook_event_name: 'Stop',
+            session_id: 's-big',
+            cwd,
+            transcript_path: '/t.jsonl',
+            stop_hook_active: false,
+            last_assistant_message: answer,
+          }
+        : {
+            session_id: 's-big',
+            transcript_path: '/t.jsonl',
+            cwd,
+            hook_event_name: 'Stop',
+            stop_hook_active: false,
+            last_assistant_message: answer,
+          },
+    );
+  /** Run the hook with `stdin`; what the tick got, and what the harness and the log were told. */
+  async function stop(provider: string, stdin: string) {
+    const seen = join(stateDir, 'tick.json');
+    const said = { out: '', err: '' };
+    vi.stubEnv('CLEO_HOME', join(stateDir, 'cleo-home'));
+    vi.stubEnv('HOME', join(stateDir, 'home'));
+    try {
+      const code = await runHookCli(['stop', '--provider', provider], {
+        readStdin: async () => stdin,
+        writeStdout: (text) => {
+          said.out += text;
+        },
+        writeStderr: (text) => {
+          said.err += text;
+        },
+        env: {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: `cat > '${seen}'; echo '{"decision":"block","reason":"go on"}'`,
+        },
+        cwd: stateDir,
+      });
+      return { code, ...said, tick: existsSync(seen) ? readFileSync(seen, 'utf8') : null };
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+  const project = () => {
+    const cwd = join(stateDir, 'project');
+    mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
+    return cwd;
+  };
+
+  it.each(
+    (['claude-code', 'codex', 'kimi'] as const).flatMap((provider) => [
+      [provider, 'through Node', (text: string) => text] as const,
+      [provider, 'through the native start', native] as const,
+      [
+        provider,
+        'cut by an error after 200 KiB',
+        (text: string) => text.slice(0, 200 * 1024),
+      ] as const,
+    ]),
+  )('%s, %s: the tick still gets the session, its folder and transcript', async (provider, _, way) => {
+    const cwd = project();
+    const text = payload(provider, cwd, `${SECRET} `.repeat(60_000));
+    expect(Buffer.byteLength(text)).toBeGreaterThan(1024 * 1024);
+    const { code, out, err, tick } = await stop(provider, way(text));
+    expect(code).toBe(0);
+    expect(out).toContain('go on');
+    expect(JSON.parse(tick ?? '')).toMatchObject({
+      session_id: 's-big',
+      cwd,
+      transcript_path: '/t.jsonl',
+      stop_hook_active: false,
+    });
+    expect(tick).not.toContain(SECRET);
+    expect(err.split('\n').filter((line) => line.includes('Stop input'))).toHaveLength(1);
+    expect(err).toContain('last_assistant_message');
+    expect(out + err).not.toContain(SECRET);
+  });
+
+  it('tells the person when the session itself was lost', async () => {
+    const text = JSON.stringify({
+      last_assistant_message: SECRET.repeat(50_000),
+      session_id: 's-big',
+    });
+    const { code, out, err } = await stop('claude-code', native(text));
+    expect(code).toBe(0);
+    expect(JSON.parse(out)).toEqual({ systemMessage: expect.stringContaining('goal') });
+    expect(out + err).not.toContain(SECRET);
+  });
+
+  it('leaves a whole payload as it is, and says nothing', async () => {
+    const cwd = project();
+    const text = payload('claude-code', cwd, 'short \ud83d answer');
+    const { err, tick } = await stop('claude-code', text);
+    expect(tick).toBe(text);
+    expect(err).not.toContain('Stop input');
+  });
+
+  it('keeps what it read when reading stdin fails, and drains what is over the limit', async () => {
+    async function* broken() {
+      yield Buffer.from('{"session_id":"s-big",');
+      throw new Error('EIO');
+    }
+    expect(await readStopStream(broken())).toBe('{"session_id":"s-big",');
+    let chunks = 0;
+    async function* long() {
+      for (; chunks < 40; chunks++) yield Buffer.alloc(64 * 1024, 97);
+    }
+    expect((await readStopStream(long())).length).toBeLessThanOrEqual(1024 * 1024 + 64 * 1024);
+    expect(chunks).toBe(40);
   });
 });
