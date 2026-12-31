@@ -30,12 +30,13 @@ import {
 } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, gitFolderOf, sharedGitFolderOf } from '@cleocode/paths';
 import type { CopyInput } from '../sessions/saved-copies.js';
 import {
   CLEO_WORKTREE,
   classifySideFile,
   isHarnessFile,
+  isInDotFolder,
   isSecretFile,
   type SideFileKind,
   type SideFileVerdict,
@@ -160,18 +161,15 @@ function isTracked(repo: string, path: string): boolean {
   }
 }
 
-/**
- * Whether git ignores the file. No answer counts as yes: then nothing is copied.
- *
- * @param inner - the file lies in a repository of its own below `repo`. Only the rules count
- *   then: with its index git gives no answer about a file in a submodule.
- */
-function isIgnored(repo: string, path: string, inner: boolean): boolean {
+/** Ask `git check-ignore` in a repository. No answer counts as yes: then nothing is copied. */
+function saysIgnored(repo: string, options: readonly string[], path: string): boolean {
+  // The hook of a commit may name its own repository to every git it starts.
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, GIT_INDEX_FILE: _index, ...env } = process.env;
   try {
     execFileSync(
       'git',
-      ['-C', repo, 'check-ignore', '-q', ...(inner ? ['--no-index'] : []), '--', path],
-      boundedExecOptions({ stdio: 'ignore', timeout: 1000 }),
+      ['-C', repo, ...options, '--', path],
+      boundedExecOptions({ stdio: 'ignore', timeout: 1000, env }),
     );
     return true;
   } catch (error) {
@@ -179,23 +177,89 @@ function isIgnored(repo: string, path: string, inner: boolean): boolean {
   }
 }
 
-/** Whether git ignores the file, by the rules of its repository or of one further up. */
-function isIgnoredAbove(path: string): boolean {
-  let file = path;
-  let below = path;
-  for (let repo = repositoryOf(below); repo !== null; repo = repositoryOf(below)) {
-    if (isIgnored(repo, file, below !== path)) return true;
-    // A repository at the root of the disk, as in some containers: nothing lies above it.
-    if (dirname(repo) === repo) return false;
-    below = repo;
-    // A worktree of CLEO is an ordinary checkout, although its project ignores the folder: what
-    // lies above the project is asked as if the file lay in the project itself.
-    // The pattern ends before the worktree's own name: a repository further down is not one.
-    const place = repo.split(sep).join('/');
-    const [folder, project] = CLEO_WORKTREE.exec(place) ?? [];
-    if (folder === undefined || place.slice(folder.length).includes('/')) continue;
-    below = project || sep;
-    file = join(below, relative(repo, file));
+/**
+ * Whether git would ignore a file behind a link if the link were a folder. Git takes a link for
+ * a file, so a rule such as `notes/` passes it by. Asked from the git folder, where the link does
+ * not exist, git takes it for a folder; it finds no `.gitignore` there, so each is handed to it.
+ *
+ * @param from - the folder whose `.gitignore` is the first to count; those above it follow.
+ */
+function isIgnoredAsFolder(repo: string, from: string, path: string): boolean {
+  const ask = (base: string, ...config: string[]): boolean =>
+    saysIgnored(
+      repo,
+      [`--work-tree=${gitFolderOf(repo)}`, ...config, 'check-ignore', '-q', '--no-index'],
+      relative(base, path),
+    );
+  for (let dir = from; ; dir = dirname(dir)) {
+    const rules = join(dir, '.gitignore');
+    if (existsSync(rules) && ask(dir, '-c', `core.excludesFile=${rules}`)) return true;
+    if (dir === repo) break;
+  }
+  // The rules in the git folder and the person's own.
+  return ask(repo);
+}
+
+/** Where the project of a linked worktree lies, or `null` for any other checkout. Throws when nobody can tell. */
+function projectOf(repo: string): string | null {
+  const shared = sharedGitFolderOf(repo);
+  if (shared === null) return null;
+  const folder = realpathSync(shared);
+  if (['.git', '.bare'].includes(basename(folder))) return dirname(folder);
+  // Other repositories have a checkout somewhere, such as a submodule; a bare one has none.
+  if (/^\s*bare\s*=\s*true\s*$/m.test(readFileSync(join(folder, 'config'), 'utf-8'))) return folder;
+  throw new Error(`${repo} belongs to a project nobody can name`);
+}
+
+/** A file, and the folder above which the next repository is looked for. */
+type Way = { readonly file: string; readonly below: string };
+
+/**
+ * The ways on from a repository. A worktree of CLEO is an ordinary checkout, although its project
+ * ignores the folder: what lies above that folder is asked as if the file lay there. A linked
+ * worktree may lie anywhere, so what lies above its project is asked as well.
+ */
+function waysAbove(repo: string, file: string): Way[] {
+  // The pattern ends before the worktree's own name: a repository further down is not one.
+  const place = repo.split(sep).join('/');
+  const [folder, holder] = CLEO_WORKTREE.exec(place) ?? [];
+  const tree = folder !== undefined && !place.slice(folder.length).includes('/');
+  const project = projectOf(repo);
+  const next = [...(tree ? [holder || sep] : []), ...(project === null ? [] : [project])];
+  const ways = next.flatMap((dir) => waysAbove(dir, join(dir, relative(repo, file))));
+  return tree ? ways : [{ file, below: repo }, ...ways];
+}
+
+/**
+ * Whether the file is private by its place: git ignores it, by the rules of its repository, of
+ * one further up or of one above the project of its worktree, or that project lies in a folder
+ * that begins with a dot. No answer counts as yes.
+ *
+ * @param path - the file, or the first link on the way to it.
+ * @param beyond - the way on from the link.
+ */
+function isPrivateAbove(path: string, beyond = ''): boolean {
+  const asked = new Set<string>();
+  const ways: Way[] = [{ file: path, below: path }];
+  try {
+    for (const { file, below } of ways) {
+      if (isInDotFolder(join(file, beyond))) return true;
+      const repo = repositoryOf(below);
+      const question = `${repo}\0${file}`;
+      if (repo === null || asked.has(question)) continue;
+      // Projects and worktrees that lie in each other have no end.
+      if (asked.size === 20) return true;
+      asked.add(question);
+      // In a repository further down only the rules count: with its index git gives no answer
+      // about a file in a submodule.
+      const rules = below === path ? [] : ['--no-index'];
+      if (saysIgnored(repo, ['check-ignore', '-q', ...rules], file)) return true;
+      if (beyond !== '' && isIgnoredAsFolder(repo, dirname(below), join(file, beyond))) return true;
+      // A repository at the root of the disk, as in some containers: nothing lies above it.
+      ways.push(...waysAbove(repo, file).filter((way) => dirname(way.below) !== way.below));
+    }
+  } catch {
+    return true;
   }
   return false;
 }
@@ -210,20 +274,22 @@ function firstLink(path: string): string | undefined {
 }
 
 /**
- * Whether git ignores a link the path leads through. Where the link ends nobody knows the
- * rules that hold for the link itself. No answer counts as yes.
+ * Whether the path leads through a private link: git ignores it, also by a rule for folders, or
+ * a folder on the way begins with a dot. Where the link ends nobody knows the rules that hold
+ * for the link itself. No answer counts as yes.
  *
  * @param path - the path as it was written, links not resolved.
  */
-export function isBehindIgnoredLink(path: string): boolean {
+export function isBehindPrivateLink(path: string): boolean {
   try {
     let rest = path;
     // One link may lead to the next; so many are a circle.
     for (let links = 0; links < 40; links++) {
       const link = firstLink(rest);
       if (link === undefined) return false;
-      if (isIgnoredAbove(link)) return true;
-      rest = resolve(dirname(link), readlinkSync(link), relative(link, rest));
+      const beyond = relative(link, rest);
+      if (isPrivateAbove(link, beyond)) return true;
+      rest = resolve(dirname(link), readlinkSync(link), beyond);
     }
   } catch {
     // A folder nobody may look into.
@@ -261,7 +327,7 @@ function inOne(writes: readonly ToolWrite[]): JudgedWrite {
   return {
     text: said.length > 0 ? said.join('\n') : null,
     generated: writes.every((write) => write.generated),
-    written: writes.map((write) => write.path),
+    written: [...new Set(writes.map((write) => write.path))],
   };
 }
 
@@ -294,7 +360,7 @@ export function judge(
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
       named: ours && isAskedFor(call, path, env),
-      ignored: ours && (isIgnoredAbove(path) || (write.written ?? []).some(isBehindIgnoredLink)),
+      ignored: ours && (isPrivateAbove(path) || (write.written ?? []).some(isBehindPrivateLink)),
     },
     env,
   );

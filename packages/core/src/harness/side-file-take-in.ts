@@ -20,7 +20,7 @@ import { boundedExecOptions } from '@cleocode/paths';
 import { classifySideFile, isSecretFile } from './side-file.js';
 import {
   countFile,
-  isBehindIgnoredLink,
+  isBehindPrivateLink,
   isExcluded,
   judge,
   note,
@@ -137,7 +137,7 @@ export async function takeInSideFiles(
   const repo = repositoryOf(join(resolve(turn.cwd), 'x'));
   const fresh = repo === null ? [] : newFiles(repo, lastLook(turn, env), env);
   const files = [
-    ...new Set([...open, ...fresh.filter((path) => !isBehindIgnoredLink(path)).map(realPath)]),
+    ...new Set([...open, ...fresh.filter((path) => !isBehindPrivateLink(path)).map(realPath)]),
   ];
   // Most turns end here, before the config reader is loaded.
   if (files.length === 0) return [];

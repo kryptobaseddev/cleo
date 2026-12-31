@@ -86,7 +86,7 @@ export interface SideFileWrite {
   readonly workspace?: boolean;
   /** The file lies in a person's notes vault. */
   readonly vault?: boolean;
-  /** Git ignores the file, so nobody meant to share it. */
+  /** Git ignores the file, or it is reached through a private folder, so nobody meant to share it. */
   readonly ignored?: boolean;
   /** The output of a program, not text the agent wrote. */
   readonly generated?: boolean;
@@ -311,11 +311,17 @@ export const AGENT_NOTES_ACTION: 'count' | 'refuse' = 'count';
 export const CLEO_WORKTREE =
   /^(.*)\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
 
+/** Whether a folder on the way to the file begins with a dot, also above a repository. CLEO's own for its worktrees do not count. */
+export function isInDotFolder(path: string): boolean {
+  let place = path.split(sep).join('/');
+  // One worktree may lie in another.
+  while (CLEO_WORKTREE.test(place)) place = place.replace(CLEO_WORKTREE, '$1/');
+  return /\/\.[^/]+\//.test(place);
+}
+
 /** Whether the file lies where nothing is copied from: git ignores it, or a folder begins with a dot. */
 function isPrivateFolder(write: SideFileWrite): boolean {
-  // Every folder on the way up counts, also above a repository.
-  const place = write.path.split(sep).join('/').replace(CLEO_WORKTREE, '/');
-  return write.ignored === true || /\/\.[^/]+\//.test(place);
+  return write.ignored === true || isInDotFolder(write.path);
 }
 
 /**
