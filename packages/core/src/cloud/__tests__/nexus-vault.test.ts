@@ -8080,7 +8080,9 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     }, 120_000);
 
     /** One journalling computer with a document, some notes, and a snapshot of them. */
-    async function withFiles() {
+    async function withFiles(bodiesOnStream = false) {
+      // With them a sync brings a lost body back by itself.
+      fake.attachmentRoutes = bodiesOnStream;
       const { a, aDb } = await journalDevices(false);
       const { getNexusCloudStatus } = await import('../nexus-cloud-status.js');
       const text = Buffer.from('# the guide\n');
@@ -8132,6 +8134,14 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await write(insertTask('T61', 'after'));
       expect((await push()).status).toBe('pushed');
       expect(await codes()).not.toContain(REFUSED);
+    }, 120_000);
+
+    it('T16798: a lost document whose bytes are on the stream comes back with the sync of the push', async () => {
+      const { at, bytes, put, push } = await withFiles(true);
+      fs.rmSync(at(bytes));
+      put('notes/new.md');
+      expect((await push()).status).toBe('pushed');
+      expect(fs.readFileSync(at(bytes), 'utf8')).toBe('# the guide\n');
     }, 120_000);
 
     it('T16798: another missing file is a warning that stays until it is back or confirmed', async () => {
