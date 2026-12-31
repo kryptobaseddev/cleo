@@ -564,7 +564,7 @@ function otherReplicaError(
   return vaultError(
     'E_NEXUS_SYNC_REFUSED',
     `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
-    `${left}; run \`cleo project link\`, then \`cleo cloud sync\`. If that is refused too, \`cleo project link --rebind\` gives this copy a new id and keeps what was not sent`,
+    `${left}; run \`cleo project link\`, then \`cleo cloud sync\`. If that is refused too, \`cleo project link --rebind\` gives this copy a new id, keeps what was not sent, and retires the old id for good: if this copy is a clone of another computer that still uses the old id, that computer must then take a new id, too`,
   );
 }
 
@@ -573,7 +573,7 @@ function recordRefusal(conn: NexusVaultConnection, t: VaultTarget, err: unknown)
   if (!(err instanceof NexusAccountError) || err.code !== 'E_NEXUS_VAULT_REFUSED') return;
   conn.state.saveRefusal(conn.apiUrl, conn.userId, t.streamId, t.storeRoot, {
     reason: err.message,
-    fix: err.fix ?? 'Run `cleo cloud push` to try again.',
+    fix: err.fix ?? '',
   });
 }
 
@@ -928,6 +928,8 @@ interface SyncRecord {
   gitTracked: readonly string[];
   /** The snapshot's plain files, path to digest prefix ({@link syncFiles}); absent when not known. */
   files?: Readonly<Record<string, string>>;
+  /** Only files were taken, so a refused snapshot of this store stays refused (T16797). */
+  keepRefused?: true;
   /** Another stream key to record it under (the stream a project's link names). */
   streamId?: string;
 }
@@ -952,6 +954,7 @@ function saveSynced(
     lastCoversSeq: cp.coversSeq,
     gitTracked: t.scope === 'project' ? record.gitTracked : [],
     ...(record.files !== undefined ? { files: record.files } : {}),
+    ...(record.keepRefused ? { keepRefused: true } : {}),
   });
 }
 
@@ -4056,7 +4059,7 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   confirmSignedOut?: ConfirmSignedOutHistory;
   /** Hears how many streams are checked before that question. */
   onSignedOutCheck?: (streams: number) => void;
-  /** Hears what the snapshot replaces, before anything here changes (T16797). */
+  /** Hears what the snapshot replaces, once the store is ours and before anything in it changes (T16797). */
   onReplace?: (what: VaultReplacement) => void;
   /** Has a process of ours that holds the store let go of it (the warm daemon); asked only when one does. */
   releaseStore?: () => Promise<void>;
@@ -4124,6 +4127,28 @@ async function assertStoreQuiescent(
       `another process has ${open.join(', ')} open (a CLEO session, daemon or tool); it would keep writing to the replaced store`,
       'close it (end the session, stop the daemon with `cleo daemon stop`), then run the command again',
     );
+  }
+}
+
+/**
+ * Take a store over for a restore (T16797): from here to the returned release every open elsewhere waits
+ * or refuses (T13258), so nothing is written after the safety backup read the store.
+ *
+ * @param t - The store.
+ * @param releaseStore - Has a process of ours that holds it let go.
+ * @returns Lets the store go again.
+ */
+async function holdStore(
+  t: VaultTarget,
+  releaseStore: (() => Promise<void>) | undefined,
+): Promise<() => void> {
+  const release = writeRestoreMarker(t.dbPath, 'vault');
+  try {
+    await assertStoreQuiescent(t, releaseStore);
+    return release;
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
@@ -4364,6 +4389,7 @@ async function pullVaultOnlyEntries(a: {
           )
       : [];
   const work = tempDir('cleo-vault-pull-');
+  let releaseMarker: (() => void) | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(
@@ -4410,7 +4436,7 @@ async function pullVaultOnlyEntries(a: {
       throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
     const { sectionRoot, primaryRel } = sectionScan(t);
     const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
-    await assertStoreQuiescent(t, a.releaseStore);
+    releaseMarker = await holdStore(t, a.releaseStore);
     const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
@@ -4445,6 +4471,7 @@ async function pullVaultOnlyEntries(a: {
     saveSynced(conn, t, restored.checkpoint, {
       gitTracked: snapshotGitTracked(manifest, t),
       files: syncFiles(staged.files),
+      keepRefused: true,
     });
     return {
       apiUrl: conn.apiUrl,
@@ -4462,6 +4489,7 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
+    releaseMarker?.();
     releaseScratch(work);
   }
 }
@@ -4654,19 +4682,22 @@ async function restoreNexusVaultImpl(
   // are kept as they are without --force: never overwritten, never removed (T13020).
   const keepUnsynced = hasLocal && !force && !last;
   const work = tempDir('cleo-vault-restore-');
+  // T13258: the restore-in-progress marker, held from before the safety backup
+  // until the placement is done; every store open refuses meanwhile.
+  let releaseMarker: (() => void) | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(target, key.signers, bundlePath, {
       minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
     });
     if (hasLocal) {
+      releaseMarker = await holdStore(t, opts.releaseStore);
       opts.onReplace?.({
         scope: t.scope,
         target: t.storeRoot,
         snapshot: snapshotOf(restored.checkpoint, names),
         unsent: await unsentChanges(t),
       });
-      await assertStoreQuiescent(t, opts.releaseStore);
     }
     let safetyBackup: string | null = null;
     let safety: ReadonlyMap<string, string | null> = new Map();
@@ -4695,9 +4726,6 @@ async function restoreNexusVaultImpl(
         ? readGlobalConfigLocalKeys(globalConfig)
         : new Map<string, string | null>();
     if (t.scope === 'project') fs.mkdirSync(t.storeRoot, { recursive: true });
-    // T13258: the restore-in-progress marker, held from the final liveness
-    // check until the placement is done; every store open refuses meanwhile.
-    let releaseMarker: (() => void) | null = null;
     const place = () =>
       importPortableBundle({
         bundlePath,
@@ -4772,8 +4800,8 @@ async function restoreNexusVaultImpl(
           }
           // Checked again under the lock, with the marker held.
           fs.mkdirSync(path.dirname(t.dbPath), { recursive: true });
-          releaseMarker = writeRestoreMarker(t.dbPath, 'vault');
-          if (hasLocal) await assertStoreQuiescent(t, opts.releaseStore);
+          releaseMarker ??= writeRestoreMarker(t.dbPath, 'vault');
+          if (hasLocal) await assertStoreQuiescent(t);
           // Keep this machine's own state: local-only tables and columns,
           // credentials (T12966, T12967). A store new to this machine is
           // carried against none, so no machine state of the pusher's arrives
@@ -4912,6 +4940,7 @@ async function restoreNexusVaultImpl(
       warnings,
     };
   } finally {
+    releaseMarker?.();
     releaseScratch(work);
   }
 }
@@ -5185,13 +5214,13 @@ async function verifyNexusVaultImpl(
     const cloudAdvanced = synced?.lastCheckpointId !== headCp.checkpointId;
     verdict = localChanged && cloudAdvanced ? 'diverged' : cloudAdvanced ? 'behind' : 'ahead';
   }
-  // A store whose last snapshot was refused holds something the cloud does not have (T16797).
+  // A refused snapshot differs from the newest one in what only snapshots carry, either way (T16797).
   const refused = snapshotRefusedWarning(
     conn.state.stream(conn.apiUrl, conn.userId, t.streamId, t.storeRoot),
   );
   if (refused !== null) {
     warnings.push(refused);
-    if (verdict === 'match') verdict = 'ahead';
+    if (verdict === 'match') verdict = 'diverged';
   }
   const newest = new Map<string, Checkpoint>();
   for (const cp of trusted) if (!newest.has(cp.deviceId)) newest.set(cp.deviceId, cp);
@@ -5257,7 +5286,7 @@ async function verifyNexusVaultImpl(
           ? `the newest snapshot records a vault manifest format this CLEO does not recognise (this CLEO hashes format ${VAULT_MANIFEST_FORMAT_VERSION}): if a newer CLEO pushed it, upgrade CLEO on this machine, then verify again`
           : off !== null && journalHead && ['behind', 'ahead', 'diverged'].includes(verdict)
             ? off.advice
-            : refused !== null && verdict === 'ahead'
+            : refused !== null && ['ahead', 'diverged'].includes(verdict)
               ? refused.message
               : verdict === 'behind'
                 ? unread > 0

@@ -1255,7 +1255,7 @@ function holdsBack(s: CloudStatusSyncStream | undefined): boolean {
   );
 }
 
-/** Warning code: Cleo Nexus retired this project's copy (T16797). */
+/** Warning code: Cleo Nexus retired this machine's copy of a stream (T16797). */
 export const W_NEXUS_REPLICA_RETIRED = 'W_NEXUS_REPLICA_RETIRED';
 
 /**
@@ -1266,6 +1266,7 @@ async function refusals(
   opts: NexusCloudStatusOptions,
   remote: NexusCloudStatus,
   apiUrl: string,
+  global: CloudStatusGlobalStore,
   stores: ReadonlyArray<{ readonly streamId: string; readonly root: string }>,
 ): Promise<CloudWarning[]> {
   const { NexusVaultState, snapshotRefusedWarning } = await import('./nexus-vault-state.js');
@@ -1279,11 +1280,15 @@ async function refusals(
       if (refused !== null) out.push(refused);
     }
   }
-  if (remote.replica?.retiredAt) {
+  for (const [scope, r] of [
+    ['project', remote.replica],
+    ['global', global],
+  ] as const) {
+    if (!r?.retiredAt) continue;
     const { RETIRED_REMEDY } = await import('./nexus-vault.js');
     out.push({
       code: W_NEXUS_REPLICA_RETIRED,
-      message: `Cleo Nexus retired this copy of the project (replica ${remote.replica.replicaId}) and takes nothing from it since ${remote.replica.retiredAt}. ${RETIRED_REMEDY.project}`,
+      message: `Cleo Nexus retired this ${scope} store (replica ${r.replicaId}) and takes nothing from it since ${r.retiredAt}. ${RETIRED_REMEDY[scope]}`,
     });
   }
   return out;
@@ -1468,7 +1473,7 @@ export async function getNexusCloudStatus(
     const summary = summaryOf(remote, local, project, isLocal, sync, global);
     const globalHoldsBack =
       global.attached && holdsBack(sync?.streams.find((s) => s.scope === 'global'));
-    const refused = await refusals(opts, remote, apiUrl, [
+    const refused = await refusals(opts, remote, apiUrl, global, [
       ...(project !== null && projectStreamId
         ? [{ streamId: projectStreamId, root: project.root }]
         : []),
@@ -1536,7 +1541,8 @@ async function globalStoreOf(
     if (list === null) {
       return { supported: false, attached: false, replicaId: null, presenceAt: null, devices: 0 };
     }
-    const mine = list.replicas.find((r) => r.deviceId === conn.device.deviceId) ?? null;
+    const here = list.replicas.filter((r) => r.deviceId === conn.device.deviceId);
+    const mine = here.find((r) => !r.retiredAt) ?? here[0] ?? null;
     if (mine === null) {
       warnings.push({
         code: 'W_NEXUS_GLOBAL_NOT_ATTACHED',
@@ -1549,6 +1555,7 @@ async function globalStoreOf(
       attached: mine !== null,
       replicaId: mine?.replicaId ?? null,
       presenceAt: mine?.presenceAt ?? null,
+      ...(mine?.retiredAt ? { retiredAt: mine.retiredAt } : {}),
       devices: new Set(list.replicas.map((r) => r.deviceId)).size,
       stream: list.stream ?? null,
       deviceSync: list.replicas.map((r) => ({

@@ -915,6 +915,8 @@ export interface CloudStatusSync {
 
 /** `cleo cloud status`: this device's global store (the main brain) on Cleo Nexus (T12952). */
 export interface CloudStatusGlobalStore {
+  /** When Cleo Nexus retired this store's replica; absent for a live one (T16797). */
+  retiredAt?: string;
   /** The server lists home-stream replicas. */
   supported: boolean;
   /** This device's global store is attached. */

@@ -7922,6 +7922,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       fake.refuseDrops = true;
       fake.statusInFull = true;
       return {
+        a,
         b,
         bDb,
         file: file(b),
@@ -7933,7 +7934,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     const REFUSED = 'W_NEXUS_SNAPSHOT_REFUSED';
 
     it("T16797: a refused snapshot gives the server's reason and fix, and status and verify name it until one goes through", async () => {
-      const { b, bDb, file, push, status, verify } = await lostFile();
+      const { a, b, bDb, file, push, status, verify } = await lostFile();
       expect((await status()).verdict).toBe('ok');
       expect((await verify()).verdict).toBe('match');
 
@@ -7962,7 +7963,15 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       await failure(push());
       expect(await said()).toBe(since);
 
+      // A pull that takes only files settles no refusal.
       fs.writeFileSync(file, '# one\n');
+      fs.writeFileSync(path.join(a.root, '.cleo', 'adrs', 'adr-2.md'), '# two\n');
+      await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })));
+      const pulled = await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+      expect(pulled).toMatchObject({ status: 'restored', replica: null });
+      expect((await status()).warnings.map((w) => w.code)).toContain(REFUSED);
+
+      await on(b, async () => (await storeOf(bDb)).exec(insertTask('T43', 'after the pull')));
       expect((await push()).status).toBe('pushed');
       const st = await status();
       expect(st.warnings.map((w) => w.code)).not.toContain(REFUSED);
@@ -7989,7 +7998,13 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       );
       expect(fs.existsSync(file)).toBe(false);
 
+      expect(fs.existsSync(`${bDb}.restoring`)).toBe(false);
       const order: string[] = [];
+      const backups = () => {
+        const dir = path.join(b.root, '.cleo', 'backups', 'vault');
+        return fs.existsSync(dir) ? fs.readdirSync(dir).length : 0;
+      };
+      const before = backups();
       const pulled = await pull({
         onReplace: (what: {
           target: string;
@@ -7997,6 +8012,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           snapshot: { checkpointId: string };
         }) => {
           order.push('said');
+          // From here to the end nobody else opens the store, so no write misses the backup.
+          const marker = JSON.parse(fs.readFileSync(`${bDb}.restoring`, 'utf8'));
+          expect(marker).toMatchObject({ pid: process.pid, kind: 'vault' });
+          expect(backups()).toBe(before);
           expect(fs.existsSync(file)).toBe(false);
           expect(what).toMatchObject({
             target: b.root,
@@ -8009,9 +8028,10 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
           holder.close();
         },
       });
-      expect(order).toEqual(['said', 'released']);
+      expect(order).toEqual(['released', 'said']);
       expect(pulled.status).toBe('restored');
       expect(pulled.safetyBackup).not.toBeNull();
+      expect(fs.existsSync(`${bDb}.restoring`)).toBe(false);
       expect(fs.readFileSync(file, 'utf8')).toBe('# one\n');
       expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
     }, 120_000);

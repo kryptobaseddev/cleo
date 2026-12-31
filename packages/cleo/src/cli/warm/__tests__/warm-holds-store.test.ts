@@ -80,19 +80,20 @@ afterEach(() => {
   if (process.platform !== 'win32') rmSync(dirname(paths.socket), { recursive: true, force: true });
 });
 
-it('a forced pull says what it replaces, then ends the warm daemon that holds the store', async () => {
+it('a forced pull ends the warm daemon that holds the store, and says what it replaces', async () => {
   const snapshot = {
     checkpointId: 'cp-9',
     deviceName: 'laptop',
     createdAt: '2026-12-30T00:00:00Z',
   };
   restoreNexusVault.mockImplementation(async (opts) => {
-    opts.onReplace?.({ scope: 'project', target: '/x', snapshot, unsent: 3 });
-    expect(written).toMatch(/\/x.*cp-9.*laptop/s);
-    expect(written).toContain('3 change(s)');
     expect(storeOpenElsewhere(store)).toBe(true);
     await opts.releaseStore?.();
     expect(storeOpenElsewhere(store)).toBe(false);
+    expect(written).toContain('Ended the warm daemon');
+    opts.onReplace?.({ scope: 'project', target: '/x', snapshot, unsent: 3 });
+    expect(written).toMatch(/\/x.*cp-9.*laptop/s);
+    expect(written).toContain('3 change(s)');
     return {
       apiUrl: 'https://api.nexus.test',
       scope: 'project',

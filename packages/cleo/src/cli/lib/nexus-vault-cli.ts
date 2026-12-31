@@ -300,7 +300,12 @@ async function runCloudRestoreLike(
         onReplace: tellReplacement,
         // The warm daemon keeps the stores it answered for open; the next command starts a new one.
         releaseStore: async () => {
-          await (await import('../warm/lifecycle.js')).stopWarmDaemon();
+          const { stopped } = await (await import('../warm/lifecycle.js')).stopWarmDaemon();
+          if (stopped) {
+            process.stderr.write(
+              'Ended the warm daemon, which can hold this store. A command it was answering, for this or another project, may fail; run that again.\n',
+            );
+          }
         },
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),

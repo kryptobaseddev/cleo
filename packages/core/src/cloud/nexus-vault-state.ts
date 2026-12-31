@@ -102,7 +102,7 @@ export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWar
     ? null
     : {
         code: W_NEXUS_SNAPSHOT_REFUSED,
-        message: `no snapshot of this store was accepted since ${r.since}: ${r.reason}. ${r.fix}`,
+        message: `no snapshot of this store was accepted since ${r.since}: ${r.reason}. ${r.fix ? `${r.fix} ` : ''}The next \`cleo cloud push\` that goes through clears this.`,
       };
 }
 
@@ -303,7 +303,10 @@ export class NexusVaultState {
     });
   }
 
-  /** Record that Cleo Nexus refused a snapshot of `storeRoot` (T16797). {@link saveStream} clears it. */
+  /**
+   * Record that Cleo Nexus refused a snapshot of `storeRoot` (T16797). {@link saveStream} clears it,
+   * unless told that only files were taken.
+   */
   saveRefusal(
     apiUrl: string,
     userId: string,
@@ -338,18 +341,23 @@ export class NexusVaultState {
       lastCoversSeq: number;
       gitTracked?: readonly string[];
       files?: Readonly<Record<string, string>>;
+      keepRefused?: true;
     },
   ): void {
-    const { gitTracked, files, ...rest } = value;
+    const { gitTracked, files, keepRefused, ...rest } = value;
     this.update((s) => {
+      const streams = this.account(s, apiUrl, userId).streams;
+      const key = vaultStreamKey(streamId, storeRoot);
+      const refused = keepRefused ? streams[key]?.refused : undefined;
       // In the schema's key order, so a later read-modify-write keeps the bytes.
-      this.account(s, apiUrl, userId).streams[vaultStreamKey(streamId, storeRoot)] = {
+      streams[key] = {
         ...rest,
         updatedAt: new Date().toISOString(),
         ...(gitTracked !== undefined && gitTracked.length > 0
           ? { gitTracked: [...gitTracked].sort() }
           : {}),
         ...(files !== undefined ? { files: { ...files } } : {}),
+        ...(refused !== undefined ? { refused } : {}),
       };
     });
   }
