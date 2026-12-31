@@ -1306,8 +1306,12 @@ export async function checkAgentMbxHost(
   runner?: MbxRunner,
   stepRunner?: HostStepRunner,
 ): Promise<DoctorCheck> {
-  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
-    await import('../orchestrate/agentmbx-host.js');
+  const {
+    planHostAgentMbxAdoption,
+    probeAgentMbxHost,
+    readAgentMbxDoctor,
+    AGENTMBX_MANAGED_RANGE,
+  } = await import('../orchestrate/agentmbx-host.js');
   const probe = await probeAgentMbxHost(runner);
   const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   if (probe.state === 'absent') {
@@ -1335,7 +1339,7 @@ export async function checkAgentMbxHost(
   const fix = needsUpgrade
     ? plan.action === 'upgrade'
       ? 'cleo upgrade agentmbx'
-      : `upgrade agentmbx to ${AGENTMBX_TESTED_RANGE} where it was installed`
+      : `upgrade agentmbx to ${AGENTMBX_MANAGED_RANGE} where it was installed`
     : failing.find((c) => c.fix !== undefined)?.fix;
   return {
     check: 'agentmbx',
