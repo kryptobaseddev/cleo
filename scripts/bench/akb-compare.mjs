@@ -266,7 +266,7 @@ async function explain(scope, storePath, file, found) {
       if (!terms.some((term) => said.includes(term))) {
         const other = wordsOf(sources.get(name).texts.join(' '));
         if (terms.some((term) => said.some((word) => word.startsWith(term)))) {
-          causes.push('the asked word only begins a longer one, which counts for CLEO alone');
+          causes.push('the asked word only begins a longer one, and AKB did not take it for that');
         } else if (terms.some((term) => said.some((word) => word.includes(term)))) {
           causes.push(
             'the asked word only stands inside a longer one, which counts for CLEO alone',

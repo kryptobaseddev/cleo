@@ -38,7 +38,10 @@ import { loadAkbEngine } from '../akb-engine.js';
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
 const ENGINE = 'vendor/akb/engine-file.mjs';
-const VERSION = '0.15.2';
+/** What the manifest says of the engine, which is also the version in its bytes. */
+const VERSION: string = JSON.parse(readFileSync(join(core, 'vendor/akb/manifest.json'), 'utf8'))[
+  'engine-file.mjs'
+].version;
 const BYTES = 1_236_451;
 
 const dirs: string[] = [];
@@ -320,7 +323,7 @@ describe('AKB pilot stores (T16148)', () => {
         expect(hits.map(({ key }) => key)).toEqual(['notes.heron']);
         return statuses;
       };
-      expect(await statusOf(madeBy('0.15.1'))).toEqual(['rejected']);
+      expect(await statusOf(madeBy('0.0.1'))).toEqual(['rejected']);
       // The control: only the version number differs.
       expect(await statusOf(madeBy(VERSION))).toEqual(['used']);
       expect(await statusOf(fresh)).toEqual(['used']);

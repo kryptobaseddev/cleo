@@ -2,10 +2,8 @@
  * The only way to the vendored AKB engine, for the memory pilot that is off by
  * default. Importing this module does not touch the engine file.
  *
- * The file is `dist/engine-file.js` of `@cleocode/akb-core` 0.15.2, unchanged and
- * with its licence notices: npm tarball SHA-256
- * f6da85d418fcb28eb2078262e4e13575bb5a494906830d5415eb790d9255ec27, built from
- * commit 08e6c0259a1148049668c9ab13015d139bf582f2.
+ * The file is `dist/engine-file.js` of `@cleocode/akb-core`, unchanged and with its
+ * licence notices. `vendor/akb/manifest.json` names its version, npm tarball and commit.
  *
  * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
  * lints cannot see that in minified code. A writable open adds tables, and its
