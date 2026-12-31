@@ -467,6 +467,8 @@ class FakeNexus {
   /** `${streamId}|${ref}` -> the recorded blob (E32), first writer wins (T13721). */
   attachments = new Map<string, { blobSha256: string; sizeBytes: number }>();
   leases = new Map<string, FakeLease>();
+  /** replicaId -> its retirement (E31). */
+  retirements = new Map<string, { successor: string; lastReplicaSeq: number | null }>();
   activity: FakeActivity[] = [];
   /** Every mutating API request (method and path), in order. */
   writes: string[] = [];
@@ -1254,6 +1256,10 @@ class FakeNexus {
         throw new ApiFail(403, 'E_FORBIDDEN', { reason: 'bad-segment-signature' });
       }
       const replicaId = req.replicaId;
+      const retired = this.retirements.get(replicaId);
+      if (retired && req.replicaSeq > (retired.lastReplicaSeq ?? -1)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'replica-retired', ...retired });
+      }
       const dup = s.segments.find(
         (x) => x.replicaId === replicaId && x.segmentHash === body['segmentHash'],
       );
@@ -1458,6 +1464,30 @@ class FakeNexus {
         sha256: cp.blobSha256,
         sizeBytes: cp.sizeBytes,
         expiresInSeconds: 300,
+      });
+    }
+    m = route.match(/^POST \/replicas\/([^/]+)\/retirements$/);
+    if (m) {
+      // As cleo-nexus T123: never below what it holds, one per replica.
+      const replicaId = m[1] ?? '';
+      const lastReplicaSeq = body['lastReplicaSeq'] as number | null;
+      const head = s.segments.filter((x) => x.replicaId === replicaId).at(-1)?.replicaSeq;
+      if (head !== undefined && (lastReplicaSeq === null || lastReplicaSeq < head)) {
+        throw new ApiFail(409, 'E_CONFLICT', { reason: 'retire-below-head', head });
+      }
+      const successor = body['successor'] as string;
+      this.retirements.set(replicaId, { successor, lastReplicaSeq });
+      return this.ok({
+        retirement: {
+          streamId,
+          replicaId,
+          successor,
+          lastReplicaSeq,
+          signerDeviceId: dev.deviceId,
+          txnId: body['txnId'],
+          signature: body['signature'],
+          retiredAt: NOW,
+        },
       });
     }
     if (route === 'POST /leases') {
@@ -7479,6 +7509,12 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const sent = s.segments.slice(before);
       expect(sent.map((x) => x.replicaId)).not.toContain(old);
       expect(sent.flatMap((x) => Object.keys(x.deltas))).not.toContain('tasks_saved_records');
+      // T16747: the old id ends at the last package the server took, so nobody delivers the held one.
+      const last = s.segments.filter((x) => x.replicaId === old).at(-1)?.replicaSeq ?? -1;
+      expect(fake.retirements.get(old)).toEqual({ successor: a.replicaId, lastReplicaSeq: last });
+      await expect(on(a, () => tail({ ...a, replicaId: old }, last + 1))).rejects.toMatchObject({
+        code: 'E_CONFLICT',
+      });
 
       await sync(b);
       expect(sql(b, "SELECT title FROM tasks_tasks WHERE id = 'T20'")).toEqual([

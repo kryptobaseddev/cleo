@@ -33,6 +33,7 @@ import {
   clearPendingRebind,
   type PendingRebind,
   pendingRebind,
+  retireAtServerHead,
   settleRetireDue,
 } from '../store/sync/rebind.js';
 import { confirmRetirements } from '../store/sync/retire.js';
@@ -106,6 +107,42 @@ export async function completeServerRebind(
     });
   }
 
+  let owed = pending;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const stored = await retireOnServer(conn, owed);
+      confirmRetirements(db, owed.stream, [stored.retirement]);
+      break;
+    } catch (err) {
+      const head = err instanceof NexusError ? err.details?.['head'] : undefined;
+      if (reasonOf(err) === 'retire-below-head' && typeof head === 'number' && attempt < 3) {
+        owed = retireAtServerHead(db, owed, head);
+        continue;
+      }
+      // Another Nexus device holds the old id, or none does: this one cannot retire it, and
+      // nothing can be sent under it from here. The announced retire stays unconfirmed.
+      if (
+        reasonOf(err) === 'not-pinned-or-owner' ||
+        (err instanceof NexusError && err.code === 'E_NOT_FOUND')
+      ) {
+        break;
+      }
+      throw refused('the server refused to retire the old replica', err);
+    }
+  }
+  clearPendingRebind(db, owed.to);
+  return owed;
+}
+
+/** The `details.reason` of a server refusal. */
+const reasonOf = (err: unknown): unknown =>
+  err instanceof NexusError ? err.details?.['reason'] : undefined;
+
+/** Sign and send the retirement of a rebind's old replica (E31). */
+function retireOnServer(
+  conn: Pick<NexusVaultConnection, 'deviceId' | 'keys' | 'raw'>,
+  pending: PendingRebind,
+): Promise<RetireReplicaResult> {
   const signature = signEd25519(
     conn.keys.signing,
     replicaRetireMessage({
@@ -117,26 +154,18 @@ export async function completeServerRebind(
       txnId: pending.retireTxn,
     }),
   ).toString('base64');
-  let stored: RetireReplicaResult;
-  try {
-    stored = await conn.raw(
-      'POST',
-      `/v1/streams/${encodeURIComponent(pending.stream)}/replicas/${encodeURIComponent(pending.from)}/retirements`,
-      RetireReplicaResult,
-      {
-        deviceId: conn.deviceId,
-        successor: pending.to,
-        lastReplicaSeq: pending.lastReplicaSeq,
-        txnId: pending.retireTxn,
-        signature,
-      },
-    );
-  } catch (err) {
-    throw refused('the server refused to retire the old replica', err);
-  }
-  confirmRetirements(db, pending.stream, [stored.retirement]);
-  clearPendingRebind(db, pending.to);
-  return pending;
+  return conn.raw(
+    'POST',
+    `/v1/streams/${encodeURIComponent(pending.stream)}/replicas/${encodeURIComponent(pending.from)}/retirements`,
+    RetireReplicaResult,
+    {
+      deviceId: conn.deviceId,
+      successor: pending.to,
+      lastReplicaSeq: pending.lastReplicaSeq,
+      txnId: pending.retireTxn,
+      signature,
+    },
+  );
 }
 
 /**

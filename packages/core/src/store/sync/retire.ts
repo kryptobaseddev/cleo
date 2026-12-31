@@ -107,6 +107,29 @@ export function queueRetireTxn(db: DatabaseSync, o: QueueRetireOptions): string 
 }
 
 /**
+ * Correct a queued `retire` transaction that is not packed yet (T16747).
+ *
+ * @param db - The store, inside a transaction.
+ * @param stream - The stream it is announced on.
+ * @param txn - The transaction.
+ * @param retire - The corrected body.
+ */
+export function correctRetireTxn(
+  db: DatabaseSync,
+  stream: string,
+  txn: string,
+  retire: LedgerTxnRetire,
+): void {
+  db.prepare("UPDATE _sync_txn SET retire_json = ? WHERE txn = ? AND state = 'sealed'").run(
+    canonicalJson(retire),
+    txn,
+  );
+  db.prepare(
+    'UPDATE _sync_retired SET last_replica_seq = ? WHERE stream = ? AND replica_id = ? AND txn = ?',
+  ).run(retire.lastReplicaSeq, stream, retire.replica, txn);
+}
+
+/**
  * Record a retirement a stream carries (staging), or this replica's own
  * before its echo. The first retirement of a replica stands; a later record
  * of the same retire transaction only fills its seq.

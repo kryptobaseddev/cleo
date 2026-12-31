@@ -24,7 +24,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { withImmediateTransaction } from './clock-store.js';
 import { activeReplica, RETIRE_DUE_KEY, retireDue } from './replica.js';
-import { queueRetireTxn } from './retire.js';
+import { correctRetireTxn, queueRetireTxn } from './retire.js';
 import { GENESIS_CUT_KEY_PREFIX, hasTable } from './schema.js';
 
 /**
@@ -94,6 +94,35 @@ function writePendingRebind(db: DatabaseSync, pending: PendingRebind): void {
 }
 
 /**
+ * Take the server's word for the last segment it holds of a retired replica
+ * (T16747): a segment whose answer was lost, or one another process still sent
+ * under the old id. The `retire` transaction is not packed while the server
+ * half is pending, so it can still be corrected.
+ *
+ * @param db - The store, outside a transaction.
+ * @param pending - The pending rebind the server refused.
+ * @param head - The last replicaSeq the server holds.
+ * @returns The corrected pending rebind.
+ */
+export function retireAtServerHead(
+  db: DatabaseSync,
+  pending: PendingRebind,
+  head: number,
+): PendingRebind {
+  return withImmediateTransaction(db, () => {
+    const retire = { replica: pending.from, successor: pending.to, lastReplicaSeq: head };
+    let retireTxn = pending.retireTxn;
+    if (retireTxn === null) {
+      const { scope, stream } = pending;
+      retireTxn = queueRetireTxn(db, { scope, stream, retire, nowMs: Date.now() });
+    } else correctRetireTxn(db, pending.stream, retireTxn, retire);
+    const next = { ...pending, lastReplicaSeq: head, retireTxn };
+    writePendingRebind(db, next);
+    return next;
+  });
+}
+
+/**
  * The stream a store announces a retirement on: the one it holds a pushed
  * high-water, a genesis cut or a pull position for. A store has one stream
  * (T13303); with several, its genesis cut's stream wins, then the first by
@@ -148,18 +177,22 @@ export function settleRetireDue(
     const stream = retireStream(db, due.hwm);
     if (stream === null) return null;
     const now = opts.now?.() ?? new Date();
+    // T16747: only what the server took; if it has more, its refusal says so.
+    const sentOnly = due.endsAtLastSent === true;
     const segmented = hasTable(db, '_sync_segment')
       ? (
           db
             .prepare(
-              'SELECT max(replica_seq) AS s FROM _sync_segment WHERE stream = ? AND replica_id = ?',
+              `SELECT max(replica_seq) AS s FROM _sync_segment
+                WHERE stream = ? AND replica_id = ?${sentOnly ? " AND state = 'pushed'" : ''}`,
             )
             .get(stream, due.from) as { s: number | null }
         ).s
       : null;
-    const candidates = [due.hwm[stream], segmented === null ? undefined : Number(segmented)].filter(
-      (v): v is number => v !== undefined,
-    );
+    const candidates = [
+      sentOnly ? undefined : due.hwm[stream],
+      segmented === null ? undefined : Number(segmented),
+    ].filter((v): v is number => v !== undefined);
     const lastReplicaSeq = candidates.length > 0 ? Math.max(...candidates) : null;
     const retireTxn =
       lastReplicaSeq === null

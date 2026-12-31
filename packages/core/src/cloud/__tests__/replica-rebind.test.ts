@@ -111,7 +111,8 @@ function linkProject(): void {
 }
 
 /** A connection whose raw client records each call and answers like the server. */
-function fakeConn(fail?: { path: RegExp; err: NexusError }) {
+function fakeConn(fail?: { path: RegExp; err: NexusError; once?: boolean }) {
+  let failures = 0;
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
   return {
     calls,
@@ -126,7 +127,10 @@ function fakeConn(fail?: { path: RegExp; err: NexusError }) {
         body?: unknown,
       ): Promise<T> => {
         calls.push({ method, path, body });
-        if (fail?.path.test(path)) throw fail.err;
+        if (fail?.path.test(path) && !(fail.once && failures > 0)) {
+          failures += 1;
+          throw fail.err;
+        }
         const answer = path.endsWith('/retirements')
           ? {
               retirement: {
@@ -214,6 +218,40 @@ describe('completeServerRebind (T13278)', () => {
       message: expect.stringContaining('retire-below-head'),
     });
     expect(pendingRebind(db)).toEqual(PENDING);
+    expect(retiredReplicas(db, STREAM).has(FROM)).toBe(false);
+  });
+
+  it('takes the head the server names, for a segment whose answer was lost (T16747)', async () => {
+    linkProject();
+    const db = await storeWith(PENDING);
+    const { conn, calls } = fakeConn({
+      path: /retirements$/,
+      once: true,
+      err: new NexusError('E_CONFLICT', 'below its head', 409, 'req-1', {
+        reason: 'retire-below-head',
+        head: 6,
+      }),
+    });
+    const target = { streamId: STREAM, projectId: PROJECT, storeRoot: root };
+    expect(await completeServerRebind(conn, target, db)).toMatchObject({ lastReplicaSeq: 6 });
+    const sent = calls.slice(1).map((c) => (c.body as { lastReplicaSeq: number }).lastReplicaSeq);
+    expect(sent).toEqual([4, 6]);
+    expect(pendingRebind(db)).toBeNull();
+    expect(retiredReplicas(db, STREAM).get(FROM)).toMatchObject({ lastReplicaSeq: 6 });
+  });
+
+  it('an old id of another Nexus device stays as it is, and the store goes on (T16747)', async () => {
+    linkProject();
+    const db = await storeWith(PENDING);
+    const { conn } = fakeConn({
+      path: /retirements$/,
+      err: new NexusError('E_FORBIDDEN', 'only its own device', 403, 'req-1', {
+        reason: 'not-pinned-or-owner',
+      }),
+    });
+    const target = { streamId: STREAM, projectId: PROJECT, storeRoot: root };
+    expect(await completeServerRebind(conn, target, db)).toEqual(PENDING);
+    expect(pendingRebind(db)).toBeNull();
     expect(retiredReplicas(db, STREAM).has(FROM)).toBe(false);
   });
 
