@@ -12,7 +12,9 @@
  * check and removes it after the swap. Every store open checks it with one
  * `existsSync`: while a live restorer holds it, the open waits briefly, then
  * refuses with `E_STORE_RESTORING`. A marker whose process is gone is stale
- * and ignored (the rename is atomic, so the file is whole either way).
+ * and ignored (the rename is atomic, so the file is whole either way). The live
+ * `-wal` that a killed restorer had moved aside for the swap goes back first
+ * when the swap did not happen ({@link putBackStranded}).
  *
  * @task T13258
  * @module store/restore-marker
@@ -24,6 +26,7 @@ import {
   existsSync,
   fsyncSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
@@ -33,7 +36,7 @@ import {
   writeSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type {
   StoreDamageNotice,
   StoreRestoreIntent,
@@ -75,14 +78,25 @@ export interface RestoreMarker {
   readonly kind: 'restore' | 'vault' | 'genesis';
 }
 
+/**
+ * After this time an unreadable marker is abandoned: its writer fills it at once,
+ * unless it was killed in between.
+ */
+const UNREADABLE_MARKER_MS = 10_000;
+
+/** What stands at the marker's place; `abandoned` is an unreadable one that nobody will finish. */
+type FoundMarker = RestoreMarker | 'unreadable' | 'abandoned' | null;
+
 /** The marker on `dbPath`, if any (unreadable counts as present, held by nobody known). */
-function readMarker(dbPath: string): RestoreMarker | 'unreadable' | null {
+function readMarker(dbPath: string): FoundMarker {
   const file = dbPath + RESTORE_MARKER_SUFFIX;
   if (!existsSync(file)) return null;
   try {
     return JSON.parse(readFileSync(file, 'utf8')) as RestoreMarker;
   } catch {
-    return existsSync(file) ? 'unreadable' : null;
+    if (!existsSync(file)) return null;
+    const written = statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+    return Date.now() - written > UNREADABLE_MARKER_MS ? 'abandoned' : 'unreadable';
   }
 }
 
@@ -127,8 +141,8 @@ function onThisMachine(marker: RestoreMarker): boolean {
  * write then, from another handle or code path in the same process, would
  * land after the cut and before the snapshot.
  */
-function blocks(marker: RestoreMarker | 'unreadable' | null, forWrite = false): boolean {
-  if (marker === null) return false;
+function blocks(marker: FoundMarker, forWrite = false): boolean {
+  if (marker === null || marker === 'abandoned') return false;
   if (marker === 'unreadable') return true;
   const age = Date.now() - Date.parse(marker.startedAt);
   if (Number.isFinite(age) && age > RESTORE_MARKER_MAX_AGE_MS) return false;
@@ -150,7 +164,79 @@ function blocks(marker: RestoreMarker | 'unreadable' | null, forWrite = false): 
  * @task T13258
  */
 export function restoreMarkerBlocks(dbPath: string): boolean {
-  return blocks(readMarker(dbPath));
+  const marker = readMarker(dbPath);
+  return blocks(marker) || strandedSidecars(dbPath, marker).length > 0;
+}
+
+/** Whether this very process wrote the marker (a dead one can have had the same pid). */
+function isOwn(marker: RestoreMarker): boolean {
+  return (
+    marker.pid === process.pid &&
+    onThisMachine(marker) &&
+    Date.parse(marker.startedAt) >= Date.now() - process.uptime() * 1000
+  );
+}
+
+/** The live sidecars that a restore moved aside for its swap and did not deal with. */
+function strandedSidecars(dbPath: string, marker: FoundMarker): string[] {
+  if (marker === null || (typeof marker === 'object' && isOwn(marker))) return [];
+  const prefix = `${basename(dbPath)}.restore-`;
+  return readdirSync(dirname(dbPath))
+    .filter((name) => name.startsWith(prefix) && /\.live-(?:wal|shm|journal)$/.test(name))
+    .map((name) => join(dirname(dbPath), name));
+}
+
+/**
+ * Deal with the live sidecars of a restore that was killed inside its swap. Its
+ * intent recorded the hash of the live file: while `dbPath` still has it, the
+ * swap did not happen and the `-wal` holds commits of this store, so it goes
+ * back. Otherwise it belongs to the replaced store and never goes back; it is
+ * renamed, so that no later open asks again. Each step is one rename, so a kill
+ * here leaves the rest to the next open.
+ *
+ * @throws {CleoError} `E_STORE_RESTORING` naming the file, when it belongs back but
+ *   the restorer is not proven dead or the move fails: an open would lose its commits.
+ */
+function putBackStranded(dbPath: string, marker: FoundMarker): void {
+  const stranded = strandedSidecars(dbPath, marker);
+  if (stranded.length === 0) return;
+  const before = readStoreRestoreIntentMarker(dbPath)?.previousMainSha256;
+  const unswapped = before !== undefined && existsSync(dbPath) && repairFileHash(dbPath) === before;
+  const dead =
+    typeof marker !== 'object' ||
+    marker === null ||
+    (onThisMachine(marker) && (marker.pid === process.pid || !isPidAlive(marker.pid)));
+  for (const file of stranded) {
+    const home = dbPath + file.slice(file.lastIndexOf('-'));
+    // A file at its place is newer: some program opened the store in between.
+    const back = unswapped && !existsSync(home);
+    const to = back ? home : file.replace(/\.live-(?=[a-z]+$)/, '.replaced-');
+    try {
+      // @sync-invariant none:local-only caught below; the file stays where it is
+      if (back && !dead) throw new Error('its restore may still run');
+      renameSync(file, to);
+    } catch (error) {
+      // Another open dealt with it.
+      if (!existsSync(file)) continue;
+      // @sync-invariant none:local-only an open refused while part of the local store lies aside; nothing is written
+      throw new CleoError(
+        ExitCode.LOCK_TIMEOUT,
+        `E_STORE_RESTORING: a restore was interrupted and left ${file} aside, which belongs at ${to}: ${error instanceof Error ? error.message : String(error)}`,
+        {
+          codeName: 'E_STORE_RESTORING',
+          fix: `make sure that no restore is running, then move it: mv '${file}' '${to}'`,
+          cause: error,
+        },
+      );
+    }
+    const why = unswapped
+      ? `${home} was there already. Commits in it are not in the store`
+      : `it belongs to the store that was replaced, which is kept as the newest pre-restore backup`;
+    const line = back
+      ? `[cleo] A restore of ${dbPath} was interrupted before it replaced the store. ${file} is back at ${home}; nothing was replaced.\n`
+      : `[cleo] A restore of ${dbPath} was interrupted. ${file} was not put back, because ${why}. It is now ${to}.\n`;
+    process.stderr.write(line); // json-stream-hygiene-allowed: a recovery notice; stdout carries the one envelope
+  }
 }
 
 /**
@@ -216,24 +302,24 @@ function sleepSync(ms: number): void {
  */
 export function assertStoreNotRestoring(dbPath: string, waitMs = waitBudget()): void {
   let marker = readMarker(dbPath);
-  if (!blocks(marker)) return;
   const deadline = Date.now() + waitMs;
   while (blocks(marker) && Date.now() < deadline) {
     sleepSync(100);
     marker = readMarker(dbPath);
   }
-  if (!blocks(marker)) return;
   // @sync-invariant none:local-only refused while another process replaces or snapshots the local store; nothing is written
-  throw markerRefusal(dbPath, marker);
+  if (blocks(marker)) throw markerRefusal(dbPath, marker);
+  putBackStranded(dbPath, marker);
 }
 
 /** The refusal for a store another live process holds the marker on. */
-function markerRefusal(dbPath: string, marker: RestoreMarker | 'unreadable' | null): CleoError {
+function markerRefusal(dbPath: string, found: FoundMarker): CleoError {
+  const marker = typeof found === 'object' ? found : null;
   const who =
-    marker === 'unreadable' || marker === null
+    marker === null
       ? 'an unreadable marker'
       : `pid ${marker.pid} on ${marker.host} since ${marker.startedAt}`;
-  if (marker !== 'unreadable' && marker?.kind === 'genesis') {
+  if (marker?.kind === 'genesis') {
     // @sync-invariant none:local-only a write or open refused while the local store is snapshotted for its genesis checkpoint; nothing is written
     return new CleoError(
       ExitCode.LOCK_TIMEOUT,
@@ -336,7 +422,8 @@ export function holdRestoreMarker(dbPath: string, kind: RestoreMarker['kind']): 
   const body = `${JSON.stringify(marker)}\n`;
   const existing = readMarker(dbPath);
   if (existing !== null && blocks(existing)) assertStoreNotRestoring(dbPath, 0);
-  // A stale marker (its restorer is gone) is replaced.
+  // A stale marker (its restorer is gone) is replaced, after what it left aside.
+  putBackStranded(dbPath, existing);
   if (existing !== null) rmSync(file, { force: true });
   const fd = openSync(file, 'wx');
   try {

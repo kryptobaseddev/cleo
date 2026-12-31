@@ -28,7 +28,8 @@
  *    can be probed; a refusal here names the kept files. Then move the live
  *    `-wal`/`-shm`/`-journal` aside (they belong to the replaced file; they
  *    go back if the swap fails), rename the verified copy over `cleo.db`, and
- *    check the result. A later failure says that the store was replaced.
+ *    check the result. After a kill in between, the next open or restore puts
+ *    them back (restore-marker.ts). A later failure says that the store was replaced.
  * 6. For a backup id that captured the docs byte surfaces (T13708): before
  *    step 4's lock, refuse while a docs database is open elsewhere (asked as
  *    in steps 3 and 5) and keep the live docs bytes under the same
@@ -36,15 +37,15 @@
  *    Anything that fails verification makes the result `partial`, with
  *    `warnings` (T13709). A damaged docs database is kept as raw files, named
  *    in `damaged` (T16488). If one cannot be kept, the restore aborts before
- *    any swap. A backup
+ *    any swap. So it does when one changed since it was kept, and before each
+ *    one is replaced that is asked again. A backup
  *    holding only docs bytes (the docs-only undo of a restore onto a project
  *    with no live store) restores them alone.
  *
  * Residual: a program other than CLEO that opens the store between the last
  * check and the rename is not excluded (CLEO itself waits on the marker). And
- * a docs write (`cleo docs add`) between the docs keep in step 6 (before the
- * first-open lock) and the docs placement (after it is released) lands in
- * neither the kept nor the restored manifest: stop every cleo process first.
+ * a docs database written between the store swap and its own placement is not
+ * replaced: the restore is then partial and says so.
  *
  * @task T13240
  * @module store/restore-store
@@ -90,6 +91,7 @@ import {
   liveDocsDbs,
   readRestoreMetadata,
   restoreDocsBytes,
+  unreadableDocsFile,
 } from './docs-bytes-backup.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { withLock } from './lock.js';
@@ -374,23 +376,26 @@ async function closeOwnHandles(): Promise<void> {
   _resetDualScopeDbCache();
 }
 
-/** Run `use` on a private copy of a database with its WAL and journal; the original is only read. */
-async function onPrivateCopy<T>(
-  fileOf: (suffix: string) => string,
-  use: (copy: string) => T,
+/** Run `use` on private copies of databases with their WAL and journal; the originals are only read. */
+async function onPrivateCopies<T>(
+  databases: readonly ((suffix: string) => string)[],
+  use: (copies: string[]) => T,
 ): Promise<T> {
   const { allocateScratch, releaseScratch } = await import('../paths.js');
-  const suffixes = ['', '-wal', '-journal'].filter((s) => existsSync(fileOf(s)));
-  const sources = suffixes.map(fileOf);
+  const parts = databases.flatMap((fileOf, i) =>
+    ['', '-wal', '-journal']
+      .filter((s) => existsSync(fileOf(s)))
+      .map((s) => ({ from: fileOf(s), to: `copy-${i}.db${s}` })),
+  );
+  const sources = parts.map((part) => part.from);
   const scratch = copyingInto(sources, () =>
     allocateScratch({ owner: 'store/restore-store', purpose: 'private-copy' }),
   );
   try {
-    const copy = join(scratch, 'copy.db');
     copyingInto(sources, () => {
-      for (const s of suffixes) copyFileSync(fileOf(s), copy + s);
+      for (const { from, to } of parts) copyFileSync(from, join(scratch, to));
     });
-    return use(copy);
+    return use(databases.map((_, i) => join(scratch, `copy-${i}.db`)));
   } finally {
     releaseScratch(scratch);
   }
@@ -401,14 +406,17 @@ async function onPrivateCopy<T>(
  * when it can, a failure to lock the live store means that somebody holds it.
  */
 async function lockProbeWorks(fileOf: (suffix: string) => string): Promise<boolean> {
-  return onPrivateCopy(fileOf, (copy) => {
-    try {
-      foreignWriterLeases(copy);
-    } catch {
-      return false;
-    }
-    return !storeOpenElsewhere(copy);
-  });
+  return onPrivateCopies([fileOf], ([copy]) => copy !== undefined && takesLocks(copy));
+}
+
+/** {@link lockProbeWorks} on a copy that is there; like every close, it folds the WAL in. */
+function takesLocks(copy: string): boolean {
+  try {
+    foreignWriterLeases(copy);
+  } catch {
+    return false;
+  }
+  return !storeOpenElsewhere(copy);
 }
 
 /**
@@ -467,7 +475,7 @@ async function dryRunRefusal(
   opts: StoreRestoreOptions,
   scope: 'project' | 'global',
   store: string | null,
-  docs: readonly string[],
+  docsOf: string | null,
 ): Promise<Pick<StoreRestoreResult, 'blocked'>> {
   try {
     if (scope === 'project') {
@@ -481,8 +489,13 @@ async function dryRunRefusal(
     await closeOwnHandles();
     if (store !== null)
       await assertQuiescent(store, opts.assumeStoppedIfUnverifiable === true, scope, 0);
-    for (const file of docs)
-      await assertQuiescent(file, opts.assumeStoppedIfUnverifiable === true, scope, 0);
+    if (docsOf !== null) {
+      for (const file of docsDbPaths(docsOf))
+        await assertQuiescent(file, opts.assumeStoppedIfUnverifiable === true, scope, 0);
+      const unreadable = unreadableDocsFile(docsOf, join(docsOf, 'backups', 'sqlite'));
+      // @sync-invariant none:local-only an unreadable local docs file; a dry run writes nothing
+      if (unreadable) throw docsFileUnreadable(unreadable.file, unreadable.error);
+    }
     return {};
   } catch (err) {
     if (!(err instanceof CleoError)) throw err;
@@ -539,8 +552,10 @@ function keptCommits(kept: string): string[] {
  * has in its WAL are folded into this copy, never into the kept files. Refuses
  * when that fails: the swap places the main file only, and the commits left in
  * a WAL beside it would be lost.
+ *
+ * @returns Whether the WAL holds commits that SQLite cannot read, so the copy lacks them.
  */
-function stageSource(source: string, to: string): void {
+function stageSource(source: string, to: string): boolean {
   const commits = keptCommits(source);
   copyingInto(
     [source, ...commits.map((suffix) => keptSidecar(source, suffix))],
@@ -550,23 +565,26 @@ function stageSource(source: string, to: string): void {
     },
     dirname(to),
   );
-  if (commits.length === 0) return;
+  if (commits.length === 0) return false;
+  let dropped = false;
   let failure: string | undefined;
   let cause: unknown;
   let db: DatabaseSync | undefined;
   try {
+    dropped = losesWalCommits(to);
     db = openCleoDbSnapshot(to, { readOnly: false, applyPragmas: false }).db;
     db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     db.close();
     db = undefined;
   } catch (err) {
+    if (err instanceof CleoError && err.codeName === 'E_STORE_COPY_FAILED') throw err;
     failure = err instanceof Error ? err.message : String(err);
     cause = err;
     db?.close();
   }
   // A checkpoint can also stop short without an error.
   const pending = pendingSidecar(to);
-  if (failure === undefined && pending === undefined) return;
+  if (failure === undefined && pending === undefined) return dropped;
   // @sync-invariant none:local-only the kept commits did not reach the private copy; nothing is replaced
   throw restoreError(
     ExitCode.FILE_ERROR,
@@ -577,24 +595,30 @@ function stageSource(source: string, to: string): void {
   );
 }
 
+/** The warning for a restore source whose WAL SQLite reads only in part. */
+function droppedCommits(source: string): string {
+  return `the WAL of ${source} is damaged: the commits that SQLite cannot read from it are not restored`;
+}
+
 /**
  * Verify a restore source without placing it. A kept store is verified on a
  * private copy: its WAL is folded in there, and SQLite leaves no file beside it.
+ * `dropped`: see {@link stageSource}.
  */
 async function verifySource(
   source: string,
   scope: 'project' | 'global',
-): Promise<StoreRestoreVerification> {
+): Promise<{ verification: StoreRestoreVerification; dropped: boolean }> {
   if (keptCommits(source).length === 0 && !basename(source).includes('.pre-restore-'))
-    return verifySnapshot(source, scope);
+    return { verification: verifySnapshot(source, scope), dropped: false };
   const { allocateScratch, releaseScratch } = await import('../paths.js');
   const scratch = copyingInto([source], () =>
     allocateScratch({ owner: 'store/restore-store', purpose: 'verify-copy' }),
   );
   try {
     const copy = join(scratch, 'cleo.db');
-    stageSource(source, copy);
-    return verifySnapshot(copy, scope, source);
+    const dropped = stageSource(source, copy);
+    return { verification: verifySnapshot(copy, scope, source), dropped };
   } finally {
     releaseScratch(scratch);
   }
@@ -735,10 +759,24 @@ function writePreRestoreMeta(
   );
 }
 
+/** One live docs database as it was kept. */
+interface KeptDocsDb {
+  readonly file: string;
+  /** Hashes of the live files at that moment. */
+  readonly files: readonly StoreRepairFile[];
+  /**
+   * Its hash once SQLite closed it and folded the WAL in, which the lock probe of
+   * the live file does; `null` when SQLite cannot take its locks on these bytes.
+   */
+  readonly folded: string | null;
+}
+
 /** The live docs bytes as they were kept. */
 interface KeptDocs {
   /** Whether `--id` of the kept backup brings anything back. */
   readonly undoable: boolean;
+  /** The live databases as they were kept: nothing else may be replaced. */
+  readonly dbs: readonly KeptDocsDb[];
   /** Raw files of all docs databases, as they were before SQLite opened them. */
   readonly raw: readonly string[];
   /** Those of the damaged databases: they stay, and no `--id` places them. */
@@ -747,12 +785,12 @@ interface KeptDocs {
 
 /**
  * Keep the live docs bytes and databases under the undo backup `keepId`
- * before a restore replaces them. The databases are first copied raw, before
- * anything opens them with SQLite: opening folds the WAL in and drops what it
- * cannot read. So from then on the raw copies stay whatever fails, and the error
- * names them; {@link dropSoundRaw} removes those of sound databases at the end.
- * A damaged one may have no verified capture (T16488). When a sound one has none,
- * or a copy fails, the restore aborts, as after a failed store keep.
+ * before a restore replaces them. The databases are copied raw, and SQLite opens
+ * only private copies of these, so the live files stay as they are, and
+ * {@link assertDocsDbAsKept} can tell a later write. {@link dropSoundRaw} removes
+ * the raw copies of sound databases at the end. A damaged one may have no verified
+ * capture (T16488). When a sound one has none, or a copy fails, the restore
+ * aborts, as after a failed store keep.
  *
  * @returns What was kept, or `null` when there is nothing.
  */
@@ -767,58 +805,102 @@ async function keepLiveDocs(
     kept: join(sqliteDir, `${db.label.replace(/\.db$/, '.raw.db')}.${keepId}`),
   }));
   for (const { file } of live) await assertQuiescent(file, vouched, 'project');
-  const damaged: string[] = [];
-  let raw: string[] = [];
   try {
     mkdirSync(sqliteDir, { recursive: true });
-    const copies = live.map(({ file, kept }) => [kept, ...keepRaw(file, kept).sidecars]);
+    const raw = live.map(({ file, kept }) => keepRaw(file, kept));
+    const copies = live.map(({ kept }, i) => [kept, ...(raw[i]?.sidecars ?? [])]);
     if (process.platform !== 'win32') repairFsync(sqliteDir);
-    raw = copies.flat();
-    for (const { file } of live) await assertDocsDbFree(file, vouched);
-    const captured = backupDocsBytes(cleoDir, sqliteDir, keepId);
-    const unpooled = captured?.unpooled;
-    if (unpooled)
-      copyingInto(
-        [unpooled.file],
-        () => {
-          // @sync-invariant none:local-only a live docs file was not kept; nothing is replaced
-          throw unpooled.error;
-        },
-        docsBytePoolDir(sqliteDir),
-      );
-    for (const [i, { label, kept }] of live.entries()) {
+    const { captured, states } = await onPrivateCopies(
+      live.map(
+        ({ kept }) =>
+          (s) =>
+            keptSidecar(kept, s),
+      ),
+      (scratch) => {
+        const states = scratch.map(inspectDocsCopy);
+        const captured = backupDocsBytes(
+          cleoDir,
+          sqliteDir,
+          keepId,
+          (file) => scratch[live.findIndex((db) => db.file === file)] ?? file,
+        );
+        return { captured, states };
+      },
+    );
+    // @sync-invariant none:local-only a live docs file was not kept; nothing is replaced
+    if (captured?.unpooled) throw docsFileNotKept(captured.unpooled, docsBytePoolDir(sqliteDir));
+    for (const [i, { label }] of live.entries()) {
       // SQLite can still copy some damaged databases, so a capture does not prove a sound one.
-      if (await isDamaged(kept)) damaged.push(...(copies[i] ?? []));
-      else if (!captured?.dbs.includes(label)) {
-        // @sync-invariant none:local-only caught below; nothing is replaced
-        throw new Error(`${label}: ${(captured?.skipped ?? []).join('; ') || 'not captured'}`);
-      }
+      if (states[i]?.damaged || captured?.dbs.includes(label)) continue;
+      // @sync-invariant none:local-only caught below; nothing is replaced
+      throw new Error(`${label}: ${(captured?.skipped ?? []).join('; ') || 'not captured'}`);
     }
     if (process.platform !== 'win32') repairFsync(sqliteDir);
     if (captured === null) return null;
-    return { undoable: captured.dbs.length > 0 || captured.files > 0, raw, damaged };
+    return {
+      undoable: captured.dbs.length > 0 || captured.files > 0,
+      dbs: live.map(({ file }, i) => ({
+        file,
+        files: raw[i]?.files ?? [],
+        folded: states[i]?.folded ?? null,
+      })),
+      raw: copies.flat(),
+      damaged: copies.filter((_, i) => states[i]?.damaged).flat(),
+    };
   } catch (err) {
-    for (const { label, kept } of live) {
-      rmSync(join(sqliteDir, `${label}.${keepId}`), { force: true });
-      if (raw.length > 0) continue;
-      for (const s of ['', ...SIDECARS])
-        for (const file of [kept + s, keptSidecar(kept, s)]) rmSync(file, { force: true });
-    }
+    for (const { label, kept } of live)
+      for (const file of [
+        join(sqliteDir, `${label}.${keepId}`),
+        ...['', ...SIDECARS].flatMap((s) => [kept + s, keptSidecar(kept, s)]),
+      ])
+        rmSync(file, { force: true });
     rmSync(join(sqliteDir, `${DOCS_BYTES_SIDECAR_LABEL}.${keepId}`), { force: true });
-    // @sync-invariant none:local-only a refusal that names the raw copies; nothing is replaced
-    if (err instanceof CleoError) throw namingRaw(err, raw);
+    if (err instanceof CleoError) throw err;
+    if (err instanceof Error && 'syscall' in err && err.syscall === 'scandir' && 'path' in err)
+      // @sync-invariant none:local-only a live docs folder was not kept; nothing is replaced
+      throw docsFileUnreadable(String(err.path), err);
     // @sync-invariant none:local-only the safety copy of a local docs database failed; nothing is replaced
-    throw namingRaw(
-      restoreError(
-        ExitCode.FILE_ERROR,
-        'E_RESTORE_KEEP_FAILED',
-        `the live docs could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
-        `make sure that they can be read and that ${sqliteDir} has room for a copy, stop what may write to them, then run the restore again`,
-        err,
-      ),
-      raw,
+    throw restoreError(
+      ExitCode.FILE_ERROR,
+      'E_RESTORE_KEEP_FAILED',
+      `the live docs could not be kept before the restore, so nothing was replaced: ${err instanceof Error ? err.message : String(err)}`,
+      `make sure that they can be read and that ${sqliteDir} has room for a copy, stop what may write to them, then run the restore again`,
+      err,
     );
   }
+}
+
+/** The refusal for a live docs file that was not kept: the disk took no copy, or it cannot be read. */
+function docsFileNotKept(
+  { file, error }: { readonly file: string; readonly error: unknown },
+  pool: string,
+): CleoError {
+  let refusal = error;
+  try {
+    copyingInto(
+      [file],
+      () => {
+        // @sync-invariant none:local-only a live docs file was not kept; nothing is replaced
+        throw error;
+      },
+      pool,
+    );
+  } catch (err) {
+    refusal = err;
+  }
+  return refusal instanceof CleoError ? refusal : docsFileUnreadable(file, refusal);
+}
+
+/** The refusal for a live docs file or folder that cannot be read, with a way that works. */
+function docsFileUnreadable(file: string, error: unknown): CleoError {
+  return restoreError(
+    ExitCode.FILE_ERROR,
+    // @sync-invariant none:local-only an unreadable local docs file; nothing is replaced
+    'E_RESTORE_KEEP_FAILED',
+    `the live docs file ${file} cannot be read, so it cannot be kept and nothing was replaced: ${error instanceof Error ? error.message : String(error)}`,
+    `give this user the right to read it, or move it away: \`mv '${file}' <a folder outside .cleo>\`, then run the restore again. The restore puts back what the backup holds of it; any other document text in it is lost to the project until the file is readable and back in its place.`,
+    error,
+  );
 }
 
 /** The same error, saying where the raw copies of the live docs databases stay. */
@@ -878,32 +960,62 @@ function dropSoundRaw(docs: KeptDocs | null, placed: StoreRestoreDocsBytes | nul
  */
 function losesWalCommits(copy: string): boolean {
   const walBytes = statSync(`${copy}-wal`, { throwIfNoEntry: false })?.size ?? 0;
-  if (walBytes === 0) return false;
+  // A header alone holds nothing.
+  if (walBytes <= 32) return false;
   const view = `${copy}.wal-view`;
-  const commits = copyingInto([copy, `${copy}-wal`], () => copyRepairWalView(copy, view));
-  // None found in more than a header: that header may be the damaged part.
-  if (commits === 0) return walBytes > 32;
-  const { db, close } = openCleoDbSnapshot(view, { readOnly: false, applyPragmas: false });
   try {
-    return Number(db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()?.['log']) < commits;
+    const commits = copyingInto([copy, `${copy}-wal`], () => copyRepairWalView(copy, view));
+    // Without a commit there is nothing to lose, unless the header itself is damaged.
+    if (commits === 0) return !walHeaderSound(`${copy}-wal`);
+    const { db, close } = openCleoDbSnapshot(view, { readOnly: false, applyPragmas: false });
+    try {
+      return Number(db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get()?.['log']) < commits;
+    } finally {
+      close();
+    }
   } finally {
-    close();
+    for (const s of ['', ...SIDECARS]) rmSync(view + s, { force: true });
   }
 }
 
-/** Whether a database kept as raw files is damaged, asked on a private copy. */
-async function isDamaged(kept: string): Promise<boolean> {
-  return onPrivateCopy(
-    (s) => keptSidecar(kept, s),
-    (copy) => {
-      try {
-        return losesWalCommits(copy) || integrityCheck(copy) !== 'ok';
-      } catch (err) {
-        if (!foundDamage(err)) throw err;
-        return true;
-      }
-    },
-  );
+/** Whether a WAL starts with a header whose checksum is right (https://sqlite.org/walformat.html). */
+function walHeaderSound(wal: string): boolean {
+  const header = Buffer.alloc(32);
+  const fd = openSync(wal, 'r');
+  try {
+    readSync(fd, header, 0, 32, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const magic = header.readUInt32BE(0);
+  if ((magic & 0xfffffffe) !== 0x377f0682) return false;
+  const word = (at: number): number =>
+    magic & 1 ? header.readUInt32BE(at) : header.readUInt32LE(at);
+  let [a, b] = [0, 0];
+  for (let at = 0; at < 24; at += 8) {
+    a = (a + word(at) + b) >>> 0;
+    b = (b + word(at + 4) + a) >>> 0;
+  }
+  return a === header.readUInt32BE(24) && b === header.readUInt32BE(28);
+}
+
+/**
+ * What a private copy of a kept docs database tells: whether it is damaged, and
+ * {@link KeptDocsDb.folded}. It is folded afterwards.
+ */
+function inspectDocsCopy(copy: string): { damaged: boolean; folded: string | null } {
+  const isDamaged = (ask: () => boolean): boolean => {
+    try {
+      return ask();
+    } catch (err) {
+      if (!foundDamage(err)) throw err;
+      return true;
+    }
+  };
+  // The WAL is asked before the probe folds it in or drops it.
+  const loses = isDamaged(() => losesWalCommits(copy));
+  const folded = takesLocks(copy) ? repairFileHash(copy) : null;
+  return { damaged: loses || isDamaged(() => integrityCheck(copy) !== 'ok'), folded };
 }
 
 /** What the answer says about replaced files that no `--id` brings back. */
@@ -913,19 +1025,31 @@ function damagedNote(
   then = '',
 ): Pick<StoreRestoreResult, 'damaged'> {
   if (files.length === 0) return {};
-  return {
-    damaged: {
-      files,
-      next: `${why} The files are kept byte for byte. To save what is left in one, copy it to another folder, with its -wal beside the copy as <copy>-wal, and run \`sqlite3 <copy> .recover | sqlite3 <new file>\`; that cannot read a file whose header is destroyed.${then}`,
-    },
-  };
+  const mains = files.filter((file) => !/\.db-(?:wal|shm|journal)\./.test(basename(file)));
+  const readable = mains.filter(hasSqliteHeader);
+  const lost = mains.filter((file) => !readable.includes(file));
+  const steps = [
+    `${why} The files are kept byte for byte; work on copies of them in another folder.`,
+    ...(readable.length > 0
+      ? [
+          `To save what is left in ${readable.join(', ')}: copy it as <copy>, and its -wal, if it has one, as <copy>-wal, and run \`sqlite3 <copy> .recover | sqlite3 <new file>\`. That also ends without an error when it saves nothing, and it leaves out what a damaged -wal holds. So count the rows: \`sqlite3 <new file> .tables\`, then \`sqlite3 <new file> "SELECT count(*) FROM <table>"\`.${then}`,
+        ]
+      : []),
+    ...(lost.length > 0
+      ? [
+          `\`sqlite3 .recover\` does not help for ${lost.join(', ')}: the file is empty or its header is destroyed. It saves nothing and can delete the -wal beside the copy; take another backup.`,
+        ]
+      : []),
+  ];
+  return { damaged: { files, next: steps.join(' ') } };
 }
 
 /**
  * How the restore can be undone. The kept store is the replaced one, so when
  * that was damaged, `--id` would refuse it: then the answer says where the files
  * are and what can be done with them (T16489). When it could not be verified for
- * another reason, that reason is told, not damage.
+ * another reason, that reason is told, not damage. A store whose WAL SQLite reads
+ * only in part comes back without the rest: undo is offered, and that is said.
  */
 async function undoOf(
   kept: StoreRestoreKept | null,
@@ -937,7 +1061,15 @@ async function undoOf(
   const damagedDocs = docs?.damaged ?? [];
   if (kept !== null) {
     try {
-      await verifySource(kept.path, scope);
+      const { dropped } = await verifySource(kept.path, scope);
+      if (dropped)
+        return {
+          undo: `${scoped} --id ${keepId}`,
+          ...damagedNote(
+            [kept.path, ...kept.sidecars, ...damagedDocs],
+            'The WAL of the replaced store is damaged: the undo brings the store back without the commits that SQLite cannot read from it.',
+          ),
+        };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       const command = `${scoped} --id ${kept.backupId}`;
@@ -1015,8 +1147,10 @@ async function restoreDocsOnly(
         'the live docs bytes replaced by a restore (T13708)',
       );
     }
+    // All first: a change of the second one leaves the first one alone too.
+    for (const file of docsDbPaths(cleoDir)) await assertDocsDbAsKept(file, docsKept, vouched);
     const docsBytes = await restoreDocsBytes(cleoDir, sqliteDir, backupId, (file) =>
-      assertDocsDbFree(file, vouched),
+      assertDocsDbAsKept(file, docsKept, vouched),
     );
     const warnings = [
       ...captureWarnings,
@@ -1039,14 +1173,38 @@ async function restoreDocsOnly(
 }
 
 /**
- * Refuse while another connection holds the live docs database `file`: the
- * restore replaces it, and that connection would keep writing to the old one.
- * The same questions as for the store: the operating system, then SQLite's
- * locks when a copy of the file can take them, so damage is not read as use.
+ * Refuse to replace the live docs database `file` when it is not as it was kept, or
+ * another connection holds it: a later write is in no kept file, and that connection
+ * would keep writing to the old one. The same questions as for the store
+ * ({@link assertUnchangedSinceKept}): the operating system, the bytes, then SQLite's
+ * locks when a copy could take them, so damage is not read as use.
  */
-async function assertDocsDbFree(file: string, vouched: boolean): Promise<void> {
-  await assertQuiescent(file, vouched, 'project');
-  if (!(await lockProbeWorks((s) => file + s)) || !storeOpenElsewhere(file)) return;
+async function assertDocsDbAsKept(
+  file: string,
+  docs: KeptDocs | null,
+  vouched: boolean,
+): Promise<void> {
+  const db = docs?.dbs.find((kept) => kept.file === file);
+  if (db === undefined && !existsSync(file)) return;
+  await assertQuiescent(file, vouched || typeof db?.folded === 'string', 'project');
+  const { assertRepairOriginals } = await import('./repair-store-files.js');
+  try {
+    // The lock probe of an earlier call folds the WAL in: that changes no row.
+    const folded =
+      existsSync(file) &&
+      SIDECARS.every((s) => !existsSync(file + s)) &&
+      repairFileHash(file) === db?.folded;
+    if (!folded) assertRepairOriginals(file, db?.files ?? []);
+  } catch {
+    // @sync-invariant none:local-only a docs database changed after the keep; it is not replaced
+    throw restoreError(
+      ExitCode.CONCURRENT_MODIFICATION,
+      'E_RESTORE_RACED',
+      `another process wrote to ${file} after it was kept, so it was not replaced`,
+      'stop every process that writes to this project, then run the restore again',
+    );
+  }
+  if (typeof db?.folded !== 'string' || !storeOpenElsewhere(file)) return;
   // @sync-invariant none:local-only another connection holds a docs database open; it is not replaced
   throw restoreError(
     ExitCode.LOCK_TIMEOUT,
@@ -1120,7 +1278,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     if (undo) {
       const result = await restoreDocsOnly(opts, source, target, id, captureWarnings);
       return opts.dryRun === true
-        ? { ...result, ...(await dryRunRefusal(opts, scope, null, docsDbPaths(cleoDir))) }
+        ? { ...result, ...(await dryRunRefusal(opts, scope, null, cleoDir)) }
         : result;
     }
   }
@@ -1131,7 +1289,8 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   }
   assertSelfContained(source.path);
   if (opts.dryRun === true) {
-    const verification = await verifySource(source.path, scope);
+    const { verification, dropped } = await verifySource(source.path, scope);
+    if (dropped) captureWarnings.push(droppedCommits(source.path));
     const docs =
       scope === 'project' &&
       source.backupId !== null &&
@@ -1143,7 +1302,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
       target,
       source,
       verification,
-      ...(await dryRunRefusal(opts, scope, target, docs ? docsDbPaths(cleoDir) : [])),
+      ...(await dryRunRefusal(opts, scope, target, docs ? cleoDir : null)),
       ...(captureWarnings.length > 0 ? { partial: true, warnings: captureWarnings } : {}),
       kept: null,
       removedSidecars: [],
@@ -1164,7 +1323,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
   let docsKept: KeptDocs | null = null;
   const done: RestoreProgress = { kept: null, replaced: false, docsMissing: false };
   try {
-    stageSource(source.path, staged);
+    if (stageSource(source.path, staged)) captureWarnings.push(droppedCommits(source.path));
     const verification = verifySnapshot(staged, scope);
     await closeOwnHandles();
     await assertQuiescent(target, vouched, scope);
@@ -1202,6 +1361,9 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
           }
           const intent = captureStoreRestoreIntent(target, source.path, now.toISOString());
           const intentMarker = prepareStoreRestoreIntent(target, intent, repairFileHash(staged));
+          if (docsFrom !== null)
+            for (const file of docsDbPaths(cleoDir))
+              await assertDocsDbAsKept(file, docsKept, vouched);
           if (keep) await assertUnchangedSinceKept(target, keep, vouched, scope);
           const aside: string[] = [];
           try {
@@ -1237,7 +1399,7 @@ export async function restoreStoreSnapshot(opts: StoreRestoreOptions): Promise<S
     const docsBytes =
       docsFrom !== null
         ? await restoreDocsBytes(cleoDir, sqliteDir, docsFrom, (file) =>
-            assertDocsDbFree(file, vouched),
+            assertDocsDbAsKept(file, docsKept, vouched),
           )
         : null;
     done.docsMissing = false;

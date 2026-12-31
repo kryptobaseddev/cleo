@@ -859,6 +859,27 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(keptBytes(result.kept?.backupId)).toEqual(before);
     });
 
+    it('a broken WAL of the store is told, with the undo and when it is undone', async () => {
+      const db = new DatabaseSync(live);
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE late (v);');
+      const [main, wal] = [readFileSync(live), readFileSync(`${live}-wal`)];
+      db.close();
+      wal.fill(0, 32 + 16, 32 + 24); // the checksum of its first frame
+      writeFileSync(live, main);
+      writeFileSync(`${live}-wal`, wal);
+
+      const result = await restore({ snapshot: snap });
+      const kept = result.kept;
+      expect(result.undo).toBe(`cleo restore backup --id ${kept?.backupId}`);
+      expect(result.damaged?.files).toEqual([kept?.path, ...(kept?.sidecars ?? [])]);
+      expect(result.damaged?.next).toContain('without the commits that SQLite cannot read');
+      for (const dryRun of [true, false])
+        expect(await restore({ backupId: kept?.backupId, dryRun })).toMatchObject({
+          partial: true,
+          warnings: [expect.stringContaining('is damaged: the commits')],
+        });
+    });
+
     it('a store that changed after the keep is not replaced', async () => {
       vi.spyOn(repairFiles, 'probeStoreHolders')
         .mockResolvedValueOnce({ state: 'free' })

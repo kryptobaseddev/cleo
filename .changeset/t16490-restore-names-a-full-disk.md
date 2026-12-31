@@ -17,5 +17,8 @@ advised to stop every process.
   the pool used to be left out of the kept backup without a word.
 - When the swap fails, the live WAL goes back to its place. An error after the
   swap says that the store was already replaced and where the old one is kept.
-- A restore marker that a full disk leaves empty is removed. It used to refuse
-  every later open of the store.
+- After a kill inside the swap, the next open or restore puts the live WAL back
+  when the store was not replaced yet, and names the file.
+- A restore marker that a full disk leaves empty is removed, and one that a kill
+  leaves empty is ignored after 10 seconds. It used to refuse every later open of
+  the store.

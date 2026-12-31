@@ -147,6 +147,41 @@ function isDocsDbFile(rel: string): boolean {
   );
 }
 
+/** Every live docs byte file, relative to `cleoDir`. */
+function docsByteFiles(cleoDir: string): string[] {
+  const files: string[] = [];
+  for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files);
+  return files.filter((rel) => !isDocsDbFile(rel));
+}
+
+/**
+ * The first live docs byte file or folder that {@link backupDocsBytes} could not
+ * read, for a dry run: it reads what the capture would read and writes nothing.
+ *
+ * @param cleoDir - The project's `.cleo/` directory.
+ * @param backupDir - `.cleo/backups/sqlite`.
+ * @returns The path and the error, or `null` when all can be read.
+ */
+export function unreadableDocsFile(
+  cleoDir: string,
+  backupDir: string,
+): { file: string; error: unknown } | null {
+  let file = cleoDir;
+  try {
+    for (const rel of docsByteFiles(cleoDir)) {
+      const claimed = contentAddress(rel);
+      if (claimed !== null && existsSync(join(docsBytePoolDir(backupDir), claimed))) continue;
+      file = join(cleoDir, rel);
+      readFileSync(file);
+    }
+    return null;
+  } catch (error) {
+    // A folder names itself in the error.
+    const path = error instanceof Error && 'path' in error ? error.path : undefined;
+    return { file: typeof path === 'string' ? path : file, error };
+  }
+}
+
 /** Copy `from` to a private name beside `to`, then rename it into place. */
 function copyAtomic(from: string, to: string): void {
   mkdirSync(dirname(to), { recursive: true });
@@ -179,12 +214,14 @@ function withPoolLock<T>(backupDir: string, fn: () => T): T {
  * @param cleoDir - The project's `.cleo/` directory.
  * @param backupDir - `.cleo/backups/sqlite`.
  * @param backupId - The backup the snapshot belongs to.
+ * @param sourceOf - Where to read a live database from (a restore gives a private copy).
  * @returns What was captured, or `null` when there are no docs byte surfaces.
  */
 export function backupDocsBytes(
   cleoDir: string,
   backupDir: string,
   backupId: string,
+  sourceOf: (file: string) => string = (file) => file,
 ): DocsBytesBackupSummary | null {
   if (!existsSync(join(cleoDir, 'blobs')) && !existsSync(join(cleoDir, 'attachments'))) return null;
   return withPoolLock(backupDir, () => {
@@ -199,7 +236,7 @@ export function backupDocsBytes(
       const tmp = `${dest}.tmp`;
       try {
         rmSync(tmp, { force: true });
-        vacuumSnapshot(src, tmp);
+        vacuumSnapshot(sourceOf(src), tmp);
         const integrity = integrityCheck(tmp);
         // @sync-invariant none:local-only caught below and listed; a local backup/restore file, no synced row
         if (integrity !== 'ok') throw new Error(`integrity_check: ${integrity}`);
@@ -212,12 +249,9 @@ export function backupDocsBytes(
       }
     }
 
-    const files: string[] = [];
-    for (const tree of DOCS_BYTE_TREES) walkFiles(cleoDir, join(cleoDir, tree), files);
     let pooled = 0;
     let unpooled: DocsBytesBackupSummary['unpooled'];
-    for (const rel of files) {
-      if (isDocsDbFile(rel)) continue;
+    for (const rel of docsByteFiles(cleoDir)) {
       const abs = join(cleoDir, rel);
       try {
         // A content-addressed name already in the pool was verified when it

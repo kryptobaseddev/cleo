@@ -688,6 +688,44 @@ describe('a damaged live docs database (T16488)', () => {
     expect(filesOf((s) => join(backupDir, `attachments.index.raw.db${s}.${keepId}`))).toEqual(
       before,
     );
+    // sqlite3 .recover on the emptied file ends well, saves nothing and deletes the WAL.
+    expect(result.damaged?.next).toContain(
+      emptied ? '.recover` does not help for' : 'count the rows',
+    );
+    if (emptied) expect(result.damaged?.next).not.toContain('To save what is left');
+  });
+
+  it.each([
+    'a row written',
+    'the database made',
+  ])('%s after the docs were kept and before the swap: nothing is replaced', async (part) => {
+    if (part === 'the database made') rmSync(index);
+    const store = readFileSync(join(cleoDir, 'cleo.db'));
+    const copy = openDb.copyRepairOriginals;
+    vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
+      if (to.includes('cleo.db.pre-restore-')) makeDb('attachments/index.db', 'late');
+      return copy(from, to, sidecars);
+    });
+    await expect(restore()).rejects.toThrow(
+      /E_RESTORE_RACED: another process wrote to .*index\.db .*nothing was replaced/,
+    );
+    expect(dbValues('attachments/index.db').at(-1)).toBe('late');
+    expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
+  });
+
+  it('a row written after the swap: its database is not replaced, and the restore is partial', async () => {
+    const result = await restoreStoreSnapshot({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      backupId: id,
+      beforeSwap: () => makeDb('attachments/index.db', 'late'),
+    });
+    expect(result).toMatchObject({ restored: true, partial: true });
+    expect(result.docsBytes?.dbsRestored).toEqual(['blobs/manifest.db']);
+    expect(result.docsBytes?.failed).toEqual([
+      expect.stringMatching(/^attachments\/index\.db: E_RESTORE_RACED/),
+    ]);
+    expect(dbValues('attachments/index.db').at(-1)).toBe('late');
   });
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
@@ -696,20 +734,22 @@ describe('a damaged live docs database (T16488)', () => {
       const file = join(cleoDir, 'blobs', 'blobs', addBlob('# only live\n'));
       const store = readFileSync(join(cleoDir, 'cleo.db'));
       chmodSync(file, 0o000);
-      try {
-        await expect(restore()).rejects.toThrow(`permission denied, open '${file}'`);
-      } finally {
-        chmodSync(file, 0o644);
-      }
+      const message = expect.stringContaining(`permission denied, open '${file}'`);
+      const fix = expect.stringContaining(`mv '${file}' <a folder outside .cleo>`);
+      expect((await restore(true)).blocked).toEqual({ reason: message, fix });
+      await expect(restore()).rejects.toMatchObject({ message, fix });
       expect(readFileSync(join(cleoDir, 'cleo.db')).equals(store)).toBe(true);
+      // The way that the refusal gives works.
+      renameSync(file, join(env.tempDir, 'moved away'));
+      expect((await restore()).restored).toBe(true);
     },
   );
 
   it.each([
     'the second database',
     'the store',
-  ])('%s cannot be kept after SQLite opened the live files: their raw copies stay and are named', async (failing) => {
-    // SQLite deletes this WAL when it closes the database.
+  ])('%s cannot be kept: the live docs stay as they were, and copies that stay are named', async (failing) => {
+    // SQLite would delete this WAL when it closes the database.
     writeFileSync(`${index}-wal`, 'left over');
     const before = live();
     const copy = openDb.copyRepairOriginals;
@@ -727,7 +767,8 @@ describe('a damaged live docs database (T16488)', () => {
       (err: Error) => err,
     );
     expect(error?.message).toMatch(/E_RESTORE_KEEP_FAILED.*copy failed/);
-    expect(live()).not.toEqual(before);
+    expect(live()).toEqual(before);
+    if (failing === 'the second database') return expect(keptFiles()).toEqual([]);
     const keepId = keptFiles()
       .find((f) => f.startsWith('attachments.index.raw.db.'))
       ?.slice('attachments.index.raw.db.'.length);

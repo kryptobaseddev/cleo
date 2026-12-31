@@ -13,13 +13,17 @@ whole store was refused as "another process has it open".
   then SQLite's own locks when a copy of the file can take them. A process that
   holds one is still refused, and now named with its program and pid. The dry run
   says the same.
-- Their files are copied raw, with the WAL, before SQLite opens them, because
-  opening folds the WAL in. The raw copies of a damaged database stay beside the
+- Their files are copied raw, with the WAL, and SQLite opens only copies of these,
+  because opening folds the WAL in. The raw copies of a damaged database stay beside the
   `pre-restore-*` backup, also when SQLite could still copy it, and the answer
   names them in `damaged`. If a copy fails, nothing is replaced.
 - A docs database whose WAL holds commits that SQLite drops without an error (an
   emptied file, a broken WAL header or checksum) counts as damaged too.
-- A live docs byte file that cannot be read stops the restore. It used to be
-  replaced without a copy.
-- When the restore fails after SQLite opened the live files, all raw copies stay,
-  and the error names them.
+- A docs database that was written to after it was copied is not replaced. Before
+  the store is swapped this stops the restore; after it the restore is partial and
+  names the database. Such a row used to be in no kept file.
+- A live docs byte file that cannot be read stops the restore, and the dry run
+  says so. It used to be replaced without a copy. The message says how to move the
+  file away and what is lost then.
+- When the restore fails after these copies were made, the raw ones stay, and the
+  error names them.
