@@ -1360,6 +1360,21 @@ describe('unsent work survives a replica change as it was written (T16418)', () 
       expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
     });
 
+    it('a row that still waits after a second replica change is named once, and comes', async () => {
+      const { a, b, stream } = await clash();
+      await change(a, stream);
+      expect((await waitingAt(a)).map((r) => r.uid)).toEqual(['uid-B100']);
+      expect(
+        a.db.prepare("SELECT count(*) AS n FROM _sync_inbox WHERE status = 'pending'").get(),
+      ).toEqual({ n: 1 });
+      await settleAll(a, b, stream);
+      expect(await waitingAt(a)).toEqual([]);
+      for (const r of [a, b]) {
+        for (const uid of ['uid-A100', 'uid-B100']) expect(has(r, uid)).toBe(true);
+      }
+      expect(contentChecksums(a.db)).toEqual(contentChecksums(b.db));
+    });
+
     it('a newer change of the stream to a waiting row is there once the row comes', async () => {
       const { a, b, stream } = await clash();
       write(b.db, "UPDATE tasks_tasks SET title = 'newer on B' WHERE uid = 'uid-B100'");
