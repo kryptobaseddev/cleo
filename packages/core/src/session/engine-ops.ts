@@ -98,8 +98,10 @@ import {
   callerMayTake,
   checkSessionSelection,
   commitSessionEnd,
+  elsewhereAdvice,
   findNewestEndedSession,
   findSessionStartConflicts,
+  getSession,
   hasActiveSession,
   hasEndInputs,
   isStillSilent,
@@ -119,6 +121,7 @@ import {
   sessionAdoptedEndMessage,
   sessionUnboundFix,
   sessionUnboundMessage,
+  silentElsewhere,
   startOwnSession,
   unbindSessionTerminals,
 } from '../store/session-store.js';
@@ -613,7 +616,7 @@ async function sessionStartConflictError(
           ? `Run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
             `run '${mine === 'end' ? end : `cleo session resume ${conflictId} && ${end}`}', then 'cleo session start --agent ${shellQuote(agentHandle)}'. ` +
             'If another agent runs under that name, start with a different --agent name.'
-          : `It belongs to another conversation, which may still be running. To work separately, ${await startOwnSession()}`,
+          : `${(blocking[0] && (await elsewhereAdvice(blocking[0], projectRoot))) || 'It belongs to another conversation, which may still be running. '}To work separately, ${await startOwnSession()}`,
         details: { activeSessionId: conflictId, ...counts },
       },
     );
@@ -674,9 +677,24 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
     }
     if (silent.size > 0) {
       const newest = [...silent].sort(([, a], [, b]) => b - a);
-      said.push(
-        `Left as they are, silent since before this computer started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
-      );
+      const here: string[] = [];
+      const elsewhere: string[] = [];
+      for (const [id] of newest) {
+        const session = await getSession(id, projectRoot);
+        const away = session && (await silentElsewhere(session, projectRoot));
+        if (away) elsewhere.push(id);
+        else here.push(`'cleo session resume ${id}'`);
+      }
+      if (here.length > 0)
+        said.push(
+          `Left as they are, silent since before this computer started: ${firstFew(here)}. Their tasks stay with them.`,
+        );
+      if (elsewhere.length > 0) {
+        const { shellQuote } = await import('../lib/shell-quote.js');
+        said.push(
+          `Left as they are, recorded in another container or on another computer: ${firstFew(elsewhere)}. Their tasks stay with them. Continue them there. If that place is gone, 'CLEO_AGENT_ID=${shellQuote(agent)} cleo session end --session <id>' closes one a day after its last sign of life.`,
+        );
+      }
     }
     if (said.length > 0)
       pushWarning({

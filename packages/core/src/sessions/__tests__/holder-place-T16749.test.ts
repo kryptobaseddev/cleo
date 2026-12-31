@@ -188,6 +188,8 @@ describe('a session recorded in another place (T16749)', () => {
   });
 
   it('says when a name held elsewhere is free, and then closes its session by one command', async () => {
+    // The caller works in another conversation than the holder.
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
     seen(2);
     const refused = await start();
     expect(refused.error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
@@ -208,6 +210,7 @@ describe('a session recorded in another place (T16749)', () => {
 
   it('never closes it for an agent of another name', async () => {
     seen(25);
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'here');
     vi.stubEnv('CLEO_AGENT_ID', 'somebody-else');
     const ended = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
     expect(ended.success).toBe(false);

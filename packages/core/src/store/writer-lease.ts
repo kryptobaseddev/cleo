@@ -700,10 +700,30 @@ export function rawMachineId(): string | undefined {
             process.platform === 'linux' ? '/etc/machine-id' : resolveStableDeviceIdPath(),
             'utf8',
           ).trim();
-    return id || undefined;
+    // systemd writes this word into an image that has not booted yet: it names no computer.
+    return id && id !== 'uninitialized' ? id : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** Whether this process runs in a pid namespace of its own, as in a container. */
+function isContained(): boolean {
+  return (
+    process.platform === 'linux' &&
+    processHostKey() !== null &&
+    readlinkSync('/proc/self/ns/pid') !== FIRST_PID_NAMESPACE
+  );
+}
+
+/**
+ * When the container this process runs in started (T16749). The start of the computer says nothing
+ * about it: a container is rebuilt while the computer runs on.
+ *
+ * @returns Epoch milliseconds, or `null` outside a container or when it cannot be read.
+ */
+export function containerStartMs(): number | null {
+  return isContained() ? estimateProcessStartMs(1) || null : null;
 }
 
 let _place: string | null | undefined;
@@ -724,11 +744,7 @@ export function processPlace(): string | null {
   if (_place !== undefined) return _place;
   // Null when `/proc` does not describe this process, as inside some sandboxes.
   const host = processHostKey();
-  const contained =
-    process.platform === 'linux' &&
-    host !== null &&
-    readlinkSync('/proc/self/ns/pid') !== FIRST_PID_NAMESPACE;
-  const machine = host === null || contained ? undefined : rawMachineId();
+  const machine = host === null || isContained() ? undefined : rawMachineId();
   _place = machine
     ? createHash('sha256').update(`cleo-process-place:${machine}`).digest('hex').slice(0, 16)
     : process.platform === 'linux'

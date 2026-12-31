@@ -70,6 +70,7 @@ import {
   resolveTerminalBinding,
   sessionLastSeenMs,
   sessionsHeldByBindings,
+  silentElsewhere,
   type UncommittedSessionEnd,
   unbindSessionTerminals,
   updateSession,
@@ -882,12 +883,15 @@ export async function freeAgentName(
   );
   const silent = new Map<string, number>();
   const bootMs = kept.length > 0 ? await readBootMs() : null;
-  if (bootMs !== null) {
-    for (const { sessionId } of kept) {
-      const session = await getSession(sessionId, projectRoot);
-      const seenMs = session ? sessionLastSeenMs(session) : bootMs;
-      if (seenMs < bootMs - BOOT_SLACK_MS) silent.set(sessionId, seenMs);
-    }
+  for (const { sessionId } of kept) {
+    const session = await getSession(sessionId, projectRoot);
+    if (!session) continue;
+    const seenMs = sessionLastSeenMs(session);
+    const givesWay =
+      (bootMs !== null && seenMs < bootMs - BOOT_SLACK_MS) ||
+      ((await silentElsewhere(session, projectRoot))?.from ?? Number.POSITIVE_INFINITY) <=
+        Date.now();
+    if (givesWay) silent.set(sessionId, seenMs);
   }
   return { closed: closed.map(({ view }) => view), silent };
 }
