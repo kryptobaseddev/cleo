@@ -495,7 +495,7 @@ describe('cleo doctor agentmbx check', () => {
     const calls: string[][] = [];
     const check = await checkAgentMbxHost(
       fakeRunner(
-        { 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok(DOCTOR_WARN, 2) },
+        { 'version --json': ok(versionDoc('0.5.132')), 'doctor --json': ok(DOCTOR_WARN, 2) },
         calls,
       ),
     );
@@ -513,7 +513,7 @@ describe('cleo doctor agentmbx check', () => {
 
   it('reports an error when agentmbx doctor --json exits with no document', async () => {
     const check = await checkAgentMbxHost(
-      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok('', 2) }, []),
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.132')), 'doctor --json': ok('', 2) }, []),
     );
     expect(check.status).toBe('error');
     expect(check.message).toContain('gave no agentmbx.doctor/v1 document');
