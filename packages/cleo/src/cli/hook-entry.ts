@@ -197,6 +197,7 @@ export function readStopStream(stream: Readable): Promise<string> {
     });
     stream.once('end', () => done(false));
     stream.on('error', () => done(true));
+    stream.once('close', () => done(true));
   });
 }
 
