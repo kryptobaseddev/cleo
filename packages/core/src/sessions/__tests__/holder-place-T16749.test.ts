@@ -9,7 +9,8 @@
 
 import type { Session } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionStart } from '../../session/engine-ops.js';
+import { drainWarnings } from '../../output.js';
+import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import {
   bindTerminalToSession,
@@ -17,6 +18,7 @@ import {
   isSessionProvenGone,
 } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
+import { hostBackgroundJobProbe } from '../background-jobs.js';
 import { endStaleSessions } from '../index.js';
 import {
   IMPLICIT_SESSION_NOTE,
@@ -27,10 +29,15 @@ import {
 import { TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 /** Where this process says it runs. */
-const place = vi.hoisted(() => ({ current: 'host' as string | null }));
+const place = vi.hoisted(() => ({
+  current: 'host' as string | null,
+  /** When this container started; null outside one. */
+  startedAt: null as number | null,
+}));
 vi.mock('../../store/writer-lease.js', async (original) => ({
   ...(await original<object>()),
   processPlace: () => place.current,
+  containerStartMs: () => place.startedAt,
 }));
 
 const HOLDER = 'ses_20261216100000_holder';
@@ -83,9 +90,13 @@ describe('a session recorded in another place (T16749)', () => {
     place.current = 'container';
     await bindTerminalToSession(HOLDER, env.tempDir, [provider, harness]);
     place.current = 'host';
+    place.startedAt = null;
+    vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockReturnValue(now - 90 * 24 * HOUR);
+    drainWarnings();
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await env.cleanup();
   });
@@ -143,6 +154,75 @@ describe('a session recorded in another place (T16749)', () => {
     await sessionStart(env.tempDir, { scope: 'global', name: AGENT, agentHandle: AGENT });
     expect(await status()).toBe('active');
     expect(await holder()).toBe(HOLDER);
+  });
+
+  const seen = (hoursAgo: number) =>
+    getNativeTasksDb(env.tempDir)?.exec(
+      `UPDATE tasks_sessions SET last_activity = '${new Date(now - hoursAgo * HOUR).toISOString()}' WHERE id = '${HOLDER}'`,
+    );
+  const start = () =>
+    sessionStart(env.tempDir, { scope: 'global', name: AGENT, agentHandle: AGENT });
+  const said = () =>
+    (drainWarnings() ?? []).find(({ code }) => code === 'W_EARLIER_SESSIONS')?.message ?? '';
+
+  it('starts after a restart of the computer beside a record that names no place', async () => {
+    forgetPlace();
+    seen(2);
+    vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(now - HOUR);
+    const started = await start();
+    expect(started.error?.message).toBeUndefined();
+    expect(said()).toContain(`cleo session resume ${HOLDER}`);
+    expect(await status()).toBe('active');
+  });
+
+  it('starts in a rebuilt container beside the session of the old one, and ends nothing', async () => {
+    place.current = 'container-2';
+    place.startedAt = now - HOUR;
+    await claim();
+    const started = await start();
+    expect(started.error?.message).toBeUndefined();
+    expect(said()).toContain(HOLDER);
+    expect(said()).not.toContain(`cleo session resume ${HOLDER}`);
+    expect(await status()).toBe('active');
+    expect(await holder()).toBe(HOLDER);
+  });
+
+  it('says when a name held elsewhere is free, and then closes its session by one command', async () => {
+    seen(2);
+    const refused = await start();
+    expect(refused.error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+    const free = new Date(now + 22 * HOUR).toISOString();
+    expect(refused.error?.fix).toContain('another container or on another computer');
+    expect(refused.error?.fix).toContain(free);
+    vi.stubEnv('CLEO_AGENT_ID', AGENT);
+    const early = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
+    expect(early.error?.fix).toContain(free);
+    expect(await status()).toBe('active');
+
+    seen(25);
+    const other = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
+    expect(other.error?.message).toBeUndefined();
+    expect(await status()).toBe('ended');
+    expect((await start()).error?.message).toBeUndefined();
+  });
+
+  it('never closes it for an agent of another name', async () => {
+    seen(25);
+    vi.stubEnv('CLEO_AGENT_ID', 'somebody-else');
+    const ended = await sessionEnd(env.tempDir, undefined, { sessionId: HOLDER });
+    expect(ended.success).toBe(false);
+    expect(await status()).toBe('active');
+  });
+
+  it('can be checked again once a process recorded here stands beside older records', async () => {
+    forgetPlace();
+    const again = { ...harness, key: harness.key.replace('900001', '900002') };
+    await bindTerminalToSession(HOLDER, env.tempDir, [provider, again]);
+    expect(await isSessionProvenGone(HOLDER, env.tempDir, undefined, { requirePlace: true })).toBe(
+      true,
+    );
+    place.current = 'container';
+    expect(await isSessionProvenGone(HOLDER, env.tempDir)).toBe(false);
   });
 
   it('is never replaced as an implicit session of the other place', async () => {
