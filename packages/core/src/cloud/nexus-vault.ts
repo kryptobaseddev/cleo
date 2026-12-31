@@ -1261,9 +1261,12 @@ async function exportAndRead(
   if (t.scope === 'project' && previous?.files !== undefined) {
     const missing = missingSnapshotDocumentBlobs(dbPath, previous.files, files);
     if (missing.length > 0) {
-      const preview = missing.slice(0, 10).map((item) =>
-        `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
-      );
+      const preview = missing
+        .slice(0, 10)
+        .map(
+          (item) =>
+            `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
+        );
       throw vaultError(
         'E_NEXUS_VAULT_REFUSED',
         `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
