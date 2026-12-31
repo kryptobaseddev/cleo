@@ -534,6 +534,12 @@ export const CreateCheckpointRequest = z.object({
    * a client verifies it before restoring. Creating the same checkpoint again is a no-op.
    */
   signature: Base64,
+  /**
+   * The manifest keys only a snapshot decides (files, other databases) of which this one has less than
+   * its parent on purpose (cleo-nexus T540). Without the name the server refuses less than another
+   * store's snapshot had. Not covered by the signature.
+   */
+  meansToDrop: z.array(z.string().max(200)).max(1000).optional(),
 });
 export type CreateCheckpointRequest = z.infer<typeof CreateCheckpointRequest>;
 
