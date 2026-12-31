@@ -1363,6 +1363,43 @@ export class NexusDeviceStore {
   }
 
   /**
+   * Public local identity metadata only. This validates the sealed store
+   * without loading machine-key material, decrypting entries, changing state,
+   * or contacting Nexus. Stored slot presence is not a verified login.
+   *
+   * Useful for comparing the local device UUID to an independently observed
+   * fleet identity before starting copied-home recovery.
+   */
+  listIdentityMetadata(): Array<{
+    origin: string;
+    userId: string;
+    deviceId: string;
+    hasStoredCredential: boolean;
+    hasPendingOperation: boolean;
+  }> {
+    const devices = this.readSealed().file.devices;
+    return Object.keys(devices)
+      .sort()
+      .flatMap((origin) =>
+        Object.entries(devices[origin] ?? {})
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([userId, entry]) => ({
+            origin,
+            userId,
+            deviceId: entry.deviceId,
+            hasStoredCredential: entry.current !== null,
+            hasPendingOperation:
+              entry.pending !== null ||
+              entry.pendingSignOut !== null ||
+              entry.pendingRevoke !== null ||
+              (entry.retired ?? []).length > 0 ||
+              entry.raceCandidate != null ||
+              entry.enrolIntent != null,
+          })),
+      );
+  }
+
+  /**
    * Every entry, sorted by origin then user id. An entry this machine's key
    * cannot open is listed as an {@link UnreadableNexusDevice} (no secrets)
    * instead of failing the whole listing.
