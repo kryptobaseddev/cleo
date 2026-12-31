@@ -191,6 +191,11 @@ describe('classifySideFile', () => {
         hidden,
       );
     }
+    // A folder with a dot above the project counts as well, also from a worktree in a worktree.
+    const above = verdict('/x/.hidden/p/.cleo/worktrees/p/T1/RESUME.md');
+    expect(above).toMatchObject({ action: 'refuse', ...hidden });
+    const inner = verdict('/x/.cleo/worktrees/p/T1/.cleo/worktrees/p/T2/RESUME.md');
+    expect(inner.reason).toBe('tracking-name');
     // CLEO's own worktrees are ordinary checkouts, and a harness keeps its files as before.
     expect(verdict('/x/.cleo/worktrees/p/T1/RESUME.md').reason).toBe('tracking-name');
     expect(verdict('.opencode/plans/plan.md', { ignored: true }).action).toBe('mirror');

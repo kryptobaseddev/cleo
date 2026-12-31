@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -231,6 +232,123 @@ describe('captureSideFiles', () => {
       ).toMatchObject([{ id: expect.any(String) }]);
     expect(saved).toHaveLength(3);
   });
+
+  /** A real worktree of a project, both below the test's folder. */
+  const worktree = (project: string, place: string) => {
+    const git = ['-C', join(root, project), '-c', 'user.name=a', '-c', 'user.email=a@example.org'];
+    execFileSync('git', [...git, 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', [...git, 'worktree', 'add', '-q', '--detach', join(root, place)]);
+  };
+
+  const TREES = [
+    'home/Worktrees.noindex/p/T9',
+    'home/.local/share/cleo/worktrees/p/T9',
+    'elsewhere/T9',
+  ];
+
+  it.each(
+    TREES.flatMap((tree) => [
+      [tree, 'repo/clones/other', 'clones/\n'],
+      [tree, 'repo/clones/other', 'clones/other/*\n'],
+      [tree, '.hidden/other', ''],
+    ]),
+  )('keeps nothing in the worktree %s of the private project %s (T16765)', async (tree, project, rule) => {
+    repositories({ repo: rule, [project]: '' });
+    worktree(project, tree);
+    const path = join(root, tree, 'sub', 'RESUME.md');
+    expect(await capture({ file_path: path, content: 'x' })).toEqual([{ path, kind: 'resume' }]);
+    expect(saved).toEqual([]);
+  });
+
+  it('keeps nothing in a worktree whose project nobody can name (T16765)', async () => {
+    const [tree = ''] = TREES;
+    repositories({ 'repo/part': '' });
+    worktree('repo/part', tree);
+    // As a submodule or a repository with its git folder elsewhere has it.
+    renameSync(join(repo, 'part', '.git'), join(repo, 'git-of-part'));
+    execFileSync('git', ['-C', join(repo, 'git-of-part'), 'worktree', 'repair']);
+    const path = join(root, tree, 'RESUME.md');
+    await capture({ file_path: path, content: 'x' });
+    expect(saved).toEqual([]);
+    // A bare repository says that it has no checkout: then its own place counts.
+    execFileSync('git', ['-C', join(repo, 'git-of-part'), 'config', 'core.bare', 'true']);
+    expect(await capture({ file_path: path, content: 'x' })).toMatchObject([{ id: 'id1' }]);
+    writeFileSync(join(repo, '.gitignore'), 'git-of-part/\n');
+    expect(await capture({ file_path: path, content: 'x' })).toEqual([{ path, kind: 'resume' }]);
+    expect(saved).toHaveLength(1);
+  });
+
+  it('still keeps a file in a worktree of a project no rule ignores (T16765)', async () => {
+    const own = 'repo/part/.cleo/worktrees/p/T1';
+    const trees = [...TREES, own, `${own}/.cleo/worktrees/p/T2`];
+    repositories({ repo: 'clones/\n.cleo/\n', 'repo/part': '.cleo/\n' });
+    for (const tree of trees) {
+      worktree('repo/part', tree);
+      writeFileSync(join(root, tree, '.gitignore'), '.cleo/\n');
+      expect(
+        await capture({ file_path: join(root, tree, 'sub', 'RESUME.md'), content: 'x' }),
+      ).toMatchObject([{ id: expect.any(String) }]);
+    }
+    expect(saved).toHaveLength(trees.length);
+  });
+
+  it('keeps nothing behind a link that a rule for folders names (T16765)', async () => {
+    repositories({ repo: 'notes/\nsome/*.md\n', 'repo/docs': 'mine/\n', 'home/keep': '' });
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'local/\n');
+    mkdirSync(join(repo, 'sub'));
+    writeFileSync(join(repo, 'sub', '.gitignore'), '/deep/\n');
+    const links = ['notes', 'some', 'docs/mine', 'docs/notes', 'sub/deep', 'local'];
+    for (const link of links) {
+      symlinkSync(join(home, 'keep'), join(repo, link));
+      const file_path = join(repo, link, 'RESUME.md');
+      expect(await capture({ file_path, content: 'x' })).toEqual([
+        { path: join(home, 'keep', 'RESUME.md'), kind: 'resume' },
+      ]);
+    }
+    expect(saved).toEqual([]);
+  });
+
+  it('keeps nothing that is reached through a folder with a dot (T16765)', async () => {
+    mkdirSync(join(root, 'keep'));
+    mkdirSync(join(root, '.hidden'));
+    symlinkSync(join(root, 'keep'), join(repo, '.notes'));
+    symlinkSync(join(root, 'keep'), join(root, '.hidden', 'way'));
+    symlinkSync(join(root, '.hidden', 'way'), join(repo, 'first'));
+    for (const place of ['repo/.notes', '.hidden/way', 'repo/first'])
+      expect(await capture({ file_path: join(root, place, 'RESUME.md'), content: 'x' })).toEqual([
+        { path: join(root, 'keep', 'RESUME.md'), kind: 'resume' },
+      ]);
+    expect(saved).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'asks git no more often than needed (T16765)',
+    async () => {
+      const [tree = ''] = TREES;
+      repositories({ repo: 'clones/\n', part: '', keep: '' });
+      worktree('part', tree);
+      symlinkSync(join(root, 'keep'), join(repo, 'linked'));
+      const real = execFileSync('which', ['git'], { encoding: 'utf-8' }).trim();
+      const calls = join(root, 'calls');
+      mkdirSync(join(root, 'bin'));
+      const script = `#!/bin/sh\necho x >> '${calls}'\nexec '${real}' "$@"\n`;
+      writeFileSync(join(root, 'bin', 'git'), script, { mode: 0o755 });
+      vi.stubEnv('PATH', `${join(root, 'bin')}:${process.env.PATH}`);
+      const asked = async (input: HookJsonValue) => {
+        writeFileSync(calls, '');
+        await capture(input);
+        return readFileSync(calls, 'utf-8').length / 2;
+      };
+      // Whether git tracks it, and whether it ignores it.
+      expect(await asked({ file_path: join(root, tree, 'RESUME.md'), content: 'x' })).toBe(2);
+      // A link in a repository: the link itself, its one .gitignore, and the other rules.
+      expect(await asked({ file_path: join(repo, 'linked', 'RESUME.md'), content: 'x' })).toBe(5);
+      const append = 'echo a >> linked/TODO.md; ';
+      expect(await asked({ command: append.repeat(10) })).toBe(5);
+      expect(await asked({ file_path: join(repo, 'a.ts'), content: 'x' })).toBe(0);
+      expect(saved).toHaveLength(3);
+    },
+  );
 
   it.each([
     '{"sideFiles":{"exclude":"notes"}}',
