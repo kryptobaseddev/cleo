@@ -7954,7 +7954,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
         expect(line).toContain('this one has less of zz_vault_files');
         expect(v.remedy).toBe(line);
         expect(v.warnings.map((w) => w.code)).toContain(REFUSED);
-        return /since (\S+)/.exec(line)?.[1] ?? '';
+        return /since (\S+Z):/.exec(line)?.[1] ?? '';
       };
       const since = await said();
       expect(Math.abs(Date.now() - Date.parse(since))).toBeLessThan(60_000);
