@@ -268,6 +268,125 @@ afterEach(async () => {
 });
 
 describe('cleo resume leads with the typed handoff (T15646)', () => {
+  it('T16531 compares a blocker-only merge to the original action save, without a second query', async () => {
+    const nodes = [334, 400].map((number) => ({ number, headRefOid: HEAD }));
+    let mergedAt: string | undefined;
+    const gh = vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id: 'repo',
+            p334: { number: 334, state: 'OPEN' },
+            p404: { number: 404, state: 'MERGED', mergedAt },
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    const blockers = ['Release #404 with this change.'];
+    await updateTask(
+      {
+        taskId: 'T4009',
+        notes: 'Wait for CI on PR #334.',
+        checkpointPr: 334,
+        checkpointBlockers: blockers,
+      },
+      root,
+    );
+    verified();
+    const savedAt = (await read(false))!.checkpoint.savedAt!;
+    const saved = Date.parse(savedAt);
+    const before = new Date(saved - 60_000).toISOString();
+    const after = new Date(saved + 60_000).toISOString();
+    for (const [time, expected] of [
+      [before, 'fresh'],
+      [after, 'stale'],
+      [savedAt, 'unknown'],
+      [undefined, 'unknown'],
+      ['invalid', 'unknown'],
+    ] as const) {
+      mergedAt = time;
+      gh.mockClear();
+      const view = (await read())!;
+      expect(view.checkpoint.freshness).toBe(expected);
+      expect(view.status).toBe(expected === 'fresh' ? 'checked' : 'unconfirmed');
+      expect(view.blockers).toContain(blockers[0]);
+      expect(view.checkpoint.savedAt).toBe(savedAt);
+      expect(view.transferAuthorized).toBe(false);
+      expect(gh).toHaveBeenCalledTimes(1);
+      expect(gh.mock.calls[0]![0].join(' ')).toContain('mergedAt');
+      if (expected !== 'fresh') expect(view.cursor).toBeNull();
+      expect((await readResumeLead(root, false, true)).handoff.success).toBe(expected === 'fresh');
+    }
+  });
+
+  it('T16531 separates an unrelated push from a changed target or blocker among five PRs', async () => {
+    let id = 'repo';
+    const nodes = [334, 400, 401, 402, 403].map((number) => ({ number, headRefOid: HEAD }));
+    vi.spyOn(train, 'runMergeTrainGh').mockImplementation(async () =>
+      JSON.stringify({
+        data: {
+          repository: {
+            id,
+            ...Object.fromEntries(
+              nodes.map(({ number }) => ['p' + number, { number, state: 'OPEN' }]),
+            ),
+            pullRequests: { totalCount: nodes.length, pageInfo: { hasNextPage: false }, nodes },
+          },
+        },
+      }),
+    );
+    const action = 'Wait for CI on PR #334 before merging.';
+    await updateTask(
+      {
+        taskId: 'T4009',
+        notes: action,
+        checkpointPr: 334,
+        checkpointBlockers: ['Review #401 first'],
+      },
+      root,
+    );
+    verified();
+    const accessor = await getTaskAccessor(root);
+    const stored = async () => (await accessor.loadSingleTask('T4009'))?.notes;
+    const before = await stored();
+    for (const moved of [0, 403, 334, 401]) {
+      for (const n of nodes) n.headRefOid = n.number === moved ? 'b'.repeat(40) : HEAD;
+      const view = (await read())!;
+      const board = await readResumeLead(root, false, true);
+      const stale = moved === 334 || moved === 401;
+      expect(view.savedNextAction).toBe(action);
+      expect(await stored()).toEqual(before);
+      expect(view.transferAuthorized).toBe(false);
+      expect(view.prs.savedQueue).toBe(moved ? 'differs' : 'matches');
+      expect(view.status).toBe(stale ? 'unconfirmed' : 'checked');
+      expect(view.checkpoint.freshness).toBe(stale ? 'stale' : 'fresh');
+      expect(board.handoff.success).toBe(!stale);
+      expect(board.leadTransfer.authorized).toBe(false);
+      expect(view.checkpoint.actionState).toBe(
+        stale ? undefined : moved ? 'unrelated-head-moved' : 'waiting',
+      );
+      if (moved) {
+        expect(view.checkpoint.prChanges?.headMoved).toEqual([moved]);
+        expect(view.cursor).toBeNull();
+        expect(board.recheckCursor).toBeNull();
+      }
+      if (moved === 403) {
+        expect(board.prCheck).toMatchObject({ unrelatedHeads: [403] });
+        expect(view.statusReason).not.toMatch(/recheck|renew|reconcile/i);
+      }
+      expect(bytes(view)).toBeLessThanOrEqual(8192);
+    }
+    // Same numbers and just one incidental push in a different repository are not the saved queue.
+    id = 'other-repo';
+    for (const n of nodes) n.headRefOid = n.number === 403 ? 'b'.repeat(40) : HEAD;
+    const foreign = (await read())!;
+    expect(foreign.status).toBe('unconfirmed');
+    expect(foreign.checkpoint.actionState).toBeUndefined();
+    expect((await readResumeLead(root, false, true)).handoff.success).toBe(false);
+    expect(await stored()).toEqual(before);
+  });
+
   it.each([
     'single',
     'multiple',
