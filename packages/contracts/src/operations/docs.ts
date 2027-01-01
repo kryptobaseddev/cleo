@@ -181,6 +181,8 @@ export interface DocsAttachmentRow {
   older?: true;
   /** The slug of the current doc, when this row is an earlier version of it (T16616). */
   revisionOf?: string;
+  /** Set when `revisionOf` is a guess from owner, title and date, not read from the history (T16616). */
+  revisionGuessed?: true;
   /** Backing blob name, e.g. `spec.md` (only populated by fetch/view envelopes, T13352). */
   blobName?: string;
   /**

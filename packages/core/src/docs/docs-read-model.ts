@@ -118,6 +118,8 @@ export interface ResolvedDoc {
   readonly docUid?: string;
   /** The slug of the current doc, when this row is an earlier version of it (T16616). */
   readonly revisionOf?: string;
+  /** Set when {@link revisionOf} is a guess from the title, not read from the history (T16616). */
+  readonly revisionGuessed?: true;
 }
 
 /**
@@ -161,6 +163,12 @@ export type DocRefResolution =
 
 /** Docs whose title is read to find the one some words name (T16616). */
 const TITLE_PROBE = 32;
+
+/** The largest body without a text type that is read to see whether it is text. */
+const MAX_PROBE_BYTES = 1024 * 1024;
+
+/** A registered kind that the built-in {@link DocKind} union does not list. */
+const PLAN_KIND: string = 'plan';
 
 /** The most nearest-slug candidates a doc-ref miss reports (T14872). */
 export const MAX_DOC_REF_CANDIDATES = 5;
@@ -651,11 +659,62 @@ export class DocsReadModel {
    * @returns The title; the attachment id when nothing else names it.
    */
   async titleOf(doc: ResolvedDoc): Promise<string> {
+    return (await this.headingOf(doc)) ?? doc.summary ?? doc.title ?? doc.id;
+  }
+
+  /** The first heading of a text doc, or null without one or without its bytes. */
+  private async headingOf(doc: ResolvedDoc): Promise<string | null> {
     const { isTextMime } = await import('./fetch-result.js');
-    const text = isTextMime(doc.mimeType) ? await this.fetchContent(doc).catch(() => null) : null;
+    // Old text docs are stored as `application/octet-stream`: judge those by their bytes.
+    const unnamed = doc.mimeType === 'application/octet-stream' && doc.sizeBytes <= MAX_PROBE_BYTES;
+    if (!isTextMime(doc.mimeType) && !unnamed) return null;
+    const text = await this.fetchContent(doc).catch(() => null);
+    if (text === null || (unnamed && /[\0\uFFFD]/.test(text))) return null;
     const { markdownTitle } = await import('./duplicate-check.js');
-    const heading = text === null ? null : markdownTitle(text);
-    return heading ?? doc.summary ?? doc.title ?? doc.id;
+    return markdownTitle(text);
+  }
+
+  /**
+   * Mark the plans that look like an old version although no history says so
+   * (T16616): updates made before docs had a history left the old plan as a row
+   * without a slug. Such a row is taken for an old version when the same owner
+   * has a newer plan with a slug and the same title. It is a guess, and marked
+   * as one. Plans only: other kinds often share a title, such as "Handoff".
+   *
+   * @param docs - Listed docs, each with its owner.
+   * @returns The same docs in the same order, the guessed ones with `revisionOf`.
+   */
+  async markLikelyOldPlans(docs: readonly ResolvedDoc[]): Promise<ResolvedDoc[]> {
+    const plans = docs.filter((doc) => doc.kind === PLAN_KIND);
+    const newerNamed = (old: ResolvedDoc) =>
+      plans.filter(
+        (doc) => doc.slug && doc.ownerId === old.ownerId && doc.createdAt > old.createdAt,
+      );
+    const loose = plans.filter((doc) => !doc.slug && doc.revisionOf === undefined);
+    const { foldDocName } = await import('./older-revisions.js');
+    const titles = new Map<string, string>();
+    const titled = async (doc: ResolvedDoc): Promise<string> => {
+      const known = titles.get(doc.id) ?? foldDocName((await this.headingOf(doc)) ?? '');
+      titles.set(doc.id, known);
+      return known;
+    };
+    const guesses = new Map<ResolvedDoc, string>();
+    for (const old of loose) {
+      // The newest plan with this title is the one to read.
+      const candidates = newerNamed(old).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      for (const doc of candidates) {
+        const title = await titled(old);
+        if (title === '') break;
+        if (doc.slug && (await titled(doc)) === title) {
+          guesses.set(old, doc.slug);
+          break;
+        }
+      }
+    }
+    return docs.map((doc): ResolvedDoc => {
+      const revisionOf = guesses.get(doc);
+      return revisionOf === undefined ? doc : { ...doc, revisionOf, revisionGuessed: true };
+    });
   }
 
   /**

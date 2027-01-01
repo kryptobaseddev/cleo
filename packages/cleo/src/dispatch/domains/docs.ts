@@ -519,7 +519,7 @@ function windowOf(
 
 /** Say what the rows marked `older` are. */
 function olderHint(count: number): string {
-  return `${count} row(s) are marked older: an earlier version (revisionOf names the current doc) or a retired doc.`;
+  return `${count} row(s) are marked older: an earlier version (revisionOf names the current doc; revisionGuessed: judged by the title, not by the history) or a retired doc.`;
 }
 
 /** The `docs.list` rows: what each doc is called, who owns it, its state and content address. */
@@ -548,6 +548,7 @@ function listRow(doc: ResolvedDoc, title: string): DocsAttachmentRow {
     status: doc.lifecycleStatus,
     ...(isOlderDoc(doc) ? { older: true as const } : {}),
     ...(doc.revisionOf !== undefined ? { revisionOf: doc.revisionOf } : {}),
+    ...(doc.revisionGuessed ? { revisionGuessed: true as const } : {}),
     ...(doc.slug ? { slug: doc.slug } : {}),
     ...(doc.kind ? { type: doc.kind as DocsType } : {}),
     ...(doc.displayNumber !== null ? { displayNumber: doc.displayNumber } : {}),
@@ -645,7 +646,9 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
       // Project-scoped: use the read model's listProjectDocs
       // T14115: read every match, then apply the window, so the envelope can
       // say how many matched and whether this page left any out.
-      const docs = await model.listProjectDocs({ kind: typeFilter });
+      const docs = await model.markLikelyOldPlans(
+        await model.listProjectDocs({ kind: typeFilter }),
+      );
 
       const totalCount = docs.length;
       const window = windowOf(docs, orderBy, effectiveLimit);
@@ -687,15 +690,15 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     const scopedOwner = ownerId as string;
     const ownerType = inferOwnerType(scopedOwner);
 
-    const ownerDocs = await model.resolveByOwner(scopedOwner, { ownerType, kind: typeFilter });
+    const resolved = await model.resolveByOwner(scopedOwner, { ownerType, kind: typeFilter });
+    const ownerDocs = await model.markLikelyOldPlans(
+      resolved.map((doc) => ({ ...doc, ownerId: scopedOwner, ownerType })),
+    );
 
     const totalCountOwner = ownerDocs.length;
     const windowOwner = windowOf(ownerDocs, orderBy, effectiveLimit);
     if (windowOwner.older > 0) hintParts.push(olderHint(windowOwner.older));
-    const slicedOwner = await listRows(
-      model,
-      windowOwner.docs.map((doc) => ({ ...doc, ownerId: scopedOwner, ownerType })),
-    );
+    const slicedOwner = await listRows(model, windowOwner.docs);
     const truncatedOwner = totalCountOwner > slicedOwner.length;
     if (truncatedOwner) {
       hintParts.push(

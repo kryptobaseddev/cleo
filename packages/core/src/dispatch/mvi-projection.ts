@@ -190,6 +190,7 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'status',
     'older',
     'revisionOf',
+    'revisionGuessed',
     // T13684: the base an edit must declare (docs.update baseVersionUid).
     'headVersionUid',
   ]),
