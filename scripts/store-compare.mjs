@@ -13,6 +13,10 @@
  *
  * Read-only guarantees
  * --------------------
+ *   - Each database path is canonicalised (realpath) first; the canonical file
+ *     is the one hashed, opened and checked for sidecars. When the supplied
+ *     path was an alias (a symlink to the file), sidecars beside the alias are
+ *     checked as well.
  *   - Each database is opened through a `file:` URI with `mode=ro&immutable=1`
  *     AND `{ readOnly: true }`, then `PRAGMA query_only = 1`. An immutable
  *     open takes no locks and creates no `-wal`/`-shm`/`-journal` sidecar.
@@ -35,9 +39,9 @@
  *   - An immutable open ignores the write-ahead log. A non-empty `-wal` next to
  *     an input means uncheckpointed rows are NOT compared; the run then fails
  *     closed (exit 4) and nothing is checkpointed. Compare quiescent copies.
- *   - Virtual tables (FTS5, rtree, ...) and their shadow tables, views and
- *     `sqlite_*` internals are excluded from row comparison and listed with
- *     the reason. Their definitions still count in the schema SQL hash.
+ *   - Virtual tables, their index shadow tables, views and `sqlite_stat*` are
+ *     excluded from row comparison and listed with a class and a reason (see
+ *     Coverage). Their definitions still count in the schema SQL hash.
  *   - Rows are compared over the columns BOTH sides have. Columns present on
  *     one side only are reported by name and do not make a row "changed".
  *   - A table with no usable key (no shared PRIMARY KEY and no `uid`) is
@@ -49,9 +53,16 @@
  *     name}`). The database itself is only asked for its `_sync_replica` ids,
  *     which identify replicas, not the project: two healthy copies of one
  *     project on two devices legitimately have different replica ids.
- *   - Directories are hashed once. After the run (and after the detail file is
- *     written) they are re-listed by path, kind, size and mtime, not re-hashed:
- *     a same-size edit that also restores the mtime would go unnoticed.
+ *   - Input directories and project.json files are fully re-hashed (sha256)
+ *     after the run and after the detail file is written; any created, deleted
+ *     or changed entry exits 3. With `--detail` that is three hashing passes.
+ *   - A hard-linked database cannot be detected by path: a WAL beside another
+ *     link name is invisible here. A link count above 1 is reported as a
+ *     coverage gap (blocking under --require-complete).
+ *   - The detail artifact records the input check made BEFORE it was written.
+ *     The final verdict is the stdout summary and the exit code.
+ *   - The FTS `content=` option is read from the CREATE VIRTUAL TABLE text with
+ *     a pattern, not a full SQL parser.
  *   - `--detail` must resolve (symlinked ancestors followed) outside both
  *     store copies: not an input file or sidecar path, not inside the directory
  *     holding either database, not inside an input directory. It is refused
@@ -64,12 +75,24 @@
  * "No differences found" is always a statement about the compared SCOPE, which
  * the `coverage` block spells out: tables compared, tables excluded (with a
  * class, a reason and a `rebuildable` flag), which directory inventories were
- * supplied and whether project identity came from project.json. Rebuildable
- * classes: views (no stored rows; the definition is in the schema SQL hash),
- * `sqlite_stat*` (ANALYZE output) and FTS3/4/5 virtual tables with their shadow
- * tables. FTS is ASSUMED to be an index derived from base tables; this tool
- * cannot prove that for a given schema. Every other exclusion is not assumed
- * rebuildable. `sqlite_sequence` is compared as an ordinary table.
+ * supplied and whether project identity came from project.json.
+ *
+ * Nothing excluded is rebuildable unless that is proven here:
+ *   - view: no stored rows. A differing definition is a schema difference
+ *     (schema SQL hash), so nothing is lost by not reading it.
+ *   - `sqlite_stat*`: planner statistics, rebuilt by ANALYZE.
+ *   - FTS3/4/5 with no `content=` option (content-bearing): its text lives in
+ *     `<name>_content`, which IS compared as an ordinary keyed table. The FTS
+ *     table and its index shadow tables are then derived from compared rows
+ *     (class `fts-content-compared`).
+ *   - FTS with `content=<table>` (external content): rebuildable only when
+ *     that table is an ordinary table compared on both sides
+ *     (class `fts-external-content`).
+ *   - Everything else — contentless FTS (`content=''`), an FTS whose content
+ *     table is not compared on both sides, rtree and any other virtual table,
+ *     and their shadow tables — is `fts-unproven` / `virtual-unproven`,
+ *     `rebuildable: false`, and a coverage gap.
+ * `sqlite_sequence` is compared as an ordinary table.
  *
  * A non-empty `-wal` or any `-journal` beside an input makes the comparison
  * INCOMPLETE (exit 4) whatever else was found. `--require-complete` also makes
@@ -112,7 +135,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 /** Report format version; bump on any change to the emitted shape. */
-export const FORMAT_VERSION = 2;
+export const FORMAT_VERSION = 3;
 
 /** Default cap on keys listed per class, per table, in the detail artifact. */
 export const DEFAULT_MAX_KEYS = 5000;
@@ -215,14 +238,38 @@ function fileState(path) {
   return { exists: true, size: st.size, mtimeMs: st.mtimeMs, sha256: hashFile(path) };
 }
 
-/** State of a database file and each of its sidecars. */
-function snapshotInput(dbPath) {
-  const sidecars = {};
-  for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = fileState(dbPath + suffix);
-  return { db: fileState(dbPath), sidecars };
+/**
+ * Resolve a database input: the canonical file, and the supplied path when it
+ * is a different name for it (a symlink to the file). Symlinked parent
+ * directories are resolved on both, so they never produce an alias.
+ */
+function resolveDbInput(path, label) {
+  let real;
+  try {
+    real = realpathSync.native(resolve(path));
+    if (!statSync(real).isFile()) throw new Error('not a regular file');
+  } catch (err) {
+    throw new UsageError(`input ${label} is not a file: ${path} (${err.message})`);
+  }
+  const supplied = join(canonicalPath(dirname(resolve(path))), basename(resolve(path)));
+  return { real, alias: supplied === real ? null : supplied, nlink: statSync(real).nlink };
 }
 
-/** Path, kind, size and mtime of everything under a directory (no hashing). */
+/** State of a database file, its sidecars, and any sidecars beside an alias path. */
+function snapshotInput(input) {
+  const beside = (dbPath) => {
+    const sidecars = {};
+    for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = fileState(dbPath + suffix);
+    return sidecars;
+  };
+  return {
+    db: fileState(input.real),
+    sidecars: beside(input.real),
+    aliasSidecars: input.alias ? beside(input.alias) : null,
+  };
+}
+
+/** Every entry under a directory: path, kind, size, mtime and sha256 (full hashing pass). */
 function listDirState(root) {
   if (!root) return null;
   if (!existsSync(root) || !statSync(root).isDirectory()) {
@@ -231,11 +278,19 @@ function listDirState(root) {
   const entries = [];
   const walk = (dir, rel) => {
     for (const name of readdirSync(dir).sort(cmp)) {
+      const full = join(dir, name);
       const relPath = rel ? `${rel}/${name}` : name;
-      const st = lstatSync(join(dir, name));
-      const kind = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : 'file';
-      entries.push([relPath, kind, kind === 'dir' ? 0 : st.size, st.mtimeMs]);
-      if (kind === 'dir') walk(join(dir, name), relPath);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        const target = readlinkSync(full);
+        const size = Buffer.byteLength(target);
+        entries.push([relPath, 'symlink', size, st.mtimeMs, sha256Hex(target)]);
+      } else if (st.isDirectory()) {
+        entries.push([relPath, 'dir', 0, st.mtimeMs, null]);
+        walk(full, relPath);
+      } else {
+        entries.push([relPath, 'file', st.size, st.mtimeMs, st.isFile() ? hashFile(full) : null]);
+      }
     }
   };
   walk(root, '');
@@ -246,8 +301,8 @@ const DIR_OPTIONS = ['blobs-a', 'blobs-b', 'attachments-a', 'attachments-b'];
 const PROJECT_JSON_OPTIONS = ['project-json-a', 'project-json-b'];
 
 /** State of every input: both databases with sidecars, project json files, directory listings. */
-function snapshotAll(opts) {
-  const snap = { a: snapshotInput(opts.a), b: snapshotInput(opts.b), other: {} };
+function snapshotAll(opts, inputs) {
+  const snap = { a: snapshotInput(inputs.a), b: snapshotInput(inputs.b), other: {} };
   for (const name of PROJECT_JSON_OPTIONS) {
     snap.other[name] = opts[name] ? fileState(opts[name]) : null;
   }
@@ -325,9 +380,16 @@ function assertDetailIsolated(opts) {
 /** The mtime-free view of a snapshot that goes into the comparison body. */
 function publicSnapshot(snap) {
   const strip = (s) => (s.exists ? { exists: true, size: s.size, sha256: s.sha256 } : s);
-  const sidecars = {};
-  for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = strip(snap.sidecars[suffix]);
-  return { db: strip(snap.db), sidecars };
+  const each = (set) => {
+    const sidecars = {};
+    for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = strip(set[suffix]);
+    return sidecars;
+  };
+  return {
+    db: strip(snap.db),
+    sidecars: each(snap.sidecars),
+    aliasSidecars: snap.aliasSidecars ? each(snap.aliasSidecars) : null,
+  };
 }
 
 /** Open a database strictly read-only and immutable. */
@@ -394,44 +456,101 @@ function listTables(db) {
   const shadowOwner = (name) =>
     virtualNames.find((v) => SHADOW_SUFFIXES.some((suffix) => name === v + suffix));
 
-  const isFts = (name) =>
-    /\bUSING\s+fts[345]\b/i.test(master.find((r) => r.name === name)?.sql ?? '');
+  const sqlOf = new Map(master.map((r) => [r.name, r.sql ?? '']));
+  const isOrdinaryTable = (name) =>
+    master.some((r) => r.type === 'table' && r.name === name && !isVirtual(r));
+
+  /** How a virtual table's rows can be accounted for; `dependsOn` must be compared on both sides. */
+  const classifyVirtual = (name) => {
+    const fts = /\bUSING\s+fts[345]\s*\(([\s\S]*)\)\s*;?\s*$/i.exec(sqlOf.get(name) ?? '');
+    if (!fts) {
+      return {
+        class: 'virtual-unproven',
+        dependsOn: null,
+        reason: 'virtual table; nothing proves its rows are derived from compared tables',
+      };
+    }
+    const option =
+      /(?:^|,)\s*content\s*=\s*(?:'([^']*)'|"([^"]*)"|\[([^\]]*)\]|`([^`]*)`|([^\s,)]*))/i.exec(
+        fts[1],
+      );
+    if (!option) {
+      const contentTable = `${name}_content`;
+      return isOrdinaryTable(contentTable)
+        ? {
+            class: 'fts-content-compared',
+            dependsOn: contentTable,
+            contentTable,
+            reason: `FTS index; its text is stored in ${contentTable}, which is compared as an ordinary table`,
+          }
+        : {
+            class: 'fts-unproven',
+            dependsOn: null,
+            reason: `FTS table with no content= option and no ${contentTable} table to compare`,
+          };
+    }
+    const target = option.slice(1).find((g) => g !== undefined) ?? '';
+    return target === ''
+      ? {
+          class: 'fts-unproven',
+          dependsOn: null,
+          reason: 'contentless FTS table (content=""); its source text is not in this file',
+        }
+      : {
+          class: 'fts-external-content',
+          dependsOn: target,
+          reason: `FTS index over external content table ${target}`,
+        };
+  };
 
   const tables = [];
   const excluded = [];
-  const exclude = (name, cls, rebuildable, reason) =>
-    excluded.push({ name, class: cls, rebuildable, reason });
+  const ftsContentCompared = [];
+  const exclude = (name, cls, dependsOn, reason) =>
+    excluded.push({ name, class: cls, rebuildable: dependsOn !== null, dependsOn, reason });
   for (const row of master) {
     if (row.type === 'view') {
-      exclude(row.name, 'view', true, 'view: no stored rows; definition is in the schema SQL hash');
+      // A view stores no rows; a differing definition is a schema SQL difference.
+      excluded.push({
+        name: row.name,
+        class: 'view',
+        rebuildable: true,
+        dependsOn: null,
+        reason: 'view: no stored rows; its definition is compared through the schema SQL hash',
+      });
       continue;
     }
     if (row.type !== 'table') continue;
     if (row.name === 'sqlite_sequence') {
       tables.push(row.name);
     } else if (/^sqlite_stat\d+$/.test(row.name)) {
-      exclude(row.name, 'sqlite-stat', true, 'sqlite planner statistics (rebuilt by ANALYZE)');
+      excluded.push({
+        name: row.name,
+        class: 'sqlite-stat',
+        rebuildable: true,
+        dependsOn: null,
+        reason: 'sqlite planner statistics (rebuilt by ANALYZE)',
+      });
     } else if (row.name.startsWith('sqlite_')) {
-      exclude(row.name, 'sqlite-internal', false, 'sqlite internal table');
+      exclude(row.name, 'sqlite-internal', null, 'sqlite internal table');
     } else if (isVirtual(row)) {
-      const fts = isFts(row.name);
-      exclude(
-        row.name,
-        fts ? 'fts' : 'virtual',
-        fts,
-        fts
-          ? 'FTS virtual table (rows live in shadow tables; assumed derived from base tables)'
-          : 'virtual table (rows live in shadow tables or outside the file)',
-      );
+      const v = classifyVirtual(row.name);
+      exclude(row.name, v.class, v.dependsOn, v.reason);
     } else if (listed.get(row.name) === 'shadow' || shadowOwner(row.name)) {
       const owner = shadowOwner(row.name);
-      const fts = owner !== undefined && isFts(owner);
-      exclude(
-        row.name,
-        fts ? 'fts-shadow' : 'virtual-shadow',
-        fts,
-        owner ? `shadow table of virtual table ${owner}` : 'shadow table of a virtual table',
-      );
+      const v = owner ? classifyVirtual(owner) : null;
+      if (v?.contentTable === row.name) {
+        // The text of a content-bearing FTS table: real, unique rows. Compared.
+        tables.push(row.name);
+        ftsContentCompared.push(row.name);
+      } else {
+        exclude(
+          row.name,
+          v ? `${v.class}-shadow` : 'virtual-unproven-shadow',
+          v ? v.dependsOn : null,
+          owner ? `shadow table of virtual table ${owner}` : 'shadow table of a virtual table',
+        );
+      }
     } else {
       tables.push(row.name);
     }
@@ -442,7 +561,7 @@ function listTables(db) {
     schemaHash.update(JSON.stringify([row.type, row.name, row.tbl, row.sql]));
     schemaHash.update('\n');
   }
-  return { tables, excluded, schemaSqlSha256: schemaHash.digest('hex') };
+  return { tables, excluded, ftsContentCompared, schemaSqlSha256: schemaHash.digest('hex') };
 }
 
 /** Columns of a table (virtual-table hidden columns skipped) and its declared key. */
@@ -734,42 +853,22 @@ function readProjectJson(path) {
   };
 }
 
-/** Recursive inventory of a directory: relative path → kind, size, sha256. */
-function inventoryDir(root) {
-  if (!existsSync(root) || !statSync(root).isDirectory()) {
-    throw new UsageError(`not a directory: ${root}`);
-  }
+/** Files and symlinks of a hashed directory listing: relative path → kind, size, sha256. */
+function inventoryOf(listing) {
   const files = new Map();
-  const walk = (dir, rel) => {
-    for (const name of readdirSync(dir).sort(cmp)) {
-      const full = join(dir, name);
-      const relPath = rel ? `${rel}/${name}` : name;
-      const st = lstatSync(full);
-      if (st.isSymbolicLink()) {
-        const target = readlinkSync(full);
-        files.set(relPath, {
-          kind: 'symlink',
-          size: Buffer.byteLength(target),
-          sha256: sha256Hex(target),
-        });
-      } else if (st.isDirectory()) {
-        walk(full, relPath);
-      } else if (st.isFile()) {
-        files.set(relPath, { kind: 'file', size: st.size, sha256: hashFile(full) });
-      }
-    }
-  };
-  walk(root, '');
+  for (const [relPath, kind, size, , sha256] of listing) {
+    if (kind !== 'dir') files.set(relPath, { kind, size, sha256 });
+  }
   return files;
 }
 
-/** Compare two directory inventories. */
-function compareDirs(rootA, rootB, maxKeys) {
-  if (!rootA && !rootB) return null;
-  if (!rootA || !rootB)
+/** Compare two hashed directory listings (null = that side was not supplied). */
+function compareDirs(listingA, listingB, maxKeys) {
+  if (!listingA && !listingB) return null;
+  if (!listingA || !listingB)
     throw new UsageError('a directory was given for one side only; give both or neither');
-  const a = inventoryDir(rootA);
-  const b = inventoryDir(rootB);
+  const a = inventoryOf(listingA);
+  const b = inventoryOf(listingB);
   const onlyA = [];
   const onlyB = [];
   const changed = [];
@@ -860,29 +959,47 @@ function parseCli(argv) {
     }
     maxKeys = Number(opts['max-keys']);
   }
-  if (opts.detail) assertDetailIsolated(opts);
   return { ...opts, maxKeys };
 }
 
 /** Run the comparison. Returns the summary, the detail body and the exit code. */
 export function compareStores(opts) {
-  const before = snapshotAll(opts);
-  const warnings = [];
+  // Single choke point for the CLI and for API callers: inputs are resolved and
+  // the output path is proven to lie outside them before anything is read.
+  const inputs = { a: resolveDbInput(opts.a, 'A'), b: resolveDbInput(opts.b, 'B') };
+  if (opts.detail) assertDetailIsolated(opts);
+  const before = snapshotAll(opts, inputs);
+  // `blockers` (WAL/journal) always make the comparison incomplete; `notes`
+  // are coverage gaps that block only under --require-complete.
+  const blockers = [];
+  const notes = [];
   for (const side of ['a', 'b']) {
     const label = side.toUpperCase();
-    const wal = before[side].sidecars['-wal'];
-    if (wal.exists && wal.size > 0) {
-      warnings.push(
-        `${label}: a ${wal.size}-byte -wal sidecar exists; the immutable open ignores it, so uncheckpointed rows are NOT compared (not checkpointed here)`,
-      );
+    for (const [where, sidecars] of [
+      ['', before[side].sidecars],
+      [' beside the supplied alias path', before[side].aliasSidecars],
+    ]) {
+      if (!sidecars) continue;
+      const wal = sidecars['-wal'];
+      if (wal.exists && wal.size > 0) {
+        blockers.push(
+          `${label}: a ${wal.size}-byte -wal sidecar exists${where}; the immutable open ignores it, so uncheckpointed rows are NOT compared (not checkpointed here)`,
+        );
+      }
+      const journal = sidecars['-journal'];
+      if (journal.exists) {
+        blockers.push(
+          `${label}: a -journal sidecar exists${where} (${journal.size} bytes); the copy may hold an unfinished transaction, which the immutable open does not roll back`,
+        );
+      }
     }
-    const journal = before[side].sidecars['-journal'];
-    if (journal.exists) {
-      warnings.push(
-        `${label}: a -journal sidecar exists (${journal.size} bytes); the copy may hold an unfinished transaction, which the immutable open does not roll back`,
+    if (inputs[side].nlink > 1) {
+      notes.push(
+        `${label}: the database file has ${inputs[side].nlink} hard links; a -wal or -journal beside another link name cannot be detected by path`,
       );
     }
   }
+  const warnings = [...blockers, ...notes];
 
   const projectJson = {
     a: readProjectJson(opts['project-json-a']),
@@ -905,10 +1022,10 @@ export function compareStores(opts) {
   let schema;
   let replicas;
   let sqliteVersion;
-  const dbA = openReadOnly(opts.a);
+  const dbA = openReadOnly(inputs.a.real);
   let dbB;
   try {
-    dbB = openReadOnly(opts.b);
+    dbB = openReadOnly(inputs.b.real);
     sqliteVersion = dbA.prepare('SELECT sqlite_version() AS v').get().v;
     const listA = listTables(dbA);
     const listB = listTables(dbB);
@@ -919,6 +1036,9 @@ export function compareStores(opts) {
       b: { ...readSchemaState(dbB, listB.tables), schemaSqlSha256: listB.schemaSqlSha256 },
       excludedA: listA.excluded,
       excludedB: listB.excluded,
+      ftsContentCompared: [
+        ...new Set([...listA.ftsContentCompared, ...listB.ftsContentCompared]),
+      ].sort(cmp),
     };
     replicas = { a: readReplicaIds(dbA, listA.tables), b: readReplicaIds(dbB, listB.tables) };
     for (const table of [...new Set([...listA.tables, ...listB.tables])].sort(cmp)) {
@@ -939,7 +1059,11 @@ export function compareStores(opts) {
   const directories = {};
   const directoryDetail = {};
   for (const kind of ['blobs', 'attachments']) {
-    const result = compareDirs(opts[`${kind}-a`], opts[`${kind}-b`], opts.maxKeys);
+    const result = compareDirs(
+      before.other[`${kind}-a`],
+      before.other[`${kind}-b`],
+      opts.maxKeys,
+    );
     directories[kind] = result ? result.summary : null;
     if (result) directoryDetail[kind] = result.detail;
   }
@@ -970,12 +1094,24 @@ export function compareStores(opts) {
     ['b', schema.excludedB],
   ]) {
     for (const e of list) {
+      // An exclusion that leans on another table is rebuildable only when that
+      // table was actually compared on both sides.
+      const proven = e.dependsOn === null || tables[e.dependsOn]?.presence === 'both';
+      const entry = proven
+        ? e
+        : {
+            ...e,
+            class: e.class.replace(/^fts-[a-z-]*?(-shadow)?$/, 'fts-unproven$1'),
+            rebuildable: false,
+            reason: `${e.reason}; ${e.dependsOn} is not compared on both sides`,
+          };
       const seen = excludedByName.get(e.name);
-      if (seen) {
-        seen.sides = 'both';
-        seen.rebuildable = seen.rebuildable && e.rebuildable;
+      if (!seen) {
+        excludedByName.set(e.name, { ...entry, sides: side });
+      } else if (seen.rebuildable && !entry.rebuildable) {
+        excludedByName.set(e.name, { ...entry, sides: 'both' });
       } else {
-        excludedByName.set(e.name, { ...e, sides: side });
+        seen.sides = 'both';
       }
     }
   }
@@ -1007,8 +1143,7 @@ export function compareStores(opts) {
     );
   }
   const requireComplete = Boolean(opts['require-complete']);
-  // `warnings` holds exactly the WAL/journal findings, which always block.
-  const blocking = requireComplete ? gaps : [...warnings];
+  const blocking = requireComplete ? gaps : [...blockers];
   const coverage = {
     complete: gaps.length === 0,
     gaps,
@@ -1018,6 +1153,9 @@ export function compareStores(opts) {
     tablesOneSided: entries.length - both.length,
     excluded,
     excludedNotRebuildable: notRebuildable.length,
+    ftsContentCompared: schema.ftsContentCompared,
+    inputVerification:
+      'sha256 of every database, sidecar, project.json and directory entry, before and after',
     directories: coverageDirs,
     projectIdentitySource,
   };
@@ -1032,6 +1170,8 @@ export function compareStores(opts) {
     paths: {
       a: resolve(opts.a),
       b: resolve(opts.b),
+      aReal: inputs.a.real,
+      bReal: inputs.b.real,
       blobsA: opts['blobs-a'] ? resolve(opts['blobs-a']) : null,
       blobsB: opts['blobs-b'] ? resolve(opts['blobs-b']) : null,
       attachmentsA: opts['attachments-a'] ? resolve(opts['attachments-a']) : null,
@@ -1061,6 +1201,7 @@ export function compareStores(opts) {
         : {
             entriesBefore: before.other[name].length,
             entriesAfter: after.other[name].length,
+            verification: 'sha256+size+mtime',
             unchanged: unchangedOther(name),
           };
     const comparison = {
@@ -1079,11 +1220,15 @@ export function compareStores(opts) {
           before: publicSnapshot(before.a),
           after: publicSnapshot(after.a),
           unchanged: unchanged.a,
+          aliased: inputs.a.alias !== null,
+          hardLinks: inputs.a.nlink,
         },
         b: {
           before: publicSnapshot(before.b),
           after: publicSnapshot(after.b),
           unchanged: unchanged.b,
+          aliased: inputs.b.alias !== null,
+          hardLinks: inputs.b.nlink,
         },
         projectJson: {
           a: unchangedOther('project-json-a'),
@@ -1135,12 +1280,17 @@ export function compareStores(opts) {
   // tool itself caused to an input is caught below. Its body therefore carries
   // the pre-write verification; the stdout summary carries the final one.
   if (opts.detail) {
-    const pre = assemble(snapshotAll(opts));
+    const { inputsUnchanged: inputsUnchangedPreWrite, ...preComparison } = assemble(
+      snapshotAll(opts, inputs),
+    ).comparison;
     const detail = {
       tool: 'store-compare',
       formatVersion: FORMAT_VERSION,
-      inputVerification: 'pre-write (the stdout summary carries the final, post-write check)',
-      comparison: pre.comparison,
+      inputCheck: 'pre-write',
+      inputCheckNote:
+        'Inputs were last verified BEFORE this file was written. This file does not attest final input integrity: the final verdict, including the post-write input check, is the stdout summary and the process exit code.',
+      inputsUnchangedPreWrite,
+      comparison: preComparison,
       tableDetail,
       directoryDetail,
       ...(opts['no-run-metadata'] ? {} : { runMetadata }),
@@ -1150,7 +1300,7 @@ export function compareStores(opts) {
   // Programmatic test seam only (not reachable from the CLI): lets a test
   // disturb an input between the comparison and the closing snapshot.
   if (typeof opts.beforeFinalSnapshot === 'function') opts.beforeFinalSnapshot();
-  const { comparison, exitCode } = assemble(snapshotAll(opts));
+  const { comparison, exitCode } = assemble(snapshotAll(opts, inputs));
   return { comparison, tableDetail, directoryDetail, runMetadata, exitCode };
 }
 
@@ -1186,7 +1336,7 @@ function renderText(comparison, exitCode) {
       .filter(([, s]) => s.exists)
       .map(([suffix, s]) => `${suffix}=${s.size}B`);
     lines.push(
-      `  ${side.toUpperCase()} sha256 ${input.before.db.sha256} size ${input.before.db.size} sidecars ${sidecars.join(',') || 'none'} unchanged ${input.unchanged}`,
+      `  ${side.toUpperCase()} sha256 ${input.before.db.sha256} size ${input.before.db.size} sidecars ${sidecars.join(',') || 'none'} unchanged ${input.unchanged}${input.aliased ? ' (supplied path is an alias of the real file; both checked for sidecars)' : ''}`,
     );
   }
   lines.push('', 'identity');
@@ -1278,7 +1428,13 @@ function renderText(comparison, exitCode) {
         : `  ${kind}: not compared`,
     );
   }
+  lines.push('', verdictLine(c, exitCode));
   return `${lines.join('\n')}\n`;
+}
+
+/** The final verdict, printed last: result, exit code and the final input check. */
+function verdictLine(comparison, exitCode) {
+  return `final verdict: ${comparison.result} (exit ${exitCode}); inputs unchanged after the run: ${comparison.inputsUnchanged}; coverage ${comparison.coverage.complete ? 'complete' : 'partial'}`;
 }
 
 /** Write the private detail artifact: exclusive create, mode 0600. */
@@ -1335,6 +1491,7 @@ export function main(argv) {
       `store-compare: INCOMPLETE COMPARISON (exit 4): ${result.comparison.coverage.blocking.join(' | ')}\n`,
     );
   }
+  process.stderr.write(`store-compare: ${verdictLine(result.comparison, result.exitCode)}\n`);
   return result.exitCode;
 }
 
