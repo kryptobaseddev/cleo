@@ -14,7 +14,7 @@ and retrieve them via BRAIN FTS5 — without filesystem grep.
 cleo memory decision-store \
   --decision "Route docs CLI through single dispatch surface" \
   --rationale "Unified surface reduces agent cognitive overhead and ensures consistent output formats" \
-  --linked-task T11059
+  --linked-task <taskId>
 ```
 
 Output: `{ "id": "D001", "decision": "...", ... }`
@@ -25,7 +25,7 @@ context, quality score, and auto-populated graph node.
 ### Step 2: Link the decision to the task
 
 ```bash
-cleo memory link T11059 D001
+cleo memory link <taskId> D001
 ```
 
 Output: `{ "linked": true, "taskId": "T11059", "entryId": "D001" }`

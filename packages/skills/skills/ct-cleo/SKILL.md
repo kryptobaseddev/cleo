@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.78.0
+  version: 2.79.0
   tier: core
   install: harness
   covers:
@@ -445,7 +445,7 @@ cite decisions by durable BRAIN decision IDs.
 
 | Need | Command |
 |------|---------|
-| Store a decision | `cleo memory decision-store --decision "..." --rationale "..."` |
+| Store a decision | `cleo memory decision-store --decision "..." --rationale "..."` (`--linked-task <id>`: an unknown task is refused, exit 4, and nothing is stored) |
 | Search decisions | `cleo memory decision-find --query <term>` |
 | Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
 | Fetch full record | `cleo memory fetch <decisionId>` |

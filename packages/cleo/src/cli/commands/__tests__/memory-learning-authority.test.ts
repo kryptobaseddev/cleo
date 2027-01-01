@@ -30,6 +30,7 @@ import { closeAllDatabases } from '@cleocode/core/store/sqlite';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetCliDispatcher } from '../../../dispatch/adapters/cli.js';
+import { MemoryHandler } from '../../../dispatch/domains/memory.js';
 import * as exits from '../../lib/settle-then-exit.js';
 import { memoryCommand } from '../memory.js';
 
@@ -575,6 +576,39 @@ describe('origin of a CLI memory write (T16078)', () => {
       const envelope = await run(storeArgs('A named origin must exist', '--linked-task', task));
       expect(envelope).toMatchObject({ success: false, error: { codeName } });
       expect(db.prepare('SELECT id FROM main.brain_learnings').all()).toEqual([]);
+    });
+  });
+
+  it('refuses a decision for an unknown task by CLI and gateway, and stores nothing (T16190)', async () => {
+    const exit = vi
+      .spyOn(exits, 'settleThenExit')
+      .mockRejectedValue(new Error('exit after refusal'));
+    const decision = 'Keep one store';
+    const rationale = 'One file to back up';
+    const named = ['--decision', decision, '--rationale', rationale, '--linked-task', 'T999'];
+    await scoped(async () => {
+      expect(await run(['decision-store', ...named])).toMatchObject({
+        success: false,
+        error: {
+          codeName: 'E_NOT_FOUND',
+          message: expect.stringContaining('T999'),
+          fix: expect.stringContaining('store the entry without it'),
+        },
+      });
+      expect(exit).toHaveBeenCalledWith(4);
+      for (const [taskId, code] of [
+        ['T999', 'E_NOT_FOUND'],
+        ['t1', 'E_VALIDATION'],
+        ['', 'E_VALIDATION'],
+        [123, 'E_INVALID_INPUT'],
+        [null, 'E_INVALID_INPUT'],
+        [['T1'], 'E_INVALID_INPUT'],
+      ]) {
+        expect(
+          await new MemoryHandler().mutate('decision.store', { decision, rationale, taskId }),
+        ).toMatchObject({ success: false, error: { code } });
+      }
+      expect(db.prepare('SELECT id FROM main.brain_decisions').all()).toEqual([]);
     });
   });
 
