@@ -439,134 +439,137 @@ describe('prepareNexusDeviceSplit: quarantine and the CAS precondition', () => {
     }
   });
 
-  const refusals: ReadonlyArray<
-    readonly [string, Partial<NexusDeviceSplitPrepareInput>, string]
-  > = [
+  const refusals: ReadonlyArray<readonly [string, Partial<NexusDeviceSplitPrepareInput>, string]> =
     [
-      'another old device id',
-      { expected: { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED } },
-      'cas-mismatch',
-    ],
-    [
-      'another old credential id',
-      { expected: { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A } },
-      'cas-mismatch',
-    ],
-    ['an observed local id that differs', { observedLocalDeviceId: NEW_ID }, 'cas-mismatch'],
-    ['no entry for the account', { devices: devicesWith(null) }, 'account-missing'],
-    ['no entry for the origin', { origin: 'https://nowhere.test' }, 'account-missing'],
-    [
-      'an entry with no current credential',
-      { devices: devicesWith(copiedEntry({ current: null })) },
-      'cas-mismatch',
-    ],
-    [
-      'a pending rotation',
-      {
-        devices: devicesWith(
-          copiedEntry({
-            pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(0) },
-          }),
-        ),
-      },
-      'pending-operation',
-    ],
-    [
-      'a pending sign-out',
-      {
-        devices: devicesWith(
-          copiedEntry({
-            pendingSignOut: {
-              credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-              requestedAt: at(0),
-            },
-          }),
-        ),
-      },
-      'pending-operation',
-    ],
-    [
-      'a pending revoke',
-      {
-        devices: devicesWith(
-          copiedEntry({
-            pendingRevoke: {
-              credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-              requestedAt: at(0),
-            },
-          }),
-        ),
-      },
-      'pending-operation',
-    ],
-    [
-      'a retired device',
-      {
-        devices: devicesWith(
-          copiedEntry({
-            retired: [
-              {
-                deviceId: '0198a1b2-0000-7000-8000-0000000000d9',
-                kind: 'sign-out',
-                credentials: [{ credentialId: null, token: NEW_TOKEN_B }],
+      [
+        'another old device id',
+        { expected: { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED } },
+        'cas-mismatch',
+      ],
+      [
+        'another old credential id',
+        { expected: { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A } },
+        'cas-mismatch',
+      ],
+      ['an observed local id that differs', { observedLocalDeviceId: NEW_ID }, 'cas-mismatch'],
+      ['no entry for the account', { devices: devicesWith(null) }, 'account-missing'],
+      ['no entry for the origin', { origin: 'https://nowhere.test' }, 'account-missing'],
+      [
+        'an entry with no current credential',
+        { devices: devicesWith(copiedEntry({ current: null })) },
+        'cas-mismatch',
+      ],
+      [
+        'a pending rotation',
+        {
+          devices: devicesWith(
+            copiedEntry({
+              pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(0) },
+            }),
+          ),
+        },
+        'pending-operation',
+      ],
+      [
+        'a pending sign-out',
+        {
+          devices: devicesWith(
+            copiedEntry({
+              pendingSignOut: {
+                credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
                 requestedAt: at(0),
               },
-            ],
-          }),
-        ),
-      },
-      'pending-operation',
-    ],
-    [
-      'a race candidate',
-      {
-        devices: devicesWith(copiedEntry({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) })),
-      },
-      'pending-operation',
-    ],
-    [
-      'an enrol intent',
-      {
-        devices: devicesWith(
-          copiedEntry({
-            enrolIntent: {
-              deviceId: OLD_ID,
-              kind: 'login',
-              owner: 'd'.repeat(32),
-              startedAt: at(0),
-            },
-          }),
-        ),
-      },
-      'pending-operation',
-    ],
-    ['a live copied credential', { oldCredential: { status: 'live' } }, 'old-credential-not-displaced'],
-    [
-      'an unknown copied credential (timeout)',
-      { oldCredential: { status: 'unknown' } },
-      'old-credential-not-displaced',
-    ],
-    [
-      'a credential ended by a sign-out',
-      { oldCredential: { status: 'revoked', revokedReason: 'signed-out' } },
-      'old-credential-not-displaced',
-    ],
-    [
-      'a credential ended by a revoke',
-      { oldCredential: { status: 'revoked', revokedReason: 'revoked' } },
-      'old-credential-not-displaced',
-    ],
-    ['a new id equal to the old one', { newDeviceId: OLD_ID }, 'new-identity-not-fresh'],
-    ['new keys equal to the copied keys', { newKeys: OLD_KEYS }, 'new-identity-not-fresh'],
-    [
-      'one copied key reused',
-      { newKeys: { encryption: NEW_KEYS.encryption, signing: OLD_KEYS.signing } },
-      'new-identity-not-fresh',
-    ],
-    ['a malformed attempt id', { attemptId: 'x' }, 'invalid-input'],
-    ['a malformed new device id', { newDeviceId: 'not-a-uuid' }, 'invalid-input'],
-    ['a malformed time', { at: 'yesterday' }, 'invalid-input'],
-  ];
+            }),
+          ),
+        },
+        'pending-operation',
+      ],
+      [
+        'a pending revoke',
+        {
+          devices: devicesWith(
+            copiedEntry({
+              pendingRevoke: {
+                credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
+                requestedAt: at(0),
+              },
+            }),
+          ),
+        },
+        'pending-operation',
+      ],
+      [
+        'a retired device',
+        {
+          devices: devicesWith(
+            copiedEntry({
+              retired: [
+                {
+                  deviceId: '0198a1b2-0000-7000-8000-0000000000d9',
+                  kind: 'sign-out',
+                  credentials: [{ credentialId: null, token: NEW_TOKEN_B }],
+                  requestedAt: at(0),
+                },
+              ],
+            }),
+          ),
+        },
+        'pending-operation',
+      ],
+      [
+        'a race candidate',
+        {
+          devices: devicesWith(copiedEntry({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) })),
+        },
+        'pending-operation',
+      ],
+      [
+        'an enrol intent',
+        {
+          devices: devicesWith(
+            copiedEntry({
+              enrolIntent: {
+                deviceId: OLD_ID,
+                kind: 'login',
+                owner: 'd'.repeat(32),
+                startedAt: at(0),
+              },
+            }),
+          ),
+        },
+        'pending-operation',
+      ],
+      [
+        'a live copied credential',
+        { oldCredential: { status: 'live' } },
+        'old-credential-not-displaced',
+      ],
+      [
+        'an unknown copied credential (timeout)',
+        { oldCredential: { status: 'unknown' } },
+        'old-credential-not-displaced',
+      ],
+      [
+        'a credential ended by a sign-out',
+        { oldCredential: { status: 'revoked', revokedReason: 'signed-out' } },
+        'old-credential-not-displaced',
+      ],
+      [
+        'a credential ended by a revoke',
+        { oldCredential: { status: 'revoked', revokedReason: 'revoked' } },
+        'old-credential-not-displaced',
+      ],
+      ['a new id equal to the old one', { newDeviceId: OLD_ID }, 'new-identity-not-fresh'],
+      ['new keys equal to the copied keys', { newKeys: OLD_KEYS }, 'new-identity-not-fresh'],
+      [
+        'one copied key reused',
+        { newKeys: { encryption: NEW_KEYS.encryption, signing: OLD_KEYS.signing } },
+        'new-identity-not-fresh',
+      ],
+      ['a malformed attempt id', { attemptId: 'x' }, 'invalid-input'],
+      ['a malformed new device id', { newDeviceId: 'not-a-uuid' }, 'invalid-input'],
+      ['a malformed time', { at: 'yesterday' }, 'invalid-input'],
+    ];
 
   it.each(refusals)('refuses %s with no record and no change', (_name, extra, code) => {
     const input = prepareInput(extra);
@@ -666,9 +669,7 @@ describe('E1 for the new id: unknown outcomes, retries and refusals', () => {
     expect(classifyNexusDeviceSplitEnrolFailure(503, 'whatever')).toBe('unknown');
     expect(classifyNexusDeviceSplitEnrolFailure(429, null)).toBe('unknown');
     expect(classifyNexusDeviceSplitEnrolFailure(408, null)).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(403, 'session-not-fresh')).toBe(
-      'session-rejected',
-    );
+    expect(classifyNexusDeviceSplitEnrolFailure(403, 'session-not-fresh')).toBe('session-rejected');
     expect(classifyNexusDeviceSplitEnrolFailure(403, 'device-flow-session-required')).toBe(
       'session-rejected',
     );
@@ -795,10 +796,7 @@ describe('verify, install and purge', () => {
       [null, 'account-missing'],
       [copiedEntry({ deviceId: NEW_ID }), 'cas-mismatch'],
       [copiedEntry({ current: null }), 'cas-mismatch'],
-      [
-        copiedEntry({ current: { ...credential(NEW_CRED_B, NEW_TOKEN_B) } }),
-        'cas-mismatch',
-      ],
+      [copiedEntry({ current: { ...credential(NEW_CRED_B, NEW_TOKEN_B) } }), 'cas-mismatch'],
       [
         copiedEntry({
           pendingSignOut: {
