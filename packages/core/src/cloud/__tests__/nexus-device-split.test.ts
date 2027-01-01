@@ -10,7 +10,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -631,38 +631,59 @@ function theWalk(): ReturnType<typeof explore> {
 
 describe('the module is inert', () => {
   const here = dirname(fileURLToPath(import.meta.url));
-  const source = readFileSync(join(here, '..', 'nexus-device-split.ts'), 'utf-8');
+  const cloud = join(here, '..');
+  /** The model and every file it is split into. */
+  const files = readdirSync(cloud).filter((name) =>
+    /^nexus-device-split(-[a-z]+)?\.ts$/.test(name),
+  );
   const contracts = readFileSync(
     join(here, '..', '..', '..', '..', 'contracts', 'src', 'nexus-device-split.ts'),
     'utf-8',
   );
 
-  it('imports only node:crypto and the contracts const data at run time, and types from the device store', () => {
-    const specifiers = [...source.matchAll(/^import (type )?[^;]*? from '([^']+)';/gms)].map(
-      (m) => `${m[1] ? 'type ' : ''}${m[2]}`,
-    );
-    expect(specifiers.sort()).toEqual([
+  it('every file of the model imports only a hash, the contracts const data, device-store TYPES and its own siblings', () => {
+    expect(files).toContain('nexus-device-split.ts');
+    const seen = new Set<string>();
+    for (const file of files) {
+      const source = readFileSync(join(cloud, file), 'utf-8');
+      const statements = [
+        ...source.matchAll(/^(?:import|export) (type )?[^;]*? from '([^']+)';/gms),
+        ...source.matchAll(/^import ()'([^']+)';/gm),
+      ];
+      for (const [, typeOnly, specifier] of statements) {
+        const sibling = /^\.\/nexus-device-split(-[a-z]+)?\.js$/.test(specifier ?? '');
+        const allowed =
+          sibling ||
+          specifier === 'node:crypto' ||
+          specifier === '@cleocode/contracts/nexus-device-split.js' ||
+          // The device store is reached for its types only: it is never loaded.
+          (specifier === './nexus-device.js' && Boolean(typeOnly));
+        expect(allowed, `${file} imports ${specifier}`).toBe(true);
+        if (!sibling) seen.add(specifier ?? '');
+      }
+      expect(source, file).not.toMatch(/\bimport\s*\(/);
+      expect(source, file).not.toMatch(/\brequire\s*\(/);
+      for (const banned of [
+        'node:fs',
+        'node:net',
+        'node:http',
+        'node:https',
+        'node:child_process',
+        'nexus-enrol',
+        'nexus-logout',
+        'fetch(',
+        'process.env',
+        'Date.now',
+        'new Date()',
+      ]) {
+        expect(source, `${file}: ${banned}`).not.toContain(banned);
+      }
+    }
+    expect([...seen].sort()).toEqual([
+      './nexus-device.js',
       '@cleocode/contracts/nexus-device-split.js',
       'node:crypto',
-      'type ./nexus-device.js',
     ]);
-    expect(source).not.toMatch(/\bimport\s*\(/);
-    expect(source).not.toMatch(/\brequire\s*\(/);
-    for (const banned of [
-      'node:fs',
-      'node:net',
-      'node:http',
-      'node:https',
-      'node:child_process',
-      'nexus-enrol',
-      'nexus-logout',
-      'fetch(',
-      'process.env',
-      'Date.now',
-      'new Date()',
-    ]) {
-      expect(source, banned).not.toContain(banned);
-    }
   });
 
   it('the contracts file is types and const data only: it imports nothing', () => {
