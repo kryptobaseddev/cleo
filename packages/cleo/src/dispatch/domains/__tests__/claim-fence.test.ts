@@ -190,11 +190,54 @@ describe('claim fence on a session command (T16850)', () => {
     expect(await status()).toBe('active');
   });
 
-  it('completes the task of the holder', async () => {
+  it.each([
+    ['complete', {}],
+    ['update', { status: 'blocked' }],
+  ])('refuses %s of a task without a live claim when somebody claims it after the fence', async (operation, params) => {
     as(A);
-    expect((await run('claim', {})).success).toBe(true);
-    const done = await run('complete', {});
-    expect([done.error?.message, done.success]).toEqual([undefined, true]);
+    between.run = async () => {
+      between.run = async () => {};
+      const mode = 'acquire' as const;
+      await env.accessor.claimTask('T002', { sessionId: B, agentId: 'agent-bbbbbb', mode });
+    };
+    expect((await run(operation, params)).error?.code).toBe('E_TASK_CLAIMED');
+    expect(await status()).toBe('active');
+
+    // The same with a claim that ran out.
+    await expire();
+    between.run = async () => {
+      between.run = async () => {};
+      const mode = 'take-over' as const;
+      await env.accessor.claimTask('T002', { sessionId: LEAD, agentId: 'agent-cccccc', mode });
+    };
+    expect((await run(operation, params)).error?.code).toBe('E_TASK_CLAIMED');
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(LEAD);
+  });
+
+  it.each([
+    ['never claimed', async () => {}],
+    ['held by the caller', async () => void (await run('claim', {}))],
+    [
+      'claimed by the caller for a helper',
+      async () => void (await run('claim', { agentId: 'helper' })),
+    ],
+    [
+      'left with an expired claim of another session',
+      async () => {
+        as(B);
+        await run('claim', {});
+        await expire();
+        as(A);
+      },
+    ],
+  ])('completes a task that is %s, and a retry is a no-op', async (_, prepare) => {
+    as(A);
+    await prepare();
+    for (const attempt of [1, 2]) {
+      const done = await run('complete', {});
+      expect([attempt, done.error?.message, done.success]).toEqual([attempt, undefined, true]);
+      expect(await status()).toBe('done');
+    }
   });
 
   it('lets a main agent finish what its sub-agent holds, but not its own earlier session', async () => {

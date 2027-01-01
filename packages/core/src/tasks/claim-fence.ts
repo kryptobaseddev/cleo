@@ -106,8 +106,9 @@ async function nextStep(
  * @param projectRoot - Project of the task.
  * @param operation - Operation of the tasks domain.
  * @param params - Its parameters.
- * @returns The `E_TASK_CLAIMED` refusal, or what to add to the parameters: for the holder the epoch
- *   of its claim, which the write compares, so a take-over in between still refuses it.
+ * @returns The `E_TASK_CLAIMED` refusal, or what to add to the parameters: for the holder, and for a
+ *   task nobody works on, the epoch read here. The write compares it, so a claim in between still
+ *   refuses the command.
  * @example
  * ```ts
  * const fence = await checkClaimFence(root, 'complete', { taskId: 'T1' });
@@ -130,14 +131,17 @@ export async function checkClaimFence(
     let caller: Caller | undefined;
     const held: { taskId: string; claim: TaskClaim }[] = [];
     for (const taskId of await fencedTasks(accessor, operation, params)) {
-      const claim = (await accessor.loadSingleTask(taskId))?.claim;
-      if (!claim) continue;
-      const live = isLiveClaim(claim, now);
-      if (!live && !comparesEpoch(operation)) continue;
-      caller ??= await callerOf(projectRoot);
-      if (claimAllows(claim, 'renew', caller.sessionId, now, [], caller.agentId)) {
-        if (comparesEpoch(operation)) return engineSuccess({ expectedEpoch: claim.epoch ?? 0 });
-      } else if (live && !(await isAboveHolder(projectRoot, caller, claim))) {
+      const task = await accessor.loadSingleTask(taskId);
+      if (!task) continue;
+      const { claim } = task;
+      const live = claim !== undefined && isLiveClaim(claim, now);
+      if (live) caller ??= await callerOf(projectRoot);
+      // The rule of a release, and of the write of a completion: the session decides, also when it
+      // claimed under another agent's name.
+      if (!live || !caller || claimAllows(claim, 'release', caller.sessionId, now)) {
+        if (comparesEpoch(operation))
+          return engineSuccess({ expectedEpoch: claim?.epoch ?? task.claimEpoch ?? 0 });
+      } else if (!(await isAboveHolder(projectRoot, caller, claim))) {
         held.push({ taskId, claim });
       }
     }

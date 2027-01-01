@@ -18,6 +18,7 @@ import type {
   TaskRecord,
   TaskRef,
   TaskVerification,
+  TaskWriteGuard,
   VerificationGate,
   WorktreeIntegrationOutcome,
 } from '@cleocode/contracts';
@@ -48,6 +49,7 @@ import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.j
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
+import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,
@@ -515,6 +517,13 @@ export async function withTaskWriteTransaction<T>(
   return accessor.transaction(fn);
 }
 
+/** While a claim is live, only its session may complete with a matching epoch. */
+async function liveClaimGuard(task: Task, root: string): Promise<Pick<TaskWriteGuard, 'claim'>> {
+  const now = claimClockNow();
+  if (!isLiveClaim(task.claim, now)) return {};
+  return { claim: { sessionId: await resolveBoundSessionId(root), mode: 'release', now } };
+}
+
 /**
  * Complete a task by ID.
  * Handles dependency checking and optional auto-completion of epics.
@@ -572,12 +581,8 @@ export async function completeTask(
         options.taskId,
         {},
         {
-          claim: {
-            sessionId: await resolveBoundSessionId(completionRoot),
-            mode: 'release',
-            now: new Date().toISOString(),
-            expectedEpoch: options.expectedEpoch,
-          },
+          expectedEpoch: options.expectedEpoch,
+          ...(await liveClaimGuard(task, completionRoot)),
           keepVersion: true,
         },
       );
@@ -1163,12 +1168,8 @@ export async function completeTask(
             options.taskId,
             {},
             {
-              claim: {
-                sessionId: await resolveBoundSessionId(completionRoot),
-                mode: 'release',
-                now: new Date().toISOString(),
-                expectedEpoch: options.expectedEpoch,
-              },
+              expectedEpoch: options.expectedEpoch,
+              ...(await liveClaimGuard(current, completionRoot)),
               keepVersion: true,
             },
           );

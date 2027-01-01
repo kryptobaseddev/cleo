@@ -1040,7 +1040,9 @@ export async function updateTask(
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
-      const claim = current.claim
+      // An expired claim refuses nobody; the epoch still tells whether somebody took the task.
+      const { isLiveClaim } = await import('../store/task-claim.js');
+      const claim = isLiveClaim(current.claim)
         ? {
             sessionId: await (await import('../store/session-store.js')).resolveBoundSessionId(cwd),
             mode: options.forceClaim === true ? ('force' as const) : ('release' as const),
