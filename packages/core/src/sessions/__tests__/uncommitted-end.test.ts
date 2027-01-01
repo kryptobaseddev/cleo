@@ -17,14 +17,19 @@ import {
   getSession,
   insertHandoffEntry,
   savedSessionEndKey,
+  setSessionSpawnedBy,
   unbindSessionTerminals,
   updateSession,
 } from '../../store/session-store.js';
 import { getNativeTasksDb } from '../../store/sqlite.js';
 import { computeBriefing } from '../briefing.js';
+import { inspectCrashWorkers } from '../crash-workers.js';
 import { type HandoffData, holdExcerpts } from '../handoff.js';
+import { endStaleSessions, gcSessions } from '../index.js';
 import { closeOrphanedSessions } from '../orphan-recovery.js';
 import { computeResumeBoard } from '../resume-board.js';
+import { retireSpawnedWorkerSession } from '../retire-worker-session.js';
+import { cleanupSessions } from '../session-cleanup.js';
 import { TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 const KILLED = 'ses_20261216100000_killed';
@@ -52,8 +57,8 @@ afterEach(async () => {
   await env.cleanup();
 });
 
-async function start(id: string): Promise<void> {
-  const at = new Date(Date.now() - 30 * MINUTE).toISOString();
+async function start(id: string, ageMs = 30 * MINUTE): Promise<void> {
+  const at = new Date(Date.now() - ageMs).toISOString();
   await env.accessor.upsertSingleSession({
     id,
     name: id,
@@ -278,4 +283,137 @@ describe('an end killed before it committed (T16277)', () => {
     expect((await closeOrphan()).failed).toEqual([]);
     expect((await handoffOf(KILLED)).note).toMatch(/\] LATER$/);
   });
+});
+
+const DAY = 24 * 60 * MINUTE;
+
+interface Swept {
+  closed: string[];
+  unrecovered?: { sessionId: string; message: string }[];
+}
+
+/** Each sweep that closes idle sessions, with what it reports. */
+const SWEEPS: [string, () => Promise<Swept>][] = [
+  [
+    'session end --stale',
+    async () => {
+      const { ended, unrecovered } = await endStaleSessions(
+        env.tempDir,
+        { stale: '7d', staleAgeMs: 7 * DAY, apply: true },
+        { callerSessionId: null, requestBackup: async () => undefined },
+      );
+      return { closed: ended, unrecovered };
+    },
+  ],
+  [
+    'the 7-day cleanup',
+    async () => {
+      const { autoEnded, unrecovered } = await cleanupSessions(env.tempDir);
+      return { closed: autoEnded, unrecovered };
+    },
+  ],
+  [
+    'session gc',
+    async () => {
+      const { orphaned, unrecovered } = await gcSessions(
+        env.tempDir,
+        { maxAgeDays: 7 },
+        { callerSessionId: null },
+      );
+      return { closed: orphaned, unrecovered };
+    },
+  ],
+];
+
+describe.each(SWEEPS)('%s and an end killed before it committed (T16281)', (_way, sweep) => {
+  const savedAt = new Date(Date.now() - 8 * DAY).toISOString();
+
+  beforeEach(() => start(KILLED, 9 * DAY));
+
+  it('brings its note to the next briefing, once', async () => {
+    await savedOnly({ inputs: { note: 'SWEPT NOTE' }, savedAt });
+
+    expect(await sweep()).toEqual({ closed: [KILLED] });
+
+    expect(await getSession(KILLED, env.tempDir)).toMatchObject({
+      status: 'ended',
+      endedAt: savedAt,
+    });
+    expect((await computeBriefing(env.tempDir)).lastSession?.handoff.note).toBe(
+      `[recovered from ${KILLED}, end interrupted ${savedAt.slice(0, 16)}Z] SWEPT NOTE`,
+    );
+    expect(await env.accessor.getMetaValue(savedSessionEndKey(KILLED))).toBeNull();
+    // `ended` for the briefing, and still an unclean stop for `cleo doctor workers`.
+    const stop = await inspectCrashWorkers(env.tempDir, { skipOrca: true, skipGit: true });
+    expect(stop.lastUncleanStop).toMatchObject({
+      detected: true,
+      source: 'orphaned-session',
+      sessionId: KILLED,
+    });
+    const after = stored();
+    expect(await sweep()).toEqual({ closed: [] });
+    expect(stored()).toEqual(after);
+  });
+
+  it('keeps a session whose end may still run', async () => {
+    await savedOnly({ inputs: { note: 'ENDING NOW' }, savedAt: new Date().toISOString() });
+    const before = stored();
+    expect(await sweep()).toEqual({ closed: [] });
+    expect(stored()).toEqual(before);
+  });
+
+  it('names a session whose note cannot be read, keeps it and closes the others', async () => {
+    const [UNREADABLE, PLAIN] = [NEWER, 'ses_20261216120000_plain1'];
+    await start(UNREADABLE, 9 * DAY);
+    await start(PLAIN, 9 * DAY);
+    await savedOnly({ inputs: { note: 'READABLE' }, savedAt });
+    await env.accessor.setMetaValue(savedSessionEndKey(UNREADABLE), {});
+    getNativeTasksDb(env.tempDir)!
+      .prepare('UPDATE tasks_schema_meta SET value = ? WHERE key = ?')
+      .run('{"inputs":', savedSessionEndKey(UNREADABLE));
+
+    const { closed, unrecovered } = await sweep();
+
+    expect(closed.sort()).toEqual([KILLED, PLAIN]);
+    expect(unrecovered).toEqual([{ sessionId: UNREADABLE, message: expect.any(String) }]);
+    expect((await getSession(UNREADABLE, env.tempDir))?.status).toBe('active');
+  });
+
+  it('locks one session at a time: a failed one keeps its note and undoes no other', async () => {
+    await start(NEWER, 9 * DAY);
+    for (const id of [KILLED, NEWER]) {
+      await env.accessor.setMetaValue(savedSessionEndKey(id), { inputs: { note: id }, savedAt });
+    }
+    getNativeTasksDb(env.tempDir)!.exec(`
+      CREATE TEMP TRIGGER second_end_fails BEFORE UPDATE ON tasks_sessions
+      WHEN NEW.status <> 'active' AND EXISTS (SELECT 1 FROM tasks_sessions WHERE status = 'ended')
+      BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+
+    expect(await sweep()).toMatchObject({ closed: [expect.any(String)], unrecovered: [{}] });
+
+    const rows = await Promise.all(
+      [KILLED, NEWER].map(async (id) => ({
+        status: (await getSession(id, env.tempDir))?.status,
+        note: (await handoffOf(id)).note?.endsWith(id) ?? false,
+        saved: (await env.accessor.getMetaValue(savedSessionEndKey(id))) !== null,
+      })),
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual({ status: 'ended', note: true, saved: false });
+    expect(rows).toContainEqual({ status: 'active', note: false, saved: true });
+  });
+});
+
+it('a worker that is gone ends with the note it had just given, and its claims (T16281)', async () => {
+  await start(NEWER);
+  await setSessionSpawnedBy(KILLED, NEWER, env.tempDir);
+  await env.accessor.claimTask('T001', { sessionId: KILLED, agentId: null, mode: 'acquire' });
+  await savedOnly({ inputs: { note: 'WORKER NOTE' }, savedAt: new Date().toISOString() });
+
+  expect(await retireSpawnedWorkerSession(env.tempDir, KILLED)).toBe(true);
+
+  expect((await getSession(KILLED, env.tempDir))?.status).toBe('ended');
+  const handoff = await handoffOf(KILLED);
+  expect(handoff.note).toMatch(/\] WORKER NOTE$/);
+  expect(handoff.claimedTaskIdsAtEnd).toEqual(['T001']);
 });

@@ -52,6 +52,8 @@ const execFileAsync = promisify(execFile);
 export interface HandoffData {
   /** CLEO derived the steps and task status from an automatic closure. */
   generatedContinuation?: true;
+  /** The end that gave this handoff was killed; a sweep closed the session with it at this time (T16281). */
+  interruptedEnd?: { closedAt: string };
   /** Historical only. These tasks may now be blocked, completed or held by a new session. */
   claimedTaskIdsAtEnd?: string[];
   /** Assessment captured with this handoff; later corrections are presented separately. */

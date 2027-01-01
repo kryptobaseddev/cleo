@@ -468,6 +468,7 @@ async function recoveryInventory(root: string, accessor: DataAccessor, window?: 
       const { closedAt }: { closedAt?: string } = handoff.orphan;
       latest = Math.max(latest, Date.parse(session.endedAt) || 0, Date.parse(closedAt ?? '') || 0);
     }
+    latest = Math.max(latest, Date.parse(handoff?.interruptedEnd?.closedAt ?? '') || 0);
   }
   const current = [];
   for (const session of active) {

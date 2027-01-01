@@ -330,6 +330,7 @@ function parseCheckpointMeta(raw: string | null | undefined): CheckpointSnapshot
   }
 }
 
+/** When and why crash recovery, or a sweep that found a killed end (T16281), closed a session. */
 function parseOrphanClosedAt(
   handoffJson: string | null,
 ): { reason: string; closedAt: string } | null {
@@ -337,7 +338,11 @@ function parseOrphanClosedAt(
   try {
     const parsed = JSON.parse(handoffJson) as {
       orphan?: { reason?: unknown; closedAt?: unknown; claims?: unknown };
+      interruptedEnd?: { closedAt?: unknown };
     };
+    if (typeof parsed.interruptedEnd?.closedAt === 'string') {
+      return { reason: 'end interrupted', closedAt: parsed.interruptedEnd.closedAt };
+    }
     if (
       parsed.orphan &&
       typeof parsed.orphan.reason === 'string' &&
