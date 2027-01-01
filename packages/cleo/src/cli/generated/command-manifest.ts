@@ -104,7 +104,7 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     exportName: 'askCommand',
     name: 'ask',
     description:
-      'Park a task on an owner question and continue with other work (ask <taskId> --request), ',
+      'Park a task on an owner question and continue (ask <taskId> --request; verified detached lead: ask request <taskId> --request), ',
     load: async () => (await import('../commands/ask.js')).askCommand as CommandDef,
   },
   {

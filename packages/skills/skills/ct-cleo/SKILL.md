@@ -35,8 +35,7 @@ instruction checks do not establish live Codex, Claude, or Kimi behavior.
 
 Decide routine choices yourself (merge order, fixes, scope splits, design, reviewers) with a decision tool: `ct-council`, `ct-consensus-voter`, a non-author review or the goal engine (`cleo goal`). Record the rationale (`cleo memory decision-store` or `cleo update <id> --note`) and proceed.
 For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Ask the owner ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; and owner-reserved items: branch-protection or deploy bypasses, kind:human goal criteria that name the owner, and anything the owner explicitly reserved.
-For those in an interactive session with the actual native tool available, use the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent in CAAMP's `PROVIDER_ASK_TOOLS`)
-with 2-4 concrete, selectable options, recommended first, each stating what happens and its trade-offs. Never ask inside a response or bury a question in prose.
+For those in an interactive session, use the actual available native ask tool (`AskUserQuestion` in Claude Code, or CAAMP's `PROVIDER_ASK_TOOLS` equivalent): 2-4 concrete, selectable options, recommended first, each with its outcome and trade-offs; never ask in prose.
 Answer first: line one is the result, answer or decision; then only needed evidence and what was
 skipped or unverified. No preamble, recap or routine status chatter: report only when done or a closed-list decision is needed.
 
