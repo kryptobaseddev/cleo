@@ -5,6 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  BOUND_TEST_SESSION_ID,
   bindTestSession,
   createTestDb,
   seedTasks,
@@ -96,14 +97,23 @@ describe('startTask dependency enforcement', () => {
     ]);
     await expect(startTask('T003', env.tempDir, accessor)).rejects.toMatchObject({
       message: expect.stringContaining('owner decision D77'),
+      fix: expect.stringMatching(/^Wait for the owner.* cleo ask show D77$/),
+    });
+    await accessor.updateTaskFields('T004', { status: 'blocked', blockedBy: 'no printer' });
+    await expect(startTask('T004', env.tempDir, accessor)).rejects.toMatchObject({
+      message: expect.stringContaining('no printer'),
       fix: expect.stringContaining('--clear-blocked-by'),
     });
+    await accessor.updateTaskFields('T004', { status: 'pending', blockedBy: null });
     for (const [taskId, waitsFor] of [
       ['T002', 'T001'],
       ['T003', 'owner decision D77'],
     ] as const) {
       const refused = await taskClaim(env.tempDir, { taskId });
-      expect(refused.error?.message).toContain(waitsFor);
+      expect(refused).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining(waitsFor) },
+      });
       expect((await accessor.loadSingleTask(taskId))?.claim).toBeUndefined();
     }
     // A holder keeps its claim while its own task waits.
@@ -111,6 +121,25 @@ describe('startTask dependency enforcement', () => {
     await accessor.updateTaskFields('T004', { status: 'blocked' });
     expect((await taskClaim(env.tempDir, { taskId: 'T004', renew: true })).success).toBe(true);
     expect((await taskClaim(env.tempDir, { taskId: 'T004' })).success).toBe(true);
+  });
+
+  it('T16852: a waiting task leaves a holder that is gone, and still cannot start', async () => {
+    await seedTasks(accessor, [
+      { id: 'T001', status: 'pending' },
+      { id: 'T002', status: 'pending', depends: ['T001'] },
+      { id: 'T003', status: 'blocked', blockedBy: 'no printer' },
+    ]);
+    for (const taskId of ['T002', 'T003']) {
+      expect((await taskClaim(env.tempDir, { taskId, takeOver: true })).success).toBe(false);
+      await accessor.updateTaskFields(taskId, {
+        claimedBySession: 'ses_20200101000000_dead00',
+        leaseExpiresAt: '2000-01-01T00:00:00.000Z',
+      });
+      const taken = await taskClaim(env.tempDir, { taskId, takeOver: true });
+      expect(taken).toMatchObject({ success: true });
+      expect((await accessor.loadSingleTask(taskId))?.claim?.sessionId).toBe(BOUND_TEST_SESSION_ID);
+      await expect(startTask(taskId, env.tempDir, accessor)).rejects.toThrow('is blocked');
+    }
   });
 
   it('allows starting a task when all dependencies are done', async () => {

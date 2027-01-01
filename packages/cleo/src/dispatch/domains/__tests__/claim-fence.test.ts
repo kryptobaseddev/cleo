@@ -16,6 +16,25 @@ import { taskComplete } from '@cleocode/core/tasks/complete';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TasksHandler } from '../tasks.js';
 
+/** Runs between the fence and the write, where evidence is checked again. */
+const between = vi.hoisted(() => ({ run: async () => {} }));
+vi.mock('@cleocode/core/tasks/complete', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@cleocode/core/tasks/complete')>();
+  const completeTaskStrict: typeof real.completeTaskStrict = async (...args) => {
+    await between.run();
+    return real.completeTaskStrict(...args);
+  };
+  return { ...real, completeTaskStrict };
+});
+vi.mock('@cleocode/core/tasks/update', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@cleocode/core/tasks/update')>();
+  const taskUpdate: typeof real.taskUpdate = async (...args) => {
+    await between.run();
+    return real.taskUpdate(...args);
+  };
+  return { ...real, taskUpdate };
+});
+
 const A = 'ses_20270101000001_aaaaaa';
 const B = 'ses_20270101000002_bbbbbb';
 const LEAD = 'ses_20270101000003_cccccc';
@@ -39,7 +58,18 @@ describe('claim fence on a session command (T16850)', () => {
     expect((await run('claim', { takeOver: true })).success).toBe(true);
   };
 
+  /** Another session takes the task while a command of A is under way. */
+  const takeOverBetween = () => {
+    between.run = async () => {
+      between.run = async () => {};
+      await expire();
+      const mode = 'take-over' as const;
+      await env.accessor.claimTask('T002', { sessionId: B, agentId: 'agent-bbbbbb', mode });
+    };
+  };
+
   beforeEach(async () => {
+    between.run = async () => {};
     env = await createTestDb();
     vi.stubEnv('CLEO_DIR', env.cleoDir);
     vi.stubEnv('CLEO_ROOT', env.tempDir);
@@ -78,14 +108,20 @@ describe('claim fence on a session command (T16850)', () => {
       ['cancel', { reason: 'not mine any more' }],
       ['delete', {}],
       ['bulk-move', { taskIds: ['T002'], status: 'pending' }],
+      // Only complete and update compare an epoch, so it opens nothing else.
+      ['cancel', { expectedEpoch: 1 }],
+      ['delete', { expectedEpoch: 1 }],
+      ['bulk-move', { taskIds: ['T002'], status: 'pending', expectedEpoch: 1 }],
     ] as const) {
       const { success, error } = await run(operation, params);
       expect([operation, success, error?.code]).toEqual([operation, false, 'E_TASK_CLAIMED']);
       expect(error?.message).toContain(B);
-      expect(error?.fix).toContain('cleo unclaim T002');
-      expect(JSON.stringify(error)).not.toContain('force');
+      expect(JSON.stringify(error)).not.toContain('--force');
       expect(await status()).toBe('active');
     }
+    const { error } = await run('complete', {});
+    expect(error?.fix).toContain('cleo unclaim T002');
+    expect(error?.fix).toContain('a lead runs cleo claim T002 --take-over');
     expect((await run('update', { notes: 'what I found so far' })).success).toBe(true);
   });
 
@@ -116,12 +152,111 @@ describe('claim fence on a session command (T16850)', () => {
     expect((await run('update', { status: 'pending' })).success).toBe(true);
   });
 
+  it('refuses a cascade as a whole when another session holds one descendant', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T003', title: 'Free', type: 'task', status: 'pending', parentId: 'T001' },
+    ]);
+    await takeOver();
+    as(A);
+    for (const [operation, params] of [
+      ['cancel', { taskId: 'T001', children: 'cascade' }],
+      ['delete', { taskId: 'T001', cascade: true }],
+    ] as const) {
+      const { error } = await tasks.mutate(operation, params);
+      expect(error?.code).toBe('E_TASK_CLAIMED');
+      expect(error?.message).toContain('Task T002 is claimed by');
+      expect(error?.details).toMatchObject({ heldTasks: ['T002'] });
+      expect([await status('T001'), await status(), await status('T003')]).toEqual([
+        'pending',
+        'active',
+        'pending',
+      ]);
+    }
+    await expire();
+    const free = await tasks.mutate('cancel', { taskId: 'T001', children: 'cascade' });
+    expect(free.success).toBe(true);
+    expect(await status()).toBe('cancelled');
+  });
+
+  it.each([
+    ['complete', {}],
+    ['update', { status: 'blocked' }],
+  ])('refuses %s when the task is taken over after the fence', async (operation, params) => {
+    as(A);
+    expect((await run('claim', {})).success).toBe(true);
+    takeOverBetween();
+    expect((await run(operation, params)).error?.code).toBe('E_TASK_CLAIMED');
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(B);
+    expect(await status()).toBe('active');
+  });
+
+  it('completes the task of the holder', async () => {
+    as(A);
+    expect((await run('claim', {})).success).toBe(true);
+    const done = await run('complete', {});
+    expect([done.error?.message, done.success]).toEqual([undefined, true]);
+  });
+
+  it('lets a main agent finish what its sub-agent holds, but not its own earlier session', async () => {
+    const sub = async (id: string, agentHandle: string) => {
+      await createSession(
+        {
+          id,
+          name: id,
+          status: 'active',
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+          startedAt: new Date().toISOString(),
+          agentHandle,
+          parentSessionId: A,
+        },
+        env.tempDir,
+      );
+      const mode = 'force' as const;
+      await env.accessor.claimTask('T002', { sessionId: id, agentId: agentHandle, mode });
+    };
+    as(A);
+    await sub('ses_20270101000004_dddddd', 'helper');
+    expect((await run('update', { status: 'blocked' })).success).toBe(true);
+    await sub('ses_20270101000005_eeeeee', 'agent-aaaaaa');
+    expect((await run('update', { status: 'pending' })).error?.code).toBe('E_TASK_CLAIMED');
+  });
+
+  it('gives no standing for having spawned somebody, but leaves a lead its role', async () => {
+    await seedTasks(env.accessor, [
+      { id: 'T003', title: 'Other', type: 'task', status: 'pending', parentId: 'T001' },
+    ]);
+    as(A);
+    await claimSpawnedTask(env.tempDir, 'T003', { sessionId: LEAD, agentId: 'agent-cccccc' });
+    await takeOver();
+    as(A);
+    expect((await run('complete', {})).error?.code).toBe('E_TASK_CLAIMED');
+    vi.stubEnv('CLEO_AGENT_ROLE', 'lead');
+    expect((await run('update', { status: 'blocked' })).success).toBe(true);
+  });
+
   it('tells a person without a session how to act as the owner', async () => {
     await takeOver();
     as(undefined);
     const { error } = await run('update', { status: 'blocked' });
     expect(error?.code).toBe('E_TASK_CLAIMED');
     expect(error?.fix).toContain('cleo session start --owner');
+
+    // In a real terminal a person in an ordinary session is told too; an agent is not.
+    as(A);
+    expect((await run('update', { status: 'blocked' })).error?.fix).not.toContain('--owner');
+    const streams = [process.stdin, process.stderr] as const;
+    const before = streams.map((stream) => stream.isTTY);
+    try {
+      for (const stream of streams) stream.isTTY = true;
+      expect((await run('update', { status: 'blocked' })).error?.fix).toContain(
+        'cleo session end, then cleo session start --owner',
+      );
+    } finally {
+      streams.forEach((stream, i) => {
+        stream.isTTY = before[i] ?? false;
+      });
+    }
   });
 
   it('leaves the merge sweep and the automatic close of the parent alone', async () => {

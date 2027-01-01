@@ -9,8 +9,9 @@
  * @task T16850
  */
 
+import type { DataAccessor, TaskClaim } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { type EngineResult, engineError } from '../engine-result.js';
+import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -20,80 +21,151 @@ import { claimAllows, claimClockNow, isLiveClaim, taskClaimedError } from '../st
 /** Operations that finish a task or change its status. */
 const FENCED = new Set(['complete', 'update', 'cancel', 'delete', 'bulk-move']);
 
+type Params = Readonly<Record<string, unknown>>;
+
 /** The tasks whose status `operation` would change; empty when the fence does not apply. */
-function fencedTasks(operation: string, params: Readonly<Record<string, unknown>>): string[] {
-  if (!FENCED.has(operation)) return [];
-  // The store compares the epoch and the session of a caller that names one.
-  if (params['expectedEpoch'] !== undefined) return [];
-  if (operation === 'update' || operation === 'bulk-move') {
-    if (params['status'] === undefined) return [];
-    // `--status active` is a start, which refuses another holder itself.
-    if (operation === 'update' && params['status'] === 'active') return [];
+async function fencedTasks(acc: DataAccessor, operation: string, params: Params) {
+  const { taskId, taskIds, status } = params;
+  if (operation === 'bulk-move') {
+    if (status === undefined || !Array.isArray(taskIds)) return [];
+    return taskIds.filter((id): id is string => typeof id === 'string');
   }
-  const ids = operation === 'bulk-move' ? params['taskIds'] : [params['taskId']];
-  return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+  if (typeof taskId !== 'string') return [];
+  const cascades =
+    (operation === 'cancel' && params['children'] === 'cascade') ||
+    (operation === 'delete' && params['cascade'] === true);
+  return cascades ? (await acc.getSubtree(taskId)).map((task) => task.id) : [taskId];
+}
+
+/** Whether the store itself compares the epoch of this write with that of the stored claim. */
+const comparesEpoch = (operation: string) => operation === 'complete' || operation === 'update';
+
+/** The caller of the command. */
+interface Caller {
+  readonly sessionId: string | null;
+  readonly agentId: string | null;
+  /** A remote caller has none of the standing of the host process that serves it. */
+  readonly remote: boolean;
+}
+
+async function callerOf(projectRoot: string): Promise<Caller> {
+  // T14269: an agent in a shared harness session acts as its own session.
+  await ensureAgentSession(projectRoot);
+  const { resolveClaimAgent } = await import('../task-work/claims.js');
+  const bound = await resolveBoundSession(projectRoot);
+  return {
+    sessionId: bound?.session.id ?? null,
+    agentId: resolveClaimAgent(bound?.session),
+    remote: bound?.via === 'connection',
+  };
 }
 
 /**
- * Refuse a command that finishes or moves a task another session holds.
+ * Whether the holder's own record names the caller as the session above it: the one that spawned
+ * it, or the one whose harness it runs in. This differs from the rule of a claim, which reads the
+ * caller's record and so must not trust a parent the caller declared; a parent named by the holder
+ * gives away only the holder's own task. An agent that started again can have its earlier session
+ * as its parent, and that one lost the task.
+ */
+async function isAboveHolder(projectRoot: string, caller: Caller, claim: TaskClaim) {
+  if (caller.sessionId === null) return false;
+  const holder = await getSession(claim.sessionId, projectRoot);
+  if (holder?.spawnedBySessionId === caller.sessionId) return true;
+  return (
+    holder?.parentSessionId === caller.sessionId &&
+    (caller.agentId === null || caller.agentId !== claim.agentId)
+  );
+}
+
+/** What the refused caller can do; it never offers to override a live holder. */
+async function nextStep(
+  caller: Caller,
+  held: readonly { readonly taskId: string; readonly claim: TaskClaim }[],
+): Promise<string> {
+  const steps = held.map(({ taskId, claim }) => {
+    const who = claim.agentId ?? claim.sessionId;
+    return `To go on with ${taskId}, ask ${who} to release it with cleo unclaim ${taskId}, then run cleo claim ${taskId}. If the holder is gone, or after ${claim.leaseExpiresAt}, a lead runs cleo claim ${taskId} --take-over.`;
+  });
+  const { ownerMarkRefusal } = await import('../security/owner-override-auth.js');
+  const owner =
+    caller.sessionId === null
+      ? ' If you are the owner at your own terminal, run cleo session start --owner, then repeat the command.'
+      : ownerMarkRefusal() === null
+        ? ' If you are the owner at your own terminal, run cleo session end, then cleo session start --owner, then repeat the command.'
+        : '';
+  return `Stop this work and tell your coordinator who holds it. ${steps.join(' ')} Notes and evidence are still accepted.${owner}`;
+}
+
+/**
+ * Check the claims before a command finishes a task or changes its status.
  *
- * Passes the holder, the session that spawned it, and the owner, a lead or an orchestrator as CLEO
- * records them. A worker whose spawner took the task back is refused like any other: it claims the
- * task again first. An expired claim, or none, refuses nobody.
+ * Passes the holder, the session above the holder, and the owner or a recorded lead. Having
+ * spawned other sessions is no standing here. An expired claim, or none, refuses nobody. With a
+ * cascade one held descendant refuses the whole command.
  *
  * @param projectRoot - Project of the task.
  * @param operation - Operation of the tasks domain.
  * @param params - Its parameters.
- * @returns The `E_TASK_CLAIMED` refusal, or `null` when the command may go on.
+ * @returns The `E_TASK_CLAIMED` refusal, or what to add to the parameters: for the holder the epoch
+ *   of its claim, which the write compares, so a take-over in between still refuses it.
  * @example
  * ```ts
- * const refused = await refuseForeignClaim(root, 'complete', { taskId: 'T1' });
+ * const fence = await checkClaimFence(root, 'complete', { taskId: 'T1' });
  * ```
  */
-export async function refuseForeignClaim(
+export async function checkClaimFence(
   projectRoot: string,
   operation: string,
-  params: Readonly<Record<string, unknown>>,
-): Promise<EngineResult<never> | null> {
-  const ids = fencedTasks(operation, params);
-  if (ids.length === 0) return null;
+  params: Params,
+): Promise<EngineResult<{ expectedEpoch?: number }>> {
+  const passed = engineSuccess({});
+  if (!FENCED.has(operation)) return passed;
+  if (comparesEpoch(operation) && params['expectedEpoch'] !== undefined) return passed;
+  // `--status active` is a start, which refuses another holder itself.
+  if (operation === 'update' && [undefined, 'active'].includes(params['status'] as string))
+    return passed;
   try {
     const accessor = await getTaskAccessor(projectRoot);
     const now = claimClockNow();
-    for (const taskId of ids) {
+    let caller: Caller | undefined;
+    const held: { taskId: string; claim: TaskClaim }[] = [];
+    for (const taskId of await fencedTasks(accessor, operation, params)) {
       const claim = (await accessor.loadSingleTask(taskId))?.claim;
-      if (!claim || !isLiveClaim(claim, now)) continue;
-      // T14269: an agent in a shared harness session acts as its own session.
-      await ensureAgentSession(projectRoot);
-      const { resolveClaimAgent } = await import('../task-work/claims.js');
-      const bound = await resolveBoundSession(projectRoot);
-      const session = bound?.session;
-      const caller = { sessionId: session?.id ?? null, agentId: resolveClaimAgent(session) };
-      const spawner = (await getSession(claim.sessionId, projectRoot))?.spawnedBySessionId;
-      const workers = spawner && spawner === caller.sessionId ? [claim.sessionId] : [];
-      if (claimAllows(claim, 'acquire', caller.sessionId, now, workers, caller.agentId)) continue;
-      // A remote caller has none of the standing of the host process that serves it.
-      if (bound?.via !== 'connection') {
-        const { resolveGoalStartAuthority } = await import('../goal/start-authority.js');
-        if ((await resolveGoalStartAuthority(projectRoot)).allowed) return null;
+      if (!claim) continue;
+      const live = isLiveClaim(claim, now);
+      if (!live && !comparesEpoch(operation)) continue;
+      caller ??= await callerOf(projectRoot);
+      if (claimAllows(claim, 'renew', caller.sessionId, now, [], caller.agentId)) {
+        if (comparesEpoch(operation)) return engineSuccess({ expectedEpoch: claim.epoch ?? 0 });
+      } else if (live && !(await isAboveHolder(projectRoot, caller, claim))) {
+        held.push({ taskId, claim });
       }
-
-      const { message, details } = taskClaimedError(taskId, claim, caller, now);
-      // A live holder is asked, never overridden, so the override flag stays out of the answer.
-      const { override: _override, ...holder }: Record<string, unknown> = { ...details };
-      const who = claim.agentId ?? claim.sessionId;
-      const owner =
-        caller.sessionId === null
-          ? ' If you are the owner at your own terminal, run cleo session start --owner, then repeat the command.'
-          : '';
-      // @sync-invariant none:local-only refuses before any write; lease liveness is this device's coordination
-      return engineError('E_TASK_CLAIMED', `Cannot ${operation} ${taskId}. ${message}`, {
-        exitCode: ExitCode.TASK_CLAIMED,
-        fix: `Stop work on ${taskId} and tell your coordinator who holds it. To go on with it, ask ${who} to release it with cleo unclaim ${taskId}, then run cleo claim ${taskId}. Notes and evidence are still accepted.${owner}`,
-        details: holder,
-      });
     }
-    return null;
+    const [first] = held;
+    if (!caller || !first) return passed;
+    if (!caller.remote) {
+      const { resolveGoalStartAuthority } = await import('../goal/start-authority.js');
+      const standing = await resolveGoalStartAuthority(projectRoot, undefined, false);
+      if (standing.allowed) return passed;
+    }
+    const { sessionId, agentId } = caller;
+    const refusals = held.map(({ taskId, claim }) =>
+      taskClaimedError(taskId, claim, { sessionId, agentId }, now),
+    );
+    // A live holder is asked, never overridden, so the override flag stays out of the answer.
+    const { override: _override, ...details }: Record<string, unknown> = {
+      ...refusals[0]?.details,
+    };
+    // @sync-invariant none:local-only refuses before any write; lease liveness is this device's coordination
+    return engineError(
+      'E_TASK_CLAIMED',
+      `Cannot ${operation} ${params['taskId'] ?? first.taskId}; nothing was changed. ${refusals.map((r) => r.message).join(' ')}`,
+      {
+        exitCode: ExitCode.TASK_CLAIMED,
+        fix: await nextStep(caller, held),
+        details: { ...details, heldTasks: held.map(({ taskId }) => taskId) },
+      },
+    );
   } catch (err) {
     if (err instanceof CleoError) return cleoErrorToEngineResult(err);
     throw err;

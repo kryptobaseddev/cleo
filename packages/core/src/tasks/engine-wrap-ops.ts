@@ -514,13 +514,15 @@ export async function taskClaim(
     const acc = await getTaskAccessor(projectRoot);
     const mode = resolveClaimMode(params);
     if (mode !== 'renew') {
-      // T16852: as for a start. A live holder keeps its own claim while its task waits.
+      // T16852: as for a start. A live holder keeps its own claim while its task waits, and a claim
+      // can leave a holder that is gone; the work itself still cannot start.
       const held = (await acc.loadSingleTask(taskId))?.claim;
       const own =
         held &&
         isLiveClaim(held, claimClockNow()) &&
         claimAllows(held, 'renew', claimant.sessionId, claimClockNow(), [], claimant.agentId);
-      if (!own) await (await import('../task-work/index.js')).assertTaskStartable(acc, taskId);
+      if (!own && (!held || mode === 'acquire'))
+        await (await import('../task-work/index.js')).assertTaskStartable(acc, taskId);
     }
     const claim = await acc.claimTask(taskId, {
       ...claimant,

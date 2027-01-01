@@ -149,12 +149,18 @@ export async function assertTaskStartable(acc: DataAccessor, taskId: string): Pr
     );
   }
   if (task.status === 'blocked') {
+    const { ownerDecisionBlock } = await import('../tasks/owner-ask.js');
+    const question = task.blockedBy?.startsWith(ownerDecisionBlock(''))
+      ? task.blockedBy.slice(ownerDecisionBlock('').length)
+      : null;
     // @sync-invariant none:input-shape a task that waits is refused before any claim or focus write
     throw new CleoError(
       ExitCode.DEPENDENCY_ERROR,
       `Task ${taskId} is blocked: ${task.blockedBy ?? 'no reason is recorded'}`,
       {
-        fix: `Read cleo show ${taskId}. An owner question is cleared by its answer. Another reason: once it no longer holds, run cleo update ${taskId} --status pending --clear-blocked-by`,
+        fix: question
+          ? `Wait for the owner: the answer frees the task. Read the question with cleo ask show ${question}`
+          : `Once the reason no longer holds, run cleo update ${taskId} --status pending --clear-blocked-by`,
       },
     );
   }
