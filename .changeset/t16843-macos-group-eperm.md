@@ -1,5 +1,5 @@
 ---
-id: T16843
+id: t16843-macos-group-eperm
 tasks: [T16843]
 kind: fix
 summary: "A captured command on macOS no longer reports a false 'kill EPERM' when its process group has already exited."
