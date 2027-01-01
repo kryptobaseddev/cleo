@@ -24,7 +24,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('node:child_process', { spy: true });
 
 import { _resetTeardownSignalForTests, markShuttingDown } from '../../teardown-signal.js';
-import { observeOwnedScopeTerminal } from '../scope-cleanup.js';
 import {
   _forceSystemdRunAvailable,
   buildSpawnArgs,
@@ -33,6 +32,7 @@ import {
   createParserExecutionPort,
   DEFAULT_SCOPE_RESOURCES,
   hasSystemdRun,
+  observeOwnedScopeTerminal,
   spawnWrapped,
 } from '../spawn-wrapper.js';
 
