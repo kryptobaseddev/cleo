@@ -227,6 +227,12 @@ export interface UpdateTaskOptions {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
   /**
@@ -611,6 +617,7 @@ export async function updateTask(
         taskId: options.taskId,
         expectedUpdatedAt: options.expectedUpdatedAt,
         expectedEpoch: options.expectedEpoch,
+        fencedEpoch: options.fencedEpoch,
       },
       cwd,
       accessor,
@@ -1040,9 +1047,7 @@ export async function updateTask(
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
-      // An expired claim refuses nobody; the epoch still tells whether somebody took the task.
-      const { isLiveClaim } = await import('../store/task-claim.js');
-      const claim = isLiveClaim(current.claim)
+      const claim = current.claim
         ? {
             sessionId: await (await import('../store/session-store.js')).resolveBoundSessionId(cwd),
             mode: options.forceClaim === true ? ('force' as const) : ('release' as const),
@@ -1060,6 +1065,12 @@ export async function updateTask(
           keepVersion: true,
         },
       );
+    }
+    if (options.fencedEpoch !== undefined) {
+      const { fencedClaimGuard } = await import('../store/task-claim.js');
+      const guard = await fencedClaimGuard(current, options.fencedEpoch, cwd);
+      // @sync-side-effect task.claim.stale-epoch the update is refused when somebody took the task since the fence
+      await tx.updateTaskFields(options.taskId, {}, guard);
     }
     if (durableCheckpoint) {
       const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');

@@ -118,9 +118,10 @@ export async function checkClaimFence(
   projectRoot: string,
   operation: string,
   params: Params,
-): Promise<EngineResult<{ expectedEpoch?: number }>> {
-  const passed = engineSuccess({});
-  if (!FENCED.has(operation)) return passed;
+): Promise<EngineResult<{ fencedEpoch?: number }>> {
+  if (!FENCED.has(operation)) return engineSuccess({});
+  // Only the fence sets this epoch: the key is always there, so it replaces what a caller sent.
+  const passed = engineSuccess({ fencedEpoch: undefined });
   if (comparesEpoch(operation) && params['expectedEpoch'] !== undefined) return passed;
   // `--status active` is a start, which refuses another holder itself.
   if (operation === 'update' && [undefined, 'active'].includes(params['status'] as string))
@@ -140,7 +141,7 @@ export async function checkClaimFence(
       // claimed under another agent's name.
       if (!live || !caller || claimAllows(claim, 'release', caller.sessionId, now)) {
         if (comparesEpoch(operation))
-          return engineSuccess({ expectedEpoch: claim?.epoch ?? task.claimEpoch ?? 0 });
+          return engineSuccess({ fencedEpoch: claim?.epoch ?? task.claimEpoch ?? 0 });
       } else if (!(await isAboveHolder(projectRoot, caller, claim))) {
         held.push({ taskId, claim });
       }

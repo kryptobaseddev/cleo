@@ -18,7 +18,6 @@ import type {
   TaskRecord,
   TaskRef,
   TaskVerification,
-  TaskWriteGuard,
   VerificationGate,
   WorktreeIntegrationOutcome,
 } from '@cleocode/contracts';
@@ -49,7 +48,7 @@ import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.j
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
-import { claimClockNow, isLiveClaim } from '../store/task-claim.js';
+import { fencedClaimGuard } from '../store/task-claim.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,
@@ -175,6 +174,12 @@ export interface CompleteTaskOptions {
   expectedUpdatedAt?: string;
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
   /**
    * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
    * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
@@ -517,13 +522,6 @@ export async function withTaskWriteTransaction<T>(
   return accessor.transaction(fn);
 }
 
-/** While a claim is live, only its session may complete with a matching epoch. */
-async function liveClaimGuard(task: Task, root: string): Promise<Pick<TaskWriteGuard, 'claim'>> {
-  const now = claimClockNow();
-  if (!isLiveClaim(task.claim, now)) return {};
-  return { claim: { sessionId: await resolveBoundSessionId(root), mode: 'release', now } };
-}
-
 /**
  * Complete a task by ID.
  * Handles dependency checking and optional auto-completion of epics.
@@ -581,8 +579,12 @@ export async function completeTask(
         options.taskId,
         {},
         {
-          expectedEpoch: options.expectedEpoch,
-          ...(await liveClaimGuard(task, completionRoot)),
+          claim: {
+            sessionId: await resolveBoundSessionId(completionRoot),
+            mode: 'release',
+            now: new Date().toISOString(),
+            expectedEpoch: options.expectedEpoch,
+          },
           keepVersion: true,
         },
       );
@@ -1168,11 +1170,20 @@ export async function completeTask(
             options.taskId,
             {},
             {
-              expectedEpoch: options.expectedEpoch,
-              ...(await liveClaimGuard(current, completionRoot)),
+              claim: {
+                sessionId: await resolveBoundSessionId(completionRoot),
+                mode: 'release',
+                now: new Date().toISOString(),
+                expectedEpoch: options.expectedEpoch,
+              },
               keepVersion: true,
             },
           );
+        }
+        if (options.fencedEpoch !== undefined) {
+          const guard = await fencedClaimGuard(current, options.fencedEpoch, completionRoot);
+          // @sync-side-effect task.claim.stale-epoch the no-op write proves that nobody took the task since the fence
+          await tx.updateTaskFields(options.taskId, {}, guard);
         }
         const currentCriteria = await tx.getAcRows(options.taskId);
         if (
@@ -1931,6 +1942,12 @@ export interface TaskCompleteEngineOptions {
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
   /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
+  /**
    * Skip worktree integration (`--no-integrate`).
    * @see CompleteTaskOptions.noIntegrate
    * @task T14053
@@ -1999,6 +2016,7 @@ export async function taskComplete(
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
         expectedEpoch: opts.expectedEpoch,
+        fencedEpoch: opts.fencedEpoch,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
         ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },
