@@ -22,7 +22,6 @@
  * @see ADR-054 — Sentient Loop Tier-1
  */
 
-import { spawn } from 'node:child_process';
 import type { Task, TaskType } from '@cleocode/contracts';
 import { pushWarning } from '@cleocode/lafs';
 import {
@@ -128,6 +127,9 @@ export const SPAWN_TIMEOUT_MS = 30 * 60 * 1000;
 /** Discriminant for the tick outcome. */
 export type TickOutcomeKind =
   | 'killed' // killSwitch was active at some checkpoint
+  | 'off' // starting workers is not switched on
+  | 'started' // a worker was started and runs
+  | 'waiting' // the limit of workers is reached, or another start must come first
   | 'no-task' // no unblocked task available
   | 'backoff' // a task is in retry backoff, skipped this tick
   | 'success' // spawn exited 0
@@ -169,7 +171,8 @@ export interface TickOptions {
   dryRun?: boolean;
   /**
    * Override for the spawn function — lets tests inject a deterministic fake
-   * without forking real subprocesses. Must resolve to an exit code.
+   * without starting real workers. An exit code without `running` is a worker that has ended.
+   * With it the switch for starting workers is not read.
    *
    * When omitted, the default implementation spawns
    * `cleo orchestrate spawn <taskId> --adapter <adapter>` and resolves with
@@ -357,6 +360,10 @@ export interface SpawnResult {
   stdout: string;
   /** Captured stderr, truncated by the caller if needed. */
   stderr: string;
+  /** The worker runs: no end, so neither a success nor a failed attempt (T16849). */
+  running?: true;
+  /** Nothing was started, and not for a fault of the task: full, held or under way (T16849). */
+  waiting?: true;
 }
 
 // ---------------------------------------------------------------------------
@@ -458,10 +465,12 @@ function isExecutableType(task: Task): boolean {
  *
  * @param projectRoot - Absolute path to the project root.
  * @param scope - Optional saga or epic scope filter.
+ * @param skip - Tasks to leave out, so that one that must wait does not hold up the others.
  */
 async function defaultPickTask(
   projectRoot: string,
   scope?: { sagaId?: string; epicId?: string },
+  skip: (task: Task) => boolean = () => false,
 ): Promise<Task | null> {
   // Lazy import so unit tests that inject `pickTask` never trigger the SDK
   // load (which pulls in the full @cleocode/core graph).
@@ -518,7 +527,8 @@ async function defaultPickTask(
   const pending = await cleo.tasks.find({ status: 'pending', limit: 500 });
   const allCandidates: Task[] = collectionOf<Task>(pending)
     .filter(isPickableTaskId)
-    .filter(isExecutableType);
+    .filter(isExecutableType)
+    .filter((task) => !skip(task));
 
   // Apply scope filter when active.
   const candidates =
@@ -547,56 +557,6 @@ async function defaultPickTask(
   // Fallback: alphabetical sort (cycle-safe, no wave computed).
   ready.sort((a, b) => a.id.localeCompare(b.id));
   return ready[0] ?? null;
-}
-
-/**
- * Default spawn implementation. Shells out to
- * `cleo orchestrate spawn <taskId> --adapter <adapter>` and captures output.
- *
- * Note: we MUST shell out here — the spawn verb shells out to
- * claude-code / gemini-cli / ollama as external tools. Using the SDK
- * directly is not possible without re-implementing adapter dispatch.
- */
-function defaultSpawn(taskId: string, adapter: string, projectRoot: string): Promise<SpawnResult> {
-  return new Promise<SpawnResult>((resolve) => {
-    const args = ['orchestrate', 'spawn', taskId, '--adapter', adapter];
-    const child = spawn('cleo', args, {
-      cwd: projectRoot,
-      env: { ...process.env, CLEO_SENTIENT_SPAWN: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf-8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf-8');
-    });
-
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-    }, SPAWN_TIMEOUT_MS);
-
-    child.on('error', (err: Error) => {
-      clearTimeout(timer);
-      resolve({
-        exitCode: 1,
-        stdout,
-        stderr: stderr + `\n[sentient] spawn error: ${err.message}`,
-      });
-    });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? 1,
-        stdout: stdout.slice(-4000),
-        stderr: stderr.slice(-4000),
-      });
-    });
-  });
 }
 
 /**
@@ -803,8 +763,7 @@ async function writeFailureReceipt(
  * @returns Structured outcome describing how the tick ended.
  */
 export async function runTick(options: TickOptions): Promise<TickOutcome> {
-  const { projectRoot, statePath } = options;
-  const adapter = options.adapter ?? DEFAULT_ADAPTER;
+  const { statePath } = options;
   const now = Date.now();
 
   // -- Checkpoint 1: killSwitch before any work ------------------------------
@@ -813,6 +772,32 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     await patchSentientState(statePath, { lastTickAt: new Date(now).toISOString() });
     return { kind: 'killed', taskId: null, detail: 'killSwitch active before pick' };
   }
+
+  // T16849: without the switch a tick starts nothing, so a daemon never spends money by itself.
+  if (options.spawn === undefined && options.dryRun !== true) {
+    const { runWorkerTurn } = await import('./worker-runner.js');
+    const turn = await runWorkerTurn(options, {
+      settle: (taskId, result) => recordEnd(options, taskId, result),
+      start: (spawn, skip) => pickAndStart({ ...options, spawn }, skip),
+    });
+    await incrementStats(statePath, { ticksExecuted: 1 });
+    await patchSentientState(statePath, { lastTickAt: new Date(now).toISOString() });
+    return turn;
+  }
+  return pickAndStart(options);
+}
+
+/**
+ * Pick the next ready task and start a worker for it, then record what is known at once: a start
+ * that runs, one that must wait, or one that has already ended.
+ */
+async function pickAndStart(
+  options: TickOptions,
+  skip?: (task: Task) => boolean,
+): Promise<TickOutcome> {
+  const { projectRoot, statePath } = options;
+  const adapter = options.adapter ?? DEFAULT_ADAPTER;
+  const now = Date.now();
 
   // -- Pick next unblocked task ---------------------------------------------
   // When options.pickTask is injected (tests / custom pickers), use it directly.
@@ -823,7 +808,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
       : undefined;
   const picker = options.pickTask
     ? (pr: string) => options.pickTask!(pr)
-    : (pr: string) => defaultPickTask(pr, scope);
+    : (pr: string) => defaultPickTask(pr, scope, skip);
   let task: Task | null;
   try {
     task = await picker(projectRoot);
@@ -886,12 +871,21 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     };
   } else {
     try {
-      const spawner = options.spawn ?? ((tid, adp) => defaultSpawn(tid, adp, projectRoot));
-      spawnResult = await spawner(task.id, adapter);
+      // @sync-invariant none:local-only a tick without a starter starts nothing; nothing is written
+      if (!options.spawn) throw new Error('no way to start a worker was given');
+      spawnResult = await options.spawn(task.id, adapter);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       spawnResult = { exitCode: 1, stdout: '', stderr: `spawn threw: ${message}` };
     }
+  }
+
+  // A worker that runs, or a start that must wait, says nothing about the task yet.
+  if (spawnResult.running || spawnResult.waiting) {
+    await patchSentientState(statePath, { activeTaskId: null });
+    return spawnResult.running
+      ? { kind: 'started', taskId: task.id, detail: spawnResult.stdout }
+      : { kind: 'waiting', taskId: task.id, detail: spawnResult.stderr };
   }
 
   // -- Checkpoint 3: killSwitch before recording ----------------------------
@@ -908,7 +902,22 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     };
   }
 
-  // -- Classify + record -----------------------------------------------------
+  return recordEnd(options, task.id, spawnResult);
+}
+
+/** Record the end of a worker: verify a success, count a failure, and say what follows. */
+async function recordEnd(
+  options: TickOptions,
+  taskId: string,
+  spawnResult: SpawnResult,
+): Promise<TickOutcome> {
+  const { projectRoot, statePath } = options;
+  const now = Date.now();
+  const skipReVerify = options.skipReVerify === true || options.dryRun === true;
+  const before = await readSentientState(statePath);
+  const existingStuck: StuckTaskRecord | undefined = before.stuckTasks[taskId];
+  const pendingVerify = existingStuck?.pendingVerify ?? 0;
+
   if (spawnResult.exitCode === 0) {
     // T1589 / T11498 (E6-TRUSTWORTHY-COMPLETION): orchestrator-side
     // re-verification gate. Worker self-reports exit=0 but we MUST NOT trust
@@ -925,7 +934,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     if (!skipReVerify) {
       const verifier = options.reVerify ?? reVerifyWorkerReport;
       const report: WorkerReport = {
-        taskId: task.id,
+        taskId,
         selfReportSuccess: true,
         evidenceAtoms: ['tool:test'],
         touchedFiles: [],
@@ -950,7 +959,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
         await patchSentientState(statePath, {
           stuckTasks: {
             ...postPending.stuckTasks,
-            [task.id]: {
+            [taskId]: {
               attempts: existingStuck?.attempts ?? 0,
               lastFailureAt: existingStuck?.lastFailureAt ?? new Date(now).toISOString(),
               nextRetryAt: retryAt,
@@ -964,7 +973,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
         await incrementStats(statePath, { ticksExecuted: 1 });
         return {
           kind: 'backoff',
-          taskId: task.id,
+          taskId,
           detail: `${pendingReason}; retry scheduled at ${new Date(retryAt).toISOString()}`,
         };
       }
@@ -978,7 +987,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
           : `worker re-verify rejected (T1589/T11498): exit=0 but gates failed`;
         await writeFailureReceipt(
           projectRoot,
-          task.id,
+          taskId,
           nextAttempts,
           spawnResult.exitCode,
           failureReason,
@@ -996,22 +1005,22 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
         };
         const postReject = await readSentientState(statePath);
         await patchSentientState(statePath, {
-          stuckTasks: { ...postReject.stuckTasks, [task.id]: stuckRecord },
+          stuckTasks: { ...postReject.stuckTasks, [taskId]: stuckRecord },
           activeTaskId: null,
           lastTickAt: new Date(now).toISOString(),
         });
         return {
           kind: 'failure',
-          taskId: task.id,
+          taskId,
           detail: failureReason,
         };
       }
     }
 
-    await writeSuccessReceipt(projectRoot, task.id, spawnResult.exitCode);
+    await writeSuccessReceipt(projectRoot, taskId, spawnResult.exitCode);
     // Clear stuck entry on success.
     const post = await readSentientState(statePath);
-    const { [task.id]: _removed, ...rest } = post.stuckTasks;
+    const { [taskId]: _removed, ...rest } = post.stuckTasks;
     void _removed;
     await patchSentientState(statePath, {
       stuckTasks: rest,
@@ -1021,8 +1030,8 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     await incrementStats(statePath, { tasksCompleted: 1, ticksExecuted: 1 });
     return {
       kind: 'success',
-      taskId: task.id,
-      detail: `task ${task.id} completed (exit=0)`,
+      taskId,
+      detail: `task ${taskId} completed (exit=0)`,
     };
   }
 
@@ -1031,18 +1040,12 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
   const nextAttempts = currentAttempts + 1;
   const failureReason = spawnResult.stderr.slice(-500) || `exit=${spawnResult.exitCode}`;
 
-  await writeFailureReceipt(
-    projectRoot,
-    task.id,
-    nextAttempts,
-    spawnResult.exitCode,
-    failureReason,
-  );
+  await writeFailureReceipt(projectRoot, taskId, nextAttempts, spawnResult.exitCode, failureReason);
   await incrementStats(statePath, { tasksFailed: 1, ticksExecuted: 1 });
 
   if (nextAttempts >= MAX_TASK_ATTEMPTS) {
     // Mark task stuck. Record timestamp in rolling window; self-pause if ≥ threshold.
-    const windowed = pruneStuckWindow(preSpawnState.stuckTimestamps, now);
+    const windowed = pruneStuckWindow(before.stuckTimestamps, now);
     windowed.push(now);
 
     const stuckRecord: StuckTaskRecord = {
@@ -1055,7 +1058,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     const post = await readSentientState(statePath);
     const updatedStuckTasks: Record<string, StuckTaskRecord> = {
       ...post.stuckTasks,
-      [task.id]: stuckRecord,
+      [taskId]: stuckRecord,
     };
 
     const shouldSelfPause = windowed.length >= SELF_PAUSE_STUCK_THRESHOLD;
@@ -1071,19 +1074,19 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     if (shouldSelfPause) {
       return {
         kind: 'self-paused',
-        taskId: task.id,
+        taskId,
         detail:
-          `task ${task.id} is stuck; self-pause fired ` +
+          `task ${taskId} is stuck; self-pause fired ` +
           `(${windowed.length}/${SELF_PAUSE_STUCK_THRESHOLD} stucks in window)`,
       };
     }
 
     return {
       kind: 'stuck',
-      taskId: task.id,
+      taskId,
       detail:
-        `task ${task.id} stuck after ${nextAttempts} attempts; ` +
-        `owner must re-enable via \`cleo sentient resume\``,
+        `task ${taskId} stuck after ${nextAttempts} attempts; ` +
+        `start it again with \`cleo sentient workers retry ${taskId}\``,
     };
   }
 
@@ -1098,16 +1101,16 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
   };
   const post = await readSentientState(statePath);
   await patchSentientState(statePath, {
-    stuckTasks: { ...post.stuckTasks, [task.id]: stuckRecord },
+    stuckTasks: { ...post.stuckTasks, [taskId]: stuckRecord },
     activeTaskId: null,
     lastTickAt: new Date(now).toISOString(),
   });
 
   return {
     kind: 'failure',
-    taskId: task.id,
+    taskId,
     detail:
-      `task ${task.id} failed (attempt=${nextAttempts}/${MAX_TASK_ATTEMPTS}); ` +
+      `task ${taskId} failed (attempt=${nextAttempts}/${MAX_TASK_ATTEMPTS}); ` +
       `retry scheduled at ${new Date(now + backoff).toISOString()}`,
   };
 }

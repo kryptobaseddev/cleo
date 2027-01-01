@@ -7,6 +7,9 @@
  *   cleo sentient status            — print pid / stats / killSwitch state
  *   cleo sentient resume            — clear killSwitch (does NOT restart the process)
  *   cleo sentient tick              — run a single tick in-process (for testing / owner verify)
+ *   cleo sentient workers on|off    — let ticks start workers, with an adapter and a limit (T16849)
+ *   cleo sentient workers status    — the switch, the running workers and the held tasks
+ *   cleo sentient workers retry     — let a held task be started again
  *   cleo sentient propose list      — list all Tier-2 proposals (status='proposed')
  *   cleo sentient propose accept    — accept a proposal (proposed → pending)
  *   cleo sentient propose reject    — reject a proposal (proposed → cancelled)
@@ -50,6 +53,13 @@ import {
 import { safeRunProposeTick } from '@cleocode/core/sentient/propose-tick.js';
 import { patchSentientState, readSentientState } from '@cleocode/core/sentient/state.js';
 import { safeRunTick } from '@cleocode/core/sentient/tick.js';
+import {
+  disableWorkerRunner,
+  enableWorkerRunner,
+  MAX_RUNNER_WORKERS,
+  retryRunnerTask,
+  workerRunnerStatus,
+} from '@cleocode/core/sentient/worker-runner.js';
 import {
   getSkillPatch,
   getSkillReview,
@@ -112,6 +122,14 @@ function emitSuccess(
 function emitFailure(code: string, message: string, _jsonMode: boolean, operation?: string): void {
   cliError(message, code, { name: code }, operation ? { operation } : undefined);
   process.exit(1);
+}
+
+/** The daemon's status, with what the background runner is set to (T16849). */
+async function statusWithWorkers(projectRoot: string) {
+  return {
+    ...(await getSentientDaemonStatus(projectRoot)),
+    workers: await workerRunnerStatus(projectRoot, join(projectRoot, SENTIENT_STATE_FILE)),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +235,7 @@ const statusSub = defineCommand({
     const jsonMode = args.json === true;
 
     try {
-      const status = await getSentientDaemonStatus(projectRoot);
+      const status = await statusWithWorkers(projectRoot);
       const runStr = status.running ? `running (pid ${status.pid})` : 'stopped';
       const ksStr = status.killSwitch
         ? `ACTIVE${status.killSwitchReason ? ` (${status.killSwitchReason})` : ''}`
@@ -228,7 +246,7 @@ const statusSub = defineCommand({
         `Daemon: ${runStr} | killSwitch=${ksStr} | ` +
           `picked=${status.stats.tasksPicked} ` +
           `completed=${status.stats.tasksCompleted} ` +
-          `failed=${status.stats.tasksFailed}`,
+          `failed=${status.stats.tasksFailed}\n${status.workers.line}`,
         'sentient.status',
       );
     } catch (err) {
@@ -303,6 +321,96 @@ const tickSub = defineCommand({
       const message = err instanceof Error ? err.message : String(err);
       emitFailure('E_SENTIENT_TICK', message, jsonMode);
     }
+  },
+});
+
+// ---------------------------------------------------------------------------
+// workers (T16849)
+// ---------------------------------------------------------------------------
+
+/** Run one `workers` verb, then print the state that follows. */
+async function runWorkersVerb(
+  args: { project?: string; json?: boolean },
+  verb: (projectRoot: string, statePath: string) => Promise<string | undefined>,
+): Promise<void> {
+  const projectRoot = resolveProjectRoot(args.project);
+  const statePath = join(projectRoot, SENTIENT_STATE_FILE);
+  try {
+    const said = await verb(projectRoot, statePath);
+    const status = await workerRunnerStatus(projectRoot, statePath);
+    emitSuccess(status, args.json === true, said ?? status.line, 'sentient.workers');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    emitFailure('E_SENTIENT_WORKERS', message, args.json === true, 'sentient.workers');
+  }
+}
+
+const workersOnSub = defineCommand({
+  meta: {
+    name: 'on',
+    description: 'Let ticks start workers by themselves. Every worker costs money',
+  },
+  args: {
+    ...projectArgs,
+    adapter: {
+      type: 'string' as const,
+      description: 'Adapter of every worker: claude-code or codex',
+      required: true,
+    },
+    limit: {
+      type: 'string' as const,
+      description: `Most workers that may run in the project at once, 1 to ${MAX_RUNNER_WORKERS}`,
+      required: true,
+    },
+  },
+  run: ({ args }) =>
+    runWorkersVerb(args, async (projectRoot, statePath) => {
+      await enableWorkerRunner(projectRoot, statePath, args.adapter, Number(args.limit));
+      return undefined;
+    }),
+});
+
+const workersOffSub = defineCommand({
+  meta: { name: 'off', description: 'Start no more workers; the running ones go on' },
+  args: projectArgs,
+  run: ({ args }) =>
+    runWorkersVerb(args, async (_projectRoot, statePath) => {
+      await disableWorkerRunner(statePath);
+      return undefined;
+    }),
+});
+
+const workersStatusSub = defineCommand({
+  meta: { name: 'status', description: 'Show the switch, the running workers and the held tasks' },
+  args: projectArgs,
+  run: ({ args }) => runWorkersVerb(args, async () => undefined),
+});
+
+const workersRetrySub = defineCommand({
+  meta: { name: 'retry', description: 'Let the runner start a held task again' },
+  args: {
+    ...projectArgs,
+    id: { type: 'positional' as const, description: 'Task id', required: true },
+  },
+  run: ({ args }) =>
+    runWorkersVerb(args, async (_projectRoot, statePath) =>
+      (await retryRunnerTask(statePath, args.id))
+        ? `${args.id} may be started again.`
+        : `${args.id} was not held.`,
+    ),
+});
+
+const workersSub = defineCommand({
+  meta: { name: 'workers', description: 'Start workers by themselves: on, off, status, retry' },
+  subCommands: {
+    on: workersOnSub,
+    off: workersOffSub,
+    status: workersStatusSub,
+    retry: workersRetrySub,
+  },
+  async run({ cmd, rawArgs }) {
+    if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
+    await runWorkersVerb({}, async () => undefined);
   },
 });
 
@@ -1362,6 +1470,7 @@ export const sentientCommand = defineCommand({
     status: statusSub,
     resume: resumeSub,
     tick: tickSub,
+    workers: workersSub,
     propose: proposeSub,
     baseline: baselineSub,
     allowlist: allowlistSub,
@@ -1376,7 +1485,7 @@ export const sentientCommand = defineCommand({
     const jsonMode = args.json === true;
 
     try {
-      const status = await getSentientDaemonStatus(projectRoot);
+      const status = await statusWithWorkers(projectRoot);
       const ksStr = status.killSwitch ? 'ACTIVE' : 'inactive';
       emitSuccess(
         status,
@@ -1385,7 +1494,7 @@ export const sentientCommand = defineCommand({
           `| killSwitch=${ksStr} ` +
           `| picked=${status.stats.tasksPicked} ` +
           `completed=${status.stats.tasksCompleted} ` +
-          `failed=${status.stats.tasksFailed}`,
+          `failed=${status.stats.tasksFailed}\n${status.workers.line}`,
         'sentient.status',
       );
     } catch (err) {

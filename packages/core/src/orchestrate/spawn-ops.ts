@@ -920,6 +920,11 @@ export interface OrchestrateSpawnExecuteOpts {
    * prompt and stored on its worker record.
    */
   leadMailbox?: string;
+  /**
+   * T16849 — the background runner starts this worker: it settles the end itself, and a start
+   * that could not be repaired after a crash is refused.
+   */
+  byRunner?: boolean;
   /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
   waitForWorker?: {
     /** Called once with the worker it waits for. */
@@ -1083,6 +1088,17 @@ export async function orchestrateSpawnExecute(
   } finally {
     await unlock().catch(() => undefined);
   }
+}
+
+/**
+ * Why the background runner does not use an adapter.
+ *
+ * @param adapterId - The adapter.
+ * @returns The sentence for the refusal.
+ * @task T16849
+ */
+export function startGateRefusal(adapterId: string): string {
+  return `The background runner does not start workers with ${adapterId}: it cannot hold a new process until it is on record, so a start that is cut off could run twice.`;
 }
 
 /** Age after which the start lock of a killed process is free again. */
@@ -1802,10 +1818,17 @@ async function executeSpawn(
             await onStarted(pid);
           })
       : undefined;
+    if (opts.byRunner && !adapter.startGate) {
+      // @sync-invariant none:input-shape an adapter without a start gate is refused before any process runs
+      return engineError('E_START_GATE_REQUIRED', startGateRefusal(adapter.providerId), {
+        fix: 'Name claude-code or codex, on macOS or Linux.',
+      });
+    }
     if (opts.lead === undefined && adapter.startGate) {
       try {
         gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
       } catch (err) {
+        if (opts.byRunner) throw err;
         // As for an adapter without a gate: the worker starts, but a cut-off start is not repaired.
         getLogger('engine:orchestrate').warn(
           { taskId, err: err instanceof Error ? err.message : String(err) },
@@ -1932,6 +1955,7 @@ async function executeSpawn(
             ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
             ...(gateDir ? { gateDir } : {}),
+            ...(opts.byRunner ? { byRunner: true } : {}),
           },
           cwd,
         );

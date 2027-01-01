@@ -43,6 +43,16 @@ export interface StuckTaskRecord {
   pendingVerify?: number;
 }
 
+/** The switch that lets ticks start workers, which costs money (T16849). */
+export interface WorkerRunnerSwitch {
+  /** Spawn adapter of every worker it starts. */
+  adapter: string;
+  /** Most workers that may run in the project at once, whoever started them. */
+  limit: number;
+  /** ISO time it was switched on. */
+  enabledAt: string;
+}
+
 /**
  * Rolling counters persisted across daemon restarts.
  */
@@ -142,6 +152,8 @@ export interface SentientState {
    * Enables `status` to show the in-progress task during a long-running tick.
    */
   activeTaskId: string | null;
+  /** Set while ticks may start workers; `null`, the default, means they start none (T16849). */
+  workerRunner: WorkerRunnerSwitch | null;
   /**
    * Tier-2 proposal queue enabled flag.
    *
@@ -240,6 +252,7 @@ export const DEFAULT_SENTIENT_STATE: SentientState = {
   stuckTasks: {},
   stuckTimestamps: [],
   activeTaskId: null,
+  workerRunner: null,
   tier2Enabled: false,
   tier2Stats: {
     proposalsGenerated: 0,
@@ -310,6 +323,7 @@ export async function readSentientState(statePath: string): Promise<SentientStat
       stats: { ...DEFAULT_SENTIENT_STATE.stats, ...(parsed.stats ?? {}) },
       stuckTasks: parsed.stuckTasks ?? {},
       stuckTimestamps: parsed.stuckTimestamps ?? [],
+      workerRunner: parsed.workerRunner ?? null,
       tier2Enabled: parsed.tier2Enabled ?? false,
       tier2Stats: { ...DEFAULT_SENTIENT_STATE.tier2Stats, ...(parsed.tier2Stats ?? {}) },
       pausedByRevert: parsed.pausedByRevert ?? false,

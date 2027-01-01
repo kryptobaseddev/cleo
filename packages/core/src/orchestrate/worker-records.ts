@@ -169,6 +169,8 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   place?: string;
   /** The {@link processBoot} it was started under (T16855). */
   boot?: string;
+  /** The background runner started it, and settles its end (T16849). */
+  runner?: 'open' | 'settled';
   /** The process that started the worker, and the start gate it used, if any (T16855). */
   starter?: WorkerStarter;
   /** Which start of the task this is, from 1; absent on records from before T16853. */
@@ -230,12 +232,15 @@ export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'lifetime' | 'role'>> &
     | 'place'
     | 'boot'
     | 'starter'
+    | 'runner'
     | 'attempt'
     | 'claimEpoch'
     | keyof OrcaWorkerSettlement
   > & {
     /** Folder of the start gate the adapter will use. */
     gateDir?: string;
+    /** The background runner starts it. */
+    byRunner?: boolean;
   };
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
@@ -250,6 +255,7 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   place?: string;
   boot?: string;
   starter?: WorkerStarter;
+  runner?: 'open' | 'settled';
   attempt?: number;
   worktree: string;
   leadMailbox?: string | null;
@@ -369,6 +375,7 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     ...(meta.place ? { place: meta.place } : {}),
     ...(meta.boot ? { boot: meta.boot } : {}),
     ...(meta.starter ? { starter: meta.starter } : {}),
+    ...(meta.runner ? { runner: meta.runner } : {}),
     ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
     ...(meta.dispatchClaimEpoch !== undefined ? { claimEpoch: meta.dispatchClaimEpoch } : {}),
     worktree: meta.worktree,
@@ -432,6 +439,7 @@ export async function recordWorker(
     kind: 'worker',
     ...(place ? { place } : {}),
     ...(boot ? { boot } : {}),
+    ...(worker.byRunner ? { runner: 'open' as const } : {}),
     ...(worker.execution
       ? {}
       : {
@@ -2328,6 +2336,35 @@ function workerStillOpenError(record: WorkerRecord, state: keyof typeof START_RE
       },
     },
   );
+}
+
+/**
+ * The ended workers of the background runner that it has not settled yet, each given out once: the
+ * mark is set here, so two callers never count one end twice (T16849).
+ *
+ * @param cwd - Project root.
+ * @returns The records, oldest first.
+ */
+export async function takeEndedRunnerWorkers(cwd: string): Promise<WorkerRecord[]> {
+  const db = await getDb(cwd);
+  const taken: WorkerRecord[] = [];
+  for (const record of (await listWorkerRecords(cwd)).reverse()) {
+    if (record.runner !== 'open' || record.stoppedAt === null) continue;
+    const marked = db
+      .update(tasksAgentInstances)
+      .set({
+        metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled')`,
+      })
+      .where(
+        and(
+          eq(tasksAgentInstances.id, record.recordId),
+          sql`json_extract(${tasksAgentInstances.metadataJson}, '$.runner') = 'open'`,
+        ),
+      )
+      .run();
+    if (Number(marked.changes) === 1) taken.push(record);
+  }
+  return taken;
 }
 
 /** A task's native worker records. A damaged record of another task does not matter here. */

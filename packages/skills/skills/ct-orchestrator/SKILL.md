@@ -392,6 +392,16 @@ worker with `starter`, and closes it once its claim is over. A forgotten gate en
 minutes. Workers from before a restart of the same computer
 are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
+**Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
+--limit 2` lets the sentient ticks start workers by themselves; every worker costs money, so never
+switch it on without the owner's word. The limit counts every open worker record of the project, also
+those started by hand. A tick first repairs cut-off starts and settles ended workers, then starts at
+most one. It passes over tasks that any session holds or left with a claim. A worker that ended
+without a failure is never started again by itself: its task is held until `cleo sentient workers
+retry <taskId>`. `cleo sentient workers status` shows the switch, the running workers and the held
+tasks, and `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
+used, on macOS and Linux, and on one computer per project.
+
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,
 lead mailbox, provider) before it spawns and does not fire `SubagentStop` at spawn.
