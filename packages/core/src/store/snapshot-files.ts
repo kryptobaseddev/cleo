@@ -150,7 +150,10 @@ export function documentsByContent(db: DatabaseSync): (sha256: string) => string
   return (sha256) => names.get(sha256) ?? null;
 }
 
-/** Where CLEO commands say what they removed; `state/` never leaves the device. */
+/**
+ * Where CLEO commands say what they removed. A project snapshot carries `state/`, and no store compares it or
+ * lets it replace its own.
+ */
 const removedFile = (sectionRoot: string): string =>
   join(sectionRoot, 'state', 'removed-files.json');
 

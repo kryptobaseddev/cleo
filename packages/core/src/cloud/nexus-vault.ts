@@ -111,6 +111,7 @@ import { acquireLock, withLock } from '../store/lock.js';
 import {
   exportPortableBundle,
   globalHomeRules,
+  NewerBundleError,
   PortableBundleError,
 } from '../store/portable-bundle.js';
 import {
@@ -748,11 +749,13 @@ type BundledFile = PortableBundleManifest['projects'][number]['files'][number];
 
 /**
  * Whether a download failed because the bundle is not there: Cleo Nexus answers 424 when its object
- * store lost it, the object store itself 404 or 410. `E_BLOB_MISSING` alone says nothing: every
- * failed download has that code.
+ * store lost it, the object store itself 404 or 410 with its own `NoSuchKey`. Without that code the
+ * answer may be a proxy's, and `E_BLOB_MISSING` alone says nothing: every failed download has it.
  */
 const bundleMissing = (err: NexusError): boolean =>
-  err.code === 'E_BLOB_MISSING' && [404, 410, 424].includes(err.status);
+  err.code === 'E_BLOB_MISSING' &&
+  (err.status === 424 ||
+    ([404, 410].includes(err.status) && err.details?.['storeCode'] === 'NoSuchKey'));
 
 /**
  * Whether a snapshot is gone for good: nobody has it any more, or its content is wrong. Any other
@@ -799,19 +802,19 @@ async function filesOfSnapshot(a: {
       };
     } catch (err) {
       failures.push(err);
-      if (err instanceof PortableBundleError && err.code === 'E_BUNDLE_FORMAT') break;
+      if (err instanceof NewerBundleError) break;
     }
   }
   const last = failures.at(-1);
-  const newer = last instanceof PortableBundleError && last.code === 'E_BUNDLE_FORMAT';
+  const newer = last instanceof NewerBundleError;
   if (!newer && failures.every(goneForGood)) return { gone: failureText(last) };
   const err = vaultError(
     'E_NEXUS_VAULT_REFUSED',
     newer
-      ? `this store has no list of the files in snapshot ${parent.checkpointId}, and this CLEO does not know the format of that snapshot, so a lost file would go unnoticed`
+      ? `this store has no list of the files in snapshot ${parent.checkpointId}, and a newer CLEO made that snapshot, so a lost file would go unnoticed`
       : `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it now (${failureText(last)}), so a lost file would go unnoticed`,
     newer
-      ? 'no snapshot was written; a newer CLEO most likely made that one: upgrade CLEO on this computer, then run the same command again'
+      ? 'no snapshot was written; upgrade CLEO on this computer, then run the same command again'
       : 'no snapshot was written; run the same command again when Cleo Nexus can be reached',
   );
   recordRefusal(conn, t, err);

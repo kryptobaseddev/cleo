@@ -2544,13 +2544,18 @@ async function unpackHead(m: Machine, name: string): Promise<{ dir: string; head
 }
 
 describe('snapshot known referenced document-file loss (T16798)', () => {
-  it('a last snapshot in the format of a newer CLEO stops the push and asks for an upgrade', async () => {
+  /** A's store names a document without bytes, and its newest snapshot has `change`d content. */
+  async function withHead(change: (dir: string) => void): Promise<{ a: Machine; sha: string }> {
     const { a } = await twoMachines();
+    const sha = sha256Hex(Buffer.from('bytes nobody has'));
+    exec(
+      a,
+      `CREATE TABLE docs_attachments (id TEXT PRIMARY KEY, sha256 TEXT, slug TEXT, attachment_json TEXT);
+       INSERT INTO docs_attachments VALUES ('d1', '${sha}', 'a-doc', '{"kind":"blob"}');`,
+    );
     await on(a, () => pushNexusVault(vopts(a)));
-    const { dir, head } = await unpackHead(a, 'newer-format');
-    const file = path.join(dir, 'manifest.json');
-    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
-    fs.writeFileSync(file, JSON.stringify({ ...manifest, manifestVersion: '3.0.0' }));
+    const { dir, head } = await unpackHead(a, 'changed-head');
+    change(dir);
     await tarCreate({ gzip: true, file: `${dir}.out`, cwd: dir }, fs.readdirSync(dir));
     await projectJournal(a).pushCheckpoint({
       bundle: fs.readFileSync(`${dir}.out`),
@@ -2558,16 +2563,72 @@ describe('snapshot known referenced document-file loss (T16798)', () => {
       cursor: cursorFromCheckpoint(head),
       parentCheckpointId: head.checkpointId,
     });
-    const newer = fake.stream(STREAM).checkpoints.at(-1);
+    const changed = fake.stream(STREAM).checkpoints.at(-1);
+    // No list of its files, as an older CLEO left the state.
     a.state.saveStream(API, USER, STREAM, a.root, {
-      lastCheckpointId: newer?.checkpointId ?? '',
-      lastCoversSeq: newer?.coversSeq ?? 0,
+      lastCheckpointId: changed?.checkpointId ?? '',
+      lastCoversSeq: changed?.coversSeq ?? 0,
     });
     fs.writeFileSync(path.join(a.root, '.cleo', 'new.md'), 'new\n');
+    return { a, sha };
+  }
+  const withManifest = (fields: Record<string, string>) => (dir: string) => {
+    const file = path.join(dir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, ...fields }));
+  };
+
+  it('a last snapshot of a newer CLEO stops the push and asks for an upgrade', async () => {
+    const { a } = await withHead(withManifest({ manifestVersion: '3.0.0' }));
+    const before = fake.stream(STREAM).checkpoints.length;
     const refused = await failure(on(a, () => pushNexusVault(vopts(a))));
     expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
     expect(refused.fix).toContain('upgrade CLEO');
-    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(newer?.checkpointId);
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(before);
+  });
+
+  it.each([
+    ['an older version', withManifest({ manifestVersion: '1.0.0' })],
+    ['another format name', withManifest({ format: 'something-else' })],
+    ['no manifest', (dir: string) => fs.rmSync(path.join(dir, 'manifest.json'))],
+    [
+      'a manifest that is no JSON',
+      (dir: string) => fs.writeFileSync(path.join(dir, 'manifest.json'), '{ broken'),
+    ],
+  ])('a last snapshot with %s is gone for good: the push goes on and names the documents', async (_what, change) => {
+    const { a, sha } = await withHead(change);
+    const pushed = await on(a, () => pushNexusVault(vopts(a)));
+    expect(pushed.status).toBe('pushed');
+    expect(pushed.warnings.map((w) => w.code)).toContain('W_NEXUS_FILES_NOT_COMPARED');
+    expect(a.state.stream(API, USER, STREAM, a.root)?.missing?.unproven).toEqual([
+      `blobs/blobs/${sha}`,
+    ]);
+  });
+
+  it.each([
+    404, 410,
+  ])('a %i of the download means gone only when the object store says so', async (status) => {
+    const { a, sha } = await withHead(() => {});
+    const answering =
+      (body: string): FetchLike =>
+      async (input, init) =>
+        String(input).startsWith(BLOB_HOST) && (init?.method ?? 'GET') === 'GET'
+          ? new Response(body, { status })
+          : fake.fetch(input, init);
+    const push = (body: string) =>
+      on(a, () => pushNexusVault(vopts(a, { fetch: answering(body) })));
+    const before = fake.stream(STREAM).checkpoints.length;
+    const refused = await failure(push('<html><body>Not Found</body></html>'));
+    expect(refused.message).toContain('could not read it now');
+    expect(fake.stream(STREAM).checkpoints).toHaveLength(before);
+
+    const pushed = await push(
+      '<?xml version="1.0"?><Error><Code>NoSuchKey</Code><Message>gone</Message></Error>',
+    );
+    expect(pushed.status).toBe('pushed');
+    expect(a.state.stream(API, USER, STREAM, a.root)?.missing?.unproven).toEqual([
+      `blobs/blobs/${sha}`,
+    ]);
   });
 
   it('refuses a still-referenced lost blob even when an unrelated added file preserves the count', async () => {
