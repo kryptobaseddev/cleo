@@ -1,0 +1,1033 @@
+#!/usr/bin/env node
+/**
+ * store-compare — READ-ONLY comparator for two copies of a CLEO project store.
+ *
+ * Purpose
+ * -------
+ * Given store A and store B (each a SQLite file, plus optional blob and
+ * attachment directories), report what differs: identity, schema, every
+ * ordinary table (only-in-A keys, only-in-B keys, same-key-different-content
+ * keys) and every file under the given directories. It is a measuring
+ * instrument only: it never re-keys, merges, resolves, checkpoints or writes
+ * to either input.
+ *
+ * Read-only guarantees
+ * --------------------
+ *   - Each database is opened through a `file:` URI with `mode=ro&immutable=1`
+ *     AND `{ readOnly: true }`, then `PRAGMA query_only = 1`. An immutable
+ *     open takes no locks and creates no `-wal`/`-shm`/`-journal` sidecar.
+ *   - Before opening and after closing, each input file is hashed (sha256) and
+ *     its `-wal`/`-shm`/`-journal` sidecars are recorded (existence, size,
+ *     mtime, sha256). Any change, or a sidecar that appeared, exits 3.
+ *   - The only file this tool ever creates is the `--detail` artifact, with
+ *     mode 0600 and an exclusive create (it refuses to overwrite).
+ *
+ * Privacy
+ * -------
+ * The summary (stdout) carries counts, table names, column names, hashes and
+ * identity only. Key values appear ONLY in the `--detail` artifact. No value
+ * of any non-key column is ever printed or written; content is represented by
+ * sha256 row hashes and by the NAMES of the columns that differ.
+ *
+ * Limits (read these before trusting a result)
+ * --------------------------------------------
+ *   - An immutable open ignores the write-ahead log. A non-empty `-wal` next to
+ *     an input means uncheckpointed rows are NOT compared; this is warned, and
+ *     never checkpointed here. Compare quiescent copies.
+ *   - Virtual tables (FTS5, rtree, ...) and their shadow tables, views and
+ *     `sqlite_*` internals are excluded from row comparison and listed with
+ *     the reason. Their definitions still count in the schema SQL hash.
+ *   - Rows are compared over the columns BOTH sides have. Columns present on
+ *     one side only are reported by name and do not make a row "changed".
+ *   - A table with no usable key (no shared PRIMARY KEY and no `uid`) is
+ *     compared by whole-row hash: only-A / only-B, never "changed".
+ *   - `uid` and NULL-containing keys need not be unique. Rows sharing a key are
+ *     compared as a multiset of row hashes; the differing column names are
+ *     then not attributable and are reported as undetermined.
+ *   - Project identity is read from `--project-json-*` (`{schemaVersion,id,
+ *     name}`). The database itself is only asked for its `_sync_replica` ids,
+ *     which identify replicas, not the project: two healthy copies of one
+ *     project on two devices legitimately have different replica ids.
+ *   - Directories are inventoried once; they are not re-hashed after the run.
+ *   - TEXT is hashed as the UTF-8 of the decoded string, so two TEXT values
+ *     that differ only in invalid UTF-8 byte sequences may hash equal.
+ *
+ * Exit codes: 0 identical · 1 differences found · 2 usage/IO error ·
+ *             3 an input changed during the run.
+ *
+ * Usage:
+ *   node scripts/store-compare.mjs --a <a.db> --b <b.db>
+ *     [--blobs-a <dir> --blobs-b <dir>]
+ *     [--attachments-a <dir> --attachments-b <dir>]
+ *     [--project-json-a <file> --project-json-b <file>] [--require-same-project]
+ *     [--json] [--detail <new-file>] [--max-keys <n>] [--no-run-metadata]
+ *
+ * @task T16824
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  fchmodSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+
+/** Report format version; bump on any change to the emitted shape. */
+export const FORMAT_VERSION = 1;
+
+/** Default cap on keys listed per class, per table, in the detail artifact. */
+export const DEFAULT_MAX_KEYS = 5000;
+
+const EXIT_IDENTICAL = 0;
+const EXIT_DIFFERENT = 1;
+const EXIT_USAGE = 2;
+const EXIT_INPUT_CHANGED = 3;
+
+const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
+
+/** Shadow-table suffixes of the built-in virtual-table modules (name fallback). */
+const SHADOW_SUFFIXES = [
+  '_data',
+  '_idx',
+  '_content',
+  '_docsize',
+  '_config',
+  '_segments',
+  '_segdir',
+  '_stat',
+  '_node',
+  '_rowid',
+  '_parent',
+];
+
+/** A usage or IO failure: reported on stderr, exit 2. */
+class UsageError extends Error {}
+
+/** Code-unit string order: locale-independent, so output is reproducible. */
+const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+
+const quoteIdent = (name) => `"${name.replaceAll('"', '""')}"`;
+
+const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
+
+/** sha256 of a file, streamed in 1 MiB chunks through a read-only descriptor. */
+function hashFile(path) {
+  const hash = createHash('sha256');
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(1 << 20);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+/** State of one file: absent, or size + mtime + sha256. */
+function fileState(path) {
+  if (!existsSync(path)) return { exists: false };
+  const st = statSync(path);
+  return { exists: true, size: st.size, mtimeMs: st.mtimeMs, sha256: hashFile(path) };
+}
+
+/** State of a database file and each of its sidecars. */
+function snapshotInput(dbPath) {
+  const sidecars = {};
+  for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = fileState(dbPath + suffix);
+  return { db: fileState(dbPath), sidecars };
+}
+
+/** The mtime-free view of a snapshot that goes into the comparison body. */
+function publicSnapshot(snap) {
+  const strip = (s) => (s.exists ? { exists: true, size: s.size, sha256: s.sha256 } : s);
+  const sidecars = {};
+  for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = strip(snap.sidecars[suffix]);
+  return { db: strip(snap.db), sidecars };
+}
+
+/** Open a database strictly read-only and immutable. */
+function openReadOnly(dbPath) {
+  const uri = `${pathToFileURL(resolve(dbPath)).href}?mode=ro&immutable=1`;
+  let db;
+  try {
+    db = new DatabaseSync(uri, { readOnly: true }); // db-open-allowed: standalone read-only comparator over store COPIES (immutable URI), never the live store
+    db.exec('PRAGMA query_only = 1');
+    db.prepare('SELECT count(*) AS n FROM sqlite_master').get();
+  } catch (err) {
+    if (db) db.close();
+    throw new UsageError(`cannot open ${dbPath} as a SQLite database: ${err.message}`);
+  }
+  return db;
+}
+
+/** Type-tagged, reversible encoding of one SQLite value: `[type, text]`. */
+function encodeValue(v) {
+  if (v === null || v === undefined) return ['null', null];
+  if (typeof v === 'bigint') return ['integer', v.toString()];
+  if (typeof v === 'number') return ['real', Object.is(v, -0) ? '-0' : String(v)];
+  if (typeof v === 'string') return ['text', v];
+  return ['blob', Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex')];
+}
+
+/** Inverse of {@link encodeValue}, for binding a key back into a lookup. */
+function decodeValue([type, text]) {
+  if (type === 'null') return null;
+  if (type === 'integer') return BigInt(text);
+  if (type === 'real') return Number(text);
+  if (type === 'text') return text;
+  return Buffer.from(text, 'hex');
+}
+
+/** Feed one named, type-tagged value into a row hash, length-prefixed. */
+function hashValue(hash, columnName, v) {
+  const [type, text] = encodeValue(v);
+  const payload = text === null ? '' : text;
+  hash.update(
+    `${Buffer.byteLength(columnName)}:${columnName}|${type}|${Buffer.byteLength(payload)}:`,
+  );
+  hash.update(payload);
+  hash.update(';');
+}
+
+/** Ordinary tables, plus everything excluded and why. */
+function listTables(db) {
+  const master = db
+    .prepare('SELECT type, name, tbl_name AS tbl, sql FROM sqlite_master')
+    .all()
+    .sort((x, y) => cmp(x.type, y.type) || cmp(x.name, y.name));
+  const listed = new Map();
+  try {
+    for (const row of db.prepare('PRAGMA table_list').all()) {
+      if (row.schema === 'main') listed.set(row.name, row.type);
+    }
+  } catch {
+    // PRAGMA table_list needs SQLite >= 3.37; the name-based fallback below covers it.
+  }
+  const isVirtual = (row) =>
+    listed.get(row.name) === 'virtual' || /^\s*CREATE\s+VIRTUAL\s+TABLE/i.test(row.sql ?? '');
+  const virtualNames = master.filter((r) => r.type === 'table' && isVirtual(r)).map((r) => r.name);
+  const shadowOwner = (name) =>
+    virtualNames.find((v) => SHADOW_SUFFIXES.some((suffix) => name === v + suffix));
+
+  const tables = [];
+  const excluded = [];
+  for (const row of master) {
+    if (row.type === 'view') {
+      excluded.push({ name: row.name, reason: 'view (derived, not stored rows)' });
+      continue;
+    }
+    if (row.type !== 'table') continue;
+    if (row.name.startsWith('sqlite_')) {
+      excluded.push({ name: row.name, reason: 'sqlite internal table' });
+    } else if (isVirtual(row)) {
+      excluded.push({ name: row.name, reason: 'virtual table (rows live in shadow tables)' });
+    } else if (listed.get(row.name) === 'shadow' || shadowOwner(row.name)) {
+      const owner = shadowOwner(row.name);
+      excluded.push({
+        name: row.name,
+        reason: owner
+          ? `shadow table of virtual table ${owner}`
+          : 'shadow table of a virtual table',
+      });
+    } else {
+      tables.push(row.name);
+    }
+  }
+  const schemaHash = createHash('sha256');
+  for (const row of master) {
+    if (row.name.startsWith('sqlite_')) continue;
+    schemaHash.update(JSON.stringify([row.type, row.name, row.tbl, row.sql]));
+    schemaHash.update('\n');
+  }
+  return { tables, excluded, schemaSqlSha256: schemaHash.digest('hex') };
+}
+
+/** Columns of a table (virtual-table hidden columns skipped) and its declared key. */
+function describeTable(db, table) {
+  const rows = db
+    .prepare(`PRAGMA table_xinfo(${quoteIdent(table)})`)
+    .all()
+    .filter((r) => Number(r.hidden) !== 1);
+  const columns = new Map();
+  for (const r of rows) columns.set(r.name, String(r.type ?? '').toUpperCase());
+  const primaryKey = rows
+    .filter((r) => Number(r.pk) > 0)
+    .sort((x, y) => Number(x.pk) - Number(y.pk))
+    .map((r) => r.name);
+  return { columns, primaryKey };
+}
+
+/** Pick the comparison key for a table present on both sides. */
+function chooseKey(a, b, shared) {
+  const sameKey =
+    a.primaryKey.length > 0 &&
+    a.primaryKey.length === b.primaryKey.length &&
+    a.primaryKey.every((c, i) => c === b.primaryKey[i]);
+  if (sameKey) return { keyMode: 'primary-key', keyColumns: a.primaryKey, keyNote: null };
+  const declared = a.primaryKey.length > 0 || b.primaryKey.length > 0;
+  const why = declared ? 'PRIMARY KEY differs between the sides' : 'no PRIMARY KEY declared';
+  if (shared.includes('uid')) {
+    return { keyMode: 'uid', keyColumns: ['uid'], keyNote: `${why}; keyed on uid` };
+  }
+  return {
+    keyMode: 'row-hash',
+    keyColumns: [],
+    keyNote: `${why} and no uid column; whole-row hash, no "changed" class`,
+  };
+}
+
+/**
+ * One pass over a table: row count plus key → row hash(es).
+ * In row-hash mode the "key" is the row hash itself and the value a count.
+ */
+function scanTable(db, table, shared, keyColumns) {
+  const select = shared.length
+    ? shared.map((c, i) => `${quoteIdent(c)} AS c${i}`).join(', ')
+    : '1 AS c0';
+  const stmt = db.prepare(`SELECT ${select} FROM ${quoteIdent(table)}`);
+  stmt.setReadBigInts(true);
+  const keyIndexes = keyColumns.map((c) => shared.indexOf(c));
+  const rows = new Map();
+  let count = 0;
+  let nullKeyRows = 0;
+  let duplicateKeyRows = 0;
+  for (const row of stmt.iterate()) {
+    count++;
+    const hash = createHash('sha256');
+    for (let i = 0; i < shared.length; i++) hashValue(hash, shared[i], row[`c${i}`]);
+    const rowHash = hash.digest('hex');
+    if (keyIndexes.length === 0) {
+      rows.set(rowHash, (rows.get(rowHash) ?? 0) + 1);
+      continue;
+    }
+    const key = keyIndexes.map((i) => encodeValue(row[`c${i}`]));
+    if (key.some(([type]) => type === 'null')) nullKeyRows++;
+    const keyText = JSON.stringify(key);
+    const seen = rows.get(keyText);
+    if (seen === undefined) {
+      rows.set(keyText, rowHash);
+    } else {
+      duplicateKeyRows++;
+      rows.set(keyText, Array.isArray(seen) ? [...seen, rowHash] : [seen, rowHash]);
+    }
+  }
+  return { count, rows, nullKeyRows, duplicateKeyRows };
+}
+
+/** A key's row hashes as one comparable, order-independent string. */
+const hashesOf = (value) => (Array.isArray(value) ? [...value].sort(cmp).join(',') : value);
+
+/** Names of the shared columns whose values differ for one key; null when not attributable. */
+function differingColumns(lookupA, lookupB, shared, keyText) {
+  const params = JSON.parse(keyText).map(decodeValue);
+  const rowsA = lookupA.all(...params);
+  const rowsB = lookupB.all(...params);
+  if (rowsA.length !== 1 || rowsB.length !== 1) return null;
+  const names = [];
+  for (let i = 0; i < shared.length; i++) {
+    const [typeA, textA] = encodeValue(rowsA[0][`c${i}`]);
+    const [typeB, textB] = encodeValue(rowsB[0][`c${i}`]);
+    if (typeA !== typeB || textA !== textB) names.push(shared[i]);
+  }
+  return names;
+}
+
+/** Compare one table that exists on both sides. */
+function compareTable(dbA, dbB, table, maxKeys) {
+  const a = describeTable(dbA, table);
+  const b = describeTable(dbB, table);
+  const shared = [...a.columns.keys()].filter((c) => b.columns.has(c)).sort(cmp);
+  const columnsOnlyA = [...a.columns.keys()].filter((c) => !b.columns.has(c)).sort(cmp);
+  const columnsOnlyB = [...b.columns.keys()].filter((c) => !a.columns.has(c)).sort(cmp);
+  const columnTypeDiffs = shared.filter((c) => a.columns.get(c) !== b.columns.get(c));
+  const { keyMode, keyColumns, keyNote } = chooseKey(a, b, shared);
+
+  const scanA = scanTable(dbA, table, shared, keyColumns);
+  const scanB = scanTable(dbB, table, shared, keyColumns);
+
+  const summary = {
+    presence: 'both',
+    rowsA: scanA.count,
+    rowsB: scanB.count,
+    keyMode,
+    keyColumns,
+    keyNote,
+    sharedColumns: shared.length,
+    columnsOnlyA,
+    columnsOnlyB,
+    columnTypeDiffs,
+  };
+  const detail = { keyMode, keyColumns, comparedColumns: shared };
+
+  if (keyMode === 'row-hash') {
+    const surplus = (mine, theirs) => {
+      const out = [];
+      for (const [rowHash, n] of mine) {
+        const extra = n - (theirs.get(rowHash) ?? 0);
+        if (extra > 0) out.push({ rowHash, count: extra });
+      }
+      return out.sort((x, y) => cmp(x.rowHash, y.rowHash));
+    };
+    const onlyA = surplus(scanA.rows, scanB.rows);
+    const onlyB = surplus(scanB.rows, scanA.rows);
+    const total = (list) => list.reduce((sum, e) => sum + e.count, 0);
+    Object.assign(summary, { onlyA: total(onlyA), onlyB: total(onlyB), changed: null });
+    Object.assign(detail, {
+      onlyA: onlyA.slice(0, maxKeys),
+      onlyB: onlyB.slice(0, maxKeys),
+      truncated: onlyA.length > maxKeys || onlyB.length > maxKeys,
+    });
+    return { summary, detail };
+  }
+
+  const onlyA = [];
+  const onlyB = [];
+  const changed = [];
+  for (const [keyText, value] of scanA.rows) {
+    if (!scanB.rows.has(keyText)) onlyA.push(keyText);
+    else if (hashesOf(value) !== hashesOf(scanB.rows.get(keyText))) changed.push(keyText);
+  }
+  for (const keyText of scanB.rows.keys()) if (!scanA.rows.has(keyText)) onlyB.push(keyText);
+  onlyA.sort(cmp);
+  onlyB.sort(cmp);
+  changed.sort(cmp);
+
+  const select = shared.map((c, i) => `${quoteIdent(c)} AS c${i}`).join(', ');
+  const where = keyColumns.map((c) => `${quoteIdent(c)} IS ?`).join(' AND ');
+  const sql = `SELECT ${select} FROM ${quoteIdent(table)} WHERE ${where}`;
+  const lookupA = dbA.prepare(sql);
+  const lookupB = dbB.prepare(sql);
+  lookupA.setReadBigInts(true);
+  lookupB.setReadBigInts(true);
+
+  const changedColumns = {};
+  let undetermined = 0;
+  const analysed = changed.slice(0, maxKeys).map((keyText) => {
+    const columns = differingColumns(lookupA, lookupB, shared, keyText);
+    if (columns === null) undetermined++;
+    else for (const c of columns) changedColumns[c] = (changedColumns[c] ?? 0) + 1;
+    return {
+      key: JSON.parse(keyText),
+      rowHashA: hashesOf(scanA.rows.get(keyText)),
+      rowHashB: hashesOf(scanB.rows.get(keyText)),
+      columns,
+    };
+  });
+  const listed = (keys, rows) =>
+    keys
+      .slice(0, maxKeys)
+      .map((keyText) => ({ key: JSON.parse(keyText), rowHash: hashesOf(rows.get(keyText)) }));
+
+  Object.assign(summary, {
+    onlyA: onlyA.length,
+    onlyB: onlyB.length,
+    changed: changed.length,
+    changedColumns: Object.fromEntries(
+      Object.entries(changedColumns).sort(([x], [y]) => cmp(x, y)),
+    ),
+    changedColumnsAnalysed: analysed.length,
+    changedColumnsUndetermined: undetermined,
+    nullKeyRowsA: scanA.nullKeyRows,
+    nullKeyRowsB: scanB.nullKeyRows,
+    duplicateKeyRowsA: scanA.duplicateKeyRows,
+    duplicateKeyRowsB: scanB.duplicateKeyRows,
+  });
+  Object.assign(detail, {
+    onlyA: listed(onlyA, scanA.rows),
+    onlyB: listed(onlyB, scanB.rows),
+    changed: analysed,
+    truncated: onlyA.length > maxKeys || onlyB.length > maxKeys || changed.length > maxKeys,
+  });
+  return { summary, detail };
+}
+
+/** Row count and column names of a table that exists on one side only. */
+function describeOneSided(db, table, side) {
+  const { columns } = describeTable(db, table);
+  const stmt = db.prepare(`SELECT count(*) AS n FROM ${quoteIdent(table)}`);
+  stmt.setReadBigInts(true);
+  const rows = Number(stmt.get().n);
+  return {
+    presence: side === 'a' ? 'a-only' : 'b-only',
+    rowsA: side === 'a' ? rows : null,
+    rowsB: side === 'b' ? rows : null,
+    columns: [...columns.keys()].sort(cmp),
+  };
+}
+
+/** Schema version and migration state of one database, as far as it is discoverable. */
+function readSchemaState(db, tables) {
+  const pragma = (name) => {
+    const stmt = db.prepare(`PRAGMA ${name}`);
+    stmt.setReadBigInts(true);
+    return Number(Object.values(stmt.get())[0]);
+  };
+  const state = {
+    userVersion: pragma('user_version'),
+    applicationId: pragma('application_id'),
+    schemaCookie: pragma('schema_version'),
+    migrations: null,
+  };
+  if (tables.includes('__drizzle_migrations')) {
+    const { columns } = describeTable(db, '__drizzle_migrations');
+    const has = (c) => columns.has(c);
+    const order = has('id') ? 'id' : 'rowid';
+    const picked = ['hash', 'name'].filter(has);
+    const rows = picked.length
+      ? db
+          .prepare(
+            `SELECT ${picked.map(quoteIdent).join(', ')} FROM "__drizzle_migrations" ORDER BY ${order}`,
+          )
+          .all()
+      : [];
+    const count = db.prepare('SELECT count(*) AS n FROM "__drizzle_migrations"').get().n;
+    state.migrations = {
+      table: '__drizzle_migrations',
+      count: Number(count),
+      journalSha256: sha256Hex(JSON.stringify(rows.map((r) => picked.map((c) => r[c] ?? null)))),
+      lastName: has('name') && rows.length ? (rows[rows.length - 1].name ?? null) : null,
+      unapplied: has('applied_at')
+        ? Number(
+            db
+              .prepare('SELECT count(*) AS n FROM "__drizzle_migrations" WHERE applied_at IS NULL')
+              .get().n,
+          )
+        : null,
+    };
+  }
+  return state;
+}
+
+/** Replica ids recorded in the database (`_sync_replica`), if that table exists. */
+function readReplicaIds(db, tables) {
+  if (!tables.includes('_sync_replica')) return null;
+  if (!describeTable(db, '_sync_replica').columns.has('replica_id')) return null;
+  return db
+    .prepare('SELECT replica_id AS id FROM "_sync_replica"')
+    .all()
+    .map((r) => String(r.id))
+    .sort(cmp);
+}
+
+/** Read a `.cleo/project.json`-shaped file: `{schemaVersion, id, name}`. */
+function readProjectJson(path) {
+  if (!path) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (err) {
+    throw new UsageError(`cannot read project json ${path}: ${err.message}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || typeof parsed.id !== 'string') {
+    throw new UsageError(`project json ${path} has no string "id"`);
+  }
+  return {
+    schemaVersion: parsed.schemaVersion ?? null,
+    id: parsed.id,
+    name: typeof parsed.name === 'string' ? parsed.name : null,
+  };
+}
+
+/** Recursive inventory of a directory: relative path → kind, size, sha256. */
+function inventoryDir(root) {
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    throw new UsageError(`not a directory: ${root}`);
+  }
+  const files = new Map();
+  const walk = (dir, rel) => {
+    for (const name of readdirSync(dir).sort(cmp)) {
+      const full = join(dir, name);
+      const relPath = rel ? `${rel}/${name}` : name;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        const target = readlinkSync(full);
+        files.set(relPath, {
+          kind: 'symlink',
+          size: Buffer.byteLength(target),
+          sha256: sha256Hex(target),
+        });
+      } else if (st.isDirectory()) {
+        walk(full, relPath);
+      } else if (st.isFile()) {
+        files.set(relPath, { kind: 'file', size: st.size, sha256: hashFile(full) });
+      }
+    }
+  };
+  walk(root, '');
+  return files;
+}
+
+/** Compare two directory inventories. */
+function compareDirs(rootA, rootB, maxKeys) {
+  if (!rootA && !rootB) return null;
+  if (!rootA || !rootB)
+    throw new UsageError('a directory was given for one side only; give both or neither');
+  const a = inventoryDir(rootA);
+  const b = inventoryDir(rootB);
+  const onlyA = [];
+  const onlyB = [];
+  const changed = [];
+  let same = 0;
+  for (const [path, fa] of a) {
+    const fb = b.get(path);
+    if (!fb) onlyA.push({ path, kind: fa.kind, size: fa.size, sha256: fa.sha256 });
+    else if (fa.kind !== fb.kind || fa.sha256 !== fb.sha256) {
+      changed.push({
+        path,
+        kindA: fa.kind,
+        kindB: fb.kind,
+        sizeA: fa.size,
+        sizeB: fb.size,
+        sha256A: fa.sha256,
+        sha256B: fb.sha256,
+      });
+    } else same++;
+  }
+  for (const [path, fb] of b) {
+    if (!a.has(path)) onlyB.push({ path, kind: fb.kind, size: fb.size, sha256: fb.sha256 });
+  }
+  const byPath = (x, y) => cmp(x.path, y.path);
+  onlyA.sort(byPath);
+  onlyB.sort(byPath);
+  changed.sort(byPath);
+  const bytes = (inv) => [...inv.values()].reduce((sum, f) => sum + f.size, 0);
+  return {
+    summary: {
+      filesA: a.size,
+      filesB: b.size,
+      bytesA: bytes(a),
+      bytesB: bytes(b),
+      same,
+      onlyA: onlyA.length,
+      onlyB: onlyB.length,
+      changed: changed.length,
+    },
+    detail: {
+      onlyA: onlyA.slice(0, maxKeys),
+      onlyB: onlyB.slice(0, maxKeys),
+      changed: changed.slice(0, maxKeys),
+      truncated: onlyA.length > maxKeys || onlyB.length > maxKeys || changed.length > maxKeys,
+    },
+  };
+}
+
+/** Parse and validate the command line. */
+function parseCli(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: false,
+      strict: true,
+      options: {
+        a: { type: 'string' },
+        b: { type: 'string' },
+        'blobs-a': { type: 'string' },
+        'blobs-b': { type: 'string' },
+        'attachments-a': { type: 'string' },
+        'attachments-b': { type: 'string' },
+        'project-json-a': { type: 'string' },
+        'project-json-b': { type: 'string' },
+        'require-same-project': { type: 'boolean', default: false },
+        json: { type: 'boolean', default: false },
+        detail: { type: 'string' },
+        'max-keys': { type: 'string' },
+        'no-run-metadata': { type: 'boolean', default: false },
+      },
+    });
+  } catch (err) {
+    throw new UsageError(err.message);
+  }
+  const opts = parsed.values;
+  if (!opts.a || !opts.b) throw new UsageError('both --a <db> and --b <db> are required');
+  for (const side of ['a', 'b']) {
+    const path = opts[side];
+    if (!existsSync(path) || !statSync(path).isFile()) {
+      throw new UsageError(`input ${side.toUpperCase()} is not a file: ${path}`);
+    }
+  }
+  let maxKeys = DEFAULT_MAX_KEYS;
+  if (opts['max-keys'] !== undefined) {
+    if (!/^\d+$/.test(opts['max-keys'])) {
+      throw new UsageError('--max-keys must be a non-negative integer');
+    }
+    maxKeys = Number(opts['max-keys']);
+  }
+  if (opts.detail && existsSync(opts.detail)) {
+    throw new UsageError(`refusing to overwrite existing detail file: ${opts.detail}`);
+  }
+  return { ...opts, maxKeys };
+}
+
+/** Run the comparison. Returns the summary, the detail body and the exit code. */
+export function compareStores(opts) {
+  const before = { a: snapshotInput(opts.a), b: snapshotInput(opts.b) };
+  const warnings = [];
+  for (const side of ['a', 'b']) {
+    const label = side.toUpperCase();
+    const wal = before[side].sidecars['-wal'];
+    if (wal.exists && wal.size > 0) {
+      warnings.push(
+        `${label}: a ${wal.size}-byte -wal sidecar exists; the immutable open ignores it, so uncheckpointed rows are NOT compared (not checkpointed here)`,
+      );
+    }
+    const journal = before[side].sidecars['-journal'];
+    if (journal.exists && journal.size > 0) {
+      warnings.push(
+        `${label}: a non-empty -journal sidecar exists; the copy may hold an unfinished transaction`,
+      );
+    }
+  }
+
+  const projectJson = {
+    a: readProjectJson(opts['project-json-a']),
+    b: readProjectJson(opts['project-json-b']),
+  };
+  let projectMatch = 'unknown';
+  if (projectJson.a && projectJson.b) {
+    projectMatch = projectJson.a.id === projectJson.b.id ? 'match' : 'mismatch';
+  }
+  if (opts['require-same-project'] && projectMatch !== 'match') {
+    throw new UsageError(
+      projectMatch === 'mismatch'
+        ? '--require-same-project: the project ids differ; nothing was compared'
+        : '--require-same-project: project identity is unknown (give --project-json-a and --project-json-b); nothing was compared',
+    );
+  }
+
+  const tables = {};
+  const tableDetail = {};
+  let schema;
+  let replicas;
+  let sqliteVersion;
+  const dbA = openReadOnly(opts.a);
+  let dbB;
+  try {
+    dbB = openReadOnly(opts.b);
+    sqliteVersion = dbA.prepare('SELECT sqlite_version() AS v').get().v;
+    const listA = listTables(dbA);
+    const listB = listTables(dbB);
+    const setA = new Set(listA.tables);
+    const setB = new Set(listB.tables);
+    schema = {
+      a: { ...readSchemaState(dbA, listA.tables), schemaSqlSha256: listA.schemaSqlSha256 },
+      b: { ...readSchemaState(dbB, listB.tables), schemaSqlSha256: listB.schemaSqlSha256 },
+      excludedA: listA.excluded,
+      excludedB: listB.excluded,
+    };
+    replicas = { a: readReplicaIds(dbA, listA.tables), b: readReplicaIds(dbB, listB.tables) };
+    for (const table of [...new Set([...listA.tables, ...listB.tables])].sort(cmp)) {
+      if (setA.has(table) && setB.has(table)) {
+        const { summary, detail } = compareTable(dbA, dbB, table, opts.maxKeys);
+        tables[table] = summary;
+        tableDetail[table] = detail;
+      } else {
+        const side = setA.has(table) ? 'a' : 'b';
+        tables[table] = describeOneSided(side === 'a' ? dbA : dbB, table, side);
+      }
+    }
+  } finally {
+    dbA.close();
+    if (dbB) dbB.close();
+  }
+
+  const directories = {};
+  const directoryDetail = {};
+  for (const kind of ['blobs', 'attachments']) {
+    const result = compareDirs(opts[`${kind}-a`], opts[`${kind}-b`], opts.maxKeys);
+    directories[kind] = result ? result.summary : null;
+    if (result) directoryDetail[kind] = result.detail;
+  }
+
+  // Programmatic test seam only (not reachable from the CLI): lets a test
+  // disturb an input between the comparison and the closing snapshot.
+  if (typeof opts.beforeFinalSnapshot === 'function') opts.beforeFinalSnapshot();
+  const after = { a: snapshotInput(opts.a), b: snapshotInput(opts.b) };
+  const unchanged = {
+    a: JSON.stringify(before.a) === JSON.stringify(after.a),
+    b: JSON.stringify(before.b) === JSON.stringify(after.b),
+  };
+  const inputsUnchanged = unchanged.a && unchanged.b;
+
+  const entries = Object.values(tables);
+  const both = entries.filter((t) => t.presence === 'both');
+  const sameSet = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const differences = {
+    projectIdentity: projectMatch === 'mismatch',
+    schemaVersion:
+      schema.a.userVersion !== schema.b.userVersion ||
+      schema.a.applicationId !== schema.b.applicationId ||
+      !sameSet(schema.a.migrations, schema.b.migrations),
+    schemaSql: schema.a.schemaSqlSha256 !== schema.b.schemaSqlSha256,
+    tableSet: entries.some((t) => t.presence !== 'both'),
+    columnSet: both.some(
+      (t) => t.columnsOnlyA.length || t.columnsOnlyB.length || t.columnTypeDiffs.length,
+    ),
+    rows: both.some((t) => t.onlyA || t.onlyB || t.changed || t.rowsA !== t.rowsB),
+    directories: Object.values(directories).some((d) => d && (d.onlyA || d.onlyB || d.changed) > 0),
+  };
+  const identical = !Object.values(differences).some(Boolean);
+  const exitCode = !inputsUnchanged
+    ? EXIT_INPUT_CHANGED
+    : identical
+      ? EXIT_IDENTICAL
+      : EXIT_DIFFERENT;
+
+  const comparison = {
+    result: identical ? 'identical' : 'different',
+    inputsUnchanged,
+    differences,
+    warnings,
+    inputs: {
+      a: {
+        before: publicSnapshot(before.a),
+        after: publicSnapshot(after.a),
+        unchanged: unchanged.a,
+      },
+      b: {
+        before: publicSnapshot(before.b),
+        after: publicSnapshot(after.b),
+        unchanged: unchanged.b,
+      },
+    },
+    identity: {
+      projectJsonA: projectJson.a,
+      projectJsonB: projectJson.b,
+      projectMatch,
+      replicaIdsA: replicas.a,
+      replicaIdsB: replicas.b,
+      sharedReplicaIds:
+        replicas.a && replicas.b ? replicas.a.filter((id) => replicas.b.includes(id)).length : null,
+    },
+    schema: {
+      a: schema.a,
+      b: schema.b,
+      tableSetsMatch: !differences.tableSet,
+      columnSetsMatch: !differences.columnSet,
+      schemaSqlMatch: !differences.schemaSql,
+      excludedA: schema.excludedA,
+      excludedB: schema.excludedB,
+    },
+    totals: {
+      tablesBoth: both.length,
+      tablesOnlyA: entries.filter((t) => t.presence === 'a-only').length,
+      tablesOnlyB: entries.filter((t) => t.presence === 'b-only').length,
+      tablesWithRowDifferences: both.filter((t) => t.onlyA || t.onlyB || t.changed).length,
+      rowsOnlyA: both.reduce((sum, t) => sum + t.onlyA, 0),
+      rowsOnlyB: both.reduce((sum, t) => sum + t.onlyB, 0),
+      rowsChanged: both.reduce((sum, t) => sum + (t.changed ?? 0), 0),
+    },
+    tables,
+    directories,
+  };
+  const runMetadata = {
+    startedAt: opts.startedAt,
+    finishedAt: new Date().toISOString(),
+    node: process.version,
+    sqlite: sqliteVersion,
+    openMode: 'file: URI, mode=ro&immutable=1, readOnly: true, PRAGMA query_only=1',
+    maxKeys: opts.maxKeys,
+    paths: {
+      a: resolve(opts.a),
+      b: resolve(opts.b),
+      blobsA: opts['blobs-a'] ? resolve(opts['blobs-a']) : null,
+      blobsB: opts['blobs-b'] ? resolve(opts['blobs-b']) : null,
+      attachmentsA: opts['attachments-a'] ? resolve(opts['attachments-a']) : null,
+      attachmentsB: opts['attachments-b'] ? resolve(opts['attachments-b']) : null,
+    },
+    mtimeMs: { a: before.a.db.mtimeMs, b: before.b.db.mtimeMs },
+  };
+  return { comparison, tableDetail, directoryDetail, runMetadata, exitCode };
+}
+
+/** Render the summary as a readable text report. */
+function renderText(comparison, exitCode) {
+  const lines = [];
+  const c = comparison;
+  lines.push(`store-compare: ${c.result.toUpperCase()} (exit ${exitCode})`);
+  if (!c.inputsUnchanged) lines.push('!! AN INPUT CHANGED DURING THE RUN — result is not reliable');
+  for (const w of c.warnings) lines.push(`warning: ${w}`);
+  lines.push('', 'inputs');
+  for (const side of ['a', 'b']) {
+    const input = c.inputs[side];
+    const sidecars = Object.entries(input.before.sidecars)
+      .filter(([, s]) => s.exists)
+      .map(([suffix, s]) => `${suffix}=${s.size}B`);
+    lines.push(
+      `  ${side.toUpperCase()} sha256 ${input.before.db.sha256} size ${input.before.db.size} sidecars ${sidecars.join(',') || 'none'} unchanged ${input.unchanged}`,
+    );
+  }
+  lines.push('', 'identity');
+  for (const side of ['A', 'B']) {
+    const pj = c.identity[`projectJson${side}`];
+    const ids = c.identity[`replicaIds${side}`];
+    lines.push(
+      `  ${side} project ${pj ? `${pj.id} (${pj.name ?? 'unnamed'}, schema ${pj.schemaVersion})` : 'not given'} · replicas ${ids ? ids.length : 'no _sync_replica table'}`,
+    );
+  }
+  lines.push(`  project match: ${c.identity.projectMatch}`);
+  lines.push('', 'schema');
+  for (const side of ['a', 'b']) {
+    const s = c.schema[side];
+    const m = s.migrations;
+    lines.push(
+      `  ${side.toUpperCase()} user_version ${s.userVersion} · migrations ${m ? `${m.count} (last ${m.lastName ?? 'n/a'}, unapplied ${m.unapplied ?? 'n/a'}, journal ${m.journalSha256.slice(0, 12)})` : 'no journal table'} · schema sql ${s.schemaSqlSha256.slice(0, 12)}`,
+    );
+  }
+  lines.push(
+    `  table sets match: ${c.schema.tableSetsMatch} · column sets match: ${c.schema.columnSetsMatch} · schema sql match: ${c.schema.schemaSqlMatch}`,
+  );
+  const excluded = new Map();
+  for (const e of [...c.schema.excludedA, ...c.schema.excludedB]) excluded.set(e.name, e.reason);
+  for (const name of [...excluded.keys()].sort(cmp)) {
+    lines.push(`  excluded: ${name} — ${excluded.get(name)}`);
+  }
+
+  const t = c.totals;
+  lines.push(
+    '',
+    `tables: ${t.tablesBoth} in both, ${t.tablesOnlyA} only in A, ${t.tablesOnlyB} only in B · rows only-A ${t.rowsOnlyA}, only-B ${t.rowsOnlyB}, changed ${t.rowsChanged}`,
+  );
+  const header = ['table', 'presence', 'key', 'rowsA', 'rowsB', 'onlyA', 'onlyB', 'changed'];
+  const show = (v) => (v === null || v === undefined ? '-' : String(v));
+  const rows = Object.entries(c.tables).map(([name, tb]) => [
+    name,
+    tb.presence,
+    tb.presence === 'both'
+      ? tb.keyMode === 'row-hash'
+        ? 'row-hash'
+        : `${tb.keyMode}(${tb.keyColumns.join(',')})`
+      : '-',
+    show(tb.rowsA),
+    show(tb.rowsB),
+    show(tb.onlyA),
+    show(tb.onlyB),
+    show(tb.changed),
+  ]);
+  const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+  const fmt = (r) =>
+    `  ${r
+      .map((cell, i) => cell.padEnd(widths[i]))
+      .join('  ')
+      .trimEnd()}`;
+  lines.push(fmt(header));
+  for (const r of rows) lines.push(fmt(r));
+  for (const [name, tb] of Object.entries(c.tables)) {
+    if (tb.presence !== 'both') continue;
+    if (tb.columnsOnlyA.length)
+      lines.push(`  ${name}: columns only in A: ${tb.columnsOnlyA.join(', ')}`);
+    if (tb.columnsOnlyB.length)
+      lines.push(`  ${name}: columns only in B: ${tb.columnsOnlyB.join(', ')}`);
+    if (tb.columnTypeDiffs.length)
+      lines.push(`  ${name}: declared type differs: ${tb.columnTypeDiffs.join(', ')}`);
+    if (tb.keyNote) lines.push(`  ${name}: ${tb.keyNote}`);
+    const cols = Object.entries(tb.changedColumns ?? {});
+    if (cols.length) {
+      lines.push(
+        `  ${name}: changed columns: ${cols.map(([col, n]) => `${col}(${n})`).join(', ')}`,
+      );
+    }
+    if (tb.changedColumnsUndetermined)
+      lines.push(
+        `  ${name}: ${tb.changedColumnsUndetermined} changed key(s) not attributable to columns`,
+      );
+    if (tb.nullKeyRowsA || tb.nullKeyRowsB)
+      lines.push(`  ${name}: rows with NULL key parts: A ${tb.nullKeyRowsA}, B ${tb.nullKeyRowsB}`);
+    if (tb.duplicateKeyRowsA || tb.duplicateKeyRowsB)
+      lines.push(
+        `  ${name}: rows repeating a key: A ${tb.duplicateKeyRowsA}, B ${tb.duplicateKeyRowsB}`,
+      );
+  }
+  lines.push('', 'directories');
+  for (const [kind, d] of Object.entries(c.directories)) {
+    lines.push(
+      d
+        ? `  ${kind}: files A ${d.filesA}, B ${d.filesB} · same ${d.same}, only-A ${d.onlyA}, only-B ${d.onlyB}, changed ${d.changed}`
+        : `  ${kind}: not compared`,
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** Write the private detail artifact: exclusive create, mode 0600. */
+function writeDetail(path, body) {
+  let fd;
+  try {
+    fd = openSync(path, 'wx', 0o600);
+  } catch (err) {
+    throw new UsageError(
+      err.code === 'EEXIST'
+        ? `refusing to overwrite existing detail file: ${path}`
+        : `cannot create detail file ${path}: ${err.message}`,
+    );
+  }
+  try {
+    fchmodSync(fd, 0o600);
+    writeSync(fd, body);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** CLI entry point. Returns the process exit code. */
+export function main(argv) {
+  const startedAt = new Date().toISOString();
+  let result;
+  let opts;
+  try {
+    opts = parseCli(argv);
+    result = compareStores({ ...opts, startedAt });
+    const meta = opts['no-run-metadata'] ? {} : { runMetadata: result.runMetadata };
+    const head = { tool: 'store-compare', formatVersion: FORMAT_VERSION };
+    if (opts.detail) {
+      const detail = {
+        ...head,
+        comparison: result.comparison,
+        tableDetail: result.tableDetail,
+        directoryDetail: result.directoryDetail,
+        ...meta,
+      };
+      writeDetail(opts.detail, `${JSON.stringify(detail, null, 2)}\n`);
+    }
+    process.stdout.write(
+      opts.json
+        ? `${JSON.stringify({ ...head, comparison: result.comparison, ...meta }, null, 2)}\n`
+        : renderText(result.comparison, result.exitCode),
+    );
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    process.stderr.write(`store-compare: ${err.message}\n`);
+    return EXIT_USAGE;
+  }
+  for (const w of result.comparison.warnings)
+    process.stderr.write(`store-compare: warning: ${w}\n`);
+  if (result.exitCode === EXIT_INPUT_CHANGED) {
+    process.stderr.write('store-compare: AN INPUT CHANGED DURING THE RUN (exit 3)\n');
+  }
+  return result.exitCode;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = main(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`store-compare: ${err.stack ?? err}\n`);
+    process.exitCode = EXIT_USAGE;
+  }
+}

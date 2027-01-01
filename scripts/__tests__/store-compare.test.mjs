@@ -1,0 +1,621 @@
+/**
+ * Tests for scripts/store-compare.mjs — the read-only two-store comparator.
+ *
+ * Every store here is synthetic and lives under the system temp directory.
+ * No real CLEO store is opened.
+ *
+ * Runs under `node --test scripts/__tests__/store-compare.test.mjs` and, because
+ * `scripts/__tests__/*.test.mjs` is also the `scripts` vitest project, under
+ * vitest: the runner is chosen at import time and assertions use node:assert.
+ *
+ * @task T16824
+ */
+
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { compareStores, DEFAULT_MAX_KEYS } from '../store-compare.mjs';
+
+const { describe, it } = process.env.VITEST ? await import('vitest') : await import('node:test');
+
+const SCRIPT = fileURLToPath(new URL('../store-compare.mjs', import.meta.url));
+const CANARY = 'SECRET-CANARY-9931';
+const ROOT = mkdtempSync(join(tmpdir(), 'store-compare-test-'));
+process.on('exit', () => rmSync(ROOT, { recursive: true, force: true }));
+
+const SCHEMA = `
+  CREATE TABLE tasks_tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, notes TEXT,
+    created_at TEXT, updated_at TEXT);
+  CREATE TABLE tasks_task_dependencies (task_id TEXT, depends_on TEXT,
+    PRIMARY KEY (task_id, depends_on));
+  CREATE TABLE tasks_task_labels (uid TEXT, task_id TEXT, label TEXT);
+  CREATE TABLE tasks_audit_log (action, at);
+  CREATE TABLE tasks_evidence_bindings (task_id TEXT, gate TEXT, atom TEXT,
+    PRIMARY KEY (task_id, gate));
+  CREATE TABLE docs_documents (slug TEXT PRIMARY KEY, kind TEXT, body_sha TEXT);
+  CREATE TABLE docs_links (doc_slug TEXT, task_id TEXT, PRIMARY KEY (doc_slug, task_id));
+  CREATE TABLE brain_decisions (id TEXT PRIMARY KEY, decision TEXT, rationale TEXT);
+  CREATE TABLE tasks_empty (id TEXT PRIMARY KEY, v TEXT);
+  CREATE TABLE typed (id INTEGER PRIMARY KEY, v);
+  CREATE VIRTUAL TABLE brain_fts USING fts5(content);
+  CREATE TABLE _sync_replica (replica_id TEXT PRIMARY KEY, device_id TEXT);
+  CREATE TABLE __drizzle_migrations (id INTEGER PRIMARY KEY, hash TEXT NOT NULL,
+    created_at NUMERIC, name TEXT, applied_at TEXT);
+`;
+
+const SEED = `
+  INSERT INTO tasks_tasks VALUES
+    ('T1', 'first', 'done', 'n1 ${CANARY}', '2026-01-01', '2026-01-02'),
+    ('T-KEY-77', 'second', 'pending', 'n2 ${CANARY}', '2026-02-01', '2026-02-02');
+  INSERT INTO tasks_task_dependencies VALUES ('T-KEY-77', 'T1'), ('T1', NULL);
+  INSERT INTO tasks_task_labels VALUES ('u1', 'T1', 'bug'), ('u2', 'T-KEY-77', 'feat');
+  INSERT INTO tasks_audit_log VALUES ('create', '2026-01-01'), ('complete', '2026-01-02');
+  INSERT INTO tasks_evidence_bindings VALUES ('T1', 'implemented', 'commit:abc ${CANARY}');
+  INSERT INTO docs_documents VALUES ('spec-one', 'spec', 'aaa');
+  INSERT INTO docs_links VALUES ('spec-one', 'T1');
+  INSERT INTO brain_decisions VALUES ('D1', 'use sqlite ${CANARY}', 'because');
+  INSERT INTO typed VALUES (1, 1), (2, 'two');
+  INSERT INTO brain_fts (content) VALUES ('indexed ${CANARY}');
+  INSERT INTO _sync_replica VALUES ('replica-base', 'device-${CANARY}');
+  INSERT INTO __drizzle_migrations (hash, created_at, name, applied_at) VALUES
+    ('h1', 1, '0001_init', '2026-01-01'), ('h2', 2, '0002_more', '2026-01-02');
+`;
+
+let counter = 0;
+/** A fresh directory for one test case. */
+function caseDir() {
+  const dir = join(ROOT, `case-${++counter}`);
+  mkdirSync(dir);
+  return dir;
+}
+
+/** Build a synthetic store: the shared schema + seed, then `extraSql`. */
+function buildStore(dir, name, extraSql = '') {
+  const path = join(dir, name);
+  const db = new DatabaseSync(path);
+  db.exec(SCHEMA);
+  db.exec(SEED);
+  if (extraSql) db.exec(extraSql);
+  db.close();
+  return path;
+}
+
+/** A pair of stores in a fresh directory. */
+function pair(sqlA = '', sqlB = '') {
+  const dir = caseDir();
+  return { dir, a: buildStore(dir, 'a.db', sqlA), b: buildStore(dir, 'b.db', sqlB) };
+}
+
+function run(args) {
+  const res = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+  return { status: res.status, stdout: res.stdout, stderr: res.stderr };
+}
+
+/** Run with `--json --no-run-metadata` and parse the summary. */
+function runJson(a, b, extra = []) {
+  const res = run(['--a', a, '--b', b, '--json', '--no-run-metadata', ...extra]);
+  return { ...res, summary: res.stdout ? JSON.parse(res.stdout) : null };
+}
+
+const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+const keyOf = (...parts) => parts.map((p) => (p === null ? ['null', null] : ['text', p]));
+
+describe('store-compare', () => {
+  it('reports identical stores as identical, byte-for-byte reproducibly', () => {
+    const { dir, a, b } = pair();
+    const first = runJson(a, b, ['--detail', join(dir, 'd1.json')]);
+    const second = runJson(a, b, ['--detail', join(dir, 'd2.json')]);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.summary.comparison.result, 'identical');
+    assert.equal(first.stdout, second.stdout);
+    assert.equal(
+      readFileSync(join(dir, 'd1.json'), 'utf8'),
+      readFileSync(join(dir, 'd2.json'), 'utf8'),
+    );
+    assert.equal(first.summary.runMetadata, undefined);
+    assert.deepEqual(first.summary.comparison.totals, {
+      tablesBoth: 12,
+      tablesOnlyA: 0,
+      tablesOnlyB: 0,
+      tablesWithRowDifferences: 0,
+      rowsOnlyA: 0,
+      rowsOnlyB: 0,
+      rowsChanged: 0,
+    });
+
+    const text = run(['--a', a, '--b', b]);
+    assert.equal(text.status, 0);
+    assert.equal(text.stdout, run(['--a', a, '--b', b]).stdout);
+    assert.match(text.stdout, /^store-compare: IDENTICAL \(exit 0\)/);
+
+    const withMeta = JSON.parse(run(['--a', a, '--b', b, '--json']).stdout);
+    assert.equal(typeof withMeta.runMetadata.startedAt, 'string');
+    assert.match(withMeta.runMetadata.openMode, /immutable=1/);
+  });
+
+  it('reports a task edited on one side as changed, with column names and no values', () => {
+    const { dir, a, b } = pair(
+      '',
+      `UPDATE tasks_tasks SET title = 'second edited', notes = 'n2 ${CANARY}-B',
+         updated_at = '2026-03-03' WHERE id = 'T-KEY-77'`,
+    );
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1, res.stderr);
+    const t = res.summary.comparison.tables.tasks_tasks;
+    assert.deepEqual(
+      {
+        keyMode: t.keyMode,
+        keyColumns: t.keyColumns,
+        onlyA: t.onlyA,
+        onlyB: t.onlyB,
+        changed: t.changed,
+      },
+      { keyMode: 'primary-key', keyColumns: ['id'], onlyA: 0, onlyB: 0, changed: 1 },
+    );
+    assert.deepEqual(t.changedColumns, { notes: 1, title: 1, updated_at: 1 });
+
+    const detailText = readFileSync(detailPath, 'utf8');
+    const detail = JSON.parse(detailText);
+    const changed = detail.tableDetail.tasks_tasks.changed;
+    assert.equal(changed.length, 1);
+    assert.deepEqual(changed[0].key, keyOf('T-KEY-77'));
+    assert.deepEqual(changed[0].columns, ['notes', 'title', 'updated_at']);
+    assert.match(changed[0].rowHashA, /^[0-9a-f]{64}$/);
+    assert.notEqual(changed[0].rowHashA, changed[0].rowHashB);
+
+    const text = run(['--a', a, '--b', b]);
+    for (const out of [res.stdout, res.stderr, text.stdout, text.stderr, detailText]) {
+      assert.ok(!out.includes(CANARY), 'a non-key column value leaked');
+      assert.ok(!out.includes('second edited'), 'a non-key column value leaked');
+    }
+    // Key values belong to the detail artifact only.
+    assert.ok(detailText.includes('T-KEY-77'));
+    assert.ok(!res.stdout.includes('T-KEY-77'));
+    assert.ok(!text.stdout.includes('T-KEY-77'));
+    assert.match(
+      text.stdout,
+      /tasks_tasks: changed columns: notes\(1\), title\(1\), updated_at\(1\)/,
+    );
+  });
+
+  it('reports source-only older rows and target-only rows', () => {
+    const { dir, a, b } = pair(
+      `INSERT INTO tasks_tasks VALUES ('T-OLD-1', 'old', 'done', 'x', '2020-01-01', '2020-01-02'),
+         ('T-OLD-2', 'older', 'done', 'x', '2019-01-01', '2019-01-02')`,
+      `INSERT INTO tasks_tasks VALUES ('T-NEW-9', 'new', 'pending', 'y', '2026-09-01', '2026-09-02')`,
+    );
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1);
+    const t = res.summary.comparison.tables.tasks_tasks;
+    assert.deepEqual([t.rowsA, t.rowsB, t.onlyA, t.onlyB, t.changed], [4, 3, 2, 1, 0]);
+    const d = JSON.parse(readFileSync(detailPath, 'utf8')).tableDetail.tasks_tasks;
+    assert.deepEqual(
+      d.onlyA.map((e) => e.key),
+      [keyOf('T-OLD-1'), keyOf('T-OLD-2')],
+    );
+    assert.deepEqual(
+      d.onlyB.map((e) => e.key),
+      [keyOf('T-NEW-9')],
+    );
+    assert.equal(d.truncated, false);
+
+    const capped = join(dir, 'capped.json');
+    assert.equal(runJson(a, b, ['--detail', capped, '--max-keys', '1']).status, 1);
+    const c = JSON.parse(readFileSync(capped, 'utf8'));
+    assert.equal(c.tableDetail.tasks_tasks.onlyA.length, 1);
+    assert.equal(c.tableDetail.tasks_tasks.truncated, true);
+    assert.equal(c.comparison.tables.tasks_tasks.onlyA, 2);
+  });
+
+  it('reports docs, decision, evidence and link table differences', () => {
+    const { dir, a, b } = pair(
+      `INSERT INTO docs_documents VALUES ('adr-a', 'adr', 'bbb');
+       INSERT INTO docs_links VALUES ('adr-a', 'T1');
+       INSERT INTO brain_decisions VALUES ('D-A', 'only a', 'r')`,
+      `UPDATE docs_documents SET body_sha = 'zzz' WHERE slug = 'spec-one';
+       UPDATE brain_decisions SET rationale = 'revised' WHERE id = 'D1';
+       UPDATE tasks_evidence_bindings SET atom = 'commit:def' WHERE task_id = 'T1';
+       INSERT INTO tasks_evidence_bindings VALUES ('T1', 'testsPassed', 'tool:test');
+       INSERT INTO docs_links VALUES ('spec-one', 'T-KEY-77')`,
+    );
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1);
+    const counts = (name) => {
+      const t = res.summary.comparison.tables[name];
+      return [t.onlyA, t.onlyB, t.changed];
+    };
+    assert.deepEqual(counts('docs_documents'), [1, 0, 1]);
+    assert.deepEqual(counts('docs_links'), [1, 1, 0]);
+    assert.deepEqual(counts('brain_decisions'), [1, 0, 1]);
+    assert.deepEqual(counts('tasks_evidence_bindings'), [0, 1, 1]);
+    assert.deepEqual(res.summary.comparison.tables.brain_decisions.changedColumns, {
+      rationale: 1,
+    });
+    const d = JSON.parse(readFileSync(detailPath, 'utf8')).tableDetail;
+    assert.deepEqual(d.tasks_evidence_bindings.keyColumns, ['task_id', 'gate']);
+    assert.deepEqual(d.tasks_evidence_bindings.changed[0].key, keyOf('T1', 'implemented'));
+    assert.deepEqual(d.tasks_evidence_bindings.changed[0].columns, ['atom']);
+    assert.deepEqual(d.tasks_evidence_bindings.onlyB[0].key, keyOf('T1', 'testsPassed'));
+    assert.equal(res.summary.comparison.totals.tablesWithRowDifferences, 4);
+  });
+
+  it('handles empty tables and a table absent on one side', () => {
+    const { a, b } = pair(`CREATE TABLE brain_extra (id TEXT PRIMARY KEY, v TEXT);
+      INSERT INTO brain_extra VALUES ('x', 'y'), ('z', 'w')`);
+    const res = runJson(a, b);
+    assert.equal(res.status, 1);
+    const c = res.summary.comparison;
+    assert.deepEqual(c.tables.brain_extra, {
+      presence: 'a-only',
+      rowsA: 2,
+      rowsB: null,
+      columns: ['id', 'v'],
+    });
+    const empty = c.tables.tasks_empty;
+    assert.deepEqual([empty.presence, empty.rowsA, empty.rowsB, empty.changed], ['both', 0, 0, 0]);
+    assert.equal(c.schema.tableSetsMatch, false);
+    assert.equal(c.differences.tableSet, true);
+    assert.equal(c.differences.rows, false);
+    assert.equal(c.totals.tablesOnlyA, 1);
+  });
+
+  it('reports a column-set mismatch without calling shared-equal rows changed', () => {
+    const { a, b } = pair(
+      '',
+      `ALTER TABLE tasks_tasks ADD COLUMN priority TEXT; UPDATE tasks_tasks SET priority = 'high'`,
+    );
+    const res = runJson(a, b);
+    assert.equal(res.status, 1);
+    const t = res.summary.comparison.tables.tasks_tasks;
+    assert.deepEqual(t.columnsOnlyB, ['priority']);
+    assert.deepEqual(t.columnsOnlyA, []);
+    assert.equal(t.changed, 0);
+    assert.equal(res.summary.comparison.schema.columnSetsMatch, false);
+    assert.equal(res.summary.comparison.differences.rows, false);
+  });
+
+  it('keys composite primary keys and treats NULL key parts deterministically', () => {
+    const { dir, a, b } = pair(
+      `INSERT INTO tasks_task_dependencies VALUES ('T1', 'T3')`,
+      `INSERT INTO tasks_task_dependencies VALUES (NULL, 'X')`,
+    );
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1);
+    const t = res.summary.comparison.tables.tasks_task_dependencies;
+    assert.deepEqual(t.keyColumns, ['task_id', 'depends_on']);
+    // ('T1', NULL) is on both sides and must pair up as the same row.
+    assert.deepEqual([t.onlyA, t.onlyB, t.changed], [1, 1, 0]);
+    assert.deepEqual([t.nullKeyRowsA, t.nullKeyRowsB], [1, 2]);
+    const d = JSON.parse(readFileSync(detailPath, 'utf8')).tableDetail.tasks_task_dependencies;
+    assert.deepEqual(d.onlyA[0].key, keyOf('T1', 'T3'));
+    assert.deepEqual(d.onlyB[0].key, keyOf(null, 'X'));
+  });
+
+  it('distinguishes 1 from "1" and compares keyless tables by row hash', () => {
+    const { dir, a, b } = pair(
+      `INSERT INTO tasks_audit_log VALUES (1, 'same'), ('dup', 'd'), ('dup', 'd')`,
+      `UPDATE typed SET v = '1' WHERE id = 1;
+       INSERT INTO tasks_audit_log VALUES ('1', 'same'), ('dup', 'd')`,
+    );
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1);
+    const typed = res.summary.comparison.tables.typed;
+    assert.equal(typed.changed, 1);
+    assert.deepEqual(typed.changedColumns, { v: 1 });
+    const log = res.summary.comparison.tables.tasks_audit_log;
+    assert.equal(log.keyMode, 'row-hash');
+    assert.match(log.keyNote, /whole-row hash/);
+    // A: the integer-1 row plus one surplus duplicate; B: the text-"1" row.
+    assert.deepEqual([log.onlyA, log.onlyB, log.changed], [2, 1, null]);
+    const d = JSON.parse(readFileSync(detailPath, 'utf8')).tableDetail;
+    assert.deepEqual(d.typed.changed[0].key, [['integer', '1']]);
+    assert.equal(d.tasks_audit_log.onlyA.length, 2);
+    assert.ok(
+      d.tasks_audit_log.onlyA.every((e) => /^[0-9a-f]{64}$/.test(e.rowHash) && e.count === 1),
+    );
+  });
+
+  it('keys a table with no primary key on uid', () => {
+    const { a, b } = pair(
+      `INSERT INTO tasks_task_labels VALUES ('u3', 'T1', 'only-a')`,
+      `UPDATE tasks_task_labels SET label = 'chore' WHERE uid = 'u2'`,
+    );
+    const res = runJson(a, b);
+    const t = res.summary.comparison.tables.tasks_task_labels;
+    assert.deepEqual([t.keyMode, t.keyColumns], ['uid', ['uid']]);
+    assert.deepEqual([t.onlyA, t.onlyB, t.changed], [1, 0, 1]);
+    assert.deepEqual(t.changedColumns, { label: 1 });
+  });
+
+  it('excludes FTS virtual and shadow tables, and says why', () => {
+    const { a, b } = pair('', `INSERT INTO brain_fts (content) VALUES ('b only')`);
+    const res = runJson(a, b);
+    const c = res.summary.comparison;
+    const excluded = Object.fromEntries(c.schema.excludedA.map((e) => [e.name, e.reason]));
+    assert.match(excluded.brain_fts, /virtual table/);
+    for (const name of [
+      'brain_fts_data',
+      'brain_fts_idx',
+      'brain_fts_content',
+      'brain_fts_docsize',
+      'brain_fts_config',
+    ]) {
+      assert.match(excluded[name], /shadow table/);
+      assert.equal(c.tables[name], undefined);
+    }
+    assert.equal(c.tables.brain_fts, undefined);
+    assert.ok(Object.keys(c.tables).every((name) => !name.startsWith('sqlite_')));
+    // FTS content is out of scope, so an FTS-only difference is not a row difference.
+    assert.equal(res.status, 0);
+  });
+
+  it('inventories blob and attachment directories by path, size and hash', () => {
+    const { dir, a, b } = pair();
+    for (const side of ['a', 'b']) {
+      mkdirSync(join(dir, `blobs-${side}`, 'sha256', 'ab'), { recursive: true });
+      mkdirSync(join(dir, `att-${side}`));
+      writeFileSync(join(dir, `blobs-${side}`, 'sha256', 'ab', 'same.md'), 'same');
+      writeFileSync(join(dir, `blobs-${side}`, 'changed.md'), `${CANARY} ${side}`);
+      writeFileSync(join(dir, `att-${side}`, 'same.bin'), 'same');
+    }
+    writeFileSync(join(dir, 'blobs-a', 'only-a.md'), 'a');
+    writeFileSync(join(dir, 'blobs-b', 'sha256', 'ab', 'only-b.md'), 'b');
+    const detailPath = join(dir, 'detail.json');
+    const res = runJson(a, b, [
+      '--blobs-a',
+      join(dir, 'blobs-a'),
+      '--blobs-b',
+      join(dir, 'blobs-b'),
+      '--attachments-a',
+      join(dir, 'att-a'),
+      '--attachments-b',
+      join(dir, 'att-b'),
+      '--detail',
+      detailPath,
+    ]);
+    assert.equal(res.status, 1);
+    const dirs = res.summary.comparison.directories;
+    assert.deepEqual(
+      [
+        dirs.blobs.filesA,
+        dirs.blobs.filesB,
+        dirs.blobs.same,
+        dirs.blobs.onlyA,
+        dirs.blobs.onlyB,
+        dirs.blobs.changed,
+      ],
+      [3, 3, 1, 1, 1, 1],
+    );
+    assert.deepEqual(
+      [dirs.attachments.same, dirs.attachments.onlyA, dirs.attachments.changed],
+      [1, 0, 0],
+    );
+    assert.equal(res.summary.comparison.differences.rows, false);
+    const detailText = readFileSync(detailPath, 'utf8');
+    const d = JSON.parse(detailText).directoryDetail.blobs;
+    assert.deepEqual(
+      d.onlyA.map((e) => e.path),
+      ['only-a.md'],
+    );
+    assert.deepEqual(
+      d.onlyB.map((e) => e.path),
+      ['sha256/ab/only-b.md'],
+    );
+    assert.equal(d.changed[0].path, 'changed.md');
+    assert.equal(d.changed[0].sha256A, sha(join(dir, 'blobs-a', 'changed.md')));
+    assert.ok(!detailText.includes(CANARY) && !res.stdout.includes(CANARY));
+
+    const oneSided = run(['--a', a, '--b', b, '--blobs-a', join(dir, 'blobs-a')]);
+    assert.equal(oneSided.status, 2);
+  });
+
+  it('exits 2 on a missing input or a bad flag, printing nothing to stdout', () => {
+    const { dir, a, b } = pair();
+    const missing = run(['--a', a, '--b', join(dir, 'nope.db')]);
+    assert.equal(missing.status, 2);
+    assert.equal(missing.stdout, '');
+    assert.match(missing.stderr, /input B is not a file/);
+    assert.equal(run(['--a', a]).status, 2);
+    assert.equal(run(['--a', a, '--b', b, '--bogus']).status, 2);
+    assert.equal(run(['--a', a, '--b', b, '--max-keys', 'x']).status, 2);
+    const notDb = join(dir, 'not-a-db');
+    writeFileSync(notDb, 'this is not sqlite, it is just text that is long enough to read');
+    const bad = run(['--a', a, '--b', notDb]);
+    assert.equal(bad.status, 2);
+    assert.equal(readFileSync(notDb, 'utf8').startsWith('this is not sqlite'), true);
+  });
+
+  it('reports project identity, and refuses a mismatch only under --require-same-project', () => {
+    const { dir, a, b } = pair('', `UPDATE _sync_replica SET replica_id = 'replica-other'`);
+    const pj = (name, id) => {
+      const path = join(dir, name);
+      writeFileSync(path, JSON.stringify({ schemaVersion: 1, id, name: `proj-${id}` }));
+      return path;
+    };
+    const one = pj('one.json', 'proj-aaa');
+    const same = pj('same.json', 'proj-aaa');
+    const other = pj('other.json', 'proj-bbb');
+
+    const match = runJson(a, b, [
+      '--project-json-a',
+      one,
+      '--project-json-b',
+      same,
+      '--require-same-project',
+    ]);
+    const id = match.summary.comparison.identity;
+    assert.equal(id.projectMatch, 'match');
+    assert.deepEqual(id.projectJsonA, { schemaVersion: 1, id: 'proj-aaa', name: 'proj-proj-aaa' });
+    assert.deepEqual(
+      [id.replicaIdsA, id.replicaIdsB, id.sharedReplicaIds],
+      [['replica-base'], ['replica-other'], 0],
+    );
+    // The replica row differs, so the stores differ — but the project matches.
+    assert.equal(match.status, 1);
+    assert.equal(match.summary.comparison.differences.projectIdentity, false);
+
+    const mismatch = runJson(a, a, ['--project-json-a', one, '--project-json-b', other]);
+    assert.equal(mismatch.status, 1);
+    assert.equal(mismatch.summary.comparison.identity.projectMatch, 'mismatch');
+    assert.equal(mismatch.summary.comparison.differences.projectIdentity, true);
+    assert.equal(mismatch.summary.comparison.differences.rows, false);
+
+    const refused = runJson(a, a, [
+      '--project-json-a',
+      one,
+      '--project-json-b',
+      other,
+      '--require-same-project',
+    ]);
+    assert.equal(refused.status, 2);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, /project ids differ/);
+
+    const unknown = runJson(a, a, ['--require-same-project']);
+    assert.equal(unknown.status, 2);
+    assert.match(unknown.stderr, /identity is unknown/);
+    assert.equal(runJson(a, a).summary.comparison.identity.projectMatch, 'unknown');
+  });
+
+  it('reports schema version and migration state per side', () => {
+    const { a, b } = pair(
+      '',
+      `PRAGMA user_version = 7;
+       INSERT INTO __drizzle_migrations (hash, created_at, name, applied_at)
+         VALUES ('h3', 3, '0003_next', NULL)`,
+    );
+    const res = runJson(a, b);
+    const s = res.summary.comparison.schema;
+    assert.equal(s.a.userVersion, 0);
+    assert.equal(s.b.userVersion, 7);
+    assert.deepEqual(
+      [s.a.migrations.count, s.a.migrations.lastName, s.a.migrations.unapplied],
+      [2, '0002_more', 0],
+    );
+    assert.deepEqual(
+      [s.b.migrations.count, s.b.migrations.lastName, s.b.migrations.unapplied],
+      [3, '0003_next', 1],
+    );
+    assert.notEqual(s.a.migrations.journalSha256, s.b.migrations.journalSha256);
+    assert.equal(s.schemaSqlMatch, true);
+    assert.equal(res.summary.comparison.differences.schemaVersion, true);
+    assert.equal(res.status, 1);
+  });
+
+  it('writes the detail artifact with mode 0600 and refuses to overwrite', () => {
+    const { dir, a, b } = pair();
+    const detailPath = join(dir, 'detail.json');
+    assert.equal(runJson(a, b, ['--detail', detailPath]).status, 0);
+    assert.equal(statSync(detailPath).mode & 0o777, 0o600);
+    const original = readFileSync(detailPath, 'utf8');
+    const again = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(again.status, 2);
+    assert.equal(again.stdout, '');
+    assert.match(again.stderr, /refusing to overwrite/);
+    assert.equal(readFileSync(detailPath, 'utf8'), original);
+  });
+
+  it('leaves both inputs byte-identical and creates no sidecar', () => {
+    const { dir, a, b } = pair('', `UPDATE tasks_tasks SET status = 'blocked'`);
+    const before = {
+      a: sha(a),
+      b: sha(b),
+      files: readdirSync(dir).sort(),
+      mtime: statSync(a).mtimeMs,
+    };
+    const res = runJson(a, b);
+    assert.equal(res.status, 1);
+    assert.deepEqual(
+      { a: sha(a), b: sha(b), files: readdirSync(dir).sort(), mtime: statSync(a).mtimeMs },
+      before,
+    );
+    const inputs = res.summary.comparison.inputs;
+    assert.equal(inputs.a.before.db.sha256, before.a);
+    assert.equal(inputs.b.before.db.sha256, before.b);
+    assert.deepEqual(inputs.a.before, inputs.a.after);
+    assert.deepEqual(inputs.b.before, inputs.b.after);
+    assert.equal(res.summary.comparison.inputsUnchanged, true);
+    assert.deepEqual(inputs.a.before.sidecars, {
+      '-wal': { exists: false },
+      '-shm': { exists: false },
+      '-journal': { exists: false },
+    });
+  });
+
+  it('warns about a non-empty -wal sidecar, without checkpointing or creating -shm', () => {
+    const dir = caseDir();
+    const live = join(dir, 'live.db');
+    const db = new DatabaseSync(live);
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec(SCHEMA);
+    db.exec(SEED);
+    const a = join(dir, 'a.db');
+    // Copy the main file and its log while the writer is still open: a store
+    // copy holding uncheckpointed rows.
+    copyFileSync(live, a);
+    copyFileSync(`${live}-wal`, `${a}-wal`);
+    db.close();
+    assert.ok(statSync(`${a}-wal`).size > 0);
+    const before = [sha(a), sha(`${a}-wal`)];
+
+    const res = runJson(a, a);
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /-wal sidecar exists/);
+    assert.equal(res.summary.comparison.warnings.length, 2);
+    assert.match(res.summary.comparison.warnings[0], /uncheckpointed rows are NOT compared/);
+    assert.equal(res.summary.comparison.inputs.a.before.sidecars['-wal'].sha256, before[1]);
+    assert.deepEqual([sha(a), sha(`${a}-wal`)], before);
+    assert.equal(existsSync(`${a}-shm`), false);
+  });
+
+  it('exits 3 when an input changes during the run', () => {
+    const { a, b } = pair();
+    const base = { a, b, maxKeys: DEFAULT_MAX_KEYS, startedAt: 'test' };
+    assert.equal(compareStores(base).exitCode, 0);
+
+    const appeared = compareStores({
+      ...base,
+      beforeFinalSnapshot: () => writeFileSync(`${b}-shm`, 'x'),
+    });
+    assert.equal(appeared.exitCode, 3);
+    assert.equal(appeared.comparison.inputsUnchanged, false);
+    assert.equal(appeared.comparison.inputs.a.unchanged, true);
+    assert.equal(appeared.comparison.inputs.b.unchanged, false);
+    assert.equal(appeared.comparison.inputs.b.after.sidecars['-shm'].exists, true);
+    rmSync(`${b}-shm`);
+
+    const modified = compareStores({
+      ...base,
+      beforeFinalSnapshot: () => {
+        const db = new DatabaseSync(a);
+        db.exec(`UPDATE tasks_tasks SET status = 'mutated'`);
+        db.close();
+      },
+    });
+    assert.equal(modified.exitCode, 3);
+    assert.notEqual(
+      modified.comparison.inputs.a.before.db.sha256,
+      modified.comparison.inputs.a.after.db.sha256,
+    );
+  });
+});
