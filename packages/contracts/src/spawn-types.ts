@@ -134,6 +134,8 @@ export interface CLEOSpawnContext {
    * process tree (T15383).
    */
   onProcessStarted?: (pid: number) => void | Promise<void>;
+  /** Forwarded as {@link SpawnContext.scratch}: where the start gate has its folder (T16855). */
+  scratch?: SpawnContext['scratch'];
   /** Host the provider's guarded lead argv after verifying its local owner terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
   /**
@@ -204,6 +206,9 @@ export interface CLEOSpawnResult extends CAAMPSpawnResult {
 export interface CLEOSpawnAdapter {
   /** Unique identifier for this adapter instance */
   readonly id: string;
+
+  /** Whether the provider holds a new process at a start gate (T16855). */
+  readonly startGate?: boolean;
 
   /** Provider ID this adapter uses */
   readonly providerId: string;

@@ -45,12 +45,17 @@ const { worker, fakeAdapter } = vi.hoisted(() => {
     child: ChildProcess | null;
     /** Report no pid (an adapter with no exit hook and no ownership.pid). */
     noPid: boolean;
+    /** Hold the process at a start gate, as claude-code does. */
+    gate: boolean;
     /** Run before spawn returns, e.g. a worker exit hook firing at once. */
     beforeReturn: ((ctx: CLEOSpawnContext) => Promise<void>) | null;
-  } = { child: null, noPid: false, beforeReturn: null };
+  } = { child: null, noPid: false, gate: false, beforeReturn: null };
   const adapter: CLEOSpawnAdapter = {
     id: 'fake-adapter',
     providerId: 'fake-provider',
+    get startGate() {
+      return state.gate;
+    },
     canSpawn: async () => true,
     spawn: async (ctx: CLEOSpawnContext): Promise<SpawnResult> => {
       const pid = state.child?.pid;
@@ -574,8 +579,8 @@ describe('one open worker per task (T16853)', () => {
   it.each([
     ['without a pid', { pid: null }, false],
     ['from before the start time was stored', { processStartedAt: undefined }, false],
-    ['of another computer or container', { processHost: 'other.1' }, true],
-    ['from before the place was stored', { processHost: undefined }, true],
+    ['of another computer or container', { place: 'another-place' }, true],
+    ['from before the place was stored', { place: undefined }, true],
   ])('leaves an open record %s alone and names the way out', async (_label, change, dead) => {
     await start();
     await changeRecord(change);
@@ -618,7 +623,7 @@ describe('one open worker per task (T16853)', () => {
         await start();
         const [record] = await records();
         if (!record) throw new Error('no record');
-        expect(await assessWorkerProcess(record)).toBe('unproved');
+        expect(await assessWorkerProcess(record, env.tempDir)).toBe('unproved');
         expect(await start()).toMatchObject({ error: { details: { state: 'unproved' } } });
       } finally {
         process.kill(-pid, 'SIGKILL');
@@ -649,9 +654,33 @@ describe('one open worker per task (T16853)', () => {
     expect((await getSession(session.id, env.tempDir))?.status).toBe('active');
   });
 
+  it('has the process on record, with its gate, before the gate opens (T16855)', async () => {
+    worker.gate = true;
+    let atGate: Awaited<ReturnType<typeof records>> = [];
+    let folder = '';
+    worker.beforeReturn = async (ctx) => {
+      folder = ctx.scratch?.allocate('adapters/spawn-gate', 'pre-exec-barrier') ?? '';
+      expect(existsSync(folder)).toBe(true);
+      await ctx.onProcessStarted?.(worker.child?.pid ?? 0);
+      atGate = await records();
+    };
+    try {
+      expect(await start()).toMatchObject({ success: true });
+    } finally {
+      worker.gate = false;
+    }
+    expect(atGate).toMatchObject([
+      { pid: worker.child?.pid, starter: { pid: process.pid, gateDir: folder } },
+    ]);
+    // The start is over: nothing of it is left to repair.
+    expect((await records())[0]?.starter).toBeUndefined();
+    expect(existsSync(folder)).toBe(false);
+  });
+
   it('waits for the running worker when the caller asks for it', async () => {
     await start();
     const first = worker.child;
+    const waited: string[] = [];
     setTimeout(() => first?.kill('SIGKILL'), 300);
     worker.child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
       stdio: 'ignore',
@@ -659,9 +688,10 @@ describe('one open worker per task (T16853)', () => {
     const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
     const second = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
       autoComplete: false,
-      waitForWorker: true,
+      waitForWorker: { onWait: (w) => waited.push(w.instanceId) },
     });
     expect(second).toMatchObject({ success: true });
+    expect(waited).toEqual(['inst-1']);
     expect(await records()).toHaveLength(2);
   });
 
@@ -670,12 +700,14 @@ describe('one open worker per task (T16853)', () => {
     await start();
     const [record] = await records();
     if (!record) throw new Error('no record');
-    expect(await assessWorkerProcess(record)).toBe('running');
+    expect(await assessWorkerProcess(record, env.tempDir)).toBe('running');
     const other = record.processStartedAt?.replace(/\d(?=\D*$)/, (d) =>
       String((Number(d) + 1) % 10),
     );
-    expect(await assessWorkerProcess({ ...record, processStartedAt: other })).toBe('gone');
-    expect(await assessWorkerProcess(record, () => false)).toBe('gone');
+    expect(await assessWorkerProcess({ ...record, processStartedAt: other }, env.tempDir)).toBe(
+      'gone',
+    );
+    expect(await assessWorkerProcess(record, env.tempDir, () => false)).toBe('gone');
   });
 
   const dist = (file: string) => fileURLToPath(new URL(`../../../dist/${file}`, import.meta.url));

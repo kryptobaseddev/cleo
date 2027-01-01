@@ -165,6 +165,7 @@ import {
   listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
+  saveWorkerProcess,
   settleTaskWorkers,
   settleWorkerAtSpawn,
   WORKER_RESULT_LINE,
@@ -920,7 +921,12 @@ export interface OrchestrateSpawnExecuteOpts {
    */
   leadMailbox?: string;
   /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
-  waitForWorker?: boolean;
+  waitForWorker?: {
+    /** Called once with the worker it waits for. */
+    onWait?: (worker: WorkerRecord) => void;
+    /** Called when the worker still runs after the longest wait; the start then refuses. */
+    onLimit?: () => void;
+  };
   /**
    * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
    * named after its task. A label only: the agent runs with a worker's rights either way.
@@ -1065,7 +1071,8 @@ export async function orchestrateSpawnExecute(
       'validate-readiness',
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
-    if (opts.waitForWorker) await waitForTaskWorker(taskId, cwd);
+    if (opts.waitForWorker && !(await waitForTaskWorker(taskId, cwd, opts.waitForWorker)))
+      opts.waitForWorker.onLimit?.();
     // A lead holds no worker record, and runs beside the workers of its epic.
     if (opts.lead === undefined) unlock = await lockTaskStart(taskId, cwd);
   } catch (error) {
@@ -1169,6 +1176,8 @@ async function executeSpawn(
   let dispatched = false;
   /** T14359 — worker record written before spawn; a lead has none. */
   let pendingWorker: WorkerRecord | null = null;
+  /** T16855 — folder of this start's gate; the adapter is through with it when its spawn returns. */
+  let gateDir: string | undefined;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
   let execLane: LaneSpawnState | null = null;
@@ -1793,6 +1802,8 @@ async function executeSpawn(
             await onStarted(pid);
           })
       : undefined;
+    if (opts.lead === undefined && adapter.startGate)
+      gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,
@@ -1823,13 +1834,17 @@ async function executeSpawn(
         : {}),
       // T15383: pre-register before exec whenever a signing broker is active,
       // allocating pre-exec gate dirs through core's scratch API (gate 45).
-      ...(brokerSocket
+      // T16855: a worker of an adapter with a start gate also waits for its own record.
+      ...(brokerSocket || gateDir
         ? {
             onProcessStarted: async (pid: number) => {
-              await registerRootPidWithBroker(pid);
+              if (brokerSocket) await registerRootPidWithBroker(pid);
+              // Last: the gate opens when this returns.
+              if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
             },
             scratch: {
-              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              allocate: (owner: string, purpose: string) =>
+                gateDir ?? allocateScratch({ owner, purpose }),
               release: (dir: string) => releaseScratch(dir),
             },
           }
@@ -1907,6 +1922,7 @@ async function executeSpawn(
             mailbox: workerMailbox,
             ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
+            ...(gateDir ? { gateDir } : {}),
           },
           cwd,
         );
@@ -2161,6 +2177,7 @@ async function executeSpawn(
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
     return nameKeptWorktree(spawnExecutionError(error), taskId, execWorktree);
   } finally {
+    if (gateDir) releaseScratch(gateDir);
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
     }
