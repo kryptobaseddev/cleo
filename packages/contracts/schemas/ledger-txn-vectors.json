@@ -1,0 +1,74 @@
+{
+  "about": "Signed transactions of ledger format 2 (LedgerTxn.shared). Made-up data; the Ed25519 seed is the sha256 of keyText and must never be a real device key. valid: taken. malformed: the signature is right, LedgerTxn refuses the text. wrongStream: LedgerTxn takes the text, the receiver refuses it, because only the personal stream of a project may carry shared.",
+  "keyText": "cleo ledger v2 test vector, not a real key",
+  "publicKey": "qlkjcPzrmPc8jYPoWKVJJYeigWw7prAI538bEcz1s0A=",
+  "valid": [
+    {
+      "name": "names the shared half of the same replica",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\n8649087750e30ab0b0afa5b1df9bb7e4539dfbffc2838dcf359fa73b96782707",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:41\",\"sig\":\"VXVZe/QrLHhOL4zlwpzFg8tN+iyFPPZS5bgK4Jb2wGysa7u11fpQQlcvnqoQh+rq0CTN2cp6C3fIuFl1Xp59Cg==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "249ced59b90b1f22dfb033b09109816a1b4266808b72656464446f25352aecaf"
+    },
+    {
+      "name": "names a shared half sent under an earlier replica id, whose number may be higher",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000b:7\nb2db3a56f07c19a5eb1ac89a2f60f5f735ad8097875eb9b69880e71a0ef6c6f9",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000b\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000b\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:41\",\"sig\":\"pZke7x8IupBMmFZxg3C7i/cF0egbPv8NJPMHX2k8Nvq4gw5BPICgwhPgrhtjvarjsb9T9Rak2g5q9RlrGpeTAA==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000b:7\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "4fd0cf4f8a98de0eb3742b76401626fa3e8b55ad55c9a2a5a0b647196112078b"
+    },
+    {
+      "name": "format 1 without shared",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\nc2b4ce29bd81acb6b6cf0a1e4e6c619162d10afc4697d70e6ccc5a01d8fa4ab7",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"sig\":\"mQyiLnfD0BUSUZT3caxCKW/k5llblrtTnZfXLfG97ahEFsp+kB/Qv6AB/qC33PZypmyO2yEiRtEGFyCnK9BYCg==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":1,\"via\":\"accessor\"}",
+      "bodySha256": "ed183b36450fea521d16cfa6e072b8a92609df3f45ab0b2d5ee6e1d09cf192d9"
+    }
+  ],
+  "malformed": [
+    {
+      "name": "shared in format 1",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\n450e4808ec391dd8483c3b52b6fe9fec64b7a5d86e826a411e13c0f12d9f7834",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:41\",\"sig\":\"yJOXZQkj9Z9lHnwaM+469FNRfCmG0ahMBRqKzJdIJQXPOIlFzRxv1kPXZon7UIUCX0844icQ/1nMaQESBLJnAA==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":1,\"via\":\"accessor\"}",
+      "bodySha256": "0677433791e165ad0c1abb5d20ab34ab0d9909c20f56a1e76a4242d11fef7398"
+    },
+    {
+      "name": "its own number",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\n4496571695b445f9744b3d86369a58d0b9344e4e2110ecc9101b35b912614d77",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"sig\":\"Fk6upSUBWRm1rAnMhAypfwSba4l7zFPgGG4vzu+LHxg3QO0y41ZLhH/OXS5Dkmpw5BNG4k4pwbq0G6YEHNJXBw==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "1ac70221775a0cd8de579c079908d675c4e0bd0ff31b668051cf9f224e9b7e21"
+    },
+    {
+      "name": "a later number of the same replica",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\ndcaff1bb4137509491f0a8dc38a78b75701ee13c3a0226551cfd246fb3c043fe",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:43\",\"sig\":\"jXcbH1TlPedQWi/iPT3979IiZ+4g0iiX2R5HdFp4vNTu2MM8ReWmsBlp9he0/nq/weIKw3azyK5BQs5qG8KRBQ==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "333d4242569161158a01a7ff176530bedcdc99739d93a0f3d765e1de59cbb8da"
+    },
+    {
+      "name": "no replica id",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\n6277ec63935bfe5a3a4cfb837991170a7edcd12f6af5f63d59d719a04e78e98e",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"41\",\"sig\":\"H8C5x1gkOLCVWZdJRDjVmv+n17a9/aNgV33HtBiEtqfVh6LT3XJ3p1HizfQwSchu7rSeAasJSySO0OxaFLh3Ag==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "abf9a2a32b8bbbaba43739d0817135f5441baff0d35339af151e4b97328e018b"
+    },
+    {
+      "name": "a number with a leading zero",
+      "stream": "personal:0192ffff-7f00-7000-8000-000000015185:user-1",
+      "message": "cleo-nexus/txn/v1\npersonal:0192ffff-7f00-7000-8000-000000015185:user-1\n0192ffff-7f00-7000-8000-00000000000a:42\ndf2856f83eca9a43e2c7946d020fbe04069e1eb7a1fd91f24e3fa3b05dd28ab8",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:041\",\"sig\":\"LzHOU46nFv57wIjKHTsV0Mz7lv9LhSryfuILYjEE6L/GsUjQCq/cXF5VEVaTVJzwnXdGK25n2I0j2IljJZxiCw==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "bc77cef6a8a5f69ca330905ce17d7e875127f92fc62e36c0403b44bfcab3fae3"
+    }
+  ],
+  "wrongStream": [
+    {
+      "name": "in the shared stream",
+      "stream": "project:0192ffff-7f00-7000-8000-000000015185",
+      "message": "cleo-nexus/txn/v1\nproject:0192ffff-7f00-7000-8000-000000015185\n0192ffff-7f00-7000-8000-00000000000a:42\n8649087750e30ab0b0afa5b1df9bb7e4539dfbffc2838dcf359fa73b96782707",
+      "body": "{\"actor\":{\"op\":\"session.start\"},\"hlc\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"kind\":\"write\",\"ops\":[{\"a\":{\"content\":\"synthetic\",\"created_at\":1,\"scope_id\":\"x\",\"scope_kind\":\"global\"},\"bfp\":\"0123456789abcdef0123456789abcdef\",\"h\":\"1798560000000-000001-0192ffff-7f00-7000-8000-00000000000a\",\"o\":\"I\",\"t\":\"brain_attention\",\"u\":\"0192ffff-7f00-7000-8000-000000000042\"}],\"project\":\"0192ffff-7f00-7000-8000-000000015185\",\"scope\":\"project\",\"shared\":\"0192ffff-7f00-7000-8000-00000000000a:41\",\"sig\":\"N7h61Wt9U5ESgkWeUpxEsnsP+dUfr37vAH9ZyV69vGYOaTn4HYnlXotOCPsMDnG4Cbuwkax4GKPIGbFUsiuwCg==\",\"txn\":\"0192ffff-7f00-7000-8000-00000000000a:42\",\"v\":2,\"via\":\"accessor\"}",
+      "bodySha256": "ec0a6f0802c8ba63d637d1edd75c0f826404f1a3dad75fd730545f8059788a81"
+    }
+  ]
+}

@@ -803,7 +803,7 @@ Op types live in `contracts/src/ledger` as types plus zod schemas. Encoding is c
 
 ```ts
 interface LedgerTxn {
-  v: 1;
+  v: 1 | 2;                   // 2 only with `shared`
   txn: string;                // `${replicaId}:${localTxnSeq}`
   part?: [number, number];    // only for split oversized groups (§2.4)
   hlc: Hlc;
@@ -814,6 +814,7 @@ interface LedgerTxn {
   actor: { agent?: string; session?: string; op?: string } | null;
   ops: LedgerOp[];
   retire?: { replica: string; successor: string; lastReplicaSeq: number };   // kind 'retire' only
+  shared?: string;            // v 2, personal stream of a project: `txn` of the shared half; for information only (T16554)
   sig: string;                // Ed25519, txnSigningMessage (§2.8)
 }
 interface LedgerOp {

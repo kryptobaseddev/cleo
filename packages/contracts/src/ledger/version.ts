@@ -6,5 +6,10 @@
  * @task T12344
  */
 
-/** The transaction format version this build writes and reads (`LedgerTxn.v`). */
-export const LEDGER_TXN_VERSION = 1;
+/**
+ * The newest transaction format this build reads (`LedgerTxn.v`). It writes 1.
+ *
+ * Format 2 adds `shared` (T16554). Nothing may write it before Cleo Nexus reads
+ * it and leaves transaction ids out of its project activity.
+ */
+export const LEDGER_TXN_VERSION = 2;

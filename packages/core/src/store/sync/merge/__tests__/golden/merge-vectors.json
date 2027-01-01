@@ -1,5 +1,5 @@
 {
-  "ledgerVersion": 1,
+  "ledgerVersion": 2,
   "merge": [
     {
       "name": "insert, then two devices edit different fields",
