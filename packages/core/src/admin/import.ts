@@ -14,7 +14,7 @@ import { allocateNextTaskId } from '../sequence/index.js';
 import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { queryTasksIncludingArchived } from '../store/import-remap.js';
-import { runAsReopen } from '../store/sync/write-actor.js';
+import { runAsImport, runAsReopen } from '../store/sync/write-actor.js';
 
 type DuplicateStrategy = 'skip' | 'overwrite' | 'rename';
 
@@ -176,7 +176,7 @@ export async function importTasks(
     imported.filter((t) => !TERMINAL_TASK_STATUSES.has(t.status)).map((t) => t.id),
   );
   const reopened = storedTasks.filter((t) => open.has(t.id)).map((t) => t.status);
-  await runAsReopen(reopened, () => accessor.transaction(writeAll));
+  await runAsReopen(reopened, () => runAsImport(() => accessor.transaction(writeAll)));
 
   return {
     imported: imported.length,
