@@ -88,6 +88,7 @@ import { resolveSpawnInvocation } from '@cleocode/paths';
 import { z } from 'zod';
 import { registerTeardownAbort } from '../teardown-signal.js';
 import { canSignalGroup } from './safe-signal.js';
+import { observeOwnedScopeTerminal } from './scope-cleanup.js';
 
 // ---------------------------------------------------------------------------
 // Public types (cross-package shapes live in packages/contracts/; these are
@@ -848,43 +849,29 @@ export async function captureWrapped(
         }
       }
       if (owned.unitName) {
+        if (owned.unitName !== requestedLimits.unitName) {
+          cleanupErrors.push('Scope cleanup unverified: refused mismatched capture scope');
+          return;
+        }
+        const managerEnv = managerEnvironment(systemdControl, env);
         const cleanup = spawnSync(
           'systemctl',
           ['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', owned.unitName],
           {
-            env: managerEnvironment(systemdControl, env),
+            env: managerEnv,
             timeout: 1000,
             maxBuffer: 4096,
             encoding: 'utf8',
           },
         );
-        const observation = spawnSync(
-          'systemctl',
-          ['--user', 'show', owned.unitName, '--property=LoadState', '--property=ActiveState'],
-          {
-            env: managerEnvironment(systemdControl, env),
-            timeout: 1000,
-            maxBuffer: 4096,
-            encoding: 'utf8',
-          },
-        );
-        const inactive = observation.stdout
-          ?.split('\n')
-          .some(
-            (line) =>
-              line === 'LoadState=not-found' ||
-              line === 'ActiveState=inactive' ||
-              line === 'ActiveState=failed',
-          );
-        if (!observation.error && inactive) cleanupObservation = 'scope-terminal';
-        if (observation.error || !inactive)
+        const observation = observeOwnedScopeTerminal(owned.unitName, managerEnv);
+        if (observation.terminal) cleanupObservation = 'scope-terminal';
+        else
           cleanupErrors.push(
-            `Scope cleanup unverified: ${
-              observation.error?.message ??
-              observation.stderr?.trim() ??
-              cleanup.error?.message ??
-              cleanup.stderr?.trim() ??
-              'scope remains active'
+            `Scope cleanup unverified: ${observation.diagnostic}${
+              cleanup.error || cleanup.status !== 0
+                ? '; scope kill request did not exit successfully'
+                : ''
             }`,
           );
       }

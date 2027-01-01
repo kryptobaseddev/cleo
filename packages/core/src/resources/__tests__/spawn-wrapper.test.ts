@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('node:child_process', { spy: true });
 
 import { _resetTeardownSignalForTests, markShuttingDown } from '../../teardown-signal.js';
+import { observeOwnedScopeTerminal } from '../scope-cleanup.js';
 import {
   _forceSystemdRunAvailable,
   buildSpawnArgs,
@@ -792,6 +793,254 @@ describe.skipIf(process.platform === 'win32')('captured target lifecycle', () =>
     });
     expect(result).toMatchObject({ started: false, exitCode: null, stopped: 'transport-error' });
     expect(result.error).toBeTruthy();
+  });
+
+  it.each([
+    {
+      label: 'settling scope',
+      states: [
+        'LoadState=loaded\nActiveState=deactivating\n',
+        'LoadState=loaded\nActiveState=inactive\n',
+      ],
+      terminal: true,
+      attempts: 2,
+    },
+    {
+      label: 'collected after blank read',
+      states: ['', 'LoadState=not-found\nActiveState=inactive\n'],
+      terminal: true,
+      attempts: 2,
+    },
+    {
+      label: 'persistent active scope',
+      states: ['LoadState=loaded\nActiveState=active\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    { label: 'persistent blank read', states: [''], terminal: false, attempts: 3 },
+    {
+      label: 'partial missing-unit status zero',
+      states: ['PARTIAL_NOT_FOUND_ZERO'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'partial missing-unit status one',
+      states: ['LoadState=not-found\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'partial active-only terminal',
+      states: ['ActiveState=inactive\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'contradictory missing-unit failed',
+      states: ['LoadState=not-found\nActiveState=failed\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'missing-unit unsuccessful status',
+      states: ['NOT_FOUND_STATUS_TWO'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'complete missing-unit status zero',
+      states: ['NOT_FOUND_STATUS_ZERO'],
+      terminal: true,
+      attempts: 1,
+    },
+
+    { label: 'unavailable manager', states: ['MANAGER_UNAVAILABLE'], terminal: false, attempts: 3 },
+    {
+      label: 'duplicate property',
+      states: ['LoadState=loaded\nActiveState=active\nActiveState=inactive\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'conflicting scope states',
+      states: ['LoadState=not-found\nActiveState=active\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'malformed scope states',
+      states: ['LoadState=loaded\nActiveState=inactive \n'],
+      terminal: false,
+      attempts: 3,
+    },
+    {
+      label: 'unknown state',
+      states: ['LoadState=unknown\nActiveState=inactive\n'],
+      terminal: false,
+      attempts: 3,
+    },
+    { label: 'deadline exhausted', states: ['DEADLINE_EXHAUSTED'], terminal: false, attempts: 1 },
+    {
+      label: 'foreign cgroup',
+      states: ['LoadState=loaded\nActiveState=inactive\n'],
+      terminal: true,
+      attempts: 1,
+    },
+  ])('re-observes $label without replaying the target or scope kill', async ({
+    label,
+    states,
+    terminal,
+    attempts,
+  }) => {
+    _forceSystemdRunAvailable(true);
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const successful = actual.spawnSync(process.execPath, ['-e', 'process.exit(0)'], {
+      encoding: 'utf8',
+    });
+    vi.clearAllMocks();
+    let unit = '';
+    let showCalls = 0;
+    vi.mocked(spawn).mockImplementation((command, args, options) => {
+      expect(command).toBe('systemd-run');
+      unit = args?.find((arg) => arg.startsWith('--unit='))?.slice('--unit='.length) ?? '';
+      expect(unit).toMatch(/^cleo-tool-[1-9]\d*-[0-9a-f-]{36}\.scope$/);
+      // The owned child is an actual harmless subprocess with synthetic frames,
+      // never the requested target. This fixture never contacts a real manager.
+      const script = `const unit = process.argv[1]; const cgroupUnit = process.argv[2];
+        for (const frame of [
+          {type:'resources',cgroup:'/cleo.slice/'+cgroupUnit,memoryMaxBytes:4294967296,tasksMax:256},
+          {type:'started',pid:process.pid},
+          {type:'closed',code:0,signal:null},
+        ]) process.stdout.write(JSON.stringify(frame)+'\\n');`;
+      return actual.spawn(
+        process.execPath,
+        ['-e', script, unit, label === 'foreign cgroup' ? 'foreign.scope' : unit],
+        options,
+      );
+    });
+    vi.mocked(spawnSync).mockImplementation((command, args, options) => {
+      expect(command).toBe('systemctl');
+      expect(options?.env?.['XDG_RUNTIME_DIR']).toBe('/fixture-manager');
+      expect(options?.env?.['DBUS_SESSION_BUS_ADDRESS']).toBe('unix:path=/fixture-manager/bus');
+      if (args?.[1] === 'kill') {
+        expect(args).toEqual(['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', unit]);
+        return successful;
+      }
+      expect(args).toEqual([
+        '--user',
+        'show',
+        unit,
+        '--property=LoadState',
+        '--property=ActiveState',
+      ]);
+      expect(options?.timeout).toBeGreaterThan(0);
+      expect(options?.timeout).toBeLessThanOrEqual(1000);
+      expect(options?.killSignal).toBe('SIGKILL');
+      const stdout = states[Math.min(showCalls++, states.length - 1)] ?? '';
+      if (stdout === 'DEADLINE_EXHAUSTED') {
+        vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 1001);
+        return { ...successful, stdout: 'LoadState=loaded\nActiveState=inactive\n' };
+      }
+      if (stdout === 'PARTIAL_NOT_FOUND_ZERO')
+        return { ...successful, stdout: 'LoadState=not-found\n', status: 0 };
+      if (stdout === 'NOT_FOUND_STATUS_TWO' || stdout === 'NOT_FOUND_STATUS_ZERO')
+        return {
+          ...successful,
+          stdout: 'LoadState=not-found\nActiveState=inactive\n',
+          status: stdout === 'NOT_FOUND_STATUS_TWO' ? 2 : 0,
+        };
+      if (stdout === 'MANAGER_UNAVAILABLE')
+        return {
+          ...successful,
+          stdout: '',
+          stderr: 'fixture-private-manager-detail',
+          status: null,
+          error: new Error('unavailable manager'),
+        };
+      return {
+        ...successful,
+        stdout,
+        stderr: '',
+        status: stdout.includes('LoadState=not-found') ? 1 : 0,
+      };
+    });
+    const result = await captureWrapped('must-not-be-executed', [], {
+      cwd: tmpdir(),
+      env: {},
+      memoryMaxMb: 4096,
+      tasksMax: 256,
+      systemdControl: { runtimeDirectory: '/fixture-manager' },
+      execution: { deadlineAt: Date.now() + 5000 },
+    });
+    if (label === 'deadline exhausted') vi.mocked(performance.now).mockRestore();
+    if (label === 'foreign cgroup') {
+      expect(result).toMatchObject({ started: false, exitCode: null, stopped: 'transport-error' });
+      expect(result.error).toContain('Invalid or insufficient resource observation');
+      expect(result.resourceLimits).toBeUndefined();
+    } else
+      expect(result).toMatchObject({
+        started: true,
+        targetCloseObserved: true,
+        transportClosed: true,
+        exitCode: 0,
+        error: null,
+        stopped: null,
+        mode: 'systemd',
+        unitName: unit,
+        resourceLimits: {
+          cgroup: '/cleo.slice/' + unit,
+          memoryMaxBytes: 4294967296,
+          tasksMax: 256,
+        },
+      });
+    expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
+    const managerCalls = vi.mocked(spawnSync).mock.calls;
+    expect(managerCalls.filter(([, args]) => args?.[1] === 'kill')).toHaveLength(1);
+    expect(managerCalls.filter(([, args]) => args?.[1] === 'show')).toHaveLength(attempts);
+    if (terminal) {
+      expect(result.cleanupObservation).toBe('scope-terminal');
+      expect(result.cleanupErrors).toEqual([]);
+    } else {
+      expect(result.cleanupObservation).not.toBe('scope-terminal');
+      expect(result.cleanupErrors).toEqual([
+        expect.stringMatching(/^Scope cleanup unverified: .+/),
+      ]);
+      expect(result.cleanupErrors.join(' ')).not.toContain('fixture-private-manager-detail');
+    }
+  });
+
+  it('rejects a terminal observation at the exact monotonic cleanup deadline', async () => {
+    const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const successful = actual.spawnSync(process.execPath, ['-e', 'process.exit(0)'], {
+      encoding: 'utf8',
+    });
+    vi.clearAllMocks();
+    let clock = 1000;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => clock);
+    const unit = `cleo-tool-${process.pid}-12345678-1234-1234-1234-123456789abc.scope`;
+    vi.mocked(spawnSync).mockImplementation((command, args, options) => {
+      expect(command).toBe('systemctl');
+      expect(args).toEqual([
+        '--user',
+        'show',
+        unit,
+        '--property=LoadState',
+        '--property=ActiveState',
+      ]);
+      expect(options?.timeout).toBe(1000);
+      clock = 2000;
+      return { ...successful, stdout: 'LoadState=loaded\nActiveState=inactive\n' };
+    });
+    try {
+      expect(observeOwnedScopeTerminal(unit, {})).toMatchObject({
+        terminal: false,
+        diagnostic: 'manager observation budget elapsed',
+      });
+      expect(vi.mocked(spawnSync)).toHaveBeenCalledTimes(1);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('captures environment before caller edits and keeps secrets out of argv', async () => {
