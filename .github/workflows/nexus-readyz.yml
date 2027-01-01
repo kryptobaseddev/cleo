@@ -1,0 +1,28 @@
+name: nexus-readyz
+
+# Asks the public Cleo Nexus API once an hour whether it is ready. A failed run emails whoever last changed the
+# schedule. GitHub can start scheduled runs late or skip them, and nothing tells when an outage is over.
+on:
+  schedule:
+    - cron: '37 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nexus-readyz
+  cancel-in-progress: false
+
+jobs:
+  readyz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: The API answers and is ready
+        # Named, so that a failing curl fails the step (pipefail). Without the text a redirect would count as ready.
+        shell: bash
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 20 --retry 3 --retry-delay 20 --retry-all-errors \
+            https://api.cleocode.dev/readyz |
+            grep -F '"status":"ready"' > /dev/null
