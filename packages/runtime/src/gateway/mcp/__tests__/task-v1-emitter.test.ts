@@ -7,6 +7,7 @@ import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gate
 import type { TaskV1ResultMessage } from '@cleocode/contracts/task-v1.js';
 import type { AgentMbxCoreMailbox, MbxSendInput } from '@cleocode/core/orchestrate/agentmbx.js';
 import { chooseAgentMbxModule } from '@cleocode/core/orchestrate/agentmbx-host';
+import { TERMINAL_KEY_SOURCES } from '@cleocode/core/sessions/terminal-identity.js';
 import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper.js';
 import { getNativeTasksDb } from '@cleocode/core/store/sqlite.js';
 import type {
@@ -14,13 +15,14 @@ import type {
   TaskV1OutboxEnqueueInput,
 } from '@cleocode/core/store/task-v1-outbox.js';
 import { createTaskV1Outbox } from '@cleocode/core/store/task-v1-outbox.js';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type AgentMbxTaskModule, type TaskV1Codec, withoutTaskV1Projection } from '../task-v1.js';
 import {
   configureLocalTaskV1Projection,
   createTaskV1ProjectionEmitter,
   createTaskV1ResultReporter,
   emitLocalTaskV1Projection,
+  holderAddressOf,
 } from '../task-v1-emitter.js';
 
 const codec: TaskV1Codec = {
@@ -74,7 +76,44 @@ function response(req: DispatchRequest): DispatchResponse {
   };
 }
 
-function fixture(sendWarning?: string) {
+/** A successful claim by this holder. */
+function claimedBy(agentId: string, req: DispatchRequest): DispatchResponse {
+  return {
+    ...response(req),
+    data: {
+      taskId: 'T100',
+      agentId,
+      claim: {
+        agentId,
+        sessionId: 'ses-worker',
+        leaseExpiresAt: '2099-01-01T00:00:00.000Z',
+        epoch: 1,
+      },
+    },
+  };
+}
+
+/** Birth of this process as AgentMBX records it in a lease. */
+function processBirth(store: DatabaseSync): string {
+  if (process.platform === 'linux') {
+    const row = store.prepare("SELECT pid_start FROM sessions WHERE session_id = 's-1'").get();
+    return String(row?.pid_start);
+  }
+  const born = execFileSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], {
+    env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' },
+    encoding: 'utf8',
+  });
+  return `ps-utc:${born.trim().replace(/\s+/g, ' ')}`;
+}
+
+/** Make this process a command of one Claude Code conversation, or of none. */
+function callFrom(conversation: string | undefined): void {
+  for (const { envVar, kind } of TERMINAL_KEY_SOURCES)
+    if (kind === 'provider') vi.stubEnv(envVar, undefined);
+  vi.stubEnv('CLAUDE_CODE_SESSION_ID', conversation);
+}
+
+function fixture(sendWarning?: string, holderAddress?: (name: string) => Promise<string | null>) {
   const sent: MbxSendInput[] = [];
   const facts = new Map<string, TaskV1ResultMessage>();
   const receipts: string[] = [];
@@ -99,6 +138,7 @@ function fixture(sendWarning?: string) {
   };
   const emit = createTaskV1ProjectionEmitter({
     codec,
+    ...(holderAddress ? { holderAddress } : {}),
     taskAddress: (task) => `task:${task}`,
     projectRoot: '/work/shop',
     outbox,
@@ -279,21 +319,96 @@ describe('task/v1 local projection emitter', () => {
   it('refuses a bare holder identity before allocating a fact', async () => {
     const { emit, facts } = fixture();
     const req = request();
-    const res: DispatchResponse = {
-      ...response(req),
-      data: {
-        taskId: 'T100',
-        agentId: 'cleo-worker',
-        claim: {
-          agentId: 'cleo-worker',
-          sessionId: 'ses-worker',
-          leaseExpiresAt: '2099-01-01T00:00:00.000Z',
-          epoch: 1,
-        },
-      },
-    };
-    await expect(emit(req, res)).rejects.toThrow('no verified name@host AgentMBX address');
+    await expect(emit(req, claimedBy('cleo-worker', req))).rejects.toThrow(
+      'no verified name@host AgentMBX address',
+    );
     expect(facts.size).toBe(0);
+  });
+
+  it('names a bare holder by the address AgentMBX gives, and asks for nobody else', async () => {
+    const asked: string[] = [];
+    const { emit, sent } = fixture(undefined, async (name) => {
+      asked.push(name);
+      return `${name}@host-b`;
+    });
+    const req = request();
+    await emit(req, claimedBy('cleo-worker', req));
+    await emit(req, claimedBy('cleo-worker', req));
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.metadata?.task.holder).toEqual({
+      agent: 'cleo-worker@host-b',
+      session: 'ses-worker',
+    });
+    const full = request('claim', { requestId: 'req-2' });
+    await emit(full, claimedBy('worker@host-a', full));
+    expect(sent[1]?.metadata?.task.holder?.agent).toBe('worker@host-a');
+    expect(asked).toEqual(['cleo-worker', 'cleo-worker']);
+  });
+
+  it.each([
+    'rpc',
+    'http',
+    'mcp',
+  ] as const)('gives no address of this computer to a bare name that came over %s', async (source) => {
+    const asked: string[] = [];
+    const { emit, facts } = fixture(undefined, async (name) => {
+      asked.push(name);
+      return `${name}@host-b`;
+    });
+    const req = { ...request(), source };
+    await expect(emit(req, claimedBy('cleo-worker', req))).rejects.toThrow('no verified name@host');
+    expect([asked, facts.size]).toEqual([[], 0]);
+  });
+
+  describe('the address of a bare holder (T16708)', () => {
+    const mine = { cli: 'claude', session_id: 'mine' };
+    const mailbox = {
+      name: 'worker',
+      state: 'held',
+      registered: true,
+      retired: false,
+      holder: mine as typeof mine | null,
+    };
+    const addressOf = (identities: (typeof mailbox)[]) =>
+      holderAddressOf(
+        { identityList: () => ({ host: 'host-b', identities }) },
+        '/work/shop',
+        'worker',
+      );
+    beforeEach(() => callFrom('mine'));
+    afterEach(() => vi.unstubAllEnvs());
+
+    it('comes from the mailbox the conversation that claimed holds', async () => {
+      expect(await addressOf([mailbox])).toBe('worker@host-b');
+    });
+
+    it.each([
+      ['no such mailbox', []],
+      ['another name', [{ ...mailbox, name: 'worker-2' }]],
+      ['one nobody registered', [{ ...mailbox, registered: false }]],
+      ['a retired one', [{ ...mailbox, retired: true }]],
+      ['one nobody ever held', [{ ...mailbox, state: 'legacy', holder: null }]],
+      ['one its holder released', [{ ...mailbox, state: 'available' }]],
+      ['one whose holder only left its name', [{ ...mailbox, state: 'idle' }]],
+      ['one whose owner is in dispute', [{ ...mailbox, state: 'conflict' }]],
+      [
+        'one another conversation holds',
+        [{ ...mailbox, holder: { ...mine, session_id: 'other' } }],
+      ],
+      ['one another harness holds', [{ ...mailbox, holder: { ...mine, cli: 'codex' } }]],
+    ])('is never made up for %s', async (_, rows) => {
+      expect(await addressOf(rows)).toBeNull();
+    });
+
+    it('is unknown when the caller is, or AgentMBX cannot say', async () => {
+      const fails = () => {
+        throw new Error('mailbox is not initialized');
+      };
+      expect(await holderAddressOf({ identityList: fails }, '/work/shop', 'worker')).toBeNull();
+      expect(await holderAddressOf({}, '/work/shop', 'worker')).toBeNull();
+      callFrom(undefined);
+      expect(await addressOf([mailbox])).toBeNull();
+    });
   });
 
   it('delivers signed metadata through real CLEO and AgentMBX stores', async () => {
@@ -384,7 +499,51 @@ describe('task/v1 local projection emitter', () => {
         seq: 1,
         project: 'cleo',
       });
+
+      // A bare name gets its address from the mailbox its conversation holds, and from nothing else.
+      const registry = new DatabaseSync(join(process.env.MBX_HOME, 'mbx.db'));
+      registry
+        .prepare('INSERT INTO identities (name, role, registered_at) VALUES (?, ?, ?)')
+        .run('worker', 'worker', '2026-01-01T00:00:00.000Z');
+      const now = Date.now();
+      registry
+        .prepare(
+          `INSERT INTO identity_leases
+             (name, token, holder_pid, holder_start, key_fp, cli, session_id, claimed_at, heartbeat_at, idle_ttl)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'worker',
+          'lease-1',
+          process.pid,
+          processBirth(registry),
+          'aaaa-bbbb-cccc-dddd',
+          'claude',
+          's-1',
+          now,
+          now,
+          1_800_000,
+        );
+      registry.close();
+      const bare = request('claim', { requestId: 'req-bare' });
+      callFrom('s-other');
+      await expect(
+        emitLocalTaskV1Projection(bare, claimedBy('worker', bare), env.tempDir),
+      ).rejects.toThrow('no verified name@host');
+      callFrom('s-1');
+      await emitLocalTaskV1Projection(bare, claimedBy('worker', bare), env.tempDir);
+      const [latest] = node
+        .inbox('worker', { all: true })
+        .map(({ id }) => JSON.parse(node.read(id, 'worker').envelope))
+        .filter((envelope) => envelope.metadata?.task?.seq === 2);
+      expect(latest?.metadata.task.holder.agent).toBe('worker@test-host');
+      const unknown = request('claim', { requestId: 'req-unknown' });
+      await expect(
+        emitLocalTaskV1Projection(unknown, claimedBy('stranger', unknown), env.tempDir),
+      ).rejects.toThrow('no verified name@host');
+      expect(node.inbox('worker', { all: true })).toHaveLength(2);
     } finally {
+      vi.unstubAllEnvs();
       configureLocalTaskV1Projection({});
       await mailbox?.close();
       if (previousHome === undefined) delete process.env.MBX_HOME;

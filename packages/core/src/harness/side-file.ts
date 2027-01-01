@@ -84,9 +84,9 @@ export interface SideFileWrite {
   readonly named: boolean;
   /** The file lies in the folder the session works in. */
   readonly workspace?: boolean;
-  /** The file lies in a person's notes vault. */
+  /** The file lies in a person's notes vault, or its worktree belongs to a project a person keeps to themselves. */
   readonly vault?: boolean;
-  /** Git ignores the file, so nobody meant to share it. */
+  /** Git ignores the file, or it is reached through a private folder, so nobody meant to share it. */
   readonly ignored?: boolean;
   /** The output of a program, not text the agent wrote. */
   readonly generated?: boolean;
@@ -311,11 +311,17 @@ export const AGENT_NOTES_ACTION: 'count' | 'refuse' = 'count';
 export const CLEO_WORKTREE =
   /^(.*)\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
 
+/** Whether a folder on the way to the file begins with a dot, also above a repository. CLEO's own for its worktrees do not count. */
+export function isInDotFolder(path: string): boolean {
+  let place = path.split(sep).join('/');
+  // One worktree may lie in another.
+  while (CLEO_WORKTREE.test(place)) place = place.replace(CLEO_WORKTREE, '$1/');
+  return /\/\.[^/]+\//.test(place);
+}
+
 /** Whether the file lies where nothing is copied from: git ignores it, or a folder begins with a dot. */
 function isPrivateFolder(write: SideFileWrite): boolean {
-  // Every folder on the way up counts, also above a repository.
-  const place = write.path.split(sep).join('/').replace(CLEO_WORKTREE, '/');
-  return write.ignored === true || /\/\.[^/]+\//.test(place);
+  return write.ignored === true || isInDotFolder(write.path);
 }
 
 /**
@@ -323,7 +329,10 @@ function isPrivateFolder(write: SideFileWrite): boolean {
  * vault, or a place marked private. Nothing is stored from there, whatever the
  * name says. A repository the session works in is work, also below `Documents`.
  */
-function isPersonal(write: SideFileWrite, home: string | undefined): boolean {
+export function isPersonal(
+  write: Pick<SideFileWrite, 'path' | 'repo' | 'vault' | 'workspace'>,
+  home: string | undefined,
+): boolean {
   const { path, repo, vault, workspace } = write;
   if (vault || PRIVATE.test(path.split(sep).join('/'))) return true;
   return home !== undefined && PERSONAL.test(placeOf(path, home)) && !(repo !== null && workspace);
