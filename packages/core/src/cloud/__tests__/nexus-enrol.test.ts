@@ -95,15 +95,23 @@ interface ServerCred {
   profile: 'device' | 'read-only';
   scopes: string[];
   /** Why the server revoked it; `null` while live or when a test killed it by hand. */
-  revokedReason: 'reenrolled' | null;
+  revokedReason: 'reenrolled' | 'rotated' | null;
 }
 
 /** An E1 needs a device-flow session younger than this (production: 15 minutes). */
 const ENROL_SESSION_MAX_AGE_MS = 15 * 60_000;
 
-/** Hex SHA-256 of a base64 public key's raw bytes, as the device lookup reports it. */
+/** Days a device credential may sit idle (the `idleExpiryDays` E1 reports). */
+const IDLE_EXPIRY_DAYS = 90;
+
+/**
+ * A key as `GET /v1/devices/:deviceId` reports it: `SHA256:` and a digest of
+ * the raw public key. The prefix is the server's; the encoding after it
+ * (unpadded base64) is a PLACEHOLDER until checked against the server.
+ */
 function keyFingerprint(publicKeyBase64: string): string {
-  return createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64')).digest('hex');
+  const digest = createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64'));
+  return `SHA256:${digest.digest('base64').replace(/=+$/, '')}`;
 }
 
 interface Call {
@@ -160,7 +168,10 @@ function serverUuid(): string {
 }
 
 class MockNexus {
-  readonly sessions = new Map<string, { userId: string; exempt: boolean; startedAt: number }>();
+  readonly sessions = new Map<
+    string,
+    { userId: string; exempt: boolean; deviceFlow: boolean; startedAt: number }
+  >();
   /** Exempt sessions an E1 consumed: a later E1 with one gets 401 `session-used` (v2.12). */
   readonly consumed = new Set<string>();
   /** The device-code `verification_uri` (must sit under the API's web host). */
@@ -205,10 +216,13 @@ class MockNexus {
     return new Date(this.clock).toISOString();
   }
 
-  /** Mint a bearer session for the user. */
-  session(exempt = false): string {
+  /**
+   * Mint a bearer session for the user: a device-flow one unless `deviceFlow`
+   * is false. E1 accepts a device-flow session or an exempt v1 session.
+   */
+  session(exempt = false, deviceFlow = true): string {
     const token = `sess_${randomBytes(16).toString('hex')}`;
-    this.sessions.set(token, { userId: USER, exempt, startedAt: this.time() });
+    this.sessions.set(token, { userId: USER, exempt, deviceFlow, startedAt: this.time() });
     return token;
   }
 
@@ -369,9 +383,12 @@ class MockNexus {
   }
 
   /**
-   * `GET /v1/devices/:id`, session-authenticated: key fingerprints and
-   * `signedInAt`, never a credential id or token. A device credential gets
-   * 403 `session-required`.
+   * `GET /v1/devices/:deviceId`, session-authenticated: `keys.signing` and
+   * `keys.encryption` as `SHA256:` strings and `access { profile, scopes,
+   * signedInAt, idleExpiresAt }`, never a credential id or token. A device
+   * credential gets 403 `session-required`. `deviceId`, `name` and `state`
+   * beside them, and the refusal codes, are PLACEHOLDERS: the names exist in
+   * the client's mapping tables, their use on this route is not confirmed.
    */
   private deviceLookup(auth: string, deviceId: string): Response {
     const session = this.sessions.get(auth);
@@ -382,13 +399,21 @@ class MockNexus {
     }
     const device = this.devices.get(deviceId);
     if (!device || device.userId !== session.userId) return fail(404, 'E_NOT_FOUND');
+    const latest = this.creds.filter((c) => c.deviceId === deviceId).at(-1);
+    const idleExpiresAt = new Date(
+      Date.parse(device.signedInAt) + IDLE_EXPIRY_DAYS * 86_400_000,
+    ).toISOString();
     return ok({
       deviceId,
       name: device.name,
       state: device.revoked ? 'revoked' : 'active',
-      encryptionKeyFingerprint: keyFingerprint(device.enc),
-      signingKeyFingerprint: keyFingerprint(device.sig),
-      signedInAt: device.signedInAt,
+      keys: { signing: keyFingerprint(device.sig), encryption: keyFingerprint(device.enc) },
+      access: {
+        profile: latest?.profile ?? 'device',
+        scopes: latest?.scopes ?? [],
+        signedInAt: device.signedInAt,
+        idleExpiresAt,
+      },
     });
   }
 
@@ -451,6 +476,9 @@ class MockNexus {
     const session = this.sessions.get(auth);
     if (!session) {
       return fail(401, 'E_UNAUTHENTICATED', this.consumed.has(auth) ? 'session-used' : 'invalid');
+    }
+    if (!session.deviceFlow && !session.exempt) {
+      return fail(403, 'E_FORBIDDEN', 'device-flow-session-required');
     }
     if (
       this.enrolSessionMaxAgeMs !== null &&
@@ -2458,7 +2486,7 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
       keys: { signing: string; encryption: string };
       access: { profile: string; scopes: string[]; signedInAt: string; idleExpiresAt: string };
     }
-    const one = (await envelope(seenFirst)).data as unknown as Lookup;
+    const one = ((await seenFirst.json()) as { data: Lookup }).data;
     expect(one.deviceId).toBe(DEVICE);
     expect(one.keys.signing).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
     expect(one.keys.encryption).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
@@ -2474,7 +2502,7 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
     ]);
 
     const second = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
-    const two = (await envelope(await lookup(session, DEVICE))).data as unknown as Lookup;
+    const two = ((await (await lookup(session, DEVICE)).json()) as { data: Lookup }).data;
     expect(two.keys).toEqual(one.keys);
     expect(Date.parse(two.access.signedInAt)).toBeGreaterThan(Date.parse(one.access.signedInAt));
 
