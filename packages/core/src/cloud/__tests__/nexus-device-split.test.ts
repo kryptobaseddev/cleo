@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import {
   NEXUS_DEVICE_SPLIT_FORBIDDEN_OLD_DEVICE_OPERATIONS,
+  NEXUS_DEVICE_SPLIT_KNOWN_SCOPES,
   NEXUS_DEVICE_SPLIT_REFUSAL_CODES,
   NEXUS_DEVICE_SPLIT_SERVER_REFUSAL_CODES,
   NEXUS_DEVICE_SPLIT_STATES,
@@ -27,6 +28,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import {
   guardNexusDeviceSecrets,
+  NEXUS_DEVICE_SCOPES,
   type NexusDeviceCurrentCredential,
   type NexusDeviceEntry,
   type NexusDeviceKeys,
@@ -53,6 +55,7 @@ import {
   nexusDeviceSplitKeyFingerprint,
   nexusDeviceSplitOldDeviceRequests,
   nexusDeviceSplitServerRefusalCode,
+  nexusDeviceSplitWhoamiKeyFingerprints,
   placeNexusDeviceSplitSlot,
   planNexusDeviceSplit,
   prepareNexusDeviceSplit,
@@ -81,10 +84,18 @@ function canary(marker: string): string {
 }
 
 const OLD_TOKEN = `cnx_d1_${canary('CANARYoldTOKEN')}`;
-const OLD_ENC_PRIV = `${canary('CANARYoldENCpriv')}=`;
-const OLD_SIG_PRIV = `${canary('CANARYoldSIGpriv')}=`;
-const NEW_ENC_PRIV = `${canary('CANARYnewENCpriv')}=`;
-const NEW_SIG_PRIV = `${canary('CANARYnewSIGpriv')}=`;
+/**
+ * A canonical base64 32-byte key starting with `marker`: 43 characters whose
+ * last one leaves the two spare bits zero, then the padding.
+ */
+function keyCanary(marker: string, fill = 'x'): string {
+  return `${marker.padEnd(42, fill)}w=`;
+}
+
+const OLD_ENC_PRIV = keyCanary('CANARYoldENCpriv');
+const OLD_SIG_PRIV = keyCanary('CANARYoldSIGpriv');
+const NEW_ENC_PRIV = keyCanary('CANARYnewENCpriv');
+const NEW_SIG_PRIV = keyCanary('CANARYnewSIGpriv');
 const NEW_TOKEN_A = `cnx_d1_${canary('CANARYnewTOKENa')}`;
 const NEW_TOKEN_B = `cnx_d1_${canary('CANARYnewTOKENb')}`;
 const OLD_SECRETS = [OLD_TOKEN, OLD_ENC_PRIV, OLD_SIG_PRIV];
@@ -98,7 +109,7 @@ const LIMIT = LIMITS.enrolSessionMaxAgeMs;
 const SKEW = LIMITS.serverClockSkewToleranceMs;
 
 function publicKey(marker: string): string {
-  return `${marker.padEnd(43, 'P')}=`;
+  return keyCanary(marker, 'P');
 }
 
 const OLD_KEYS: NexusDeviceKeys = {
@@ -110,14 +121,20 @@ const NEW_KEYS: NexusDeviceKeys = {
   signing: { publicKey: publicKey('newSIGpub'), privateKey: NEW_SIG_PRIV },
 };
 const THIRD_KEYS: NexusDeviceKeys = {
-  encryption: { publicKey: publicKey('thirdENCpub'), privateKey: `${canary('thirdENCpriv')}=` },
-  signing: { publicKey: publicKey('thirdSIGpub'), privateKey: `${canary('thirdSIGpriv')}=` },
+  encryption: { publicKey: publicKey('thirdENCpub'), privateKey: keyCanary('thirdENCpriv') },
+  signing: { publicKey: publicKey('thirdSIGpub'), privateKey: keyCanary('thirdSIGpriv') },
 };
+
+function fingerprint(publicKey: string): string {
+  const value = nexusDeviceSplitKeyFingerprint(publicKey);
+  if (value === null) throw new Error('not a canonical key');
+  return value;
+}
 
 function fingerprints(keys: NexusDeviceKeys): NexusDeviceSplitKeyFingerprints {
   return {
-    signing: nexusDeviceSplitKeyFingerprint(keys.signing.publicKey),
-    encryption: nexusDeviceSplitKeyFingerprint(keys.encryption.publicKey),
+    signing: fingerprint(keys.signing.publicKey),
+    encryption: fingerprint(keys.encryption.publicKey),
   };
 }
 const OLD_FP = fingerprints(OLD_KEYS);
@@ -724,7 +741,7 @@ describe('the module is inert', () => {
   it('fingerprints are SHA256: and unpadded base64 of the raw public key, as the server prints them', () => {
     const key = NEW_KEYS.signing.publicKey;
     const digest = createHash('sha256').update(Buffer.from(key, 'base64')).digest('base64');
-    expect(nexusDeviceSplitKeyFingerprint(key)).toBe(`SHA256:${digest.replace(/=+$/, '')}`);
+    expect(fingerprint(key)).toBe(`SHA256:${digest.replace(/=+$/, '')}`);
     expect(NEW_FP.signing).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
   });
 });
@@ -1773,11 +1790,16 @@ describe('install: one compare-and-swap against the current canonical slot', () 
       }),
       [ev.send(1)],
     );
-    expect(placeNexusDeviceSplitSlot(devices, otherAttempt, fresh.slot)).toBe(devices);
+    const slotNow = present(installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B)));
+    const other = placeNexusDeviceSplitSlot(devices, otherAttempt, fresh.slot, slotNow);
+    expect(other.ok).toBe(false);
+    expect(other.devices).toBe(devices);
     // Nor does a record that never reached install, in any state.
     for (const state of NEXUS_DEVICE_SPLIT_STATES) {
       if (state === 'installed' || state === 'purged') continue;
-      expect(placeNexusDeviceSplitSlot(devices, inState(state), fresh.slot)).toBe(devices);
+      const placed = placeNexusDeviceSplitSlot(devices, inState(state), fresh.slot, slotNow);
+      expect(placed.ok, state).toBe(false);
+      expect(placed.devices, state).toBe(devices);
     }
     // A stale installed record gets no decision at all against the newer slot.
     const stale = installNexusDeviceSplit(inState('installed'), {
@@ -1883,8 +1905,8 @@ describe('install: one compare-and-swap against the current canonical slot', () 
       const store = new NexusDeviceStore(join(home, 'nexus-device.json'), { cleoHome: home });
       // Real key shapes: the store validates them.
       const keys: NexusDeviceKeys = {
-        encryption: { publicKey: `${'A'.repeat(43)}=`, privateKey: `${'B'.repeat(43)}=` },
-        signing: { publicKey: `${'C'.repeat(43)}=`, privateKey: `${'D'.repeat(43)}=` },
+        encryption: { publicKey: keyCanary('A', 'A'), privateKey: keyCanary('B', 'B') },
+        signing: { publicKey: keyCanary('C', 'C'), privateKey: keyCanary('D', 'D') },
       };
       const fp = fingerprints(keys);
       const cred = credential(NEW_CRED_A, `cnx_d1_${'t'.repeat(43)}`);
@@ -1929,7 +1951,11 @@ describe('install: one compare-and-swap against the current canonical slot', () 
     const otherOrigin = devices[OTHER_API];
     const result = installNexusDeviceSplit(inState('verified'), installInput());
     if (!result.ok || !result.slot) throw new Error(code(result));
-    const out = placeNexusDeviceSplitSlot(devices, result.record, result.slot);
+    const placed = placeNexusDeviceSplitSlot(devices, result.record, result.slot, present());
+    if (!placed.ok) throw new Error(placed.refusal.code);
+    expect(placed.changed).toBe(true);
+    expect(placed.operationId).toBe(result.slot.operationId);
+    const out = placed.devices;
     expect(out[API]?.[USER]).toEqual(installedEntry());
     expect(out[API]?.[USER2]).toBe(sameOrigin);
     expect(out[OTHER_API]).toBe(otherOrigin);
@@ -1937,10 +1963,389 @@ describe('install: one compare-and-swap against the current canonical slot', () 
     expect(Object.keys(out)).toEqual(Object.keys(devices));
     // The input is never edited in place.
     expect(JSON.stringify(devices)).toBe(whole);
-    // A decision that is not an installed record's places nothing.
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      if (state === 'installed' || state === 'purged') continue;
-      expect(placeNexusDeviceSplitSlot(devices, inState(state), result.slot)).toBe(devices);
+    // The placement itself is safe to print.
+    expectNoSecret(JSON.stringify({ ...placed, devices: null }));
+  });
+});
+
+describe('placement: the decided slot is bound to its target, to the slot it expects and to one use', () => {
+  const decide = (): {
+    record: NexusDeviceSplitRecord;
+    decision: NonNullable<Extract<NexusDeviceSplitResult, { ok: true }>['slot']>;
+  } => {
+    const result = installNexusDeviceSplit(inState('verified'), {
+      at: at(8_000),
+      currentSlot: present(),
+      reconciliation: recon(8_000),
+      serverContract: FULL,
+    });
+    if (!result.ok || !result.slot) throw new Error(code(result));
+    return { record: result.record, decision: result.slot };
+  };
+  const store = (entry: NexusDeviceEntry | null): NexusDeviceSplitDevices => ({
+    [API]: {
+      ...(entry ? { [USER]: entry } : {}),
+      [USER2]: { ...copiedEntry(), deviceId: THIRD_ID },
+    },
+  });
+  /** A refusal that leaves the very same store. */
+  function refused(
+    devices: NexusDeviceSplitDevices,
+    placed: ReturnType<typeof placeNexusDeviceSplitSlot>,
+    expected: string,
+    label: string,
+  ): void {
+    const before = JSON.stringify(devices);
+    expect(placed.ok ? 'ok' : placed.refusal.code, label).toBe(expected);
+    expect(placed.devices, label).toBe(devices);
+    expect(JSON.stringify(placed.devices), label).toBe(before);
+    expectNoSecret(JSON.stringify(placed.ok ? null : placed.refusal));
+  }
+
+  it('the decision names its target, an operation id and nothing secret', () => {
+    const { record, decision } = decide();
+    expect(decision).toMatchObject({
+      write: true,
+      origin: API,
+      userId: USER,
+      deviceId: NEW_ID,
+      credentialId: NEW_CRED_A,
+    });
+    expect(decision.operationId).toMatch(/^[0-9a-f]{64}$/);
+    // The same decision, decided anew, is the same operation; a later one is another.
+    expect(decide().decision.operationId).toBe(decision.operationId);
+    const later = installNexusDeviceSplit(inState('verified'), {
+      at: at(8_001),
+      currentSlot: present(),
+      reconciliation: recon(8_001),
+      serverContract: FULL,
+    });
+    expect(later.ok && later.slot?.operationId).not.toBe(decision.operationId);
+    expectNoSecret(JSON.stringify(decision));
+    expectNoSecret(inspect(decision, { depth: 12, showHidden: true }));
+    expectNoSecret(String(decision));
+    expect(record.state).toBe('installed');
+  });
+
+  it('a delayed install after a newer local login replaced the slot is refused, slot unchanged', () => {
+    const { record, decision } = decide();
+    // A successor login re-enrolled the COPIED device: same id, a newer credential.
+    const successor = copiedEntry({ current: credential(NEW_CRED_B, NEW_TOKEN_B) });
+    const devices = store(successor);
+    const placed = placeNexusDeviceSplitSlot(devices, record, decision, present(successor));
+    refused(devices, placed, 'cas-mismatch', 'newer login');
+    expect(devices[API]?.[USER]).toBe(successor);
+    // Or a login that minted a different identity altogether.
+    const other = { ...installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B)), deviceId: THIRD_ID };
+    const devices2 = store(other);
+    refused(
+      devices2,
+      placeNexusDeviceSplitSlot(devices2, record, decision, present(other)),
+      'cas-mismatch',
+      'another identity',
+    );
+  });
+
+  it('a replayed install after a rotation is refused', () => {
+    const { record, decision } = decide();
+    const devices = store(copiedEntry());
+    const first = placeNexusDeviceSplitSlot(devices, record, decision, present());
+    if (!first.ok) throw new Error(first.refusal.code);
+    // The new identity then rotated its credential: the slot moved on.
+    const rotated = installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B));
+    const after = store(rotated);
+    refused(
+      after,
+      placeNexusDeviceSplitSlot(after, record, decision, present(rotated)),
+      'cas-mismatch',
+      'after rotation',
+    );
+    // A rotation still in flight is a pending slot.
+    const rotating = {
+      ...installedEntry(),
+      pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(9_000) },
+    };
+    const during = store(rotating);
+    refused(
+      during,
+      placeNexusDeviceSplitSlot(during, record, decision, present(rotating)),
+      'pending-operation',
+      'during rotation',
+    );
+  });
+
+  it('a write:false decision never touches the store', () => {
+    const verified = inState('verified');
+    const written = installedEntry();
+    const result = installNexusDeviceSplit(verified, {
+      at: at(8_000),
+      currentSlot: present(written),
+      reconciliation: recon(8_000),
+      serverContract: FULL,
+    });
+    if (!result.ok || !result.slot) throw new Error(code(result));
+    expect(result.slot.write).toBe(false);
+    const devices = store(written);
+    const whole = JSON.stringify(devices);
+    const placed = placeNexusDeviceSplitSlot(devices, result.record, result.slot, present(written));
+    if (!placed.ok) throw new Error(placed.refusal.code);
+    expect(placed.changed).toBe(false);
+    expect(placed.devices).toBe(devices);
+    expect(JSON.stringify(placed.devices)).toBe(whole);
+    // And it writes nothing over anything else either: not the copy, not a successor.
+    for (const entry of [copiedEntry(), installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B))]) {
+      const others = store(entry);
+      refused(
+        others,
+        placeNexusDeviceSplitSlot(others, result.record, result.slot, present(entry)),
+        'cas-mismatch',
+        'write:false over another slot',
+      );
+    }
+  });
+
+  it('an exact already-applied replay is a no-op; it is one-use', () => {
+    const { record, decision } = decide();
+    const devices = store(copiedEntry());
+    const first = placeNexusDeviceSplitSlot(devices, record, decision, present());
+    if (!first.ok) throw new Error(first.refusal.code);
+    expect(first.changed).toBe(true);
+    const applied = first.devices;
+    const slotNow = present(applied[API]?.[USER]);
+    const again = placeNexusDeviceSplitSlot(applied, record, decision, slotNow);
+    if (!again.ok) throw new Error(again.refusal.code);
+    expect(again.changed).toBe(false);
+    expect(again.devices).toBe(applied);
+    expect(again.operationId).toBe(first.operationId);
+    expect(JSON.stringify(again.devices)).toBe(JSON.stringify(applied));
+  });
+
+  it('a decision for a different origin, account, attempt or slot is refused', () => {
+    const { record, decision } = decide();
+    // The slot of another account on the same origin, and of the same account elsewhere.
+    const elsewhere: NexusDeviceSplitDevices = {
+      [API]: { [USER2]: copiedEntry() },
+      [OTHER_API]: { [USER]: copiedEntry() },
+    };
+    refused(
+      elsewhere,
+      placeNexusDeviceSplitSlot(elsewhere, record, decision, present()),
+      'slot-unverified',
+      'the store does not hold the target slot',
+    );
+    // Another attempt's installed record, for another account.
+    const input = prepareInput({ userId: USER2 });
+    const started = prepareNexusDeviceSplit(input);
+    if (!started.ok) throw new Error(started.refusal.code);
+    const otherRecord = run(started.record, [
+      ev.send(1),
+      ev.issued(1),
+      ev.verify(6_000, { ...whoamiAt(6_000), user: { id: USER2 } }),
+      ev.install(
+        8_000,
+        present(),
+        recon(8_000, { whoami: { ...whoamiAt(8_000), user: { id: USER2 } } }),
+      ),
+    ]);
+    expect(otherRecord.state).toBe('installed');
+    const devices = store(copiedEntry());
+    refused(
+      devices,
+      placeNexusDeviceSplitSlot(devices, otherRecord, decision, present()),
+      'cas-mismatch',
+      'another account and attempt',
+    );
+    // A forged or foreign decision object.
+    for (const forged of [null, {}, { write: true, entry: () => installedEntry() }]) {
+      refused(
+        devices,
+        placeNexusDeviceSplitSlot(devices, record, forged as never, present()),
+        'invalid-input',
+        'forged decision',
+      );
+    }
+  });
+
+  it('a slot mutated between decide and place is refused, as is an absent, pending, unverified or unsafe one', () => {
+    const { record, decision } = decide();
+    const ended = {
+      credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
+      requestedAt: at(8_100),
+    };
+    const cases: ReadonlyArray<
+      readonly [string, NexusDeviceEntry | null, NexusDeviceSplitSlot, string]
+    > = [
+      [
+        'keys changed',
+        copiedEntry({ keys: THIRD_KEYS }),
+        present(copiedEntry({ keys: THIRD_KEYS })),
+        'cas-mismatch',
+      ],
+      [
+        'created time changed',
+        copiedEntry({ createdAt: at(1) }),
+        present(copiedEntry({ createdAt: at(1) })),
+        'cas-mismatch',
+      ],
+      [
+        'a sign-out began',
+        copiedEntry({ pendingSignOut: ended }),
+        present(copiedEntry({ pendingSignOut: ended })),
+        'pending-operation',
+      ],
+      [
+        'a revoke began',
+        copiedEntry({ pendingRevoke: ended }),
+        present(copiedEntry({ pendingRevoke: ended })),
+        'pending-operation',
+      ],
+      ['absent', null, ABSENT, 'account-missing'],
+      [
+        'the store and the read disagree',
+        copiedEntry(),
+        present(copiedEntry({ createdAt: at(1) })),
+        'slot-unverified',
+      ],
+      ['the store lost the slot', null, present(), 'slot-unverified'],
+      [
+        'not read under the lock',
+        copiedEntry(),
+        { kind: 'present', readUnderLock: false as never, entry: copiedEntry() },
+        'slot-unverified',
+      ],
+      [
+        'an unknown field',
+        { ...copiedEntry(), surprise: 1 },
+        present({ ...copiedEntry(), surprise: 1 }),
+        'slot-unverified',
+      ],
+      ['no slot read at all', copiedEntry(), undefined as never, 'slot-unverified'],
+    ];
+    for (const [name, inStore, slot, expected] of cases) {
+      const devices = store(inStore);
+      refused(devices, placeNexusDeviceSplitSlot(devices, record, decision, slot), expected, name);
+    }
+  });
+});
+
+describe('wire parity: E2 keys, scopes and the fingerprint adapter', () => {
+  it('derives a fingerprint only from a canonical base64 32-byte key', () => {
+    const key = NEW_KEYS.signing.publicKey;
+    expect(nexusDeviceSplitKeyFingerprint(key)).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    const thirtyOne = Buffer.alloc(31, 7).toString('base64');
+    const thirtyThree = Buffer.alloc(33, 7).toString('base64');
+    const malformed: unknown[] = [
+      '',
+      'not base64 at all',
+      key.slice(0, -1), // the padding missing
+      `${key}=`, // padded twice
+      `${key.slice(0, 42)}x=`, // spare bits set: not the canonical encoding
+      key.replace(/.$/, '-'), // base64url padding character
+      key.replaceAll('/', '_').replaceAll('+', '-').slice(0, -1), // base64url
+      ` ${key}`,
+      `${key}\n`,
+      thirtyOne,
+      thirtyThree,
+      Buffer.alloc(64, 7).toString('base64'),
+      null,
+      undefined,
+      42,
+      { publicKey: key },
+    ];
+    for (const value of malformed) {
+      expect(nexusDeviceSplitKeyFingerprint(value as never), String(value)).toBeNull();
+    }
+    const adapter = nexusDeviceSplitWhoamiKeyFingerprints;
+    expect(adapter(whoamiDevice())).toEqual(NEW_FP);
+    expect(adapter(whoamiDevice({ signingPublicKey: thirtyOne }))).toBeNull();
+    expect(adapter(whoamiDevice({ encryptionPublicKey: `${key}=` }))).toBeNull();
+    expect(adapter(null)).toBeNull();
+    expect(adapter({ signingPublicKey: key } as never)).toBeNull();
+  });
+
+  it('E2 with a malformed, wrongly padded or wrong-length key does not verify', () => {
+    const record = inState('issued');
+    const w = whoamiAt(6_000);
+    const good = NEW_KEYS.signing.publicKey;
+    for (const signingPublicKey of [
+      good.slice(0, -1),
+      `${good}=`,
+      `${good.slice(0, 42)}x=`,
+      Buffer.alloc(31, 7).toString('base64'),
+      Buffer.alloc(33, 7).toString('base64'),
+      '',
+      null as never,
+    ]) {
+      const whoami = { ...w, device: whoamiDevice({ signingPublicKey }) };
+      const result = applyNexusDeviceSplitEvent(record, ev.verify(6_000, whoami));
+      expect(code(result)).toBe('verification-mismatch');
+      expect(result.record).toBe(record);
+    }
+  });
+
+  it('keys are validated by decoding: a 43-character string that is not a canonical 32-byte key is no key', () => {
+    const bad = `${'CANARYbadKEY'.padEnd(42, 'x')}x=`;
+    const inputs: Partial<NexusDeviceSplitPrepareInput>[] = [
+      { newKeys: { ...NEW_KEYS, signing: { ...NEW_KEYS.signing, publicKey: bad } } },
+      { newKeys: { ...NEW_KEYS, signing: { ...NEW_KEYS.signing, privateKey: bad } } },
+      { newKeys: { ...NEW_KEYS, encryption: { ...NEW_KEYS.encryption, publicKey: bad } } },
+    ];
+    for (const extra of inputs) {
+      expect(code(prepareNexusDeviceSplit(prepareInput(extra)))).toBe('invalid-input');
+    }
+    const slotKeys = { ...OLD_KEYS, signing: { ...OLD_KEYS.signing, publicKey: bad } };
+    expect(
+      code(
+        prepareNexusDeviceSplit(
+          prepareInput({ currentSlot: present(copiedEntry({ keys: slotKeys })) }),
+        ),
+      ),
+    ).toBe('slot-unverified');
+  });
+
+  it('scopes are a strict array of known strings: nothing is coerced', () => {
+    expect([...NEXUS_DEVICE_SPLIT_KNOWN_SCOPES]).toEqual([...NEXUS_DEVICE_SCOPES]);
+    const record = inState('issued');
+    const w = whoamiAt(6_000);
+    const lookalike = { toString: () => 'account:read' };
+    const wrong: unknown[] = [
+      'account:read,sync:read,sync:write',
+      [lookalike, 'sync:read', 'sync:write'],
+      ['account:read', 'sync:read', 'sync:write', 'sync:write'],
+      ['account:read', 'sync:read', 'everything:write'],
+      [['account:read'], 'sync:read', 'sync:write'],
+      { 0: 'account:read', 1: 'sync:read', 2: 'sync:write', length: 3 },
+      null,
+    ];
+    for (const scopes of wrong) {
+      const whoami = { ...w, credential: { ...w.credential, scopes: scopes as never } };
+      const result = applyNexusDeviceSplitEvent(record, ev.verify(6_000, whoami));
+      expect(code(result), JSON.stringify(scopes)).toBe('verification-mismatch');
+    }
+    // A credential with a scope outside the contract is not taken at all.
+    const sent = run(prepared(), [ev.send(1)]);
+    for (const scopes of [['account:read', 'everything:write'], [lookalike], 'account:read']) {
+      const event = ev.issued(1, 4_000, { ...credential(), scopes: scopes as never });
+      expect(code(applyNexusDeviceSplitEvent(sent, event))).toBe('invalid-input');
+    }
+  });
+
+  it('the headers say plainly what is not yet bound to the server', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const file of ['nexus-device-split.ts', 'nexus-device-split-types.ts']) {
+      const source = readFileSync(join(here, '..', file), 'utf-8').replace(/\s*\n \* /g, ' ');
+      for (const phrase of [
+        'INERT',
+        'no signed server binding',
+        'must stay false',
+        'server contract (revision 5)',
+        'purge cannot succeed against today',
+        'must not be wired',
+        'verified against the modelled shape',
+        'a separate later module',
+      ]) {
+        expect(source, `${file}: ${phrase}`).toContain(phrase);
+      }
     }
   });
 });

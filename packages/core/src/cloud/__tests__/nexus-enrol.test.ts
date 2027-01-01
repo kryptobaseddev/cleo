@@ -2866,8 +2866,8 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
           {
             deviceId: copied.deviceId,
             keys: {
-              signing: nexusDeviceSplitKeyFingerprint(copied.keys.signing.publicKey),
-              encryption: nexusDeviceSplitKeyFingerprint(copied.keys.encryption.publicKey),
+              signing: nexusDeviceSplitKeyFingerprint(copied.keys.signing.publicKey) ?? '',
+              encryption: nexusDeviceSplitKeyFingerprint(copied.keys.encryption.publicKey) ?? '',
             },
           },
         ],
