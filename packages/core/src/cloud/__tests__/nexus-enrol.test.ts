@@ -33,7 +33,13 @@ import { join } from 'node:path';
 import { inspect } from 'node:util';
 import type { DeviceCertificateRecord } from '@cleocode/contracts/cloud';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { generateEd25519, generateX25519, sealTo, verifyEd25519 } from '../crypto.js';
+import {
+  generateEd25519,
+  generateX25519,
+  sealTo,
+  signEd25519,
+  verifyEd25519,
+} from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
 import { masterKeyVerifier } from '../keys.js';
@@ -2220,5 +2226,227 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     const result = await loginToNexusDevice(flow({ readOnly: true }));
     expect(result.account?.status).toBe('skipped');
     expect(setupCalls()).toEqual([]);
+  });
+});
+
+// ---------- the fixture itself: what the split-device work relies on (T16823) ----------
+
+describe('MockNexus fixture: production E1 and revocation facts (T16823)', () => {
+  const DEVICE = '0198a1b2-0000-7000-8000-0000000005e1';
+
+  /** A raw E1 with a valid proof, outside the login flow. */
+  async function rawEnrol(
+    session: string,
+    deviceId: string,
+    keys: NexusDeviceKeys,
+    extra: Record<string, unknown> = {},
+  ): Promise<Response> {
+    const message = new TextEncoder().encode(
+      [
+        'cleo-nexus/device-enroll/v1',
+        USER,
+        deviceId,
+        Buffer.from(keys.encryption.publicKey, 'base64').toString('hex'),
+        Buffer.from(keys.signing.publicKey, 'base64').toString('hex'),
+        'device',
+      ].join('\n'),
+    );
+    const proof = signEd25519(
+      {
+        publicKey: Buffer.from(keys.signing.publicKey, 'base64'),
+        privateKey: Buffer.from(keys.signing.privateKey, 'base64'),
+      },
+      message,
+    );
+    return server.fetch(`${API}/v1/devices/enroll`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        deviceId,
+        name: 'fixture device',
+        encryptionPublicKey: keys.encryption.publicKey,
+        signingPublicKey: keys.signing.publicKey,
+        profile: 'device',
+        proof: proof.toString('base64'),
+        ...extra,
+      }),
+    });
+  }
+
+  interface Envelope {
+    success: boolean;
+    data?: Record<string, unknown>;
+    error?: { code: string; details?: Record<string, unknown> };
+  }
+
+  async function envelope(response: Response): Promise<Envelope> {
+    return (await response.json()) as Envelope;
+  }
+
+  function credentialOf(body: Envelope): { credentialId: string; token: string } {
+    return body.data?.['credential'] as { credentialId: string; token: string };
+  }
+
+  async function whoamiAs(token: string): Promise<Response> {
+    return server.fetch(`${API}/v1/whoami`, { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  async function lookup(auth: string, deviceId: string): Promise<Response> {
+    return server.fetch(`${API}/v1/devices/${deviceId}`, {
+      headers: { Authorization: `Bearer ${auth}` },
+    });
+  }
+
+  it('(a) a credential displaced by re-enrolment answers E2 with a typed revokedReason reenrolled', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    await rawEnrol(session, DEVICE, keys);
+
+    const refused = await whoamiAs(first.token);
+    expect(refused.status).toBe(401);
+    const body = await envelope(refused);
+    expect(body.error?.code).toBe('E_UNAUTHENTICATED');
+    expect(body.error?.details).toEqual({
+      reason: 'credential-revoked',
+      revokedReason: 'reenrolled',
+    });
+  });
+
+  it('(a) a credential a test killed by hand stays untyped (no revokedReason)', async () => {
+    const keys = keyPairs();
+    const first = credentialOf(await envelope(await rawEnrol(server.session(), DEVICE, keys)));
+    for (const c of server.creds) c.live = false;
+    const body = await envelope(await whoamiAs(first.token));
+    expect(body.error?.details).toEqual({ reason: 'credential-revoked' });
+  });
+
+  it('(b) E1 is not idempotent: the same id and keys re-issue a new credential and revoke the first', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const one = await rawEnrol(session, DEVICE, keys);
+    const two = await rawEnrol(session, DEVICE, keys);
+    expect(one.status).toBe(201);
+    expect(two.status).toBe(200);
+    const a = await envelope(one);
+    const b = await envelope(two);
+    expect(a.data?.['created']).toBe(true);
+    expect(b.data?.['created']).toBe(false);
+    expect(credentialOf(b).credentialId).not.toBe(credentialOf(a).credentialId);
+    expect(credentialOf(b).token).not.toBe(credentialOf(a).token);
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([credentialOf(b).credentialId]);
+    expect(server.creds.map((c) => c.revokedReason)).toEqual(['reenrolled', null]);
+  });
+
+  it('(b) a committed-then-dropped E1 leaves a credential nobody holds; the retry gets a NEW one and kills it', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    server.dropEnrolAnswers.add(1);
+    await expect(rawEnrol(session, DEVICE, keys)).rejects.toThrow(/connection reset/);
+    // The server committed: the device exists and one credential is live, unseen by the client.
+    const orphan = server.live(DEVICE);
+    expect(orphan).toHaveLength(1);
+
+    const retry = await rawEnrol(session, DEVICE, keys);
+    expect(retry.status).toBe(200);
+    const issued = credentialOf(await envelope(retry));
+    expect(issued.credentialId).not.toBe(orphan[0]?.id);
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([issued.credentialId]);
+    expect(orphan[0]?.revokedReason).toBe('reenrolled');
+    expect((await whoamiAs(issued.token)).status).toBe(200);
+  });
+
+  it('(b) different keys for an existing id are refused 409 device-keys-changed and issue nothing', async () => {
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keyPairs())));
+    const refused = await rawEnrol(session, DEVICE, keyPairs());
+    expect(refused.status).toBe(409);
+    expect((await envelope(refused)).error?.details?.['reason']).toBe('device-keys-changed');
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([first.credentialId]);
+  });
+
+  it('(b) an unknown request field (attemptId) is ignored: no server-side attempt identity', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const a = credentialOf(
+      await envelope(await rawEnrol(session, DEVICE, keys, { attemptId: 'attempt-1' })),
+    );
+    const b = credentialOf(
+      await envelope(await rawEnrol(session, DEVICE, keys, { attemptId: 'attempt-1' })),
+    );
+    expect(b.credentialId).not.toBe(a.credentialId);
+  });
+
+  it('(c) a session-scoped device lookup returns key fingerprints and a strictly increasing signedInAt, never a credential', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const seenFirst = await lookup(session, DEVICE);
+    expect(seenFirst.status).toBe(200);
+    const one = (await envelope(seenFirst)).data ?? {};
+    expect(one['deviceId']).toBe(DEVICE);
+    expect(one['state']).toBe('active');
+    expect(one['encryptionKeyFingerprint']).toMatch(/^[0-9a-f]{64}$/);
+    expect(one['signingKeyFingerprint']).toMatch(/^[0-9a-f]{64}$/);
+    expect(one['encryptionKeyFingerprint']).not.toBe(one['signingKeyFingerprint']);
+
+    const second = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const two = (await envelope(await lookup(session, DEVICE))).data ?? {};
+    expect(two['encryptionKeyFingerprint']).toBe(one['encryptionKeyFingerprint']);
+    expect(two['signingKeyFingerprint']).toBe(one['signingKeyFingerprint']);
+    expect(Date.parse(String(two['signedInAt']))).toBeGreaterThan(
+      Date.parse(String(one['signedInAt'])),
+    );
+
+    const text = JSON.stringify([one, two]);
+    for (const secret of [first.credentialId, first.token, second.credentialId, second.token]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).not.toContain(keys.signing.publicKey);
+    expect(text).not.toContain('credential');
+  });
+
+  it('(c) the lookup needs a session: a device credential is refused, an unknown id is 404', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const cred = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const asDevice = await lookup(cred.token, DEVICE);
+    expect(asDevice.status).toBe(403);
+    expect((await envelope(asDevice)).error?.details?.['reason']).toBe('session-required');
+    expect((await lookup(session, '0198a1b2-0000-7000-8000-0000000005ff')).status).toBe(404);
+    expect((await lookup('sess_unknown', DEVICE)).status).toBe(401);
+  });
+
+  it('(d) E1 is refused once the enrol session is 15 minutes old, on an injected clock, and commits nothing', async () => {
+    let t = Date.parse('2026-10-01T00:00:00.000Z');
+    server.time = () => t;
+    const keys = keyPairs();
+    const session = server.session();
+    t += 15 * 60_000 - 1;
+    const fresh = await rawEnrol(session, DEVICE, keys);
+    expect(fresh.status).toBe(201);
+    const first = credentialOf(await envelope(fresh));
+
+    t += 1;
+    const late = await rawEnrol(session, DEVICE, keys);
+    expect(late.status).toBe(403);
+    expect((await envelope(late)).error?.details?.['reason']).toBe('session-not-fresh');
+    // Refused before any commit: the first credential is still the live one.
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([first.credentialId]);
+
+    // Only a new owner sign-in (a new session) can continue, with the same id and keys.
+    const again = await rawEnrol(server.session(), DEVICE, keys);
+    expect(again.status).toBe(200);
+  });
+
+  it('(d) the login flow reports an aged-out session as E_NEXUS_SESSION_EXPIRED', async () => {
+    let t = Date.parse('2026-10-01T00:00:00.000Z');
+    server.time = () => t;
+    server.beforeEnrol = async () => {
+      t += 15 * 60_000;
+      return undefined;
+    };
+    await accountError(loginToNexusDevice(flow()), 'E_NEXUS_SESSION_EXPIRED');
+    expect(server.creds).toEqual([]);
   });
 });
