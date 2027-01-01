@@ -25,13 +25,14 @@ describe.skipIf(process.platform === 'win32')('start gate (T16856)', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
-  function launch() {
+  function launch(looks?: { fast: number; slow: number }) {
     const dir = mkdtempSync(join(root, 'gate-'));
     const ran = join(root, 'ran');
-    const gate = createSpawnExecGate('/bin/sh', ['-c', `echo ran > '${ran}'`], {
+    const scratch = {
       allocate: () => dir,
-      release: (d) => rmSync(d, { recursive: true, force: true }),
-    });
+      release: (d: string) => rmSync(d, { recursive: true, force: true }),
+    };
+    const gate = createSpawnExecGate('/bin/sh', ['-c', `echo ran > '${ran}'`], scratch, looks);
     child = spawn(gate.command, gate.args, { stdio: 'ignore' });
     const ended = new Promise<number | null>((resolve) => child?.once('exit', resolve));
     return { dir, ran, gate, ended };
@@ -43,6 +44,18 @@ describe.skipIf(process.platform === 'win32')('start gate (T16856)', () => {
     else rmSync(dir, { recursive: true });
     expect(await ended).toBe(75);
     expect(existsSync(ran)).toBe(false);
+  });
+
+  it('looks less often after a while, still follows the signal, and ends when forgotten', async () => {
+    const late = launch({ fast: 2, slow: 60 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await late.gate.release();
+    expect(await late.ended).toBe(0);
+
+    rmSync(late.ran);
+    const forgotten = launch({ fast: 2, slow: 1 });
+    expect(await forgotten.ended).toBe(75);
+    expect(existsSync(forgotten.ran)).toBe(false);
   });
 
   it('takes the signal back only after the process confirmed it', async () => {

@@ -677,6 +677,24 @@ describe('one open worker per task (T16853)', () => {
     expect(existsSync(folder)).toBe(false);
   });
 
+  it('starts without a gate when its folder cannot be made (T16855)', async () => {
+    worker.gate = true;
+    const paths = await import('../../paths.js');
+    vi.spyOn(paths, 'allocateScratch').mockImplementation(() => {
+      throw new Error('EROFS: read-only file system');
+    });
+    let gated = true;
+    worker.beforeReturn = async (ctx) => {
+      gated = ctx.onProcessStarted !== undefined;
+    };
+    try {
+      expect(await start()).toMatchObject({ success: true });
+    } finally {
+      worker.gate = false;
+    }
+    expect(gated).toBe(false);
+  });
+
   it('waits for the running worker when the caller asks for it', async () => {
     await start();
     const first = worker.child;

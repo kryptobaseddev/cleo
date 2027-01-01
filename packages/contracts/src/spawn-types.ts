@@ -12,7 +12,7 @@
 import type { AgentSpawnCapability } from './agent-registry-v3.js';
 import type { LeadDeniedTool, LeadMcpReport, WorkerMcpReport } from './operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaLeadTerminalLauncher } from './orca-execution.js';
-import type { AgentSuiteOwnership } from './spawn.js';
+import type { AgentSuiteOwnership, SpawnContext } from './spawn.js';
 import type { TaskPipelineStageSource } from './task.js';
 
 /**

@@ -385,9 +385,11 @@ lives: check it, then
 end --session <id>` if nobody works there), `open` (two starts at once: start again). Never close a
 record you did not check. A playbook's next agent step waits for the running worker. A lead has no
 worker record and is not counted.
-A start that was cut off repairs itself at the next start or `cleo orchestrate status` (T16855):
-claude-code and codex hold the new process at a gate until it is on record, so it is either let
-through once or ended before its harness runs. Workers from before a restart of the same computer
+A start that was cut off repairs itself (T16855): claude-code and codex hold the new process at a
+gate until it is on record. The next start of the task lets it through, once, while its claim lives,
+else ends it before its harness runs. `cleo orchestrate status` starts nothing: it shows such a
+worker with `starter`, and closes it once its claim is over. A forgotten gate ends after about five
+minutes. Workers from before a restart of the same computer
 are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`

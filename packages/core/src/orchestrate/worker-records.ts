@@ -2176,7 +2176,8 @@ async function gateFollows(done: () => boolean): Promise<void> {
 /**
  * Finish or take back a start whose starting process died before the start was settled (T16855).
  * Without a process on the record the gate never opened, so the harness did not run and never will.
- * With one, the same process gets the start signal again, unless the claim of this start is gone.
+ * With one, the same process gets the start signal again while the claim of this start lives, and
+ * only when the caller may start something; otherwise it is ended.
  *
  * @returns What the worker is now.
  */
@@ -2185,7 +2186,8 @@ async function recoverStart(
   gateDir: string,
   cwd: string,
   isAlive: (pid: number) => boolean,
-): Promise<'running' | 'gone' | 'never-ran' | 'unproved'> {
+  finishStarts: boolean,
+): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
   const { readStartGate, signalStartGate } = await import('./start-gate.js');
   const { pid } = record;
   if (pid === null) {
@@ -2199,7 +2201,10 @@ async function recoverStart(
     const own =
       claim !== undefined &&
       claim.sessionId === record.sessionId &&
-      claim.epoch === record.claimEpoch;
+      claim.epoch === record.claimEpoch &&
+      // A start whose lease ran out is outdated: nobody waits for it any more.
+      isLiveClaim(claim);
+    if (own && !finishStarts) return 'starting';
     signalStartGate(gateDir, own ? 'release' : 'abort');
     if (!own) {
       await gateFollows(() => !isAlive(pid));
@@ -2209,7 +2214,9 @@ async function recoverStart(
   await gateFollows(() => readStartGate(gateDir) === 'passed');
   if (readStartGate(gateDir) !== 'passed') return 'unproved';
   releaseScratch(gateDir);
-  await updateWorkerSpawn(record, { instanceId: record.instanceId, pid, pgid: record.pgid }, cwd);
+  // A group under the worker's own number is the one it leads.
+  const pgid = record.pgid ?? (probePidLiveness(-pid) === 'gone' ? null : pid);
+  await updateWorkerSpawn(record, { instanceId: record.instanceId, pid, pgid }, cwd);
   return 'running';
 }
 
@@ -2235,6 +2242,8 @@ async function seenAfterBoot(record: WorkerRecord, cwd: string): Promise<boolean
  * @param record - The open record.
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
+ * @param finishStarts - Let a cut-off start go on. Only for a caller that starts workers itself; a
+ *   reading command starts nothing and gets `starting`.
  * @returns The state.
  * @task T16853
  * @task T16855
@@ -2243,6 +2252,7 @@ export async function assessWorkerProcess(
   record: WorkerRecord,
   cwd: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
+  finishStarts = false,
 ): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
   const { pid, pgid, place, boot, starter } = record;
   if (!place || place !== processPlace()) return 'unproved';
@@ -2252,7 +2262,7 @@ export async function assessWorkerProcess(
   if (starter) {
     const state = await assessProcess(starter.pid, starter.startedAt, isAlive);
     if (state !== 'gone') return state === 'running' ? 'starting' : state;
-    if (starter.gateDir) return recoverStart(record, starter.gateDir, cwd, isAlive);
+    if (starter.gateDir) return recoverStart(record, starter.gateDir, cwd, isAlive, finishStarts);
   }
   if (pid === null) return 'unproved';
   const state = await assessProcess(pid, record.processStartedAt, isAlive);
@@ -2360,7 +2370,7 @@ export async function waitForTaskWorker(
     let busy: WorkerRecord | undefined;
     for (const record of await nativeWorkersOf(taskId, cwd)) {
       if (record.stoppedAt !== null) continue;
-      const state = await assessWorkerProcess(record, cwd);
+      const state = await assessWorkerProcess(record, cwd, isProcessAlive, true);
       if (state === 'running' || state === 'starting') busy = record;
     }
     if (!busy) return true;
@@ -2433,7 +2443,7 @@ async function endAttemptSession(record: WorkerRecord, cwd: string): Promise<boo
 export async function settleTaskWorkers(taskId: string, cwd: string): Promise<void> {
   for (const record of await nativeWorkersOf(taskId, cwd)) {
     if (record.stoppedAt !== null) continue;
-    const state = await assessWorkerProcess(record, cwd);
+    const state = await assessWorkerProcess(record, cwd, isProcessAlive, true);
     if (state !== 'gone' && state !== 'never-ran') {
       // @sync-invariant none:local-only a worker process belongs to this device; nothing is written
       throw workerStillOpenError(record, state);
@@ -2461,11 +2471,13 @@ export async function settleTaskWorkers(taskId: string, cwd: string): Promise<vo
  *
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
+ * @param finishStarts - As for {@link assessWorkerProcess}; `cleo orchestrate status` leaves it off.
  * @returns The records this call closed.
  */
 export async function reconcileWorkerExits(
   cwd: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
+  finishStarts = false,
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
   const records = await listWorkerRecords(cwd);
@@ -2480,7 +2492,7 @@ export async function reconcileWorkerExits(
     await settleWorkerMailbox(record, cwd);
     await settleWorkerNotice(record, cwd);
     if (record.execution || record.stoppedAt !== null) continue;
-    const state = await assessWorkerProcess(record, cwd, isAlive);
+    const state = await assessWorkerProcess(record, cwd, isAlive, finishStarts);
     if (state !== 'gone' && state !== 'never-ran') continue;
     const done = await closeGoneWorker(record, state, cwd);
     if (!done) continue;

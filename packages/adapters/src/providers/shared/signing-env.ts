@@ -136,6 +136,7 @@ const GATE_ACK_MS = 10_000;
  * @param targetCommand - Target harness binary to `exec` once released.
  * @param targetArgs - Target harness argv.
  * @param scratch - Optional core scratch allocator/releaser.
+ * @param looks - How often the process looks for the signal: every 10 ms, then once a second.
  * @returns Gate handle with `command`, `args`, `release()`, and `cleanup()`.
  * @task T15383
  */
@@ -143,6 +144,7 @@ export function createSpawnExecGate(
   targetCommand: string,
   targetArgs: readonly string[],
   scratch?: SpawnScratchAllocator,
+  looks: { fast: number; slow: number } = { fast: 300, slow: 300 },
 ): SpawnExecGate {
   const gateDir = scratch
     ? scratch.allocate('adapters/spawn-gate', 'pre-exec-barrier')
@@ -157,9 +159,10 @@ export function createSpawnExecGate(
   chmodSync(gateDir, 0o700);
   const releaseFile = join(gateDir, START_GATE_FILES.release);
   const ackFile = join(gateDir, START_GATE_FILES.ack);
-  // It ends by itself on an abort, or when its folder is gone: nobody can release it then.
+  // It ends by itself on an abort, when its folder is gone, and when it was forgotten. Each look
+  // starts a program, so after the first seconds it looks once a second.
   const script =
-    'while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; sleep 0.01; done; : > "$1.ack" || exit 75; shift 2; exec "$@"';
+    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; : > "$1.ack" || exit 75; shift 4; exec "$@"';
   let cleaned = false;
   const cleanup = (): void => {
     if (cleaned) return;
@@ -172,7 +175,17 @@ export function createSpawnExecGate(
   };
   return {
     command: '/bin/sh',
-    args: ['-c', script, 'cleo-spawn-gate', releaseFile, gateDir, targetCommand, ...targetArgs],
+    args: [
+      '-c',
+      script,
+      'cleo-spawn-gate',
+      releaseFile,
+      gateDir,
+      String(looks.fast),
+      String(looks.fast + looks.slow),
+      targetCommand,
+      ...targetArgs,
+    ],
     gateDir,
     release: async () => {
       writeFileSync(releaseFile, '1', { mode: 0o600 });

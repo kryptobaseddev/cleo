@@ -1802,8 +1802,17 @@ async function executeSpawn(
             await onStarted(pid);
           })
       : undefined;
-    if (opts.lead === undefined && adapter.startGate)
-      gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
+    if (opts.lead === undefined && adapter.startGate) {
+      try {
+        gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
+      } catch (err) {
+        // As for an adapter without a gate: the worker starts, but a cut-off start is not repaired.
+        getLogger('engine:orchestrate').warn(
+          { taskId, err: err instanceof Error ? err.message : String(err) },
+          'T16855 no folder for the start gate; the worker starts without one',
+        );
+      }
+    }
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,

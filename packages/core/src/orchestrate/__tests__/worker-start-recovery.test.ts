@@ -123,6 +123,9 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
     return waiting;
   }
 
+  /** The sweep of a caller that starts workers itself. */
+  const sweep = () => reconcileWorkerExits(env.tempDir, undefined, true);
+
   /** From here on the starting process is one that has ended. */
   const starterDies = () =>
     change((meta) => {
@@ -157,16 +160,47 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
     const held = await claim();
 
     await expect(settleTaskWorkers('T001', env.tempDir)).rejects.toThrow('still runs');
-    for (let i = 0; i < 3; i++) expect(await reconcileWorkerExits(env.tempDir)).toEqual([]);
+    for (let i = 0; i < 3; i++) expect(await sweep()).toEqual([]);
     await vi.waitFor(() => expect(starts()).toBe(1));
     // The signal of a runner that comes back late changes nothing.
     mkdirSync(gateDir, { recursive: true });
     writeFileSync(join(gateDir, 'release'), '1');
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(starts()).toBe(1);
-    expect(await stored()).toMatchObject({ pid: child.pid, stoppedAt: null });
+    expect(await stored()).toMatchObject({ pid: child.pid, pgid: child.pid, stoppedAt: null });
     expect((await stored()).starter).toBeUndefined();
     expect(await claim()).toEqual(held);
+  });
+
+  it('starts nothing for a command that only reads', async () => {
+    const record = await reserve();
+    const child = launch();
+    await saveWorkerProcess(record.recordId, child.pid ?? 0, env.tempDir);
+    await starterDies();
+    const { orchestrateStatus } = await import('../query-ops.js');
+    expect((await orchestrateStatus(undefined, env.tempDir)).success).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(starts()).toBe(0);
+    expect(await stored()).toMatchObject({ stoppedAt: null, starter: { gateDir } });
+    // The sweep of a caller that starts workers lets it go on.
+    expect(await sweep()).toEqual([]);
+    await vi.waitFor(() => expect(starts()).toBe(1));
+  });
+
+  it('ends an outdated start: its lease has run out', async () => {
+    const record = await reserve();
+    const child = launch();
+    await saveWorkerProcess(record.recordId, child.pid ?? 0, env.tempDir);
+    await starterDies();
+    const { setClaimClock } = await import('../../store/task-claim.js');
+    setClaimClock(() => Date.now() + 3 * 24 * 60 * 60_000);
+    try {
+      expect(await sweep()).toMatchObject([{ exitStatus: 'failed' }]);
+    } finally {
+      setClaimClock(null);
+    }
+    expect(await ended(child)).toBe(75);
+    expect(starts()).toBe(0);
   });
 
   it('leaves a start alone whose signal was already written', async () => {
