@@ -61,8 +61,9 @@
  *     coverage gap (blocking under --require-complete).
  *   - The detail artifact records the input check made BEFORE it was written.
  *     The final verdict is the stdout summary and the exit code.
- *   - The FTS `content=` option is read from the CREATE VIRTUAL TABLE text with
- *     a pattern, not a full SQL parser.
+ *   - FTS options are read from the CREATE VIRTUAL TABLE text by a quote-aware
+ *     top-level tokenizer, not SQLite's own parser; text it cannot read safely
+ *     makes the table `fts-unproven`.
  *   - `--detail` must resolve (symlinked ancestors followed) outside both
  *     store copies: not an input file or sidecar path, not inside the directory
  *     holding either database, not inside an input directory. It is refused
@@ -436,6 +437,122 @@ function hashValue(hash, columnName, v) {
   hash.update(';');
 }
 
+/** Option names an FTS3/4/5 argument may carry as `name = value`. */
+const FTS_OPTIONS = new Set([
+  'content',
+  'content_rowid',
+  'tokenize',
+  'prefix',
+  'columnsize',
+  'detail',
+  'contentless_delete',
+  // FTS4 only
+  'matchinfo',
+  'compress',
+  'uncompress',
+  'order',
+  'languageid',
+  'notindexed',
+]);
+
+const QUOTE_CLOSERS = { "'": "'", '"': '"', '`': '`', '[': ']' };
+
+/** Index just past the quoted run starting at `start`, or -1 when it never closes. */
+function skipQuoted(text, start) {
+  const close = QUOTE_CLOSERS[text[start]];
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] !== close) continue;
+    // A doubled quote is an escaped quote (not for [brackets]).
+    if (close !== ']' && text[i + 1] === close) i++;
+    else return i + 1;
+  }
+  return -1;
+}
+
+/** The value of one quoted string or bare identifier; undefined for anything else. */
+function dequoteFtsValue(raw) {
+  const value = raw.trim();
+  if (value === '') return '';
+  if (value[0] in QUOTE_CLOSERS) {
+    if (skipQuoted(value, 0) !== value.length) return undefined;
+    const close = QUOTE_CLOSERS[value[0]];
+    const inner = value.slice(1, -1);
+    return close === ']' ? inner : inner.replaceAll(close + close, close);
+  }
+  return /^[A-Za-z_][A-Za-z0-9_$]*$/.test(value) ? value : undefined;
+}
+
+/**
+ * Read where an FTS table's content lives from its CREATE VIRTUAL TABLE text.
+ *
+ * The argument list is split on commas at the top level only, quote-aware
+ * ('…', "…", `…` with doubled-quote escapes, and […]). A top-level argument is
+ * an option only when it reads `name = value` with an UNQUOTED, known option
+ * name; every other argument is a column. Anything unbalanced, unexpected or
+ * ambiguous yields `unproven` rather than a guess.
+ *
+ * Returns null when the text is not an FTS3/4/5 table, otherwise
+ * `{ kind: 'content-bearing' | 'external' | 'contentless' | 'unproven', target?, why? }`.
+ */
+export function readFtsContent(sql) {
+  const create = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i.exec(sql ?? '');
+  if (!create) return null;
+  const unproven = (why) => ({ kind: 'unproven', why });
+  // Find USING <module>( outside the (possibly quoted) table name.
+  const using = /USING\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/iy;
+  let head = null;
+  for (let at = create[0].length; at < sql.length && !head; ) {
+    if (sql[at] in QUOTE_CLOSERS) {
+      at = skipQuoted(sql, at);
+      if (at === -1) return null;
+      continue;
+    }
+    using.lastIndex = at;
+    const found = /[\s.\]"'`]/.test(sql[at - 1]) ? using.exec(sql) : null;
+    if (found) head = { module: found[1].toLowerCase(), end: using.lastIndex };
+    at++;
+  }
+  if (!head || !/^fts[345]$/.test(head.module)) return null;
+  const args = [];
+  let start = head.end;
+  let depth = 1;
+  let i = start;
+  while (i < sql.length && depth > 0) {
+    const ch = sql[i];
+    if (ch in QUOTE_CLOSERS) {
+      i = skipQuoted(sql, i);
+      if (i === -1) return unproven('unbalanced quote in the FTS argument list');
+      continue;
+    }
+    if (ch === ']') return unproven('stray ] in the FTS argument list');
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    if ((ch === ',' && depth === 1) || depth === 0) {
+      args.push(sql.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  if (depth !== 0) return unproven('unbalanced parenthesis in the FTS argument list');
+  if (!/^\s*;?\s*$/.test(sql.slice(i))) {
+    return unproven('unexpected text after the FTS argument list');
+  }
+
+  const contents = [];
+  for (const arg of args) {
+    const option = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=([\s\S]*)$/.exec(arg);
+    if (!option) continue; // a column (possibly quoted, possibly containing "=")
+    const name = option[1].toLowerCase();
+    if (!FTS_OPTIONS.has(name)) return unproven(`unrecognised FTS option ${option[1]}`);
+    if (name === 'content') contents.push(option[2]);
+  }
+  if (contents.length === 0) return { kind: 'content-bearing' };
+  if (contents.length > 1) return unproven('more than one content= option');
+  const target = dequoteFtsValue(contents[0]);
+  if (target === undefined) return unproven('content= value is not one quoted string or name');
+  return target === '' ? { kind: 'contentless' } : { kind: 'external', target };
+}
+
 /** Ordinary tables, plus everything excluded and why. */
 function listTables(db) {
   const master = db
@@ -462,7 +579,7 @@ function listTables(db) {
 
   /** How a virtual table's rows can be accounted for; `dependsOn` must be compared on both sides. */
   const classifyVirtual = (name) => {
-    const fts = /\bUSING\s+fts[345]\s*\(([\s\S]*)\)\s*;?\s*$/i.exec(sqlOf.get(name) ?? '');
+    const fts = readFtsContent(sqlOf.get(name));
     if (!fts) {
       return {
         class: 'virtual-unproven',
@@ -470,11 +587,14 @@ function listTables(db) {
         reason: 'virtual table; nothing proves its rows are derived from compared tables',
       };
     }
-    const option =
-      /(?:^|,)\s*content\s*=\s*(?:'([^']*)'|"([^"]*)"|\[([^\]]*)\]|`([^`]*)`|([^\s,)]*))/i.exec(
-        fts[1],
-      );
-    if (!option) {
+    if (fts.kind === 'unproven') {
+      return {
+        class: 'fts-unproven',
+        dependsOn: null,
+        reason: `FTS table whose arguments could not be read safely (${fts.why})`,
+      };
+    }
+    if (fts.kind === 'content-bearing') {
       const contentTable = `${name}_content`;
       return isOrdinaryTable(contentTable)
         ? {
@@ -489,8 +609,7 @@ function listTables(db) {
             reason: `FTS table with no content= option and no ${contentTable} table to compare`,
           };
     }
-    const target = option.slice(1).find((g) => g !== undefined) ?? '';
-    return target === ''
+    return fts.kind === 'contentless'
       ? {
           class: 'fts-unproven',
           dependsOn: null,
@@ -498,8 +617,8 @@ function listTables(db) {
         }
       : {
           class: 'fts-external-content',
-          dependsOn: target,
-          reason: `FTS index over external content table ${target}`,
+          dependsOn: fts.target,
+          reason: `FTS index over external content table ${fts.target}`,
         };
   };
 

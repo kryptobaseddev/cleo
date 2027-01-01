@@ -34,7 +34,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { compareStores, DEFAULT_MAX_KEYS } from '../store-compare.mjs';
+import { compareStores, DEFAULT_MAX_KEYS, readFtsContent } from '../store-compare.mjs';
 
 const { describe, it } = process.env.VITEST ? await import('vitest') : await import('node:test');
 
@@ -442,7 +442,7 @@ describe('store-compare', () => {
       ['fts-content-compared', true],
     );
     assert.equal(excluded.get('brain_fts').dependsOn, 'brain_fts_content');
-    const indexShadows = ['brain_fts_data', 'brain_fts_idx', 'brain_fts_docsize', 'brain_fts_config'];
+    const indexShadows = ['data', 'idx', 'docsize', 'config'].map((x) => `brain_fts_${x}`);
     for (const name of indexShadows) {
       assert.equal(excluded.get(name).class, 'fts-content-compared-shadow');
       assert.match(excluded.get(name).reason, /shadow table of virtual table brain_fts/);
@@ -1263,6 +1263,104 @@ describe('store-compare', () => {
     assert.match(strict.summary.comparison.coverage.blocking[0], /2 hard links/);
     rmSync(hard);
     assert.equal(runJson(db, clean, [...fullInputs(outDir()), '--require-complete']).status, 0);
+  });
+
+
+  it('reads FTS options only from top-level, unquoted arguments', () => {
+    const base = 'CREATE TABLE base (id INTEGER PRIMARY KEY, body TEXT)';
+    const run1 = (sqlA, sqlB = sqlA) => {
+      const { dir, a, b } = pair(`${base}; ${sqlA}`, `${base}; ${sqlB}`);
+      const res = runJson(a, b, [...fullInputs(dir), '--require-complete']);
+      const x = res.summary.comparison.coverage.excluded.find((e) => e.name === 'x');
+      return { res, x, tables: res.summary.comparison.tables };
+    };
+
+    // One quoted column literally named `a, content=base, b`: content-bearing.
+    const quoted = `CREATE VIRTUAL TABLE x USING fts5("a, content=base, b")`;
+    const tricky = run1(
+      `${quoted}; INSERT INTO x VALUES ('text on a')`,
+      `${quoted}; INSERT INTO x VALUES ('text on b')`,
+    );
+    assert.deepEqual(
+      [tricky.x.class, tricky.x.dependsOn, tricky.x.rebuildable],
+      ['fts-content-compared', 'x_content', true],
+    );
+    assert.equal(tricky.res.status, 1, tricky.res.stderr);
+    assert.equal(tricky.tables.x_content.changed, 1);
+    assert.deepEqual(tricky.res.summary.comparison.coverage.ftsContentCompared, [
+      'brain_fts_content',
+      'x_content',
+    ]);
+
+    // Columns that merely look like the option.
+    for (const columns of ['content', '"content"', '"content=base"', "body, 'content=base'"]) {
+      const r = run1(`CREATE VIRTUAL TABLE x USING fts5(${columns})`);
+      assert.equal(r.x.class, 'fts-content-compared', columns);
+      assert.equal(r.res.status, 0, `${columns}: ${r.res.stderr}`);
+      assert.equal(r.tables.x_content.presence, 'both', columns);
+    }
+
+    // A real option, bare or quoted, is still external content over a compared table.
+    for (const option of ['content=base', "content='base'", 'content="base"', 'content = base']) {
+      const r = run1(`CREATE VIRTUAL TABLE x USING fts5(body, ${option}, content_rowid='id')`);
+      assert.deepEqual(
+        [r.x.class, r.x.dependsOn, r.x.rebuildable],
+        ['fts-external-content', 'base', true],
+        option,
+      );
+      assert.equal(r.res.status, 0, `${option}: ${r.res.stderr}`);
+    }
+
+    // SQLite refuses to create a table from text it cannot parse, so the
+    // unreadable shapes are exercised on the tokenizer directly.
+    const read = (args) => readFtsContent(`CREATE VIRTUAL TABLE x USING fts5(${args}`);
+    assert.deepEqual(read('"a, content=base, b")'), { kind: 'content-bearing' });
+    assert.deepEqual(read("'it''s, content=base', [c, content=base], `d``, content=base`)"), {
+      kind: 'content-bearing',
+    });
+    assert.deepEqual(read('body, CONTENT = "ba""se", tokenize = \'porter ascii\')'), {
+      kind: 'external',
+      target: 'ba"se',
+    });
+    assert.deepEqual(read("body, tokenize = 'unicode61 separators '',''', content=[b,c])"), {
+      kind: 'external',
+      target: 'b,c',
+    });
+    assert.deepEqual(read("body, content='')"), { kind: 'contentless' });
+    assert.deepEqual(read('body, content=)'), { kind: 'contentless' });
+    for (const bad of [
+      '"a, content=base)',
+      "body, content='base)",
+      'body, content=base',
+      'body, content=base) garbage',
+      'body, content=base, content=other)',
+      'body, content=a b)',
+      "body, content='a' 'b')",
+      'body, mystery=1)',
+      'body], content=base)',
+    ]) {
+      assert.equal(read(bad).kind, 'unproven', bad);
+    }
+    assert.equal(readFtsContent('CREATE VIRTUAL TABLE g USING rtree(id, a, b)'), null);
+    assert.equal(readFtsContent('CREATE TABLE t (x)'), null);
+    // The module is found outside the table name, however the name is quoted.
+    assert.deepEqual(
+      readFtsContent('CREATE VIRTUAL TABLE "q USING fts5(content=base)" USING fts5(body)'),
+      { kind: 'content-bearing' },
+    );
+    assert.equal(
+      readFtsContent('CREATE VIRTUAL TABLE "q USING fts5(content=base)" USING rtree(id, a, b)'),
+      null,
+    );
+    assert.deepEqual(
+      readFtsContent('create virtual table if not exists main.[x y] using FTS4(body, content="t")'),
+      { kind: 'external', target: 't' },
+    );
+
+    // Contentless stays unproven.
+    const contentless = run1(`CREATE VIRTUAL TABLE x USING fts5(body, content='')`);
+    assert.deepEqual([contentless.x.class, contentless.x.rebuildable], ['fts-unproven', false]);
+    assert.equal(contentless.res.status, 4);
   });
 
 });
