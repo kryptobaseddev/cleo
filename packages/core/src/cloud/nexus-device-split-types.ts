@@ -181,11 +181,11 @@ export interface NexusDeviceSplitExpected {
 
 /** What {@link prepareNexusDeviceSplit} and {@link planNexusDeviceSplit} take. */
 export interface NexusDeviceSplitPrepareInput {
-  /** Local id of the attempt: 8 to 64 of `A-Z a-z 0-9 _ -`. */
+  /** Local id of the attempt: a lowercase UUID, minted by the caller once. */
   readonly attemptId: string;
   /** API origin: `https://host[:port]`, lowercase, nothing else. */
   readonly origin: string;
-  /** The account's opaque id: 1 to 64 of `A-Z a-z 0-9 _ -`. */
+  /** The account's id: a lowercase UUID, as the server mints it. */
   readonly userId: string;
   /** The account's canonical slot, read under the store's lock. */
   readonly currentSlot: NexusDeviceSplitSlot;
@@ -213,7 +213,21 @@ export interface NexusDeviceSplitMixedVersionFence {
   readonly otherVersionsMayAct: boolean;
 }
 
-/** E2 made with the NEW credential. */
+/**
+ * E2 (`GET /v1/whoami`) made with the NEW credential: the fields of the
+ * server's answer that verification reads, under the server's own names. The
+ * answer also carries `organizations`, `entitlement`, the user's `email` and
+ * `name`, the credential's `lastUsedAt` and `idleExpiresAt`, and more of the
+ * device view; none of those is read.
+ *
+ * Where each compared fact comes from: the credential id, its issuance time,
+ * profile and scopes, and the device's PUBLIC KEYS, state and `current` flag
+ * all come from this answer, which only the new device credential can
+ * obtain. Key FINGERPRINTS are never taken from here: they come from the
+ * session-authenticated detail read ({@link NexusDeviceSplitDeviceFacts}) or
+ * are computed from keys this home holds. Nothing is ever read with the
+ * copied credential.
+ */
 export interface NexusDeviceSplitWhoami {
   /** How it was obtained: a call authenticated by the new device credential. */
   readonly source: 'whoami-new-credential';
@@ -221,28 +235,38 @@ export interface NexusDeviceSplitWhoami {
   readonly observedAt: string;
   /** The answer's `serverTime`. */
   readonly serverTime: string;
-  /** The account it named. */
+  /** `user`: the account the credential belongs to. */
   readonly user: {
     /** The account id. */
     readonly id: string;
   };
-  /** The calling credential. A session caller has `credentialId: null`. */
+  /** `credential`: the caller. A session caller has `credentialId`, `profile` and `createdAt` null. */
   readonly credential: {
     /** What kind of caller the server saw. */
-    readonly kind: 'device' | 'session';
+    readonly kind: 'device' | 'session' | 'oauth';
     /** The credential's id. */
     readonly credentialId: string | null;
-    /** Its profile. */
+    /** Its profile, as the device's policy leaves it. */
     readonly profile: string | null;
     /** Its scopes. */
     readonly scopes: readonly string[];
+    /** Its server issuance time. */
+    readonly createdAt: string | null;
   };
-  /** The calling device, `null` for a session. */
+  /** `device`: the calling device's view, `null` unless a device credential called. */
   readonly device: {
     /** The device id. */
     readonly deviceId: string;
-    /** Fingerprints of its keys. */
-    readonly keys: NexusDeviceSplitKeyFingerprints;
+    /** Its Ed25519 public key (base64). */
+    readonly signingPublicKey: string;
+    /** Its X25519 public key (base64). */
+    readonly encryptionPublicKey: string;
+    /** Its state. */
+    readonly state: 'active' | 'signed-out' | 'revoked';
+    /** The profile of its current credential, `null` when it is not active. */
+    readonly profile: string | null;
+    /** Whether it is the device whose credential made the call. */
+    readonly current: boolean;
   } | null;
 }
 

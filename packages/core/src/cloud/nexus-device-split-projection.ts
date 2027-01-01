@@ -30,16 +30,15 @@ import type {
 import {
   casProblem,
   hasPendingOperation,
+  isCanonicalUuid,
   isContract,
   isObject,
-  isOpaqueId,
   limitsOf,
   NO_REQUESTS,
   normalOrigin,
   readSlot,
   sameJson,
   timeOf,
-  USER_ID,
   VERIFIED_STATES,
 } from './nexus-device-split-validation.js';
 
@@ -51,13 +50,17 @@ export function install(
 ): NexusDeviceSplitResult {
   const p = plainOf(record);
   if (!isContract(input.serverContract)) return refuse('invalid-input', record);
+  // Both the slot and the state are judged on every call, in this order:
+  // 1 a slot that is not a verified read, or is absent; 2 a state with nothing
+  // to install; 3 the slot's content; 4 the reconciliation. Every one of them
+  // is a refusal, and a refusal never carries an entry to write.
+  const slot = readSlot(input.currentSlot);
+  if (slot === null) return refuse('slot-unverified', record);
+  if (slot.kind === 'absent') return refuse('account-missing', record);
   const credential = p.newCredential;
   if (credential === null || !VERIFIED_STATES.includes(p.state)) {
     return refuse('state-forbids', record);
   }
-  const slot = readSlot(input.currentSlot);
-  if (slot === null) return refuse('slot-unverified', record);
-  if (slot.kind === 'absent') return refuse('account-missing', record);
   const wanted = installedEntryOf(p, credential);
   // Exactly the entry this record installs is already there: accepted, and not written.
   const alreadyThere = sameJson(slot.entry, wanted);
@@ -283,7 +286,7 @@ export function planNexusDeviceSplit(
   try {
     // Only values that pass validation are ever shown.
     const origin = isObject(input) ? normalOrigin(input.origin) : null;
-    const userId = isObject(input) && isOpaqueId(input.userId, USER_ID) ? input.userId : null;
+    const userId = isObject(input) && isCanonicalUuid(input.userId) ? input.userId : null;
     const valid = origin !== null && userId !== null;
     if (!isObject(facts) || !isContract(facts.serverContract)) {
       return infeasible('invalid-input', null, null);

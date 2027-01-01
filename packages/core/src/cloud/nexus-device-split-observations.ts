@@ -39,7 +39,11 @@ export function issuanceProblem(
  * Why an E2 answer does not verify the record's new credential, or `null`.
  * It must come from a call made by that device credential (a session caller
  * has no credential id), be fresh, carry the server's time, and name the
- * same account, device, keys, profile, scopes and exact credential id.
+ * same account, the exact credential id with its issuance time, profile and
+ * scopes, and the calling device: active, `current`, with the same id and the
+ * same two PUBLIC keys this home holds. The keys compared are the ones E2
+ * returns under the new credential's own authentication; no fingerprint and
+ * nothing obtained with the copied credential is used here.
  */
 export function whoamiProblem(
   p: NexusDeviceSplitPlain,
@@ -65,19 +69,28 @@ export function whoamiProblem(
     isObject(credential) &&
     credential['kind'] === 'device' &&
     canonicalUuid(credential['credentialId']) === held.credentialId &&
+    timeOf(credential['createdAt']) === issued &&
     credential['profile'] === held.profile &&
     sameScopes(credential['scopes'], held.scopes) &&
     isObject(user) &&
     user['id'] === p.userId &&
     isObject(device) &&
     canonicalUuid(device['deviceId']) === p.newDeviceId &&
-    sameFingerprints(device['keys'], p.newKeyFingerprints);
+    device['state'] === 'active' &&
+    device['current'] === true &&
+    device['profile'] === held.profile &&
+    device['signingPublicKey'] === p.newKeys.signing.publicKey &&
+    device['encryptionPublicKey'] === p.newKeys.encryption.publicKey;
   return matches ? null : 'verification-mismatch';
 }
 
 /**
  * Why a reconciliation does not establish the NEW device on the server, or
- * `null`: its id, key fingerprints, an active state, and a current credential
+ * `null`. The key fingerprints compared here come from the explicit,
+ * session-authenticated detail read (`GET /v1/devices/:deviceId`) on one
+ * side and from the keys this home holds on the other; the E2 half is
+ * checked by {@link whoamiProblem}. It needs the device's
+ * id, key fingerprints, an active state, and a current credential
  * with the very issuance time, profile and scopes of the one held; plus a
  * fresh E2 by that credential.
  */

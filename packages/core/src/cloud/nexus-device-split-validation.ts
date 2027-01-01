@@ -30,14 +30,12 @@ import {
   type NexusDeviceSplitOptions,
 } from './nexus-device-split-types.js';
 
-/** A UUID in lowercase. */
+/**
+ * An id as the server takes one: its `DeviceId` schema is this exact shape,
+ * lowercase hex with no version or variant constraint. Account ids and
+ * credential ids are UUIDs the server mints in the same form.
+ */
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-/** An attempt id. */
-export const ATTEMPT_ID = /^[A-Za-z0-9_-]{8,64}$/;
-
-/** An account id. */
-export const USER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** An ISO 8601 time. */
 export const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
@@ -202,15 +200,6 @@ export function timeOf(value: unknown): number | null {
   if (typeof value !== 'string' || !ISO_TIME.test(value)) return null;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * An opaque identifier of the given shape. A device credential fits the
- * shape of an id, so anything that starts like one is refused: an id is
- * shown in diagnostics, a credential never is.
- */
-export function isOpaqueId(value: unknown, shape: RegExp): value is string {
-  return typeof value === 'string' && shape.test(value) && !value.includes('cnx_');
 }
 
 /** Whether `value` is a send number: an integer from 1. */

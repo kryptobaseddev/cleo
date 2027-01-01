@@ -17,21 +17,19 @@ import {
   type NexusDeviceSplitPrepareInput,
 } from './nexus-device-split-types.js';
 import {
-  ATTEMPT_ID,
   canonicalUuid,
   casProblem,
   fingerprintsOf,
+  isCanonicalUuid,
   isFingerprints,
   isKeys,
   isObject,
-  isOpaqueId,
   limitsOf,
   normalOrigin,
   REVOKED_REASONS,
   readSlot,
   staleness,
   timeOf,
-  USER_ID,
 } from './nexus-device-split-validation.js';
 
 /** A prepare input, checked and canonical. */
@@ -85,11 +83,13 @@ export function checkPrepare(
   const oldDeviceId = canonicalUuid(expected.oldDeviceId);
   const oldCredentialId = canonicalUuid(expected.oldCredentialId);
   const observedLocal = canonicalUuid(input.observedLocalDeviceId);
-  const newDeviceId = canonicalUuid(input.newDeviceId);
+  // Ids this attempt sends or keys by are taken only in the server's own form. Ids
+  // that were OBSERVED (the copied device, a listed device) compare case-insensitively.
+  const newDeviceId = isCanonicalUuid(input.newDeviceId) ? input.newDeviceId : null;
   if (
-    !isOpaqueId(input.attemptId, ATTEMPT_ID) ||
+    !isCanonicalUuid(input.attemptId) ||
     origin === null ||
-    !isOpaqueId(input.userId, USER_ID) ||
+    !isCanonicalUuid(input.userId) ||
     now === null ||
     oldDeviceId === null ||
     oldCredentialId === null ||

@@ -83,7 +83,8 @@ export function onSend(
   }
   // Any fresh device-flow session of the owner qualifies, not only the first one used.
   if (started > ctx.now) return refuse('time-regression', record);
-  if (ctx.now - started >= ctx.limits.enrolSessionMaxAgeMs) {
+  // Inclusive, as the server judges it: a session exactly at the limit still enrols.
+  if (ctx.now - started > ctx.limits.enrolSessionMaxAgeMs) {
     return refuse('enrol-session-expired', record);
   }
   // The new device id and keys are never touched: every send enrols the same identity.
@@ -114,7 +115,7 @@ export function onExpireSession(
   if (p.state !== 'sent') return refuse('state-forbids', record);
   const started = timeOf(p.enrolSessionStartedAt);
   if (started === null) return refuse('invalid-input', record);
-  if (ctx.now - started < ctx.limits.enrolSessionMaxAgeMs) {
+  if (ctx.now - started <= ctx.limits.enrolSessionMaxAgeMs) {
     return refuse('enrol-session-still-fresh', record);
   }
   return advance(record, event.at, { state: 'session-expired' }, { sessionExpiredAt: event.at });

@@ -27,7 +27,6 @@ import {
   type NexusDeviceSplitPlain,
 } from './nexus-device-split-types.js';
 import {
-  ATTEMPT_ID,
   BINDING,
   casProblem,
   DISPLACED_REASONS,
@@ -40,7 +39,6 @@ import {
   isEntry,
   isFingerprints,
   isKeys,
-  isOpaqueId,
   limitsOf,
   normalOrigin,
   PLAIN_KEYS,
@@ -49,7 +47,6 @@ import {
   sameFingerprints,
   TIMESTAMP_KEYS,
   timeOf,
-  USER_ID,
   VERIFIED_STATES,
 } from './nexus-device-split-validation.js';
 
@@ -540,9 +537,9 @@ export function ordered(times: ReadonlyArray<number | null>): boolean {
 export function identityHolds(plain: NexusDeviceSplitPlain): boolean {
   if (
     plain.version !== NEXUS_DEVICE_SPLIT_RECORD_VERSION ||
-    !isOpaqueId(plain.attemptId, ATTEMPT_ID) ||
+    !isCanonicalUuid(plain.attemptId) ||
     normalOrigin(plain.origin) === null ||
-    !isOpaqueId(plain.userId, USER_ID) ||
+    !isCanonicalUuid(plain.userId) ||
     !isCanonicalUuid(plain.oldDeviceId) ||
     !isCanonicalUuid(plain.oldCredentialId) ||
     !isCanonicalUuid(plain.newDeviceId) ||
