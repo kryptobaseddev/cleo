@@ -72,6 +72,20 @@ export const nexusCloudCredentialSchema = z.object({
   idleExpiresAt: isoTime.nullable().optional(),
 });
 
+/** Account/device preference only; not a signed AgentMBX policy. */
+export const nexusAutonomyModeSchema = z.enum(['strict', 'balanced', 'yolo']);
+export type NexusAutonomyMode = z.infer<typeof nexusAutonomyModeSchema>;
+export const nexusAccountAutonomySchema = z.object({
+  autonomy: nexusAutonomyModeSchema.nullable(),
+});
+export interface CloudAutonomyPreference {
+  desired: NexusAutonomyMode | null;
+  source: 'device' | 'account' | 'preserve-local';
+  status: 'selected' | 'unset' | 'unavailable';
+  /** This read cannot establish an active owner-signed policy. */
+  effective: 'not-verified';
+}
+
 /** `DeviceView` (§4.1), as far as the CLI reports it. E2 sends a subset. */
 export const nexusCloudDeviceSchema = z.object({
   deviceId: z.string(),
@@ -89,6 +103,8 @@ export const nexusCloudDeviceSchema = z.object({
   profile: profile.optional(),
   /** True for the device whose credential made this request. */
   current: z.boolean().default(false),
+  /** Missing/unknown policy is distinct from an explicit inheritance choice (null). */
+  policy: nexusAccountAutonomySchema.optional().catch(undefined),
   projects: z.number().int().nonnegative().optional(),
   replicas: z.number().int().nonnegative().optional(),
   lastSyncAt: isoTime.nullable().optional(),
@@ -378,6 +394,8 @@ export interface CloudPaging {
 
 /** `cleo cloud whoami` (operation `cloud.whoami`). */
 export interface CloudWhoamiResult extends NexusCloudWhoami {
+  /** Desired mode only; local signed policy is never inferred from this preference. */
+  autonomyPreference?: CloudAutonomyPreference;
   /** API origin asked. */
   apiUrl: string;
   /** Non-fatal problems (logout retries, upgrades). */

@@ -209,7 +209,7 @@ const pushSubCommand = rejectPositionals(
       'confirm-missing': {
         type: 'boolean',
         description:
-          'Say that the files which are gone from this store since its last snapshot were removed on purpose. Without it, missing document bytes or a sudden large loss stop the snapshot, and other missing files stay a warning.',
+          'Say that the files which are gone from this store since its last snapshot were removed on purpose: it covers only files named before. Without it a sudden large loss stops the snapshot, and other missing files stay a warning. Missing bytes of a document the store still refers to always stop it.',
       },
       'api-url': NEXUS_API_URL_ARG,
       json: JSON_ARG,

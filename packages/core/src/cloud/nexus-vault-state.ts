@@ -139,7 +139,7 @@ export function filesMissingWarning(state: VaultStreamState | null): CloudWarnin
     ? null
     : {
         code: W_NEXUS_FILES_MISSING,
-        message: `${m.files.length} file(s) are gone from this store and from its newest snapshot, since ${m.since}: ${namedByFolder(m.files)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
+        message: `${m.files.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(m.files)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
       };
 }
 
