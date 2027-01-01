@@ -125,7 +125,8 @@ export function taskV1CodecFrom(module: AgentMbxTaskModule): TaskV1Codec {
 export class UnaddressedHolderError extends Error {
   override readonly name = 'UnaddressedHolderError';
 
-  constructor() {
+  /** @param holder - The bare name, or null when the claim names nobody. */
+  constructor(readonly holder: string | null) {
     super('task/v1 claim holder has no verified name@host AgentMBX address');
   }
 }
@@ -143,12 +144,14 @@ export class UnaddressedHolderError extends Error {
  * @param request - Canonical operation and its parameters.
  * @param response - Canonical dispatch result.
  * @param seq - Sender-local sequence for this task.
+ * @param holderAddress - The address AgentMBX gave for a holder with a bare name.
  * @returns Valid task/v1 metadata input, or null when no fact may be emitted.
  */
 export function projectTaskV1Result(
   request: Pick<DispatchRequest, 'domain' | 'operation' | 'params'>,
   response: DispatchResponse,
   seq: number,
+  holderAddress?: string,
 ): Omit<TaskV1Meta, 'v'> | null {
   const params = request.params ?? {};
   const taskId =
@@ -191,12 +194,11 @@ export function projectTaskV1Result(
     }
     const actualEpoch = typeof claim.epoch === 'number' ? claim.epoch : 0;
     if (progress) return { ...base, op, epoch: actualEpoch };
-    const agent =
+    const named =
       (typeof claim.agentId === 'string' ? claim.agentId : null) ??
       (typeof data?.agentId === 'string' ? data.agentId : null);
-    if (agent === null || !TASK_ADDRESS_RE.test(agent)) {
-      throw new UnaddressedHolderError();
-    }
+    const agent = named !== null && !TASK_ADDRESS_RE.test(named) ? holderAddress : named;
+    if (!agent || !TASK_ADDRESS_RE.test(agent)) throw new UnaddressedHolderError(named);
     return {
       ...base,
       op,
