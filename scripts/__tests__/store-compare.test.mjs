@@ -142,13 +142,24 @@ const sha = (path) => createHash('sha256').update(readFileSync(path)).digest('he
 const keyOf = (...parts) => parts.map((p) => (p === null ? ['null', null] : ['text', p]));
 
 describe('store-compare', () => {
-  it('reports identical stores as identical, byte-for-byte reproducibly', () => {
+  it('reports no differences for equal stores, scoped, byte-for-byte reproducibly', () => {
     const out = outDir();
     const { dir, a, b } = pair();
     const first = runJson(a, b, ['--detail', join(out, 'd1.json')]);
     const second = runJson(a, b, ['--detail', join(out, 'd2.json')]);
     assert.equal(first.status, 0, first.stderr);
-    assert.equal(first.summary.comparison.result, 'identical');
+    assert.equal(first.summary.comparison.result, 'no-differences-found');
+    // Nothing differs, but the scope is partial and says so.
+    assert.equal(first.summary.comparison.complete, false);
+    const cov = first.summary.comparison.coverage;
+    assert.deepEqual(
+      [cov.tablesCompared, cov.tablesOneSided, cov.excluded.length, cov.excludedNotRebuildable],
+      [12, 0, 6, 0],
+    );
+    assert.deepEqual(cov.directories, { blobs: 'not-supplied', attachments: 'not-supplied' });
+    assert.equal(cov.projectIdentitySource, 'none');
+    assert.equal(cov.gaps.length, 3);
+    assert.deepEqual(cov.blocking, []);
     assert.equal(first.stdout, second.stdout);
     assert.equal(
       readFileSync(join(out, 'd1.json'), 'utf8'),
@@ -168,7 +179,15 @@ describe('store-compare', () => {
     const text = run(['--a', a, '--b', b]);
     assert.equal(text.status, 0);
     assert.equal(text.stdout, run(['--a', a, '--b', b]).stdout);
-    assert.match(text.stdout, /^store-compare: IDENTICAL \(exit 0\)/);
+    assert.match(
+      text.stdout,
+      /^store-compare: NO DIFFERENCES FOUND IN THE COMPARED SCOPE \(exit 0\) — scope: 12 tables compared; 6 excluded \(0 not rebuildable\); blobs NOT compared; attachments NOT compared; project identity NOT verified; coverage PARTIAL\n/,
+    );
+    assert.match(text.stdout, /\nnot covered: blobs directories were not supplied/);
+
+    const help = run(['--help']);
+    assert.equal(help.status, 0);
+    assert.match(help.stdout, /4 {2}incomplete comparison/);
 
     const withMeta = JSON.parse(run(['--a', a, '--b', b, '--json']).stdout);
     assert.equal(typeof withMeta.runMetadata.startedAt, 'string');
@@ -596,30 +615,229 @@ describe('store-compare', () => {
     });
   });
 
-  it('warns about a non-empty -wal sidecar, without checkpointing or creating -shm', () => {
+  it('fails closed (exit 4) on a non-empty -wal or a -journal, without checkpointing', () => {
     const dir = caseDir();
     const live = join(dir, 'live.db');
     const db = new DatabaseSync(live);
     db.exec('PRAGMA journal_mode = WAL');
     db.exec(SCHEMA);
     db.exec(SEED);
-    const a = join(dir, 'a.db');
+    const walCopy = join(dir, 'wal.db');
     // Copy the main file and its log while the writer is still open: a store
-    // copy holding uncheckpointed rows.
-    copyFileSync(live, a);
-    copyFileSync(`${live}-wal`, `${a}-wal`);
+    // copy holding committed rows that exist only in the WAL.
+    copyFileSync(live, walCopy);
+    copyFileSync(`${live}-wal`, `${walCopy}-wal`);
     db.close();
-    assert.ok(statSync(`${a}-wal`).size > 0);
-    const before = [sha(a), sha(`${a}-wal`)];
+    assert.ok(statSync(`${walCopy}-wal`).size > 0);
+    const clean = buildStore(dir, 'clean.db');
+    const before = treeState(dir);
 
-    const res = runJson(a, a);
-    assert.equal(res.status, 0, res.stderr);
-    assert.match(res.stderr, /-wal sidecar exists/);
-    assert.equal(res.summary.comparison.warnings.length, 2);
-    assert.match(res.summary.comparison.warnings[0], /uncheckpointed rows are NOT compared/);
-    assert.equal(res.summary.comparison.inputs.a.before.sidecars['-wal'].sha256, before[1]);
-    assert.deepEqual([sha(a), sha(`${a}-wal`)], before);
-    assert.equal(existsSync(`${a}-shm`), false);
+    for (const [a, b, sides] of [
+      [walCopy, walCopy, ['A', 'B']],
+      [walCopy, clean, ['A']],
+      [clean, walCopy, ['B']],
+    ]) {
+      const res = runJson(a, b);
+      assert.equal(res.status, 4, res.stderr);
+      const c = res.summary.comparison;
+      assert.equal(c.result, 'incomplete');
+      assert.equal(c.complete, false);
+      assert.equal(c.coverage.blocking.length, sides.length);
+      for (const [i, side] of sides.entries()) {
+        assert.match(c.coverage.blocking[i], new RegExp(`^${side}: a \\d+-byte -wal sidecar`));
+        assert.match(c.coverage.blocking[i], /uncheckpointed rows are NOT compared/);
+      }
+      assert.match(res.stderr, /INCOMPLETE COMPARISON \(exit 4\)/);
+      assert.equal(c.inputsUnchanged, true);
+      const text = run(['--a', a, '--b', b]);
+      assert.equal(text.status, 4);
+      assert.match(text.stdout, /^store-compare: INCOMPLETE COMPARISON \(exit 4\)/);
+      assert.match(text.stdout, /\nINCOMPLETE: [AB]: a \d+-byte -wal sidecar/);
+      assert.ok(!text.stdout.includes('NO DIFFERENCES'));
+    }
+    // Never checkpointed, never opened non-immutably: nothing changed or appeared.
+    assert.deepEqual(treeState(dir), before);
+    assert.equal(existsSync(`${walCopy}-shm`), false);
+
+    // A rollback journal beside an input blocks too, even with real differences found.
+    const journalled = buildStore(dir, 'journalled.db', `UPDATE tasks_tasks SET status = 'x'`);
+    writeFileSync(`${journalled}-journal`, 'hot journal bytes');
+    const j = runJson(clean, journalled);
+    assert.equal(j.status, 4);
+    assert.match(j.summary.comparison.coverage.blocking[0], /^B: a -journal sidecar exists/);
+    assert.equal(j.summary.comparison.differences.rows, true);
+    assert.equal(readFileSync(`${journalled}-journal`, 'utf8'), 'hot journal bytes');
+
+    // A zero-length WAL holds no rows: allowed, and the comparison is not blocked.
+    const emptyWal = buildStore(dir, 'empty-wal.db');
+    writeFileSync(`${emptyWal}-wal`, '');
+    const e = runJson(clean, emptyWal);
+    assert.equal(e.status, 0, e.stderr);
+    assert.deepEqual(e.summary.comparison.coverage.blocking, []);
+    assert.equal(e.summary.comparison.warnings.length, 0);
+  });
+
+  it('--require-complete exits 4 on any coverage gap and 0/1 on full coverage', () => {
+    const { dir, a, b } = pair();
+    const full = [];
+    for (const kind of ['blobs', 'attachments', 'project-json']) {
+      for (const side of ['a', 'b']) {
+        const path = join(dir, `${kind}-${side}`);
+        if (kind === 'project-json') {
+          writeFileSync(path, JSON.stringify({ schemaVersion: 1, id: 'p1', name: 'p' }));
+        } else {
+          mkdirSync(path);
+          writeFileSync(join(path, 'f'), 'same');
+        }
+        full.push(`--${kind}-${side}`, path);
+      }
+    }
+    const ok = runJson(a, b, [...full, '--require-complete']);
+    assert.equal(ok.status, 0, ok.stderr);
+    const c = ok.summary.comparison;
+    assert.deepEqual([c.result, c.complete, c.coverage.gaps], ['no-differences-found', true, []]);
+    assert.equal(c.coverage.projectIdentitySource, 'project-json-both');
+    assert.deepEqual(c.coverage.directories, { blobs: 'supplied', attachments: 'supplied' });
+    const fts = c.coverage.excluded.find((e) => e.name === 'brain_fts_data');
+    assert.deepEqual([fts.class, fts.rebuildable, fts.sides], ['fts-shadow', true, 'both']);
+    assert.match(
+      run(['--a', a, '--b', b, ...full]).stdout,
+      /blobs compared; attachments compared; project identity from project.json; coverage complete\n/,
+    );
+
+    // Each missing piece is a gap; only --require-complete turns it into exit 4.
+    const noAttachments = full.filter((_, i) => i < 4 || i >= 8);
+    assert.equal(runJson(a, b, noAttachments).status, 0);
+    const gap = runJson(a, b, [...noAttachments, '--require-complete']);
+    assert.equal(gap.status, 4);
+    assert.equal(gap.summary.comparison.result, 'incomplete');
+    assert.deepEqual(gap.summary.comparison.coverage.blocking, [
+      'attachments directories were not supplied; not compared',
+    ]);
+    assert.equal(runJson(a, b, [...full.slice(0, 8), '--require-complete']).status, 4);
+
+    // An excluded table outside the rebuildable classes is a gap: here an rtree.
+    const rt = pair(
+      'CREATE VIRTUAL TABLE geo USING rtree(id, minx, maxx)',
+      'CREATE VIRTUAL TABLE geo USING rtree(id, minx, maxx)',
+    );
+    const r = runJson(rt.a, rt.b, [...full, '--require-complete']);
+    assert.equal(r.status, 4, r.stderr);
+    const geo = r.summary.comparison.coverage.excluded.filter((e) => e.name.startsWith('geo'));
+    assert.ok(geo.length >= 2 && geo.every((e) => e.rebuildable === false));
+    assert.match(r.summary.comparison.coverage.blocking[0], /not in a rebuildable class/);
+    assert.equal(runJson(rt.a, rt.b, full).status, 0);
+  });
+
+  it('treats tables and columns named like Object.prototype members as ordinary names', () => {
+    const names = ['__proto__', 'constructor', 'toString', 'hasOwnProperty'];
+    const ddl = names
+      .map((n) => `CREATE TABLE "${n}" (id TEXT PRIMARY KEY, "__proto__" TEXT, "constructor" TEXT)`)
+      .join(';');
+    const fill = (v) =>
+      names.map((n) => `INSERT INTO "${n}" VALUES ('k', '${v}', '${v}')`).join(';');
+    const { a, b } = pair(`${ddl};${fill('one')}`, `${ddl};${fill('two')}`);
+    const res = runJson(a, b);
+    assert.equal(res.status, 1, res.stderr);
+    const tables = new Map(Object.entries(res.summary.comparison.tables));
+    for (const name of names) {
+      assert.ok(tables.has(name), name);
+      const t = tables.get(name);
+      assert.deepEqual([t.rowsA, t.rowsB, t.changed], [1, 1, 1], name);
+      assert.deepEqual(Object.entries(t.changedColumns), [
+        ['__proto__', 1],
+        ['constructor', 1],
+      ]);
+    }
+    assert.equal(res.summary.comparison.totals.rowsChanged, 4);
+    assert.equal(res.summary.comparison.totals.tablesBoth, 16);
+    const text = run(['--a', a, '--b', b]);
+    assert.match(text.stdout, /\n {2}__proto__ +both +primary-key\(id\) +1 +1 +0 +0 +1\n/);
+    assert.match(text.stdout, /__proto__: changed columns: __proto__\(1\), constructor\(1\)/);
+
+    // A prototype-named table on one side only must not vanish either.
+    const one = pair('CREATE TABLE "__proto__" (id TEXT PRIMARY KEY)');
+    const oneSided = runJson(one.a, one.b);
+    assert.equal(oneSided.status, 1);
+    assert.equal(oneSided.summary.comparison.totals.tablesOnlyA, 1);
+    assert.equal(oneSided.summary.comparison.differences.tableSet, true);
+  });
+
+  it('hashes BLOB, REAL and beyond-2^53 INTEGER values distinctly', () => {
+    const rows = (values) =>
+      values.map((v, i) => `INSERT INTO typed VALUES (${100 + i}, ${v})`).join(';');
+    const { dir, a, b } = pair(
+      rows(["x'00ff'", '1.5', '9007199254740993', '1', "x'31'", '-9223372036854775808', "''"]),
+      rows(["x'00fe'", '1.25', '9007199254740992', '1.0', "'1'", '-9223372036854775807', "x''"]),
+    );
+    const out = outDir();
+    const res = runJson(a, b, ['--detail', join(out, 'detail.json')]);
+    assert.equal(res.status, 1, res.stderr);
+    const t = res.summary.comparison.tables.typed;
+    assert.deepEqual([t.onlyA, t.onlyB, t.changed], [0, 0, 7]);
+    assert.deepEqual(t.changedColumns, { v: 7 });
+    const d = JSON.parse(readFileSync(join(out, 'detail.json'), 'utf8')).tableDetail.typed;
+    const hashes = d.changed.flatMap((e) => [e.rowHashA, e.rowHashB]);
+    assert.equal(new Set(hashes).size, 14);
+
+    // Keys beyond 2^53 stay exact: adjacent 64-bit ids are different keys.
+    const big = pair(
+      `INSERT INTO typed VALUES (9007199254740993, 'x')`,
+      `INSERT INTO typed VALUES (9007199254740992, 'x')`,
+    );
+    const bigOut = join(outDir(), 'detail.json');
+    const bigRes = runJson(big.a, big.b, ['--detail', bigOut]);
+    const bt = bigRes.summary.comparison.tables.typed;
+    assert.deepEqual([bt.onlyA, bt.onlyB, bt.changed], [1, 1, 0]);
+    const bd = JSON.parse(readFileSync(bigOut, 'utf8')).tableDetail.typed;
+    assert.deepEqual(bd.onlyA[0].key, [['integer', '9007199254740993']]);
+    assert.deepEqual(bd.onlyB[0].key, [['integer', '9007199254740992']]);
+  });
+
+  it('compares rows sharing a key as a multiset and reports them as not attributable', () => {
+    const { a, b } = pair(
+      `INSERT INTO tasks_task_labels VALUES ('dup', 'T1', 'x'), ('dup', 'T1', 'y'),
+         ('same', 'T1', 'p'), ('same', 'T1', 'q')`,
+      `INSERT INTO tasks_task_labels VALUES ('dup', 'T1', 'x'), ('dup', 'T1', 'z'),
+         ('same', 'T1', 'q'), ('same', 'T1', 'p')`,
+    );
+    const out = join(outDir(), 'detail.json');
+    const res = runJson(a, b, ['--detail', out]);
+    assert.equal(res.status, 1);
+    const t = res.summary.comparison.tables.tasks_task_labels;
+    // 'same' holds the same two rows in another order: not a change.
+    assert.deepEqual([t.onlyA, t.onlyB, t.changed], [0, 0, 1]);
+    assert.deepEqual([t.duplicateKeyRowsA, t.duplicateKeyRowsB], [2, 2]);
+    assert.deepEqual([t.changedColumnsAnalysed, t.changedColumnsUndetermined], [1, 1]);
+    assert.deepEqual(t.changedColumns, {});
+    const entry = JSON.parse(readFileSync(out, 'utf8')).tableDetail.tasks_task_labels.changed[0];
+    assert.deepEqual(entry.key, keyOf('dup'));
+    assert.equal(entry.columns, null);
+    assert.match(entry.rowHashA, /^multiset:2:[0-9a-f]{64}$/);
+    assert.notEqual(entry.rowHashA, entry.rowHashB);
+    assert.match(
+      run(['--a', a, '--b', b]).stdout,
+      /tasks_task_labels: 1 changed key\(s\) not attributable to columns/,
+    );
+  });
+
+  it('groups a very large shared key in linear time', () => {
+    // 60,000 rows under one uid. Copy-on-append grouping took ~9 s here on the
+    // machine this was written on; push-based grouping took ~0.25 s.
+    const group = `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 60000)
+      INSERT INTO tasks_task_labels SELECT 'shared', 'T1', 'l' || i FROM c`;
+    const { a, b } = pair(
+      group,
+      `${group}; UPDATE tasks_task_labels SET label = 'edited' WHERE label = 'l777'`,
+    );
+    const started = Date.now();
+    const res = runJson(a, b);
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 1, res.stderr);
+    const t = res.summary.comparison.tables.tasks_task_labels;
+    assert.deepEqual([t.rowsA, t.rowsB, t.changed], [60002, 60002, 1]);
+    assert.deepEqual([t.duplicateKeyRowsA, t.duplicateKeyRowsB], [59999, 59999]);
+    assert.ok(elapsed < 5000, `took ${elapsed} ms`);
   });
 
   it('exits 3 when an input changes during the run', () => {
@@ -727,8 +945,8 @@ describe('store-compare', () => {
     assert.equal(statSync(good).mode & 0o777, 0o600);
     assert.equal(ok.summary.comparison.inputsUnchanged, true);
     assert.deepEqual(ok.summary.comparison.inputs.directories, {
-      blobsA: true,
-      blobsB: true,
+      blobsA: { entriesBefore: 2, entriesAfter: 2, unchanged: true },
+      blobsB: { entriesBefore: 1, entriesAfter: 1, unchanged: true },
       attachmentsA: null,
       attachmentsB: null,
     });
@@ -782,16 +1000,48 @@ describe('store-compare', () => {
       [added.comparison.inputs.a.unchanged, added.comparison.inputs.b.unchanged],
       [true, true],
     );
-    assert.equal(added.comparison.inputs.directories.blobsB, false);
-    assert.equal(added.comparison.inputs.directories.blobsA, true);
+    assert.deepEqual(added.comparison.inputs.directories.blobsB, {
+      entriesBefore: 1,
+      entriesAfter: 2,
+      unchanged: false,
+    });
+    assert.equal(added.comparison.inputs.directories.blobsA.unchanged, true);
     rmSync(join(dir, 'blobs-b', 'new.md'));
+
+    const deleted = compareStores({
+      ...base,
+      beforeFinalSnapshot: () => rmSync(join(dir, 'blobs-b', 'same.md')),
+    });
+    assert.equal(deleted.exitCode, 3);
+    assert.deepEqual(deleted.comparison.inputs.directories.blobsB, {
+      entriesBefore: 1,
+      entriesAfter: 0,
+      unchanged: false,
+    });
+    writeFileSync(join(dir, 'blobs-b', 'same.md'), 'same');
+
+    const pjA = join(dir, 'pa.json');
+    const pjB = join(dir, 'pb.json');
+    for (const path of [pjA, pjB]) writeFileSync(path, JSON.stringify({ id: 'p1', name: 'n' }));
+    const withProject = { ...base, 'project-json-a': pjA, 'project-json-b': pjB };
+    assert.equal(compareStores(withProject).exitCode, 0);
+    const rewritten = compareStores({
+      ...withProject,
+      beforeFinalSnapshot: () => writeFileSync(pjB, JSON.stringify({ id: 'p2', name: 'n' })),
+    });
+    assert.equal(rewritten.exitCode, 3);
+    assert.deepEqual(rewritten.comparison.inputs.projectJson, { a: true, b: false });
+    assert.deepEqual(
+      [rewritten.comparison.inputs.a.unchanged, rewritten.comparison.inputs.b.unchanged],
+      [true, true],
+    );
 
     const edited = compareStores({
       ...base,
       beforeFinalSnapshot: () => writeFileSync(join(dir, 'blobs-a', 'same.md'), 'longer text'),
     });
     assert.equal(edited.exitCode, 3);
-    assert.equal(edited.comparison.inputs.directories.blobsA, false);
+    assert.equal(edited.comparison.inputs.directories.blobsA.unchanged, false);
   });
 
 });

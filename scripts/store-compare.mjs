@@ -33,8 +33,8 @@
  * Limits (read these before trusting a result)
  * --------------------------------------------
  *   - An immutable open ignores the write-ahead log. A non-empty `-wal` next to
- *     an input means uncheckpointed rows are NOT compared; this is warned, and
- *     never checkpointed here. Compare quiescent copies.
+ *     an input means uncheckpointed rows are NOT compared; the run then fails
+ *     closed (exit 4) and nothing is checkpointed. Compare quiescent copies.
  *   - Virtual tables (FTS5, rtree, ...) and their shadow tables, views and
  *     `sqlite_*` internals are excluded from row comparison and listed with
  *     the reason. Their definitions still count in the schema SQL hash.
@@ -59,15 +59,34 @@
  *   - TEXT is hashed as the UTF-8 of the decoded string, so two TEXT values
  *     that differ only in invalid UTF-8 byte sequences may hash equal.
  *
- * Exit codes: 0 identical · 1 differences found · 2 usage/IO error ·
- *             3 an input changed during the run.
+ * Coverage
+ * --------
+ * "No differences found" is always a statement about the compared SCOPE, which
+ * the `coverage` block spells out: tables compared, tables excluded (with a
+ * class, a reason and a `rebuildable` flag), which directory inventories were
+ * supplied and whether project identity came from project.json. Rebuildable
+ * classes: views (no stored rows; the definition is in the schema SQL hash),
+ * `sqlite_stat*` (ANALYZE output) and FTS3/4/5 virtual tables with their shadow
+ * tables. FTS is ASSUMED to be an index derived from base tables; this tool
+ * cannot prove that for a given schema. Every other exclusion is not assumed
+ * rebuildable. `sqlite_sequence` is compared as an ordinary table.
+ *
+ * A non-empty `-wal` or any `-journal` beside an input makes the comparison
+ * INCOMPLETE (exit 4) whatever else was found. `--require-complete` also makes
+ * every other coverage gap exit 4.
+ *
+ * Exit codes: 0 no differences found in the compared scope · 1 differences
+ *             found · 2 usage/IO error · 3 an input changed during the run ·
+ *             4 incomplete comparison (WAL/journal present, or a coverage gap
+ *             under --require-complete). Precedence: 2, then 3, then 4.
  *
  * Usage:
  *   node scripts/store-compare.mjs --a <a.db> --b <b.db>
  *     [--blobs-a <dir> --blobs-b <dir>]
  *     [--attachments-a <dir> --attachments-b <dir>]
  *     [--project-json-a <file> --project-json-b <file>] [--require-same-project]
- *     [--json] [--detail <new-file>] [--max-keys <n>] [--no-run-metadata]
+ *     [--require-complete] [--json] [--detail <new-file>] [--max-keys <n>]
+ *     [--no-run-metadata] [--help]
  *
  * @task T16824
  */
@@ -93,7 +112,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 /** Report format version; bump on any change to the emitted shape. */
-export const FORMAT_VERSION = 1;
+export const FORMAT_VERSION = 2;
 
 /** Default cap on keys listed per class, per table, in the detail artifact. */
 export const DEFAULT_MAX_KEYS = 5000;
@@ -102,6 +121,37 @@ const EXIT_IDENTICAL = 0;
 const EXIT_DIFFERENT = 1;
 const EXIT_USAGE = 2;
 const EXIT_INPUT_CHANGED = 3;
+const EXIT_INCOMPLETE = 4;
+
+const USAGE = `store-compare — read-only comparator for two copies of a CLEO project store
+
+Usage:
+  node scripts/store-compare.mjs --a <a.db> --b <b.db> [options]
+
+Options:
+  --blobs-a <dir> --blobs-b <dir>              compare blob directories
+  --attachments-a <dir> --attachments-b <dir>  compare attachment directories
+  --project-json-a <file> --project-json-b <file>
+                                               project identity ({schemaVersion,id,name})
+  --require-same-project   exit 2 unless both project ids are known and equal
+  --require-complete       exit 4 unless coverage is complete: both blob, both
+                           attachment and both project.json inputs supplied, no
+                           WAL/journal present, every excluded table rebuildable
+  --json                   summary as JSON (default: text)
+  --detail <new-file>      private detail artifact (mode 0600, never overwritten,
+                           must lie outside both store copies)
+  --max-keys <n>           keys listed per class per table in the detail (default 5000)
+  --no-run-metadata        omit timestamps and paths for byte-identical output
+  --help                   this text
+
+Exit codes:
+  0  no differences found in the compared scope (see the coverage block)
+  1  differences found
+  2  usage or IO error
+  3  an input changed during the run
+  4  incomplete comparison: a non-empty -wal or a -journal is present, or
+     --require-complete was given and coverage has a gap
+`;
 
 const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'];
 
@@ -122,6 +172,17 @@ const SHADOW_SUFFIXES = [
 
 /** A usage or IO failure: reported on stderr, exit 2. */
 class UsageError extends Error {}
+
+/**
+ * A null-prototype object from entries. Every dictionary keyed by a table,
+ * column or other store-supplied name is built this way, so names such as
+ * `__proto__`, `constructor` or `toString` are ordinary own keys.
+ */
+function dictionary(entries = []) {
+  const out = Object.create(null);
+  for (const [key, value] of entries) out[key] = value;
+  return out;
+}
 
 /** Code-unit string order: locale-independent, so output is reproducible. */
 const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
@@ -333,26 +394,44 @@ function listTables(db) {
   const shadowOwner = (name) =>
     virtualNames.find((v) => SHADOW_SUFFIXES.some((suffix) => name === v + suffix));
 
+  const isFts = (name) =>
+    /\bUSING\s+fts[345]\b/i.test(master.find((r) => r.name === name)?.sql ?? '');
+
   const tables = [];
   const excluded = [];
+  const exclude = (name, cls, rebuildable, reason) =>
+    excluded.push({ name, class: cls, rebuildable, reason });
   for (const row of master) {
     if (row.type === 'view') {
-      excluded.push({ name: row.name, reason: 'view (derived, not stored rows)' });
+      exclude(row.name, 'view', true, 'view: no stored rows; definition is in the schema SQL hash');
       continue;
     }
     if (row.type !== 'table') continue;
-    if (row.name.startsWith('sqlite_')) {
-      excluded.push({ name: row.name, reason: 'sqlite internal table' });
+    if (row.name === 'sqlite_sequence') {
+      tables.push(row.name);
+    } else if (/^sqlite_stat\d+$/.test(row.name)) {
+      exclude(row.name, 'sqlite-stat', true, 'sqlite planner statistics (rebuilt by ANALYZE)');
+    } else if (row.name.startsWith('sqlite_')) {
+      exclude(row.name, 'sqlite-internal', false, 'sqlite internal table');
     } else if (isVirtual(row)) {
-      excluded.push({ name: row.name, reason: 'virtual table (rows live in shadow tables)' });
+      const fts = isFts(row.name);
+      exclude(
+        row.name,
+        fts ? 'fts' : 'virtual',
+        fts,
+        fts
+          ? 'FTS virtual table (rows live in shadow tables; assumed derived from base tables)'
+          : 'virtual table (rows live in shadow tables or outside the file)',
+      );
     } else if (listed.get(row.name) === 'shadow' || shadowOwner(row.name)) {
       const owner = shadowOwner(row.name);
-      excluded.push({
-        name: row.name,
-        reason: owner
-          ? `shadow table of virtual table ${owner}`
-          : 'shadow table of a virtual table',
-      });
+      const fts = owner !== undefined && isFts(owner);
+      exclude(
+        row.name,
+        fts ? 'fts-shadow' : 'virtual-shadow',
+        fts,
+        owner ? `shadow table of virtual table ${owner}` : 'shadow table of a virtual table',
+      );
     } else {
       tables.push(row.name);
     }
@@ -432,14 +511,19 @@ function scanTable(db, table, shared, keyColumns) {
       rows.set(keyText, rowHash);
     } else {
       duplicateKeyRows++;
-      rows.set(keyText, Array.isArray(seen) ? [...seen, rowHash] : [seen, rowHash]);
+      if (Array.isArray(seen)) seen.push(rowHash);
+      else rows.set(keyText, [seen, rowHash]);
+    }
+  }
+  // Rows sharing a key collapse to one order-independent digest that keeps the
+  // multiplicity: `multiset:<rows>:<sha256 of the sorted row hashes>`.
+  for (const [keyText, value] of rows) {
+    if (Array.isArray(value)) {
+      rows.set(keyText, `multiset:${value.length}:${sha256Hex(value.sort(cmp).join(','))}`);
     }
   }
   return { count, rows, nullKeyRows, duplicateKeyRows };
 }
-
-/** A key's row hashes as one comparable, order-independent string. */
-const hashesOf = (value) => (Array.isArray(value) ? [...value].sort(cmp).join(',') : value);
 
 /** Names of the shared columns whose values differ for one key; null when not attributable. */
 function differingColumns(lookupA, lookupB, shared, keyText) {
@@ -509,7 +593,7 @@ function compareTable(dbA, dbB, table, maxKeys) {
   const changed = [];
   for (const [keyText, value] of scanA.rows) {
     if (!scanB.rows.has(keyText)) onlyA.push(keyText);
-    else if (hashesOf(value) !== hashesOf(scanB.rows.get(keyText))) changed.push(keyText);
+    else if (value !== scanB.rows.get(keyText)) changed.push(keyText);
   }
   for (const keyText of scanB.rows.keys()) if (!scanA.rows.has(keyText)) onlyB.push(keyText);
   onlyA.sort(cmp);
@@ -524,31 +608,29 @@ function compareTable(dbA, dbB, table, maxKeys) {
   lookupA.setReadBigInts(true);
   lookupB.setReadBigInts(true);
 
-  const changedColumns = {};
+  const changedColumns = new Map();
   let undetermined = 0;
   const analysed = changed.slice(0, maxKeys).map((keyText) => {
     const columns = differingColumns(lookupA, lookupB, shared, keyText);
     if (columns === null) undetermined++;
-    else for (const c of columns) changedColumns[c] = (changedColumns[c] ?? 0) + 1;
+    else for (const c of columns) changedColumns.set(c, (changedColumns.get(c) ?? 0) + 1);
     return {
       key: JSON.parse(keyText),
-      rowHashA: hashesOf(scanA.rows.get(keyText)),
-      rowHashB: hashesOf(scanB.rows.get(keyText)),
+      rowHashA: scanA.rows.get(keyText),
+      rowHashB: scanB.rows.get(keyText),
       columns,
     };
   });
   const listed = (keys, rows) =>
     keys
       .slice(0, maxKeys)
-      .map((keyText) => ({ key: JSON.parse(keyText), rowHash: hashesOf(rows.get(keyText)) }));
+      .map((keyText) => ({ key: JSON.parse(keyText), rowHash: rows.get(keyText) }));
 
   Object.assign(summary, {
     onlyA: onlyA.length,
     onlyB: onlyB.length,
     changed: changed.length,
-    changedColumns: Object.fromEntries(
-      Object.entries(changedColumns).sort(([x], [y]) => cmp(x, y)),
-    ),
+    changedColumns: dictionary([...changedColumns].sort(([x], [y]) => cmp(x, y))),
     changedColumnsAnalysed: analysed.length,
     changedColumnsUndetermined: undetermined,
     nullKeyRowsA: scanA.nullKeyRows,
@@ -753,6 +835,7 @@ function parseCli(argv) {
         'project-json-a': { type: 'string' },
         'project-json-b': { type: 'string' },
         'require-same-project': { type: 'boolean', default: false },
+        'require-complete': { type: 'boolean', default: false },
         json: { type: 'boolean', default: false },
         detail: { type: 'string' },
         'max-keys': { type: 'string' },
@@ -794,9 +877,9 @@ export function compareStores(opts) {
       );
     }
     const journal = before[side].sidecars['-journal'];
-    if (journal.exists && journal.size > 0) {
+    if (journal.exists) {
       warnings.push(
-        `${label}: a non-empty -journal sidecar exists; the copy may hold an unfinished transaction`,
+        `${label}: a -journal sidecar exists (${journal.size} bytes); the copy may hold an unfinished transaction, which the immutable open does not roll back`,
       );
     }
   }
@@ -817,8 +900,8 @@ export function compareStores(opts) {
     );
   }
 
-  const tables = {};
-  const tableDetail = {};
+  const tables = dictionary();
+  const tableDetail = dictionary();
   let schema;
   let replicas;
   let sqliteVersion;
@@ -880,6 +963,65 @@ export function compareStores(opts) {
   };
   const identical = !Object.values(differences).some(Boolean);
 
+  // Coverage: what "no differences found" does and does not speak for.
+  const excludedByName = new Map();
+  for (const [side, list] of [
+    ['a', schema.excludedA],
+    ['b', schema.excludedB],
+  ]) {
+    for (const e of list) {
+      const seen = excludedByName.get(e.name);
+      if (seen) {
+        seen.sides = 'both';
+        seen.rebuildable = seen.rebuildable && e.rebuildable;
+      } else {
+        excludedByName.set(e.name, { ...e, sides: side });
+      }
+    }
+  }
+  const excluded = [...excludedByName.values()].sort((x, y) => cmp(x.name, y.name));
+  const notRebuildable = excluded.filter((e) => !e.rebuildable).map((e) => e.name);
+  const supplied = (x, y) => (opts[x] && opts[y] ? 'supplied' : 'not-supplied');
+  const projectIdentitySource =
+    projectJson.a && projectJson.b
+      ? 'project-json-both'
+      : projectJson.a
+        ? 'project-json-a-only'
+        : projectJson.b
+          ? 'project-json-b-only'
+          : 'none';
+  const coverageDirs = {
+    blobs: supplied('blobs-a', 'blobs-b'),
+    attachments: supplied('attachments-a', 'attachments-b'),
+  };
+  const gaps = [...warnings];
+  for (const [kind, state] of Object.entries(coverageDirs)) {
+    if (state !== 'supplied') gaps.push(`${kind} directories were not supplied; not compared`);
+  }
+  if (projectIdentitySource !== 'project-json-both') {
+    gaps.push('project identity was not established from project.json on both sides');
+  }
+  if (notRebuildable.length) {
+    gaps.push(
+      `${notRebuildable.length} excluded table(s) are not in a rebuildable class (see coverage.excluded)`,
+    );
+  }
+  const requireComplete = Boolean(opts['require-complete']);
+  // `warnings` holds exactly the WAL/journal findings, which always block.
+  const blocking = requireComplete ? gaps : [...warnings];
+  const coverage = {
+    complete: gaps.length === 0,
+    gaps,
+    requireComplete,
+    blocking,
+    tablesCompared: both.length,
+    tablesOneSided: entries.length - both.length,
+    excluded,
+    excludedNotRebuildable: notRebuildable.length,
+    directories: coverageDirs,
+    projectIdentitySource,
+  };
+
   const runMetadata = {
     startedAt: opts.startedAt,
     finishedAt: new Date().toISOString(),
@@ -908,12 +1050,28 @@ export function compareStores(opts) {
     const inputsUnchanged = unchanged.a && unchanged.b && same(before.other, after.other);
     const exitCode = !inputsUnchanged
       ? EXIT_INPUT_CHANGED
-      : identical
-        ? EXIT_IDENTICAL
-        : EXIT_DIFFERENT;
+      : blocking.length
+        ? EXIT_INCOMPLETE
+        : identical
+          ? EXIT_IDENTICAL
+          : EXIT_DIFFERENT;
+    const dirState = (name) =>
+      before.other[name] === null
+        ? null
+        : {
+            entriesBefore: before.other[name].length,
+            entriesAfter: after.other[name].length,
+            unchanged: unchangedOther(name),
+          };
     const comparison = {
-      result: identical ? 'identical' : 'different',
+      result: blocking.length
+        ? 'incomplete'
+        : identical
+          ? 'no-differences-found'
+          : 'differences-found',
+      complete: coverage.complete,
       inputsUnchanged,
+      coverage,
       differences,
       warnings,
       inputs: {
@@ -932,10 +1090,10 @@ export function compareStores(opts) {
           b: unchangedOther('project-json-b'),
         },
         directories: {
-          blobsA: unchangedOther('blobs-a'),
-          blobsB: unchangedOther('blobs-b'),
-          attachmentsA: unchangedOther('attachments-a'),
-          attachmentsB: unchangedOther('attachments-b'),
+          blobsA: dirState('blobs-a'),
+          blobsB: dirState('blobs-b'),
+          attachmentsA: dirState('attachments-a'),
+          attachmentsB: dirState('attachments-b'),
         },
       },
       identity: {
@@ -1000,9 +1158,27 @@ export function compareStores(opts) {
 function renderText(comparison, exitCode) {
   const lines = [];
   const c = comparison;
-  lines.push(`store-compare: ${c.result.toUpperCase()} (exit ${exitCode})`);
-  if (!c.inputsUnchanged) lines.push('!! AN INPUT CHANGED DURING THE RUN — result is not reliable');
-  for (const w of c.warnings) lines.push(`warning: ${w}`);
+  const cov = c.coverage;
+  const headline = {
+    incomplete: 'INCOMPLETE COMPARISON',
+    'no-differences-found': 'NO DIFFERENCES FOUND IN THE COMPARED SCOPE',
+    'differences-found': 'DIFFERENCES FOUND',
+  }[c.result];
+  const scope = [
+    `${cov.tablesCompared} tables compared`,
+    `${cov.excluded.length} excluded (${cov.excludedNotRebuildable} not rebuildable)`,
+    `blobs ${cov.directories.blobs === 'supplied' ? 'compared' : 'NOT compared'}`,
+    `attachments ${cov.directories.attachments === 'supplied' ? 'compared' : 'NOT compared'}`,
+    `project identity ${cov.projectIdentitySource === 'project-json-both' ? 'from project.json' : 'NOT verified'}`,
+    `coverage ${cov.complete ? 'complete' : 'PARTIAL'}`,
+  ].join('; ');
+  lines.push(`store-compare: ${headline} (exit ${exitCode}) — scope: ${scope}`);
+  for (const gap of cov.gaps) {
+    lines.push(`${cov.blocking.includes(gap) ? 'INCOMPLETE' : 'not covered'}: ${gap}`);
+  }
+  if (!c.inputsUnchanged) {
+    lines.push('!! AN INPUT CHANGED DURING THE RUN — result is not reliable');
+  }
   lines.push('', 'inputs');
   for (const side of ['a', 'b']) {
     const input = c.inputs[side];
@@ -1033,10 +1209,10 @@ function renderText(comparison, exitCode) {
   lines.push(
     `  table sets match: ${c.schema.tableSetsMatch} · column sets match: ${c.schema.columnSetsMatch} · schema sql match: ${c.schema.schemaSqlMatch}`,
   );
-  const excluded = new Map();
-  for (const e of [...c.schema.excludedA, ...c.schema.excludedB]) excluded.set(e.name, e.reason);
-  for (const name of [...excluded.keys()].sort(cmp)) {
-    lines.push(`  excluded: ${name} — ${excluded.get(name)}`);
+  for (const e of cov.excluded) {
+    lines.push(
+      `  excluded: ${e.name} — ${e.reason} [${e.rebuildable ? 'rebuildable' : 'NOT assumed rebuildable'}]`,
+    );
   }
 
   const t = c.totals;
@@ -1130,6 +1306,10 @@ export function main(argv) {
   const startedAt = new Date().toISOString();
   let result;
   let opts;
+  if (argv.includes('--help') || argv.includes('-h')) {
+    process.stdout.write(USAGE);
+    return EXIT_IDENTICAL;
+  }
   try {
     opts = parseCli(argv);
     result = compareStores({ ...opts, startedAt });
@@ -1149,6 +1329,11 @@ export function main(argv) {
     process.stderr.write(`store-compare: warning: ${w}\n`);
   if (result.exitCode === EXIT_INPUT_CHANGED) {
     process.stderr.write('store-compare: AN INPUT CHANGED DURING THE RUN (exit 3)\n');
+  }
+  if (result.exitCode === EXIT_INCOMPLETE) {
+    process.stderr.write(
+      `store-compare: INCOMPLETE COMPARISON (exit 4): ${result.comparison.coverage.blocking.join(' | ')}\n`,
+    );
   }
   return result.exitCode;
 }
