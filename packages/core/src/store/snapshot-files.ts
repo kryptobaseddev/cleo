@@ -130,29 +130,24 @@ export function namedByFolder(paths: readonly string[]): string {
  * @returns A lookup by content hash.
  */
 export function documentsByContent(db: DatabaseSync): (sha256: string) => string | null {
+  // Read at once: no index has the content hash, so a look-up per file would read each table again.
   const queries = [
-    [
-      'docs_attachments',
-      'SELECT coalesce(slug, id) AS name FROM docs_attachments WHERE sha256 = ?',
-    ],
+    ['docs_attachments', 'SELECT sha256 AS hash, coalesce(slug, id) AS name FROM docs_attachments'],
     [
       'conduit_attachment_versions',
-      `SELECT coalesce(a.slug, v.slug, v.id) || ', version ' || v.version_number AS name
+      `SELECT v.content_hash AS hash, coalesce(a.slug, v.slug, v.id) || ', version ' || v.version_number AS name
          FROM conduit_attachment_versions v LEFT JOIN conduit_attachments a ON a.uid = v.attachment_uid
-        WHERE v.content_hash = ? ORDER BY v.version_number DESC`,
+        ORDER BY v.version_number DESC`,
     ],
   ] as const;
   const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
-  const found = queries
-    .filter(([table]) => has.get(table) !== undefined)
-    .map(([, sql]) => db.prepare(sql));
-  return (sha256) => {
-    for (const q of found) {
-      const row = q.get(sha256) as { name: string } | undefined;
-      if (row !== undefined) return row.name;
-    }
-    return null;
-  };
+  const names = new Map<string, string>();
+  for (const [table, sql] of queries) {
+    if (has.get(table) === undefined) continue;
+    for (const row of db.prepare(sql).iterate() as Iterable<{ hash: string; name: string }>)
+      if (!names.has(row.hash)) names.set(row.hash, row.name);
+  }
+  return (sha256) => names.get(sha256) ?? null;
 }
 
 /** Where CLEO commands say what they removed; `state/` never leaves the device. */

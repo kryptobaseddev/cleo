@@ -21,7 +21,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CloudWarning } from '@cleocode/contracts';
+import type { CloudVaultScope, CloudWarning } from '@cleocode/contracts';
 import { resolveNexusVaultStatePath } from '@cleocode/paths';
 import { z } from 'zod';
 import { withLockSync } from '../store/lock.js';
@@ -50,6 +50,8 @@ export const missingSchema = z.object({
    * nobody knows whether it had their bytes. They are told, and stop no later snapshot.
    */
   unproven: z.array(z.string()).optional(),
+  /** The snapshots that could not be read, for `unproven`. */
+  unread: z.array(z.string()).optional(),
 });
 
 const streamStateSchema = z.looseObject({
@@ -137,9 +139,15 @@ export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWar
 /** Warning code: the newest snapshot lacks files an earlier one had (T16798). */
 export const W_NEXUS_FILES_MISSING = 'W_NEXUS_FILES_MISSING';
 
-/** The warning about files the newest snapshot lacks, or null (T16798). */
+/**
+ * The warning about files the newest snapshot lacks, or null (T16798).
+ *
+ * @param state - What the store recorded.
+ * @param scope - The store's scope, for the command it names.
+ */
 export function filesMissingWarning(
   state: Pick<VaultStreamState, 'missing'> | null,
+  scope: CloudVaultScope,
 ): CloudWarning | null {
   const m = state?.missing;
   if (m === undefined) return null;
@@ -148,12 +156,12 @@ export function filesMissingWarning(
   const said = [
     ...(known.length > 0
       ? [
-          `${known.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(known)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
+          `${known.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(known)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push${scope === 'global' ? ' --scope global' : ''} --confirm-missing\` ends this warning.`,
         ]
       : []),
     ...(unproven.size > 0
       ? [
-          `${unproven.size} document file(s) are in neither this store nor its newest snapshot: ${namedByFolder([...unproven])}. The snapshot before it could not be read, so whether it had them is not known. This warning ends when the bytes are back or the documents are removed.`,
+          `${unproven.size} document file(s) are in neither this store nor its newest snapshot: ${namedByFolder([...unproven])}. Snapshot ${m.unread?.join(', ') ?? m.snapshot} could not be read, so whether it had them is not known. This warning ends when the bytes are back or the documents are removed.`,
         ]
       : []),
   ];

@@ -1526,6 +1526,8 @@ class FakeNexus {
     if (m) {
       const cp = s.checkpoints.find((c) => c.checkpointId === m?.[1]);
       if (!cp) throw new ApiFail(404, 'E_NOT_FOUND');
+      // As cleo-nexus answers for a bundle its object store lost (T16798).
+      if (!this.blobs.get(cp.blobSha256)?.bytes) throw new ApiFail(424, 'E_BLOB_MISSING');
       return this.ok({
         url: `${BLOB_HOST}/${cp.blobSha256}`,
         sha256: cp.blobSha256,
@@ -2507,7 +2509,67 @@ describe('cloud vault snapshot coverage beyond cleo.db (T12969)', () => {
   });
 });
 
+/** A journal on the project's stream as `m`, to read and write its snapshots directly. */
+function projectJournal(m: Machine): Journal {
+  const wrapped = fake.projectKeys.get(REMOTE_PROJECT)?.[0];
+  return new Journal({
+    http: new Http({ baseUrl: API, token: m.token, deviceId: m.deviceId, fetch: fake.fetch }),
+    streamId: STREAM,
+    replicaId: m.replicaId,
+    deviceId: m.deviceId,
+    signing: m.keys.signing,
+    key: unwrapProjectKey(
+      fake.escrow?.mk ?? Buffer.alloc(0),
+      wrapped?.wrappedProjectKey ?? '',
+      REMOTE_PROJECT,
+      1,
+    ),
+    fetch: fake.fetch,
+  });
+}
+
+/** Unpack the newest snapshot of the project's stream into a new directory. */
+async function unpackHead(m: Machine, name: string): Promise<{ dir: string; head: Checkpoint }> {
+  const head = fake.stream(STREAM).checkpoints.at(-1);
+  if (!head) throw new Error('fixture: no snapshot');
+  const dir = path.join(base, name);
+  fs.mkdirSync(dir, { recursive: true });
+  const { signers } = await on(m, async () =>
+    unlockNexusAccountKey(await connectNexusVault(vopts(m))),
+  );
+  const { bundle } = await projectJournal(m).restoreCheckpoint(head.checkpointId, signers);
+  fs.writeFileSync(`${dir}.tar.gz`, bundle);
+  await tarExtract({ file: `${dir}.tar.gz`, cwd: dir });
+  return { dir, head };
+}
+
 describe('snapshot known referenced document-file loss (T16798)', () => {
+  it('a last snapshot in the format of a newer CLEO stops the push and asks for an upgrade', async () => {
+    const { a } = await twoMachines();
+    await on(a, () => pushNexusVault(vopts(a)));
+    const { dir, head } = await unpackHead(a, 'newer-format');
+    const file = path.join(dir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({ ...manifest, manifestVersion: '3.0.0' }));
+    await tarCreate({ gzip: true, file: `${dir}.out`, cwd: dir }, fs.readdirSync(dir));
+    await projectJournal(a).pushCheckpoint({
+      bundle: fs.readFileSync(`${dir}.out`),
+      manifest: structuredClone(head.manifest),
+      cursor: cursorFromCheckpoint(head),
+      parentCheckpointId: head.checkpointId,
+    });
+    const newer = fake.stream(STREAM).checkpoints.at(-1);
+    a.state.saveStream(API, USER, STREAM, a.root, {
+      lastCheckpointId: newer?.checkpointId ?? '',
+      lastCoversSeq: newer?.coversSeq ?? 0,
+    });
+    fs.writeFileSync(path.join(a.root, '.cleo', 'new.md'), 'new\n');
+    const refused = await failure(on(a, () => pushNexusVault(vopts(a))));
+    expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
+    expect(refused.fix).toContain('upgrade CLEO');
+    expect(fake.stream(STREAM).checkpoints.at(-1)?.checkpointId).toBe(newer?.checkpointId);
+  });
+
   it('refuses a still-referenced lost blob even when an unrelated added file preserves the count', async () => {
     const { a } = await twoMachines();
     const old = '# old referenced bytes\n';
@@ -8805,7 +8867,9 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       const pushed = await push();
       expect(pushed.status).toBe('pushed');
       expect(pushed.warnings.map((w) => w.code)).toContain('W_NEXUS_FILES_NOT_COMPARED');
-      expect(pushed.warnings.find((w) => w.code === MISSING)?.message).toContain(bytes);
+      const told = pushed.warnings.find((w) => w.code === MISSING)?.message;
+      expect(told).toContain(bytes);
+      expect(told).toContain(`Snapshot ${pushed.parentCheckpointId} could not be read`);
 
       // The next ones go out, too; nothing but the bytes or the end of the document ends it.
       await write(insertTask('T68', 'and on'));
@@ -8840,11 +8904,16 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       );
       expect(fs.readFileSync(at(bytes), 'utf8')).toBe('# the guide\n');
       expect(fs.readFileSync(at('notes/n1.md'), 'utf8')).toBe('edited since');
-      const kept = `state/damaged-files/${bytes}.${sha256Hex(Buffer.from('# the gui')).slice(0, 16)}`;
+      const kept = `backups/damaged-files/${bytes}.${sha256Hex(Buffer.from('# the gui')).slice(0, 16)}`;
       expect(fs.readFileSync(at(kept), 'utf8')).toBe('# the gui');
       expect((await push()).status).toBe('pushed');
       expect(await codes()).not.toContain(REFUSED);
       expect((await pull()).status).toBe('up-to-date');
+      // The damaged copy stays on this computer.
+      const { dir } = await unpackHead(a, 'after-repair');
+      const names = fs.readdirSync(dir, { recursive: true }).map(String);
+      expect(names.some((n) => n.endsWith(path.basename(bytes)))).toBe(true);
+      expect(names.filter((n) => n.includes('damaged-files'))).toEqual([]);
     }, 120_000);
 
     it('T16798: files of a folder that no snapshot carries any more are not missing', async () => {

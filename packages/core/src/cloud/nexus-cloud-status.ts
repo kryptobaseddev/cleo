@@ -1291,7 +1291,10 @@ async function refusals(
       const refused = snapshotRefusedWarning(synced);
       if (refused !== null) out.push(refused);
       // Told, but nothing is refused: the verdict stays (T16798).
-      const missing = filesMissingWarning(synced);
+      const missing = filesMissingWarning(
+        synced,
+        s.streamId.startsWith('home:') ? 'global' : 'project',
+      );
       if (missing !== null) warnings.push(missing);
     }
   }

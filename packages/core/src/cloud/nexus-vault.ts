@@ -601,17 +601,25 @@ function recordRefusal(
   });
 }
 
-/** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
-const bringsFilesBack = (syncs: boolean): string =>
-  syncs
-    ? '`cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here but damaged document files'
-    : '`cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before';
+/** A command as it reads for a store: without `--scope global` it would act on the project's. */
+const scoped = (command: string, scope: CloudVaultScope): string =>
+  `${command}${scope === 'global' ? ' --scope global' : ''}`;
 
-/** Where a pull keeps the damaged copy of a document file it replaces, in the store's folder (T16798). */
-const DAMAGED_COPIES = 'state/damaged-files';
+/** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
+const bringsFilesBack = (syncs: boolean, scope: CloudVaultScope): string =>
+  syncs
+    ? `\`${scoped('cleo cloud pull', scope)}\` brings the files back from the newest snapshot and replaces nothing that is here but damaged document files`
+    : `\`${scoped('cleo cloud pull', scope)} --force\` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before`;
+
+/**
+ * Where a pull keeps the damaged copy of a document file it replaces, in the store's folder (T16798).
+ * No snapshot carries `backups/`.
+ */
+const DAMAGED_COPIES = 'backups/damaged-files';
 
 /** The command that says missing files were removed on purpose (T16798). */
-const CONFIRM_MISSING = 'If they were removed on purpose, run `cleo cloud push --confirm-missing`';
+const confirmMissing = (scope: CloudVaultScope): string =>
+  `If they were removed on purpose, run \`${scoped('cleo cloud push', scope)} --confirm-missing\``;
 
 /**
  * Of a snapshot's files, those only snapshots carry: not git's, not this machine's, and nothing that
@@ -680,8 +688,8 @@ interface MissingChecked {
 type SavedCut = Pick<ReturnType<typeof genesisBundlePaths>, 'bundle' | 'meta'>;
 
 /** The way on for a saved cut that lacks files: nothing repairs its copy, so a new one is cut (T16798). */
-const cutsAgain = (saved: SavedCut): string =>
-  `This snapshot was cut and saved earlier, and nothing changes that saved copy. Bring the files back into this store first. Then move ${saved.bundle} and ${saved.meta} to another folder, keep them there, and run \`cleo sync enable push\` again: it cuts a new snapshot from this store as it is then`;
+const cutsAgain = (saved: SavedCut, scope: CloudVaultScope): string =>
+  `This snapshot was cut and saved earlier, and nothing changes that saved copy. Bring the files back into this store first. Then move ${saved.bundle} and ${saved.meta} to another folder, keep them there, and run \`${syncEnablePushCommand(scope)}\` again: it cuts a new snapshot from this store as it is then`;
 
 /** The files a person was told are missing: only these does `--confirm-missing` confirm (T16798). */
 const toldMissing = (synced: VaultStreamState | null): string[] => [
@@ -739,20 +747,36 @@ async function sayConfirmed(warnings: CloudWarning[], files: readonly string[]):
 type BundledFile = PortableBundleManifest['projects'][number]['files'][number];
 
 /**
- * Whether a snapshot is gone for good: the server does not have it, or its content is wrong. Any
- * other failure (no network, a server that is down, no access, a full disk) can pass.
+ * Whether a download failed because the bundle is not there: Cleo Nexus answers 424 when its object
+ * store lost it, the object store itself 404 or 410. `E_BLOB_MISSING` alone says nothing: every
+ * failed download has that code.
  */
-const goneForGood = (err: unknown): boolean =>
-  err instanceof PortableBundleError ||
-  (err instanceof Error && 'code' in err && /^(?:TAR|Z)_/.test(String(err.code))) ||
-  (err instanceof NexusError &&
-    (err.status === 404 || err.status === 410 || (err.code === 'E_BLOB_INTEGRITY' && !err.status)));
+const bundleMissing = (err: NexusError): boolean =>
+  err.code === 'E_BLOB_MISSING' && [404, 410, 424].includes(err.status);
+
+/**
+ * Whether a snapshot is gone for good: nobody has it any more, or its content is wrong. Any other
+ * failure (no network, a server that is down, no access, a full disk) can pass.
+ */
+function goneForGood(err: unknown): boolean {
+  if (err instanceof PortableBundleError) return true;
+  if (!(err instanceof NexusError))
+    return err instanceof Error && 'code' in err && /^(?:TAR|Z)_/.test(String(err.code));
+  return (
+    bundleMissing(err) ||
+    (err.code === 'E_NOT_FOUND' && err.status === 404) ||
+    (err.code === 'E_BLOB_INTEGRITY' && err.status === 0)
+  );
+}
+
+/** The wait before a snapshot that could not be read is read again. */
+const READ_AGAIN_MS = 1_000;
 
 /**
  * The files of a snapshot this store has no list of, read from the snapshot itself (T16798).
  *
  * @returns The files, or why the snapshot can never be read again (it failed so twice).
- * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED` when it could not be read now.
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED` when it could not be read now, or only by a newer CLEO.
  */
 async function filesOfSnapshot(a: {
   readonly conn: NexusVaultConnection;
@@ -764,6 +788,7 @@ async function filesOfSnapshot(a: {
   const { conn, t, parent } = a;
   const failures: unknown[] = [];
   while (failures.length < 2) {
+    if (failures.length > 0) await new Promise((done) => setTimeout(done, READ_AGAIN_MS));
     try {
       return {
         files: await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) =>
@@ -774,14 +799,20 @@ async function filesOfSnapshot(a: {
       };
     } catch (err) {
       failures.push(err);
+      if (err instanceof PortableBundleError && err.code === 'E_BUNDLE_FORMAT') break;
     }
   }
   const last = failures.at(-1);
-  if (failures.every(goneForGood)) return { gone: failureText(last) };
+  const newer = last instanceof PortableBundleError && last.code === 'E_BUNDLE_FORMAT';
+  if (!newer && failures.every(goneForGood)) return { gone: failureText(last) };
   const err = vaultError(
     'E_NEXUS_VAULT_REFUSED',
-    `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it now (${failureText(last)}), so a lost file would go unnoticed`,
-    'no snapshot was written; run the same command again when Cleo Nexus can be reached',
+    newer
+      ? `this store has no list of the files in snapshot ${parent.checkpointId}, and this CLEO does not know the format of that snapshot, so a lost file would go unnoticed`
+      : `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it now (${failureText(last)}), so a lost file would go unnoticed`,
+    newer
+      ? 'no snapshot was written; a newer CLEO most likely made that one: upgrade CLEO on this computer, then run the same command again'
+      : 'no snapshot was written; run the same command again when Cleo Nexus can be reached',
   );
   recordRefusal(conn, t, err);
   throw err;
@@ -843,8 +874,9 @@ async function checkMissingFiles(a: {
         snapshot: before?.snapshot ?? parent.checkpointId,
         files: [...new Set([...(before?.files ?? []), ...unproven])].sort(),
         unproven: unproven.sort(),
+        unread: [...new Set([...(before?.unread ?? []), parent.checkpointId])],
       };
-      const warning = filesMissingWarning({ missing });
+      const warning = filesMissingWarning({ missing }, t.scope);
       if (warning) a.warnings.push(warning);
       return { missing, confirmed: false, compared: false };
     }
@@ -895,7 +927,7 @@ async function checkMissingFiles(a: {
   const { other, large } = left;
   if (referred.length > 0 || large !== null) {
     const documents = referred.slice(0, 10).map((r) => `${r.path} (document ${r.document})`);
-    const confirmable = other.length > 0 ? ` ${CONFIRM_MISSING}` : '';
+    const confirmable = other.length > 0 ? ` ${confirmMissing(t.scope)}` : '';
     const err = vaultError(
       'E_NEXUS_VAULT_REFUSED',
       [
@@ -911,8 +943,8 @@ async function checkMissingFiles(a: {
         .filter(Boolean)
         .join('. '),
       a.savedCut
-        ? cutsAgain(a.savedCut)
-        : `no snapshot was written${syncs ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(syncs)}.${confirmable}`,
+        ? cutsAgain(a.savedCut, t.scope)
+        : `no snapshot was written${syncs ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(syncs, t.scope)}.${confirmable}`,
     );
     recordRefusal(conn, t, err, [...new Set([...all.paths, ...referred.map((r) => r.path)])]);
     throw err;
@@ -927,9 +959,9 @@ async function checkMissingFiles(a: {
     since: before?.since ?? new Date().toISOString(),
     snapshot: before?.snapshot ?? synced?.lastCheckpointId ?? parent.checkpointId,
     files: files.sort(),
-    ...(open.length > 0 ? { unproven: open } : {}),
+    ...(open.length > 0 ? { unproven: open, unread: before?.unread } : {}),
   };
-  const warning = filesMissingWarning({ missing });
+  const warning = filesMissingWarning({ missing }, t.scope);
   if (warning) a.warnings.push(warning);
   return { missing, confirmed, compared: true };
 }
@@ -1703,9 +1735,9 @@ function assertKnownSnapshotDocumentBlobs(
       const inLast = missing.some((item) => item.paths.some((p) => previous.files?.[p]));
       const source = inLast ? previous.lastCheckpointId : previous.missing?.snapshot;
       const back = how.savedCut
-        ? ` ${cutsAgain(how.savedCut)}.`
+        ? ` ${cutsAgain(how.savedCut, t.scope)}.`
         : inLast
-          ? ` ${bringsFilesBack(how.syncs)}.`
+          ? ` ${bringsFilesBack(how.syncs, t.scope)}.`
           : '';
       const err = vaultError(
         'E_NEXUS_VAULT_REFUSED',
@@ -2019,7 +2051,7 @@ async function appendCheckpoint(a: {
         err instanceof NexusError && (err.code === 'E_REGRESSION' || err.code === 'E_VALIDATION');
       if (countRefusal && attempt === 0) continue;
       if (countRefusal) {
-        throw snapshotRefusedError(err, undefined, false, await namedMissing(a.missing));
+        throw snapshotRefusedError(err, undefined, false, t.scope, await namedMissing(a.missing));
       }
       throw err;
     }
@@ -2043,6 +2075,7 @@ function snapshotRefusedError(
   err: NexusError,
   fallback: string | undefined,
   syncs: boolean,
+  scope: CloudVaultScope,
   gone: string,
 ): NexusAccountError {
   const advice = serverAdvice(err);
@@ -2052,7 +2085,7 @@ function snapshotRefusedError(
     advice === null
       ? fallback
       : err.details?.['refusal'] === 'snapshot-drops'
-        ? `${advice} If this copy only lost files, ${bringsFilesBack(syncs)}.${gone ? ` ${CONFIRM_MISSING}.` : ''}`
+        ? `${advice} If this copy only lost files, ${bringsFilesBack(syncs, scope)}.${gone ? ` ${confirmMissing(scope)}.` : ''}`
         : advice,
   );
 }
@@ -2681,6 +2714,7 @@ async function pushJournalCheckpoint(
                 ? 'nothing was written; this snapshot changed files or databases the journal never carries, and a Cleo Nexus server without snapshot-authoritative keys (T12999) reconciles them against the journal: upgrade the server, then push again (if another device wrote during the push, `cleo cloud sync` first)'
                 : 'nothing was written; another device may have written during the push: run `cleo cloud sync`, then push again',
               true,
+              t.scope,
               await namedMissing(missing),
             );
           }
@@ -5231,7 +5265,7 @@ async function pullVaultOnlyEntries(a: {
       const dst = path.join(sectionRoot, f.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       if (damaged.has(f.relPath)) {
-        // No snapshot compares `state/`; the digest in the name keeps every damaged copy.
+        // The digest in the name keeps every damaged copy.
         const copy = path.join(
           sectionRoot,
           `${DAMAGED_COPIES}/${f.relPath}.${read?.files.get(f.relPath)?.slice(0, 16)}`,
@@ -5888,7 +5922,10 @@ async function deepVerify(
       // A snapshot the server listed whose checkpoint or bundle then answers
       // 404 is unreadable: a finding about the cloud copy, not a transport
       // failure (#1947 review LOW-1). Timeouts, 5xx and auth still throw.
-      problem = err instanceof NexusError && err.status === 404 ? 'blob missing' : refusalOf(err);
+      problem =
+        err instanceof NexusError && (err.status === 404 || bundleMissing(err))
+          ? 'blob missing'
+          : refusalOf(err);
       if (problem === null) throw err;
     }
     checked.push({
