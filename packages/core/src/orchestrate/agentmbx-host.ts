@@ -62,6 +62,8 @@ export interface AgentMbxHostVersion {
   bin: string | null;
   /** True when the host daemon answered just now. */
   daemonReachable: boolean;
+  /** Version of that daemon, or `null` when none answered. */
+  daemonVersion: string | null;
   /** Path of `mbx.db`, or `null` before setup. */
   storePath: string | null;
   /** Other agentmbx commands found; `version` is `null` for a binary or a shim. */
@@ -131,6 +133,7 @@ export function parseAgentMbxVersion(stdout: string): AgentMbxHostVersion | null
     installKind: kind === 'sea' || kind === 'npm' || kind === 'dev' ? kind : null,
     bin: strOrNull(doc, 'bin'),
     daemonReachable: asRecord(doc['daemon'])?.['reachable'] === true,
+    daemonVersion: strOrNull(asRecord(doc['daemon']), 'version'),
     storePath: strOrNull(asRecord(doc['store']), 'path'),
     otherInstalls: others.flatMap((o) => {
       const rec = asRecord(o);
@@ -658,8 +661,30 @@ export interface AgentMbxAdoptionResult {
   versionAfter: string | null;
   /** The `agentmbx doctor --json` document after setup, as reported. */
   doctor: AgentMbxDoctorReport | null;
+  /** Set while a daemon of another version than the install runs: what is wrong and the step that ends it. */
+  staleDaemon: { reason: string; fix: string } | null;
   /** True when every planned step succeeded and doctor confirms the matching daemon, or an above-range install was left alone. */
   ok: boolean;
+}
+
+/**
+ * A running daemon keeps its old version after an update, and `agentmbx setup` refuses to replace
+ * it, so only its restart helps. CLEO names that restart and never does it.
+ */
+function staleDaemonOf(host: AgentMbxHostVersion): AgentMbxAdoptionResult['staleDaemon'] {
+  if (host.daemonVersion === null || host.daemonVersion === host.version) return null;
+  const byHand = 'stop the running AgentMBX daemon and start it again with agentmbx daemon';
+  // The service names AgentMBX installs (its docs/INSTALL.md); it has no service on Windows.
+  const service =
+    process.platform === 'darwin'
+      ? 'launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon'
+      : process.platform === 'linux'
+        ? 'systemctl --user restart agentmbx'
+        : null;
+  return {
+    reason: `AgentMBX ${host.version} is installed, but its daemon still runs ${host.daemonVersion}; CLEO did not restart it`,
+    fix: `${service === null ? byHand : `${service} (if it is not a service: ${byHand})`}, then cleo upgrade agentmbx`,
+  };
 }
 
 /**
@@ -682,16 +707,16 @@ export async function adoptHostAgentMbx(
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
   const stepRunner = opts.stepRunner ?? runHostStep;
-  const plan = await planHostAgentMbxAdoption(
-    await probeAgentMbxHost(runner, opts.locate),
-    stepRunner,
-  );
+  const probe = await probeAgentMbxHost(runner, opts.locate);
+  const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   const result: AgentMbxAdoptionResult = {
     plan,
     dryRun: opts.dryRun === true,
     ran: [],
     versionAfter: plan.version,
     doctor: null,
+    staleDaemon:
+      plan.action === 'adopt' && probe.state === 'found' ? staleDaemonOf(probe.host) : null,
     ok: plan.steps.length > 0 || plan.action === 'above-range',
   };
   if (opts.expectedPlan && JSON.stringify(plan) !== JSON.stringify(opts.expectedPlan)) {
@@ -766,8 +791,10 @@ export async function adoptHostAgentMbx(
         result.ok = false;
         return result;
       }
+      result.staleDaemon = host && staleDaemonOf(host);
     }
   }
+  if (result.ok) result.staleDaemon = null;
   return result;
 }
 
@@ -794,6 +821,7 @@ export async function maintainExistingAgentMbx(opts: {
     state: 'done' | 'declined' | 'failed',
     version: string | null,
     reason: string | null,
+    fix = 'cleo upgrade agentmbx',
   ): NexusAgentMbxSetupResult => ({
     // Existing install: never expose the fresh-install undo command.
     kind: 'upgrade',
@@ -803,7 +831,7 @@ export async function maintainExistingAgentMbx(opts: {
     version,
     reason,
     restart: [],
-    ...(state !== 'done' && { fix: 'cleo upgrade agentmbx' }),
+    ...(state !== 'done' && { fix }),
   });
   try {
     const { runner } = opts;
@@ -822,10 +850,18 @@ export async function maintainExistingAgentMbx(opts: {
         : result(
             'failed',
             plan.version,
-            'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
+            preview.staleDaemon?.reason ??
+              'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
+            preview.staleDaemon?.fix,
           );
     }
-    if (plan.action !== 'upgrade') return result('failed', plan.version, plan.reason);
+    if (plan.action !== 'upgrade')
+      return result(
+        'failed',
+        plan.version,
+        plan.reason,
+        `upgrade agentmbx to ${AGENTMBX_MANAGED_RANGE} where it was installed`,
+      );
     if (!(await opts.confirm(plan)))
       return result('declined', plan.version, 'Existing AgentMBX update was not approved');
     opts.onStart?.();
@@ -834,8 +870,10 @@ export async function maintainExistingAgentMbx(opts: {
       return result(
         'failed',
         adopted.versionAfter,
-        adopted.ran.at(-1)?.stderr ||
+        adopted.staleDaemon?.reason ||
+          adopted.ran.at(-1)?.stderr ||
           'AgentMBX upgrade plan changed or daemon verification failed; no automatic retry',
+        adopted.staleDaemon?.fix,
       );
     return result('done', adopted.versionAfter, null);
   } catch (err) {
