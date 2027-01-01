@@ -54,13 +54,6 @@ import { safeRunProposeTick } from '@cleocode/core/sentient/propose-tick.js';
 import { patchSentientState, readSentientState } from '@cleocode/core/sentient/state.js';
 import { safeRunTick } from '@cleocode/core/sentient/tick.js';
 import {
-  disableWorkerRunner,
-  enableWorkerRunner,
-  MAX_RUNNER_WORKERS,
-  retryRunnerTask,
-  workerRunnerStatus,
-} from '@cleocode/core/sentient/worker-runner.js';
-import {
   getSkillPatch,
   getSkillReview,
   listSkillReviews,
@@ -124,8 +117,12 @@ function emitFailure(code: string, message: string, _jsonMode: boolean, operatio
   process.exit(1);
 }
 
+/** Loaded when asked for: it opens the worker records, which most verbs here do not need. */
+const workerRunner = () => import('@cleocode/core/sentient/worker-runner.js');
+
 /** The daemon's status, with what the background runner is set to (T16849). */
 async function statusWithWorkers(projectRoot: string) {
+  const { workerRunnerStatus } = await workerRunner();
   return {
     ...(await getSentientDaemonStatus(projectRoot)),
     workers: await workerRunnerStatus(projectRoot, join(projectRoot, SENTIENT_STATE_FILE)),
@@ -336,6 +333,7 @@ async function runWorkersVerb(
   const projectRoot = resolveProjectRoot(args.project);
   const statePath = join(projectRoot, SENTIENT_STATE_FILE);
   try {
+    const { workerRunnerStatus } = await workerRunner();
     const said = await verb(projectRoot, statePath);
     const status = await workerRunnerStatus(projectRoot, statePath);
     emitSuccess(status, args.json === true, said ?? status.line, 'sentient.workers');
@@ -359,12 +357,13 @@ const workersOnSub = defineCommand({
     },
     limit: {
       type: 'string' as const,
-      description: `Most workers that may run in the project at once, 1 to ${MAX_RUNNER_WORKERS}`,
+      description: 'Most workers that may run in the project at once, 1 to 10',
       required: true,
     },
   },
   run: ({ args }) =>
     runWorkersVerb(args, async (projectRoot, statePath) => {
+      const { enableWorkerRunner } = await workerRunner();
       await enableWorkerRunner(projectRoot, statePath, args.adapter, Number(args.limit));
       return undefined;
     }),
@@ -375,6 +374,7 @@ const workersOffSub = defineCommand({
   args: projectArgs,
   run: ({ args }) =>
     runWorkersVerb(args, async (_projectRoot, statePath) => {
+      const { disableWorkerRunner } = await workerRunner();
       await disableWorkerRunner(statePath);
       return undefined;
     }),
@@ -394,7 +394,7 @@ const workersRetrySub = defineCommand({
   },
   run: ({ args }) =>
     runWorkersVerb(args, async (_projectRoot, statePath) =>
-      (await retryRunnerTask(statePath, args.id))
+      (await (await workerRunner()).retryRunnerTask(statePath, args.id))
         ? `${args.id} may be started again.`
         : `${args.id} was not held.`,
     ),

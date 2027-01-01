@@ -72,8 +72,14 @@ function hasSystemdRun(): boolean {
     _systemdRunAvailable = false;
     return false;
   }
-  const probe = spawnSync('systemd-run', ['--version'], { stdio: 'ignore' });
-  _systemdRunAvailable = probe.status === 0;
+  // The program alone is not enough: without the user's bus, as in a service or cron job, the
+  // scope fails after the start was reported, and the agent never runs (T16849).
+  const answers = (command: string, args: string[]) =>
+    spawnSync(command, args, { stdio: 'ignore', timeout: 1000 }).status === 0;
+  _systemdRunAvailable =
+    Boolean(process.env['DBUS_SESSION_BUS_ADDRESS'] || process.env['XDG_RUNTIME_DIR']) &&
+    answers('systemd-run', ['--version']) &&
+    answers('systemctl', ['--user', 'show-environment']);
   return _systemdRunAvailable;
 }
 
