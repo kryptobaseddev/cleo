@@ -609,7 +609,7 @@ const scoped = (command: string, scope: CloudVaultScope): string =>
 /** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
 const bringsFilesBack = (syncs: boolean, scope: CloudVaultScope): string =>
   syncs
-    ? `\`${scoped('cleo cloud pull', scope)}\` brings the files back from the newest snapshot and replaces nothing that is here but damaged document files`
+    ? `\`${scoped('cleo cloud pull', scope)}\` brings the files back from the newest snapshot. It also takes what that snapshot changed since: it says first what it replaces here, and refuses where the same file was edited here, too`
     : `\`${scoped('cleo cloud pull', scope)} --force\` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before`;
 
 /**
@@ -4792,6 +4792,11 @@ export interface VaultReplacement {
   readonly snapshot: CloudVaultSnapshot;
   /** Changes here that were never sent: only the safety backup keeps them. `null` when not readable. */
   readonly unsent: number | null;
+  /**
+   * Set when not the whole store is replaced but these of its files and databases: how many, and up
+   * to ten by name.
+   */
+  readonly only?: { readonly count: number; readonly named: string };
 }
 
 /** Changes of this store that its stream does not have, or `null` when the store does not say. */
@@ -5139,6 +5144,7 @@ async function pullVaultOnlyEntries(a: {
   readonly warnings: CloudWarning[];
   readonly names: Map<string, string>;
   readonly releaseStore?: () => Promise<void>;
+  readonly onReplace?: (what: VaultReplacement) => void;
 }): Promise<CloudRestoreResult> {
   const { conn, key, t, journal, target, last, git, synced, warnings } = a;
   // The head's database is the one of this store's last sync: an edit here is the newer one.
@@ -5232,7 +5238,6 @@ async function pullVaultOnlyEntries(a: {
     const { sectionRoot, primaryRel } = sectionScan(t);
     const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
     marker = await holdStore(t, a.releaseStore);
-    const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
       globalConfig !== null && fs.existsSync(globalConfig)
@@ -5262,9 +5267,39 @@ async function pullVaultOnlyEntries(a: {
       (isHere(rel)
         ? damaged.has(rel) || (last !== undefined && !onlyHere.has(rel))
         : !removed.has(rel));
+    const files = (section?.files ?? []).filter((f) =>
+      placeable(f.relPath, t.scope === 'project' && f.gitTracked === true),
+    );
+    // The journal carries cleo.db's tables: never replaced here.
+    const databases = (section?.databases ?? []).filter(
+      (d) =>
+        d.relPath !== primaryRel &&
+        placeable(d.relPath, false) &&
+        !(isHere(d.relPath) && headKeeps(vaultDatabaseKey(d.relPath))),
+    );
+    // Said before the backup and the first write (T16797 AC4); equal content is no replacement.
+    const replaced = [
+      ...files.filter((f) => read?.files.get(f.relPath) !== staged.files.get(f.relPath)),
+      ...databases.filter((d) => {
+        const k = vaultDatabaseKey(d.relPath);
+        return read?.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash;
+      }),
+    ]
+      .map((x) => x.relPath)
+      .filter(isHere)
+      .sort();
+    if (replaced.length > 0) {
+      a.onReplace?.({
+        scope: t.scope,
+        target: t.storeRoot,
+        snapshot: snapshotOf(restored.checkpoint, a.names),
+        unsent: 0,
+        only: { count: replaced.length, named: namedByFolder(replaced) },
+      });
+    }
+    const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
     const repaired: string[] = [];
-    for (const f of section?.files ?? []) {
-      if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
+    for (const f of files) {
       const dst = path.join(sectionRoot, f.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       if (damaged.has(f.relPath)) {
@@ -5279,10 +5314,7 @@ async function pullVaultOnlyEntries(a: {
       }
       replaceFile(dst, { copyFrom: path.join(extractDir, f.bundlePath) });
     }
-    for (const d of section?.databases ?? []) {
-      // The journal carries cleo.db's tables: never replaced here.
-      if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
-      if (isHere(d.relPath) && headKeeps(vaultDatabaseKey(d.relPath))) continue;
+    for (const d of databases) {
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {
@@ -5499,6 +5531,7 @@ async function restoreNexusVaultImpl(
       warnings,
       names,
       ...(opts.releaseStore ? { releaseStore: opts.releaseStore } : {}),
+      ...(opts.onReplace ? { onReplace: opts.onReplace } : {}),
     });
   }
   const local =

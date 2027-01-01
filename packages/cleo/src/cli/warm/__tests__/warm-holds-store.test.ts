@@ -95,6 +95,12 @@ it('a forced pull ends the warm daemon that holds the store, and says what it re
     expect(written).toMatch(/\/x.*cp-9.*laptop/s);
     expect(written).toContain('3 change(s)');
     expect(written).toContain('other cleo commands in this project wait');
+    // A plain pull on a project that syncs replaces some files, not the store.
+    written = '';
+    const only = { count: 1, named: 'adrs: 1 (adrs/adr-3.md)' };
+    opts.onReplace?.({ scope: 'project', target: '/x', snapshot, unsent: 0, only });
+    expect(written).toMatch(/^Replacing 1 file\(s\).*adrs\/adr-3\.md.*cp-9/);
+    expect(written).not.toContain('not sent yet');
     return {
       apiUrl: 'https://api.nexus.test',
       scope: 'project',

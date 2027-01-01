@@ -268,15 +268,18 @@ async function restoreProjectId(args: Args): Promise<string | undefined> {
 
 /** Say what a pull or restore replaces, before it does (T16797). */
 function tellReplacement(what: VaultReplacement): void {
-  const { snapshot, unsent } = what;
+  const { snapshot, unsent, only } = what;
   const by = [snapshot.deviceName, snapshot.createdAt].filter((x) => x !== null).join(', ');
   const kept =
     unsent === 0
       ? ''
       : ` ${unsent === null ? 'Changes' : `${unsent} change(s)`} that were not sent yet will be in that backup only.`;
+  const replaced = only
+    ? `${only.count} file(s) or database(s) of the ${what.scope} store in ${what.target} with newer ones (${only.named}), from`
+    : `the ${what.scope} store in ${what.target} (tasks, files, databases) with`;
   process.stderr.write(
     terminalSafe(
-      `Replacing the ${what.scope} store in ${what.target} (tasks, files, databases) with snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept} Until it is done, other cleo commands ${what.scope === 'global' ? 'of every project' : 'in this project'} wait, then refuse.`,
+      `Replacing ${replaced} snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept} Until it is done, other cleo commands ${what.scope === 'global' ? 'of every project' : 'in this project'} wait, then refuse.`,
     ) + '\n',
   );
 }

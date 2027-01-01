@@ -8598,6 +8598,60 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await status()).warnings.map((w) => w.code)).not.toContain(REFUSED);
     }, 120_000);
 
+    it('T16797: a plain pull says first which files it replaces here, and nothing when it only brings one back', async () => {
+      const { a, b, file } = await lostFile();
+      fake.refuseDrops = false;
+      const of = (m: Machine, name: string) => path.join(m.root, '.cleo', 'adrs', name);
+      const pushA = async () =>
+        expect(
+          (await on(a, () => pushNexusVault(vopts(a, { allowUnreleased: true })))).status,
+        ).toBe('pushed');
+      const said: Array<{ count: number; named: string } | undefined> = [];
+      const pull = () =>
+        on(b, () =>
+          restoreNexusVault(
+            vopts(b, {
+              mode: 'pull',
+              onReplace: (what: { only?: { count: number; named: string } }) => {
+                said.push(what.only);
+                // Nothing is written yet.
+                expect(fs.readFileSync(of(b, 'adr-3.md'), 'utf8')).toBe('# three\n');
+                expect(fs.existsSync(file)).toBe(false);
+              },
+            }),
+          ),
+        );
+      fs.writeFileSync(of(a, 'adr-3.md'), '# three\n');
+      await pushA();
+      await pull();
+      expect(fs.readFileSync(of(b, 'adr-3.md'), 'utf8')).toBe('# three\n');
+
+      // Only gone: brought back, and nothing is replaced.
+      fs.rmSync(file);
+      await pull();
+      expect(fs.existsSync(file)).toBe(true);
+      expect(said).toEqual([]);
+
+      // Gone here, while another computer pushed a newer file.
+      fs.rmSync(file);
+      fs.writeFileSync(of(a, 'adr-3.md'), '# three, newer\n');
+      await pushA();
+      await pull();
+      expect(said).toEqual([{ count: 1, named: 'adrs: 1 (adrs/adr-3.md)' }]);
+      expect(fs.readFileSync(of(b, 'adr-3.md'), 'utf8')).toBe('# three, newer\n');
+      expect(fs.existsSync(file)).toBe(true);
+
+      // Edited on both sides: refused, nothing said, nothing written.
+      fs.rmSync(file);
+      fs.writeFileSync(of(b, 'adr-3.md'), '# three, mine\n');
+      fs.writeFileSync(of(a, 'adr-3.md'), '# three, newest\n');
+      await pushA();
+      expect((await failure(pull())).code).toBe('E_NEXUS_VAULT_LOCAL_CHANGES');
+      expect(said).toHaveLength(1);
+      expect(fs.readFileSync(of(b, 'adr-3.md'), 'utf8')).toBe('# three, mine\n');
+      expect(fs.existsSync(file)).toBe(false);
+    }, 120_000);
+
     /** One journalling computer with a document, some notes, and a snapshot of them. */
     async function withFiles(bodiesOnStream = false) {
       // With them a sync brings a lost body back by itself.
@@ -8650,6 +8704,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect(refused.code).toBe('E_NEXUS_VAULT_REFUSED');
       expect(refused.message).toContain(`${bytes} (document "the-guide")`);
       expect(refused.fix).toContain('`cleo cloud pull` brings the files back');
+      expect(refused.fix).toContain('it says first what it replaces here');
       expect(refused.fix).not.toContain('--confirm-missing');
       expect(snapshots()).toBe(before);
       const sent = fake.stream(STREAM).segments.flatMap((x) => Object.entries(x.deltas));
