@@ -80,7 +80,7 @@ export async function refuseForeignClaim(
 
       const { message, details } = taskClaimedError(taskId, claim, caller, now);
       // A live holder is asked, never overridden, so the override flag stays out of the answer.
-      const { override: _override, ...holder } = details ?? {};
+      const { override: _override, ...holder }: Record<string, unknown> = { ...details };
       const who = claim.agentId ?? claim.sessionId;
       const owner =
         caller.sessionId === null
