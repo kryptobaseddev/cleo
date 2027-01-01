@@ -433,6 +433,10 @@ export interface NexusAgentMbxLinkResult {
  * - `failed`: it is not, or not wholly, set up; `reason` says why and `fix` what to do.
  */
 export interface NexusAgentMbxSetupResult {
+  /** Existing-install maintenance, distinct from fresh setup; no uninstall rollback. */
+  kind?: 'upgrade';
+  /** Existing version before an in-place update. */
+  previousVersion?: string | null;
   /** Outcome. */
   state: 'done' | 'declined' | 'failed';
   /** Whether the agentmbx command can be used now. */

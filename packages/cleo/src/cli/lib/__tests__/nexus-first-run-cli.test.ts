@@ -39,9 +39,11 @@ const ensureAgentMbxLinked = vi.fn();
 vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ ensureAgentMbxLinked }));
 
 const setUpBundledAgentMbx = vi.fn();
+const maintainExistingAgentMbx = vi.fn();
 const isHomeRedirected = vi.fn();
 vi.mock('@cleocode/core/orchestrate/agentmbx-host', () => ({
   isHomeRedirected,
+  maintainExistingAgentMbx,
   setUpBundledAgentMbx,
 }));
 
@@ -132,6 +134,7 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue({ state: 'skipped', reason: 'agentmbx is not installed', hostId: null });
   setUpBundledAgentMbx.mockReset().mockResolvedValue(null);
+  maintainExistingAgentMbx.mockReset().mockResolvedValue(null);
   isHomeRedirected.mockReset().mockReturnValue(false);
   runNexusFirstRun
     .mockReset()
@@ -428,6 +431,9 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     );
     ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
     await login();
+    expect(maintainExistingAgentMbx).toHaveBeenCalledWith(
+      expect.objectContaining({ repairNext: true }),
+    );
     expect(String(confirm.mock.calls[0]?.[0])).toMatch(/again\? .* Messages and keys stay\./);
     expect(agentMbxLinkSummary({ ...LINKED, setup: again })).toMatch(
       /AgentMBX 0\.5\.131 was set up again: .* only after a restart$/,
@@ -451,6 +457,46 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     expect(summary).toMatch(
       /was installed: mail tools in Claude Code\. To undo it: node "C:\\cleo\\agentmbx\.js" setup --uninstall --yes$/,
     );
+  });
+
+  it('links an in-place upgrade without exposing fresh-install undo', async () => {
+    const updated = {
+      kind: 'upgrade',
+      state: 'done',
+      installed: true,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+      reason: null,
+      restart: [],
+    };
+    maintainExistingAgentMbx.mockResolvedValueOnce(updated);
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login({ yes: true });
+    expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: updated });
+    const summary = agentMbxLinkSummary({
+      ...LINKED,
+      setup: { ...updated, kind: 'upgrade', state: 'done' },
+    });
+    expect(summary).toContain('updated in place from 0.5.131 to 0.5.132');
+    expect(summary).not.toContain('--uninstall');
+  });
+
+  it('does not try fresh setup or link after an existing install fails daemon verification', async () => {
+    maintainExistingAgentMbx.mockResolvedValueOnce({
+      kind: 'upgrade',
+      state: 'failed',
+      installed: false,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+      reason: 'daemon not verified',
+      restart: [],
+      fix: 'cleo upgrade agentmbx',
+    });
+    await login({ yes: true });
+    expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
+    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx.state).toBe('failed');
   });
 
   it('a terminal is asked once, and a no installs and links nothing', async () => {

@@ -104,6 +104,19 @@ export interface GoalRuntimeHealth {
   readonly updateAvailable: boolean;
 }
 
+/**
+ * What ends an engine call at its time limit (T16775). A synchronous call waits until the child
+ * is gone, and an engine that hangs in `process.exit()` (nodejs/node#64274) outlives SIGTERM: the
+ * handler that core's `signal-exit` sets there never runs. SIGKILL can cut an import or a
+ * take-over in the middle of its writes. The runtime writes beside the place and renames, and
+ * takes over the lock of a dead writer.
+ */
+const killSignal = 'SIGKILL';
+
+/** Whether a call was ended at its time limit. */
+const timedOut = (error: Error | undefined): boolean =>
+  error !== undefined && 'code' in error && error.code === 'ETIMEDOUT';
+
 /** Run a bin; its trimmed stdout, or `null` on any failure. */
 function run(file: string, args: readonly string[], env: Env, timeout: number): string | null {
   try {
@@ -112,6 +125,7 @@ function run(file: string, args: readonly string[], env: Env, timeout: number): 
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout,
+      killSignal,
       env: { ...env },
     }).trim();
   } catch {
@@ -373,7 +387,11 @@ async function within<T>(
 export function killDescendants(rootPid: number): void {
   let table: string;
   try {
-    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf-8', timeout: 3000 });
+    table = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], {
+      encoding: 'utf-8',
+      timeout: 3000,
+      killSignal,
+    });
   } catch {
     return;
   }
@@ -513,6 +531,7 @@ function runGoalJson<T>(
     cwd,
     encoding: 'utf-8',
     timeout,
+    killSignal,
     env: { ...env },
     ...(maxBuffer && { maxBuffer }),
   });
@@ -556,12 +575,14 @@ export function exportGoal(
  * refuses to replace a newer run (T16589). Its refusal is passed on as it is.
  *
  * @param projectRoot - Project root.
+ * @param slug - The goal, for the text of a failure.
  * @param file - The bundle file.
  * @param env - Environment for the bin lookup and spawn.
  * @returns Success, or the runtime's own refusal.
  */
 export function importGoal(
   projectRoot: string,
+  slug: string,
   file: string,
   env: Env = process.env,
 ): EngineResult<null> {
@@ -571,21 +592,27 @@ export function importGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    killSignal,
     env: { ...env },
   });
-  if (r.status === 0) return engineSuccess(null);
+  // It answers when the goal is in place, so a hang after that changes nothing.
+  const answer = timedOut(r.error) ? safeParseJson<{ ok?: boolean }>(r.stdout ?? '') : null;
+  if (r.status === 0 || answer?.ok) return engineSuccess(null);
+  const late = timedOut(r.error) && !answer;
   // Exit 2 is the runtime's usage page: it has no import yet.
   const said =
     r.status === 2
       ? `${bin} cannot import a goal yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
-      : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
+      : late
+        ? `${bin} import of goal ${slug} did not answer within ${GOAL_TRANSFER_MS} ms`
+        : (r.stderr || r.stdout || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime may have written goal files; no cleo.db write
   return engineError('E_GOAL_IMPORT_REFUSED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
     fix:
       r.status === 2
         ? `The stored copy is unchanged. A runtime without "import" is too old: ${GOAL_INSTALL_COMMAND}`
-        : `Another session may have restored the folder. ${CHECK_GOAL_TRANSFER}`,
+        : `${late ? 'The import may have succeeded' : 'Another session may have restored the folder'}. ${CHECK_GOAL_TRANSFER}`,
   });
 }
 
@@ -665,11 +692,14 @@ export function takeoverGoal(
     cwd: projectRoot,
     encoding: 'utf-8',
     timeout: GOAL_TRANSFER_MS,
+    killSignal,
     maxBuffer: GOAL_EXPORT_BYTES,
     env: { ...env },
   });
   const answer = safeParseJson<GoalTakeover>(r.stdout ?? '');
-  if (r.status === 0 && answer?.ok) return engineSuccess(answer);
+  // The runtime answers when the take-over is done, so a hang after that changes nothing.
+  const late = timedOut(r.error);
+  if ((r.status === 0 || late) && answer?.ok) return engineSuccess(answer);
   if (answer?.ok === false) {
     const { code, reason, ok: _ok, ...details } = answer;
     const said = reason.replace(
@@ -683,7 +713,9 @@ export function takeoverGoal(
         ? `First confirm that ${holder.harness} session ${holder.sessionID} is lost: its window or process is gone. A quiet goal alone is no proof, a long turn writes nothing. Then: ${retry} --from ${holder.sessionID}`
         : code === 'E_TAKEOVER_CALLER'
           ? `Say which harness you are: ${retry}${who.from ? ` --from ${who.from}` : ''} --harness <claude|codex|kimi|antigravity>`
-          : undefined;
+          : code === 'E_TAKEOVER_HOLDER_CHANGED' && who.from && holder
+            ? `If ${holder.sessionID} is your own session, an earlier try took the goal over: repeat without --from: ${retry}. Otherwise ask that session first.`
+            : undefined;
     // @sync-invariant none:local-only the runtime decides who drives a run; no cleo.db write
     return engineError(code, said, {
       exitCode: ExitCode.GENERAL_ERROR,
@@ -695,7 +727,9 @@ export function takeoverGoal(
   const said =
     r.status === 2
       ? `${bin} cannot take a goal over yet: it needs CLEO Goal ${GOAL_TRANSFER_VERSION} or later`
-      : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
+      : late
+        ? `${bin} ${args.join(' ')} did not answer within ${GOAL_TRANSFER_MS} ms`
+        : (r.stderr || r.error?.message || 'no answer').trim().slice(0, 2000);
   // @sync-invariant none:local-only the runtime may have changed the run; no cleo.db write
   return engineError('E_GOAL_TAKEOVER_FAILED', said, {
     exitCode: ExitCode.GENERAL_ERROR,
@@ -807,6 +841,7 @@ async function probeGoalState(
       cwd: projectRoot,
       encoding: 'utf8',
       timeout: Math.max(1, deadline - Date.now()),
+      killSignal,
     });
   }
   const read = goal.readStatus(realpathSync(projectRoot), { slug, env }).then(

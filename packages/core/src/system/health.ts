@@ -73,6 +73,7 @@ import {
   checkNodeVersion,
   checkProjectIdentity,
   checkProjectNameDrift,
+  checkRootGitignore,
   checkStagedCleoState,
   checkVitalFilesTracked,
 } from '../validation/doctor/checks.js';
@@ -354,6 +355,9 @@ export async function getSystemHealth(
     ]);
     if (kept) checks.push(kept);
   }
+  const { evidenceSizeHealthCheck } = await import('./store-size-check.js');
+  const evidence = evidenceSizeHealthCheck();
+  if (evidence) checks.push(evidence);
 
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
   // a recent accidental wipe. Fires a critical warning so the operator can restore
@@ -1302,8 +1306,12 @@ export async function checkAgentMbxHost(
   runner?: MbxRunner,
   stepRunner?: HostStepRunner,
 ): Promise<DoctorCheck> {
-  const { planHostAgentMbxAdoption, probeAgentMbxHost, readAgentMbxDoctor, AGENTMBX_TESTED_RANGE } =
-    await import('../orchestrate/agentmbx-host.js');
+  const {
+    planHostAgentMbxAdoption,
+    probeAgentMbxHost,
+    readAgentMbxDoctor,
+    AGENTMBX_MANAGED_RANGE,
+  } = await import('../orchestrate/agentmbx-host.js');
   const probe = await probeAgentMbxHost(runner);
   const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   if (probe.state === 'absent') {
@@ -1331,7 +1339,7 @@ export async function checkAgentMbxHost(
   const fix = needsUpgrade
     ? plan.action === 'upgrade'
       ? 'cleo upgrade agentmbx'
-      : `upgrade agentmbx to ${AGENTMBX_TESTED_RANGE} where it was installed`
+      : `upgrade agentmbx to ${AGENTMBX_MANAGED_RANGE} where it was installed`
     : failing.find((c) => c.fix !== undefined)?.fix;
   return {
     check: 'agentmbx',
@@ -1627,29 +1635,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   const log = checkStructuredLog(cleoDir);
   checks.push({ check: 'log_file', status: log.present ? 'ok' : 'warning', message: log.message });
 
-  // 4. Check root .gitignore for .cleo/ blocking
-  const rootGitignorePath = join(projectRoot, '.gitignore');
-  if (existsSync(rootGitignorePath)) {
-    try {
-      const gitignoreContent = readFileSync(rootGitignorePath, 'utf-8');
-      const blockingLines = gitignoreContent.split('\n').filter((line) => {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('#') || trimmed === '') return false;
-        return /^\/?\.cleo\/?(\*)?$/.test(trimmed);
-      });
-      checks.push({
-        check: 'root_gitignore',
-        status: blockingLines.length > 0 ? 'warning' : 'ok',
-        message:
-          blockingLines.length > 0
-            ? `.cleo/ is ignored in root .gitignore. Run 'cleo init' to fix.`
-            : 'Root .gitignore does not block .cleo/',
-        ...(blockingLines.length > 0 ? { details: { blockingLines } } : {}),
-      });
-    } catch {
-      // Ignore read errors for gitignore check
-    }
-  }
+  // 4. The project's own rule for .cleo/, if it has one
+  checks.push(mapCheckResult(checkRootGitignore(projectRoot)));
 
   // 5. Gitignore integrity, vital files, legacy paths, canonical paths (delegated to core checks)
   checks.push(mapCheckResult(checkCleoGitignore(projectRoot)));
@@ -1803,11 +1790,10 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
     // Only check when this is a git repo
     checks.push({
       check: 'github_templates',
-      status: existsSync(gitHubTemplatesDir) ? 'ok' : 'warning',
+      status: 'ok',
       message: existsSync(gitHubTemplatesDir)
         ? '.github/ISSUE_TEMPLATE/ present'
-        : '.github/ISSUE_TEMPLATE/ not found — run: cleo init or cleo upgrade',
-      ...(existsSync(gitHubTemplatesDir) ? {} : { fix: 'cleo init' }),
+        : '.github/ISSUE_TEMPLATE/ not present (optional: cleo upgrade --github-templates)',
     });
   }
 

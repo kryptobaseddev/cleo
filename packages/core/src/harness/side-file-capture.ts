@@ -20,13 +20,15 @@ import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HookJsonValue } from '@cleocode/contracts';
 import { boundedExecOptions } from '@cleocode/paths';
 import type { CopyInput } from '../sessions/saved-copies.js';
@@ -158,12 +160,17 @@ function isTracked(repo: string, path: string): boolean {
   }
 }
 
-/** Whether git ignores the file. No answer counts as yes: then nothing is copied. */
-function isIgnored(repo: string, path: string): boolean {
+/**
+ * Whether git ignores the file. No answer counts as yes: then nothing is copied.
+ *
+ * @param inner - the file lies in a repository of its own below `repo`. Only the rules count
+ *   then: with its index git gives no answer about a file in a submodule.
+ */
+function isIgnored(repo: string, path: string, inner: boolean): boolean {
   try {
     execFileSync(
       'git',
-      ['-C', repo, 'check-ignore', '-q', '--', path],
+      ['-C', repo, 'check-ignore', '-q', ...(inner ? ['--no-index'] : []), '--', path],
       boundedExecOptions({ stdio: 'ignore', timeout: 1000 }),
     );
     return true;
@@ -172,17 +179,56 @@ function isIgnored(repo: string, path: string): boolean {
   }
 }
 
-/** Whether git ignores the file, or a folder above it that holds a repository of its own. */
+/** Whether git ignores the file, by the rules of its repository or of one further up. */
 function isIgnoredAbove(path: string): boolean {
-  let inner = path;
-  for (let repo = repositoryOf(inner); repo !== null; repo = repositoryOf(inner)) {
-    if (isIgnored(repo, inner)) return true;
-    // A worktree of CLEO is an ordinary checkout, although its project ignores the folder.
+  let file = path;
+  let below = path;
+  for (let repo = repositoryOf(below); repo !== null; repo = repositoryOf(below)) {
+    if (isIgnored(repo, file, below !== path)) return true;
+    // A repository at the root of the disk, as in some containers: nothing lies above it.
+    if (dirname(repo) === repo) return false;
+    below = repo;
+    // A worktree of CLEO is an ordinary checkout, although its project ignores the folder: what
+    // lies above the project is asked as if the file lay in the project itself.
     // The pattern ends before the worktree's own name: a repository further down is not one.
-    if (!repo.split(sep).join('/').replace(CLEO_WORKTREE, '').includes('/')) return false;
-    inner = repo;
+    const place = repo.split(sep).join('/');
+    const [folder, project] = CLEO_WORKTREE.exec(place) ?? [];
+    if (folder === undefined || place.slice(folder.length).includes('/')) continue;
+    below = project || sep;
+    file = join(below, relative(repo, file));
   }
   return false;
+}
+
+/** The first link on the way to the file, or the file itself when it is one. */
+function firstLink(path: string): string | undefined {
+  const parent = dirname(path);
+  if (parent === path) return undefined;
+  const above = firstLink(parent);
+  if (above !== undefined) return above;
+  return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() ? path : undefined;
+}
+
+/**
+ * Whether git ignores a link the path leads through. Where the link ends nobody knows the
+ * rules that hold for the link itself. No answer counts as yes.
+ *
+ * @param path - the path as it was written, links not resolved.
+ */
+export function isBehindIgnoredLink(path: string): boolean {
+  try {
+    let rest = path;
+    // One link may lead to the next; so many are a circle.
+    for (let links = 0; links < 40; links++) {
+      const link = firstLink(rest);
+      if (link === undefined) return false;
+      if (isIgnoredAbove(link)) return true;
+      rest = resolve(dirname(link), readlinkSync(link), relative(link, rest));
+    }
+  } catch {
+    // A folder nobody may look into.
+  }
+  return true;
 }
 
 /** Whether the file lies in one of the folders the project or the person excluded. */
@@ -203,18 +249,25 @@ function isAskedFor(call: SideFileCaller, path: string, env: Env): boolean {
   return named;
 }
 
+/** What {@link judge} knows of a write. */
+type JudgedWrite = Pick<ToolWrite, 'text' | 'generated'> & {
+  /** The file as the agent named it, links not resolved. */
+  readonly written?: readonly string[];
+};
+
 /** Several writes of one call to a file, judged as one: the words of all of them count. */
-function inOne(writes: readonly ToolWrite[]): Pick<ToolWrite, 'text' | 'generated'> {
+function inOne(writes: readonly ToolWrite[]): JudgedWrite {
   const said = writes.flatMap(({ text, edits }) => text ?? edits?.map((edit) => edit.next) ?? []);
   return {
     text: said.length > 0 ? said.join('\n') : null,
     generated: writes.every((write) => write.generated),
+    written: writes.map((write) => write.path),
   };
 }
 
 /** Decide one write; git and the person's messages are asked only when it matters. */
 export function judge(
-  write: Pick<ToolWrite, 'text' | 'generated'>,
+  write: JudgedWrite,
   path: string,
   call: SideFileCaller,
   env: Env,
@@ -241,7 +294,7 @@ export function judge(
       ...facts,
       tracked: !staged && repo !== null && isTracked(repo, path),
       named: ours && isAskedFor(call, path, env),
-      ignored: ours && isIgnoredAbove(path),
+      ignored: ours && (isIgnoredAbove(path) || (write.written ?? []).some(isBehindIgnoredLink)),
     },
     env,
   );
@@ -514,7 +567,10 @@ export async function captureSideFiles(
     } catch {
       why = 'failed';
     }
-    const open = why === 'failed' || why === 'text-not-seen' || why === 'no-project';
+    // A private file is not looked at again: its noted path no longer shows an ignored link.
+    const open =
+      verdict?.reason !== 'private-folder' &&
+      (why === 'failed' || why === 'text-not-seen' || why === 'no-project');
     note(call, env, {
       action: verdict?.action ?? null,
       reason: verdict?.reason ?? null,

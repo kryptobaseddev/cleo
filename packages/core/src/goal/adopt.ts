@@ -21,6 +21,7 @@ import {
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_CONTRACT_SCHEMA } from '@cleocode/contracts/goal-contract.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
+import { gracefulKillExec } from '@cleocode/paths';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { safeParseJson } from '../store/parsers.js';
 import { copyGoals, tasksOf } from './copy.js';
@@ -153,25 +154,28 @@ function startAs(
     source: 'cleo goal resume',
   };
   const r = spawnSync(
-    bin,
-    [
-      'start',
-      '--json',
-      slug,
-      ...Object.entries(flags).flatMap(([name, value]) => [`--${name}`, value]),
-    ],
-    {
-      cwd: root,
-      encoding: 'utf8',
-      timeout: 60_000,
-      // The caller is no parent of this run, and its harness is not the one that starts it.
-      env: {
-        ...process.env,
-        [GOAL_TICK_PROVIDER_ENV]: provider,
-        CLEO_SESSION_ID: undefined,
-        ANTIGRAVITY_CONVERSATION_ID: undefined,
+    // It runs commands of its own, which it ends on SIGTERM; SIGKILL follows (T16775).
+    ...gracefulKillExec(
+      bin,
+      [
+        'start',
+        '--json',
+        slug,
+        ...Object.entries(flags).flatMap(([name, value]) => [`--${name}`, value]),
+      ],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        timeout: 60_000,
+        // The caller is no parent of this run, and its harness is not the one that starts it.
+        env: {
+          ...process.env,
+          [GOAL_TICK_PROVIDER_ENV]: provider,
+          CLEO_SESSION_ID: undefined,
+          ANTIGRAVITY_CONVERSATION_ID: undefined,
+        },
       },
-    },
+    ),
   );
   const answer = safeParseJson<{ ok: boolean; runId?: string; code?: string; reason?: string }>(
     r.stdout ?? '',

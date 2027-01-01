@@ -72,7 +72,9 @@ export type MbxRunner = (args: readonly string[], opts?: MbxRunOptions) => Promi
  * `receiptId` names the AgentMBX request behind an unproven release (T15648).
  * `unverifiedHolder` is who a release read named while AgentMBX could not verify
  * that process (`unknown`) or saw it `idle`: never proof of a holder, and never a
- * lease to release (T16186).
+ * lease to release (T16186). `held` is a verified holder without proof of its claim.
+ * `refusal` is set when AgentMBX answered no and changed nothing (T16738), never
+ * when it was busy or the outcome is unknown.
  */
 export type MbxOutcome<T> =
   | { ok: true; value: T }
@@ -80,8 +82,44 @@ export type MbxOutcome<T> =
       ok: false;
       warning: string;
       receiptId?: string;
-      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' };
+      unverifiedHolder?: Required<MbxSession> & { state: 'unknown' | 'idle' | 'held' };
+      refusal?: MbxRefusal;
     };
+
+/**
+ * Why AgentMBX will not release a mailbox: it belongs to `other-project`; the original claim is
+ * `unproven`; the lead seat moved since the claim (`seat-moved`); it could not check the calling
+ * process just then (`caller-unchecked`), so one more try may pass; or it `refused` the request for
+ * another reason. Only a new read of the holder tells whether the same claim still holds it.
+ */
+export type MbxRefusal =
+  | 'other-project'
+  | 'unproven'
+  | 'seat-moved'
+  | 'caller-unchecked'
+  | 'refused';
+
+/** The refusal behind a release that changed nothing, or none when its holder never answered. */
+function releaseRefusal(code: unknown, message: string): { refusal?: MbxRefusal } {
+  if (message.includes('identity request expired')) return {};
+  if (code === 'LEAD_EPOCH_STALE') return { refusal: 'seat-moved' };
+  const unchecked =
+    /requester process evidence is unavailable|cannot verify requester process identity/;
+  return { refusal: unchecked.test(message) ? 'caller-unchecked' : 'refused' };
+}
+
+/** True when a CLI release ended in a refusal, not in a busy store, a wait or an unknown outcome. */
+function cliRefusedRelease(r: MbxRunResult, receipt: Record<string, unknown> | null): boolean {
+  if (receipt?.['status'] === 'failed') return true;
+  // A request is announced once it is recorded: an error before that sent nothing.
+  return (
+    r.exitCode !== null &&
+    r.exitCode !== 5 &&
+    r.exitCode !== 75 &&
+    /^agentmbx: /m.test(r.stderr) &&
+    !/^Identity request \S+ submitted/m.test(r.stderr)
+  );
+}
 
 /** Message kinds `agentmbx send --kind` accepts. */
 export type MbxKind = 'message' | 'request' | 'reply' | 'status' | 'decision' | 'alert' | 'task';
@@ -628,6 +666,22 @@ function provesRelease(
   );
 }
 
+/** True when a receipt says outright that this session's release of the mailbox did not happen. */
+function refusesRelease(
+  receipt: Record<string, unknown> | null,
+  session: Required<MbxSession>,
+  expectedName: string | undefined,
+): boolean {
+  const target = asRecord(receipt?.['target']);
+  return (
+    receipt?.['action'] === 'release' &&
+    target?.['cli'] === session.cli &&
+    target['session_id'] === session.session &&
+    target['agent'] === expectedName &&
+    (receipt['status'] === 'failed' || asRecord(receipt['result'])?.['released'] === false)
+  );
+}
+
 function createDuplicateSenderGuard(): () => Promise<MbxOutcome<never> | null> {
   let resolution: Promise<MbxOutcome<never> | null> | undefined;
   return () => {
@@ -701,8 +755,15 @@ export function createAgentMbxClient(
       failure.code === 'IDENTITY_PENDING' &&
       failure.outcome === 'unknown' &&
       (!hint || hint === id);
+    const refusal =
+      call.verb === 'identity.release' &&
+      failure.outcome === 'none' &&
+      !failure.code.startsWith('E_') // the transport's own codes: busy, or past its deadline
+        ? releaseRefusal(failure.code, failure.message)
+        : {};
     return {
       ok: false,
+      ...refusal,
       ...(pending && id && RECEIPT_ID.test(id) && { receiptId: id }),
       warning: `agentmbx ${call.verb} failed (exit ${exit}): ${failure.message}${failure.fix ? ` (${failure.fix})` : ''}`,
     };
@@ -773,21 +834,28 @@ export function createAgentMbxClient(
         return {
           ok: false,
           warning: `AgentMBX ${minimum}+ required for a fenced identity operation`,
+          ...(version.exitCode === 0 && { refusal: 'unproven' as const }),
         };
       }
     }
     const r = await runnerOf(runner)(args);
     if (r.missing) return { ok: false, warning: 'agentmbx is not installed (not on PATH)' };
     if (r.exitCode !== 0) {
-      const stale = fenced && asRecord(parseJson(r.stdout))?.['error_code'] === 'LEAD_EPOCH_STALE';
-      const detail = stale
-        ? 'LEAD_EPOCH_STALE'
-        : ((r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '');
+      const answer = asRecord(parseJson(r.stdout));
+      const code = fenced ? answer?.['error_code'] : undefined;
+      const detail =
+        typeof code === 'string'
+          ? code
+          : ((r.stderr.trim() || r.stdout.trim()).split('\n')[0] ?? '');
       return {
         ok: false,
         warning: `agentmbx ${args[0]} failed (exit ${r.exitCode ?? 'killed'})${detail ? `: ${detail}` : ''}`,
         // A pending release answers with exit 75 and the id to look it up by.
-        ...(args[1] === 'release' && receiptIdOf(r.stdout)),
+        ...(args[1] === 'release' && {
+          ...receiptIdOf(r.stdout),
+          ...(cliRefusedRelease(r, answer) &&
+            releaseRefusal(code, `${str(answer, 'error')} ${r.stderr}`)),
+        }),
       };
     }
     return { ok: true, value: r.stdout };
@@ -1078,6 +1146,10 @@ export function createAgentMbxClient(
           ok: false,
           warning:
             'AgentMBX did not confirm mailbox release for this provider session. Check the holder before retrying.',
+          ...((requestId === undefined || receipt?.['id'] === requestId) &&
+            (expectedGeneration === undefined ||
+              receipt?.['expected_generation'] === expectedGeneration) &&
+            refusesRelease(receipt, session, name) && { refusal: 'refused' as const }),
           ...(requestId ? { receiptId: requestId } : receiptIdOf(r.value)),
         };
       }
@@ -1147,16 +1219,7 @@ export function createAgentMbxClient(
         )
       )
         return { ok: true, value: 'proven' };
-      const refused =
-        receipt['status'] === 'failed' || asRecord(receipt['result'])?.['released'] === false;
-      if (
-        receipt['action'] === 'release' &&
-        target?.['cli'] === session.cli &&
-        target['session_id'] === session.session &&
-        target['agent'] === expectedName &&
-        refused
-      )
-        return { ok: true, value: 'refused' };
+      if (refusesRelease(receipt, session, expectedName)) return { ok: true, value: 'refused' };
       return { ok: false, warning: `AgentMBX receipt ${receiptId} proves neither outcome` };
     },
     async mailboxSnapshot(session) {
@@ -1240,6 +1303,7 @@ export function createAgentMbxClient(
       const invalid = {
         ok: false,
         warning: 'AgentMBX returned incomplete mailbox holder evidence.',
+        refusal: 'unproven',
       } as const;
       if (!Array.isArray(rows) || rows.some((row) => !str(asRecord(row), 'name'))) return invalid;
       if (host !== undefined && str(inventory, 'host') !== host)
@@ -1247,6 +1311,13 @@ export function createAgentMbxClient(
           ok: false,
           warning: `${name} is not on this machine (${str(inventory, 'host') || 'host unknown'})`,
         };
+      const isProject = (folder: unknown): boolean => {
+        try {
+          return folder === project || folder === realpathSync(project);
+        } catch {
+          return false;
+        }
+      };
       const matches = rows.map(asRecord).filter((row) => str(row, 'name') === mailbox);
       if (!matches.length) {
         // A project filter can omit a registered identity. Never release a global match.
@@ -1257,14 +1328,28 @@ export function createAgentMbxClient(
           });
           if (!all.ok) return all;
           const identities = asRecord(parseJson(all.value))?.['identities'];
-          if (
-            !Array.isArray(identities) ||
-            identities.some((item) => {
-              const agent = str(asRecord(item), 'name');
-              return !agent || agent === mailbox;
-            })
-          )
+          if (!Array.isArray(identities) || identities.some((item) => !str(asRecord(item), 'name')))
             return invalid;
+          const [found, ...more] = identities
+            .map(asRecord)
+            .filter((item) => str(item, 'name') === mailbox);
+          // An ephemeral mailbox leaves the project list once nobody holds it.
+          const free = found?.['state'] === 'available' && found['claimable'] === true;
+          if (found && (more.length > 0 || !free)) {
+            const folders = found['projects'];
+            const elsewhere =
+              more.length === 0 &&
+              Array.isArray(folders) &&
+              folders.length > 0 &&
+              folders.every((folder) => typeof folder === 'string' && !isProject(folder));
+            return elsewhere
+              ? {
+                  ok: false,
+                  warning: `it belongs to another project (${folders.join(', ')})`,
+                  refusal: 'other-project',
+                }
+              : invalid;
+          }
         }
         return { ok: true, value: null };
       }
@@ -1277,15 +1362,6 @@ export function createAgentMbxClient(
       const cli = str(holder, 'cli');
       const session = str(holder, 'session_id');
       if (!cli || !session || cli !== cli.trim() || session !== session.trim()) return invalid;
-      const inProject = (): boolean => {
-        try {
-          return (
-            inventory?.['project'] === project || inventory?.['project'] === realpathSync(project)
-          );
-        } catch {
-          return false;
-        }
-      };
       if (row['state'] !== 'held') {
         // A sandbox hides the holder's process (`unknown`), or its shared process was quiet (`idle`).
         const { state, claimable } = row;
@@ -1294,7 +1370,7 @@ export function createAgentMbxClient(
             (state === 'idle' && claimable === true)) &&
           rows.length === 1 &&
           inventory?.['release_proof'] === null &&
-          inProject()
+          isProject(inventory?.['project'])
           ? { ...invalid, unverifiedHolder: { cli, session, state } }
           : invalid;
       }
@@ -1310,8 +1386,14 @@ export function createAgentMbxClient(
             ok: false,
             warning:
               'AgentMBX could not prove the original mailbox generation and seat epoch. Keep the holder.',
+            refusal: 'unproven',
+            ...(rows.length === 1 &&
+              inventory?.['release_proof'] === null &&
+              isProject(inventory?.['project']) && {
+                unverifiedHolder: { cli, session, state: 'held' as const },
+              }),
           };
-        if (!inProject()) return invalid;
+        if (!isProject(inventory?.['project'])) return invalid;
         return { ok: true, value: { cli, session, releaseProof: proof } };
       }
       return { ok: true, value: { cli, session } };

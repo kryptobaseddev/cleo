@@ -208,13 +208,30 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
  * an unattended run with a redirected CLEO home install nothing.
  */
 async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult | null> {
-  const { isHomeRedirected, setUpBundledAgentMbx } = await import(
+  const { isHomeRedirected, maintainExistingAgentMbx, setUpBundledAgentMbx } = await import(
     '@cleocode/core/orchestrate/agentmbx-host'
   );
   const asked = args['read-only'] === true ? 'never' : consentOf(args);
   // The set-up changes the agents and the services of the real home, wherever CLEO keeps its data.
   const elsewhere = asked === 'unattended' && isHomeRedirected();
   const consent = elsewhere ? 'never' : asked;
+  const maintained = await maintainExistingAgentMbx({
+    repairNext: true,
+    confirm: async (plan) => {
+      if (consent !== 'prompt') return consent !== 'never';
+      const io = new ReadlineWizardIO(process.stdin, process.stderr);
+      try {
+        return await io.confirm(
+          `Update the existing AgentMBX in place? ${terminalSafe(plan.reason)}. Existing mail and signed policies stay.`,
+          true,
+        );
+      } finally {
+        io.close();
+      }
+    },
+    onStart: () => process.stderr.write('Updating AgentMBX in place (this can take a minute)...\n'),
+  });
+  if (maintained) return maintained;
   const setup = await setUpBundledAgentMbx({
     confirm: async (again) => {
       if (consent !== 'prompt') return consent !== 'never';
@@ -355,6 +372,8 @@ export async function runAgentMbxDoctorFix(): Promise<void> {
  */
 export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
   const setup = r?.setup;
+  if (setup?.kind === 'upgrade' && setup.state === 'done')
+    return `AgentMBX was updated in place from ${terminalSafe(setup.previousVersion ?? 'unknown')} to ${terminalSafe(setup.version ?? 'unknown')}. The upgrade did not request a new policy or mailbox. Restart affected harness sessions if they still use old tools.`;
   if (!setup?.undo) return '';
   const agents = setup.restart;
   const parts = [

@@ -32,6 +32,10 @@ export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 /** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
 export const AGENTMBX_TESTED_MIN = '0.5.67';
 
+/** Minimum managed host install for the current CLEO dependency and Nexus organization mail. */
+export const AGENTMBX_MANAGED_MIN = '0.5.132';
+export const AGENTMBX_MANAGED_RANGE = `^${AGENTMBX_MANAGED_MIN}`;
+
 /** First version above {@link AGENTMBX_TESTED_RANGE}. */
 export const AGENTMBX_TESTED_CEILING = '0.6.0';
 
@@ -289,6 +293,8 @@ export interface AgentMbxAdoptionPlan {
   reason: string;
   /** The argv lists to run, in order (empty when CLEO runs nothing). */
   steps: string[][];
+  /** Normalized, verified npm install identity carried through approval and post-upgrade re-probe. */
+  upgradeTarget?: { prefix: string; bin: string };
   /** Other real installs (`other_installs` with a version; shims excluded): CLEO never adds to these. */
   secondInstalls: string[];
 }
@@ -351,7 +357,7 @@ export function npmGlobalInstallPrefix(
 }
 
 /** The command that installs agentmbx once on a host that has none. */
-export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
+export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_MANAGED_RANGE}`;
 
 /**
  * How CLEO runs `agentmbx setup`: unattended, without an owner key and without a signed policy
@@ -383,7 +389,7 @@ function belowRangePlan(
   const base = { version, secondInstalls };
   const inNodeModules = (bin ?? '').replace(/\\/g, '/').includes(NODE_MODULES_AGENTMBX);
   const prefix = kind === 'npm' ? npmGlobalInstallPrefix(bin, npmGlobalPrefix) : null;
-  if (prefix === null) {
+  if (prefix === null || bin === null) {
     const how =
       kind === 'npm' || inNodeModules
         ? `${bin} is not the global npm install under \`npm prefix -g\` (${npmGlobalPrefix ?? 'unknown'}); it looks like a pnpm, yarn, bun or project-local install: upgrade it with the package manager that installed it`
@@ -397,16 +403,17 @@ function belowRangePlan(
     return {
       ...base,
       action: 'upgrade-manually',
-      reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
+      reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; ${how}`,
       steps: [],
     };
   }
   return {
     ...base,
     action: 'upgrade',
-    reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
+    upgradeTarget: { prefix: samePrefixForm(prefix), bin: samePrefixForm(bin) },
+    reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; upgrading the npm install under ${prefix} in place`,
     steps: [
-      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
       ...SETUP_STEPS.map((s) => [...s]),
     ],
   };
@@ -465,11 +472,11 @@ export function planAgentMbxAdoption(
       steps: [],
     };
   }
-  if (mbxVersionAtLeast(host.version, AGENTMBX_TESTED_MIN)) {
+  if (mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN)) {
     return {
       ...base,
       action: 'adopt',
-      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in range ${AGENTMBX_TESTED_RANGE}; adopted`,
+      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in managed range ${AGENTMBX_MANAGED_RANGE}; adopted`,
       steps: SETUP_STEPS.map((s) => [...s]),
     };
   }
@@ -659,7 +666,7 @@ export interface AgentMbxAdoptionResult {
   versionAfter: string | null;
   /** The `agentmbx doctor --json` document after setup, as reported. */
   doctor: AgentMbxDoctorReport | null;
-  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer), or the install is above the tested range and left alone. */
+  /** True when every planned step succeeded and doctor confirms the matching daemon, or an above-range install was left alone. */
   ok: boolean;
 }
 
@@ -678,6 +685,7 @@ export async function adoptHostAgentMbx(
     runner?: MbxRunner;
     stepRunner?: HostStepRunner;
     locate?: () => AgentMbxInstallLocation;
+    expectedPlan?: AgentMbxAdoptionPlan;
   } = {},
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
@@ -694,18 +702,38 @@ export async function adoptHostAgentMbx(
     doctor: null,
     ok: plan.steps.length > 0 || plan.action === 'above-range',
   };
+  if (opts.expectedPlan && JSON.stringify(plan) !== JSON.stringify(opts.expectedPlan)) {
+    result.ok = false;
+    return result;
+  }
   if (result.dryRun || plan.steps.length === 0) return result;
   for (const argv of plan.steps) {
     const isDoctor = argv[0] === 'agentmbx' && argv[1] === 'doctor';
     if (isDoctor) {
       const doc = await readAgentMbxDoctor(runner);
+      const daemon = doc.ok ? doc.report.checks.filter((check) => check.id === 'daemon') : [];
+      // A valid doctor document may report that the old daemon still listens. An upgraded
+      // CLI alone is not a working adoption. Never run a doctor fix command automatically.
+      const confirmed =
+        doc.ok &&
+        doc.report.version === result.versionAfter &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok';
       result.ran.push({
         command: argv.join(' '),
-        exitCode: doc.ok ? 0 : 1,
-        stderr: doc.ok ? '' : doc.warning,
+        exitCode: confirmed ? 0 : 1,
+        stderr: !doc.ok
+          ? doc.warning
+          : confirmed
+            ? ''
+            : doc.report.version !== result.versionAfter
+              ? 'AgentMBX doctor version differs from the selected install'
+              : daemon.length !== 1
+                ? 'AgentMBX doctor did not verify one matching daemon'
+                : (daemon[0]?.label ?? 'AgentMBX doctor did not verify the matching daemon'),
       });
       result.doctor = doc.ok ? doc.report : null;
-      if (!doc.ok) result.ok = false;
+      if (!confirmed) result.ok = false;
       continue;
     }
     const r =
@@ -724,16 +752,117 @@ export async function adoptHostAgentMbx(
     if (argv[0] === 'npm') {
       const after = await probeAgentMbxHost(runner, opts.locate);
       result.versionAfter = after.state === 'found' ? after.host.version : null;
-      if (
-        result.versionAfter === null ||
-        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_TESTED_MIN)
-      ) {
+      const target = plan.upgradeTarget;
+      const host = after.state === 'found' ? after.host : null;
+      // npm can exit 0 while a changed PATH/launcher resolves another install.
+      // Check the exact approved real entry and global prefix before setup,
+      // not merely the version of whichever executable now answers.
+      const failure =
+        !host ||
+        !target ||
+        host.installKind !== 'npm' ||
+        host.bin === null ||
+        npmGlobalInstallPrefix(host.bin, target.prefix) === null ||
+        samePrefixForm(host.bin) !== target.bin
+          ? 'AgentMBX post-upgrade install identity differs from the verified npm target; setup was not run'
+          : !mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN) ||
+              mbxVersionAtLeast(host.version, AGENTMBX_TESTED_CEILING)
+            ? 'AgentMBX post-upgrade version is outside the managed range; setup was not run'
+            : null;
+      if (failure !== null) {
+        result.ran.push({ command: 'agentmbx version --json', exitCode: 1, stderr: failure });
         result.ok = false;
         return result;
       }
     }
   }
   return result;
+}
+
+/**
+ * Maintain the one existing AgentMBX install during CLEO login or upgrade.
+ * Only a positively recognized, below-floor global npm install may be updated.
+ * A changed plan is refused; the old identity/store and signed policies remain
+ * in place. No new installation, service takeover or fresh-install undo.
+ *
+ * A launcher whose Node or package was deleted is no install to update, unless it still runs and
+ * npm can update it: `cleo login nexus` repairs it with {@link setUpBundledAgentMbx} (T16755).
+ */
+export async function maintainExistingAgentMbx(opts: {
+  confirm: (plan: AgentMbxAdoptionPlan) => Promise<boolean>;
+  onStart?: () => void;
+  runner?: MbxRunner;
+  stepRunner?: HostStepRunner;
+  locate?: () => AgentMbxInstallLocation;
+  env?: NodeJS.ProcessEnv;
+  homeRedirected?: () => boolean;
+  /** The caller runs {@link setUpBundledAgentMbx} next: leave a dead launcher to it, with `null`. */
+  repairNext?: boolean;
+  /** Finds a launcher that points at deleted files (tests). */
+  deadLauncher?: () => AgentMbxDeadLauncher | null;
+}): Promise<NexusAgentMbxSetupResult | null> {
+  const env = opts.env ?? process.env;
+  if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
+  if ((opts.homeRedirected ?? isHomeRedirected)()) return null;
+  let previousVersion: string | null = null;
+  const result = (
+    state: 'done' | 'declined' | 'failed',
+    version: string | null,
+    reason: string | null,
+  ): NexusAgentMbxSetupResult => ({
+    // Existing install: never expose the fresh-install undo command.
+    kind: 'upgrade',
+    previousVersion,
+    state,
+    installed: state === 'done',
+    version,
+    reason,
+    restart: [],
+    ...(state !== 'done' && { fix: 'cleo upgrade agentmbx' }),
+  });
+  /** An install that cannot be updated here; a dead launcher is the cause, not its version. */
+  const notUpdated = (version: string | null, reason: string): NexusAgentMbxSetupResult | null => {
+    const dead = (opts.deadLauncher ?? findDeadAgentMbxLauncher)();
+    if (dead === null) return result('failed', version, reason);
+    if (opts.repairNext) return null;
+    const why = `the agentmbx command at ${dead.path} needs ${dead.gone}, which no longer exists`;
+    return { ...result('failed', version, why), fix: SETUP_AGAIN };
+  };
+  try {
+    const { runner } = opts;
+    const preview = await adoptHostAgentMbx({ ...opts, dryRun: true });
+    const plan = preview.plan;
+    previousVersion = plan.version;
+    if (plan.action === 'absent' || plan.action === 'above-range') return null;
+    if (plan.action === 'adopt') {
+      const doctor = await readAgentMbxDoctor(runner);
+      const daemon = doctor.ok ? doctor.report.checks.filter((check) => check.id === 'daemon') : [];
+      return doctor.ok &&
+        doctor.report.version === plan.version &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok'
+        ? null
+        : notUpdated(
+            plan.version,
+            'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
+          );
+    }
+    if (plan.action !== 'upgrade') return notUpdated(plan.version, plan.reason);
+    if (!(await opts.confirm(plan)))
+      return result('declined', plan.version, 'Existing AgentMBX update was not approved');
+    opts.onStart?.();
+    const adopted = await adoptHostAgentMbx({ ...opts, expectedPlan: plan });
+    if (!adopted.ok)
+      return result(
+        'failed',
+        adopted.versionAfter,
+        adopted.ran.at(-1)?.stderr ||
+          'AgentMBX upgrade plan changed or daemon verification failed; no automatic retry',
+      );
+    return result('done', adopted.versionAfter, null);
+  } catch (err) {
+    return result('failed', previousVersion, err instanceof Error ? err.message : String(err));
+  }
 }
 
 // ---------------------------------------------------------------------------

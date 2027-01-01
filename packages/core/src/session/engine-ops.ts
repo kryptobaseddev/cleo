@@ -99,8 +99,10 @@ import {
   checkSessionSelection,
   commitSessionEnd,
   earlierProgramSessions,
+  elsewhereAdvice,
   findNewestEndedSession,
   findSessionStartConflicts,
+  getSession,
   hasActiveSession,
   hasEndInputs,
   isStillSilent,
@@ -615,7 +617,7 @@ async function sessionStartConflictError(
           ? `Run 'cleo session resume ${conflictId}' to continue in it, or replace it: ` +
             `run '${mine === 'end' ? end : `cleo session resume ${conflictId} && ${end}`}', then 'cleo session start --agent ${shellQuote(agentHandle)}'. ` +
             'If another agent runs under that name, start with a different --agent name.'
-          : `It belongs to another conversation, which may still be running. To work separately, ${await startOwnSession()}`,
+          : `${(blocking[0] && (await elsewhereAdvice(blocking[0], projectRoot))) || 'It belongs to another conversation, which may still be running. '}To work separately, ${await startOwnSession()}`,
         details: { activeSessionId: conflictId, ...counts },
       },
     );
@@ -679,9 +681,22 @@ async function freeEarlierName(projectRoot: string, agent: string): Promise<Sile
     }
     if (silent.size > 0) {
       const newest = [...silent].sort(([, a], [, b]) => b - a);
-      said.push(
-        `Left as they are, silent since before this computer or this program started: ${firstFew(newest.map(([id]) => `'cleo session resume ${id}'`))}. Their tasks stay with them.`,
-      );
+      const here: string[] = [];
+      const elsewhere: string[] = [];
+      for (const [id] of newest) {
+        const session = await getSession(id, projectRoot);
+        const advice = session ? await elsewhereAdvice(session, projectRoot) : '';
+        if (advice) elsewhere.push(advice.trim());
+        else here.push(`'cleo session resume ${id}'`);
+      }
+      if (here.length > 0)
+        said.push(
+          `Left as they are, silent since before this computer or this program started: ${firstFew(here)}. Their tasks stay with them.`,
+        );
+      if (elsewhere.length > 0)
+        said.push(
+          `Left as they are, with their tasks: ${elsewhere.slice(0, EARLIER_SHOWN).join(' ')}${elsewhere.length > EARLIER_SHOWN ? ` And ${elsewhere.length - EARLIER_SHOWN} more.` : ''}`,
+        );
     }
     if (said.length > 0)
       pushWarning({
@@ -1042,8 +1057,17 @@ export async function sessionStart(
     }
     const instructionDelivery = await deliveryPromise;
     // T14549: git-tracked .cleo runtime files corrupt the store on checkout/pull.
-    const { trackedCleoRuntimeWarning } = await import('../doctor/cleo-runtime-tracking.js');
-    const storeSafetyWarning = trackedCleoRuntimeWarning(projectRoot);
+    // T16780: neither does a store that no rule keeps out of git stay that way.
+    const { coverUnprotectedStore, trackedCleoRuntimeWarning } = await import(
+      '../doctor/cleo-runtime-tracking.js'
+    );
+    const storeSafetyWarnings = [
+      trackedCleoRuntimeWarning(projectRoot),
+      await coverUnprotectedStore(projectRoot).catch(
+        (error) =>
+          `No rule keeps the CLEO store out of git, and .cleo/.gitignore could not be written: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    ].filter((warning) => warning !== null);
 
     // The latest debrief is available on request. Only the linked successor consumes it.
     let previousHandoff: HandoffData | null = null;
@@ -1118,7 +1142,7 @@ export async function sessionStart(
       ...(previousDebrief && { previousDebrief }),
       ...(previousHandoff && { previousHandoff }),
       instructionDelivery,
-      ...(storeSafetyWarning ? { storeSafetyWarnings: [storeSafetyWarning] } : {}),
+      ...(storeSafetyWarnings.length > 0 ? { storeSafetyWarnings } : {}),
       boundTo,
       ...(boundTo.length === 0 ? { exportCommand: `export CLEO_SESSION_ID=${sessionId}` } : {}),
       // T15876: the conversation stayed with its holder; only this name reaches the new session.
@@ -1192,6 +1216,7 @@ export async function sessionEnd(
   params?: SessionEndOptions,
 ): Promise<EngineResult<SessionEndResult>> {
   let target: Session;
+  let elsewhere = false;
   try {
     const accessor = await getTaskAccessor(projectRoot);
 
@@ -1211,7 +1236,7 @@ export async function sessionEnd(
           { fix: "Use 'cleo session list --all' to see available sessions." },
         );
       }
-      await checkSessionSelection(activeSession, projectRoot, 'end');
+      elsewhere = await checkSessionSelection(activeSession, projectRoot, 'end', true);
     } else {
       // T12500 — the caller's BOUND session only. The newest active row is
       // another agent's session whenever this terminal never bound one.
@@ -1272,7 +1297,7 @@ export async function sessionEnd(
       engineError('E_NOT_INITIALIZED', 'Task database not initialized', { fix: 'cleo doctor' })
     );
   }
-  return endResolvedSession(projectRoot, target, notes, params);
+  return endResolvedSession(projectRoot, target, notes, params, elsewhere);
 }
 
 /** Mailboxes ended sessions left held (T16186): `tasks_schema_meta` key of an {@link OpenMailbox} list. */
@@ -1303,6 +1328,10 @@ function endFailureCause(err: unknown): string {
  * content already saved: until the commit the session is honestly active, and
  * rerunning `cleo session end` skips what is already proven done.
  *
+ * A session recorded in another place (T16749, `elsewhere`) may still work, so
+ * nothing of it is touched before the commit judges it again: its mailbox and
+ * the seat stay as they are, and nothing is saved that its own end would read.
+ *
  * @returns `ended: true` only after the committed state was read back; any
  *   failed step is an error whose details name it.
  */
@@ -1311,6 +1340,7 @@ async function endResolvedSession(
   session: Session,
   notes: string | undefined,
   params: SessionEndOptions | undefined,
+  elsewhere: boolean,
 ): Promise<EngineResult<SessionEndResult>> {
   const sessionId = session.id;
   const savedKey = savedSessionEndKey(sessionId);
@@ -1354,6 +1384,7 @@ async function endResolvedSession(
       }
     }
     const save = async (next: SavedSessionEnd): Promise<void> => {
+      if (elsewhere) return;
       await accessor.setMetaValue(savedKey, next);
     };
     const mailboxes = interrupted?.mailboxes;
@@ -1364,7 +1395,7 @@ async function endResolvedSession(
       ...(seatEpoch !== null && { seatEpoch }),
     });
     await save({ inputs, savedAt, ...releases() });
-    saved = true;
+    saved = !elsewhere;
     step = 'prepare';
     debrief = await computeDebrief(projectRoot, {
       sessionId,
@@ -1392,12 +1423,18 @@ async function endResolvedSession(
       warnings.push(`Jobs to re-arm could not be listed: ${endFailureCause(err)}`);
     }
 
-    const { contestedAgentName, readSessionSeat, releaseSessionMailbox, releaseSessionSeat } =
-      await import('../sessions/session-end-release.js');
+    const {
+      contestedAgentName,
+      leaveSessionMailbox,
+      readSessionSeat,
+      releaseSessionMailbox,
+      releaseSessionSeat,
+    } = await import('../sessions/session-end-release.js');
     // The seat goes by the agent name alone, which a helper may have inherited (T16349).
-    const seatAgent = (await contestedAgentName(projectRoot, session))
-      ? null
-      : (session.agentHandle ?? session.agentIdentifier);
+    const seatAgent =
+      elsewhere || (await contestedAgentName(projectRoot, session))
+        ? null
+        : (session.agentHandle ?? session.agentIdentifier);
     step = 'seat.release';
     seatEpoch ??= await readSessionSeat(projectRoot, seatAgent);
 
@@ -1406,7 +1443,10 @@ async function endResolvedSession(
     const complete: SavedSessionEnd = { ...content, ...releases() };
     await save(complete);
     step = 'save.verify';
-    if (readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)) {
+    if (
+      !elsewhere &&
+      readSessionEnd(sessionId, savedKey, projectRoot).savedJson !== JSON.stringify(complete)
+    ) {
       // @sync-invariant none:local-only the saved copy is a machine-local meta row
       throw new CleoError(ExitCode.GENERAL_ERROR, 'the saved handoff did not read back the same', {
         fix: `cleo session end --session ${sessionId}`,
@@ -1414,18 +1454,21 @@ async function endResolvedSession(
     }
 
     step = 'mail.release';
-    mailbox = await releaseSessionMailbox(projectRoot, session, {
-      pending: mailboxes,
-      save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
-      saveOpen: (open) =>
-        accessor.transaction(async (tx) => {
-          const earlier = (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
-          await tx.setMetaValue(OPEN_MAILBOXES_KEY, [
-            ...earlier.filter((entry) => entry.sessionId !== sessionId),
-            ...open,
-          ]);
-        }),
-    });
+    mailbox = elsewhere
+      ? await leaveSessionMailbox(projectRoot, session, mailboxes)
+      : await releaseSessionMailbox(projectRoot, session, {
+          pending: mailboxes,
+          save: (claims) => save({ ...content, ...releases(), mailboxes: claims }),
+          saveOpen: (open) =>
+            accessor.transaction(async (tx) => {
+              const earlier =
+                (await accessor.getMetaValue<OpenMailbox[]>(OPEN_MAILBOXES_KEY)) ?? [];
+              await tx.setMetaValue(OPEN_MAILBOXES_KEY, [
+                ...earlier.filter((entry) => entry.sessionId !== sessionId),
+                ...open,
+              ]);
+            }),
+        });
     if (mailbox.state === 'unresolved') {
       const lookup = mailbox.receiptId
         ? 'it looks the receipt up again by itself'
@@ -1440,7 +1483,9 @@ async function endResolvedSession(
       );
     }
     step = 'seat.release';
-    seatReleased = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
+    const seat = await releaseSessionSeat(projectRoot, seatAgent, seatEpoch);
+    seatReleased = seat.released;
+    if (seat.left) warnings.push(`Left untouched: ${seat.left}.`);
 
     step = 'commit';
     committed = await accessor.transaction(() =>
@@ -1449,6 +1494,7 @@ async function endResolvedSession(
         {
           endedAt,
           savedKey,
+          elsewhere,
           serialize: (claimedTaskIds) => {
             if (claimedTaskIds.length > 0) debrief.handoff.claimedTaskIdsAtEnd = claimedTaskIds;
             return {
@@ -1503,9 +1549,12 @@ async function endResolvedSession(
     );
   }
 
+  // T16738: say what this end did not touch.
+  for (const what of mailbox.left ?? [])
+    warnings.push(`Left untouched: ${what.replace(/\.$/, '')}.`);
   if (mailbox.state === 'open')
     warnings.push(
-      `The session ended, but this conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When your last mail is done, release it here with mbx_identity {"action":"release"}.`,
+      `The session ended, but its conversation still holds mailbox ${mailbox.name}: ${mailbox.reason}. When the last mail is done, release it in the conversation named here with mbx_identity {"action":"release"}.`,
     );
   if (committed.captureFailure)
     warnings.push(
