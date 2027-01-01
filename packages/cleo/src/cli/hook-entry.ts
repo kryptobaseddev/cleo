@@ -1446,7 +1446,13 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
       if (observed) return 0;
     }
     const lookup = await entry.caampAskToolLookup();
-    const answer = await entry.askEnforceHook(provider, stdin, io.env, lookup);
+    const answer = await entry.askEnforceHook(
+      provider,
+      stdin,
+      io.env,
+      lookup,
+      io.env.CLAUDE_PROJECT_DIR || io.cwd,
+    );
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;

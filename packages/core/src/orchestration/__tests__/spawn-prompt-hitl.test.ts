@@ -38,6 +38,7 @@ describe('spawn prompt HITL line (T12482)', () => {
   it('tells the subagent never to ask and to return blocked with options', () => {
     const line = hitlLine({ askProviderId: 'claude-code' });
     expect(line).toContain('never ask the human');
+    expect(line).toContain('if available');
     expect(line).toContain('`Implementation blocked. manifest:<entryId>` + blocker:');
     expect(line).toContain('{question, options[{label,description}], recommended}');
     // T13421: the options must be populated, not bare labels.

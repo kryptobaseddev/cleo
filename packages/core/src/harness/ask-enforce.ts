@@ -174,10 +174,24 @@ export function classifyOwnerAsk(input: AskEnforceInput): AskEnforceVerdict {
  * @param askToolName - The provider's ask tool, or `null` to park it with `cleo ask` (T14302).
  * @returns One paragraph telling the agent how to re-ask.
  */
-export function askEnforceReason(verdict: AskEnforceVerdict, askToolName: string | null): string {
+export function askEnforceReason(
+  verdict: AskEnforceVerdict,
+  askToolName: string | null,
+  lane: 'detached' | 'interactive' | 'child' | 'unknown' = 'interactive',
+): string {
   const quoted = verdict.excerpt ? ` ("${verdict.excerpt}")` : '';
-  const how = askToolName
-    ? `Park it with \`cleo ask <taskId> --request '<question JSON>'\` first. Wait for the decision ID, then re-ask it with the \`${askToolName}\` tool`
-    : "Park it with `cleo ask <taskId> --request '{question, options[{label, description}], recommended}'` and continue with `cleo next`";
+  const park =
+    "Park it with `cleo ask <taskId> --request '{question, options[{label, description}], recommended}'` and continue independent ready work with `cleo next`";
+  const native = askToolName
+    ? `If the native \`${askToolName}\` tool is actually available in this interactive session, park it with \`cleo ask <taskId> --request '<question JSON>'\` first, wait for the decision ID, then show the same question with that tool. Otherwise, ${park}`
+    : park;
+  const how =
+    lane === 'child'
+      ? 'Never ask the human; return the question and options to your orchestrator'
+      : lane === 'detached'
+        ? "For a task in your admitted epic, reuse its existing decision ID; only if not yet parked, use `cleo ask request <taskId> --request '<question JSON>'`, then `cleo ask relay <decisionId>`; send the exact request once only to the encrypted owner mailbox and continue independent ready work. Apply only the exact signed receipt via `cleo ask answer <decisionId> --via mbx-owner --source <message id> --option <label>`. If a signer or proof is unavailable, leave it parked without repeated asks. Never claim native resolution from a ledger answer"
+        : lane === 'unknown'
+          ? `The current owner-question channel is unverified; do not relay an owner answer using an unverified route. ${native}`
+          : native;
   return `CLEO ask-enforce: your reply ends with an owner question or decision in prose${quoted}. ${how}: 2-4 options, recommended first, each with a label and a description of what happens and its trade-offs. Keep the rest of your reply. If the question was rhetorical, restate it without asking.`;
 }

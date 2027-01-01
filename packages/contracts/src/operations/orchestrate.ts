@@ -1350,6 +1350,20 @@ export const LEAD_COMMAND_ALLOWLIST: Readonly<
         '--profile': 'value',
       },
     },
+    {
+      verb: ['ask', 'request'],
+      positionals: 1,
+      flags: { '--request': 'value' },
+      requireFlags: ['--request'],
+    },
+    { verb: ['ask', 'relay'], positionals: 1 },
+    {
+      verb: ['ask', 'answer'],
+      positionals: 1,
+      flags: { '--via': 'value', '--source': 'value', '--option': 'value' },
+      flagValues: { '--via': ['mbx-owner'] },
+      requireFlags: ['--via', '--source', '--option'],
+    },
     { verb: ['merge', 'train'], flags: { '--dry-run': 'boolean', '--execute': 'boolean' } },
   ],
   gh: [

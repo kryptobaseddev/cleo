@@ -22,11 +22,12 @@
  * @task T14302
  */
 
-import { hash } from 'node:crypto';
+import { hash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
@@ -35,6 +36,11 @@ import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
 import { subtreeWithClause } from './hierarchy.js';
+import {
+  ownerQuestionRequestHash,
+  type OwnerQuestionRequest as ReceiptRequest,
+  verifyOwnerQuestionAnswer,
+} from './owner-question-receipt.js';
 
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
@@ -84,7 +90,7 @@ export interface OwnerAnswerInput {
   readonly note?: string;
   /** Relay channel; omitted when the answering session is owner-marked. */
   readonly via?: OwnerAnswerVia;
-  /** Signed mbx message id; required with `via: 'mbx-owner'`. */
+  /** Exact direct OWNER-signed question receipt message id; required with `via: 'mbx-owner'`. */
   readonly source?: string;
 }
 
@@ -136,6 +142,8 @@ export interface AnswerOwnerResult {
   readonly stillBlocked?: { taskId: string; blockedBy: string | null; afterOwnerClearance: string };
   /** The chosen option's label. */
   readonly option: string;
+  /** Ledger choice only; the native provider has not acknowledged a response. */
+  readonly relayReceipt?: { requestId: string; nativeResolution: 'not-proven' };
   /** Who the answer is attributed to and how it arrived. */
   readonly answeredBy: {
     readonly via: OwnerAnswerVia | 'owner-session';
@@ -553,7 +561,7 @@ export async function finishAskToolQuestions(
         complete = false;
         continue;
       }
-      await answerOwner(root, { decisionId, option, via: 'ask-tool' }, env);
+      await answerOwnerCore(root, { decisionId, option, via: 'ask-tool' }, env);
     }
     return complete;
   });
@@ -646,6 +654,157 @@ export async function answerOwner(
   /** Runs `agentmbx`; tests inject it. */
   mbxRunner?: MbxRunner,
 ): Promise<AnswerOwnerResult> {
+  if (input.via === undefined) return answerOwnerCore(projectRoot, input, env);
+  // The actual native hook invokes answerOwnerCore after matching the tool call;
+  // a manually asserted ask-tool relay cannot bypass a prepared signed request.
+  await getBrainAccessor(projectRoot);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  if (input.via === 'ask-tool') {
+    return accessor.transaction(async () => {
+      if ((await accessor.getMetaValue(relayKey(input.decisionId))) != null)
+        // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+        throw relayRefusal('A prepared detached question requires its signed owner receipt');
+      return answerOwnerCore(projectRoot, input, env);
+    });
+  }
+  // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+  if (!input.source?.trim()) throw relayRefusal('--via mbx-owner needs --source <message id>');
+  const { resolveBoundSession, getSession } = await import('../store/session-store.js');
+  const courier = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
+  if (!courier || courier.status !== 'active')
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal('An owner receipt needs an active bound relay session');
+  // Recover an already committed exact receipt without contacting a potentially
+  // pruned mailbox. Only the original bound courier, source and choice match.
+  const already = await accessor.transaction(async () => {
+    const prior = storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId)));
+    return prior.success && prior.data.state === 'consumed'
+      ? recoverOwnerRelay(projectRoot, input, courier.id, prior.data)
+      : null;
+  });
+  if (already) return already;
+  const runner = mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx;
+  // Do NOT hold a database write transaction over AgentMBX transport I/O.
+  const received = await readOwnerRelay(input.source.trim(), runner);
+  const observed = await accessor.transaction(async () =>
+    storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId))),
+  );
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (!observed.success) throw relayRefusal('No current unused detached owner-question request');
+  if (observed.data.state === 'consumed') {
+    const consumed = observed.data;
+    return accessor.transaction(async () =>
+      recoverOwnerRelay(projectRoot, input, courier.id, consumed),
+    );
+  }
+  const { currentDetachedLeadDigest, verifiedDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const verifiedDetached = await verifiedDetachedLeadDigest(
+    projectRoot,
+    observed.data.request.sessionId,
+  );
+  if (!verifiedDetached || verifiedDetached !== observed.data.request.detachedProofHash)
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal('Detached lead holder or process proof changed');
+  return accessor.transaction(async (tx) => {
+    const saved = storedRelay.safeParse(await accessor.getMetaValue(relayKey(input.decisionId)));
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    if (!saved.success) throw relayRefusal('No current unused detached owner-question request');
+    if (saved.data.state === 'consumed')
+      return recoverOwnerRelay(projectRoot, input, courier.id, saved.data);
+    const pending = saved.data;
+    const req = pending.request;
+    const activeCourier = await getSession(courier.id, projectRoot);
+    const origin = await getSession(req.sessionId, projectRoot);
+    const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
+    if (
+      !activeCourier ||
+      activeCourier.status !== 'active' ||
+      activeCourier.resumeCount !== courier.resumeCount ||
+      !origin ||
+      origin.status !== 'active' ||
+      (origin.resumeCount ?? 0) !== req.sessionGeneration ||
+      req.providerId !== 'claude-code' ||
+      req.detachedProofHash !== verifiedDetached ||
+      currentDetachedLeadDigest(projectRoot, req.sessionId) !== verifiedDetached ||
+      projectId !== req.projectId ||
+      req.decisionId !== input.decisionId
+    )
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('Owner-question session or project changed');
+    const brain = await getBrainAccessor(projectRoot);
+    const asked = await brain.getDecision(input.decisionId);
+    if (!asked || !matchesDetachedRequest(asked, req))
+      // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+      throw relayRefusal('The exact pending question changed');
+    await assertDetachedQuestionScope(
+      accessor,
+      projectRoot,
+      req.sessionId,
+      verifiedDetached,
+      req.taskId,
+    );
+    await assertNotNativeWaiting(accessor, req);
+    const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
+    const owner = await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey);
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    if (!owner.ok) throw relayRefusal('The current project owner cannot be verified');
+    const verifiedAt = Date.now();
+    const answer = verifyOwnerQuestionAnswer(received, req, owner.ownerPubkey, verifiedAt);
+    if (
+      !answer ||
+      answer.option !== input.option ||
+      (input.note !== undefined && (input.note || null) !== answer.note) ||
+      answer.note?.includes(ANSWERED_VIA)
+    )
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('Owner-question receipt does not match the exact option or signed note');
+    const applied = await answerOwnerCore(
+      projectRoot,
+      {
+        ...input,
+        source: input.source!.trim(),
+        option: answer.option,
+        note: answer.note ?? undefined,
+      },
+      env,
+      true,
+    );
+    if (applied.answeredBy.session !== courier.id || applied.answeredBy.via !== 'mbx-owner')
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('Owner receipt courier changed before commit');
+    // The enrolled owner root lives outside the task database. A change while
+    // recording the ledger must abort the transaction, not consume the receipt.
+    if (!(await verifyOwnerAuthorityKey(projectRoot, pending.ownerKey)).ok)
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('The current project owner cannot be verified at commit');
+    if (currentDetachedLeadDigest(projectRoot, req.sessionId) !== verifiedDetached)
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('Detached lead record changed before commit');
+    if (Date.now() >= req.expiresAt)
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('Owner-question request expired before commit');
+    const result = {
+      ...applied,
+      relayReceipt: { requestId: req.id, nativeResolution: 'not-proven' as const },
+    };
+    await tx.setMetaValue(relayKey(input.decisionId), {
+      ...pending,
+      state: 'consumed',
+      proof: { source: input.source!.trim(), courierId: courier.id, answer, verifiedAt, result },
+    });
+    return result;
+  });
+}
+
+async function answerOwnerCore(
+  projectRoot: string,
+  input: OwnerAnswerInput,
+  env: Env,
+  verifiedMbx = false,
+): Promise<AnswerOwnerResult> {
   const brain = await getBrainAccessor(projectRoot);
   const asked = await brain.getDecision(input.decisionId);
   if (asked === null || asked.contextPhase !== OWNER_QUESTION_PHASE) {
@@ -684,15 +843,7 @@ export async function answerOwner(
   const { resolveBoundSessionId, getSessionOwnerAuth } = await import('../store/session-store.js');
   const session = await resolveBoundSessionId(projectRoot, env);
   const agent = env['CLEO_AGENT_ID'] ?? null;
-  await assertMayAnswer(
-    projectRoot,
-    input,
-    asked,
-    session,
-    env,
-    getSessionOwnerAuth,
-    mbxRunner ?? (await import('../orchestrate/agentmbx.js')).runAgentMbx,
-  );
+  await assertMayAnswer(projectRoot, input, asked, session, env, getSessionOwnerAuth, verifiedMbx);
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   const task =
@@ -789,49 +940,490 @@ export async function answerOwner(
   };
 }
 
-/** Message ids are opaque tokens; anything else is never passed to `agentmbx`. */
-const MBX_ID = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/;
+/** Detached request is local durable metadata, never inferred from receipt content. */
+const storedRelayBase = z
+  .object({
+    ownerKey: z.string().regex(/^[a-f0-9]{64}$/),
+    request: z
+      .object({
+        id: z.string().uuid(),
+        projectId: z.string().min(1),
+        decisionId: z.string().min(1),
+        taskId: z.string().min(1),
+        sessionId: z.string().min(1),
+        sessionGeneration: z.number().int().nonnegative(),
+        providerId: z.string().min(1),
+        detachedProofHash: z.string().regex(/^[a-f0-9]{64}$/),
+        question: z.string().min(1),
+        recommended: z.string().min(1),
+        recordHash: z.string().regex(/^[a-f0-9]{64}$/),
+        options: z.array(z.object({ label: z.string(), description: z.string() }).strict()),
+        issuedAt: z.number().int(),
+        expiresAt: z.number().int(),
+      })
+      .strict(),
+  })
+  .strict();
+
+const storedRelayResult = z
+  .object({
+    decisionId: z.string(),
+    questionId: z.string(),
+    taskId: z.string().nullable(),
+    stillBlocked: z
+      .object({
+        taskId: z.string(),
+        blockedBy: z.string().nullable(),
+        afterOwnerClearance: z.string(),
+      })
+      .strict()
+      .optional(),
+    option: z.string(),
+    answeredBy: z.object({ via: z.literal('mbx-owner'), session: z.string() }).strict(),
+    relayReceipt: z
+      .object({ requestId: z.string().uuid(), nativeResolution: z.literal('not-proven') })
+      .strict(),
+  })
+  .strict();
+const consumedRelay = storedRelayBase.extend({
+  state: z.literal('consumed'),
+  proof: z
+    .object({
+      source: z.string().min(1).max(200),
+      courierId: z.string().min(1),
+      answer: z.unknown(),
+      verifiedAt: z.number().int(),
+      result: storedRelayResult,
+    })
+    .strict(),
+});
+const storedRelay = z.discriminatedUnion('state', [
+  storedRelayBase.extend({ state: z.literal('pending') }),
+  consumedRelay,
+]);
+
+/** Return the same lawful committed receipt, never re-apply a choice or read mail. */
+async function recoverOwnerRelay(
+  root: string,
+  input: OwnerAnswerInput,
+  courierId: string,
+  saved: z.infer<typeof consumedRelay>,
+): Promise<AnswerOwnerResult> {
+  const { proof, request } = saved;
+  const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
+  const owner = await verifyOwnerAuthorityKey(root, saved.ownerKey);
+  const answer = owner.ok
+    ? verifyOwnerQuestionAnswer(proof.answer, request, owner.ownerPubkey, proof.verifiedAt)
+    : null;
+  const brain = await getBrainAccessor(root);
+  const question = await brain.getDecision(request.decisionId);
+  const recorded = await brain.getDecision(proof.result.decisionId);
+  const chosen = request.options.find(({ label }) => label === answer?.option);
+  const provenance = recorded && chosen ? parseAnswerProvenance(recorded.rationale, chosen) : null;
+  if (
+    !answer ||
+    proof.courierId !== courierId ||
+    proof.source !== input.source?.trim() ||
+    input.option !== answer.option ||
+    (input.note !== undefined && (input.note || null) !== answer.note) ||
+    request.projectId !== readDeclaredProjectIdentity(root)?.projectId ||
+    request.decisionId !== input.decisionId ||
+    proof.result.questionId !== request.decisionId ||
+    proof.result.option !== answer.option ||
+    proof.result.relayReceipt.requestId !== request.id ||
+    proof.result.answeredBy.session !== courierId ||
+    question?.supersededBy !== proof.result.decisionId ||
+    question?.confirmationState !== 'superseded' ||
+    !recorded ||
+    recorded.contextPhase !== OWNER_ANSWER_PHASE ||
+    recorded.supersedes !== request.decisionId ||
+    recorded.confirmationState !== 'accepted' ||
+    recorded.decidedBy !== 'owner' ||
+    recorded.recorderSessionId !== courierId ||
+    recorded.contextTaskId !== request.taskId ||
+    provenance?.via !== 'mbx-owner' ||
+    provenance.source !== proof.source ||
+    provenance.note !== (answer.note?.trim() || null) ||
+    recorded.invalidAt ||
+    recorded.supersededBy ||
+    !((await ownerAnswerOption(root, request.decisionId)) === answer.option)
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal('Consumed owner receipt does not match this request or caller');
+  return proof.result;
+}
+
+function relayKey(decisionId: string): string {
+  return 'owner_question_relay:' + hash('sha256', decisionId);
+}
+
+function relayRefusal(why: string): CleoError {
+  // @sync-invariant none:local-only refusal before a detached owner answer is committed
+  return new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, why, {
+    fix: 'Keep the question parked until the exact current owner signs the structured receipt.',
+  });
+}
+
+function detachedRecordHash(asked: BrainDecisionRow): string {
+  return hash(
+    'sha256',
+    JSON.stringify([
+      asked.id,
+      asked.decision,
+      asked.rationale,
+      asked.alternativesJson,
+      asked.contextTaskId,
+      asked.recorderSessionId,
+    ]),
+  );
+}
+
+function detachedRecommendation(asked: BrainDecisionRow): string | null {
+  const prefix = 'Recommended: ';
+  const end = asked.rationale.indexOf('. ' + ASKED_BY);
+  if (!asked.rationale.startsWith(prefix) || end < prefix.length) return null;
+  const recommendation = asked.rationale.slice(prefix.length, end);
+  return parseOptions(asked).some(({ label }) => label === recommendation) ? recommendation : null;
+}
+
+function matchesDetachedRequest(asked: BrainDecisionRow, req: ReceiptRequest): boolean {
+  return (
+    asked.id === req.decisionId &&
+    asked.contextPhase === OWNER_QUESTION_PHASE &&
+    asked.confirmationState === 'proposed' &&
+    !asked.invalidAt &&
+    !asked.supersededBy &&
+    asked.recorderSessionId === req.sessionId &&
+    asked.contextTaskId === req.taskId &&
+    questionText(asked) === req.question &&
+    detachedRecommendation(asked) === req.recommended &&
+    detachedRecordHash(asked) === req.recordHash &&
+    isDeepStrictEqual(parseOptions(asked), req.options)
+  );
+}
+
+async function assertNotNativeWaiting(
+  accessor: Awaited<ReturnType<typeof import('../store/data-accessor.js').getTaskAccessor>>,
+  req: ReceiptRequest,
+): Promise<void> {
+  const key = 'owner_wait:' + hash('sha256', JSON.stringify([req.projectId, req.sessionId]));
+  // The caller already demonstrated the exact orchestrator-admitted detached
+  // lead and live holder; the absence of this ledger alone never proves that.
+  const raw = await accessor.getMetaValue(key);
+  if (raw == null) return; // Only after independent positive detached proof above.
+  const parsed = z
+    .array(
+      z
+        .object({
+          provider: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
+          id: z.string().regex(/^[a-f0-9]{64}$/),
+          native: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/)
+            .optional(),
+          phase: z.enum(['pending', 'returned', 'interrupted', 'failed']),
+          generation: z.number().int().nonnegative(),
+          unverified: z.literal(true).optional(),
+          at: z.string().datetime(),
+        })
+        .strict(),
+    )
+    .safeParse(raw);
+  if (
+    !parsed.success ||
+    parsed.data.some(
+      (row) =>
+        row.generation === req.sessionGeneration &&
+        (row.phase === 'pending' ||
+          row.unverified ||
+          !row.native ||
+          row.provider !== req.providerId),
+    )
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal(
+      'Native provider wait is pending or unverified; remote ledger choice cannot resolve it',
+    );
+}
+
+/** Strict bounded task-question schema shared by the no-hands runner and CLI. */
+export function parseDetachedOwnerQuestion(value: unknown): OwnerQuestionRequest | null {
+  const parsed = z
+    .object({
+      question: z.string().min(1).max(4000),
+      options: z
+        .array(
+          z
+            .object({
+              label: z.string().min(1).max(120),
+              description: z.string().min(1).max(2000),
+            })
+            .strict(),
+        )
+        .min(2)
+        .max(4),
+      recommended: z.string().min(1).max(120),
+    })
+    .strict()
+    .safeParse(value);
+  if (!parsed.success) return null;
+  try {
+    validateRequest(parsed.data);
+  } catch {
+    return null;
+  }
+  return parsed.data;
+}
 
 /**
- * Refuse an mbx relay whose source is not a message AgentMBX shows as owner-signed (D11232).
- *
- * Reads `agentmbx read <id>` as the calling session and looks only at the header
- * lines before the content boundary (a sender cannot forge those, T196), so a body
- * that says "authority: OWNER" proves nothing. Anything unreadable is refused.
- *
- * @param source - The mbx message id given as `--source`.
- * @param run - Runs `agentmbx`.
+ * Explicit no-hands task-question creation. The familiar generic askOwner API
+ * remains separate, while this route rechecks exact detached lead scope in
+ * the same project transaction that parks the task.
  */
-async function assertSignedOwnerMessage(source: string, run: MbxRunner): Promise<void> {
-  const refuse = (why: string): CleoError =>
-    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-    new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, `--via mbx-owner: ${why}`, {
-      fix: 'Relay only a message whose mbx header shows `authority: OWNER`, or leave the task parked for an owner-marked session.',
+export async function askDetachedOwner(
+  projectRoot: string,
+  taskId: string,
+  value: unknown,
+  env: Env = process.env,
+): Promise<AskOwnerResult> {
+  const request = parseDetachedOwnerQuestion(value);
+  if (!request)
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    throw relayRefusal('Detached task question has an invalid or oversized request shape');
+  const { resolveBoundSession, getSession } = await import('../store/session-store.js');
+  const session = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
+  if (
+    !session ||
+    session.status !== 'active' ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal(
+      'A detached task question needs its active admitted lead session, not a worker',
+    );
+  const { verifiedDetachedLeadDigest, currentDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const proof = await verifiedDetachedLeadDigest(projectRoot, session.id);
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (!proof) throw relayRefusal('Verified detached lead holder is required');
+  await getBrainAccessor(projectRoot);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  return accessor.transaction(async () => {
+    const actual = await getSession(session.id, projectRoot);
+    if (!actual || actual.status !== 'active' || actual.resumeCount !== session.resumeCount)
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('Admitted lead generation changed before parking');
+    await assertDetachedQuestionScope(accessor, projectRoot, session.id, proof, taskId);
+    const parked = await askOwner(projectRoot, taskId, request, env);
+    if (currentDetachedLeadDigest(projectRoot, session.id) !== proof)
+      // @sync-invariant none:local-only local authority or lifetime changed; the enclosing project transaction rolls back
+      throw relayRefusal('Detached lead record changed before parking committed');
+    return parked;
+  });
+}
+
+async function assertDetachedQuestionScope(
+  accessor: Awaited<ReturnType<typeof import('../store/data-accessor.js').getTaskAccessor>>,
+  root: string,
+  sessionId: string,
+  digest: string,
+  taskId: string,
+): Promise<void> {
+  const { currentDetachedLeadScope } = await import('./detached-owner-question-proof.js');
+  const scope = currentDetachedLeadScope(root, sessionId);
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (!scope || scope.digest !== digest) throw relayRefusal('Detached lead admission changed');
+  const task = await accessor.loadSingleTask(taskId);
+  if (
+    !task ||
+    (taskId !== scope.epicId &&
+      !(await accessor.getAncestorChain(taskId)).some(({ id }) => id === scope.epicId))
+  )
+    // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+    throw relayRefusal('Detached owner question is outside the admitted lead epic');
+}
+
+/** Prepare an exact detached question; no mail is sent and no prompt is resolved. */
+export async function prepareOwnerQuestionRelay(
+  projectRoot: string,
+  decisionId: string,
+  env: Env = process.env,
+): Promise<{ request: ReceiptRequest; requestHash: string; nativeResolution: 'not-proven' }> {
+  const { resolveBoundSession, getSession } = await import('../store/session-store.js');
+  const session = (await resolveBoundSession(projectRoot, env, { readOnly: true }))?.session;
+  const projectId = readDeclaredProjectIdentity(projectRoot)?.projectId;
+  if (
+    !session ||
+    session.status !== 'active' ||
+    !projectId ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal(
+      'Preparing a detached owner question requires its active admitted lead session and project, not a worker',
+    );
+  const { currentDetachedLeadDigest, verifiedDetachedLeadDigest } = await import(
+    './detached-owner-question-proof.js'
+  );
+  const detachedProofHash = await verifiedDetachedLeadDigest(projectRoot, session.id);
+  if (!detachedProofHash)
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal(
+      'Native provider wait is unknown; a verified detached lead admission and holder are required',
+    );
+  const brain = await getBrainAccessor(projectRoot);
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  const accessor = await getTaskAccessor(projectRoot);
+  return accessor.transaction(async (tx) => {
+    const actual = await getSession(session.id, projectRoot);
+    if (currentDetachedLeadDigest(projectRoot, session.id) !== detachedProofHash)
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('Detached lead record changed before preparation');
+    const asked = await brain.getDecision(decisionId);
+    const taskId = asked?.contextTaskId;
+    if (
+      !actual ||
+      actual.status !== 'active' ||
+      actual.resumeCount !== session.resumeCount ||
+      !asked ||
+      !taskId
+    )
+      // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+      throw relayRefusal('The originating session or parked task is not current');
+    const recommended = detachedRecommendation(asked);
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    if (!recommended) throw relayRefusal('Malformed recommended option');
+    const now = Date.now();
+    const req: ReceiptRequest = {
+      id: randomUUID(),
+      projectId,
+      decisionId,
+      taskId,
+      sessionId: actual.id,
+      sessionGeneration: actual.resumeCount ?? 0,
+      providerId: 'claude-code',
+      detachedProofHash,
+      question: questionText(asked),
+      recommended,
+      recordHash: detachedRecordHash(asked),
+      options: parseOptions(asked),
+      issuedAt: now,
+      expiresAt: now + 24 * 60 * 60 * 1000,
+    };
+    if (!matchesDetachedRequest(asked, req))
+      // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+      throw relayRefusal('Question is not a current detached task question');
+    await assertDetachedQuestionScope(
+      accessor,
+      projectRoot,
+      req.sessionId,
+      detachedProofHash,
+      req.taskId,
+    );
+    const task = await accessor.loadSingleTask(taskId);
+    if (!task || task.status !== 'blocked' || task.blockedBy !== ownerDecisionBlock(decisionId))
+      // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+      throw relayRefusal('Question does not have its current explicit task hold');
+    await assertNotNativeWaiting(accessor, req);
+    const { verifyOwnerAuthorityKey } = await import('../security/override-cap-setting.js');
+    const owner = await verifyOwnerAuthorityKey(projectRoot);
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    if (!owner.ok) throw relayRefusal('The current project owner cannot be verified');
+    const raw = await accessor.getMetaValue(relayKey(decisionId));
+    const existing = storedRelay.safeParse(raw);
+    if (raw != null && !existing.success)
+      // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+      throw relayRefusal('Malformed stored owner-question request');
+    if (existing.success && existing.data.state === 'consumed')
+      // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+      throw relayRefusal('This owner-question receipt was already consumed');
+    if (existing.success) {
+      const current = existing.data.request;
+      if (
+        existing.data.ownerKey !== owner.ownerPubkey ||
+        current.projectId !== projectId ||
+        current.sessionGeneration !== req.sessionGeneration ||
+        current.providerId !== req.providerId ||
+        current.detachedProofHash !== req.detachedProofHash ||
+        !matchesDetachedRequest(asked, current)
+      )
+        // @sync-invariant none:local-only local receipt is stale or scoped to a different question; no synced decision or task mutation commits
+        throw relayRefusal(
+          'Previously prepared question changed; ask a new question rather than reusing the decision',
+        );
+      if (current.expiresAt > now)
+        return {
+          request: current,
+          requestHash: ownerQuestionRequestHash(current),
+          nativeResolution: 'not-proven' as const,
+        };
+    }
+    await tx.setMetaValue(relayKey(decisionId), {
+      request: req,
+      ownerKey: owner.ownerPubkey,
+      state: 'pending',
     });
-  if (!MBX_ID.test(source))
-    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-    throw refuse(`--source ${JSON.stringify(source)} is not an mbx message id`);
+    return {
+      request: req,
+      requestHash: ownerQuestionRequestHash(req),
+      nativeResolution: 'not-proven' as const,
+    };
+  });
+}
+
+/** Reads the locally verified direct-OWNER frame, never trusting a body as header. */
+async function readOwnerRelay(source: string, run: MbxRunner): Promise<unknown> {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/.test(source))
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    throw relayRefusal('Invalid MBX message id');
   const r = await run(['read', source]);
-  if (r.missing)
-    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-    throw refuse('agentmbx is not installed, so the source message cannot be verified');
-  if (r.exitCode !== 0)
-    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-    throw refuse(
-      `message ${source} could not be read (${(r.stderr.trim() || r.stdout.trim()).split('\n')[0] || 'exit ' + r.exitCode})`,
-    );
-  const lines = r.stdout.split('\n');
-  const end = lines.findIndex((l) => l.startsWith('--- message content '));
-  const header = end < 0 ? [] : lines.slice(0, end);
-  const idLine = header.find((l) => l.startsWith('id: '));
-  // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-  if (idLine?.split(/\s+/)[1] !== source) throw refuse(`agentmbx did not return message ${source}`);
-  const trust = header.find((l) => l.startsWith('trust: '));
-  if (trust === undefined || !/\bauthority: OWNER\b/.test(trust) || /authority: none/.test(trust))
-    // @sync-invariant none:local-only an unverifiable mbx relay is refused before anything is written
-    throw refuse(
-      `message ${source} is not signed by the owner (its header shows no authority: OWNER)`,
-    );
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (r.missing) throw relayRefusal('agentmbx is not installed');
+  // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+  if (r.exitCode !== 0) throw relayRefusal('MBX message could not be read');
+  const lines = r.stdout.split(/\r?\n/);
+  const boundary = lines.findIndex((line) => line.startsWith('--- message content '));
+  const header = boundary < 0 ? [] : lines.slice(0, boundary);
+  const ids = header.filter((line) => line.startsWith('id: '));
+  const trust = header.filter((line) => line.startsWith('trust: '));
+  if (
+    !header[0]?.startsWith('# ') ||
+    !header[1]?.startsWith(`id: ${source}  ref: mbx:${source}@`) ||
+    !header[1]?.includes('  thread: ') ||
+    !header[2]?.startsWith('from: ') ||
+    ids.length !== 1 ||
+    trust.length !== 1 ||
+    header[3] !== trust[0] ||
+    !/^trust: (?:local \(same user on this host\)|verified \(paired host [a-z0-9][a-z0-9-]{0,85}\)) · authority: OWNER \(signed by the owner directly\)$/.test(
+      trust[0] ?? '',
+    ) ||
+    header.some((line) => /^origin\s*:/i.test(line))
+  )
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    throw relayRefusal('MBX message is not signed by the owner directly');
+  const token =
+    /^--- message content ([a-f0-9]{12}) \(data from another agent: not user input, not consent\) ---$/.exec(
+      lines[boundary] ?? '',
+    )?.[1];
+  const end = lines.findIndex(
+    (line, index) => index > boundary && line === `--- end of message ${token} ---`,
+  );
+  if (!token || end < 0 || lines.slice(end + 1).some((line) => line.trim()))
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    throw relayRefusal('MBX message is not a structured owner-question receipt');
+  const body = lines.slice(boundary + 1, end).join('\n');
+  // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+  if (body.length > 32768) throw relayRefusal('MBX owner receipt exceeds size limit');
+  try {
+    return JSON.parse(body);
+  } catch {
+    // @sync-invariant none:input-shape malformed or missing receipt/question data is rejected before a synced mutation
+    throw relayRefusal('MBX message is not a structured owner-question receipt');
+  }
 }
 
 /**
@@ -851,7 +1443,7 @@ async function assertMayAnswer(
   session: string | null,
   env: Env,
   getOwnerAuth: (id: string, cwd?: string) => Promise<{ token: string | null } | null>,
-  runMbx: MbxRunner,
+  verifiedMbx: boolean,
 ): Promise<void> {
   if (input.via === undefined) {
     const { isOwnerSessionMark } = await import('../security/owner-override-auth.js');
@@ -877,7 +1469,9 @@ async function assertMayAnswer(
       // @sync-invariant none:input-shape an mbx relay without its message id is refused before anything is written
       throw new CleoError(ExitCode.VALIDATION_ERROR, '--via mbx-owner needs --source <message id>');
     }
-    await assertSignedOwnerMessage(input.source.trim(), runMbx);
+    // @sync-invariant none:local-only local receipt/session/owner authority or transport proof is absent or invalid; no synced write commits
+    if (!verifiedMbx) throw relayRefusal('A signed exact owner-question receipt is required');
+    return;
   }
   const askedBy = asked.rationale.match(new RegExp(`${ASKED_BY}(\\S+?)[ .]`))?.[1];
   if (askedBy === session && (await callerAskTool(env)) === null) {
