@@ -45,7 +45,6 @@ import { doctorHooksCommand } from './doctor-hooks.js';
 import { doctorKnowledgeSubcommand } from './doctor-knowledge.js';
 import { doctorLegacyBackupsCommand } from './doctor-legacy-backups.js';
 import { doctorLegacyReaperCommand } from './doctor-legacy-reaper.js';
-import { doctorMalformedIdsCommand } from './doctor-malformed-ids.js';
 import { doctorManifestRowsCommand } from './doctor-manifest-rows.js';
 import { doctorMemoryGuardCommand } from './doctor-memory-guard.js';
 import { doctorMigrationsCommand } from './doctor-migrations.js';
@@ -267,8 +266,10 @@ export const doctorCommand = defineCommand({
     'legacy-backups': doctorLegacyBackupsCommand,
     // T12131 — the reaper that kills live Codex sessions
     'legacy-reaper': doctorLegacyReaperCommand,
-    // T12128 — task ids that fail the write-path validator
-    'malformed-ids': doctorMalformedIdsCommand,
+    // T12128 — task ids that fail the write-path validator.
+    // Loaded on dispatch so it adds nothing to `cleo doctor`'s startup graph (gate 39).
+    'malformed-ids': async () =>
+      (await import('./doctor-malformed-ids.js')).doctorMalformedIdsCommand,
     // T12796 — the migration journal of each store (read-only; the live journal count)
     migrations: doctorMigrationsCommand,
     // T12686 — manifest rows whose metadata violates the stored field contract (+ --repair/--rollback)
@@ -1118,7 +1119,7 @@ export const doctorCommand = defineCommand({
           'query',
           'admin',
           'health',
-          { detailed: args.detailed },
+          { detailed: args.detailed, scratch: true },
           { command: 'doctor', operation: 'admin.health' },
         );
 

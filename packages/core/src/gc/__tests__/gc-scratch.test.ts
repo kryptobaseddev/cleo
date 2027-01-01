@@ -25,6 +25,8 @@ import {
   openFolders,
   parseSnapshots,
   SCRATCH_DEAD_AFTER_MS,
+  type ScratchReport,
+  scratchChecks,
   scratchpads,
   scratchState,
   unsavedWork,
@@ -144,6 +146,11 @@ describe('reading what other tools say', () => {
     ]);
   });
 
+  it('does not take its own child processes for users of a folder', () => {
+    const out = 'p7\nR42\ncperl\nf3\nn/pad/a/x\np8\nR1\ncvim\nf4\nn/pad/b/y\n';
+    expect([...openFolders(out, ['/pad/a', '/pad/b'], 42).keys()]).toEqual(['/pad/b']);
+  });
+
   it('finds scratchpads in both layouts', () => {
     for (const d of [
       'claude-5/s/1/scratchpad',
@@ -191,6 +198,22 @@ describe('unsavedWork', () => {
     expect(await unsavedWork(linked, main, soon())).toMatchObject({ commits: 1 });
     git(linked, 'branch', 'kept');
     expect(await unsavedWork(linked, main, soon())).toBeNull();
+  });
+
+  it('names a commit only a tag or another ref holds, and counts a stash once', async () => {
+    const main = repo('main');
+    git(base, 'clone', '-q', main, 'copy');
+    const copy = join(base, 'copy');
+    const lone = (): string => git(copy, 'commit-tree', '-p', 'HEAD', '-m', 'lone', 'HEAD^{tree}');
+    git(copy, 'tag', 'kept', lone());
+    expect(await unsavedWork(copy, main, soon())).toMatchObject({ commits: 1, stashes: 0 });
+    git(copy, 'tag', '-d', 'kept');
+    git(copy, 'update-ref', 'refs/other/kept', lone());
+    expect(await unsavedWork(copy, main, soon())).toMatchObject({ commits: 1, stashes: 0 });
+    git(copy, 'update-ref', '-d', 'refs/other/kept');
+    writeFileSync(join(copy, 'a.txt'), 'changed');
+    git(copy, 'stash', '-q');
+    expect(await unsavedWork(copy, main, soon())).toMatchObject({ commits: 0, stashes: 1 });
   });
 
   it('does not let a project inside a scratchpad vouch for itself', async () => {
@@ -314,5 +337,95 @@ describe('collectScratch', () => {
     expect(report?.folders).toHaveLength(1);
     expect(report?.folders[0]).toMatchObject({ session: '42', helper: 'helper', state: 'unknown' });
     expect(report?.total.duBytes).toBeGreaterThanOrEqual(2 * MIB);
+  });
+});
+
+describe('scratchChecks (cleo doctor)', () => {
+  const GIB = 1024 * MIB;
+  const sizes = (duGib: number, freesGib: number | null) => ({
+    duBytes: duGib * GIB,
+    freesNow: freesGib === null ? null : freesGib * GIB,
+    sharedHere: 0,
+    heldElsewhere: 0,
+  });
+  const folder = (name: string, duGib: number, freesGib: number | null) => ({
+    ...sizes(duGib, freesGib),
+    path: `/pad/${name}`,
+    session: '42',
+    helper: name,
+    files: 1,
+    newestMs: NOW,
+    partial: false,
+    unreadable: 0,
+    checkouts: 0,
+    stores: { count: 0, bytes: 0, names: [] },
+    keyFiles: { count: 0, names: [] },
+    unsaved: { count: 0, unchecked: 0, list: [] },
+    state: 'unknown' as const,
+    reason: 'no proof',
+  });
+  const report: ScratchReport = {
+    folders: [
+      folder('copies', 90, 1),
+      folder('build', 20, 12),
+      folder('b', 3, 2),
+      folder('c', 2, 0),
+    ],
+    total: sizes(115, 15),
+    snapshots: [],
+    partial: false,
+    notReached: 0,
+  };
+
+  it('leads with what frees now, the folder that frees most first, never du as free space', () => {
+    const lines = scratchChecks(report);
+    expect(lines.map(({ id, status, message }) => [id, status, message])).toEqual([
+      [
+        'agent_scratch',
+        'warning',
+        'Agent scratch: frees now 15.0 GiB; 115.0 GiB by du is not free space',
+      ],
+      [
+        'agent_scratch_1',
+        'info',
+        '/pad/build: frees now 12.0 GiB; 20.0 GiB by du is not free space; unknown: no proof',
+      ],
+      [
+        'agent_scratch_2',
+        'info',
+        '/pad/b: frees now 2.0 GiB; 3.0 GiB by du is not free space; unknown: no proof',
+      ],
+      [
+        'agent_scratch_3',
+        'info',
+        '/pad/copies: frees now 1.0 GiB; 90.0 GiB by du is not free space; unknown: no proof',
+      ],
+    ]);
+    expect(lines[0]?.fix).toContain('cleo gc --report');
+  });
+
+  it('says when it is partial, unread or unknown, and nothing without scratch', () => {
+    const [total] = scratchChecks({
+      ...report,
+      folders: [{ ...folder('a', 1, null), unreadable: 2 }],
+      total: sizes(1, null),
+      partial: true,
+      notReached: 4,
+    });
+    expect(total?.status).toBe('warning');
+    expect(total?.fix).toContain('cleo gc --report');
+    expect(total?.message).toContain('frees now is unknown');
+    expect(total?.message).toContain('partial: time ran out, 4 folders not reached');
+    expect(total?.message).toContain('2 entries could not be read');
+    expect(scratchChecks({ ...report, partial: true })[0]?.message).toContain('at least 15.0 GiB');
+    // Where nothing says what frees now, a large du size is a warning too.
+    const unknown = (gib: number) =>
+      scratchChecks({ ...report, folders: [], total: sizes(gib, null) })[0]?.status;
+    expect([unknown(300), unknown(1)]).toEqual(['warning', 'info']);
+    expect(scratchChecks(null)[0]).toMatchObject({
+      status: 'warning',
+      message: expect.stringContaining('could not be sized'),
+    });
+    expect(scratchChecks({ ...report, folders: [], total: sizes(0, 0) })).toEqual([]);
   });
 });

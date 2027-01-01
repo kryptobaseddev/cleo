@@ -473,6 +473,8 @@ export interface AdminHealthQueryParams {
   mode?: 'diagnose';
   /** Include verbose per-component diagnostics. */
   detailed?: boolean;
+  /** Add the agent scratch folders, which can take 5 seconds (T16368). */
+  scratch?: boolean;
 }
 
 /** Result of `admin.health` (standard health mode). */

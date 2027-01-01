@@ -435,7 +435,10 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       }
     }
     try {
-      const data = await getSystemHealth(projectRoot, { detailed: params.detailed });
+      const data = await getSystemHealth(projectRoot, {
+        detailed: params.detailed,
+        scratch: params.scratch,
+      });
       return lafsSuccess(
         data ?? { overall: 'error', checks: [], version: '', installation: 'degraded' },
         'health',

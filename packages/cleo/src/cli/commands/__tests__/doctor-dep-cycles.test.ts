@@ -95,7 +95,8 @@ describe('default cleo doctor run', () => {
       'query',
       'admin',
       'health',
-      expect.anything(),
+      // T16368: plain `cleo doctor` asks for the scratch lines.
+      expect.objectContaining({ scratch: true }),
       expect.anything(),
     );
     const printed = lines.humanLine.mock.calls.map((call) => String(call[0])).join('\n');

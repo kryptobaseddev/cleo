@@ -245,10 +245,13 @@ describe('AdminHandler', () => {
         installation: 'ok',
       });
 
-      const res = await handler.query('health', { detailed: true });
+      const res = await handler.query('health', { detailed: true, scratch: true });
 
       expect(res.success).toBe(true);
-      expect(getSystemHealth).toHaveBeenCalledWith('/mock/project', { detailed: true });
+      expect(getSystemHealth).toHaveBeenCalledWith('/mock/project', {
+        detailed: true,
+        scratch: true,
+      });
     });
 
     it('should call getProjectStatsExtended for stats', async () => {
