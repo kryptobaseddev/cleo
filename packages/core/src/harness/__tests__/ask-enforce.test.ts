@@ -90,5 +90,17 @@ describe('classifyOwnerAsk rules (T13420)', () => {
     expect(askEnforceReason(v, 'AskUserQuestion')).toContain('2-4 options');
     expect(askEnforceReason(v, null)).toContain('`cleo ask <taskId> --request');
     expect(askEnforceReason(v, null)).not.toContain('hitl.request');
+    const detached = askEnforceReason(v, 'AskUserQuestion', 'detached');
+    expect(detached).toContain('cleo ask request');
+    expect(detached).toContain('--via mbx-owner');
+    expect(detached).toContain('continue independent ready work');
+    expect(detached).not.toContain('AskUserQuestion');
+    const child = askEnforceReason(v, 'AskUserQuestion', 'child');
+    expect(child).toContain('return the question and options to your orchestrator');
+    expect(child).not.toContain('AskUserQuestion');
+    const unknown = askEnforceReason(v, 'AskUserQuestion', 'unknown');
+    expect(unknown).toContain('unverified');
+    expect(unknown).toContain('actually available');
+    expect(unknown).not.toContain('--via mbx-owner');
   });
 });

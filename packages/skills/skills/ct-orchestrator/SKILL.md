@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.61.0
+  version: 4.61.1
   tier: core
   install: harness
   covers:
@@ -21,7 +21,7 @@ owner: the caller must pass the bootstrap role fence, bind an owner-marked sessi
 started with `cleo session start --scope global --name owner --owner`, and use the
 owner's own stdin/stderr terminal through the direct CLI. HTTP, MCP and RPC
 clients cannot borrow the server's owner authority. An agent must return the decision to its
-coordinator for the owner ask tool; a token or approver label grants no authority.
+coordinator for the applicable owner channel; a token or approver label grants no authority.
 `orchestrate pending` and `playbook run|resume` redact tokens from other callers. New tokens use a
 private installation key unless `CLEO_PLAYBOOK_SECRET` is configured. Legacy gates
 refuse approval and resume with `E_APPROVAL_TOKEN_LEGACY`, even if already
@@ -218,7 +218,7 @@ the stage gate (see Plan).
   for findings, the decision, the spec (acceptance criteria) and the decomposition.
 - **Decisions** go to the BRAIN decision store
   (`cleo memory decision-store --decision "..." --rationale "..." --linked-task <epicId>`);
-  only closed-list items (see Asking the Owner) go through the ask tool first.
+  only closed-list items (see Asking the Owner) go through the applicable owner channel first.
 - **Tasks**: atomic children under the epic, each with `--acceptance` and `--depends`.
   Spawn protocols (research, consensus, specification, decomposition, ...) only pick
   the spawn prompt's stage guidance; they are labels, not gates.
@@ -464,7 +464,7 @@ cleo orchestrate ready T1575  # Parallel-safe tasks in the current wave
      --acceptance "AC1|AC2|AC3" --description "What and why"
 2. Spawn a Team Lead (sonnet) to write the plan document:
    - Findings → explore codebase, reference apps, gather context
-   - Decision → approach and patterns, chosen with a decision tool; closed-list items via the ask tool
+   - Decision → approach and patterns, chosen with a decision tool; closed-list items via the applicable owner channel
    - Spec → acceptance criteria every task can prove
    - Decomposition → atomic tasks under the epic with deps + acceptance criteria
 3. Review decomposition — verify tasks are atomic, deps correct, criteria testable
@@ -540,10 +540,7 @@ provider CLI on `PATH` before selecting it.
 `orchestrate.leadWorker.v1` on (else `E_LEAD_WORKER_DISABLED`) and only for an epic. The policy
 is structural, not a prompt rule. Two modes (owner decision): interactive, the default, opens the
 lead as a Claude session in this terminal (no `--print`, stdio inherited, not detached; the owner
-types to it and it asks with `AskUserQuestion`); `--detached` runs it in the background, and it sends
-owner decisions to the `owner` AgentMBX mailbox as a `hitl.request`
-`{question, options[{label, description}], recommended}` and waits there, acting only on a reply
-whose mbx header shows `authority: OWNER`. `--detached` refuses to start without a loaded mbx
+types to it and it asks with `AskUserQuestion`); `--detached` runs it in the background. In this mode a verified detached lead parks only the dependent task using `cleo ask request <taskId> --request <json>`, prepares the exact request using `cleo ask relay <decisionId>`, and sends it once to the encrypted `owner` AgentMBX mailbox. It continues independent ready work, applying only an exact signed owner receipt via `cleo ask answer <decisionId> --via mbx-owner --source <message id> --option <label>`. A generic OWNER header is insufficient; without current proof or a supported signer, keep it parked, no blind retry. `--detached` refuses to start without a loaded mbx
 server (`E_LEAD_NO_OWNER_CHANNEL`); interactive may start without one, but needs terminal
 stdin/stdout and a harness with an owner input channel. A non-terminal interactive run
 or claude-sdk refuses and names `--detached --adapter claude-code` with mbx configured.
@@ -664,7 +661,7 @@ Ask the owner ONLY for this closed list:
   deploy bypasses, kind:human goal criteria that name the owner, and anything the owner
   explicitly reserved.
 
-Ask those through the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
+In an interactive session where the actual native tool is available, ask those through the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent from
 CAAMP's `PROVIDER_ASK_TOOLS`) with concrete, detailed, selectable options. Never
 ask inside a response, and never bury a question or decision in prose. Give 2-4
 options, recommended first, each stating what happens and its trade-offs. A relayed
@@ -673,16 +670,16 @@ subagent question with thin options gets filled in before you ask, never passed 
 - **Subagent relay.** Subagents never ask the human (most harnesses deny them the
   ask tool). A subagent with a closed-list question returns `blocked` with
   `{question, options[{label, description}], recommended}` in its manifest entry;
-  you, the orchestrator, put that question to the owner via your ask tool, then
+  you, the orchestrator, select the available owner channel, then
   re-spawn or continue with the answer. A returned routine question is yours to
   decide, never to forward.
 - **Before opening any dialog.** Park it with `cleo ask <taskId> --request
   '{question, options[{label, description}], recommended}'`. Wait for the decision ID, then show
   the same question and options. After a crash, follow `pendingQuestions.read` and reuse the ID.
   With no ask tool or answer, keep it parked and continue the wave with `cleo next`.
-  When the owner answers through your ask tool, record it with
+  When the owner answers through your actual native ask tool, record it with
   `cleo ask answer <decisionId> --option <label> --via ask-tool`; the task returns
-  to pending.
+  to pending. A verified detached lead uses the scoped signed receipt route above (not the native tool). Continue independent ready work; never infer an answer when proof is missing.
 
 ## Handoff Chain Protocol
 

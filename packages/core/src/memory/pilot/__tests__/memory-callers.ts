@@ -69,6 +69,7 @@ export const MEMORY_CALLERS: Readonly<
     'packages/core/src/nexus/tasks-bridge.ts',
     'packages/core/src/nexus/transfer.ts',
     'packages/core/src/orchestrate/pivot.ts',
+    'packages/core/src/orchestration/lead-command-runner.ts',
     'packages/core/src/plan/save.ts',
     'packages/core/src/release/authorization.ts',
     'packages/core/src/release/reconcile.ts',

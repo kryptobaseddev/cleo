@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.78.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.78.1 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -260,7 +260,7 @@ bootstrap role, an owner-marked bound session, and the owner's own terminal
 through the direct CLI. HTTP, MCP and RPC cannot inherit the server's authority;
 pending and playbook run/resume responses omit tokens for those clients.
 The owner starts that session with `cleo session start --scope global --name owner --owner`.
-Agents return the decision to their coordinator for the human ask tool.
+**Owner questions.** Decide routine choices using a decision tool (`ct-council`, `ct-consensus-voter`, non-author review, goal engine). Subagents return the question/options to their coordinator, not the human. First park it with `cleo ask <taskId> --request '<question JSON>'`; await its ID before display. If an interactive session actually has the native ask tool (`AskUserQuestion` or provider equivalent), give 2-4 concrete selectable options, recommended first, with outcomes and trade-offs. Relay only the exact native choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`. A verified detached lead uses `cleo ask request <taskId> --request <json>`, then `cleo ask relay <decisionId>` and sends the current exact request only to the encrypted owner mailbox, once. Only the exact signed owner receipt permits `cleo ask answer <decisionId> --via mbx-owner --source <message id> --option <exact label>`; generic OWNER headers, unrelated replies, worker replies and unsigned choices grant nothing. Owner choice recorded in the ledger is not native prompt acknowledgement. No current proof, signer, native tool or reply? Leave the dependent task parked and continue independent ready work with `cleo next`; never retry blindly or infer a choice.
 <!-- /CLEO-INJECTION:section=orchestration -->
 
 <!-- CLEO-INJECTION:section=playbooks -->
