@@ -452,7 +452,8 @@ function clockOf(record: NexusDeviceSplitRecord): number {
  * at or after `b` so a late state is not refused for its clock alone.
  */
 function everyEvent(b: number): NexusDeviceSplitEvent[] {
-  const t = b + 1_000;
+  // Late enough that the server's clock has passed the new credential's issuance time.
+  const t = b + 10_000;
   const session2 = at(b + 500);
   return [
     ev.send(1, t),
@@ -856,7 +857,9 @@ describe('prepareNexusDeviceSplit: quarantine and its preconditions', () => {
     // What was observed about the copied credential, and how.
     [
       'a live copied credential',
-      { oldCredential: { source: 'received-error', observedAt: at(-60_000), kind: 'live' } as Old },
+      {
+        oldCredential: { source: 'received-error', observedAt: at(-60_000), kind: 'live' } as never,
+      },
       'old-credential-not-displaced',
     ],
     [
@@ -1028,6 +1031,8 @@ describe('prepareNexusDeviceSplit: quarantine and its preconditions', () => {
     ['an http origin', { origin: 'http://api.nexus.test' }, 'invalid-input'],
     ['an origin that is not a URL', { origin: 'CANARY not a url' }, 'invalid-input'],
     ['a user id with other characters', { userId: 'user CANARY <x>' }, 'invalid-input'],
+    ['a user id shaped like a device credential', { userId: OLD_TOKEN }, 'invalid-input'],
+    ['an attempt id shaped like a device credential', { attemptId: NEW_TOKEN_A }, 'invalid-input'],
     ['an empty user id', { userId: '' }, 'invalid-input'],
     ['an input that is not an object', null, 'invalid-input'],
   ];
@@ -1536,8 +1541,12 @@ describe('install: one compare-and-swap against the current canonical slot', () 
         'slot-unverified',
       ],
       ['an empty map', {} as never, 'slot-unverified'],
-      ['malformed', { kind: 'present', readUnderLock: true, entry: 'x' } as never, 'slot-unverified'],
-      ['missing', undefined as never, 'slot-unverified'],
+      [
+        'malformed',
+        { kind: 'present', readUnderLock: true, entry: 'x' } as never,
+        'slot-unverified',
+      ],
+      ['missing', null as never, 'slot-unverified'],
       [
         'a newer identity in the slot',
         present(installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B))),
@@ -1621,10 +1630,7 @@ describe('install: one compare-and-swap against the current canonical slot', () 
         'reconciliation-mismatch',
       ],
       [{ ...r, whoami: whoamiAt(8_000, NEW_CRED_B) }, 'reconciliation-mismatch'],
-      [
-        { ...r, observedAt: at(8_000 - LIMITS.reconciliationMaxAgeMs - 1) },
-        'observation-stale',
-      ],
+      [{ ...r, observedAt: at(8_000 - LIMITS.reconciliationMaxAgeMs - 1) }, 'observation-stale'],
       [{ ...r, observedAt: at(8_001) }, 'time-regression'],
       [
         { ...r, whoami: { ...whoamiAt(8_000), observedAt: at(8_000 - 3_600_000) } },
@@ -1759,10 +1765,7 @@ describe('purge: destroy the quarantined copy, send nothing', () => {
         ev.purge(10_000, { ...r, newDevice: newFacts({ keys: OLD_FP }) }),
         'reconciliation-mismatch',
       ],
-      [
-        ev.purge(10_000, { ...r, whoami: whoamiAt(10_000, NEW_CRED_B) }),
-        'reconciliation-mismatch',
-      ],
+      [ev.purge(10_000, { ...r, whoami: whoamiAt(10_000, NEW_CRED_B) }), 'reconciliation-mismatch'],
       [ev.purge(10_000, { ...r, observedAt: at(10_000 - 600_000) }), 'observation-stale'],
     ];
     for (const [event, expected] of cases) {
@@ -1818,7 +1821,7 @@ describe('chronology: time never runs backwards and observations are fresh', () 
       if (state === 'prepared') continue;
       const record = inState(state);
       const clock = T0 + clockOf(record);
-      for (const event of everyEvent(clockOf(record) - 5_000)) {
+      for (const event of everyEvent(clockOf(record) - 20_000)) {
         if (!known.includes(event?.type) || !(Date.parse(event.at) < clock)) continue;
         checked += 1;
         const result = applyNexusDeviceSplitEvent(record, event);
@@ -1988,7 +1991,7 @@ describe('properties over every reachable record and every event', () => {
     // The walk does exercise further sends, so the property is not vacuous.
     expect(further).toBeGreaterThan(0);
     for (const node of nodes) {
-      const t = clockOf(node) + 1_000;
+      const t = clockOf(node) + 10_000;
       for (const n of [2, 3, 4]) {
         for (const session of [SESSION_1, at(clockOf(node) + 500)]) {
           const result = applyNexusDeviceSplitEvent(node, ev.send(n, t, session, TODAY));
@@ -2397,10 +2400,7 @@ describe('export and restore: the sealed form is re-validated whole, never repai
         { ...issued, timestamps: { ...t, firstSentAt: at(-1), lastSentAt: at(-1) } },
       ],
       ['issued before it was sent', { ...issued, timestamps: { ...t, issuedAt: at(1_500) } }],
-      [
-        'changed after its last change',
-        { ...issued, timestamps: { ...t, updatedAt: at(3_000) } },
-      ],
+      ['changed after its last change', { ...issued, timestamps: { ...t, updatedAt: at(3_000) } }],
       [
         'installed before it was verified',
         { ...installed, timestamps: { ...installed.timestamps, installedAt: at(5_000) } },
