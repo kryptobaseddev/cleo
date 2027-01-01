@@ -17,7 +17,7 @@
  * @task T13100
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -33,13 +33,7 @@ import { join } from 'node:path';
 import { inspect } from 'node:util';
 import type { DeviceCertificateRecord } from '@cleocode/contracts/cloud';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  generateEd25519,
-  generateX25519,
-  sealTo,
-  signEd25519,
-  verifyEd25519,
-} from '../crypto.js';
+import { generateEd25519, generateX25519, sealTo, signEd25519, verifyEd25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
 import { masterKeyVerifier } from '../keys.js';
@@ -88,6 +82,8 @@ interface ServerDevice {
   sig: string;
   name: string;
   revoked: boolean;
+  /** Time of the latest E1 for this device: strictly increasing per enrolment. */
+  signedInAt: string;
 }
 
 interface ServerCred {
@@ -98,6 +94,16 @@ interface ServerCred {
   live: boolean;
   profile: 'device' | 'read-only';
   scopes: string[];
+  /** Why the server revoked it; `null` while live or when a test killed it by hand. */
+  revokedReason: 'reenrolled' | null;
+}
+
+/** An E1 needs a device-flow session younger than this (production: 15 minutes). */
+const ENROL_SESSION_MAX_AGE_MS = 15 * 60_000;
+
+/** Hex SHA-256 of a base64 public key's raw bytes, as the device lookup reports it. */
+function keyFingerprint(publicKeyBase64: string): string {
+  return createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64')).digest('hex');
 }
 
 interface Call {
@@ -154,7 +160,7 @@ function serverUuid(): string {
 }
 
 class MockNexus {
-  readonly sessions = new Map<string, { userId: string; exempt: boolean }>();
+  readonly sessions = new Map<string, { userId: string; exempt: boolean; startedAt: number }>();
   /** Exempt sessions an E1 consumed: a later E1 with one gets 401 `session-used` (v2.12). */
   readonly consumed = new Set<string>();
   /** The device-code `verification_uri` (must sit under the API's web host). */
@@ -173,6 +179,12 @@ class MockNexus {
   whoamiDeviceStatus: number | null = null;
   /** Re-enrolment revokes older credentials (the contract); off to force "both live". */
   revokeOnReenrol = true;
+  /** E1 calls (1-based) whose answer is lost AFTER the server committed. */
+  readonly dropEnrolAnswers = new Set<number>();
+  /** The oldest session E1 accepts; `null` turns the limit off. */
+  enrolSessionMaxAgeMs: number | null = ENROL_SESSION_MAX_AGE_MS;
+  /** The clock session age is judged on; replace it to age a session. */
+  time: () => number = () => this.clock;
   /** The escrowed account master key (cleo-nexus T082), or `null` before the first device escrows one. */
   escrow: { mk: Buffer; keyVersion: number; verifier: string } | null = null;
   /** `false` plays a server older than key escrow: its escrow routes answer "route not found" (T13049). */
@@ -196,7 +208,7 @@ class MockNexus {
   /** Mint a bearer session for the user. */
   session(exempt = false): string {
     const token = `sess_${randomBytes(16).toString('hex')}`;
-    this.sessions.set(token, { userId: USER, exempt });
+    this.sessions.set(token, { userId: USER, exempt, startedAt: this.time() });
     return token;
   }
 
@@ -243,6 +255,10 @@ class MockNexus {
       case '/v1/devices/enroll':
         return this.enrol(auth, body ?? {});
       default:
+        if ((init?.method ?? 'GET') === 'GET' && /^\/v1\/devices\/[^/]+$/.test(u.pathname)) {
+          const id = decodeURIComponent(u.pathname.split('/')[3] ?? '');
+          if (id !== 'trust') return this.deviceLookup(auth, id);
+        }
         return (
           (await this.accountKeys(init?.method ?? 'GET', u.pathname, auth, body ?? {})) ??
           fail(404, 'E_NOT_FOUND')
@@ -352,6 +368,30 @@ class MockNexus {
     return ok({ deviceId: id, keyVersion: record.keyVersion });
   }
 
+  /**
+   * `GET /v1/devices/:id`, session-authenticated: key fingerprints and
+   * `signedInAt`, never a credential id or token. A device credential gets
+   * 403 `session-required`.
+   */
+  private deviceLookup(auth: string, deviceId: string): Response {
+    const session = this.sessions.get(auth);
+    if (!session) {
+      return this.creds.some((c) => c.token === auth && c.live)
+        ? fail(403, 'E_FORBIDDEN', 'session-required')
+        : fail(401, 'E_UNAUTHENTICATED', 'invalid');
+    }
+    const device = this.devices.get(deviceId);
+    if (!device || device.userId !== session.userId) return fail(404, 'E_NOT_FOUND');
+    return ok({
+      deviceId,
+      name: device.name,
+      state: device.revoked ? 'revoked' : 'active',
+      encryptionKeyFingerprint: keyFingerprint(device.enc),
+      signingKeyFingerprint: keyFingerprint(device.sig),
+      signedInAt: device.signedInAt,
+    });
+  }
+
   private whoami(auth: string): Response {
     const session = this.sessions.get(auth);
     const org = { id: 'o-1', name: 'Personal', slug: 'dev', role: 'owner', personal: true };
@@ -368,7 +408,21 @@ class MockNexus {
     const cred = this.creds.find((c) => c.token === auth);
     if (!cred) return fail(401, 'E_UNAUTHENTICATED', 'invalid');
     if (this.whoamiDeviceStatus !== null) return fail(this.whoamiDeviceStatus, 'E_INTERNAL');
-    if (!cred.live) return fail(401, 'E_UNAUTHENTICATED', 'credential-revoked');
+    if (!cred.live) {
+      // Typed only when the server itself displaced it (a re-enrolment).
+      return json(401, {
+        success: false,
+        error: {
+          code: 'E_UNAUTHENTICATED',
+          message: 'credential-revoked',
+          requestId: 'r',
+          details: {
+            reason: 'credential-revoked',
+            ...(cred.revokedReason ? { revokedReason: cred.revokedReason } : {}),
+          },
+        },
+      });
+    }
     const device = this.devices.get(cred.deviceId);
     return ok({
       serverTime: new Date(this.clock).toISOString(),
@@ -397,6 +451,12 @@ class MockNexus {
     const session = this.sessions.get(auth);
     if (!session) {
       return fail(401, 'E_UNAUTHENTICATED', this.consumed.has(auth) ? 'session-used' : 'invalid');
+    }
+    if (
+      this.enrolSessionMaxAgeMs !== null &&
+      this.time() - session.startedAt >= this.enrolSessionMaxAgeMs
+    ) {
+      return fail(403, 'E_FORBIDDEN', 'session-not-fresh');
     }
     const deviceId = String(body['deviceId']);
     const enc = String(body['encryptionPublicKey']);
@@ -430,24 +490,32 @@ class MockNexus {
       return fail(409, 'E_CONFLICT', 'device-keys-changed');
     }
     const created = !existing;
+    const createdAt = this.now();
     this.devices.set(deviceId, {
       userId: session.userId,
       enc,
       sig,
       name: String(body['name']),
       revoked: false,
+      signedInAt: createdAt,
     });
     if (this.revokeOnReenrol) {
-      for (const c of this.creds) if (c.deviceId === deviceId) c.live = false;
+      for (const c of this.creds) {
+        if (c.deviceId === deviceId && c.live) {
+          c.live = false;
+          c.revokedReason = 'reenrolled';
+        }
+      }
     }
     const cred: ServerCred = {
       id: serverUuid(),
       token: `cnx_d1_${randomBytes(32).toString('base64url')}`,
       deviceId,
-      createdAt: this.now(),
+      createdAt,
       live: true,
       profile,
       scopes: profile === 'read-only' ? SCOPES_DEVICE.slice(0, 3) : SCOPES_DEVICE,
+      revokedReason: null,
     };
     this.creds.push(cred);
     if (session.exempt) {
@@ -470,7 +538,9 @@ class MockNexus {
       created ? 201 : 200,
     );
     const after = this.afterEnrol ? await this.afterEnrol(n, body) : undefined;
-    if (after === 'drop') throw new TypeError('fetch failed: connection reset');
+    if (after === 'drop' || this.dropEnrolAnswers.has(n)) {
+      throw new TypeError('fetch failed: connection reset');
+    }
     return after instanceof Response ? after : answer;
   }
 }
