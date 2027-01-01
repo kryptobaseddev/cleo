@@ -12,8 +12,6 @@
  * @module store/snapshot-files
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
 /** Fewer missing files than this are never a large loss: they are named instead. */
@@ -148,48 +146,4 @@ export function documentsByContent(db: DatabaseSync): (sha256: string) => string
       if (!names.has(row.hash)) names.set(row.hash, row.name);
   }
   return (sha256) => names.get(sha256) ?? null;
-}
-
-/**
- * Where CLEO commands say what they removed. A project snapshot carries `state/`, and no store compares it or
- * lets it replace its own.
- */
-const removedFile = (sectionRoot: string): string =>
-  join(sectionRoot, 'state', 'removed-files.json');
-
-/** The files CLEO commands said they removed since the last snapshot. */
-export function readRemovedFiles(sectionRoot: string): Set<string> {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(removedFile(sectionRoot), 'utf8'));
-    return new Set(Array.isArray(parsed) ? parsed.filter((p) => typeof p === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-/**
- * Say that a CLEO command removed these files on purpose, so their absence
- * stops no snapshot and is no warning. Best effort: without it they are named.
- *
- * @param sectionRoot - The `.cleo` directory (or the CLEO home).
- * @param paths - The removed files, absolute.
- */
-export function noteRemovedFiles(sectionRoot: string, paths: readonly string[]): void {
-  if (paths.length === 0) return;
-  try {
-    const file = removedFile(sectionRoot);
-    const said = paths.map((p) => relative(sectionRoot, p).split(sep).join('/'));
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(
-      file,
-      `${JSON.stringify([...readRemovedFiles(sectionRoot).union(new Set(said))].sort())}\n`,
-    );
-  } catch {
-    // The snapshot names the files instead.
-  }
-}
-
-/** Forget what was said: a snapshot without those files is stored. */
-export function forgetRemovedFiles(sectionRoot: string): void {
-  if (existsSync(removedFile(sectionRoot))) rmSync(removedFile(sectionRoot), { force: true });
 }

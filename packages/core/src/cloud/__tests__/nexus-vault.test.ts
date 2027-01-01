@@ -8781,7 +8781,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
 
     it('T16798: nothing waives the bytes of a document the store refers to, but a copy or a deleted document does', async () => {
       const { a, at, put, write, bytes, push, codes, snapshots } = await withFiles();
-      const { noteRemovedFiles } = await import('../../store/snapshot-files.js');
+      const { noteRemovedFiles } = await import('../../store/blob-keep.js');
       fs.rmSync(at(bytes));
       noteRemovedFiles(path.join(a.root, '.cleo'), [at(bytes)]);
       const before = snapshots();
@@ -8935,7 +8935,7 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
       expect((await failure(push())).message).toContain('plans (12 files)');
       expect(snapshots()).toBe(before);
 
-      const { noteRemovedFiles, readRemovedFiles } = await import('../../store/snapshot-files.js');
+      const { noteRemovedFiles, readRemovedFiles } = await import('../../store/blob-keep.js');
       const cleo = path.join(a.root, '.cleo');
       noteRemovedFiles(
         cleo,

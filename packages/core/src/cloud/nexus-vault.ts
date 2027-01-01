@@ -653,7 +653,8 @@ async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boo
   const git = gitTracking(t);
   if (git.mode === 'unknown') return false;
   const { sectionRoot } = sectionScan(t);
-  const { documentsByContent, readRemovedFiles } = await import('../store/snapshot-files.js');
+  const { readRemovedFiles } = await import('../store/blob-keep.js');
+  const { documentsByContent } = await import('../store/snapshot-files.js');
   const removed = readRemovedFiles(sectionRoot);
   const own = snapshotsOwn(t, git, synced, Object.keys(synced.files));
   if (own.some((p) => !removed.has(p) && !fs.existsSync(path.join(sectionRoot, p)))) return true;
@@ -904,7 +905,8 @@ async function checkMissingFiles(a: {
   const missedBefore = snapshotsOwn(t, git, synced, before?.files ?? []).filter(
     (p) => !unproven.has(p),
   );
-  const { documentsByContent, missingFromSnapshot, namedByFolder, readRemovedFiles } = await import(
+  const { readRemovedFiles } = await import('../store/blob-keep.js');
+  const { documentsByContent, missingFromSnapshot, namedByFolder } = await import(
     '../store/snapshot-files.js'
   );
   const { openNativeDatabase } = await import('../store/sqlite-native.js');
@@ -971,7 +973,7 @@ async function checkMissingFiles(a: {
 
 /** The stored snapshot has settled what CLEO commands said they removed (T16798). */
 async function forgetRemoved(t: VaultTarget): Promise<void> {
-  const { forgetRemovedFiles } = await import('../store/snapshot-files.js');
+  const { forgetRemovedFiles } = await import('../store/blob-keep.js');
   forgetRemovedFiles(sectionScan(t).sectionRoot);
 }
 
@@ -5243,9 +5245,8 @@ async function pullVaultOnlyEntries(a: {
       globalConfig !== null && fs.existsSync(globalConfig)
         ? readGlobalConfigLocalKeys(globalConfig)
         : new Map<string, string | null>();
-    const { missingFromSnapshot, namedByFolder, readRemovedFiles } = await import(
-      '../store/snapshot-files.js'
-    );
+    const { readRemovedFiles } = await import('../store/blob-keep.js');
+    const { missingFromSnapshot, namedByFolder } = await import('../store/snapshot-files.js');
     const removed = readRemovedFiles(sectionRoot);
     const isHere = (rel: string) => fs.existsSync(path.join(sectionRoot, rel));
     const known = snapshotsOwn(t, git, synced, Object.keys(synced?.files ?? {}));

@@ -39,7 +39,7 @@ import { appendFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'n
 import { dirname, join } from 'node:path';
 import type { SessionJournalEntry, SessionJournalMemorySummary } from '@cleocode/contracts';
 import { assertProjectInitialized } from '../paths.js';
-import { noteRemovedFiles } from '../store/snapshot-files.js';
+import { noteRemovedFiles } from '../store/blob-keep.js';
 
 // ============================================================================
 // Constants

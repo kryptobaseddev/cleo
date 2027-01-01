@@ -9,14 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  documentsByContent,
-  forgetRemovedFiles,
-  missingFromSnapshot,
-  namedByFolder,
-  noteRemovedFiles,
-  readRemovedFiles,
-} from '../snapshot-files.js';
+import { forgetRemovedFiles, noteRemovedFiles, readRemovedFiles } from '../blob-keep.js';
+import { documentsByContent, missingFromSnapshot, namedByFolder } from '../snapshot-files.js';
 
 const A = 'a'.repeat(64);
 const B = 'b'.repeat(64);

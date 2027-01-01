@@ -42,9 +42,14 @@ import { appendFile, mkdir, readdir, stat, unlink } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { eq } from 'drizzle-orm';
 import { resolveCleoDir } from '../paths.js';
-import { collectBlobGarbage, isTombstoned, restoreBlob, unpinBlob } from './blob-keep.js';
+import {
+  collectBlobGarbage,
+  isTombstoned,
+  noteRemovedFiles,
+  restoreBlob,
+  unpinBlob,
+} from './blob-keep.js';
 import { listConduitHistorySha256Set, mirrorConduitDocMeta } from './conduit-doc-history.js';
-import { noteRemovedFiles } from './snapshot-files.js';
 import { getDb, getNativeTasksDb } from './sqlite.js';
 import { attachments } from './tasks-schema.js';
 import { assertTwinCollapseWritable } from './twin-collapse.js';
