@@ -1,20 +1,27 @@
 /**
  * The pure state model of splitting a copied Cleo Nexus device (T16823,
- * T14975). Nothing here touches the network; the one test that touches a
- * disk writes the installed entry into a NexusDeviceStore in its own temp
- * directory, to prove the store accepts the entry the model derives.
+ * T14975). Nothing here touches the network or the real home. Two tests
+ * touch a disk: one reads the model's own source text to pin its imports,
+ * one writes the installed entry into a NexusDeviceStore in a synthetic
+ * private directory under the test's temp dir.
  *
  * @task T16823
  * @task T14975
  */
 
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import {
+  NEXUS_DEVICE_SPLIT_FORBIDDEN_OLD_DEVICE_OPERATIONS,
   NEXUS_DEVICE_SPLIT_REFUSAL_CODES,
+  NEXUS_DEVICE_SPLIT_SERVER_REFUSAL_CODES,
   NEXUS_DEVICE_SPLIT_STATES,
+  type NexusDeviceSplitKeyFingerprints,
+  type NexusDeviceSplitServerContract,
   type NexusDeviceSplitState,
 } from '@cleocode/contracts/nexus-device-split.js';
 import { describe, expect, it } from 'vitest';
@@ -29,15 +36,24 @@ import {
   applyNexusDeviceSplitEvent,
   classifyNexusDeviceSplitEnrolFailure,
   exportNexusDeviceSplit,
-  NEXUS_DEVICE_SPLIT_ENROL_SESSION_MAX_AGE_MS,
+  installNexusDeviceSplit,
+  NEXUS_DEVICE_SPLIT_LIMITS,
+  type NexusDeviceSplitDeviceFacts,
   type NexusDeviceSplitDevices,
   type NexusDeviceSplitEvent,
+  type NexusDeviceSplitIntentStatus,
+  type NexusDeviceSplitPlain,
+  type NexusDeviceSplitPlanFacts,
   type NexusDeviceSplitPrepareInput,
-  type NexusDeviceSplitPurgeProof,
+  type NexusDeviceSplitReconciliation,
   type NexusDeviceSplitRecord,
   type NexusDeviceSplitResult,
-  nexusDeviceSplitCanonicalDevices,
+  type NexusDeviceSplitSlot,
+  type NexusDeviceSplitWhoami,
+  nexusDeviceSplitKeyFingerprint,
   nexusDeviceSplitOldDeviceRequests,
+  nexusDeviceSplitServerRefusalCode,
+  placeNexusDeviceSplitSlot,
   planNexusDeviceSplit,
   prepareNexusDeviceSplit,
   redactNexusDeviceSplit,
@@ -51,6 +67,7 @@ const USER = '0198a1b2-0000-7000-8000-0000000000aa';
 const USER2 = '0198a1b2-0000-7000-8000-0000000000bb';
 const OLD_ID = '0198a1b2-0000-7000-8000-00000000c0de';
 const NEW_ID = '0198a1b2-0000-7000-8000-00000000f4e5';
+const THIRD_ID = '0198a1b2-0000-7000-8000-00000000abcd';
 const OLD_CRED = '0198ffff-0000-7000-8000-000000000001';
 const NEW_CRED_A = '0198ffff-0000-7000-8000-00000000000a';
 const NEW_CRED_B = '0198ffff-0000-7000-8000-00000000000b';
@@ -74,7 +91,9 @@ const ALL_SECRETS = [...OLD_SECRETS, ...NEW_KEY_SECRETS, NEW_TOKEN_A, NEW_TOKEN_
 
 const T0 = Date.parse('2026-12-01T00:00:00.000Z');
 const at = (ms: number): string => new Date(T0 + ms).toISOString();
-const LIMIT = NEXUS_DEVICE_SPLIT_ENROL_SESSION_MAX_AGE_MS;
+const LIMITS = NEXUS_DEVICE_SPLIT_LIMITS;
+const LIMIT = LIMITS.enrolSessionMaxAgeMs;
+const SKEW = LIMITS.serverClockSkewToleranceMs;
 
 function publicKey(marker: string): string {
   return `${marker.padEnd(43, 'P')}=`;
@@ -88,6 +107,26 @@ const NEW_KEYS: NexusDeviceKeys = {
   encryption: { publicKey: publicKey('newENCpub'), privateKey: NEW_ENC_PRIV },
   signing: { publicKey: publicKey('newSIGpub'), privateKey: NEW_SIG_PRIV },
 };
+const THIRD_KEYS: NexusDeviceKeys = {
+  encryption: { publicKey: publicKey('thirdENCpub'), privateKey: `${canary('thirdENCpriv')}=` },
+  signing: { publicKey: publicKey('thirdSIGpub'), privateKey: `${canary('thirdSIGpriv')}=` },
+};
+
+function fingerprints(keys: NexusDeviceKeys): NexusDeviceSplitKeyFingerprints {
+  return {
+    signing: nexusDeviceSplitKeyFingerprint(keys.signing.publicKey),
+    encryption: nexusDeviceSplitKeyFingerprint(keys.encryption.publicKey),
+  };
+}
+const OLD_FP = fingerprints(OLD_KEYS);
+const NEW_FP = fingerprints(NEW_KEYS);
+const THIRD_FP = fingerprints(THIRD_KEYS);
+
+const SCOPES: NexusDeviceCurrentCredential['scopes'] = ['account:read', 'sync:read', 'sync:write'];
+/** Server issuance time of the copied credential. */
+const OLD_ISSUED = at(-3_600_000);
+/** Server issuance time of the new credential. */
+const NEW_ISSUED = at(3_500);
 
 function copiedEntry(extra: Partial<NexusDeviceEntry> = {}): NexusDeviceEntry {
   return {
@@ -99,7 +138,7 @@ function copiedEntry(extra: Partial<NexusDeviceEntry> = {}): NexusDeviceEntry {
       token: OLD_TOKEN,
       profile: 'device',
       scopes: ['account:read', 'sync:read'],
-      createdAt: at(-3_600_000),
+      createdAt: OLD_ISSUED,
     },
     pending: null,
     pendingSignOut: null,
@@ -108,39 +147,19 @@ function copiedEntry(extra: Partial<NexusDeviceEntry> = {}): NexusDeviceEntry {
   };
 }
 
-function unrelatedEntry(deviceId: string, marker: string): NexusDeviceEntry {
-  return {
-    deviceId,
-    createdAt: at(-86_400_000),
-    keys: {
-      encryption: { publicKey: publicKey(`${marker}E`), privateKey: `${canary(`${marker}e`)}=` },
-      signing: { publicKey: publicKey(`${marker}S`), privateKey: `${canary(`${marker}s`)}=` },
-    },
-    current: {
-      credentialId: '0198ffff-0000-7000-8000-0000000000f1',
-      token: `cnx_d1_${canary(marker)}`,
-      profile: 'device',
-      scopes: ['account:read'],
-      createdAt: at(-3_600_000),
-    },
-    pending: null,
-    pendingSignOut: null,
-    pendingRevoke: null,
-  };
-}
+const present = (entry: NexusDeviceEntry = copiedEntry()): NexusDeviceSplitSlot => ({
+  kind: 'present',
+  readUnderLock: true,
+  entry,
+});
+const ABSENT: NexusDeviceSplitSlot = { kind: 'absent', readUnderLock: true };
 
-/** The device file's entries: the copied one and two unrelated accounts. */
-function devicesWith(entry: NexusDeviceEntry | null = copiedEntry()): NexusDeviceSplitDevices {
-  return {
-    [API]: {
-      ...(entry ? { [USER]: entry } : {}),
-      [USER2]: unrelatedEntry('0198a1b2-0000-7000-8000-0000000000e1', 'unrelatedSameOrigin'),
-    },
-    [OTHER_API]: {
-      [USER]: unrelatedEntry('0198a1b2-0000-7000-8000-0000000000e2', 'unrelatedOtherOrigin'),
-    },
-  };
-}
+const TODAY: NexusDeviceSplitServerContract = {
+  idempotentIntent: false,
+  issuanceGeneration: false,
+};
+const FULL: NexusDeviceSplitServerContract = { idempotentIntent: true, issuanceGeneration: true };
+const FENCE_OK = { otherVersionsMayAct: false } as const;
 
 function prepareInput(
   extra: Partial<NexusDeviceSplitPrepareInput> = {},
@@ -149,10 +168,29 @@ function prepareInput(
     attemptId: ATTEMPT,
     origin: API,
     userId: USER,
-    devices: devicesWith(),
+    currentSlot: present(),
     expected: { oldDeviceId: OLD_ID, oldCredentialId: OLD_CRED },
     observedLocalDeviceId: OLD_ID,
-    oldCredential: { status: 'revoked', revokedReason: 'reenrolled' },
+    oldCredential: {
+      source: 'received-error',
+      observedAt: at(-60_000),
+      kind: 'revoked',
+      revokedReason: 'reenrolled',
+    },
+    copyEvidence: {
+      ownerAsserted: true,
+      attemptId: ATTEMPT,
+      assertedAt: at(-30_000),
+      physicalIdentity: 'mismatch',
+    },
+    existingDevices: {
+      source: 'session-device-list',
+      observedAt: at(-20_000),
+      devices: [
+        { deviceId: OLD_ID, keys: OLD_FP },
+        { deviceId: THIRD_ID, keys: THIRD_FP },
+      ],
+    },
     newDeviceId: NEW_ID,
     newKeys: structuredClone(NEW_KEYS),
     at: at(0),
@@ -160,70 +198,195 @@ function prepareInput(
   };
 }
 
-function credential(id: string, token: string): NexusDeviceCurrentCredential {
-  return {
-    credentialId: id,
-    token,
-    profile: 'device',
-    scopes: ['account:read', 'sync:read', 'sync:write'],
-    createdAt: at(5_000),
-  };
+function credential(id = NEW_CRED_A, token = NEW_TOKEN_A): NexusDeviceCurrentCredential {
+  return { credentialId: id, token, profile: 'device', scopes: [...SCOPES], createdAt: NEW_ISSUED };
 }
 
 const SESSION_1 = at(1_000);
-const send = (n: number, session = SESSION_1, when = 2_000): NexusDeviceSplitEvent => ({
-  type: 'send',
-  sendNumber: n,
-  enrolSessionStartedAt: session,
-  at: at(when),
-});
-const issued = (n: number, id = NEW_CRED_A, token = NEW_TOKEN_A): NexusDeviceSplitEvent => ({
-  type: 'response',
-  sendNumber: n,
-  at: at(6_000),
-  outcome: { kind: 'issued', deviceId: NEW_ID, credential: credential(id, token) },
-});
-const lost = (n: number): NexusDeviceSplitEvent => ({
-  type: 'response',
-  sendNumber: n,
-  at: at(7_000),
-  outcome: { kind: 'unknown' },
-});
-const refused409 = (n: number): NexusDeviceSplitEvent => ({
-  type: 'response',
-  sendNumber: n,
-  at: at(6_000),
-  outcome: { kind: 'refused', status: 409, reason: 'device-keys-changed' },
-});
-const expire = (n: number, when = 1_000 + LIMIT): NexusDeviceSplitEvent => ({
-  type: 'expire-session',
-  sendNumber: n,
-  at: at(when),
-});
-const verify = (id = NEW_CRED_A): NexusDeviceSplitEvent => ({
-  type: 'verify',
-  at: at(8_000),
-  outcome: { kind: 'confirmed', userId: USER, deviceId: NEW_ID, credentialId: id },
-});
-const install = (canonical: NexusDeviceEntry | null = copiedEntry()): NexusDeviceSplitEvent => ({
-  type: 'install',
-  at: at(9_000),
-  canonical,
-});
-const PROOF: NexusDeviceSplitPurgeProof = {
-  assertion: 'destroy-quarantined-copied-credential',
-  expected: { oldDeviceId: OLD_ID, oldCredentialId: OLD_CRED },
-  otherHolder: { deviceId: OLD_ID, state: 'active', signedInAt: at(-60_000) },
-  ownCredentialLive: { deviceId: NEW_ID, credentialId: NEW_CRED_A },
-};
-const purge = (proof: NexusDeviceSplitPurgeProof = PROOF): NexusDeviceSplitEvent => ({
-  type: 'purge',
-  at: at(10_000),
-  proof,
-});
 
-function prepared(): NexusDeviceSplitRecord {
-  const result = prepareNexusDeviceSplit(prepareInput());
+/** E2 made with the NEW credential shortly before `when`. */
+function whoamiAt(when: number, credentialId = NEW_CRED_A): NexusDeviceSplitWhoami {
+  return {
+    source: 'whoami-new-credential',
+    observedAt: at(when - 500),
+    serverTime: at(when - 600),
+    user: { id: USER },
+    credential: { kind: 'device', credentialId, profile: 'device', scopes: [...SCOPES] },
+    device: { deviceId: NEW_ID, keys: NEW_FP },
+  };
+}
+
+function newFacts(extra: Partial<NexusDeviceSplitDeviceFacts> = {}): NexusDeviceSplitDeviceFacts {
+  return {
+    deviceId: NEW_ID,
+    state: 'active',
+    keys: NEW_FP,
+    access: {
+      profile: 'device',
+      scopes: [...SCOPES],
+      signedInAt: NEW_ISSUED,
+      idleExpiresAt: at(90 * 86_400_000),
+    },
+    generation: 'gen-new-1',
+    ...extra,
+  };
+}
+
+function oldFacts(extra: Partial<NexusDeviceSplitDeviceFacts> = {}): NexusDeviceSplitDeviceFacts {
+  return {
+    deviceId: OLD_ID,
+    state: 'active',
+    keys: OLD_FP,
+    access: {
+      profile: 'device',
+      scopes: ['account:read', 'sync:read'],
+      signedInAt: at(-600_000),
+      idleExpiresAt: at(80 * 86_400_000),
+    },
+    generation: 'gen-old-7',
+    ...extra,
+  };
+}
+
+/** Session-authenticated device reads plus E2 with the new credential, shortly before `when`. */
+function recon(
+  when: number,
+  extra: Partial<NexusDeviceSplitReconciliation> = {},
+): NexusDeviceSplitReconciliation {
+  return {
+    source: 'session-device-detail',
+    observedAt: at(when - 400),
+    newDevice: newFacts(),
+    oldDevice: oldFacts(),
+    whoami: whoamiAt(when),
+    ...extra,
+  };
+}
+
+function committed(
+  when: number,
+  extra: Partial<Extract<NexusDeviceSplitIntentStatus, { kind: 'committed' }>> = {},
+): NexusDeviceSplitIntentStatus {
+  return {
+    kind: 'committed',
+    observedAt: at(when - 300),
+    attemptId: ATTEMPT,
+    deviceId: NEW_ID,
+    keys: NEW_FP,
+    credentialId: NEW_CRED_A,
+    issuedAt: NEW_ISSUED,
+    credential: null,
+    ...extra,
+  };
+}
+
+/** Event builders. Every time is an offset from T0; defaults follow one monotonic story. */
+const ev = {
+  send: (
+    n: number,
+    when = 2_000,
+    session = SESSION_1,
+    serverContract: NexusDeviceSplitServerContract = FULL,
+    mixedVersionFence: { otherVersionsMayAct: boolean } = FENCE_OK,
+  ): NexusDeviceSplitEvent => ({
+    type: 'send',
+    sendNumber: n,
+    enrolSessionStartedAt: session,
+    at: at(when),
+    serverContract,
+    mixedVersionFence,
+  }),
+  lost: (n: number, when = 3_000): NexusDeviceSplitEvent => ({
+    type: 'response',
+    sendNumber: n,
+    at: at(when),
+    outcome: { kind: 'unknown' },
+  }),
+  issued: (n: number, when = 4_000, cred = credential()): NexusDeviceSplitEvent => ({
+    type: 'response',
+    sendNumber: n,
+    at: at(when),
+    outcome: { kind: 'issued', deviceId: NEW_ID, credential: cred },
+  }),
+  refused: (
+    n: number,
+    when = 4_000,
+    reason: string | null = 'device-keys-changed',
+  ): NexusDeviceSplitEvent => ({
+    type: 'response',
+    sendNumber: n,
+    at: at(when),
+    outcome: { kind: 'refused', status: 409, reason },
+  }),
+  sessionRejected: (n: number, when = 4_000): NexusDeviceSplitEvent => ({
+    type: 'response',
+    sendNumber: n,
+    at: at(when),
+    outcome: { kind: 'session-rejected' },
+  }),
+  expire: (n: number, when = 1_000 + LIMIT): NexusDeviceSplitEvent => ({
+    type: 'expire-session',
+    sendNumber: n,
+    at: at(when),
+  }),
+  reconcile: (
+    when: number,
+    serverContract: NexusDeviceSplitServerContract,
+    status: NexusDeviceSplitIntentStatus = { kind: 'unknown' },
+  ): NexusDeviceSplitEvent => ({ type: 'reconcile', at: at(when), serverContract, status }),
+  verify: (
+    when = 6_000,
+    whoami: NexusDeviceSplitWhoami = whoamiAt(when),
+  ): NexusDeviceSplitEvent => ({
+    type: 'verify',
+    at: at(when),
+    outcome: { kind: 'confirmed', whoami },
+  }),
+  unconfirmed: (
+    when = 6_000,
+    cause: 'no-answer' | 'untyped-refusal' = 'no-answer',
+  ): NexusDeviceSplitEvent => ({
+    type: 'verify',
+    at: at(when),
+    outcome: { kind: 'unconfirmed', cause },
+  }),
+  revoked: (
+    when = 6_000,
+    revokedReason: 'reenrolled' | 'rotated' = 'reenrolled',
+  ): NexusDeviceSplitEvent => ({
+    type: 'verify',
+    at: at(when),
+    outcome: { kind: 'revoked', revokedReason },
+  }),
+  install: (
+    when = 8_000,
+    currentSlot: NexusDeviceSplitSlot = present(),
+    reconciliation: NexusDeviceSplitReconciliation | null = recon(when),
+    serverContract: NexusDeviceSplitServerContract = FULL,
+  ): NexusDeviceSplitEvent => ({
+    type: 'install',
+    at: at(when),
+    currentSlot,
+    reconciliation,
+    serverContract,
+  }),
+  purge: (
+    when = 10_000,
+    reconciliation: NexusDeviceSplitReconciliation | null = recon(when),
+    serverContract: NexusDeviceSplitServerContract = FULL,
+    assertion = 'destroy-quarantined-copied-credential',
+    expected = { oldDeviceId: OLD_ID, oldCredentialId: OLD_CRED },
+  ): NexusDeviceSplitEvent => ({
+    type: 'purge',
+    at: at(when),
+    serverContract,
+    reconciliation,
+    proof: { assertion: assertion as 'destroy-quarantined-copied-credential', expected },
+  }),
+};
+
+function prepared(extra: Partial<NexusDeviceSplitPrepareInput> = {}): NexusDeviceSplitRecord {
+  const result = prepareNexusDeviceSplit(prepareInput(extra));
   if (!result.ok) throw new Error(`prepare refused: ${result.refusal.code}`);
   return result.record;
 }
@@ -242,24 +405,22 @@ function run(
   return current;
 }
 
-/** Apply events, keeping the record on a refusal (a replay may refuse). */
-function replay(
-  record: NexusDeviceSplitRecord,
-  events: readonly NexusDeviceSplitEvent[],
-): NexusDeviceSplitRecord {
-  return events.reduce((r, e) => applyNexusDeviceSplitEvent(r, e).record ?? r, record);
+function code(result: NexusDeviceSplitResult): string {
+  return result.ok ? 'ok' : result.refusal.code;
 }
 
-/** The shortest accepted event sequence into each state. */
+/** An accepted event sequence into each state. */
 const PATHS: Readonly<Record<NexusDeviceSplitState, readonly NexusDeviceSplitEvent[]>> = {
   prepared: [],
-  sent: [send(1)],
-  'session-expired': [send(1), expire(1)],
-  issued: [send(1), issued(1)],
-  verified: [send(1), issued(1), verify()],
-  installed: [send(1), issued(1), verify(), install()],
-  purged: [send(1), issued(1), verify(), install(), purge()],
-  refused: [send(1), refused409(1)],
+  sent: [ev.send(1)],
+  'session-expired': [ev.send(1), ev.expire(1)],
+  'awaiting-server-contract': [ev.send(1), ev.lost(1), ev.reconcile(3_500, TODAY)],
+  issued: [ev.send(1), ev.issued(1)],
+  'issued-unverified': [ev.send(1), ev.issued(1), ev.unconfirmed()],
+  verified: [ev.send(1), ev.issued(1), ev.verify()],
+  installed: [ev.send(1), ev.issued(1), ev.verify(), ev.install()],
+  purged: [ev.send(1), ev.issued(1), ev.verify(), ev.install(), ev.purge()],
+  refused: [ev.send(1), ev.refused(1)],
 };
 
 function inState(state: NexusDeviceSplitState): NexusDeviceSplitRecord {
@@ -268,77 +429,107 @@ function inState(state: NexusDeviceSplitState): NexusDeviceSplitRecord {
   return record;
 }
 
-/** Every event shape the model knows, valid and not, plus garbage. */
-function everyEvent(): NexusDeviceSplitEvent[] {
-  const SESSION_2 = at(2_000 + LIMIT);
+/** The entry an installed record puts in the canonical slot. */
+function installedEntry(cred = credential()): NexusDeviceEntry {
+  return {
+    deviceId: NEW_ID,
+    createdAt: cred.createdAt,
+    keys: NEW_KEYS,
+    current: cred,
+    pending: null,
+    pendingSignOut: null,
+    pendingRevoke: null,
+  };
+}
+
+/** Milliseconds after T0 at which the record last changed. */
+function clockOf(record: NexusDeviceSplitRecord): number {
+  return Date.parse(redactNexusDeviceSplit(record).timestamps.updatedAt) - T0;
+}
+
+/**
+ * Every event shape the model knows, valid and not, plus garbage, all timed
+ * at or after `b` so a late state is not refused for its clock alone.
+ */
+function everyEvent(b: number): NexusDeviceSplitEvent[] {
+  const t = b + 1_000;
+  const session2 = at(b + 500);
   return [
-    send(1),
-    send(2),
-    send(3),
-    send(0),
-    send(1, at(500)),
-    send(2, SESSION_2, 3_000 + LIMIT),
-    send(2, SESSION_1, 5_000 + LIMIT),
-    send(2, 'not-a-time'),
-    issued(1),
-    issued(2),
-    issued(1, NEW_CRED_B, NEW_TOKEN_B),
+    ev.send(1, t),
+    ev.send(2, t),
+    ev.send(2, t, SESSION_1, TODAY),
+    ev.send(2, t, session2, FULL),
+    ev.send(2, t, session2, TODAY),
+    ev.send(2, t, session2, FULL, { otherVersionsMayAct: true }),
+    ev.send(1, t, SESSION_1, FULL, { otherVersionsMayAct: true }),
+    ev.send(3, t),
+    ev.send(3, t, session2, TODAY),
+    ev.send(0, t),
+    ev.send(2, t, 'not-a-time'),
+    ev.send(1, b - 5_000),
+    ev.lost(1, t),
+    ev.lost(2, t),
+    ev.issued(1, t),
+    ev.issued(2, t),
+    ev.issued(1, t, credential(NEW_CRED_B, NEW_TOKEN_B)),
+    ev.issued(2, t, credential(NEW_CRED_B, NEW_TOKEN_B)),
+    ev.issued(1, t, { ...credential(), createdAt: 'no-server-time' }),
     {
       type: 'response',
       sendNumber: 1,
-      at: at(6_000),
-      outcome: {
-        kind: 'issued',
-        deviceId: OLD_ID,
-        credential: credential(NEW_CRED_A, NEW_TOKEN_A),
-      },
+      at: at(t),
+      outcome: { kind: 'issued', deviceId: OLD_ID, credential: credential() },
     },
-    lost(1),
-    lost(2),
-    refused409(1),
-    refused409(2),
-    {
-      type: 'response',
-      sendNumber: 1,
-      at: at(6_000),
-      outcome: { kind: 'refused', status: 403, reason: 'device-limit' },
-    },
-    { type: 'response', sendNumber: 1, at: at(6_000), outcome: { kind: 'session-rejected' } },
-    expire(1),
-    expire(2),
-    expire(1, 2_000),
-    verify(),
-    verify(NEW_CRED_B),
-    { type: 'verify', at: at(8_000), outcome: { kind: 'unknown' } },
-    { type: 'verify', at: at(8_000), outcome: { kind: 'rejected' } },
-    {
-      type: 'verify',
-      at: at(8_000),
-      outcome: { kind: 'confirmed', userId: USER2, deviceId: NEW_ID, credentialId: NEW_CRED_A },
-    },
-    {
-      type: 'verify',
-      at: at(8_000),
-      outcome: { kind: 'confirmed', userId: USER, deviceId: OLD_ID, credentialId: OLD_CRED },
-    },
-    install(),
-    install(null),
-    install(copiedEntry({ deviceId: NEW_ID })),
-    install(
-      copiedEntry({
-        pendingRevoke: {
-          credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-          requestedAt: at(0),
-        },
-      }),
-    ),
-    purge(),
-    purge({ ...PROOF, otherHolder: { ...PROOF.otherHolder, state: 'revoked' } }),
-    purge({ ...PROOF, expected: { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED } }),
+    ev.refused(1, t),
+    ev.refused(2, t),
+    ev.refused(1, t, `leak ${OLD_TOKEN}`),
+    ev.sessionRejected(1, t),
+    ev.expire(1, t),
+    ev.expire(1, t + LIMIT),
+    ev.expire(2, t + LIMIT),
+    ev.reconcile(t, TODAY),
+    ev.reconcile(t, FULL),
+    ev.reconcile(t, FULL, committed(t)),
+    ev.reconcile(t, FULL, committed(t, { credential: credential() })),
+    ev.reconcile(t, FULL, committed(t, { credentialId: NEW_CRED_B })),
+    ev.reconcile(t, FULL, committed(t, { deviceId: OLD_ID })),
+    ev.reconcile(t, FULL, committed(t, { keys: OLD_FP })),
+    ev.reconcile(t, FULL, committed(t, { attemptId: 'another-attempt-000' })),
+    ev.reconcile(t, FULL, committed(t, { issuedAt: null })),
+    ev.reconcile(t, FULL, { kind: 'not-committed', attemptId: ATTEMPT, observedAt: at(t - 100) }),
+    ev.reconcile(t, TODAY, committed(t, { credential: credential() })),
+    ev.verify(t),
+    ev.verify(t, whoamiAt(t, NEW_CRED_B)),
+    ev.verify(t, { ...whoamiAt(t), user: { id: USER2 } }),
+    ev.verify(t, {
+      ...whoamiAt(t),
+      credential: { kind: 'session', credentialId: null, profile: null, scopes: [...SCOPES] },
+    }),
+    ev.verify(t, { ...whoamiAt(t), observedAt: at(t - 3_600_000) }),
+    ev.unconfirmed(t),
+    ev.unconfirmed(t, 'untyped-refusal'),
+    ev.revoked(t),
+    ev.revoked(t, 'rotated'),
+    ev.install(t),
+    ev.install(t, present(), null),
+    ev.install(t, ABSENT),
+    ev.install(t, present(installedEntry())),
+    ev.install(t, present(installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B)))),
+    ev.install(t, present(copiedEntry({ deviceId: THIRD_ID }))),
+    ev.install(t, { kind: 'present', readUnderLock: false as never, entry: copiedEntry() }),
+    ev.install(t, present(), recon(t, { newDevice: newFacts({ keys: OLD_FP }) })),
+    ev.install(t, present(), recon(t, { whoami: whoamiAt(t, NEW_CRED_B) })),
+    ev.purge(t),
+    ev.purge(t, recon(t), TODAY),
+    ev.purge(t, null),
+    ev.purge(t, recon(t, { oldDevice: oldFacts({ generation: null }) })),
+    ev.purge(t, recon(t), FULL, 'yes'),
+    ev.purge(t, recon(t), FULL, undefined, { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED }),
     // Not events of this model: there is no way back to the copied identity.
-    { type: 'rollback', at: at(1) } as never,
+    { type: 'rollback', at: at(t) } as never,
     { type: 'abort' } as never,
-    { type: 'restore-copied-identity', at: at(1) } as never,
+    { type: 'restore-copied-identity', at: at(t) } as never,
+    { type: 'resend', at: at(t) } as never,
     {} as never,
   ];
 }
@@ -347,19 +538,27 @@ const RANK: Readonly<Record<NexusDeviceSplitState, number>> = {
   prepared: 0,
   sent: 1,
   'session-expired': 1,
+  'awaiting-server-contract': 1,
   issued: 2,
+  'issued-unverified': 2,
   refused: 2,
   verified: 3,
   installed: 4,
   purged: 5,
 };
 
-/** The defined edges. `sent` to `sent` is a re-send; no other state changes in place. */
+/**
+ * The defined edges. `sent` and `awaiting-server-contract` may also change
+ * in place (an idempotent further send under a server contract; a reconciled
+ * credential id recorded); no other state does.
+ */
 const EDGES: Readonly<Record<NexusDeviceSplitState, readonly NexusDeviceSplitState[]>> = {
   prepared: ['sent'],
-  sent: ['sent', 'issued', 'session-expired', 'refused'],
+  sent: ['sent', 'issued', 'session-expired', 'awaiting-server-contract', 'refused'],
   'session-expired': ['sent'],
-  issued: ['verified'],
+  'awaiting-server-contract': ['awaiting-server-contract', 'sent', 'issued'],
+  issued: ['verified', 'issued-unverified', 'refused'],
+  'issued-unverified': ['verified', 'refused'],
   verified: ['installed'],
   installed: ['purged'],
   purged: [],
@@ -386,12 +585,105 @@ function surfaces(record: NexusDeviceSplitRecord): string {
   ].join('\n');
 }
 
-describe('prepareNexusDeviceSplit: quarantine and the CAS precondition', () => {
-  it('prepares a record for the expected copied entry and changes no entry', () => {
+interface WalkEdge {
+  readonly from: NexusDeviceSplitRecord;
+  readonly event: NexusDeviceSplitEvent;
+  readonly result: NexusDeviceSplitResult;
+}
+
+/**
+ * Every record reachable from `prepared` through the event catalogue. The
+ * catalogue is finite and records are deduplicated by their serialised form
+ * with the clock masked, so the walk ends.
+ */
+function explore(): {
+  readonly nodes: readonly NexusDeviceSplitRecord[];
+  readonly edges: readonly WalkEdge[];
+} {
+  const start = prepared();
+  const shapeOf = (record: NexusDeviceSplitRecord): string =>
+    serializeNexusDeviceSplit(record).replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, 'T');
+  const seen = new Set([shapeOf(start)]);
+  const nodes = [start];
+  const edges: WalkEdge[] = [];
+  for (let i = 0; i < nodes.length && nodes.length < 4_000; i += 1) {
+    const from = nodes[i];
+    if (!from) break;
+    for (const event of everyEvent(clockOf(from))) {
+      const result = applyNexusDeviceSplitEvent(from, event);
+      edges.push({ from, event, result });
+      if (!result.ok || !result.changed) continue;
+      const shape = shapeOf(result.record);
+      if (seen.has(shape)) continue;
+      seen.add(shape);
+      nodes.push(result.record);
+    }
+  }
+  return { nodes, edges };
+}
+
+let walk: ReturnType<typeof explore> | null = null;
+function theWalk(): ReturnType<typeof explore> {
+  walk ??= explore();
+  return walk;
+}
+
+describe('the module is inert', () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const source = readFileSync(join(here, '..', 'nexus-device-split.ts'), 'utf-8');
+  const contracts = readFileSync(
+    join(here, '..', '..', '..', '..', 'contracts', 'src', 'nexus-device-split.ts'),
+    'utf-8',
+  );
+
+  it('imports only node:crypto and the contracts const data at run time, and types from the device store', () => {
+    const specifiers = [...source.matchAll(/^import (type )?[^;]*? from '([^']+)';/gms)].map(
+      (m) => `${m[1] ? 'type ' : ''}${m[2]}`,
+    );
+    expect(specifiers.sort()).toEqual([
+      '@cleocode/contracts/nexus-device-split.js',
+      'node:crypto',
+      'type ./nexus-device.js',
+    ]);
+    expect(source).not.toMatch(/\bimport\s*\(/);
+    expect(source).not.toMatch(/\brequire\s*\(/);
+    for (const banned of [
+      'node:fs',
+      'node:net',
+      'node:http',
+      'node:https',
+      'node:child_process',
+      'nexus-enrol',
+      'nexus-logout',
+      'fetch(',
+      'process.env',
+      'Date.now',
+      'new Date()',
+    ]) {
+      expect(source, banned).not.toContain(banned);
+    }
+  });
+
+  it('the contracts file is types and const data only: it imports nothing', () => {
+    expect(contracts).not.toMatch(/^import /m);
+    expect(contracts).not.toMatch(/^export (async )?function /m);
+    expect(contracts).not.toMatch(/^export class /m);
+  });
+
+  it('fingerprints are SHA256: and unpadded base64 of the raw public key, as the server prints them', () => {
+    const key = NEW_KEYS.signing.publicKey;
+    const digest = createHash('sha256').update(Buffer.from(key, 'base64')).digest('base64');
+    expect(nexusDeviceSplitKeyFingerprint(key)).toBe(`SHA256:${digest.replace(/=+$/, '')}`);
+    expect(NEW_FP.signing).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+  });
+});
+
+describe('prepareNexusDeviceSplit: quarantine and its preconditions', () => {
+  it('prepares a record for the expected copied entry', () => {
     const input = prepareInput();
-    const before = JSON.stringify(input.devices);
+    const before = JSON.stringify(input);
     const result = prepareNexusDeviceSplit(input);
-    expect(result.ok).toBe(true);
+    expect(code(result)).toBe('ok');
     if (!result.ok) return;
     expect(result.changed).toBe(true);
     const view = redactNexusDeviceSplit(result.record);
@@ -403,444 +695,951 @@ describe('prepareNexusDeviceSplit: quarantine and the CAS precondition', () => {
       oldCredentialId: OLD_CRED,
       observedLocalDeviceId: OLD_ID,
       newDeviceId: NEW_ID,
+      newKeyFingerprints: NEW_FP,
+      oldKeyFingerprints: OLD_FP,
       newCredentialId: null,
+      newCredentialIssuedAt: null,
+      reconciledCredentialId: null,
+      serverContract: null,
       state: 'prepared',
       sendCount: 0,
       enrolSessionStartedAt: null,
       displacedReason: 'reenrolled',
+      hold: null,
       quarantine: 'held',
       next: 'send-enrol',
     });
-    expect(view.newPublicKeys).toEqual({
-      encryption: NEW_KEYS.encryption.publicKey,
-      signing: NEW_KEYS.signing.publicKey,
-    });
     expect(view.timestamps.preparedAt).toBe(at(0));
-    expect(JSON.stringify(input.devices)).toBe(before);
-    // The canonical entries are exactly the ones passed in: nothing is written before install.
-    expect(nexusDeviceSplitCanonicalDevices(result.record, input.devices)).toBe(input.devices);
+    expect(view.timestamps.updatedAt).toBe(at(0));
+    expect(JSON.stringify(input)).toBe(before);
   });
 
   it('quarantines the copied entry verbatim, even when it carries redacting guards', () => {
     const entry = guardNexusDeviceSecrets(copiedEntry());
     // The guard hides secrets from JSON.stringify: a naive copy would lose them.
     expect(JSON.stringify(entry)).not.toContain(OLD_TOKEN);
-    const result = prepareNexusDeviceSplit(prepareInput({ devices: devicesWith(entry) }));
-    if (!result.ok) throw new Error(result.refusal.code);
-    expect(exportNexusDeviceSplit(result.record).quarantined).toEqual(copiedEntry());
+    const record = prepared({ currentSlot: present(entry) });
+    expect(exportNexusDeviceSplit(record).quarantined).toEqual(copiedEntry());
   });
 
-  it('accepts a displaced credential whose reason is reenrolled, rotated or absent', () => {
-    for (const revokedReason of ['reenrolled', 'rotated', null] as const) {
+  it('accepts only a credential an error ALREADY RECEIVED showed dead with an explicit reason', () => {
+    for (const revokedReason of ['reenrolled', 'rotated'] as const) {
       const result = prepareNexusDeviceSplit(
-        prepareInput({ oldCredential: { status: 'revoked', revokedReason } }),
+        prepareInput({
+          oldCredential: {
+            source: 'received-error',
+            observedAt: at(-60_000),
+            kind: 'revoked',
+            revokedReason,
+          },
+        }),
       );
-      expect(result.ok).toBe(true);
+      expect(code(result)).toBe('ok');
+      if (result.ok) {
+        expect(redactNexusDeviceSplit(result.record).displacedReason).toBe(revokedReason);
+      }
     }
   });
 
-  const refusals: ReadonlyArray<readonly [string, Partial<NexusDeviceSplitPrepareInput>, string]> =
-    [
-      [
-        'another old device id',
-        { expected: { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED } },
-        'cas-mismatch',
-      ],
-      [
-        'another old credential id',
-        { expected: { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A } },
-        'cas-mismatch',
-      ],
-      ['an observed local id that differs', { observedLocalDeviceId: NEW_ID }, 'cas-mismatch'],
-      ['no entry for the account', { devices: devicesWith(null) }, 'account-missing'],
-      ['no entry for the origin', { origin: 'https://nowhere.test' }, 'account-missing'],
-      [
-        'an entry with no current credential',
-        { devices: devicesWith(copiedEntry({ current: null })) },
-        'cas-mismatch',
-      ],
-      [
-        'a pending rotation',
-        {
-          devices: devicesWith(
-            copiedEntry({
-              pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(0) },
-            }),
-          ),
-        },
-        'pending-operation',
-      ],
-      [
-        'a pending sign-out',
-        {
-          devices: devicesWith(
-            copiedEntry({
-              pendingSignOut: {
-                credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-                requestedAt: at(0),
-              },
-            }),
-          ),
-        },
-        'pending-operation',
-      ],
-      [
-        'a pending revoke',
-        {
-          devices: devicesWith(
-            copiedEntry({
-              pendingRevoke: {
-                credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-                requestedAt: at(0),
-              },
-            }),
-          ),
-        },
-        'pending-operation',
-      ],
-      [
-        'a retired device',
-        {
-          devices: devicesWith(
-            copiedEntry({
-              retired: [
-                {
-                  deviceId: '0198a1b2-0000-7000-8000-0000000000d9',
-                  kind: 'sign-out',
-                  credentials: [{ credentialId: null, token: NEW_TOKEN_B }],
-                  requestedAt: at(0),
-                },
-              ],
-            }),
-          ),
-        },
-        'pending-operation',
-      ],
-      [
-        'a race candidate',
-        {
-          devices: devicesWith(copiedEntry({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) })),
-        },
-        'pending-operation',
-      ],
-      [
-        'an enrol intent',
-        {
-          devices: devicesWith(
-            copiedEntry({
-              enrolIntent: {
-                deviceId: OLD_ID,
-                kind: 'login',
-                owner: 'd'.repeat(32),
-                startedAt: at(0),
-              },
-            }),
-          ),
-        },
-        'pending-operation',
-      ],
-      [
-        'a live copied credential',
-        { oldCredential: { status: 'live' } },
-        'old-credential-not-displaced',
-      ],
-      [
-        'an unknown copied credential (timeout)',
-        { oldCredential: { status: 'unknown' } },
-        'old-credential-not-displaced',
-      ],
-      [
-        'a credential ended by a sign-out',
-        { oldCredential: { status: 'revoked', revokedReason: 'signed-out' } },
-        'old-credential-not-displaced',
-      ],
-      [
-        'a credential ended by a revoke',
-        { oldCredential: { status: 'revoked', revokedReason: 'revoked' } },
-        'old-credential-not-displaced',
-      ],
-      ['a new id equal to the old one', { newDeviceId: OLD_ID }, 'new-identity-not-fresh'],
-      ['new keys equal to the copied keys', { newKeys: OLD_KEYS }, 'new-identity-not-fresh'],
-      [
-        'one copied key reused',
-        { newKeys: { encryption: NEW_KEYS.encryption, signing: OLD_KEYS.signing } },
-        'new-identity-not-fresh',
-      ],
-      ['a malformed attempt id', { attemptId: 'x' }, 'invalid-input'],
-      ['a malformed new device id', { newDeviceId: 'not-a-uuid' }, 'invalid-input'],
-      ['a malformed time', { at: 'yesterday' }, 'invalid-input'],
-    ];
+  type Case = readonly [string, Partial<NexusDeviceSplitPrepareInput> | null, string];
+  type Old = NexusDeviceSplitPrepareInput['oldCredential'];
+  const observed = (extra: object): Partial<NexusDeviceSplitPrepareInput> => ({
+    oldCredential: {
+      source: 'received-error',
+      observedAt: at(-60_000),
+      kind: 'revoked',
+      revokedReason: 'reenrolled',
+      ...extra,
+    } as Old,
+  });
+  const none = (cause: string): Partial<NexusDeviceSplitPrepareInput> => ({
+    oldCredential: { source: 'none', cause } as Old,
+  });
+  const evidence = (extra: object): Partial<NexusDeviceSplitPrepareInput> => ({
+    copyEvidence: {
+      ownerAsserted: true,
+      attemptId: ATTEMPT,
+      assertedAt: at(-30_000),
+      physicalIdentity: 'mismatch',
+      ...extra,
+    } as NexusDeviceSplitPrepareInput['copyEvidence'],
+  });
+  const listed = (
+    devices: NexusDeviceSplitPrepareInput['existingDevices']['devices'],
+  ): Partial<NexusDeviceSplitPrepareInput> => ({
+    existingDevices: { source: 'session-device-list', observedAt: at(-20_000), devices },
+  });
+  const slot = (extra: Partial<NexusDeviceEntry>): Partial<NexusDeviceSplitPrepareInput> => ({
+    currentSlot: present(copiedEntry(extra)),
+  });
+  const ended = {
+    credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
+    requestedAt: at(-10),
+  };
 
-  it.each(refusals)('refuses %s with no record and no change', (_name, extra, code) => {
-    const input = prepareInput(extra);
-    const before = JSON.stringify(input.devices);
+  const refusals: readonly Case[] = [
+    // The compare-and-swap on the slot.
+    [
+      'another old device id',
+      { expected: { oldDeviceId: THIRD_ID, oldCredentialId: OLD_CRED } },
+      'cas-mismatch',
+    ],
+    [
+      'another old credential id',
+      { expected: { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A } },
+      'cas-mismatch',
+    ],
+    ['an observed local id that differs', { observedLocalDeviceId: THIRD_ID }, 'cas-mismatch'],
+    ['an absent slot', { currentSlot: ABSENT }, 'account-missing'],
+    ['a slot with no current credential', slot({ current: null }), 'cas-mismatch'],
+    ['a slot with no keys', slot({ keys: null }), 'slot-unverified'],
+    [
+      'a slot not read under the lock',
+      { currentSlot: { kind: 'present', readUnderLock: false as never, entry: copiedEntry() } },
+      'slot-unverified',
+    ],
+    [
+      'a malformed slot',
+      { currentSlot: { kind: 'present', readUnderLock: true } as never },
+      'slot-unverified',
+    ],
+    ['a missing slot input', { currentSlot: undefined as never }, 'slot-unverified'],
+    ['an empty map in place of a slot', { currentSlot: {} as never }, 'slot-unverified'],
+    [
+      'a slot with a field the model does not own',
+      { currentSlot: present({ ...copiedEntry(), futureField: 'x' }) },
+      'slot-unverified',
+    ],
+    [
+      'a slot whose credential has an unknown field',
+      slot({ current: { ...credential(OLD_CRED, OLD_TOKEN), extra: 1 } }),
+      'slot-unverified',
+    ],
+    [
+      'a pending rotation',
+      slot({ pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(-10) } }),
+      'pending-operation',
+    ],
+    ['a pending sign-out', slot({ pendingSignOut: ended }), 'pending-operation'],
+    ['a pending revoke', slot({ pendingRevoke: ended }), 'pending-operation'],
+    [
+      'a retired device',
+      slot({
+        retired: [
+          {
+            deviceId: THIRD_ID,
+            kind: 'sign-out',
+            credentials: [{ credentialId: null, token: NEW_TOKEN_B }],
+            requestedAt: at(-10),
+          },
+        ],
+      }),
+      'pending-operation',
+    ],
+    [
+      'a race candidate',
+      slot({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) }),
+      'pending-operation',
+    ],
+    [
+      'an enrol intent',
+      slot({
+        enrolIntent: {
+          deviceId: OLD_ID,
+          kind: 'login',
+          owner: 'd'.repeat(32),
+          startedAt: at(-10),
+        },
+      }),
+      'pending-operation',
+    ],
+    // What was observed about the copied credential, and how.
+    [
+      'a live copied credential',
+      { oldCredential: { source: 'received-error', observedAt: at(-60_000), kind: 'live' } as Old },
+      'old-credential-not-displaced',
+    ],
+    [
+      'a credential ended by a sign-out',
+      observed({ revokedReason: 'signed-out' }),
+      'old-credential-not-displaced',
+    ],
+    [
+      'a credential ended by a revoke',
+      observed({ revokedReason: 'revoked' }),
+      'old-credential-not-displaced',
+    ],
+    ['a 401 with NO reason', observed({ revokedReason: null }), 'observation-incomplete'],
+    [
+      'a reason outside the contract',
+      observed({ revokedReason: 'mystery' }),
+      'observation-incomplete',
+    ],
+    ['no observation: I/O error', none('io-error'), 'observation-incomplete'],
+    ['no observation: corrupt read', none('corrupt-read'), 'observation-incomplete'],
+    ['no observation: unsafe read', none('unsafe-read'), 'observation-incomplete'],
+    ['no observation: network failure', none('network-failure'), 'observation-incomplete'],
+    ['no observation: untyped 401', none('untyped-refusal'), 'observation-incomplete'],
+    [
+      'a session read alone (no explicit reason)',
+      {
+        oldCredential: { source: 'session-read', observedAt: at(-60_000), device: oldFacts() },
+      },
+      'observation-incomplete',
+    ],
+    ['a missing observation', { oldCredential: undefined as never }, 'observation-incomplete'],
+    [
+      'a LIVE PROBE made with the copied credential',
+      observed({ source: 'probe-with-old-credential' }),
+      'old-credential-probe-forbidden',
+    ],
+    [
+      'a probe with the copied credential that answered 200',
+      {
+        oldCredential: {
+          source: 'probe-with-old-credential',
+          observedAt: at(-60_000),
+          kind: 'live',
+        } as Old,
+      },
+      'old-credential-probe-forbidden',
+    ],
+    [
+      'an observation older than its limit',
+      observed({ observedAt: at(-LIMITS.oldCredentialObservationMaxAgeMs - 1) }),
+      'observation-stale',
+    ],
+    ['an observation from the future', observed({ observedAt: at(1) }), 'time-regression'],
+    // That this home is a physical copy.
+    ['no owner assertion', evidence({ ownerAsserted: false }), 'copy-not-established'],
+    [
+      'an owner assertion for another attempt',
+      evidence({ attemptId: 'attempt-someone-else' }),
+      'copy-not-established',
+    ],
+    [
+      'a physical identity that matches',
+      evidence({ physicalIdentity: 'match' }),
+      'copy-not-established',
+    ],
+    [
+      'an unknown physical identity',
+      evidence({ physicalIdentity: 'unknown' }),
+      'copy-not-established',
+    ],
+    ['missing copy evidence', { copyEvidence: undefined as never }, 'copy-not-established'],
+    [
+      'a stale owner assertion',
+      evidence({ assertedAt: at(-LIMITS.copyEvidenceMaxAgeMs - 1) }),
+      'observation-stale',
+    ],
+    ['an owner assertion from the future', evidence({ assertedAt: at(1) }), 'time-regression'],
+    // The new identity must be new against everything seen.
+    ['a new id equal to the old one', { newDeviceId: OLD_ID }, 'new-identity-not-fresh'],
+    [
+      'the old id in UPPERCASE as the new id',
+      { newDeviceId: OLD_ID.toUpperCase() },
+      'new-identity-not-fresh',
+    ],
+    [
+      'an unrelated existing device id as the new id',
+      { newDeviceId: THIRD_ID },
+      'new-identity-not-fresh',
+    ],
+    [
+      'an unrelated existing device id in uppercase',
+      { newDeviceId: THIRD_ID.toUpperCase() },
+      'new-identity-not-fresh',
+    ],
+    ['new keys equal to the copied keys', { newKeys: OLD_KEYS }, 'new-identity-not-fresh'],
+    [
+      'one copied key reused',
+      { newKeys: { encryption: NEW_KEYS.encryption, signing: OLD_KEYS.signing } },
+      'new-identity-not-fresh',
+    ],
+    ['the keys of another listed device', { newKeys: THIRD_KEYS }, 'new-identity-not-fresh'],
+    [
+      'one key of another listed device',
+      { newKeys: { encryption: THIRD_KEYS.encryption, signing: NEW_KEYS.signing } },
+      'new-identity-not-fresh',
+    ],
+    [
+      'a new key listed under the other role',
+      listed([
+        {
+          deviceId: THIRD_ID,
+          keys: { signing: NEW_FP.encryption, encryption: THIRD_FP.encryption },
+        },
+      ]),
+      'new-identity-not-fresh',
+    ],
+    [
+      'the same key for signing and encryption',
+      { newKeys: { encryption: NEW_KEYS.signing, signing: NEW_KEYS.signing } },
+      'invalid-input',
+    ],
+    ['a missing device list', { existingDevices: undefined as never }, 'observation-incomplete'],
+    [
+      'a device list from an unknown source',
+      { existingDevices: { source: 'guess' as never, observedAt: at(-1), devices: [] } },
+      'observation-incomplete',
+    ],
+    [
+      'a stale device list',
+      {
+        existingDevices: {
+          source: 'session-device-list',
+          observedAt: at(-LIMITS.deviceListMaxAgeMs - 1),
+          devices: [],
+        },
+      },
+      'observation-stale',
+    ],
+    ['a malformed listed device', listed([{ deviceId: 'nope', keys: THIRD_FP }]), 'invalid-input'],
+    // Malformed input.
+    ['a malformed attempt id', { attemptId: 'x' }, 'invalid-input'],
+    ['a malformed new device id', { newDeviceId: 'not-a-uuid' }, 'invalid-input'],
+    ['a malformed time', { at: 'yesterday' }, 'invalid-input'],
+    [
+      'malformed keys',
+      {
+        newKeys: {
+          encryption: { publicKey: 'short', privateKey: 'short' },
+          signing: NEW_KEYS.signing,
+        },
+      },
+      'invalid-input',
+    ],
+    [
+      'keys with a field missing',
+      { newKeys: { encryption: NEW_KEYS.encryption } as never },
+      'invalid-input',
+    ],
+    ['keys that are not an object', { newKeys: 'keys' as never }, 'invalid-input'],
+    ['an origin with a path', { origin: `${API}/v1` }, 'invalid-input'],
+    ['an origin with a trailing slash', { origin: `${API}/` }, 'invalid-input'],
+    ['an origin with a query', { origin: `${API}?a=1` }, 'invalid-input'],
+    [
+      'an origin with userinfo',
+      { origin: 'https://user:CANARYpass@api.nexus.test' },
+      'invalid-input',
+    ],
+    ['an origin in uppercase', { origin: 'https://API.NEXUS.TEST' }, 'invalid-input'],
+    ['an http origin', { origin: 'http://api.nexus.test' }, 'invalid-input'],
+    ['an origin that is not a URL', { origin: 'CANARY not a url' }, 'invalid-input'],
+    ['a user id with other characters', { userId: 'user CANARY <x>' }, 'invalid-input'],
+    ['an empty user id', { userId: '' }, 'invalid-input'],
+    ['an input that is not an object', null, 'invalid-input'],
+  ];
+
+  it.each(refusals)('refuses %s with no record and no change', (_name, extra, expected) => {
+    const input = extra === null ? (null as never) : prepareInput(extra);
+    const before = JSON.stringify(input);
     const result = prepareNexusDeviceSplit(input);
-    expect(result.ok).toBe(false);
+    expect(code(result)).toBe(expected);
     if (result.ok) return;
-    expect(result.refusal.code).toBe(code);
     expect(result.refusal.state).toBeNull();
     expect(result.record).toBeNull();
-    expect(JSON.stringify(input.devices)).toBe(before);
+    expect(JSON.stringify(input)).toBe(before);
     expectNoSecret(JSON.stringify(result));
+    expectNoSecret(inspect(result, { depth: 12 }));
+  });
+
+  it('an origin with a port is a normalized origin', () => {
+    const record = prepared({ origin: 'https://api.nexus.test:8443' });
+    expect(redactNexusDeviceSplit(record).origin).toBe('https://api.nexus.test:8443');
+  });
+
+  it('stores ids in canonical lowercase, so an uppercase spelling compares equal', () => {
+    const record = prepared({
+      expected: { oldDeviceId: OLD_ID.toUpperCase(), oldCredentialId: OLD_CRED.toUpperCase() },
+      observedLocalDeviceId: OLD_ID.toUpperCase(),
+      newDeviceId: NEW_ID.toUpperCase(),
+    });
+    expect(redactNexusDeviceSplit(record)).toMatchObject({
+      oldDeviceId: OLD_ID,
+      oldCredentialId: OLD_CRED,
+      observedLocalDeviceId: OLD_ID,
+      newDeviceId: NEW_ID,
+    });
+  });
+
+  it('the freshness limits are injectable', () => {
+    const input = prepareInput();
+    const tight = prepareNexusDeviceSplit(input, { limits: { copyEvidenceMaxAgeMs: 10_000 } });
+    expect(code(tight)).toBe('observation-stale');
+    const exact = prepareNexusDeviceSplit(input, { limits: { copyEvidenceMaxAgeMs: 30_000 } });
+    expect(code(exact)).toBe('ok');
   });
 });
 
-describe('E1 for the new id: unknown outcomes, retries and refusals', () => {
-  it('a timeout or unknown result stays sent, and is the identical record', () => {
-    const sent = run(prepared(), [send(1)]);
-    const result = applyNexusDeviceSplitEvent(sent, lost(1));
-    expect(result.ok).toBe(true);
-    expect(result.record).toBe(sent);
-    expect(sent.state).toBe('sent');
-    expect(redactNexusDeviceSplit(sent).next).toBe('await-answer-or-resend');
-  });
-
-  it('after a lost response the RETRY credential is adopted, never the first', () => {
-    // Send 1 committed on the server (credential A) but its answer was lost.
-    const resent = run(prepared(), [send(1), lost(1), send(2, SESSION_1, 3_000)]);
-    expect(resent.sendCount).toBe(2);
-    // The late answer of send 1 turns up: the retry has displaced it on the server.
-    const late = applyNexusDeviceSplitEvent(resent, issued(1, NEW_CRED_A, NEW_TOKEN_A));
-    expect(late.ok).toBe(false);
-    if (!late.ok) expect(late.refusal.code).toBe('superseded-response');
-    expect(late.record).toBe(resent);
-
-    const adopted = run(resent, [issued(2, NEW_CRED_B, NEW_TOKEN_B)]);
-    expect(adopted.state).toBe('issued');
-    expect(redactNexusDeviceSplit(adopted).newCredentialId).toBe(NEW_CRED_B);
-    expect(exportNexusDeviceSplit(adopted).newCredential?.token).toBe(NEW_TOKEN_B);
-    expect(serializeNexusDeviceSplit(adopted)).not.toContain(NEW_TOKEN_A);
-
-    // Once issued, the first answer still cannot replace it.
-    const after = applyNexusDeviceSplitEvent(adopted, issued(1, NEW_CRED_A, NEW_TOKEN_A));
-    expect(after.ok).toBe(false);
-    expect(after.record).toBe(adopted);
-  });
-
-  it('a re-send keeps the same new device id and keys, and counts', () => {
-    const one = run(prepared(), [send(1)]);
-    const two = run(one, [send(2, SESSION_1, 3_000)]);
-    expect(two.newDeviceId).toBe(NEW_ID);
-    expect(exportNexusDeviceSplit(two).newKeys).toEqual(NEW_KEYS);
-    expect(redactNexusDeviceSplit(two).timestamps).toMatchObject({
-      firstSentAt: at(2_000),
-      lastSentAt: at(3_000),
-    });
-    const skipped = applyNexusDeviceSplitEvent(two, send(4));
-    expect(skipped.ok).toBe(false);
-    if (!skipped.ok) expect(skipped.refusal.code).toBe('send-out-of-order');
-  });
-
-  it('a 409 is a definitive refusal: it never mints a second device id and stays quarantined', () => {
-    const record = run(prepared(), [send(1), refused409(1)]);
+describe('E1 for the new id: one send, then reconciliation or a hold', () => {
+  it('the answer to the ONLY send is taken, with the server issuance time of its credential', () => {
+    const record = run(prepared(), [ev.send(1), ev.issued(1)]);
     const view = redactNexusDeviceSplit(record);
-    expect(view.state).toBe('refused');
-    expect(view.newDeviceId).toBe(NEW_ID);
-    expect(view.serverRefusal).toEqual({ status: 409, reason: 'device-keys-changed' });
-    expect(view.quarantine).toBe('held');
-    expect(view.next).toBe('none');
-    expect(exportNexusDeviceSplit(record).quarantined).toEqual(copiedEntry());
-    for (const event of everyEvent()) {
-      const result = applyNexusDeviceSplitEvent(record, event);
-      expect(result.record).toBe(record);
+    expect(view).toMatchObject({
+      state: 'issued',
+      newCredentialId: NEW_CRED_A,
+      newCredentialIssuedAt: NEW_ISSUED,
+      next: 'verify-credential',
+    });
+    expect(view.timestamps.issuedAt).toBe(at(4_000));
+  });
+
+  it('a credential with no server issuance time is not taken: the attempt holds, nothing is invented', () => {
+    const sent = run(prepared(), [ev.send(1)]);
+    for (const createdAt of ['', 'soon', undefined]) {
+      const result = applyNexusDeviceSplitEvent(
+        sent,
+        ev.issued(1, 4_000, { ...credential(), createdAt } as never),
+      );
+      expect(code(result)).toBe('server-time-missing');
+      expect(result.record).toBe(sent);
     }
   });
 
+  it('a timeout or unknown result stays sent, and is the identical record', () => {
+    const sent = run(prepared(), [ev.send(1)]);
+    const result = applyNexusDeviceSplitEvent(sent, ev.lost(1));
+    expect(result.ok).toBe(true);
+    expect(result.record).toBe(sent);
+    expect(redactNexusDeviceSplit(sent)).toMatchObject({
+      state: 'sent',
+      hold: 'enrol-outcome-unknown',
+      next: 'reconcile-with-server',
+    });
+  });
+
+  it("under today's server a lost answer is never followed by another send: the attempt is held, recoverably", () => {
+    const sent = run(prepared(), [ev.send(1, 2_000, SESSION_1, TODAY), ev.lost(1)]);
+    // E1 would issue a new credential and revoke the one the lost answer carried.
+    const second = applyNexusDeviceSplitEvent(sent, ev.send(2, 3_200, SESSION_1, TODAY));
+    expect(code(second)).toBe('server-contract-missing');
+    expect(second.record).toBe(sent);
+
+    const held = run(sent, [ev.reconcile(3_500, TODAY)]);
+    const view = redactNexusDeviceSplit(held);
+    expect(view).toMatchObject({
+      state: 'awaiting-server-contract',
+      hold: 'server-lacks-idempotent-intent',
+      next: 'await-server-contract',
+      sendCount: 1,
+      newDeviceId: NEW_ID,
+      quarantine: 'held',
+      serverContract: TODAY,
+    });
+    expect(view.timestamps.heldAt).toBe(at(3_500));
+    // Nothing was deleted.
+    const plain = exportNexusDeviceSplit(held);
+    expect(plain.quarantined).toEqual(copiedEntry());
+    expect(plain.newKeys).toEqual(NEW_KEYS);
+    // Still no further send, no adoption of a late answer, and no trust in a status without the contract.
+    const again = applyNexusDeviceSplitEvent(held, ev.send(2, 4_000, SESSION_1, TODAY));
+    expect(code(again)).toBe('server-contract-missing');
+    expect(code(applyNexusDeviceSplitEvent(held, ev.issued(1, 4_000)))).toBe(
+      'reconciliation-required',
+    );
+    const untrusted = applyNexusDeviceSplitEvent(
+      held,
+      ev.reconcile(4_000, TODAY, committed(4_000, { credential: credential() })),
+    );
+    expect(untrusted.record).toBe(held);
+  });
+
+  it('the hold is recoverable once the server can state what it committed', () => {
+    const held = inState('awaiting-server-contract');
+    // An authoritative status that returns the committed credential itself.
+    const direct = run(held, [
+      ev.reconcile(5_000, FULL, committed(5_000, { credential: credential() })),
+    ]);
+    expect(redactNexusDeviceSplit(direct)).toMatchObject({
+      state: 'issued',
+      newCredentialId: NEW_CRED_A,
+      reconciledCredentialId: NEW_CRED_A,
+      newCredentialIssuedAt: NEW_ISSUED,
+    });
+    // Or a status naming only its identity, then an idempotent send that must return that very one.
+    const named = run(held, [ev.reconcile(5_000, FULL, committed(5_000))]);
+    expect(redactNexusDeviceSplit(named)).toMatchObject({
+      state: 'awaiting-server-contract',
+      reconciledCredentialId: NEW_CRED_A,
+    });
+    const second = run(named, [ev.send(2, 6_000, SESSION_1, FULL)]);
+    expect(second.state).toBe('sent');
+    const other = applyNexusDeviceSplitEvent(
+      second,
+      ev.issued(2, 7_000, credential(NEW_CRED_B, NEW_TOKEN_B)),
+    );
+    expect(code(other)).toBe('reconciliation-mismatch');
+    expect(run(second, [ev.issued(2, 7_000)]).state).toBe('issued');
+  });
+
+  it('no answer is adopted just because it is the last one: after a second send only a reconciled identity is taken', () => {
+    const second = run(prepared(), [ev.send(1), ev.lost(1), ev.send(2, 3_200, SESSION_1, FULL)]);
+    expect(second.sendCount).toBe(2);
+    for (const event of [
+      ev.issued(2, 4_000, credential(NEW_CRED_B, NEW_TOKEN_B)),
+      ev.issued(2, 4_000),
+      ev.issued(1, 4_000),
+    ]) {
+      const result = applyNexusDeviceSplitEvent(second, event);
+      expect(code(result)).toBe('reconciliation-required');
+      expect(result.record).toBe(second);
+    }
+  });
+
+  it('a status for another attempt, device, key or credential is a mismatch', () => {
+    const sent = run(prepared(), [ev.send(1), ev.lost(1)]);
+    const wrong = [
+      committed(3_500, { attemptId: 'another-attempt-000' }),
+      committed(3_500, { deviceId: OLD_ID }),
+      committed(3_500, { deviceId: THIRD_ID }),
+      committed(3_500, { keys: OLD_FP }),
+      committed(3_500, { keys: { ...NEW_FP, signing: THIRD_FP.signing } }),
+      committed(3_500, { credentialId: NEW_CRED_B, credential: credential() }),
+    ];
+    for (const status of wrong) {
+      const result = applyNexusDeviceSplitEvent(sent, ev.reconcile(3_500, FULL, status));
+      expect(code(result)).toBe('reconciliation-mismatch');
+      expect(result.record).toBe(sent);
+    }
+    const timeless = ev.reconcile(3_500, FULL, committed(3_500, { issuedAt: null }));
+    expect(code(applyNexusDeviceSplitEvent(sent, timeless))).toBe('server-time-missing');
+    const old = ev.reconcile(3_500, FULL, committed(3_500, { observedAt: at(3_500 - 600_000) }));
+    expect(code(applyNexusDeviceSplitEvent(sent, old))).toBe('observation-stale');
+    // A second status naming another credential contradicts the first.
+    const named = run(sent, [ev.reconcile(3_500, FULL, committed(3_500))]);
+    const other = ev.reconcile(3_600, FULL, committed(3_600, { credentialId: NEW_CRED_B }));
+    expect(code(applyNexusDeviceSplitEvent(named, other))).toBe('reconciliation-mismatch');
+  });
+
+  it('a mixed-version fence refuses every transition that would send', () => {
+    const fence = { otherVersionsMayAct: true };
+    const first = applyNexusDeviceSplitEvent(prepared(), ev.send(1, 2_000, SESSION_1, FULL, fence));
+    expect(code(first)).toBe('mixed-version-fence');
+    const sent = run(prepared(), [ev.send(1)]);
+    const second = applyNexusDeviceSplitEvent(sent, ev.send(2, 3_000, SESSION_1, FULL, fence));
+    expect(code(second)).toBe('mixed-version-fence');
+    // An unstated fence is not a clear one.
+    const unstated = ev.send(1, 2_000, SESSION_1, FULL, {} as never);
+    expect(code(applyNexusDeviceSplitEvent(prepared(), unstated))).toBe('mixed-version-fence');
+  });
+
+  it('a 409 is a definitive refusal: it never mints a second device id and stays quarantined', () => {
+    const record = run(prepared(), [ev.send(1), ev.refused(1)]);
+    const view = redactNexusDeviceSplit(record);
+    expect(view).toMatchObject({
+      state: 'refused',
+      newDeviceId: NEW_ID,
+      serverRefusal: { status: 409, code: 'device-keys-changed' },
+      quarantine: 'held',
+      hold: 'server-refused',
+      next: 'none',
+    });
+    expect(exportNexusDeviceSplit(record).quarantined).toEqual(copiedEntry());
+    for (const event of everyEvent(clockOf(record))) {
+      expect(applyNexusDeviceSplitEvent(record, event).record).toBe(record);
+    }
+  });
+
+  it('a refusal reason is a code from a closed list; any other text is dropped', () => {
+    expect(nexusDeviceSplitServerRefusalCode('device-keys-changed')).toBe('device-keys-changed');
+    expect(nexusDeviceSplitServerRefusalCode(`free text ${OLD_TOKEN}`)).toBe('server-refused');
+    expect(nexusDeviceSplitServerRefusalCode(null)).toBe('server-refused');
+    expect(NEXUS_DEVICE_SPLIT_SERVER_REFUSAL_CODES).toContain('server-refused');
+    const record = run(prepared(), [
+      ev.send(1),
+      ev.refused(1, 4_000, `zzFREETEXTzz ${OLD_TOKEN} CANARYreason`),
+    ]);
+    expect(redactNexusDeviceSplit(record).serverRefusal).toEqual({
+      status: 409,
+      code: 'server-refused',
+    });
+    expectNoSecret(surfaces(record));
+    // Not even the sealed form keeps the text.
+    expect(serializeNexusDeviceSplit(record)).not.toContain('zzFREETEXTzz');
+    expect(serializeNexusDeviceSplit(record)).not.toContain('CANARYreason');
+  });
+
   it('an answer for another device id is refused', () => {
-    const sent = run(prepared(), [send(1)]);
+    const sent = run(prepared(), [ev.send(1)]);
     const result = applyNexusDeviceSplitEvent(sent, {
       type: 'response',
       sendNumber: 1,
-      at: at(6_000),
-      outcome: {
-        kind: 'issued',
-        deviceId: OLD_ID,
-        credential: credential(NEW_CRED_A, NEW_TOKEN_A),
-      },
+      at: at(4_000),
+      outcome: { kind: 'issued', deviceId: OLD_ID, credential: credential() },
     });
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.refusal.code).toBe('device-mismatch');
+    expect(code(result)).toBe('device-mismatch');
     expect(result.record).toBe(sent);
   });
 
   it('classifies E1 failures: unknown, session-rejected or refused', () => {
-    expect(classifyNexusDeviceSplitEnrolFailure(null, null)).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(500, null)).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(503, 'whatever')).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(429, null)).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(408, null)).toBe('unknown');
-    expect(classifyNexusDeviceSplitEnrolFailure(403, 'session-not-fresh')).toBe('session-rejected');
-    expect(classifyNexusDeviceSplitEnrolFailure(403, 'device-flow-session-required')).toBe(
-      'session-rejected',
+    const k = classifyNexusDeviceSplitEnrolFailure;
+    expect([k(null, null), k(500, null), k(503, 'x'), k(429, null), k(408, null)]).toEqual(
+      Array(5).fill('unknown'),
     );
-    expect(classifyNexusDeviceSplitEnrolFailure(401, 'session-used')).toBe('session-rejected');
-    expect(classifyNexusDeviceSplitEnrolFailure(401, 'invalid')).toBe('session-rejected');
-    expect(classifyNexusDeviceSplitEnrolFailure(401, null)).toBe('session-rejected');
-    expect(classifyNexusDeviceSplitEnrolFailure(409, 'device-keys-changed')).toBe('refused');
-    expect(classifyNexusDeviceSplitEnrolFailure(409, 'device-revoked')).toBe('refused');
-    expect(classifyNexusDeviceSplitEnrolFailure(403, 'device-limit')).toBe('refused');
-    expect(classifyNexusDeviceSplitEnrolFailure(400, 'proof-invalid')).toBe('refused');
+    expect([
+      k(403, 'session-not-fresh'),
+      k(403, 'device-flow-session-required'),
+      k(403, 'session-required'),
+      k(403, 'bearer-session-required'),
+      k(401, 'session-used'),
+      k(401, null),
+    ]).toEqual(Array(6).fill('session-rejected'));
+    expect([
+      k(409, 'device-keys-changed'),
+      k(409, 'device-revoked'),
+      k(403, 'device-limit'),
+      k(400, 'proof-invalid'),
+    ]).toEqual(Array(4).fill('refused'));
   });
 });
 
-describe('the enrol session: fifteen minutes, then only a new owner sign-in', () => {
+describe('the enrol session: any fresh owner device-flow session, fifteen minutes', () => {
   it('the first send needs a fresh session', () => {
     const record = prepared();
-    const old = applyNexusDeviceSplitEvent(record, send(1, SESSION_1, 1_000 + LIMIT));
-    expect(old.ok).toBe(false);
-    if (!old.ok) expect(old.refusal.code).toBe('enrol-session-expired');
-    const future = applyNexusDeviceSplitEvent(record, send(1, at(9_000), 2_000));
-    expect(future.ok).toBe(false);
-    if (!future.ok) expect(future.refusal.code).toBe('invalid-input');
-    expect(applyNexusDeviceSplitEvent(record, send(1, SESSION_1, LIMIT + 999)).ok).toBe(true);
+    expect(code(applyNexusDeviceSplitEvent(record, ev.send(1, 1_000 + LIMIT)))).toBe(
+      'enrol-session-expired',
+    );
+    expect(code(applyNexusDeviceSplitEvent(record, ev.send(1, 2_000, at(9_000))))).toBe(
+      'time-regression',
+    );
+    expect(code(applyNexusDeviceSplitEvent(record, ev.send(1, LIMIT + 999)))).toBe('ok');
   });
 
-  it('a re-send on an aged-out session is refused with no change', () => {
-    const sent = run(prepared(), [send(1)]);
-    const result = applyNexusDeviceSplitEvent(sent, send(2, SESSION_1, 1_000 + LIMIT));
-    expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.refusal.code).toBe('enrol-session-expired');
-    expect(result.record).toBe(sent);
-  });
-
-  it('expires only at the limit; then neither a re-send nor adopting an answer is allowed', () => {
-    const sent = run(prepared(), [send(1)]);
-    const early = applyNexusDeviceSplitEvent(sent, expire(1, LIMIT + 999));
-    expect(early.ok).toBe(false);
-    if (!early.ok) expect(early.refusal.code).toBe('enrol-session-still-fresh');
-
-    const expired = run(sent, [expire(1)]);
-    expect(expired.state).toBe('session-expired');
-    expect(redactNexusDeviceSplit(expired).next).toBe('owner-sign-in');
-
-    const resend = applyNexusDeviceSplitEvent(expired, send(2, SESSION_1, 2_000 + LIMIT));
-    expect(resend.ok).toBe(false);
-    if (!resend.ok) expect(resend.refusal.code).toBe('enrol-session-not-newer');
-    const adopt = applyNexusDeviceSplitEvent(expired, issued(1));
-    expect(adopt.ok).toBe(false);
-    if (!adopt.ok) expect(adopt.refusal.code).toBe('enrol-session-expired');
-    expect(resend.record).toBe(expired);
+  it('expires only at the limit; then neither a send on that session nor adopting an answer is allowed', () => {
+    const sent = run(prepared(), [ev.send(1)]);
+    expect(code(applyNexusDeviceSplitEvent(sent, ev.expire(1, LIMIT + 999)))).toBe(
+      'enrol-session-still-fresh',
+    );
+    const expired = run(sent, [ev.expire(1)]);
+    expect(redactNexusDeviceSplit(expired)).toMatchObject({
+      state: 'session-expired',
+      hold: 'enrol-session-expired',
+      next: 'owner-sign-in',
+    });
+    const stale = applyNexusDeviceSplitEvent(expired, ev.send(2, 2_000 + LIMIT, SESSION_1, FULL));
+    expect(code(stale)).toBe('enrol-session-expired');
+    const adopt = applyNexusDeviceSplitEvent(expired, ev.issued(1, 2_000 + LIMIT));
+    expect(code(adopt)).toBe('enrol-session-expired');
+    expect(stale.record).toBe(expired);
     expect(adopt.record).toBe(expired);
   });
 
   it('a server session rejection also lands in session-expired', () => {
-    const record = run(prepared(), [
-      send(1),
-      { type: 'response', sendNumber: 1, at: at(6_000), outcome: { kind: 'session-rejected' } },
-    ]);
+    const record = run(prepared(), [ev.send(1), ev.sessionRejected(1)]);
     expect(record.state).toBe('session-expired');
-    expect(redactNexusDeviceSplit(record).timestamps.sessionExpiredAt).toBe(at(6_000));
+    expect(redactNexusDeviceSplit(record).timestamps.sessionExpiredAt).toBe(at(4_000));
   });
 
-  it('a new owner sign-in re-enters sent with the SAME new device id and keys', () => {
-    const expired = run(prepared(), [send(1), expire(1)]);
+  it('a fresh owner sign-in continues with the SAME id and keys, but only under an idempotent server', () => {
+    const expired = run(prepared(), [ev.send(1), ev.expire(1)]);
     const session2 = at(60_000 + LIMIT);
-    const stale = applyNexusDeviceSplitEvent(expired, send(2, session2, 60_000 + 2 * LIMIT));
-    expect(stale.ok).toBe(false);
-    if (!stale.ok) expect(stale.refusal.code).toBe('enrol-session-expired');
-
-    const again = run(expired, [send(2, session2, 61_000 + LIMIT)]);
-    expect(again.state).toBe('sent');
-    expect(again.sendCount).toBe(2);
-    expect(again.newDeviceId).toBe(NEW_ID);
+    const today = ev.send(2, 61_000 + LIMIT, session2, TODAY);
+    expect(code(applyNexusDeviceSplitEvent(expired, today))).toBe('server-contract-missing');
+    const aged = ev.send(2, 60_000 + 2 * LIMIT, session2, FULL);
+    expect(code(applyNexusDeviceSplitEvent(expired, aged))).toBe('enrol-session-expired');
+    const again = run(expired, [ev.send(2, 61_000 + LIMIT, session2, FULL)]);
+    expect(redactNexusDeviceSplit(again)).toMatchObject({
+      state: 'sent',
+      sendCount: 2,
+      newDeviceId: NEW_ID,
+      newKeyFingerprints: NEW_FP,
+      enrolSessionStartedAt: session2,
+    });
     expect(exportNexusDeviceSplit(again).newKeys).toEqual(NEW_KEYS);
-    expect(redactNexusDeviceSplit(again).enrolSessionStartedAt).toBe(session2);
+  });
 
-    const done = run(again, [issued(2, NEW_CRED_B, NEW_TOKEN_B)]);
-    expect(redactNexusDeviceSplit(done).newCredentialId).toBe(NEW_CRED_B);
+  it('it need not be the original session, nor a later one: any session that is fresh qualifies', () => {
+    const sent = run(prepared(), [ev.send(1)]);
+    // A different session that began BEFORE the one on record, and is still fresh.
+    const earlier = run(sent, [ev.send(2, 3_000, at(500), FULL)]);
+    expect(redactNexusDeviceSplit(earlier)).toMatchObject({
+      sendCount: 2,
+      enrolSessionStartedAt: at(500),
+    });
   });
 });
 
-describe('verify, install and purge', () => {
-  it('verifies only the issued credential on the new device of the same account', () => {
+describe('verify: E2 with the new credential', () => {
+  it('needs a device-kind credential with the exact id, and the same user, device, keys, profile and scopes', () => {
     const record = inState('issued');
-    const mismatches: NexusDeviceSplitEvent[] = [
-      verify(NEW_CRED_B),
+    const w = whoamiAt(6_000);
+    const mismatches: NexusDeviceSplitWhoami[] = [
+      whoamiAt(6_000, NEW_CRED_B),
+      // A session caller has no credential id: it cannot verify a device credential.
       {
-        type: 'verify',
-        at: at(8_000),
-        outcome: { kind: 'confirmed', userId: USER2, deviceId: NEW_ID, credentialId: NEW_CRED_A },
+        ...w,
+        credential: { kind: 'session', credentialId: null, profile: null, scopes: [...SCOPES] },
       },
-      {
-        type: 'verify',
-        at: at(8_000),
-        outcome: { kind: 'confirmed', userId: USER, deviceId: OLD_ID, credentialId: NEW_CRED_A },
-      },
+      { ...w, credential: { ...w.credential, kind: 'session' } },
+      { ...w, user: { id: USER2 } },
+      { ...w, device: null },
+      { ...w, device: { deviceId: OLD_ID, keys: NEW_FP } },
+      { ...w, device: { deviceId: NEW_ID, keys: OLD_FP } },
+      { ...w, device: { deviceId: NEW_ID, keys: { ...NEW_FP, encryption: THIRD_FP.encryption } } },
+      { ...w, credential: { ...w.credential, profile: 'read-only' } },
+      { ...w, credential: { ...w.credential, scopes: ['account:read'] } },
+      { ...w, credential: { ...w.credential, scopes: [...SCOPES, 'keys:write'] } },
+      { ...w, source: 'whoami-session' as never },
     ];
-    for (const event of mismatches) {
-      const result = applyNexusDeviceSplitEvent(record, event);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.refusal.code).toBe('verification-mismatch');
+    for (const whoami of mismatches) {
+      const result = applyNexusDeviceSplitEvent(record, ev.verify(6_000, whoami));
+      expect(code(result)).toBe('verification-mismatch');
       expect(result.record).toBe(record);
     }
-    const unknown = applyNexusDeviceSplitEvent(record, {
-      type: 'verify',
-      at: at(8_000),
-      outcome: { kind: 'unknown' },
-    });
-    expect(unknown.ok).toBe(true);
-    expect(unknown.record).toBe(record);
-    const rejected = applyNexusDeviceSplitEvent(record, {
-      type: 'verify',
-      at: at(8_000),
-      outcome: { kind: 'rejected' },
-    });
-    expect(rejected.ok).toBe(false);
-    if (!rejected.ok) expect(rejected.refusal.code).toBe('issued-credential-rejected');
-    expect(run(record, [verify()]).state).toBe('verified');
+    const verify = (whoami: NexusDeviceSplitWhoami): string =>
+      code(applyNexusDeviceSplitEvent(record, ev.verify(6_000, whoami)));
+    expect(verify({ ...w, serverTime: null as never })).toBe('server-time-missing');
+    expect(verify({ ...w, observedAt: at(6_000 - LIMITS.whoamiMaxAgeMs - 1) })).toBe(
+      'observation-stale',
+    );
+    expect(verify({ ...w, observedAt: at(6_001) })).toBe('time-regression');
+    // The server cannot have answered for a credential before it issued it.
+    expect(verify({ ...w, serverTime: at(3_000) })).toBe('time-regression');
+    // Scope order is not meaning.
+    const reordered = { ...w, credential: { ...w.credential, scopes: [...SCOPES].reverse() } };
+    expect(run(record, [ev.verify(6_000, reordered)]).state).toBe('verified');
   });
 
-  it('install is a CAS on the canonical entry: a changed or busy entry refuses with no change', () => {
-    const record = inState('verified');
-    const cases: ReadonlyArray<readonly [NexusDeviceEntry | null, string]> = [
-      [null, 'account-missing'],
-      [copiedEntry({ deviceId: NEW_ID }), 'cas-mismatch'],
-      [copiedEntry({ current: null }), 'cas-mismatch'],
-      [copiedEntry({ current: { ...credential(NEW_CRED_B, NEW_TOKEN_B) } }), 'cas-mismatch'],
-      [
-        copiedEntry({
-          pendingSignOut: {
-            credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
-            requestedAt: at(0),
-          },
-        }),
-        'pending-operation',
-      ],
-      [copiedEntry({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) }), 'pending-operation'],
-    ];
-    for (const [canonical, code] of cases) {
-      const result = applyNexusDeviceSplitEvent(record, install(canonical));
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.refusal.code).toBe(code);
-      expect(result.record).toBe(record);
+  it('an unconfirmed E2 is held, not refused: the credential is kept and enrolment is not sent again', () => {
+    const issued = inState('issued');
+    for (const cause of ['no-answer', 'untyped-refusal'] as const) {
+      const result = applyNexusDeviceSplitEvent(issued, ev.unconfirmed(6_000, cause));
+      expect(code(result)).toBe('ok');
+      if (!result.ok) continue;
+      const held = result.record;
+      expect(redactNexusDeviceSplit(held)).toMatchObject({
+        state: 'issued-unverified',
+        hold: 'new-credential-unverified',
+        next: 'verify-credential',
+        newCredentialId: NEW_CRED_A,
+        quarantine: 'held',
+      });
+      const plain = exportNexusDeviceSplit(held);
+      expect(plain.newCredential?.token).toBe(NEW_TOKEN_A);
+      expect(plain.quarantined).toEqual(copiedEntry());
+      // It does not send enrolment again, whatever the server contract.
+      const send = applyNexusDeviceSplitEvent(held, ev.send(2, 7_000, SESSION_1, FULL));
+      expect(code(send)).toBe('state-forbids');
+      // Another miss changes nothing.
+      expect(applyNexusDeviceSplitEvent(held, ev.unconfirmed(7_000)).record).toBe(held);
+      // A later E2 confirms it.
+      expect(run(held, [ev.verify(7_000)]).state).toBe('verified');
     }
   });
 
-  it('the installed entry is the new identity alone: no retired slot, nothing of the old device', () => {
-    const devices = devicesWith();
-    const record = inState('installed');
-    const after = nexusDeviceSplitCanonicalDevices(record, devices);
-    const entry = after[API]?.[USER];
-    expect(entry).toEqual({
-      deviceId: NEW_ID,
-      createdAt: at(0),
-      keys: NEW_KEYS,
-      current: credential(NEW_CRED_A, NEW_TOKEN_A),
-      pending: null,
-      pendingSignOut: null,
-      pendingRevoke: null,
-    });
+  it('only an explicit, authoritative revocation ends it', () => {
+    for (const state of ['issued', 'issued-unverified'] as const) {
+      const record = inState(state);
+      const ended = run(record, [ev.revoked(7_000, 'rotated')]);
+      expect(redactNexusDeviceSplit(ended)).toMatchObject({
+        state: 'refused',
+        serverRefusal: { status: 401, code: 'credential-revoked-rotated' },
+        quarantine: 'held',
+      });
+      // Nothing is deleted even then.
+      expect(exportNexusDeviceSplit(ended).newCredential?.credentialId).toBe(NEW_CRED_A);
+      const untyped = applyNexusDeviceSplitEvent(record, {
+        type: 'verify',
+        at: at(7_000),
+        outcome: { kind: 'revoked', revokedReason: null as never },
+      });
+      expect(code(untyped)).toBe('invalid-input');
+    }
+  });
+});
+
+describe('install: one compare-and-swap against the current canonical slot', () => {
+  const installInput = (when = 8_000, currentSlot: NexusDeviceSplitSlot = present()) => ({
+    at: at(when),
+    currentSlot,
+    reconciliation: recon(when),
+    serverContract: FULL,
+  });
+
+  it('writes the new identity alone, dated by the server issuance time of its credential', () => {
+    const verified = inState('verified');
+    const result = installNexusDeviceSplit(verified, installInput());
+    if (!result.ok) throw new Error(result.refusal.code);
+    expect(result.record.state).toBe('installed');
+    expect(result.slot?.write).toBe(true);
+    const entry = result.slot?.entry();
+    expect(entry).toEqual(installedEntry());
+    // The server's time, never the local time the attempt was prepared.
+    expect(entry?.createdAt).toBe(NEW_ISSUED);
+    expect(entry?.createdAt).not.toBe(redactNexusDeviceSplit(verified).timestamps.preparedAt);
     const text = JSON.stringify(entry);
     expect(text).not.toContain(OLD_ID);
     expect(text).not.toContain(OLD_CRED);
     expectNoSecret(text, OLD_SECRETS);
     expect(entry && 'retired' in entry).toBe(false);
-    expect(redactNexusDeviceSplit(record).next).toBe('purge-when-proven');
+    // The decision itself is safe to print; the entry is reached only through entry().
+    expectNoSecret(JSON.stringify(result));
+    expectNoSecret(inspect(result, { depth: 12 }));
+    expectNoSecret(String(result.slot));
     // The copy is still quarantined after install.
-    expect(exportNexusDeviceSplit(record).quarantined).toEqual(copiedEntry());
+    expect(exportNexusDeviceSplit(result.record).quarantined).toEqual(copiedEntry());
   });
 
-  it('the device store accepts the installed entry as written', async () => {
+  it('refuses when the slot changed since prepare, is unsafe, absent or unverified', () => {
+    const record = inState('verified');
+    const sameIdsOtherToken = {
+      ...credential(OLD_CRED, NEW_TOKEN_B),
+      scopes: ['account:read', 'sync:read'] as NexusDeviceCurrentCredential['scopes'],
+      createdAt: OLD_ISSUED,
+    };
+    const ended = {
+      credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
+      requestedAt: at(0),
+    };
+    const retired = {
+      deviceId: THIRD_ID,
+      kind: 'revoke' as const,
+      credentials: [{ credentialId: null, token: NEW_TOKEN_B }],
+      requestedAt: at(0),
+    };
+    const cases: ReadonlyArray<readonly [string, NexusDeviceSplitSlot, string]> = [
+      ['absent', ABSENT, 'account-missing'],
+      [
+        'another device (swapped between verify and install)',
+        present(copiedEntry({ deviceId: THIRD_ID })),
+        'cas-mismatch',
+      ],
+      ['no credential', present(copiedEntry({ current: null })), 'cas-mismatch'],
+      [
+        'another credential on the old device',
+        present(copiedEntry({ current: credential(NEW_CRED_B, NEW_TOKEN_B) })),
+        'cas-mismatch',
+      ],
+      [
+        'the same ids but other key material',
+        present(copiedEntry({ keys: THIRD_KEYS })),
+        'cas-mismatch',
+      ],
+      [
+        'the same ids but another token',
+        present(copiedEntry({ current: sameIdsOtherToken })),
+        'cas-mismatch',
+      ],
+      ['a pending sign-out', present(copiedEntry({ pendingSignOut: ended })), 'pending-operation'],
+      [
+        'a race candidate',
+        present(copiedEntry({ raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) })),
+        'pending-operation',
+      ],
+      ['a retired device', present(copiedEntry({ retired: [retired] })), 'pending-operation'],
+      ['an unknown field', present({ ...copiedEntry(), surprise: true }), 'slot-unverified'],
+      [
+        'not read under the lock',
+        { kind: 'present', readUnderLock: false as never, entry: copiedEntry() },
+        'slot-unverified',
+      ],
+      ['an empty map', {} as never, 'slot-unverified'],
+      ['malformed', { kind: 'present', readUnderLock: true, entry: 'x' } as never, 'slot-unverified'],
+      ['missing', undefined as never, 'slot-unverified'],
+      [
+        'a newer identity in the slot',
+        present(installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B))),
+        'cas-mismatch',
+      ],
+    ];
+    for (const [name, currentSlot, expected] of cases) {
+      const result = applyNexusDeviceSplitEvent(record, ev.install(8_000, currentSlot));
+      expect(code(result), name).toBe(expected);
+      expect(result.record, name).toBe(record);
+    }
+  });
+
+  it('a stale installed record never overwrites a newer slot', () => {
+    const installed = inState('installed');
+    const newer = [
+      present(installedEntry(credential(NEW_CRED_B, NEW_TOKEN_B))),
+      present({ ...installedEntry(), deviceId: THIRD_ID }),
+      present({ ...installedEntry(), keys: THIRD_KEYS }),
+      present({
+        ...installedEntry(),
+        pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(9_000) },
+      }),
+      present(copiedEntry()),
+      ABSENT,
+    ];
+    for (const currentSlot of newer) {
+      const result = installNexusDeviceSplit(installed, installInput(9_000, currentSlot));
+      expect(result.ok).toBe(false);
+      expect(['cas-mismatch', 'account-missing', 'pending-operation']).toContain(code(result));
+      expect(result.record).toBe(installed);
+      if (!result.ok) expect('slot' in result).toBe(false);
+    }
+  });
+
+  it('a replayed install on the identical slot is a no-op with byte-identical output', () => {
+    const verified = inState('verified');
+    const first = installNexusDeviceSplit(verified, installInput());
+    if (!first.ok || !first.slot) throw new Error('install refused');
+    const written = first.slot.entry();
+    const again = installNexusDeviceSplit(first.record, installInput(8_500, present(written)));
+    if (!again.ok || !again.slot) throw new Error('replay refused');
+    expect(again.changed).toBe(false);
+    expect(again.record).toBe(first.record);
+    expect(again.slot.write).toBe(false);
+    expect(JSON.stringify(again.slot.entry())).toBe(JSON.stringify(written));
+    expect(serializeNexusDeviceSplit(again.record)).toBe(serializeNexusDeviceSplit(first.record));
+    // The slot was written but the record was not yet saved (a crash): the same result is accepted.
+    const recovered = installNexusDeviceSplit(verified, installInput(8_500, present(written)));
+    if (!recovered.ok || !recovered.slot) throw new Error('recovery refused');
+    expect(recovered.record.state).toBe('installed');
+    expect(recovered.slot.write).toBe(false);
+  });
+
+  it('needs an authoritative reconciliation: the server’s view of the new device and a fresh E2', () => {
+    const record = inState('verified');
+    const r = recon(8_000);
+    const access = newFacts().access;
+    if (!access) throw new Error('no access');
+    const cases: ReadonlyArray<readonly [NexusDeviceSplitReconciliation | null, string]> = [
+      [null, 'reconciliation-required'],
+      [{ ...r, source: 'local-guess' as never }, 'reconciliation-required'],
+      [{ ...r, newDevice: null as never }, 'reconciliation-required'],
+      [{ ...r, whoami: null as never }, 'reconciliation-required'],
+      [{ ...r, newDevice: newFacts({ deviceId: THIRD_ID }) }, 'reconciliation-mismatch'],
+      [{ ...r, newDevice: newFacts({ keys: OLD_FP }) }, 'reconciliation-mismatch'],
+      [{ ...r, newDevice: newFacts({ state: 'revoked' }) }, 'reconciliation-mismatch'],
+      [{ ...r, newDevice: newFacts({ state: 'signed-out' }) }, 'reconciliation-mismatch'],
+      [{ ...r, newDevice: newFacts({ access: null }) }, 'reconciliation-mismatch'],
+      // Signed in at another time: the device's current credential is not the one this record holds.
+      [
+        { ...r, newDevice: newFacts({ access: { ...access, signedInAt: at(5_000) } }) },
+        'reconciliation-mismatch',
+      ],
+      [
+        { ...r, newDevice: newFacts({ access: { ...access, profile: 'read-only' } }) },
+        'reconciliation-mismatch',
+      ],
+      [
+        { ...r, newDevice: newFacts({ access: { ...access, scopes: ['account:read'] } }) },
+        'reconciliation-mismatch',
+      ],
+      [{ ...r, whoami: whoamiAt(8_000, NEW_CRED_B) }, 'reconciliation-mismatch'],
+      [
+        { ...r, observedAt: at(8_000 - LIMITS.reconciliationMaxAgeMs - 1) },
+        'observation-stale',
+      ],
+      [{ ...r, observedAt: at(8_001) }, 'time-regression'],
+      [
+        { ...r, whoami: { ...whoamiAt(8_000), observedAt: at(8_000 - 3_600_000) } },
+        'observation-stale',
+      ],
+    ];
+    for (const [reconciliation, expected] of cases) {
+      const event = ev.install(8_000, present(), reconciliation);
+      const result = applyNexusDeviceSplitEvent(record, event);
+      expect(code(result)).toBe(expected);
+      expect(result.record).toBe(record);
+    }
+  });
+
+  it('the device store accepts the installed entry as written (a synthetic private home in a temp dir)', async () => {
     const base = mkdtempSync(join(tmpdir(), 'nexus-split-'));
     try {
       const home = join(base, 'cleo-home');
@@ -851,176 +1650,413 @@ describe('verify, install and purge', () => {
         encryption: { publicKey: `${'A'.repeat(43)}=`, privateKey: `${'B'.repeat(43)}=` },
         signing: { publicKey: `${'C'.repeat(43)}=`, privateKey: `${'D'.repeat(43)}=` },
       };
-      const token = `cnx_d1_${'t'.repeat(43)}`;
-      const start = prepareNexusDeviceSplit(prepareInput({ newKeys: keys }));
-      if (!start.ok) throw new Error(start.refusal.code);
-      const record = run(start.record, [
-        send(1),
-        issued(1, NEW_CRED_A, token),
-        verify(),
-        install(),
+      const fp = fingerprints(keys);
+      const cred = credential(NEW_CRED_A, `cnx_d1_${'t'.repeat(43)}`);
+      const device = { deviceId: NEW_ID, keys: fp };
+      const verified = run(prepared({ newKeys: keys }), [
+        ev.send(1),
+        ev.issued(1, 4_000, cred),
+        ev.verify(6_000, { ...whoamiAt(6_000), device }),
       ]);
-      const entry = nexusDeviceSplitCanonicalDevices(record, devicesWith())[API]?.[USER];
-      if (!entry) throw new Error('no installed entry');
+      const result = installNexusDeviceSplit(verified, {
+        at: at(8_000),
+        currentSlot: present(),
+        reconciliation: recon(8_000, {
+          newDevice: newFacts({ keys: fp }),
+          whoami: { ...whoamiAt(8_000), device },
+        }),
+        serverContract: TODAY,
+      });
+      if (!result.ok || !result.slot) throw new Error(code(result));
+      const entry = result.slot.entry();
       await store.update((tx) => tx.set(API, USER, entry));
       const read = await store.get(API, USER);
       expect(read?.deviceId).toBe(NEW_ID);
-      expect(read?.currentBearer()).toBe(token);
+      expect(read?.currentBearer()).toBe(cred.token);
       expect(read?.unseal().retired ?? []).toEqual([]);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
   });
 
-  it('purge needs the caller assertion and proof that the other holder has its own credential', () => {
-    const record = inState('installed');
-    const bad: NexusDeviceSplitPurgeProof[] = [
-      { ...PROOF, assertion: 'yes' as never },
-      { ...PROOF, expected: { oldDeviceId: NEW_ID, oldCredentialId: OLD_CRED } },
-      { ...PROOF, expected: { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A } },
-      { ...PROOF, otherHolder: { ...PROOF.otherHolder, deviceId: NEW_ID } },
-      { ...PROOF, otherHolder: { ...PROOF.otherHolder, state: 'revoked' } },
-      // Signed in no later than the copied credential was issued: that IS the copied credential.
-      { ...PROOF, otherHolder: { ...PROOF.otherHolder, signedInAt: at(-3_600_000) } },
-      { ...PROOF, otherHolder: { ...PROOF.otherHolder, signedInAt: at(-7_200_000) } },
-      { ...PROOF, otherHolder: { ...PROOF.otherHolder, signedInAt: 'recently' } },
-      { ...PROOF, ownCredentialLive: { deviceId: OLD_ID, credentialId: NEW_CRED_A } },
-      { ...PROOF, ownCredentialLive: { deviceId: NEW_ID, credentialId: OLD_CRED } },
-    ];
-    for (const proof of bad) {
-      const result = applyNexusDeviceSplitEvent(record, purge(proof));
-      expect(result.ok).toBe(false);
-      if (!result.ok) {
-        expect(['proof-insufficient', 'cas-mismatch']).toContain(result.refusal.code);
-      }
-      expect(result.record).toBe(record);
-    }
-  });
-
-  it('purge destroys the quarantined copy and sends nothing', () => {
-    const installed = inState('installed');
-    expect(serializeNexusDeviceSplit(installed)).toContain(OLD_TOKEN);
-    const result = applyNexusDeviceSplitEvent(installed, purge());
-    if (!result.ok) throw new Error(result.refusal.code);
-    const purged = result.record;
-    expect(purged.state).toBe('purged');
-    const plain = exportNexusDeviceSplit(purged);
-    expect(plain.quarantined).toBeNull();
-    expectNoSecret(serializeNexusDeviceSplit(purged), OLD_SECRETS);
-    expect(redactNexusDeviceSplit(purged)).toMatchObject({
-      quarantine: 'destroyed',
-      next: 'none',
-      oldDeviceId: OLD_ID,
-    });
-    expect(nexusDeviceSplitOldDeviceRequests(purged)).toEqual([]);
-    // The new identity is untouched by the purge.
-    expect(plain.newCredential?.token).toBe(NEW_TOKEN_A);
-    expect(plain.newKeys).toEqual(NEW_KEYS);
-    // Purging is not available before install.
-    for (const state of ['prepared', 'sent', 'session-expired', 'issued', 'verified'] as const) {
-      const early = applyNexusDeviceSplitEvent(inState(state), purge());
-      expect(early.ok).toBe(false);
-      if (!early.ok) expect(early.refusal.code).toBe('state-forbids');
+  it('placing the decided slot leaves every unrelated account entry byte-identical', () => {
+    const unrelated = (id: string): NexusDeviceEntry => ({ ...copiedEntry(), deviceId: id });
+    const devices: NexusDeviceSplitDevices = {
+      [API]: { [USER]: copiedEntry(), [USER2]: unrelated(THIRD_ID) },
+      [OTHER_API]: { [USER]: unrelated('0198a1b2-0000-7000-8000-0000000000e2') },
+    };
+    const whole = JSON.stringify(devices);
+    const sameOrigin = devices[API]?.[USER2];
+    const otherOrigin = devices[OTHER_API];
+    const result = installNexusDeviceSplit(inState('verified'), installInput());
+    if (!result.ok || !result.slot) throw new Error(code(result));
+    const out = placeNexusDeviceSplitSlot(devices, result.record, result.slot);
+    expect(out[API]?.[USER]).toEqual(installedEntry());
+    expect(out[API]?.[USER2]).toBe(sameOrigin);
+    expect(out[OTHER_API]).toBe(otherOrigin);
+    expect(JSON.stringify(out[API]?.[USER2])).toBe(JSON.stringify(sameOrigin));
+    expect(Object.keys(out)).toEqual(Object.keys(devices));
+    // The input is never edited in place.
+    expect(JSON.stringify(devices)).toBe(whole);
+    // A decision that is not an installed record's places nothing.
+    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
+      if (state === 'installed' || state === 'purged') continue;
+      expect(placeNexusDeviceSplitSlot(devices, inState(state), result.slot)).toBe(devices);
     }
   });
 });
 
-describe('properties over every state and every event', () => {
+describe('purge: destroy the quarantined copy, send nothing', () => {
+  it("under today's server there are no generation facts: the copy stays quarantined, and the state says why", () => {
+    const installed = run(inState('verified'), [ev.install(8_000, present(), recon(8_000), TODAY)]);
+    expect(redactNexusDeviceSplit(installed)).toMatchObject({
+      state: 'installed',
+      hold: 'server-lacks-issuance-generation',
+      next: 'keep-quarantined',
+      quarantine: 'held',
+    });
+    for (const event of [
+      ev.purge(10_000, recon(10_000), TODAY),
+      ev.purge(10_000, recon(10_000, { oldDevice: oldFacts({ generation: null }) }), FULL),
+      ev.purge(10_000, recon(10_000, { newDevice: newFacts({ generation: null }) }), FULL),
+      ev.purge(10_000, recon(10_000, { oldDevice: oldFacts({ generation: '' }) }), FULL),
+    ]) {
+      const result = applyNexusDeviceSplitEvent(installed, event);
+      expect(code(result)).toBe('server-contract-missing');
+      expect(result.record).toBe(installed);
+    }
+    expect(exportNexusDeviceSplit(installed).quarantined).toEqual(copiedEntry());
+  });
+
+  it('needs both devices’ authoritative identity and generation, the exact verified credential, a current reconciliation and the caller assertion', () => {
+    const record = inState('installed');
+    expect(redactNexusDeviceSplit(record)).toMatchObject({
+      hold: 'awaiting-purge-proof',
+      next: 'purge-when-proven',
+    });
+    const r = recon(10_000);
+    const expectedOther = { oldDeviceId: THIRD_ID, oldCredentialId: OLD_CRED };
+    const expectedCred = { oldDeviceId: OLD_ID, oldCredentialId: NEW_CRED_A };
+    const cases: ReadonlyArray<readonly [NexusDeviceSplitEvent, string]> = [
+      [ev.purge(10_000, r, FULL, 'yes'), 'proof-insufficient'],
+      [ev.purge(10_000, r, FULL, undefined, expectedOther), 'cas-mismatch'],
+      [ev.purge(10_000, r, FULL, undefined, expectedCred), 'cas-mismatch'],
+      [ev.purge(10_000, null), 'reconciliation-required'],
+      [ev.purge(10_000, { ...r, oldDevice: null }), 'reconciliation-required'],
+      [
+        ev.purge(10_000, { ...r, oldDevice: oldFacts({ deviceId: THIRD_ID }) }),
+        'proof-insufficient',
+      ],
+      [ev.purge(10_000, { ...r, oldDevice: oldFacts({ keys: THIRD_FP }) }), 'proof-insufficient'],
+      [ev.purge(10_000, { ...r, oldDevice: oldFacts({ state: 'revoked' }) }), 'proof-insufficient'],
+      [ev.purge(10_000, { ...r, oldDevice: oldFacts({ access: null }) }), 'proof-insufficient'],
+      // One generation for both: the two devices are not shown to be distinct issuances.
+      [
+        ev.purge(10_000, { ...r, oldDevice: oldFacts({ generation: 'gen-new-1' }) }),
+        'proof-insufficient',
+      ],
+      [
+        ev.purge(10_000, { ...r, newDevice: newFacts({ keys: OLD_FP }) }),
+        'reconciliation-mismatch',
+      ],
+      [
+        ev.purge(10_000, { ...r, whoami: whoamiAt(10_000, NEW_CRED_B) }),
+        'reconciliation-mismatch',
+      ],
+      [ev.purge(10_000, { ...r, observedAt: at(10_000 - 600_000) }), 'observation-stale'],
+    ];
+    for (const [event, expected] of cases) {
+      const result = applyNexusDeviceSplitEvent(record, event);
+      expect(code(result)).toBe(expected);
+      expect(result.record).toBe(record);
+    }
+  });
+
+  it('a later sign-in time alone proves nothing: timestamps do not stand in for generations', () => {
+    const record = inState('installed');
+    const access = oldFacts().access;
+    if (!access) throw new Error('no access');
+    const later = recon(10_000, {
+      oldDevice: oldFacts({ generation: null, access: { ...access, signedInAt: at(9_000) } }),
+    });
+    expect(code(applyNexusDeviceSplitEvent(record, ev.purge(10_000, later)))).toBe(
+      'server-contract-missing',
+    );
+  });
+
+  it('destroys the copy and sends nothing', () => {
+    const installed = inState('installed');
+    expect(serializeNexusDeviceSplit(installed)).toContain(OLD_TOKEN);
+    const purged = run(installed, [ev.purge()]);
+    const plain = exportNexusDeviceSplit(purged);
+    expect(plain.quarantined).toBeNull();
+    expectNoSecret(serializeNexusDeviceSplit(purged), OLD_SECRETS);
+    expect(redactNexusDeviceSplit(purged)).toMatchObject({
+      state: 'purged',
+      quarantine: 'destroyed',
+      hold: null,
+      next: 'none',
+      oldDeviceId: OLD_ID,
+    });
+    expect(nexusDeviceSplitOldDeviceRequests(purged)).toEqual([]);
+    expect(plain.newCredential?.token).toBe(NEW_TOKEN_A);
+    expect(plain.newKeys).toEqual(NEW_KEYS);
+    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
+      if (state === 'installed' || state === 'purged') continue;
+      const record = inState(state);
+      const early = applyNexusDeviceSplitEvent(record, ev.purge(clockOf(record) + 20_000));
+      expect(code(early)).toBe('state-forbids');
+    }
+  });
+});
+
+describe('chronology: time never runs backwards and observations are fresh', () => {
+  it('an event earlier than the record’s last change is refused, in every state', () => {
+    const known = ['send', 'expire-session', 'response', 'reconcile', 'verify', 'install', 'purge'];
+    let checked = 0;
+    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
+      if (state === 'prepared') continue;
+      const record = inState(state);
+      const clock = T0 + clockOf(record);
+      for (const event of everyEvent(clockOf(record) - 5_000)) {
+        if (!known.includes(event?.type) || !(Date.parse(event.at) < clock)) continue;
+        checked += 1;
+        const result = applyNexusDeviceSplitEvent(record, event);
+        expect(['time-regression', 'invalid-input'], `${state} ${event.type}`).toContain(
+          code(result),
+        );
+        expect(result.record).toBe(record);
+      }
+    }
+    expect(checked).toBeGreaterThan(200);
+  });
+
+  it('time running backwards between observations refuses each step', () => {
+    const sent = run(prepared(), [ev.send(1)]);
+    expect(code(applyNexusDeviceSplitEvent(sent, ev.issued(1, 1_999)))).toBe('time-regression');
+    expect(code(applyNexusDeviceSplitEvent(sent, ev.lost(1, 1_000)))).toBe('time-regression');
+    const issued = run(sent, [ev.issued(1)]);
+    expect(code(applyNexusDeviceSplitEvent(issued, ev.verify(3_999)))).toBe('time-regression');
+    const verified = run(issued, [ev.verify()]);
+    expect(code(applyNexusDeviceSplitEvent(verified, ev.install(5_999)))).toBe('time-regression');
+    const installed = run(verified, [ev.install()]);
+    expect(code(applyNexusDeviceSplitEvent(installed, ev.purge(7_999)))).toBe('time-regression');
+    // A credential the server dates well before the send that asked for it, or well after its answer
+    // arrived: beyond the clock-skew allowance, the two clocks cannot be describing one enrolment.
+    for (const createdAt of [at(2_000 - SKEW - 1), at(4_000 + SKEW + 1)]) {
+      const event = ev.issued(1, 4_000, { ...credential(), createdAt });
+      expect(code(applyNexusDeviceSplitEvent(sent, event))).toBe('time-regression');
+    }
+    for (const createdAt of [at(2_000 - SKEW), at(4_000 + SKEW)]) {
+      const event = ev.issued(1, 4_000, { ...credential(), createdAt });
+      expect(code(applyNexusDeviceSplitEvent(sent, event))).toBe('ok');
+    }
+  });
+
+  it('a stale observation refuses, and each limit is injectable', () => {
+    const issued = inState('issued');
+    const w = { ...whoamiAt(6_000), observedAt: at(6_000 - 60_000) };
+    expect(code(applyNexusDeviceSplitEvent(issued, ev.verify(6_000, w)))).toBe('ok');
+    const tight = applyNexusDeviceSplitEvent(issued, ev.verify(6_000, w), {
+      limits: { whoamiMaxAgeMs: 59_999 },
+    });
+    expect(code(tight)).toBe('observation-stale');
+    const sent = run(prepared(), [ev.send(1)]);
+    const aged = applyNexusDeviceSplitEvent(sent, ev.send(2, 100_000, SESSION_1, FULL), {
+      limits: { enrolSessionMaxAgeMs: 50_000 },
+    });
+    expect(code(aged)).toBe('enrol-session-expired');
+  });
+});
+
+describe('properties over every reachable record and every event', () => {
   it('reaches every state, and the state list is complete', () => {
     expect(Object.keys(PATHS).sort()).toEqual([...NEXUS_DEVICE_SPLIT_STATES].sort());
+    expect(Object.keys(EDGES).sort()).toEqual([...NEXUS_DEVICE_SPLIT_STATES].sort());
     for (const state of NEXUS_DEVICE_SPLIT_STATES) inState(state);
+    const { nodes, edges } = theWalk();
+    const walked = new Set(nodes.map((n) => n.state));
+    expect([...walked].sort()).toEqual([...NEXUS_DEVICE_SPLIT_STATES].sort());
+    expect(nodes.length).toBeLessThan(4_000);
+    expect(edges.length).toBeGreaterThan(500);
   });
 
   it('state x event: the defined next state or a typed refusal, never a throw, never a regression', () => {
     for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      for (const event of everyEvent()) {
-        const record = inState(state);
-        const before = serializeNexusDeviceSplit(record);
+      const record = inState(state);
+      const before = serializeNexusDeviceSplit(record);
+      for (const event of everyEvent(clockOf(record))) {
         let result: NexusDeviceSplitResult;
         try {
           result = applyNexusDeviceSplitEvent(record, event);
         } catch (err) {
           throw new Error(`${state} x ${JSON.stringify(event)} threw: ${String(err)}`);
         }
-        const label = `${state} x ${JSON.stringify(event).slice(0, 80)}`;
+        const label = `${state} x ${JSON.stringify(event).slice(0, 90)}`;
         // The input record is never mutated.
         expect(serializeNexusDeviceSplit(record), label).toBe(before);
         if (!result.ok) {
           expect(NEXUS_DEVICE_SPLIT_REFUSAL_CODES, label).toContain(result.refusal.code);
           expect(result.refusal.state, label).toBe(state);
           expect(result.record, label).toBe(record);
-          expectNoSecret(JSON.stringify(result.refusal));
           continue;
         }
-        const next = result.record;
         if (!result.changed) {
-          expect(next, label).toBe(record);
+          expect(result.record, label).toBe(record);
           continue;
         }
-        expect(EDGES[state], label).toContain(next.state);
-        expect(RANK[next.state], label).toBeGreaterThanOrEqual(RANK[state]);
-        expect(next.state, label).not.toBe('prepared');
-        expect(next.sendCount, label).toBeGreaterThanOrEqual(record.sendCount);
-        const a = exportNexusDeviceSplit(record);
-        const b = exportNexusDeviceSplit(next);
-        // One attempt, one new device id, one key set, one copied identity: for good.
-        expect(b.newDeviceId, label).toBe(NEW_ID);
-        expect(b.newKeys, label).toEqual(a.newKeys);
-        expect(b.attemptId, label).toBe(a.attemptId);
-        expect(b.oldDeviceId, label).toBe(OLD_ID);
-        expect(b.oldCredentialId, label).toBe(OLD_CRED);
-        expect(b.timestamps.preparedAt, label).toBe(a.timestamps.preparedAt);
-        expectNoSecret(JSON.stringify(result));
+        expect(EDGES[state], label).toContain(result.record.state);
+      }
+    }
+  });
+
+  it('every edge of the walk keeps the invariants', () => {
+    for (const { from, event, result } of theWalk().edges) {
+      const label = `${from.state} x ${JSON.stringify(event).slice(0, 90)}`;
+      expectNoSecret(JSON.stringify(result));
+      if (!result.ok) {
+        expect(result.record, label).toBe(from);
+        expectNoSecret(result.refusal.message);
+        continue;
+      }
+      const next = result.record;
+      if (!result.changed) {
+        expect(next, label).toBe(from);
+        continue;
+      }
+      expect(EDGES[from.state], label).toContain(next.state);
+      expect(RANK[next.state], label).toBeGreaterThanOrEqual(RANK[from.state]);
+      expect(next.state, label).not.toBe('prepared');
+      const a = exportNexusDeviceSplit(from);
+      const b = exportNexusDeviceSplit(next);
+      // One attempt, one new device id, one key set, one copied identity: for good.
+      expect(b.newDeviceId, label).toBe(NEW_ID);
+      expect(b.newKeys, label).toEqual(a.newKeys);
+      expect(b.newKeyFingerprints, label).toEqual(NEW_FP);
+      expect(b.attemptId, label).toBe(ATTEMPT);
+      expect(b.oldDeviceId, label).toBe(OLD_ID);
+      expect(b.oldCredentialId, label).toBe(OLD_CRED);
+      expect(b.binding, label).toBe(a.binding);
+      expect(b.timestamps.preparedAt, label).toBe(a.timestamps.preparedAt);
+      expect(b.sendCount, label).toBeGreaterThanOrEqual(a.sendCount);
+      expect(Date.parse(b.timestamps.updatedAt), label).toBeGreaterThanOrEqual(
+        Date.parse(a.timestamps.updatedAt),
+      );
+      // A held credential is never swapped for another.
+      if (a.newCredential) expect(b.newCredential, label).toEqual(a.newCredential);
+      // Nothing is deleted except by the purge.
+      if (next.state !== 'purged') expect(b.quarantined, label).toEqual(a.quarantined);
+      // Every record the walk reaches restores to itself.
+      expect(code(restoreNexusDeviceSplit(b)), label).toBe('ok');
+    }
+  });
+
+  it('no path reaches installed without an authoritative reconciliation input', () => {
+    let installs = 0;
+    for (const { from, event, result } of theWalk().edges) {
+      if (!result.ok || !result.changed || result.record.state !== 'installed') continue;
+      installs += 1;
+      expect(from.state).toBe('verified');
+      expect(event.type).toBe('install');
+      if (event.type !== 'install') continue;
+      expect(event.reconciliation).not.toBeNull();
+      expect(event.reconciliation?.source).toBe('session-device-detail');
+      expect(event.reconciliation?.newDevice.keys).toEqual(NEW_FP);
+      expect(event.reconciliation?.whoami.credential.kind).toBe('device');
+      expect(event.reconciliation?.whoami.credential.credentialId).toBe(
+        redactNexusDeviceSplit(from).newCredentialId,
+      );
+      expect(event.currentSlot.kind).toBe('present');
+    }
+    expect(installs).toBeGreaterThan(0);
+  });
+
+  it('no path ever yields a second send while the server has no idempotent intent', () => {
+    const { nodes, edges } = theWalk();
+    let further = 0;
+    for (const { from, event, result } of edges) {
+      if (!result.ok || !result.changed) continue;
+      if (result.record.sendCount <= from.sendCount) continue;
+      expect(event.type).toBe('send');
+      if (event.type !== 'send') continue;
+      expect(event.mixedVersionFence.otherVersionsMayAct).toBe(false);
+      if (result.record.sendCount > 1) {
+        further += 1;
+        expect(event.serverContract.idempotentIntent).toBe(true);
+      }
+    }
+    // The walk does exercise further sends, so the property is not vacuous.
+    expect(further).toBeGreaterThan(0);
+    for (const node of nodes) {
+      const t = clockOf(node) + 1_000;
+      for (const n of [2, 3, 4]) {
+        for (const session of [SESSION_1, at(clockOf(node) + 500)]) {
+          const result = applyNexusDeviceSplitEvent(node, ev.send(n, t, session, TODAY));
+          expect(result.record?.sendCount).toBe(node.sendCount);
+        }
+      }
+    }
+  });
+
+  it('a credential is only ever taken from the one send or from a reconciled identity', () => {
+    for (const { from, event, result } of theWalk().edges) {
+      if (!result.ok || !result.changed) continue;
+      const before = redactNexusDeviceSplit(from);
+      const after = redactNexusDeviceSplit(result.record);
+      if (before.newCredentialId !== null || after.newCredentialId === null) continue;
+      if (event.type === 'response') {
+        const only = from.sendCount === 1 && before.reconciledCredentialId === null;
+        expect(only || before.reconciledCredentialId === after.newCredentialId).toBe(true);
+      } else {
+        expect(event.type).toBe('reconcile');
+        if (event.type === 'reconcile') expect(event.serverContract.idempotentIntent).toBe(true);
       }
     }
   });
 
   it('every accepted transition is idempotent: repeating it returns the identical record', () => {
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      for (const event of everyEvent()) {
-        const first = applyNexusDeviceSplitEvent(inState(state), event);
-        if (!first.ok) continue;
-        const again = applyNexusDeviceSplitEvent(first.record, event);
-        expect(again.ok).toBe(true);
-        expect(again.record).toBe(first.record);
-        if (again.ok) expect(again.changed).toBe(false);
-        expect(serializeNexusDeviceSplit(again.record ?? first.record)).toBe(
-          serializeNexusDeviceSplit(first.record),
-        );
-      }
+    for (const { event, result } of theWalk().edges) {
+      if (!result.ok) continue;
+      // The slot an install wrote is the slot its repeat reads.
+      const repeat: NexusDeviceSplitEvent =
+        event.type === 'install' && result.slot
+          ? { ...event, currentSlot: present(result.slot.entry()) }
+          : event;
+      const again = applyNexusDeviceSplitEvent(result.record, repeat);
+      expect(code(again)).toBe('ok');
+      expect(again.record).toBe(result.record);
+      if (again.ok) expect(again.changed).toBe(false);
     }
   });
 
   it('preparing twice from the same input gives byte-identical records', () => {
-    const a = prepareNexusDeviceSplit(prepareInput());
-    const b = prepareNexusDeviceSplit(prepareInput());
-    if (!a.ok || !b.ok) throw new Error('prepare refused');
-    expect(serializeNexusDeviceSplit(a.record)).toBe(serializeNexusDeviceSplit(b.record));
+    expect(serializeNexusDeviceSplit(prepared())).toBe(serializeNexusDeviceSplit(prepared()));
   });
 
   it('replaying any prefix of a valid event sequence twice yields the same record', () => {
     const session2 = at(60_000 + LIMIT);
     const sequence: NexusDeviceSplitEvent[] = [
-      send(1),
-      lost(1),
-      send(2, SESSION_1, 3_000),
-      lost(2),
-      expire(2),
-      send(3, session2, 61_000 + LIMIT),
-      issued(3, NEW_CRED_B, NEW_TOKEN_B),
-      verify(NEW_CRED_B),
-      install(),
-      purge({ ...PROOF, ownCredentialLive: { deviceId: NEW_ID, credentialId: NEW_CRED_B } }),
+      ev.send(1),
+      ev.lost(1),
+      ev.send(2, 3_200, SESSION_1, FULL),
+      ev.lost(2, 3_300),
+      ev.expire(2),
+      ev.send(3, 61_000 + LIMIT, session2, FULL),
+      ev.reconcile(62_000 + LIMIT, FULL, committed(62_000 + LIMIT, { credentialId: NEW_CRED_B })),
+      ev.issued(3, 63_000 + LIMIT, credential(NEW_CRED_B, NEW_TOKEN_B)),
+      ev.unconfirmed(64_000 + LIMIT),
+      ev.verify(65_000 + LIMIT, whoamiAt(65_000 + LIMIT, NEW_CRED_B)),
     ];
-    // The whole sequence is valid.
-    expect(run(prepared(), sequence).state).toBe('purged');
+    expect(run(prepared(), sequence).state).toBe('verified');
+    const replay = (
+      record: NexusDeviceSplitRecord,
+      events: readonly NexusDeviceSplitEvent[],
+    ): NexusDeviceSplitRecord =>
+      events.reduce((r, e) => applyNexusDeviceSplitEvent(r, e).record ?? r, record);
     for (let length = 0; length <= sequence.length; length += 1) {
       const prefix = sequence.slice(0, length);
       const once = run(prepared(), prefix);
-      const twice = replay(once, prefix);
-      expect(twice).toBe(once);
-      expect(serializeNexusDeviceSplit(twice)).toBe(serializeNexusDeviceSplit(once));
-      // And from scratch, event by event doubled.
+      expect(replay(once, prefix)).toBe(once);
       const doubled = replay(
         prepared(),
         prefix.flatMap((e) => [e, e]),
@@ -1029,72 +2065,115 @@ describe('properties over every state and every event', () => {
     }
   });
 
-  it('there is no transition back to the copied identity, from any state', () => {
-    const devices = devicesWith();
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      const record = inState(state);
-      const wasInstalled = RANK[state] >= RANK.installed && state !== 'refused';
-      for (const event of everyEvent()) {
-        const next = applyNexusDeviceSplitEvent(record, event).record ?? record;
-        const canonical = nexusDeviceSplitCanonicalDevices(next, devices);
-        const slot = canonical[API]?.[USER];
-        if (wasInstalled) {
-          // Once installed, the canonical slot never names the copied device again.
-          expect(slot?.deviceId).toBe(NEW_ID);
-          expect(JSON.stringify(slot)).not.toContain(OLD_ID);
-        } else if (next.state === 'installed') {
-          expect(slot?.deviceId).toBe(NEW_ID);
-        } else {
-          // Before install the model writes nothing: the very same entries come back.
-          expect(canonical).toBe(devices);
-        }
-        expect(next.newDeviceId).not.toBe(OLD_ID);
+  it('there is no transition back to the copied identity, from any record', () => {
+    for (const { from, result } of theWalk().edges) {
+      const next = result.record ?? from;
+      expect(next.newDeviceId).toBe(NEW_ID);
+      if (result.ok && result.slot) {
+        // The only slot the model ever decides is the new identity.
+        const entry = result.slot.entry();
+        expect(entry.deviceId).toBe(NEW_ID);
+        expect(JSON.stringify(entry)).not.toContain(OLD_ID);
+        expectNoSecret(JSON.stringify(entry), OLD_SECRETS);
+      }
+      if (RANK[from.state] >= RANK.installed) {
+        expect(RANK[next.state]).toBeGreaterThanOrEqual(RANK.installed);
       }
     }
   });
 
-  it('the requests to send for the old device are empty in EVERY state', () => {
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      const record = inState(state);
-      expect(nexusDeviceSplitOldDeviceRequests(record)).toEqual([]);
-      for (const event of everyEvent()) {
-        const next = applyNexusDeviceSplitEvent(record, event).record ?? record;
-        expect(nexusDeviceSplitOldDeviceRequests(next)).toEqual([]);
+  it('the requests for the old device are empty in EVERY state, across every endpoint that could touch it', () => {
+    const operations = NEXUS_DEVICE_SPLIT_FORBIDDEN_OLD_DEVICE_OPERATIONS.map((o) => o.operation);
+    expect(operations.sort()).toEqual(
+      [
+        'device-self-revoke',
+        'device-self-rotate',
+        'device-self-sign-out',
+        'enrol',
+        'probe-with-old-credential',
+        'session-revoke-device',
+        'session-sign-out-device',
+      ].sort(),
+    );
+    const routes = NEXUS_DEVICE_SPLIT_FORBIDDEN_OLD_DEVICE_OPERATIONS.map(
+      (o) => `${o.method} ${o.path}`,
+    );
+    expect(routes).toContain('POST /v1/devices/self/sign-out');
+    expect(routes).toContain('DELETE /v1/devices/self');
+    expect(routes).toContain('POST /v1/devices/:deviceId/sign-out');
+    expect(routes).toContain('DELETE /v1/devices/:deviceId');
+    const { nodes, edges } = theWalk();
+    const records = [
+      ...NEXUS_DEVICE_SPLIT_STATES.map(inState),
+      ...nodes,
+      ...edges.flatMap((e) => (e.result.record ? [e.result.record] : [])),
+    ];
+    for (const record of records) {
+      const requests = nexusDeviceSplitOldDeviceRequests(record);
+      expect(requests).toEqual([]);
+      for (const operation of operations) {
+        expect(requests.some((r) => r.operation === operation)).toBe(false);
       }
     }
-    // Including the records reached through a lost answer and a new sign-in.
-    const long = run(prepared(), [send(1), lost(1), send(2, SESSION_1, 3_000), expire(2)]);
-    expect(nexusDeviceSplitOldDeviceRequests(long)).toEqual([]);
-  });
-
-  it('an unrelated account entry passed alongside comes back byte-identical', () => {
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      const devices = devicesWith();
-      const sameOrigin = devices[API]?.[USER2];
-      const otherOrigin = devices[OTHER_API];
-      const before = { a: JSON.stringify(sameOrigin), b: JSON.stringify(otherOrigin) };
-      const whole = JSON.stringify(devices);
-      const out = nexusDeviceSplitCanonicalDevices(inState(state), devices);
-      expect(out[API]?.[USER2]).toBe(sameOrigin);
-      expect(out[OTHER_API]).toBe(otherOrigin);
-      expect(JSON.stringify(out[API]?.[USER2])).toBe(before.a);
-      expect(JSON.stringify(out[OTHER_API])).toBe(before.b);
-      // The input is never edited in place.
-      expect(JSON.stringify(devices)).toBe(whole);
-      expect(Object.keys(out).sort()).toEqual(Object.keys(devices).sort());
+    // The dry run describes none either: no step is about the old device, and none ends a device.
+    for (const serverContract of [TODAY, FULL]) {
+      const plan = planNexusDeviceSplit(prepareInput(), {
+        serverContract,
+        mixedVersionFence: FENCE_OK,
+      });
+      expect(plan.oldDeviceRequests).toEqual([]);
+      for (const step of plan.steps) {
+        expect(step.deviceId === null || step.deviceId === NEW_ID).toBe(true);
+        expect(step.request ?? '').not.toMatch(/sign-out|DELETE|rotate/);
+      }
     }
   });
 });
 
 describe('secrets never reach a diagnostic surface', () => {
-  it('toJSON, toString, inspect, spread and the redacted view hold no secret in any state', () => {
+  it('toJSON, toString, inspect, spread and the redacted view hold no secret in any reachable record', () => {
+    for (const node of theWalk().nodes) expectNoSecret(surfaces(node));
     for (const state of NEXUS_DEVICE_SPLIT_STATES) {
       const record = inState(state);
-      expectNoSecret(surfaces(record));
-      // The view still names the attempt, so it is useful.
       expect(JSON.stringify(record)).toContain(ATTEMPT);
       expect(JSON.parse(JSON.stringify(record))).toEqual(redactNexusDeviceSplit(record));
       expect(String(record)).toContain(state);
+    }
+  });
+
+  it('the view exposes ids, fingerprints, codes, states and times: no key, no token', () => {
+    const view = redactNexusDeviceSplit(inState('installed'));
+    expect(Object.keys(view).sort()).toEqual(
+      [
+        'attemptId',
+        'displacedReason',
+        'enrolSessionStartedAt',
+        'hold',
+        'newCredentialId',
+        'newCredentialIssuedAt',
+        'newDeviceId',
+        'newKeyFingerprints',
+        'next',
+        'observedLocalDeviceId',
+        'oldCredentialId',
+        'oldDeviceId',
+        'oldKeyFingerprints',
+        'origin',
+        'quarantine',
+        'reconciledCredentialId',
+        'sendCount',
+        'serverContract',
+        'serverRefusal',
+        'state',
+        'timestamps',
+        'userId',
+      ].sort(),
+    );
+    const text = JSON.stringify(view);
+    // Not even public key material: fingerprints are enough to compare devices.
+    for (const keys of [OLD_KEYS, NEW_KEYS]) {
+      expect(text).not.toContain(keys.signing.publicKey);
+      expect(text).not.toContain(keys.encryption.publicKey);
     }
   });
 
@@ -1105,37 +2184,89 @@ describe('secrets never reach a diagnostic surface', () => {
     }
   });
 
-  it('no refusal, thrown or returned, quotes a secret', () => {
+  it('a canary planted in a refusal reason, an origin, a user field or an extra key never surfaces', () => {
     const texts: string[] = [];
-    const hostile = prepareNexusDeviceSplit(
-      prepareInput({ attemptId: OLD_TOKEN, newDeviceId: NEW_ENC_PRIV }),
-    );
-    texts.push(JSON.stringify(hostile));
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      for (const event of everyEvent()) {
-        const result = applyNexusDeviceSplitEvent(inState(state), event);
-        texts.push(JSON.stringify(result), inspect(result, { depth: 12 }));
-        if (!result.ok) texts.push(result.refusal.message);
-      }
+    const push = (value: unknown): void => {
+      texts.push(JSON.stringify(value) ?? '', inspect(value, { depth: 12 }), String(value));
+    };
+    const facts = { serverContract: TODAY, mixedVersionFence: FENCE_OK };
+    const hostile: Partial<NexusDeviceSplitPrepareInput>[] = [
+      { origin: `https://u:${OLD_TOKEN}@api.nexus.test` },
+      { origin: `https://api.nexus.test/${OLD_TOKEN}` },
+      { userId: OLD_TOKEN },
+      { userId: `x CANARY ${NEW_SIG_PRIV}` },
+      { attemptId: `CANARY ${OLD_TOKEN}` },
+      { newDeviceId: NEW_ENC_PRIV },
+      { currentSlot: present({ ...copiedEntry(), note: `CANARY ${OLD_TOKEN}` }) },
+    ];
+    for (const extra of hostile) {
+      const input = prepareInput(extra);
+      const result = prepareNexusDeviceSplit(input);
+      expect(result.ok).toBe(false);
+      push(result);
+      push(planNexusDeviceSplit(input, facts));
     }
-    const bad = restoreNexusDeviceSplit({
-      ...exportNexusDeviceSplit(inState('issued')),
-      state: 'verified',
-    });
-    texts.push(JSON.stringify(bad), inspect(bad, { depth: 12 }));
+    // An extra key on otherwise valid input is not carried into the record at all.
+    const withExtra = { ...prepareInput(), extraKey: 'zzEXTRAzz CANARYextra' };
+    const extra = prepareNexusDeviceSplit(withExtra);
+    if (!extra.ok) throw new Error(extra.refusal.code);
+    texts.push(surfaces(extra.record));
+    expect(serializeNexusDeviceSplit(extra.record)).not.toContain('zzEXTRAzz');
+    push(planNexusDeviceSplit(withExtra, facts));
+    for (const { result } of theWalk().edges) {
+      if (!result.ok) texts.push(result.refusal.message, JSON.stringify(result.refusal));
+    }
+    const plain = exportNexusDeviceSplit(inState('issued'));
+    for (const tampered of [
+      { ...plain, state: 'verified' as const },
+      { ...plain, extraKey: `CANARY ${OLD_TOKEN}` },
+      { ...plain, origin: `https://u:${OLD_TOKEN}@api.nexus.test` },
+    ]) {
+      push(restoreNexusDeviceSplit(tampered as NexusDeviceSplitPlain));
+    }
     expectNoSecret(texts.join('\n'));
+  });
+
+  it('the model never throws on hostile input, so no thrown message can quote one', () => {
+    const record = inState('sent');
+    const facts = { serverContract: TODAY, mixedVersionFence: FENCE_OK };
+    const garbage = [
+      null,
+      undefined,
+      1,
+      'x',
+      [],
+      { type: 'send' },
+      { type: 'response', outcome: OLD_TOKEN },
+      { type: 'install', at: at(9_000) },
+      { type: 'purge', at: at(9_000), proof: OLD_TOKEN },
+    ];
+    for (const value of garbage) {
+      expect(() => applyNexusDeviceSplitEvent(record, value as never)).not.toThrow();
+      expect(() => prepareNexusDeviceSplit(value as never)).not.toThrow();
+      expect(() => restoreNexusDeviceSplit(value as never)).not.toThrow();
+      expect(() => planNexusDeviceSplit(value as never, facts)).not.toThrow();
+      expect(() => planNexusDeviceSplit(prepareInput(), value as never)).not.toThrow();
+      expect(() => installNexusDeviceSplit(record, value as never)).not.toThrow();
+      expect(() => applyNexusDeviceSplitEvent(value as never, ev.send(1))).not.toThrow();
+    }
   });
 });
 
-describe('export and restore (the explicit path a later stage seals to disk)', () => {
-  it('round-trips byte-identically in every state', () => {
-    for (const state of NEXUS_DEVICE_SPLIT_STATES) {
-      const record = inState(state);
-      const restored = restoreNexusDeviceSplit(exportNexusDeviceSplit(record));
-      if (!restored.ok) throw new Error(`${state}: ${restored.refusal.code}`);
-      expect(serializeNexusDeviceSplit(restored.record)).toBe(serializeNexusDeviceSplit(record));
-      expect(restored.record.state).toBe(state);
+describe('export and restore: the sealed form is re-validated whole, never repaired', () => {
+  it('round-trips byte-identically in every reachable record', () => {
+    for (const node of theWalk().nodes) {
+      const restored = restoreNexusDeviceSplit(exportNexusDeviceSplit(node));
+      if (!restored.ok) throw new Error(`${node.state}: ${restored.refusal.code}`);
+      expect(serializeNexusDeviceSplit(restored.record)).toBe(serializeNexusDeviceSplit(node));
     }
+    // From JSON text too, whatever the key order.
+    const record = inState('installed');
+    const parsed = JSON.parse(serializeNexusDeviceSplit(record)) as NexusDeviceSplitPlain;
+    const shuffled = Object.fromEntries(Object.entries(parsed).reverse());
+    const restored = restoreNexusDeviceSplit(shuffled as never);
+    if (!restored.ok) throw new Error(restored.refusal.code);
+    expect(serializeNexusDeviceSplit(restored.record)).toBe(serializeNexusDeviceSplit(record));
   });
 
   it('an export is a copy: editing it does not change the record', () => {
@@ -1147,33 +2278,183 @@ describe('export and restore (the explicit path a later stage seals to disk)', (
     expect(serializeNexusDeviceSplit(record)).toBe(before);
   });
 
-  it('refuses a plain record whose fields contradict its state', () => {
-    const issuedPlain = exportNexusDeviceSplit(inState('issued'));
-    const cases = [
-      { ...issuedPlain, newCredential: null },
-      { ...issuedPlain, state: 'prepared' as const },
-      { ...issuedPlain, quarantined: null },
-      { ...issuedPlain, newDeviceId: OLD_ID },
-      { ...issuedPlain, sendCount: 0 },
-      { ...issuedPlain, state: 'elsewhere' as never },
-      { ...exportNexusDeviceSplit(inState('purged')), quarantined: copiedEntry() },
+  it('rejects a tampered record with a typed error', () => {
+    const issued = exportNexusDeviceSplit(inState('issued'));
+    const installed = exportNexusDeviceSplit(inState('installed'));
+    const purged = exportNexusDeviceSplit(inState('purged'));
+    const refused = exportNexusDeviceSplit(inState('refused'));
+    const t = issued.timestamps;
+    const q = copiedEntry();
+    const ended = {
+      credentials: [{ credentialId: OLD_CRED, token: OLD_TOKEN }],
+      requestedAt: at(0),
+    };
+    const without = (key: string): object =>
+      Object.fromEntries(Object.entries(issued).filter(([k]) => k !== key));
+    const cases: ReadonlyArray<readonly [string, object | string]> = [
+      // State that does not match its fields.
+      ['a state without its credential', { ...issued, newCredential: null }],
+      ['an earlier state with later fields', { ...issued, state: 'prepared' }],
+      ['a later state without its times', { ...issued, state: 'verified' }],
+      ['a state outside the list', { ...issued, state: 'elsewhere' }],
+      ['no sends in a sent state', { ...issued, sendCount: 0 }],
+      [
+        'a refusal in a state that is not refused',
+        { ...issued, serverRefusal: { status: 409, code: 'server-refused' } },
+      ],
+      [
+        'a refusal code outside the closed list',
+        { ...refused, serverRefusal: { status: 409, code: 'CANARY free text' } },
+      ],
+      // Swapped or changed identities.
+      [
+        'old and new device ids swapped',
+        { ...issued, oldDeviceId: issued.newDeviceId, newDeviceId: issued.oldDeviceId },
+      ],
+      ['the new device id replaced', { ...issued, newDeviceId: THIRD_ID }],
+      ['the new device id equal to the old', { ...issued, newDeviceId: OLD_ID }],
+      ['the old device id replaced', { ...issued, oldDeviceId: THIRD_ID }],
+      ['the old credential id replaced', { ...issued, oldCredentialId: NEW_CRED_B }],
+      ['the attempt id replaced', { ...issued, attemptId: 'attempt-replaced-0000' }],
+      ['the account replaced', { ...issued, userId: USER2 }],
+      ['the origin replaced', { ...issued, origin: OTHER_API }],
+      ['an id in uppercase', { ...issued, newDeviceId: NEW_ID.toUpperCase() }],
+      ['the new keys replaced', { ...issued, newKeys: THIRD_KEYS }],
+      ['the new keys missing', { ...issued, newKeys: null }],
+      [
+        'one new private key missing',
+        {
+          ...issued,
+          newKeys: { ...NEW_KEYS, signing: { publicKey: NEW_KEYS.signing.publicKey } },
+        },
+      ],
+      [
+        'the new keys equal to the copied keys',
+        { ...issued, newKeys: OLD_KEYS, newKeyFingerprints: OLD_FP },
+      ],
+      [
+        'new fingerprints that are not of the new keys',
+        { ...issued, newKeyFingerprints: THIRD_FP },
+      ],
+      [
+        'old fingerprints that are not of the quarantined keys',
+        { ...issued, oldKeyFingerprints: THIRD_FP },
+      ],
+      ['a binding that is not this record’s', { ...issued, binding: 'f'.repeat(64) }],
+      [
+        'a credential for a reconciled id it does not match',
+        { ...issued, reconciled: { credentialId: NEW_CRED_B, issuedAt: NEW_ISSUED } },
+      ],
+      // The quarantine.
+      ['the quarantine missing before a purge', { ...issued, quarantined: null }],
+      ['a quarantine after a purge', { ...purged, quarantined: q }],
+      ['a quarantine of another device', { ...issued, quarantined: { ...q, deviceId: THIRD_ID } }],
+      [
+        'a quarantine with another credential',
+        { ...issued, quarantined: { ...q, current: { ...q.current, credentialId: NEW_CRED_B } } },
+      ],
+      [
+        'a quarantine with a pending rotation',
+        {
+          ...issued,
+          quarantined: {
+            ...q,
+            pending: { credentialId: null, token: NEW_TOKEN_B, createdAt: at(0) },
+          },
+        },
+      ],
+      [
+        'a quarantine with a pending revoke',
+        { ...issued, quarantined: { ...q, pendingRevoke: ended } },
+      ],
+      [
+        'a quarantine with a race candidate',
+        { ...issued, quarantined: { ...q, raceCandidate: credential(NEW_CRED_B, NEW_TOKEN_B) } },
+      ],
+      [
+        'a quarantine with no current credential',
+        { ...issued, quarantined: { ...q, current: null } },
+      ],
+      ['a quarantine with no keys', { ...issued, quarantined: { ...q, keys: null } }],
+      ['a quarantine that is not an entry', { ...issued, quarantined: 'entry' }],
+      ['a quarantine with an unknown field', { ...issued, quarantined: { ...q, surprise: 1 } }],
+      // What was recorded at prepare.
+      [
+        'a displaced reason outside the contract',
+        { ...issued, displaced: { ...issued.displaced, reason: 'signed-out' } },
+      ],
+      [
+        'a displaced source that was a probe',
+        { ...issued, displaced: { ...issued.displaced, source: 'probe-with-old-credential' } },
+      ],
+      [
+        'a copy evidence that matches',
+        { ...issued, copyEvidence: { ...issued.copyEvidence, physicalIdentity: 'match' } },
+      ],
+      // Reordered times.
+      [
+        'sent before it was prepared',
+        { ...issued, timestamps: { ...t, firstSentAt: at(-1), lastSentAt: at(-1) } },
+      ],
+      ['issued before it was sent', { ...issued, timestamps: { ...t, issuedAt: at(1_500) } }],
+      [
+        'changed after its last change',
+        { ...issued, timestamps: { ...t, updatedAt: at(3_000) } },
+      ],
+      [
+        'installed before it was verified',
+        { ...installed, timestamps: { ...installed.timestamps, installedAt: at(5_000) } },
+      ],
+      ['a time that is not a time', { ...issued, timestamps: { ...t, issuedAt: 'then' } }],
+      [
+        'a credential dated far after it was recorded',
+        {
+          ...issued,
+          newCredential: { ...issued.newCredential, createdAt: at(4_000 + SKEW + 1) },
+        },
+      ],
+      [
+        'a credential with no server issuance time',
+        { ...issued, newCredential: { ...issued.newCredential, createdAt: null } },
+      ],
+      ['a session that began after the send', { ...issued, enrolSessionStartedAt: at(2_001) }],
+      // The strict schema.
+      ['an extra key', { ...issued, extraKey: 1 }],
+      ['an extra key in the times', { ...issued, timestamps: { ...t, extra: at(0) } }],
+      [
+        'an extra key in the credential',
+        { ...issued, newCredential: { ...issued.newCredential, extra: 1 } },
+      ],
+      ['a missing key', without('displaced')],
+      ['another version', { ...issued, version: 2 }],
+      ['an origin that is not normalized', { ...issued, origin: `${API}/` }],
+      ['not an object', 'record'],
     ];
-    for (const plain of cases) {
-      const result = restoreNexusDeviceSplit(plain);
-      expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.refusal.code).toBe('invalid-input');
+    for (const [name, plain] of cases) {
+      const result = restoreNexusDeviceSplit(plain as never);
+      expect(code(result), name).toBe('record-invalid');
+      if (!result.ok) {
+        expect(result.record, name).toBeNull();
+        expectNoSecret(JSON.stringify(result));
+      }
     }
   });
 });
 
 describe('planNexusDeviceSplit: a dry run', () => {
-  it('describes what would be done, with no secret and no request for the old device', () => {
+  const facts = (extra: Partial<NexusDeviceSplitPlanFacts> = {}): NexusDeviceSplitPlanFacts => ({
+    serverContract: TODAY,
+    mixedVersionFence: FENCE_OK,
+    ...extra,
+  });
+
+  it('describes what would be done, with no secret, no second send and no request for the old device', () => {
     const input = prepareInput();
-    const before = JSON.stringify(input.devices);
-    const plan = planNexusDeviceSplit(input);
-    expect(plan.feasible).toBe(true);
-    expect(plan.refusal).toBeNull();
+    const before = JSON.stringify(input);
+    const plan = planNexusDeviceSplit(input, facts());
     expect(plan).toMatchObject({
+      feasible: true,
+      refusal: null,
       origin: API,
       userId: USER,
       oldDeviceId: OLD_ID,
@@ -1184,27 +2465,82 @@ describe('planNexusDeviceSplit: a dry run', () => {
     expect(plan.steps.map((s) => s.step)).toEqual([
       'quarantine',
       'enrol-new-device',
+      'reconcile',
       'verify',
       'install',
       'purge',
     ]);
     const requests = plan.steps.filter((s) => s.request !== null);
-    expect(requests.map((s) => s.request)).toEqual(['POST /v1/devices/enroll', 'GET /v1/whoami']);
+    expect(requests.map((s) => s.request)).toEqual([
+      'POST /v1/devices/enroll',
+      'GET /v1/devices/:deviceId',
+      'GET /v1/whoami',
+    ]);
     expect(requests.every((s) => s.deviceId === NEW_ID)).toBe(true);
     expect(plan.never.length).toBeGreaterThan(0);
-    expectNoSecret(JSON.stringify(plan));
-    expect(JSON.stringify(input.devices)).toBe(before);
+    const text = JSON.stringify(plan);
+    expectNoSecret(text);
+    // The plan never describes sending E1 a second time.
+    expect(text).not.toMatch(/re-?sen[dt]|retr(y|ied|ies)|\bagain\b/i);
+    expect(text).toContain('held');
+    expect(JSON.stringify(input)).toBe(before);
   });
 
-  it('an infeasible plan carries the same refusal prepare would give, and no steps', () => {
-    const input = prepareInput({ oldCredential: { status: 'live' } });
-    const plan = planNexusDeviceSplit(input);
-    const prepare = prepareNexusDeviceSplit(input);
-    expect(plan.feasible).toBe(false);
-    expect(plan.steps).toEqual([]);
-    expect(plan.oldDeviceRequests).toEqual([]);
-    expect(plan.newDeviceId).toBeNull();
-    expect(prepare.ok).toBe(false);
-    if (!prepare.ok) expect(plan.refusal).toEqual(prepare.refusal);
+  it("names the holds today's server implies, and none under a full contract", () => {
+    const today = planNexusDeviceSplit(prepareInput(), facts());
+    expect(today.caveats.join(' ')).toMatch(/awaiting-server-contract/);
+    expect(today.caveats.join(' ')).toMatch(/quarantined/);
+    const full = planNexusDeviceSplit(prepareInput(), facts({ serverContract: FULL }));
+    expect(full.caveats).toEqual([]);
+  });
+
+  it('an infeasible plan carries the refusal prepare would give, no steps and no unverified text', () => {
+    const cases: Partial<NexusDeviceSplitPrepareInput>[] = [
+      {
+        copyEvidence: {
+          ownerAsserted: true,
+          attemptId: ATTEMPT,
+          assertedAt: at(-1),
+          physicalIdentity: 'match',
+        },
+      },
+      { origin: `https://u:${OLD_TOKEN}@api.nexus.test/x` },
+      { origin: 'https://API.NEXUS.TEST' },
+      { userId: `CANARY ${OLD_TOKEN}` },
+      { newDeviceId: OLD_ID.toUpperCase() },
+    ];
+    for (const extra of cases) {
+      const input = prepareInput(extra);
+      const plan = planNexusDeviceSplit(input, facts());
+      const prepare = prepareNexusDeviceSplit(input);
+      expect(plan.feasible).toBe(false);
+      expect(plan.steps).toEqual([]);
+      expect(plan.oldDeviceRequests).toEqual([]);
+      expect(plan.newDeviceId).toBeNull();
+      expect(plan.oldDeviceId).toBeNull();
+      expect(prepare.ok).toBe(false);
+      if (!prepare.ok) expect(plan.refusal).toEqual(prepare.refusal);
+      if (plan.refusal?.code === 'invalid-input') {
+        // Invalid text is never echoed.
+        expect(plan.origin).toBeNull();
+        expect(plan.userId).toBeNull();
+      } else {
+        expect(plan.origin).toBe(API);
+        expect(plan.userId).toBe(USER);
+      }
+      expectNoSecret(JSON.stringify(plan));
+    }
+  });
+
+  it('a mixed-version fence or an unstated server contract makes the plan infeasible', () => {
+    const fenced = planNexusDeviceSplit(
+      prepareInput(),
+      facts({ mixedVersionFence: { otherVersionsMayAct: true } }),
+    );
+    expect(fenced.feasible).toBe(false);
+    expect(fenced.refusal?.code).toBe('mixed-version-fence');
+    const unstated = planNexusDeviceSplit(prepareInput(), { serverContract: null } as never);
+    expect(unstated.feasible).toBe(false);
+    expect(unstated.refusal?.code).toBe('invalid-input');
   });
 });
