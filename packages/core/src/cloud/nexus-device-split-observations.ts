@@ -1,8 +1,27 @@
-import type { NexusDeviceSplitRefusalCode } from '@cleocode/contracts/nexus-device-split.js';
-import type { NexusDeviceSplitLimits, NexusDeviceSplitPlain } from './nexus-device-split-types.js';
+/**
+ * Server observations of the new device: issuance time, E2 and reconciliation.
+ *
+ * Part of the pure, inert split model: see `nexus-device-split.ts`, which
+ * re-exports the public surface. This file reads no file, opens no socket
+ * and reads no clock.
+ *
+ * @task T16823
+ * @task T14975
+ */
+
+import type {
+  NexusDeviceSplitKeyFingerprints,
+  NexusDeviceSplitRefusalCode,
+} from '@cleocode/contracts/nexus-device-split.js';
+import type {
+  NexusDeviceSplitLimits,
+  NexusDeviceSplitPlain,
+  NexusDeviceSplitWhoami,
+} from './nexus-device-split-types.js';
 import {
   canonicalUuid,
   isObject,
+  nexusDeviceSplitKeyFingerprint,
   sameFingerprints,
   sameScopes,
   staleness,
@@ -36,14 +55,41 @@ export function issuanceProblem(
 }
 
 /**
+ * The wire adapter for the device E2 returns: its two RAW public keys
+ * (`signingPublicKey`, `encryptionPublicKey`, flat, base64), each decoded
+ * strictly and turned into the fingerprint form the rest of the model
+ * compares. Nothing else of the device is read here.
+ *
+ * @param device - The `device` of a whoami answer.
+ * @returns The two fingerprints, or `null` when either key is missing or is not a canonical 32-byte key.
+ */
+export function nexusDeviceSplitWhoamiKeyFingerprints(
+  device: NexusDeviceSplitWhoami['device'] | Readonly<Record<string, unknown>>,
+): NexusDeviceSplitKeyFingerprints | null {
+  const raw: unknown = device;
+  if (!isObject(raw)) return null;
+  const signing = raw['signingPublicKey'];
+  const encryption = raw['encryptionPublicKey'];
+  if (typeof signing !== 'string' || typeof encryption !== 'string') return null;
+  const fingerprints = {
+    signing: nexusDeviceSplitKeyFingerprint(signing),
+    encryption: nexusDeviceSplitKeyFingerprint(encryption),
+  };
+  return fingerprints.signing === null || fingerprints.encryption === null
+    ? null
+    : { signing: fingerprints.signing, encryption: fingerprints.encryption };
+}
+
+/**
  * Why an E2 answer does not verify the record's new credential, or `null`.
  * It must come from a call made by that device credential (a session caller
  * has no credential id), be fresh, carry the server's time, and name the
  * same account, the exact credential id with its issuance time, profile and
  * scopes, and the calling device: active, `current`, with the same id and the
- * same two PUBLIC keys this home holds. The keys compared are the ones E2
- * returns under the new credential's own authentication; no fingerprint and
- * nothing obtained with the copied credential is used here.
+ * same two PUBLIC keys this home holds. The keys compared are the raw ones
+ * E2 returns under the new credential's own authentication, passed through
+ * {@link nexusDeviceSplitWhoamiKeyFingerprints}; nothing obtained with the
+ * copied credential is used here.
  */
 export function whoamiProblem(
   p: NexusDeviceSplitPlain,
@@ -79,8 +125,7 @@ export function whoamiProblem(
     device['state'] === 'active' &&
     device['current'] === true &&
     device['profile'] === held.profile &&
-    device['signingPublicKey'] === p.newKeys.signing.publicKey &&
-    device['encryptionPublicKey'] === p.newKeys.encryption.publicKey;
+    sameFingerprints(nexusDeviceSplitWhoamiKeyFingerprints(device), p.newKeyFingerprints);
   return matches ? null : 'verification-mismatch';
 }
 

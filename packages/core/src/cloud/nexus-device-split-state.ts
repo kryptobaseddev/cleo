@@ -1,3 +1,14 @@
+/**
+ * The transitions of a split record.
+ *
+ * Part of the pure, inert split model: see `nexus-device-split.ts`, which
+ * re-exports the public surface. This file reads no file, opens no socket
+ * and reads no clock.
+ *
+ * @task T16823
+ * @task T14975
+ */
+
 import {
   NEXUS_DEVICE_SPLIT_SERVER_REFUSAL_CODES,
   type NexusDeviceSplitEnrolFailureKind,

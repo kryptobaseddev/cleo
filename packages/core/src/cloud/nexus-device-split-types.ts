@@ -1,3 +1,26 @@
+/**
+ * The inputs, events, limits and sealed form of the split model: types and const data.
+ *
+ * Part of the pure, inert split model: see `nexus-device-split.ts`, which
+ * re-exports the public surface. This file reads no file, opens no socket
+ * and reads no clock.
+ *
+ * What this model is NOT yet bound to. It is an INERT model: nothing calls it.
+ * `idempotentIntent`, `issuanceGeneration` and the mixed-version fence are
+ * plain values the CALLER supplies; there is no signed server binding behind
+ * them yet, so each must stay false (the fence: not cleared) until the frozen
+ * server contract (revision 5) is implemented. An intent status carries no
+ * signed owner, origin, revision or generation binding either. A purge cannot
+ * succeed against today's server and must not be wired. "Verified" means
+ * verified against the modelled shape; parity with the wire is provided only
+ * through the key adapter (`nexusDeviceSplitKeyFingerprint`,
+ * `nexusDeviceSplitWhoamiKeyFingerprints`). Sealed storage and the provenance
+ * of a restored record belong to a separate later module.
+ *
+ * @task T16823
+ * @task T14975
+ */
+
 import type {
   NexusDeviceSplitKeyFingerprints,
   NexusDeviceSplitServerContract,

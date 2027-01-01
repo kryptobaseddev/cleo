@@ -11,6 +11,7 @@
 
 import { createHash } from 'node:crypto';
 import {
+  NEXUS_DEVICE_SPLIT_KNOWN_SCOPES,
   NEXUS_DEVICE_SPLIT_SERVER_REFUSAL_CODES,
   NEXUS_DEVICE_SPLIT_STATES,
   type NexusDeviceSplitKeyFingerprints,
@@ -70,6 +71,9 @@ export const SESSION_REJECTED_403: readonly string[] = [
   'session-required',
   'bearer-session-required',
 ];
+
+/** The known scopes, as plain strings. */
+export const KNOWN_SCOPES: readonly string[] = NEXUS_DEVICE_SPLIT_KNOWN_SCOPES;
 
 /** The states, as plain strings. */
 export const STATES: readonly string[] = NEXUS_DEVICE_SPLIT_STATES;
@@ -211,10 +215,29 @@ export function isSendNumber(value: unknown): value is number {
 export function isKeyPair(value: unknown): boolean {
   return (
     hasExactly(value, ['privateKey', 'publicKey']) &&
-    typeof value['publicKey'] === 'string' &&
-    KEY.test(value['publicKey']) &&
-    typeof value['privateKey'] === 'string' &&
-    KEY.test(value['privateKey'])
+    keyBytes(value['publicKey']) !== null &&
+    keyBytes(value['privateKey']) !== null
+  );
+}
+
+/**
+ * The 32 bytes of a key, or `null`. A key is taken only in its canonical
+ * form: standard base64 with its one padding character, which decodes to
+ * exactly 32 bytes and encodes back to the very same text. A shape check
+ * alone would pass text whose spare bits are set.
+ */
+export function keyBytes(value: unknown): Buffer | null {
+  if (typeof value !== 'string' || !KEY.test(value)) return null;
+  const bytes = Buffer.from(value, 'base64');
+  return bytes.length === 32 && bytes.toString('base64') === value ? bytes : null;
+}
+
+/** Whether `value` is an array of known scope strings, each at most once. */
+export function isScopes(value: unknown): value is readonly string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((scope) => typeof scope === 'string' && KNOWN_SCOPES.includes(scope)) &&
+    new Set(value).size === value.length
   );
 }
 
@@ -235,8 +258,7 @@ export function isCredentialIdentity(value: unknown): value is NexusDeviceCurren
     typeof value['token'] === 'string' &&
     CREDENTIAL.test(value['token']) &&
     (value['profile'] === 'device' || value['profile'] === 'read-only') &&
-    Array.isArray(value['scopes']) &&
-    value['scopes'].every((scope) => typeof scope === 'string')
+    isScopes(value['scopes'])
   );
 }
 
@@ -272,8 +294,9 @@ export function isContract(value: unknown): value is NexusDeviceSplitServerContr
 
 /** Whether `a` is the same set of scopes as `b`, in any order. */
 export function sameScopes(a: unknown, b: readonly string[]): boolean {
-  if (!Array.isArray(a) || a.length !== b.length) return false;
-  const left = [...a].map(String).sort();
+  // A strict array of known strings on both sides: nothing is coerced.
+  if (!isScopes(a) || !isScopes(b) || a.length !== b.length) return false;
+  const left = [...a].sort();
   const right = [...b].sort();
   return left.every((scope, i) => scope === right[i]);
 }
@@ -328,23 +351,36 @@ export function staleness(
 }
 
 /**
- * A public key as the server prints it to compare devices: `SHA256:` and the
- * unpadded base64 digest of the raw key, the form ssh-keygen uses.
+ * The wire adapter for a public key: the raw base64 key as the server sends
+ * or stores it, turned into the fingerprint the server prints to compare
+ * devices. The key is decoded strictly (canonical standard base64, exactly
+ * 32 bytes), and the fingerprint is `SHA256:` and the unpadded base64 SHA-256
+ * of those bytes, the form ssh-keygen uses (the server's `keyFingerprint`).
  *
- * @param publicKeyBase64 - A base64 32-byte public key.
- * @returns The fingerprint.
+ * @param publicKeyBase64 - A raw public key.
+ * @returns The fingerprint, or `null` when the input is not a canonical 32-byte key.
  */
-export function nexusDeviceSplitKeyFingerprint(publicKeyBase64: string): string {
-  const digest = createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64'));
-  return `SHA256:${digest.digest('base64').replace(/=+$/, '')}`;
+export function nexusDeviceSplitKeyFingerprint(publicKeyBase64: string): string | null {
+  const bytes = keyBytes(publicKeyBase64);
+  if (bytes === null) return null;
+  return `SHA256:${createHash('sha256').update(bytes).digest('base64').replace(/=+$/, '')}`;
 }
 
-/** The two fingerprints of a device's keys. */
+/** The two fingerprints of a device's keys; a key that is not one gives a text no fingerprint equals. */
 export function fingerprintsOf(keys: NexusDeviceKeys): NexusDeviceSplitKeyFingerprints {
   return {
-    signing: nexusDeviceSplitKeyFingerprint(keys.signing.publicKey),
-    encryption: nexusDeviceSplitKeyFingerprint(keys.encryption.publicKey),
+    signing: nexusDeviceSplitKeyFingerprint(keys.signing.publicKey) ?? 'invalid',
+    encryption: nexusDeviceSplitKeyFingerprint(keys.encryption.publicKey) ?? 'invalid',
   };
+}
+
+/**
+ * The fingerprint of a slot's whole content: SHA-256 (hex) of the entry's
+ * canonical JSON (own fields, keys sorted), so the device id, the credential
+ * id and token, the keys and every other field all count.
+ */
+export function slotFingerprint(entry: NexusDeviceEntry): string {
+  return createHash('sha256').update(canonicalJson(entry)).digest('hex');
 }
 
 /** The slot as a verified read, or `null` when the input is malformed or unverified. */

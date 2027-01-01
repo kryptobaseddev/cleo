@@ -37,6 +37,18 @@
  *   this model describes such a request, or any other, for the copied device
  *   ({@link nexusDeviceSplitOldDeviceRequests}).
  *
+ * What this model is NOT yet bound to. It is an INERT model: nothing calls it.
+ * `idempotentIntent`, `issuanceGeneration` and the mixed-version fence are
+ * plain values the CALLER supplies; there is no signed server binding behind
+ * them yet, so each must stay false (the fence: not cleared) until the frozen
+ * server contract (revision 5) is implemented. An intent status carries no
+ * signed owner, origin, revision or generation binding either. A purge cannot
+ * succeed against today's server and must not be wired. "Verified" means
+ * verified against the modelled shape; parity with the wire is provided only
+ * through the key adapter (`nexusDeviceSplitKeyFingerprint`,
+ * `nexusDeviceSplitWhoamiKeyFingerprints`). Sealed storage and the provenance
+ * of a restored record belong to a separate later module.
+ *
  * Secrets (the quarantined copied entry, the new private keys, the new
  * credential's token) live in private fields. `toJSON()`, `toString()`,
  * `util.inspect` and every refusal show only {@link redactNexusDeviceSplit}'s
@@ -46,9 +58,11 @@
  * @task T14975
  */
 
+export { nexusDeviceSplitWhoamiKeyFingerprints } from './nexus-device-split-observations.js';
 export { prepareNexusDeviceSplit } from './nexus-device-split-prepare.js';
 export {
   installNexusDeviceSplit,
+  type NexusDeviceSplitPlacement,
   nexusDeviceSplitOldDeviceRequests,
   placeNexusDeviceSplitSlot,
   planNexusDeviceSplit,

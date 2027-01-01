@@ -2012,15 +2012,26 @@ describe('placement: the decided slot is bound to its target, to the slot it exp
       credentialId: NEW_CRED_A,
     });
     expect(decision.operationId).toMatch(/^[0-9a-f]{64}$/);
-    // The same decision, decided anew, is the same operation; a later one is another.
+    // The same decision decided anew, even later, is the same operation: it is keyed by its
+    // content (record, target, the slot expected and the slot that results), not by the clock.
     expect(decide().decision.operationId).toBe(decision.operationId);
-    const later = installNexusDeviceSplit(inState('verified'), {
+    const verified = inState('verified');
+    const later = installNexusDeviceSplit(verified, {
       at: at(8_001),
       currentSlot: present(),
       reconciliation: recon(8_001),
       serverContract: FULL,
     });
-    expect(later.ok && later.slot?.operationId).not.toBe(decision.operationId);
+    expect(later.ok && later.slot?.operationId).toBe(decision.operationId);
+    // A decision made against another slot content is another operation.
+    const against = installNexusDeviceSplit(verified, {
+      at: at(8_001),
+      currentSlot: present(installedEntry()),
+      reconciliation: recon(8_001),
+      serverContract: FULL,
+    });
+    expect(against.ok && against.slot?.operationId).toMatch(/^[0-9a-f]{64}$/);
+    expect(against.ok && against.slot?.operationId).not.toBe(decision.operationId);
     expectNoSecret(JSON.stringify(decision));
     expectNoSecret(inspect(decision, { depth: 12, showHidden: true }));
     expectNoSecret(String(decision));
@@ -2154,6 +2165,28 @@ describe('placement: the decided slot is bound to its target, to the slot it exp
       placeNexusDeviceSplitSlot(devices, otherRecord, decision, present()),
       'cas-mismatch',
       'another account and attempt',
+    );
+    // Another attempt for the SAME account that ended with the same identity: only the
+    // record's binding tells its decisions from this one's.
+    const twinStart = prepareNexusDeviceSplit(
+      prepareInput({
+        attemptId: OTHER_ATTEMPT,
+        copyEvidence: {
+          ownerAsserted: true,
+          attemptId: OTHER_ATTEMPT,
+          assertedAt: at(-30_000),
+          physicalIdentity: 'mismatch',
+        },
+      }),
+    );
+    if (!twinStart.ok) throw new Error(twinStart.refusal.code);
+    const twin = run(twinStart.record, [ev.send(1), ev.issued(1), ev.verify(), ev.install()]);
+    expect(twin.state).toBe('installed');
+    refused(
+      devices,
+      placeNexusDeviceSplitSlot(devices, twin, decision, present()),
+      'cas-mismatch',
+      'another attempt of the same account',
     );
     // A forged or foreign decision object.
     for (const forged of [null, {}, { write: true, entry: () => installedEntry() }]) {

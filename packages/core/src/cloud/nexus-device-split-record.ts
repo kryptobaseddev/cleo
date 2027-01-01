@@ -78,7 +78,8 @@ let makeRecord: (plain: NexusDeviceSplitPlain) => NexusDeviceSplitRecord;
 
 let readRecord: (record: NexusDeviceSplitRecord) => NexusDeviceSplitPlain;
 
-let makeSlotWrite: (entry: NexusDeviceEntry, write: boolean) => NexusDeviceSplitSlotWrite;
+let makeSlotWrite: (decision: SlotDecision) => NexusDeviceSplitSlotWrite;
+let readSlotWrite: (decided: NexusDeviceSplitSlotWrite) => SlotDecision;
 
 /** A record over `plain`, copied, put in one field order and frozen. */
 export function construct(plain: NexusDeviceSplitPlain): NexusDeviceSplitRecord {
@@ -90,9 +91,34 @@ export function plainOf(record: NexusDeviceSplitRecord): NexusDeviceSplitPlain {
   return readRecord(record);
 }
 
-/** A decided slot over `entry`. */
-export function slotWrite(entry: NexusDeviceEntry, write: boolean): NexusDeviceSplitSlotWrite {
-  return makeSlotWrite(entry, write);
+/** What binds a decided slot to its target, to the slot it was decided against, and to one use. */
+export interface SlotDecision {
+  /** The entry to hold. */
+  readonly entry: NexusDeviceEntry;
+  /** Whether it still has to be written. */
+  readonly write: boolean;
+  /** The target's origin. */
+  readonly origin: string;
+  /** The target's account. */
+  readonly userId: string;
+  /** The binding digest of the record that decided it. */
+  readonly binding: string;
+  /** Fingerprint of the slot content the decision was made against. */
+  readonly expected: string;
+  /** Fingerprint of `entry`: the slot content once the decision is applied. */
+  readonly result: string;
+  /** The one-use operation id. */
+  readonly operationId: string;
+}
+
+/** A decided slot. */
+export function slotWrite(decision: SlotDecision): NexusDeviceSplitSlotWrite {
+  return makeSlotWrite(decision);
+}
+
+/** What a decided slot is bound to, SECRETS INCLUDED. For the model's own files only. */
+export function decisionOf(decided: NexusDeviceSplitSlotWrite): SlotDecision {
+  return readSlotWrite(decided);
 }
 
 /**
@@ -153,33 +179,46 @@ export class NexusDeviceSplitRecord {
 
 /**
  * The canonical slot an install decided: the exact entry to hold, and
- * whether it still has to be written. The entry holds the new private keys
- * and token, so it is reached only through {@link NexusDeviceSplitSlotWrite.entry};
- * printing or serialising this object shows ids only.
+ * whether it still has to be written. The decision is bound to its target
+ * (origin and account), to a fingerprint of the slot content it was decided
+ * against, and to one operation id; placing it compares all three with the
+ * slot as it is then. The entry holds the new private keys and token, so it
+ * is reached only through {@link NexusDeviceSplitSlotWrite.entry}; printing
+ * or serialising this object shows ids only.
  */
 export class NexusDeviceSplitSlotWrite {
-  readonly #entry: NexusDeviceEntry;
-  /** `false` when the slot already holds exactly this entry. */
+  readonly #decision: SlotDecision;
+  /** `false` when the slot already held exactly this entry: nothing is to be written. */
   readonly write: boolean;
+  /** The target's origin. */
+  readonly origin: string;
+  /** The target's account. */
+  readonly userId: string;
   /** The device id of the entry: always the attempt's new one. */
   readonly deviceId: string;
   /** The credential id of the entry. */
   readonly credentialId: string | null;
+  /** The one-use id of this decision: the same decision decided anew has the same id. */
+  readonly operationId: string;
 
-  private constructor(entry: NexusDeviceEntry, write: boolean) {
-    this.#entry = deepFreeze(structuredClone(entry));
-    this.write = write;
-    this.deviceId = entry.deviceId;
-    this.credentialId = entry.current?.credentialId ?? null;
+  private constructor(decision: SlotDecision) {
+    this.#decision = deepFreeze(structuredClone(decision));
+    this.write = decision.write;
+    this.origin = decision.origin;
+    this.userId = decision.userId;
+    this.deviceId = decision.entry.deviceId;
+    this.credentialId = decision.entry.current?.credentialId ?? null;
+    this.operationId = decision.operationId;
   }
 
   static {
-    makeSlotWrite = (entry, write) => new NexusDeviceSplitSlotWrite(entry, write);
+    makeSlotWrite = (decision) => new NexusDeviceSplitSlotWrite(decision);
+    readSlotWrite = (decided) => decided.#decision;
   }
 
   /** A copy of the entry to hold in the slot, SECRETS INCLUDED. */
   entry(): NexusDeviceEntry {
-    return structuredClone(this.#entry);
+    return structuredClone(this.#decision.entry);
   }
 
   /** Secret-free string form. */

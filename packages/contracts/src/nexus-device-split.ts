@@ -163,6 +163,22 @@ export interface NexusDeviceSplitServerRefusal {
   readonly code: NexusDeviceSplitServerRefusalCode;
 }
 
+/**
+ * Every scope a device credential can carry (the device contract's
+ * `DeviceScope`). A scope list is compared as a strict array of these
+ * strings: nothing else is a scope and nothing is coerced into one.
+ */
+export const NEXUS_DEVICE_SPLIT_KNOWN_SCOPES = [
+  'account:read',
+  'devices:read',
+  'projects:read',
+  'projects:write',
+  'sync:read',
+  'sync:write',
+  'keys:read',
+  'keys:write',
+] as const;
+
 /** What the caller may do next with a record. */
 export const NEXUS_DEVICE_SPLIT_NEXT_ACTIONS = [
   'send-enrol',

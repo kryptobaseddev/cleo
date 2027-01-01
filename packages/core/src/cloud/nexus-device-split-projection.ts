@@ -1,18 +1,35 @@
+/**
+ * What a record projects outward: the install compare-and-swap, its bound
+ * one-use placement, the (empty) requests for the copied device, and the
+ * dry-run plan.
+ *
+ * Part of the pure, inert split model: see `nexus-device-split.ts`, which
+ * re-exports the public surface. This file reads no file, opens no socket
+ * and reads no clock.
+ *
+ * @task T16823
+ * @task T14975
+ */
+
+import { createHash } from 'node:crypto';
 import type {
   NexusDeviceSplitOldDeviceRequest,
   NexusDeviceSplitPlan,
   NexusDeviceSplitPlanStep,
+  NexusDeviceSplitRefusal,
   NexusDeviceSplitRefusalCode,
   NexusDeviceSplitServerContract,
 } from '@cleocode/contracts/nexus-device-split.js';
+import type { NexusDeviceEntry } from './nexus-device.js';
 import { type Context, reconciliationProblem } from './nexus-device-split-observations.js';
 import { checkPrepare, prepareNexusDeviceSplit } from './nexus-device-split-prepare.js';
 import {
   advance,
+  decisionOf,
   installedEntryOf,
   type NexusDeviceSplitRecord,
   type NexusDeviceSplitResult,
-  type NexusDeviceSplitSlotWrite,
+  NexusDeviceSplitSlotWrite,
   plainOf,
   recordOrNull,
   refusalOf,
@@ -24,8 +41,10 @@ import type {
   NexusDeviceSplitDevices,
   NexusDeviceSplitInstallInput,
   NexusDeviceSplitOptions,
+  NexusDeviceSplitPlain,
   NexusDeviceSplitPlanFacts,
   NexusDeviceSplitPrepareInput,
+  NexusDeviceSplitSlot,
 } from './nexus-device-split-types.js';
 import {
   casProblem,
@@ -38,9 +57,36 @@ import {
   normalOrigin,
   readSlot,
   sameJson,
+  slotFingerprint,
   timeOf,
   VERIFIED_STATES,
 } from './nexus-device-split-validation.js';
+
+/**
+ * Bind a decided entry to its target, to the slot it was decided against and
+ * to one operation id. The id is a digest of all of them, so the same
+ * decision decided anew is the same operation and any other is not.
+ */
+function decide(
+  p: NexusDeviceSplitPlain,
+  entry: NexusDeviceEntry,
+  against: NexusDeviceEntry,
+  write: boolean,
+): NexusDeviceSplitSlotWrite {
+  const expected = slotFingerprint(against);
+  const result = slotFingerprint(entry);
+  const parts = [p.binding, p.origin, p.userId, expected, result, write, p.timestamps.verifiedAt];
+  return slotWrite({
+    entry,
+    write,
+    origin: p.origin,
+    userId: p.userId,
+    binding: p.binding,
+    expected,
+    result,
+    operationId: createHash('sha256').update(JSON.stringify(parts)).digest('hex'),
+  });
+}
 
 /** The install compare-and-swap, with the time already checked. */
 export function install(
@@ -65,7 +111,7 @@ export function install(
   // Exactly the entry this record installs is already there: accepted, and not written.
   const alreadyThere = sameJson(slot.entry, wanted);
   if (p.state !== 'verified') {
-    if (alreadyThere) return unchanged(record, slotWrite(wanted, false));
+    if (alreadyThere) return unchanged(record, decide(p, wanted, slot.entry, false));
     // Anything else in the slot is newer than this record. It is never overwritten.
     return refuse(hasPendingOperation(slot.entry) ? 'pending-operation' : 'cas-mismatch', record);
   }
@@ -82,7 +128,7 @@ export function install(
     input.at,
     { state: 'installed', serverContract: input.serverContract },
     { installedAt: input.at },
-    slotWrite(wanted, !alreadyThere),
+    decide(p, wanted, slot.entry, !alreadyThere),
   );
 }
 
@@ -144,35 +190,112 @@ export function nexusDeviceSplitOldDeviceRequests(
   return NO_REQUESTS;
 }
 
+/** What {@link placeNexusDeviceSplitSlot} returns: the entries to hold, or a typed refusal with the input entries. */
+export type NexusDeviceSplitPlacement =
+  | {
+      /** Accepted. */
+      readonly ok: true;
+      /** The entries to hold: the very input object when nothing is written. */
+      readonly devices: NexusDeviceSplitDevices;
+      /** `false` when the slot already holds the decided entry, or nothing was to be written. */
+      readonly changed: boolean;
+      /** The one-use id of the decision, for the caller's journal. */
+      readonly operationId: string;
+    }
+  | {
+      /** Refused. */
+      readonly ok: false;
+      /** Why. */
+      readonly refusal: NexusDeviceSplitRefusal;
+      /** The input entries, untouched. */
+      readonly devices: NexusDeviceSplitDevices;
+    };
+
 /**
- * Put a decided slot into the device entries: the account's entry becomes
- * the decided one and every other entry is returned as the same object.
- * Places nothing (returns the input itself) unless the record is installed,
- * the entries hold the account's slot, and the decision is exactly the entry
- * that record installs.
+ * Place a decided slot into the device entries, as a second compare-and-swap
+ * on the slot AS IT IS NOW. It is meant to run under the same lock as the
+ * read of `currentSlot` and as the write that follows.
+ *
+ * The decision is bound to its target (origin, account and the deciding
+ * record), to a fingerprint of the slot content it was decided against
+ * (SHA-256 of the whole entry's canonical JSON, so its device id, credential
+ * id, token and keys all count), and to one operation id. Placement
+ * recomputes the fingerprint of `currentSlot` and:
+ *
+ * - accepts, writing nothing, when the slot already equals the decided entry
+ *   exactly (the decision was applied: a replay is a no-op);
+ * - writes only when `decision.write` is true and the slot still equals the
+ *   snapshot the decision names (the quarantined copied entry);
+ * - refuses everything else: a changed slot (a newer login, a rotation), an
+ *   absent, pending, unverified or unsafe one, a `write: false` decision over
+ *   any other content, a decision of another origin, account or attempt, and
+ *   a store that does not hold exactly the slot that was read.
+ *
+ * A refusal returns the input entries themselves. Every unrelated entry is
+ * always returned as the same object.
  *
  * @param devices - The device file's entries. Never edited.
- * @param record - The installed attempt.
+ * @param record - The installed attempt that made the decision.
  * @param decision - The slot {@link installNexusDeviceSplit} decided.
- * @returns The entries to hold; the input itself when nothing is placed.
+ * @param currentSlot - The target slot, read under the lock, now.
+ * @returns The entries to hold, or a typed refusal.
  */
 export function placeNexusDeviceSplitSlot(
   devices: NexusDeviceSplitDevices,
   record: NexusDeviceSplitRecord,
   decision: NexusDeviceSplitSlotWrite,
-): NexusDeviceSplitDevices {
-  const p = plainOf(record);
-  const ofOrigin = Object.hasOwn(devices, p.origin) ? devices[p.origin] : undefined;
-  if (
-    (p.state !== 'installed' && p.state !== 'purged') ||
-    p.newCredential === null ||
-    !isObject(ofOrigin) ||
-    !Object.hasOwn(ofOrigin, p.userId) ||
-    !sameJson(decision.entry(), installedEntryOf(p, p.newCredential))
-  ) {
-    return devices;
+  currentSlot: NexusDeviceSplitSlot,
+): NexusDeviceSplitPlacement {
+  const refused = (code: NexusDeviceSplitRefusalCode): NexusDeviceSplitPlacement => ({
+    ok: false,
+    refusal: refusalOf(code, recordOrNull(record)?.state ?? null),
+    devices,
+  });
+  try {
+    if (!(decision instanceof NexusDeviceSplitSlotWrite) || recordOrNull(record) === null) {
+      return refused('invalid-input');
+    }
+    const p = plainOf(record);
+    const bound = decisionOf(decision);
+    if ((p.state !== 'installed' && p.state !== 'purged') || p.newCredential === null) {
+      return refused('state-forbids');
+    }
+    // The decision is this record's, for this target, and is the entry it installs.
+    if (
+      bound.binding !== p.binding ||
+      bound.origin !== p.origin ||
+      bound.userId !== p.userId ||
+      bound.result !== slotFingerprint(installedEntryOf(p, p.newCredential))
+    ) {
+      return refused('cas-mismatch');
+    }
+    const slot = readSlot(currentSlot);
+    if (slot === null) return refused('slot-unverified');
+    if (slot.kind === 'absent') return refused('account-missing');
+    // The store handed in must hold exactly the slot that was read.
+    const ofOrigin = Object.hasOwn(devices, p.origin) ? devices[p.origin] : undefined;
+    const held =
+      isObject(ofOrigin) && Object.hasOwn(ofOrigin, p.userId) ? ofOrigin[p.userId] : null;
+    if (!isObject(ofOrigin) || !isObject(held) || !sameJson(held, slot.entry)) {
+      return refused('slot-unverified');
+    }
+    const now = slotFingerprint(slot.entry);
+    // Already applied: the one use is spent, and a replay changes nothing.
+    if (now === bound.result) {
+      return { ok: true, devices, changed: false, operationId: bound.operationId };
+    }
+    if (hasPendingOperation(slot.entry)) return refused('pending-operation');
+    // Nothing was to be written, or the slot is no longer the one the decision was made against.
+    if (!bound.write || now !== bound.expected) return refused('cas-mismatch');
+    return {
+      ok: true,
+      devices: { ...devices, [p.origin]: { ...ofOrigin, [p.userId]: decision.entry() } },
+      changed: true,
+      operationId: bound.operationId,
+    };
+  } catch {
+    return refused('invalid-input');
   }
-  return { ...devices, [p.origin]: { ...ofOrigin, [p.userId]: decision.entry() } };
 }
 
 /** What a split never does, in words. */
