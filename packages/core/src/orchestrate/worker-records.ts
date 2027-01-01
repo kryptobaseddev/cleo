@@ -2201,7 +2201,8 @@ async function recoverStart(
     const own =
       claim !== undefined &&
       claim.sessionId === record.sessionId &&
-      claim.epoch === record.claimEpoch &&
+      record.claimEpoch !== undefined &&
+      (claim.epoch ?? 0) === record.claimEpoch &&
       // A start whose lease ran out is outdated: nobody waits for it any more.
       isLiveClaim(claim);
     if (own && !finishStarts) return 'starting';
@@ -2416,7 +2417,7 @@ async function endAttemptSession(record: WorkerRecord, cwd: string): Promise<boo
   const stopped = Date.parse(stoppedAt);
   const claimedAgain =
     claim?.sessionId === sessionId &&
-    claim.epoch > (record.claimEpoch ?? claim.epoch) &&
+    (claim.epoch ?? 0) > (record.claimEpoch ?? claim.epoch ?? 0) &&
     Date.parse(claim.claimedAt) > stopped;
   if (claimedAgain || Date.parse(session.lastActivity ?? '') > stopped + OWN_EXIT_MS) return false;
   await endSession(sessionId, 'its worker has ended; the next start gets a new session', cwd);
