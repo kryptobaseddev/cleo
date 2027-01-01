@@ -556,11 +556,8 @@ describe('one open worker per task (T16853)', () => {
     expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(second?.sessionId);
   });
 
-  it.each([
-    ['without a pid', { pid: null }],
-    ['from before the start time was stored', { processStartedAt: undefined }],
-  ])('leaves an open record %s alone and names the way out', async (_label, change) => {
-    await start();
+  /** Change what the stored record of the one worker says. */
+  async function changeRecord(change: object) {
     const { eq } = await import('drizzle-orm');
     const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
     const { getDb } = await import('../../store/sqlite.js');
@@ -572,7 +569,21 @@ describe('one open worker per task (T16853)', () => {
       })
       .where(eq(tasksAgentInstances.id, row?.id ?? ''))
       .run();
+  }
+
+  it.each([
+    ['without a pid', { pid: null }, false],
+    ['from before the start time was stored', { processStartedAt: undefined }, false],
+    ['of another computer or container', { processHost: 'other.1' }, true],
+    ['from before the place was stored', { processHost: undefined }, true],
+  ])('leaves an open record %s alone and names the way out', async (_label, change, dead) => {
+    await start();
+    await changeRecord(change);
+    // Its number says nothing here, also when no process has it.
+    if (dead) await endChild();
     const claim = (await env.accessor.loadSingleTask('T001'))?.claim;
+    const { reconcileWorkerExits } = await import('../worker-records.js');
+    expect(await reconcileWorkerExits(env.tempDir)).toEqual([]);
 
     expect(await start()).toMatchObject({
       success: false,
@@ -589,6 +600,69 @@ describe('one open worker per task (T16853)', () => {
     const { markWorkerExited } = await import('../worker-records.js');
     await markWorkerExited({ instanceId: 'inst-1' }, undefined, env.tempDir);
     expect(await start()).toMatchObject({ success: true });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'does not take a worker for gone while its process group lives',
+    async () => {
+      const { assessWorkerProcess } = await import('../worker-records.js');
+      await endChild();
+      // The leader ends at once and leaves a child in its group.
+      worker.child = spawn('/bin/sh', ['-c', 'sleep 60 & exit 0'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      const pid = worker.child.pid ?? 0;
+      await new Promise((resolve) => worker.child?.once('exit', resolve));
+      try {
+        await start();
+        const [record] = await records();
+        if (!record) throw new Error('no record');
+        expect(await assessWorkerProcess(record)).toBe('unproved');
+        expect(await start()).toMatchObject({ error: { details: { state: 'unproved' } } });
+      } finally {
+        process.kill(-pid, 'SIGKILL');
+      }
+    },
+  );
+
+  it('refuses a start while the session of the ended worker is in use again', async () => {
+    await start();
+    const [record] = await records();
+    const { markWorkerExited } = await import('../worker-records.js');
+    await markWorkerExited({ instanceId: 'inst-1' }, undefined, env.tempDir);
+    const { getSession } = await import('../../store/session-store.js');
+    const session = await getSession(record?.sessionId ?? '', env.tempDir);
+    if (!session) throw new Error('no session');
+    await env.accessor.upsertSingleSession({
+      ...session,
+      status: 'active',
+      lastActivity: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(await start()).toMatchObject({
+      success: false,
+      error: {
+        fix: expect.stringContaining(`cleo session end --session ${session.id}`),
+        details: { state: 'resumed' },
+      },
+    });
+    expect((await getSession(session.id, env.tempDir))?.status).toBe('active');
+  });
+
+  it('waits for the running worker when the caller asks for it', async () => {
+    await start();
+    const first = worker.child;
+    setTimeout(() => first?.kill('SIGKILL'), 300);
+    worker.child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const second = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+      waitForWorker: true,
+    });
+    expect(second).toMatchObject({ success: true });
+    expect(await records()).toHaveLength(2);
   });
 
   it('takes a reused process number for a worker that is gone', async () => {

@@ -169,6 +169,7 @@ import {
   settleWorkerAtSpawn,
   WORKER_RESULT_LINE,
   type WorkerRecord,
+  waitForTaskWorker,
 } from './worker-records.js';
 
 export type { EngineResult };
@@ -918,6 +919,8 @@ export interface OrchestrateSpawnExecuteOpts {
    * prompt and stored on its worker record.
    */
   leadMailbox?: string;
+  /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
+  waitForWorker?: boolean;
   /**
    * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
    * named after its task. A label only: the agent runs with a worker's rights either way.
@@ -1062,6 +1065,7 @@ export async function orchestrateSpawnExecute(
       'validate-readiness',
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
+    if (opts.waitForWorker) await waitForTaskWorker(taskId, cwd);
     // A lead holds no worker record, and runs beside the workers of its epic.
     if (opts.lead === undefined) unlock = await lockTaskStart(taskId, cwd);
   } catch (error) {

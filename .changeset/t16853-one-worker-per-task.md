@@ -8,6 +8,7 @@ summary: "A task can no longer get a second running worker: a start is refused w
 A start of a task first looks at its earlier workers on this computer. A worker whose
 process is gone is closed and its claim freed. One that still runs refuses the start. When
 CLEO cannot prove either, it changes nothing and names the command that closes the record:
-`cleo orchestrate worker-exit --instance <id>`. Worker records now hold the attempt number,
-the claim generation and the start time of the process, so a reused process number is not
-taken for the worker.
+`cleo orchestrate worker-exit --instance <id>`. A worker in another container or on another
+computer is never taken for gone. Worker records now hold the attempt number, the claim
+generation, the start time of the process and the place where its number is valid. A
+playbook's next agent step waits for the running worker of its task.

@@ -399,6 +399,8 @@ async function buildDefaultDispatcher(): Promise<AgentDispatcher> {
       /* protocolType */ undefined,
       projectRoot,
       /* tier */ undefined,
+      // T16853: a task has one worker at a time, so the next agent step waits for the last one.
+      { waitForWorker: true },
     );
     if (result.success) {
       return {
