@@ -72,6 +72,7 @@ revision, while current code and CLI help remain the implementation authority.
 - [Conduit protocol](../spec/cleo-conduit-protocol.md) — the planned agent relay contract and its implementation-status caveats.
 - [Creating custom agents](../guide/creating-custom-agents.md) — CANT definitions and agent-platform setup.
 - [Nexus hub directory for CLI agents](../guide/nexus-hub-cli-agents.md) — cleo agents login, host presence from cleo cloud listen, agent handles.
+- [Copied-device recovery design](../plan/nexus-copied-device-recovery.md) — proposed recovery contract for a stale copied CLEO home; not a supported live repair.
 - [Orchestration flow](orchestration-flow.md) — spawn layers, spawn execution, the lead tool strip and worker isolation.
 - [Orca report relay evidence](../note/orca-report-relay-live-evidence.md) — recorded throwaway AgentMBX unread-delivery and idempotency checks, with concurrency regression results and coverage limits.
 
