@@ -45,6 +45,11 @@ export const missingSchema = z.object({
   since: z.string(),
   snapshot: z.string(),
   files: z.array(z.string()),
+  /**
+   * Those of `files` that only a document names: the last snapshot could not be read any more, so
+   * nobody knows whether it had their bytes. They are told, and stop no later snapshot.
+   */
+  unproven: z.array(z.string()).optional(),
 });
 
 const streamStateSchema = z.looseObject({
@@ -133,14 +138,26 @@ export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWar
 export const W_NEXUS_FILES_MISSING = 'W_NEXUS_FILES_MISSING';
 
 /** The warning about files the newest snapshot lacks, or null (T16798). */
-export function filesMissingWarning(state: VaultStreamState | null): CloudWarning | null {
+export function filesMissingWarning(
+  state: Pick<VaultStreamState, 'missing'> | null,
+): CloudWarning | null {
   const m = state?.missing;
-  return m === undefined
-    ? null
-    : {
-        code: W_NEXUS_FILES_MISSING,
-        message: `${m.files.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(m.files)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
-      };
+  if (m === undefined) return null;
+  const unproven = new Set(m.unproven);
+  const known = m.files.filter((p) => !unproven.has(p));
+  const said = [
+    ...(known.length > 0
+      ? [
+          `${known.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(known)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push --confirm-missing\` ends this warning.`,
+        ]
+      : []),
+    ...(unproven.size > 0
+      ? [
+          `${unproven.size} document file(s) are in neither this store nor its newest snapshot: ${namedByFolder([...unproven])}. The snapshot before it could not be read, so whether it had them is not known. This warning ends when the bytes are back or the documents are removed.`,
+        ]
+      : []),
+  ];
+  return { code: W_NEXUS_FILES_MISSING, message: said.join(' ') };
 }
 
 /** Key of one account in the state file. */
@@ -404,7 +421,17 @@ export class NexusVaultState {
           : {}),
         ...(files !== undefined ? { files: { ...files } } : {}),
         ...(refused !== undefined ? { refused } : {}),
-        ...(missing && away.length > 0 ? { missing: { ...missing, files: away } } : {}),
+        ...(missing && away.length > 0
+          ? {
+              missing: {
+                ...missing,
+                files: away,
+                ...(missing.unproven
+                  ? { unproven: missing.unproven.filter((p) => away.includes(p)) }
+                  : {}),
+              },
+            }
+          : {}),
       };
     });
   }

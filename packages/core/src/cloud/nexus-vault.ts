@@ -108,7 +108,11 @@ import { shellQuote } from '../lib/shell-quote.js';
 import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
-import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
+import {
+  exportPortableBundle,
+  globalHomeRules,
+  PortableBundleError,
+} from '../store/portable-bundle.js';
 import {
   extractPortableBundle,
   importPortableBundle,
@@ -118,7 +122,9 @@ import {
 import {
   integrityCheck,
   isDeviceOnlyPath,
+  leftOutByRules,
   PROJECT_SHARED_RULES,
+  type SectionRules,
   type SectionScan,
   scanSection,
   sha256File,
@@ -262,7 +268,11 @@ import {
   hasPendingKeys,
   needsSignedOutHistory,
 } from './revoked-history.js';
-import { blobAddress, missingSnapshotDocumentBlobs } from './snapshot-file-loss.js';
+import {
+  blobAddress,
+  documentBlobsWithoutBytes,
+  missingSnapshotDocumentBlobs,
+} from './snapshot-file-loss.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Default lease length of a push: long enough for a large upload, short enough to hand off. */
@@ -594,13 +604,19 @@ function recordRefusal(
 /** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
 const bringsFilesBack = (syncs: boolean): string =>
   syncs
-    ? '`cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here'
+    ? '`cleo cloud pull` brings the files back from the newest snapshot and replaces nothing that is here but damaged document files'
     : '`cleo cloud pull --force` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before';
+
+/** Where a pull keeps the damaged copy of a document file it replaces, in the store's folder (T16798). */
+const DAMAGED_COPIES = 'state/damaged-files';
 
 /** The command that says missing files were removed on purpose (T16798). */
 const CONFIRM_MISSING = 'If they were removed on purpose, run `cleo cloud push --confirm-missing`';
 
-/** Of a snapshot's files, those only snapshots carry: not git's, not this machine's (T16798). */
+/**
+ * Of a snapshot's files, those only snapshots carry: not git's, not this machine's, and nothing that
+ * this CLEO leaves out of every snapshot though an older one did not (T16798).
+ */
 function snapshotsOwn(
   t: VaultTarget,
   git: GitTracking,
@@ -608,17 +624,19 @@ function snapshotsOwn(
   paths: readonly string[],
 ): string[] {
   const marked = new Set(syncedMarks(t, synced));
+  const rules = sectionRules(t);
   return paths.filter(
     (p) =>
       !inventoryExcluded(p) &&
-      !staysHere(t, p) &&
+      !leftOutByRules(p, rules) &&
       !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
   );
 }
 
 /**
  * Whether a store that writes the journal lacks files of the snapshot it last
- * synced: a pull of that same snapshot brings them back (T16798).
+ * synced, or has wrong bytes where a document's should be: a pull of that same
+ * snapshot brings them back (T16798).
  */
 async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boolean> {
   if (synced.files === undefined || !fs.existsSync(t.dbPath)) return false;
@@ -626,11 +644,26 @@ async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boo
   const git = gitTracking(t);
   if (git.mode === 'unknown') return false;
   const { sectionRoot } = sectionScan(t);
-  const { readRemovedFiles } = await import('../store/snapshot-files.js');
+  const { documentsByContent, readRemovedFiles } = await import('../store/snapshot-files.js');
   const removed = readRemovedFiles(sectionRoot);
-  return snapshotsOwn(t, git, synced, Object.keys(synced.files)).some(
-    (p) => !removed.has(p) && !fs.existsSync(path.join(sectionRoot, p)),
-  );
+  const own = snapshotsOwn(t, git, synced, Object.keys(synced.files));
+  if (own.some((p) => !removed.has(p) && !fs.existsSync(path.join(sectionRoot, p)))) return true;
+  const { openNativeDatabase } = await import('../store/sqlite-native.js');
+  const db = openNativeDatabase(t.dbPath, { readonly: true, enableWal: false });
+  let bodies: string[];
+  try {
+    const documentOf = documentsByContent(db);
+    bodies = own.filter((p) => {
+      const sha = blobAddress(p);
+      const good = sha !== null && synced.files?.[p] === sha.slice(0, SYNC_FILE_DIGEST_LENGTH);
+      return good && !removed.has(p) && documentOf(sha) !== null;
+    });
+  } finally {
+    db.close();
+  }
+  for (const p of bodies)
+    if ((await sha256File(path.join(sectionRoot, p))) !== blobAddress(p)) return true;
+  return false;
 }
 
 /** What {@link checkMissingFiles} found, for the snapshot that may go up. */
@@ -639,12 +672,56 @@ interface MissingChecked {
   readonly missing: NonNullable<VaultStreamState['missing']> | null;
   /** The person confirmed that files are gone, so the server may take fewer. */
   readonly confirmed: boolean;
+  /** Whether the files were compared; `false` says nothing about what is missing. */
+  readonly compared: boolean;
 }
+
+/** The saved bundle and record of a cut that waits for its upload. */
+type SavedCut = Pick<ReturnType<typeof genesisBundlePaths>, 'bundle' | 'meta'>;
+
+/** The way on for a saved cut that lacks files: nothing repairs its copy, so a new one is cut (T16798). */
+const cutsAgain = (saved: SavedCut): string =>
+  `This snapshot was cut and saved earlier, and nothing changes that saved copy. Bring the files back into this store first. Then move ${saved.bundle} and ${saved.meta} to another folder, keep them there, and run \`cleo sync enable push\` again: it cuts a new snapshot from this store as it is then`;
 
 /** The files a person was told are missing: only these does `--confirm-missing` confirm (T16798). */
 const toldMissing = (synced: VaultStreamState | null): string[] => [
   ...new Set([...(synced?.missing?.files ?? []), ...(synced?.refused?.files ?? [])]),
 ];
+
+/** Document files nobody could compare ({@link missingSchema}) whose bytes the snapshot still lacks. */
+function stillUnproven(
+  synced: VaultStreamState | null,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+): string[] {
+  const unproven = synced?.missing?.unproven ?? [];
+  if (unproven.length === 0) return [];
+  const lacking = new Set(documentBlobsWithoutBytes(dbPath, files));
+  return unproven.filter((p) => lacking.has(blobAddress(p) ?? ''));
+}
+
+/**
+ * What `--confirm-missing` leaves when the snapshot is the newest one already: only what documents
+ * still name stays missing.
+ */
+async function confirmUnchanged(
+  synced: VaultStreamState | null,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+  warnings: CloudWarning[],
+): Promise<Pick<MissingChecked, 'missing'>> {
+  const open = stillUnproven(synced, dbPath, files);
+  await sayConfirmed(
+    warnings,
+    toldMissing(synced).filter((p) => !files.has(p) && !open.includes(p)),
+  );
+  return {
+    missing:
+      synced?.missing && open.length > 0
+        ? { ...synced.missing, files: open, unproven: open }
+        : null,
+  };
+}
 
 /** Say which files `--confirm-missing` confirmed. */
 async function sayConfirmed(warnings: CloudWarning[], files: readonly string[]): Promise<void> {
@@ -656,6 +733,58 @@ async function sayConfirmed(warnings: CloudWarning[], files: readonly string[]):
         ? `confirmed as removed on purpose: ${namedByFolder(files)}`
         : 'nothing to confirm: no missing file was named before',
   });
+}
+
+/** A file as a snapshot's own manifest lists it. */
+type BundledFile = PortableBundleManifest['projects'][number]['files'][number];
+
+/**
+ * Whether a snapshot is gone for good: the server does not have it, or its content is wrong. Any
+ * other failure (no network, a server that is down, no access, a full disk) can pass.
+ */
+const goneForGood = (err: unknown): boolean =>
+  err instanceof PortableBundleError ||
+  (err instanceof Error && 'code' in err && /^(?:TAR|Z)_/.test(String(err.code))) ||
+  (err instanceof NexusError &&
+    (err.status === 404 || err.status === 410 || (err.code === 'E_BLOB_INTEGRITY' && !err.status)));
+
+/**
+ * The files of a snapshot this store has no list of, read from the snapshot itself (T16798).
+ *
+ * @returns The files, or why the snapshot can never be read again (it failed so twice).
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED` when it could not be read now.
+ */
+async function filesOfSnapshot(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint;
+}): Promise<{ readonly files: BundledFile[] } | { readonly gone: string }> {
+  const { conn, t, parent } = a;
+  const failures: unknown[] = [];
+  while (failures.length < 2) {
+    try {
+      return {
+        files: await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) =>
+          (
+            (t.scope === 'global' ? manifest.global?.home : manifest.projects[0])?.files ?? []
+          ).filter((f) => !f.secret),
+        ),
+      };
+    } catch (err) {
+      failures.push(err);
+    }
+  }
+  const last = failures.at(-1);
+  if (failures.every(goneForGood)) return { gone: failureText(last) };
+  const err = vaultError(
+    'E_NEXUS_VAULT_REFUSED',
+    `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it now (${failureText(last)}), so a lost file would go unnoticed`,
+    'no snapshot was written; run the same command again when Cleo Nexus can be reached',
+  );
+  recordRefusal(conn, t, err);
+  throw err;
 }
 
 /**
@@ -682,27 +811,44 @@ async function checkMissingFiles(a: {
   readonly files: ReadonlyMap<string, string>;
   readonly dbPath: string;
   readonly confirm: boolean;
+  /** Set when that snapshot is a saved cut, which only a new cut replaces. */
+  readonly savedCut?: SavedCut;
   readonly warnings: CloudWarning[];
 }): Promise<MissingChecked> {
   const { conn, t, parent, synced, git, files: now } = a;
-  if (parent === null) return { missing: null, confirmed: false };
+  if (parent === null) return { missing: null, confirmed: false, compared: true };
   const syncs = isJournalSnapshot(parent);
+  const before = synced?.missing;
   let listed = synced?.files && Object.keys(synced.files);
   if (listed === undefined) {
-    let inParent: PortableBundleManifest['projects'][number]['files'];
-    try {
-      inParent = await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) =>
-        ((t.scope === 'global' ? manifest.global?.home : manifest.projects[0])?.files ?? []).filter(
-          (f) => !f.secret,
-        ),
-      );
-    } catch (err) {
+    const read = await filesOfSnapshot({ conn, t, journal: a.journal, signers: a.signers, parent });
+    if ('gone' in read) {
+      // Nobody can compare any more, and that must not stop this store for ever: every document
+      // without bytes is named, as it may be one that snapshot still had.
       a.warnings.push({
         code: 'W_NEXUS_FILES_NOT_COMPARED',
-        message: `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it (${failureText(err)}), so a file that is gone from here is not noticed this time`,
+        message: `this store has no list of the files in snapshot ${parent.checkpointId}, and that snapshot cannot be read any more (${read.gone}), so files that are gone from here could not be compared`,
       });
-      return { missing: synced?.missing ?? null, confirmed: false };
+      const named = new Set(before?.files.map(blobAddress));
+      const unproven = [
+        ...stillUnproven(synced, a.dbPath, now),
+        ...documentBlobsWithoutBytes(a.dbPath, now)
+          .filter((sha) => !named.has(sha))
+          .map((sha) => `blobs/blobs/${sha}`),
+      ];
+      if (unproven.length === 0)
+        return { missing: before ?? null, confirmed: false, compared: false };
+      const missing = {
+        since: before?.since ?? new Date().toISOString(),
+        snapshot: before?.snapshot ?? parent.checkpointId,
+        files: [...new Set([...(before?.files ?? []), ...unproven])].sort(),
+        unproven: unproven.sort(),
+      };
+      const warning = filesMissingWarning({ missing });
+      if (warning) a.warnings.push(warning);
+      return { missing, confirmed: false, compared: false };
     }
+    const inParent = read.files;
     // The export had no list to check the documents against: it has one now.
     assertKnownSnapshotDocumentBlobs(
       t,
@@ -712,20 +858,25 @@ async function checkMissingFiles(a: {
       },
       a.dbPath,
       now,
-      { conn, syncs },
+      { conn, syncs, savedCut: a.savedCut },
     );
     listed = inParent.filter((f) => f.gitTracked !== true).map((f) => f.relPath);
   }
   const { sectionRoot } = sectionScan(t);
-  const before = synced?.missing;
   const own = snapshotsOwn(t, git, synced, listed);
-  const missedBefore = snapshotsOwn(t, git, synced, before?.files ?? []);
+  const unproven = new Set(before?.unproven);
+  const open = stillUnproven(synced, a.dbPath, now);
+  const missedBefore = snapshotsOwn(t, git, synced, before?.files ?? []).filter(
+    (p) => !unproven.has(p),
+  );
   const { documentsByContent, missingFromSnapshot, namedByFolder, readRemovedFiles } = await import(
     '../store/snapshot-files.js'
   );
   const { openNativeDatabase } = await import('../store/sqlite-native.js');
   const db = openNativeDatabase(a.dbPath, { readonly: true, enableWal: false });
-  const told = new Set(a.confirm ? toldMissing(synced).filter((p) => !now.has(p)) : []);
+  const told = new Set(
+    a.confirm ? toldMissing(synced).filter((p) => !now.has(p) && !open.includes(p)) : [],
+  );
   let all: ReturnType<typeof missingFromSnapshot>;
   // What the store refers to is judged without the confirmation: that never covers it.
   let referred: ReturnType<typeof missingFromSnapshot>['referred'];
@@ -759,25 +910,28 @@ async function checkMissingFiles(a: {
       ]
         .filter(Boolean)
         .join('. '),
-      `no snapshot was written${syncs ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(syncs)}.${confirmable}`,
+      a.savedCut
+        ? cutsAgain(a.savedCut)
+        : `no snapshot was written${syncs ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(syncs)}.${confirmable}`,
     );
     recordRefusal(conn, t, err, [...new Set([...all.paths, ...referred.map((r) => r.path)])]);
     throw err;
   }
   if (a.confirm) await sayConfirmed(a.warnings, [...told].sort());
   const confirmed = told.size > 0;
-  const files = [...new Set([...missedBefore, ...other])].filter(
+  const files = [...new Set([...missedBefore, ...open, ...other])].filter(
     (p) => !now.has(p) && !told.has(p),
   );
-  if (files.length === 0) return { missing: null, confirmed };
+  if (files.length === 0) return { missing: null, confirmed, compared: true };
   const missing = {
     since: before?.since ?? new Date().toISOString(),
     snapshot: before?.snapshot ?? synced?.lastCheckpointId ?? parent.checkpointId,
     files: files.sort(),
+    ...(open.length > 0 ? { unproven: open } : {}),
   };
-  const warning = synced && filesMissingWarning({ ...synced, missing });
+  const warning = filesMissingWarning({ missing });
   if (warning) a.warnings.push(warning);
-  return { missing, confirmed };
+  return { missing, confirmed, compared: true };
 }
 
 /** The stored snapshot has settled what CLEO commands said they removed (T16798). */
@@ -1514,19 +1668,26 @@ type KnownFiles = Pick<VaultStreamState, 'lastCheckpointId' | 'files' | 'missing
  * other check of missing files, and neither `--force` nor `--confirm-missing` waives it. The refusal
  * is kept for `cloud status` (T16797).
  *
- * @param how - The connection, and whether the store syncs, which decides the command that brings
- *   the bytes back; null when no command repairs the snapshot (a saved cut).
+ * @param how - The connection, and what decides the way to bring the bytes back: whether the store
+ *   syncs, and the saved cut when this is one.
  */
 function assertKnownSnapshotDocumentBlobs(
   t: VaultTarget,
   previous: KnownFiles | null | undefined,
   dbPath: string,
   files: ReadonlyMap<string, string>,
-  how: { readonly conn: NexusVaultConnection; readonly syncs: boolean | null },
+  how: {
+    readonly conn: NexusVaultConnection;
+    readonly syncs: boolean;
+    readonly savedCut?: SavedCut;
+  },
 ): void {
   if (previous && (previous.files !== undefined || previous.missing !== undefined)) {
     // A later snapshot went up without these, so only the list of missing files still knows them.
-    const earlier = (previous.missing?.files ?? []).map((p) => [p, blobAddress(p) ?? ''] as const);
+    const unproven = new Set(previous.missing?.unproven);
+    const earlier = (previous.missing?.files ?? [])
+      .filter((p) => !unproven.has(p))
+      .map((p) => [p, blobAddress(p) ?? ''] as const);
     const missing = missingSnapshotDocumentBlobs(
       dbPath,
       { ...Object.fromEntries(earlier), ...previous.files },
@@ -1541,7 +1702,11 @@ function assertKnownSnapshotDocumentBlobs(
         );
       const inLast = missing.some((item) => item.paths.some((p) => previous.files?.[p]));
       const source = inLast ? previous.lastCheckpointId : previous.missing?.snapshot;
-      const back = inLast && how.syncs !== null ? ` ${bringsFilesBack(how.syncs)}.` : '';
+      const back = how.savedCut
+        ? ` ${cutsAgain(how.savedCut)}.`
+        : inLast
+          ? ` ${bringsFilesBack(how.syncs)}.`
+          : '';
       const err = vaultError(
         'E_NEXUS_VAULT_REFUSED',
         `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
@@ -1681,6 +1846,10 @@ async function ownMachineRows(t: VaultTarget): Promise<Record<string, number>> {
   }
 }
 
+/** The walk rules of what this store's snapshots carry. */
+const sectionRules = (t: VaultTarget): SectionRules =>
+  t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
+
 /**
  * This store's section as a vault snapshot walks it: the section root, the
  * export's walk rules (so secrets, excluded directories and machine-local
@@ -1692,11 +1861,9 @@ function sectionScan(t: VaultTarget): {
   primaryRel: string;
 } {
   const sectionRoot = t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
-  const rules =
-    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
   return {
     sectionRoot,
-    scan: scanSection(sectionRoot, rules),
+    scan: scanSection(sectionRoot, sectionRules(t)),
     primaryRel: path.relative(sectionRoot, t.dbPath).split(path.sep).join('/'),
   };
 }
@@ -2351,13 +2518,8 @@ async function pushJournalCheckpoint(
         saveSynced(conn, t, parent, {
           gitTracked,
           files: syncFiles(files),
-          ...(opts.confirmMissing ? { missing: null } : {}),
+          ...(opts.confirmMissing ? await confirmUnchanged(synced, dbPath, files, warnings) : {}),
         });
-        if (opts.confirmMissing)
-          await sayConfirmed(
-            warnings,
-            toldMissing(synced).filter((p) => !files.has(p)),
-          );
         warnings.push(...conn.state.drainWarnings());
         return {
           apiUrl: conn.apiUrl,
@@ -2667,13 +2829,8 @@ async function pushNexusVaultImpl(
       saveSynced(conn, t, parent, {
         gitTracked,
         files: syncFiles(files),
-        ...(opts.confirmMissing ? { missing: null } : {}),
+        ...(opts.confirmMissing ? await confirmUnchanged(synced, dbPath, files, warnings) : {}),
       });
-      if (opts.confirmMissing)
-        await sayConfirmed(
-          warnings,
-          toldMissing(synced).filter((p) => !files.has(p)),
-        );
       warnings.push(...conn.state.drainWarnings());
       return {
         apiUrl: conn.apiUrl,
@@ -2813,6 +2970,8 @@ const GenesisSaved = z.object({
   files: z.record(z.string(), z.string()),
   /** What the snapshot lacks of earlier ones (T16798). */
   missing: missingSchema.nullish(),
+  /** Whether its files were compared with the last snapshot's; absent from an older CLEO (T16798). */
+  compared: z.boolean().optional(),
   /** Every checkpoint id an upload of this genesis was attempted under (T13302). */
   checkpointIds: z.array(z.string()).default([]),
 });
@@ -2827,12 +2986,17 @@ const GenesisSaved = z.object({
 async function inspectSavedGenesisLoss(
   conn: NexusVaultConnection,
   t: VaultTarget,
-  saved: { bundle: string; meta: string },
-  previous: VaultStreamState,
+  saved: SavedCut,
+  previous: VaultStreamState | null,
 ): Promise<{
   work: string;
   bundlePath: string;
-  record: z.infer<typeof GenesisSaved>;
+  /** The record with what {@link note} added; only `mint` writes it. */
+  readonly record: z.infer<typeof GenesisSaved>;
+  /** The saved snapshot itself: its plain files with their digests, and its `cleo.db`. */
+  files: ReadonlyMap<string, string>;
+  dbPath: string;
+  note: (found: Pick<MissingChecked, 'missing' | 'compared'>) => void;
   assertCurrent: () => void;
   mint: (id: string) => void;
 }> {
@@ -2881,7 +3045,8 @@ async function inspectSavedGenesisLoss(
     const actual = await snapshotManifest(extractDir, manifest, t);
     assertKnownSnapshotDocumentBlobs(t, previous, actual.dbPath, actual.files, {
       conn,
-      syncs: null,
+      syncs: false,
+      savedCut: saved,
     });
     if (
       !sameVaultManifest(record.vault, actual.vault) ||
@@ -2898,7 +3063,14 @@ async function inspectSavedGenesisLoss(
     return {
       work,
       bundlePath,
-      record,
+      get record() {
+        return currentRecord;
+      },
+      files: actual.files,
+      dbPath: actual.dbPath,
+      note({ missing, compared }) {
+        currentRecord = { ...currentRecord, missing, compared };
+      },
       assertCurrent,
       mint(id) {
         assertCurrent();
@@ -3058,6 +3230,12 @@ async function enableSyncPushImpl(
         files: kept?.files ?? {},
         ...(kept?.missing !== undefined ? { missing: kept.missing } : {}),
       });
+      if (kept?.compared === undefined && stored.parentCheckpointId !== null) {
+        warnings.push({
+          code: 'W_NEXUS_FILES_NOT_COMPARED',
+          message: `an older CLEO stored snapshot ${stored.checkpointId} without comparing its files with snapshot ${stored.parentCheckpointId}, so files that were gone by then are not named`,
+        });
+      }
       completeGenesis(db, {
         stream: t.streamId,
         replica: replicaId,
@@ -3253,10 +3431,29 @@ async function enableSyncPushImpl(
   // A resumed cut is checked against its saved archive, not the current
   // project. Refuse before acquiring the writer lease or creating a new cut.
   const checked =
-    resuming && t.scope === 'project' && synced?.files !== undefined
+    resuming && (parent !== null || synced?.files !== undefined)
       ? await inspectSavedGenesisLoss(conn, t, saved, synced)
       : null;
   try {
+    // An older CLEO cut it without comparing its files, or nobody could: now, and with that archive.
+    if (checked && checked.record.compared !== true) {
+      checked.note(
+        await checkMissingFiles({
+          conn,
+          t,
+          journal,
+          signers: key.signers,
+          parent,
+          synced,
+          git,
+          files: checked.files,
+          dbPath: checked.dbPath,
+          confirm: false,
+          savedCut: saved,
+          warnings,
+        }),
+      );
+    }
     // T13549: a released push turns on the capture and sealing its cut needs.
     if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
     if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
@@ -3313,7 +3510,7 @@ async function enableSyncPushImpl(
               synced,
               { conn, syncs: false },
             );
-            const { missing } = await checkMissingFiles({
+            const { missing, compared } = await checkMissingFiles({
               conn,
               t,
               journal,
@@ -3335,6 +3532,7 @@ async function enableSyncPushImpl(
                 gitTracked: exported.gitTracked,
                 files: syncFiles(exported.files),
                 missing,
+                compared,
                 checkpointIds: [],
               },
             };
@@ -3382,12 +3580,6 @@ async function enableSyncPushImpl(
 
     const record =
       checked?.record ?? GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
-    if (resuming && parent !== null && record.missing === undefined) {
-      warnings.push({
-        code: 'W_NEXUS_FILES_NOT_COMPARED',
-        message: `an older CLEO cut this snapshot and did not compare its files with snapshot ${parent.checkpointId}${checked ? ' (only its documents are checked now)' : ''}, so a file that is missing from it is not noticed this time`,
-      });
-    }
     // checkpoint/v3 with empty accounting: genesis snapshots the store (§2.11 §10).
     const manifest: Manifest = {
       schemaVersion: SYNC_SCHEMA_VERSION,
@@ -4959,8 +5151,20 @@ async function pullVaultOnlyEntries(a: {
     // A changed file the head holds byte for byte (a doc body the journal delivered) is no change to keep,
     // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot. A file
     // that is only gone here is brought back (T16798).
+    // Wrong bytes under the name of their content are no edit either, where the snapshot has the right ones.
+    const damaged = new Set(
+      [...staged.files.keys()].filter((p) => {
+        const sha = blobAddress(p);
+        const here = read?.files.get(p);
+        return sha !== null && staged.files.get(p) === sha && here !== undefined && here !== sha;
+      }),
+    );
     const edited = (fileChanges ?? []).filter(
-      (p) => staged.files.has(p) && read?.files.has(p) && read.files.get(p) !== staged.files.get(p),
+      (p) =>
+        staged.files.has(p) &&
+        read?.files.has(p) &&
+        read.files.get(p) !== staged.files.get(p) &&
+        !damaged.has(p),
     );
     // Edited here, and in the head as it was: the edit is the newer one, and stays.
     const onlyHere = new Set(
@@ -5018,11 +5222,24 @@ async function pullVaultOnlyEntries(a: {
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
       // What a CLEO command removed here on purpose stays away (T16798).
-      (isHere(rel) ? last !== undefined && !onlyHere.has(rel) : !removed.has(rel));
+      (isHere(rel)
+        ? damaged.has(rel) || (last !== undefined && !onlyHere.has(rel))
+        : !removed.has(rel));
+    const repaired: string[] = [];
     for (const f of section?.files ?? []) {
       if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
       const dst = path.join(sectionRoot, f.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (damaged.has(f.relPath)) {
+        // No snapshot compares `state/`; the digest in the name keeps every damaged copy.
+        const copy = path.join(
+          sectionRoot,
+          `${DAMAGED_COPIES}/${f.relPath}.${read?.files.get(f.relPath)?.slice(0, 16)}`,
+        );
+        fs.mkdirSync(path.dirname(copy), { recursive: true });
+        fs.copyFileSync(dst, copy);
+        repaired.push(f.relPath);
+      }
       replaceFile(dst, { copyFrom: path.join(extractDir, f.bundlePath) });
     }
     for (const d of section?.databases ?? []) {
@@ -5045,6 +5262,7 @@ async function pullVaultOnlyEntries(a: {
       ...(lost.length > 0
         ? {
             missing: {
+              ...synced?.missing,
               since: synced?.missing?.since ?? new Date().toISOString(),
               snapshot:
                 synced?.missing?.snapshot ?? synced?.lastCheckpointId ?? target.checkpointId,
@@ -5053,6 +5271,12 @@ async function pullVaultOnlyEntries(a: {
           }
         : {}),
     });
+    if (repaired.length > 0) {
+      warnings.push({
+        code: 'W_NEXUS_FILES_REPAIRED',
+        message: `these document files had wrong bytes here and have the right ones from the snapshot again: ${namedByFolder(repaired)}. The damaged copies are kept in ${path.join(sectionRoot, DAMAGED_COPIES)}`,
+      });
+    }
     if (broughtBack.length > 0) {
       warnings.push({
         code: 'W_NEXUS_FILES_BROUGHT_BACK',
