@@ -2453,20 +2453,30 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
     const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
     const seenFirst = await lookup(session, DEVICE);
     expect(seenFirst.status).toBe(200);
-    const one = (await envelope(seenFirst)).data ?? {};
-    expect(one['deviceId']).toBe(DEVICE);
-    expect(one['state']).toBe('active');
-    expect(one['encryptionKeyFingerprint']).toMatch(/^[0-9a-f]{64}$/);
-    expect(one['signingKeyFingerprint']).toMatch(/^[0-9a-f]{64}$/);
-    expect(one['encryptionKeyFingerprint']).not.toBe(one['signingKeyFingerprint']);
+    interface Lookup {
+      deviceId: string;
+      keys: { signing: string; encryption: string };
+      access: { profile: string; scopes: string[]; signedInAt: string; idleExpiresAt: string };
+    }
+    const one = (await envelope(seenFirst)).data as unknown as Lookup;
+    expect(one.deviceId).toBe(DEVICE);
+    expect(one.keys.signing).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    expect(one.keys.encryption).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    expect(one.keys.signing).not.toBe(one.keys.encryption);
+    expect(one.access.profile).toBe('device');
+    expect(one.access.scopes).toEqual(SCOPES_DEVICE);
+    expect(Date.parse(one.access.idleExpiresAt)).toBeGreaterThan(Date.parse(one.access.signedInAt));
+    expect(Object.keys(one.access).sort()).toEqual([
+      'idleExpiresAt',
+      'profile',
+      'scopes',
+      'signedInAt',
+    ]);
 
     const second = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
-    const two = (await envelope(await lookup(session, DEVICE))).data ?? {};
-    expect(two['encryptionKeyFingerprint']).toBe(one['encryptionKeyFingerprint']);
-    expect(two['signingKeyFingerprint']).toBe(one['signingKeyFingerprint']);
-    expect(Date.parse(String(two['signedInAt']))).toBeGreaterThan(
-      Date.parse(String(one['signedInAt'])),
-    );
+    const two = (await envelope(await lookup(session, DEVICE))).data as unknown as Lookup;
+    expect(two.keys).toEqual(one.keys);
+    expect(Date.parse(two.access.signedInAt)).toBeGreaterThan(Date.parse(one.access.signedInAt));
 
     const text = JSON.stringify([one, two]);
     for (const secret of [first.credentialId, first.token, second.credentialId, second.token]) {
@@ -2485,6 +2495,36 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
     expect((await envelope(asDevice)).error?.details?.['reason']).toBe('session-required');
     expect((await lookup(session, '0198a1b2-0000-7000-8000-0000000005ff')).status).toBe(404);
     expect((await lookup('sess_unknown', DEVICE)).status).toBe(401);
+  });
+
+  it('(a) a credential already ended by rotation keeps revokedReason rotated after a re-enrolment', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const rotatedAway = server.creds[0];
+    if (!rotatedAway) throw new Error('no credential');
+    rotatedAway.live = false;
+    rotatedAway.revokedReason = 'rotated';
+    await rawEnrol(session, DEVICE, keys);
+    const body = await envelope(await whoamiAs(first.token));
+    expect(body.error?.details).toEqual({ reason: 'credential-revoked', revokedReason: 'rotated' });
+  });
+
+  it('(b) E2 returns the calling credential id, which the device lookup never shows', async () => {
+    const keys = keyPairs();
+    const issued = credentialOf(await envelope(await rawEnrol(server.session(), DEVICE, keys)));
+    const me = (await envelope(await whoamiAs(issued.token))).data ?? {};
+    expect((me['credential'] as { credentialId: string }).credentialId).toBe(issued.credentialId);
+  });
+
+  it('(d) E1 needs a device-flow session: a plain bearer session is refused and commits nothing', async () => {
+    const refused = await rawEnrol(server.session(false, false), DEVICE, keyPairs());
+    expect(refused.status).toBe(403);
+    expect((await envelope(refused)).error?.details?.['reason']).toBe(
+      'device-flow-session-required',
+    );
+    expect(server.creds).toEqual([]);
+    expect(server.devices.size).toBe(0);
   });
 
   it('(d) E1 is refused once the enrol session is 15 minutes old, on an injected clock, and commits nothing', async () => {
