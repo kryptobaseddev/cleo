@@ -44,6 +44,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableClassification, TableScope } from '@cleocode/contracts';
+import { CANONICAL_DOMAINS } from '@cleocode/contracts/gateway';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ensureGlobalAgentRegistryDb } from '../agent-registry-store.js';
 import { bindConduitDomain } from '../conduit-sqlite.js';
@@ -506,6 +507,33 @@ describe('Gate A: the registry describes real tables', () => {
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  it('every command domain, also a removed one, has a class for its audit rows (T16087)', () => {
+    // No command has them any more; audit rows of older versions do.
+    const removed = [
+      'conduit',
+      'issues',
+      'lifecycle',
+      'providers',
+      'research',
+      'sharing',
+      'skills',
+      'system',
+      'validate',
+    ];
+    const entry = getTableRegistry('project').tables.tasks_audit_log;
+    expect(entry?.rowRouting?.column).toBe('domain');
+    const routes = entry?.rowRouting?.routes ?? {};
+    expect(Object.keys(routes).sort()).toEqual([...CANONICAL_DOMAINS, ...removed].sort());
+    for (const domain of removed) expect(routes[domain], domain).toBe('portable-personal');
+    // A domain nobody knows is never shared.
+    expect(entry?.rowRouting?.otherwise).toBe('portable-personal');
+    // Their commands write rows of portable-personal tables.
+    for (const domain of ['session', 'memory', 'sticky', 'attention', 'orchestrate']) {
+      expect(routes[domain], domain).toBe('portable-personal');
+    }
+    expect(routes.tasks).toBe('portable-project');
   });
 
   it('frozen legacy twins point at a classified live twin', () => {

@@ -330,7 +330,15 @@ function rowsTable(
     sync: 'rows',
     class: cls.class,
     ...provisionalOf(cls.entry),
-    ...(rowRouting ? { rowRouting: { column: rowRouting.column, routes: rowRouting.routes } } : {}),
+    ...(rowRouting
+      ? {
+          rowRouting: {
+            column: rowRouting.column,
+            routes: rowRouting.routes,
+            ...(rowRouting.otherwise ? { otherwise: rowRouting.otherwise } : {}),
+          },
+        }
+      : {}),
     identity: identityOf(spec),
     ...(def.appendOnly ? { appendOnly: true } : {}),
     columns: columnsOf(scope, def, spec, info),

@@ -1783,9 +1783,9 @@ describe('crash-safe sessions (T14996)', () => {
       await env.accessor.claimTask('T001', { sessionId: RESUMED, agentId: null, mode: 'acquire' });
       sessionStore.takeCrashResumeNotices();
     };
-    const receipts = async (): Promise<Array<{ details: string | null }>> =>
+    const receipts = async () =>
       (await getDb(env.tempDir))
-        .select({ details: auditLog.detailsJson })
+        .select({ details: auditLog.detailsJson, domain: auditLog.domain })
         .from(auditLog)
         .where(eq(auditLog.action, 'session_crash_resumed'))
         .all();
@@ -1929,6 +1929,7 @@ describe('crash-safe sessions (T14996)', () => {
         `resumed session ${RESUMED} after crash; claims T001 kept`,
       ]);
       const [receipt] = await receipts();
+      expect(receipt?.domain).toBe('session');
       expect(JSON.parse(receipt?.details ?? '{}')).toMatchObject({
         generation: 1,
         previousHarness: [harness('claude', 900020, 'Thu Jan 1 00:00:00 1970').key],

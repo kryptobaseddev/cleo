@@ -157,10 +157,15 @@ export interface SyncColumnClass {
 /** A table whose rows travel in the journal. */
 export interface SyncRowsTable extends SyncTableClass {
   readonly sync: 'rows';
-  /** A column whose value gives a row its own class; other values use {@link class}. */
+  /**
+   * A column whose value gives a row its own class. A row without a value uses
+   * {@link class}; a value that is not listed uses `otherwise`, or {@link class}
+   * when there is none.
+   */
   readonly rowRouting?: {
     readonly column: string;
     readonly routes: Readonly<Record<string, TableClass>>;
+    readonly otherwise?: TableClass;
   };
   readonly identity: SyncIdentity;
   /** Rows are only ever inserted or deleted. */

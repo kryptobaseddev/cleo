@@ -2392,6 +2392,7 @@ async function recordCrashResume(
   const { getTaskAccessor } = await import('./data-accessor.js');
   await (await getTaskAccessor(root)).appendLog({
     action: 'session_crash_resumed',
+    domain: 'session',
     taskId: claims[0] ?? 'system',
     actor: sessionId,
     sessionId,
@@ -2784,6 +2785,7 @@ async function continuesAsSeatHolder(
   const audit = async () =>
     tasks.appendLog({
       action: 'seat' in seat ? 'session_lead_seat_resumed' : 'session_mailbox_resumed',
+      domain: 'session',
       taskId: 'system',
       actor: session.id,
       sessionId: session.id,
