@@ -489,7 +489,17 @@ class MockNexus {
         serverTime: new Date(this.clock).toISOString(),
         user,
         organizations: [org],
-        credential: { kind: 'session', credentialId: null, profile: null, scopes: SCOPES_DEVICE },
+        entitlement: null,
+        // A session caller: no credential id, profile or times (the server's credentialInfo).
+        credential: {
+          kind: 'session',
+          credentialId: null,
+          profile: null,
+          scopes: SCOPES_DEVICE,
+          createdAt: null,
+          lastUsedAt: null,
+          idleExpiresAt: null,
+        },
         device: null,
       });
     }
@@ -520,17 +530,41 @@ class MockNexus {
       serverTime: new Date(this.clock).toISOString(),
       user,
       organizations: [org],
+      entitlement: null,
       credential: {
         kind: 'device',
         credentialId: cred.id,
         profile: cred.profile,
         scopes: cred.scopes,
+        createdAt: cred.createdAt,
+        lastUsedAt: null,
+        idleExpiresAt: new Date(
+          Date.parse(cred.createdAt) + IDLE_EXPIRY_DAYS * 86_400_000,
+        ).toISOString(),
       },
+      // The server's DeviceView of the caller: its public keys, never a fingerprint.
+      // PLACEHOLDERS: every value below `current` (the mock tracks none of them).
       device: {
         deviceId: cred.deviceId,
         name: device?.name ?? '?',
+        platform: null,
+        encryptionPublicKey: device?.enc ?? '',
+        signingPublicKey: device?.sig ?? '',
+        cliVersion: null,
+        createdAt: device?.signedInAt ?? cred.createdAt,
+        lastSeenAt: null,
+        revokedAt: null,
+        certificate: null,
+        certificateKeyVersion: null,
+        arch: null,
         state: 'active',
+        signedOutAt: null,
         profile: cred.profile,
+        current: true,
+        projects: 0,
+        replicas: 0,
+        lastSyncAt: null,
+        lastPresenceAt: null,
       },
     });
   }
