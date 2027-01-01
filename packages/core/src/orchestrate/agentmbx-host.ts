@@ -17,7 +17,7 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
@@ -170,6 +170,16 @@ function kindOfEntry(real: string): AgentMbxLocatedKind | null {
   return 'sea';
 }
 
+/** The launcher `agentmbx setup` writes on macOS and Linux. */
+const launcherPath = (home: string): string =>
+  join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+
+/** A path the launcher records (quoted for sh), or `null` when it is empty or missing. */
+function launcherLine(text: string, key: string): string | null {
+  const value = new RegExp(`^${key}='((?:[^']|'\\\\'')*)'$`, 'm').exec(text)?.[1];
+  return value?.replaceAll("'\\''", "'") || null;
+}
+
 /**
  * Locate the install the agentmbx command runs, for an install too old to
  * report itself through `version --json`. It takes {@link resolveAgentMbxBin}
@@ -190,7 +200,7 @@ export function locateAgentMbxInstall(
   io: AgentMbxLocateIo = realLocateIo,
   home: string = homedir(),
 ): AgentMbxInstallLocation {
-  const launcher = join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx');
+  const launcher = launcherPath(home);
   const cmd = resolveAgentMbxBin(env, io.exists, home);
   let path: string | null = cmd;
   if (!/[\\/]/.test(cmd)) {
@@ -208,11 +218,9 @@ export function locateAgentMbxInstall(
   if (path === launcher) {
     try {
       const text = io.read(launcher);
-      const line = (key: string): string | null =>
-        new RegExp(`^${key}='([^']*)'`, 'm').exec(text)?.[1] || null;
-      const sea = line('AGENTMBX_SEA');
+      const sea = launcherLine(text, 'AGENTMBX_SEA');
       if (sea !== null) return { bin: sea, installKind: 'sea' };
-      const entry = line('AGENTMBX_ENTRY');
+      const entry = launcherLine(text, 'AGENTMBX_ENTRY');
       if (entry !== null) path = entry;
     } catch {
       return { bin: launcher, installKind: null };
@@ -776,6 +784,9 @@ export async function adoptHostAgentMbx(
  * Only a positively recognized, below-floor global npm install may be updated.
  * A changed plan is refused; the old identity/store and signed policies remain
  * in place. No new installation, service takeover or fresh-install undo.
+ *
+ * A launcher whose Node or package was deleted is no install to update, unless it still runs and
+ * npm can update it: `cleo login nexus` repairs it with {@link setUpBundledAgentMbx} (T16755).
  */
 export async function maintainExistingAgentMbx(opts: {
   confirm: (plan: AgentMbxAdoptionPlan) => Promise<boolean>;
@@ -785,6 +796,10 @@ export async function maintainExistingAgentMbx(opts: {
   locate?: () => AgentMbxInstallLocation;
   env?: NodeJS.ProcessEnv;
   homeRedirected?: () => boolean;
+  /** The caller runs {@link setUpBundledAgentMbx} next: leave a dead launcher to it, with `null`. */
+  repairNext?: boolean;
+  /** Finds a launcher that points at deleted files (tests). */
+  deadLauncher?: () => AgentMbxDeadLauncher | null;
 }): Promise<NexusAgentMbxSetupResult | null> {
   const env = opts.env ?? process.env;
   if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
@@ -805,6 +820,14 @@ export async function maintainExistingAgentMbx(opts: {
     restart: [],
     ...(state !== 'done' && { fix: 'cleo upgrade agentmbx' }),
   });
+  /** An install that cannot be updated here; a dead launcher is the cause, not its version. */
+  const notUpdated = (version: string | null, reason: string): NexusAgentMbxSetupResult | null => {
+    const dead = (opts.deadLauncher ?? findDeadAgentMbxLauncher)();
+    if (dead === null) return result('failed', version, reason);
+    if (opts.repairNext) return null;
+    const why = `the agentmbx command at ${dead.path} needs ${dead.gone}, which no longer exists`;
+    return { ...result('failed', version, why), fix: SETUP_AGAIN };
+  };
   try {
     const { runner } = opts;
     const preview = await adoptHostAgentMbx({ ...opts, dryRun: true });
@@ -819,13 +842,12 @@ export async function maintainExistingAgentMbx(opts: {
         daemon.length === 1 &&
         daemon[0]?.severity === 'ok'
         ? null
-        : result(
-            'failed',
+        : notUpdated(
             plan.version,
             'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
           );
     }
-    if (plan.action !== 'upgrade') return result('failed', plan.version, plan.reason);
+    if (plan.action !== 'upgrade') return notUpdated(plan.version, plan.reason);
     if (!(await opts.confirm(plan)))
       return result('declined', plan.version, 'Existing AgentMBX update was not approved');
     opts.onStart?.();
@@ -1032,16 +1054,71 @@ const SETUP_AGENTS: Readonly<Record<string, string>> = {
   agy: 'Antigravity',
 };
 
+/** A launcher that names a Node or an AgentMBX that was deleted (T16755). */
+export interface AgentMbxDeadLauncher {
+  /** The launcher. */
+  path: string;
+  /** What it names and no longer exists. */
+  gone: string;
+  /** Whether the copy `@cleocode/cleo` brings wrote it, and not an install of the person. */
+  bundled: boolean;
+}
+
+/** True only when the path certainly does not exist: one that cannot be read, or lies on a disk that is not there now, may still be there. */
+function isGone(path: string): boolean {
+  const disk = /^\/(?:Volumes|mnt|(?:run\/)?media\/[^/]+)\/[^/]+/.exec(path)?.[0];
+  if (disk !== undefined && !existsSync(disk)) return false;
+  try {
+    statSync(path);
+    return false;
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err ? err.code : null;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
+/**
+ * Find a launcher of `agentmbx setup` whose Node or package was deleted, as after a switch of Node.
+ * Reads files only.
+ *
+ * @param home - Home directory (os.homedir()).
+ * @returns The launcher, or `null` when there is none, it is whole, or it cannot be judged.
+ * @task T16755
+ */
+export function findDeadAgentMbxLauncher(home: string = homedir()): AgentMbxDeadLauncher | null {
+  const path = launcherPath(home);
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+  if (!text.includes('# agentmbx launcher (T728)')) return null;
+  const sea = launcherLine(text, 'AGENTMBX_SEA');
+  const node = launcherLine(text, 'AGENTMBX_NODE');
+  const entry = launcherLine(text, 'AGENTMBX_ENTRY');
+  if (sea !== null) return isGone(sea) ? { path, gone: sea, bundled: false } : null;
+  if (node === null || entry === null) return null;
+  const gone = [node, entry].find(isGone);
+  if (gone === undefined) return null;
+  return { path, gone, bundled: entry.includes('/@cleocode/cleo/node_modules/agentmbx/') };
+}
+
 /** Options for {@link setUpBundledAgentMbx}. */
 export interface AgentMbxSetupOptions {
-  /** Whether to go on. Called once, only when there is something to set up and it can be done. */
-  confirm: () => Promise<boolean>;
+  /**
+   * Whether to go on. Called once, only when there is something to set up and it can be done;
+   * `again` when an earlier set-up points at deleted files.
+   */
+  confirm: (again: boolean) => Promise<boolean>;
   /** Called right before the set-up starts. */
   onStart?: () => void;
   /** File and process reads (tests). */
   io?: AgentMbxModuleIo;
   /** Runs the set-up (tests). */
   stepRunner?: HostStepRunner;
+  /** Finds a launcher that points at deleted files (tests). */
+  deadLauncher?: () => AgentMbxDeadLauncher | null;
   /** Environment. @defaultValue process.env */
   env?: NodeJS.ProcessEnv;
 }
@@ -1111,6 +1188,9 @@ function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
  * An install of the person, also one outside the PATH, a daemon or a message store without a
  * command, `CLEO_AGENTMBX_BIN` and `CLEO_AGENTMBX_DISABLE=1` are left as they are.
  *
+ * A launcher of an earlier set-up by CLEO whose Node or package was deleted is set up again from
+ * the present copy, and then asked whether it runs (T16755). One of another install is only named.
+ *
  * @param opts - The question, and test seams.
  * @returns What happened, or `null` when there was nothing to set up. Never throws.
  * @task T16649
@@ -1118,7 +1198,12 @@ function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
 export async function setUpBundledAgentMbx(
   opts: AgentMbxSetupOptions,
 ): Promise<NexusAgentMbxSetupResult | null> {
-  const { io = realModuleIo, stepRunner = runHostStep, env = process.env } = opts;
+  const {
+    io = realModuleIo,
+    stepRunner = runHostStep,
+    deadLauncher = findDeadAgentMbxLauncher,
+    env = process.env,
+  } = opts;
   let version: string | null = null;
   const no = (
     state: 'declined' | 'failed',
@@ -1128,7 +1213,25 @@ export async function setUpBundledAgentMbx(
   ): NexusAgentMbxSetupResult => ({ state, installed, version, reason, restart: [], fix });
   try {
     if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
-    if (io.locate().bin !== null) return null;
+    const dead = deadLauncher();
+    /** What the launcher itself answers now, or `null` when it does not run. */
+    const ask = async (path: string): Promise<AgentMbxHostVersion | null> => {
+      const r = await stepRunner([path, 'version', '--json'], AGENTMBX_VERSION_TIMEOUT_MS);
+      return r.exitCode === 0 ? parseAgentMbxVersion(r.stdout) : null;
+    };
+    if (dead === null && io.locate().bin !== null) return null;
+    // It may have found another Node by itself. The service has no such search when it starts.
+    const alive = dead && (await ask(dead.path));
+    if (dead && alive?.daemonReachable)
+      return {
+        ...no(
+          'failed',
+          `${dead.gone} no longer exists; AgentMBX works now, but may not start again after this computer restarts`,
+          `"${dead.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}`,
+          true,
+        ),
+        command: dead.path,
+      };
     const dir = io.bundledDir();
     version = dir === null ? null : io.readVersion(dir);
     const outside =
@@ -1151,30 +1254,57 @@ export async function setUpBundledAgentMbx(
     const daemon = await io.bundledDaemon(dir);
     if (daemon === null)
       return no('failed', `the bundled agentmbx ${version} does not start`, SETUP_AGAIN);
+    const entry = join(dir, 'bin', 'agentmbx.js');
+    // cmd.exe and PowerShell both take a command that starts without a quote.
+    const direct = `${process.platform === 'win32' ? 'node' : `"${process.execPath}"`} "${entry}"`;
+    const byHand = [AGENTMBX_INIT_ARGS, AGENTMBX_SETUP_ARGS]
+      .map((args) => `${direct} ${args.join(' ')}`)
+      .join(' && ');
+    const [other] = daemon.others ?? [];
+    if (dead !== null) {
+      const why = `the agentmbx command at ${dead.path} needs ${dead.gone}, which no longer exists`;
+      if (other !== undefined)
+        return no(
+          'failed',
+          `${why}; agentmbx is also installed at ${other}, so it was left as it is`,
+          `"${other}" ${AGENTMBX_SETUP_ARGS.join(' ')}`,
+        );
+      if (daemon.reachable)
+        return no(
+          'failed',
+          `${why}; AgentMBX still runs until this computer restarts, so it was left as it is`,
+          byHand,
+        );
+      if (!dead.bundled)
+        // One that found another Node sets its own copy up again, and can be linked now.
+        return no(
+          'failed',
+          `${why}; CLEO did not set it up, so it was left as it is`,
+          alive ? `"${dead.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}` : byHand,
+          alive !== null,
+        );
+    }
     if (daemon.reachable)
       return no(
         'failed',
         `agentmbx ${daemon.version ?? '(version unknown)'} already runs here, but its command is not on PATH; it was left as it is`,
         'put its command on PATH, then run cleo login nexus',
       );
-    const [other] = daemon.others ?? [];
     if (other !== undefined)
       return no(
         'failed',
         `agentmbx is installed at ${other}, but it is not on PATH; it was left as it is`,
         `put ${dirname(other)} on PATH, then run cleo login nexus`,
       );
-    const entry = join(dir, 'bin', 'agentmbx.js');
-    const byHand = [AGENTMBX_INIT_ARGS, AGENTMBX_SETUP_ARGS]
-      .map((args) => `"${process.execPath}" "${entry}" ${args.join(' ')}`)
-      .join(' && ');
-    if (daemon.store)
+    // An earlier set-up has mail; setting it up again keeps it.
+    if (daemon.store && dead === null)
       return no(
         'failed',
         `there is AgentMBX mail at ${daemon.store}, but no agentmbx command; it was left as it is`,
         byHand,
       );
-    if (!(await opts.confirm())) return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
+    if (!(await opts.confirm(dead !== null)))
+      return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
     opts.onStart?.();
     const run = (args: readonly string[]) =>
       stepRunner([process.execPath, entry, ...args], AGENTMBX_ADOPT_STEP_TIMEOUT_MS);
@@ -1182,30 +1312,59 @@ export async function setUpBundledAgentMbx(
     const init = await run(AGENTMBX_INIT_ARGS);
     if (init.exitCode !== 0) return no('failed', setupFailure(init), byHand);
     const r = await run(AGENTMBX_SETUP_ARGS);
-    const { bin } = io.locate();
     const restart = changedAgents(r.stdout);
-    if (bin === null)
+    // A server without a user service manager: agentmbx says so, and ends with 0 in 0.5.131 and
+    // with 1 since 0.5.132. Setting it up again would not help, so this comes before the exit code.
+    const told = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
+    const noService =
+      told && process.platform === 'win32'
+        ? 'agentmbx installs no background service on Windows yet'
+        : told;
+    const undoWith = (command: string): string =>
+      [
+        `${command} setup --uninstall --yes`,
+        ...(noService ? [] : [`${command} daemon uninstall`]),
+      ].join(' && ');
+    const keepWith = (command: string): string =>
+      `start it yourself and keep it running, for example from your init system: ${command} daemon`;
+    // Checked, not taken from the exit code: the launcher names files that exist, and it runs.
+    const now = dead && deadLauncher() === null ? await ask(dead.path) : null;
+    if (dead !== null && now === null)
       return {
         ...no(
           'failed',
-          r.exitCode === 0 ? 'agentmbx setup left no command CLEO can run' : setupFailure(r),
-          // The next sign-in would find the mail store and leave it alone.
-          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : byHand,
+          r.exitCode === 0
+            ? 'AgentMBX was set up again, but its command still does not run'
+            : setupFailure(r),
+          byHand,
         ),
         restart,
+        ...(restart.length > 0 && { undo: undoWith(direct) }),
+      };
+    if (io.locate().bin === null)
+      // Also every set-up on Windows, where agentmbx writes no launcher: the agents run this copy.
+      return {
+        ...no(
+          'failed',
+          noService ??
+            (r.exitCode === 0 ? 'agentmbx setup left no command CLEO can run' : setupFailure(r)),
+          // The next sign-in would find the mail store and leave it alone.
+          noService ? keepWith(direct) : r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : byHand,
+        ),
+        restart,
+        ...(restart.length > 0 && { undo: undoWith(direct) }),
       };
     const command = resolveAgentMbxBin(env);
-    // A server without a user service manager: agentmbx says so, and ends with 0 in 0.5.131 and
-    // with 1 since 0.5.132. Setting it up again would not help, so this comes before the exit code.
-    const noService = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
     const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
-    const undo = [
-      `"${command}" setup --uninstall --yes`,
-      ...(noService ? [] : [`"${command}" daemon uninstall`]),
-    ].join(' && ');
-    const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
+    const made = {
+      restart,
+      command,
+      ...(app && { app: `~/Applications/${app}` }),
+      ...(dead && { again: true }),
+      undo: undoWith(`"${command}"`),
+    };
     if (noService) {
-      const keep = `start it yourself and keep it running, for example from your init system: "${command}" daemon`;
+      const keep = keepWith(`"${command}"`);
       return { ...no('failed', noService, keep, true), ...made };
     }
     if (r.exitCode !== 0) {
@@ -1213,6 +1372,16 @@ export async function setUpBundledAgentMbx(
       const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
       return { ...no('failed', setupFailure(r), again, true), ...made };
     }
+    if (now && !now.daemonReachable)
+      return {
+        ...no(
+          'failed',
+          'AgentMBX was set up again, but its background service does not answer',
+          `"${command}" daemon install`,
+          true,
+        ),
+        ...made,
+      };
     return { state: 'done', installed: true, version, reason: null, ...made };
   } catch (err) {
     return no('failed', err instanceof Error ? err.message : String(err), SETUP_AGAIN);

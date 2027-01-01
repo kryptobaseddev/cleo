@@ -420,6 +420,45 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     );
   });
 
+  it('asks to set it up again, and says so afterwards (T16755)', async () => {
+    setTTY(true);
+    const again = { ...DONE, restart: [], again: true };
+    setUpBundledAgentMbx.mockImplementationOnce(
+      async (o: { confirm: (again: boolean) => Promise<boolean> }) => {
+        await o.confirm(true);
+        return again;
+      },
+    );
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login();
+    expect(maintainExistingAgentMbx).toHaveBeenCalledWith(
+      expect.objectContaining({ repairNext: true }),
+    );
+    expect(String(confirm.mock.calls[0]?.[0])).toMatch(/again\? .* Messages and keys stay\./);
+    expect(agentMbxLinkSummary({ ...LINKED, setup: again })).toMatch(
+      /AgentMBX 0\.5\.131 was set up again: .* only after a restart$/,
+    );
+  });
+
+  it('on Windows, without a command, still names the restart and the undo (T16755)', () => {
+    const summary = agentMbxLinkSummary({
+      state: 'failed',
+      reason: 'no background service was installed',
+      hostId: null,
+      setup: {
+        ...NOT_DONE,
+        state: 'failed',
+        reason: 'no background service was installed',
+        restart: ['Claude Code'],
+        undo: 'node "C:\\cleo\\agentmbx.js" setup --uninstall --yes',
+      },
+    });
+    expect(summary).toContain('load AgentMBX: Claude Code.');
+    expect(summary).toMatch(
+      /was installed: mail tools in Claude Code\. To undo it: node "C:\\cleo\\agentmbx\.js" setup --uninstall --yes$/,
+    );
+  });
+
   it('links an in-place upgrade without exposing fresh-install undo', async () => {
     const updated = {
       kind: 'upgrade',

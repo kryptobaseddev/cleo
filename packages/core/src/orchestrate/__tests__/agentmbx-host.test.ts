@@ -4,9 +4,11 @@
  * @task T14980
  */
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { allocateScratch, releaseScratch } from '../../paths.js';
 import { checkAgentMbxHost } from '../../system/health.js';
 import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
@@ -14,11 +16,13 @@ import {
   AGENTMBX_SETUP_ARGS,
   AGENTMBX_TESTED_CEILING,
   AGENTMBX_TESTED_MIN,
+  type AgentMbxDeadLauncher,
   type AgentMbxInstallLocation,
   type AgentMbxLocateIo,
   type AgentMbxModuleIo,
   adoptHostAgentMbx,
   chooseAgentMbxModule,
+  findDeadAgentMbxLauncher,
   type HostStepRunner,
   isHomeRedirected,
   locateAgentMbxInstall,
@@ -263,6 +267,12 @@ describe('planAgentMbxAdoption', () => {
       bin: NPM_BIN,
       installKind: 'npm',
     });
+    // A quote in a folder name is written the way sh wants it.
+    const quoted = "#!/bin/sh\nAGENTMBX_ENTRY='/home/o'\\''x/bin/agentmbx.js'\n";
+    expect(
+      locateAgentMbxInstall({}, io({ [launcher]: quoted, "/home/o'x/bin/agentmbx.js": '' }), home)
+        .bin,
+    ).toBe("/home/o'x/bin/agentmbx.js");
     const sea = `#!/bin/sh\nAGENTMBX_SEA='/home/me/.local/bin/agentmbx-sea'\nAGENTMBX_ENTRY=''\n`;
     expect(locateAgentMbxInstall({}, io({ [launcher]: sea }), home)).toEqual({
       bin: '/home/me/.local/bin/agentmbx-sea',
@@ -667,6 +677,39 @@ describe('automatic existing AgentMBX maintenance', () => {
     }
   });
 
+  it('leaves a dead launcher to the repair, and still updates one that runs from npm (T16755)', async () => {
+    const dead: AgentMbxDeadLauncher = { path: '/h/agentmbx', gone: '/h/node', bundled: true };
+    const maintain = (answers: Record<string, MbxRunResult>, repairNext?: boolean) =>
+      maintainExistingAgentMbx({
+        ...home,
+        repairNext,
+        deadLauncher: () => dead,
+        runner: fakeRunner(answers, []),
+        stepRunner: async (argv) => {
+          expect(argv).toEqual(['npm', 'prefix', '-g']);
+          return { exitCode: 0, stdout: '/opt/homebrew', stderr: '' };
+        },
+        locate: located('/h/agentmbx.js', null),
+        confirm: async () => false,
+      });
+    // The launcher is there, but sh finds no Node for it; or it runs and its service is stopped.
+    const broken = { 'version --json': ok('', 127), '--version': ok('', 127) };
+    const stopped = { 'version --json': ok(versionDoc('0.5.132')), 'doctor --json': ok('', 2) };
+    for (const answers of [broken, stopped]) {
+      expect(await maintain(answers, true)).toBeNull();
+      // `cleo upgrade` repairs nothing, so it names the command that does.
+      expect(await maintain(answers)).toMatchObject({
+        state: 'failed',
+        reason: expect.stringContaining('/h/node, which no longer exists'),
+        fix: 'cleo login nexus',
+      });
+    }
+    expect(await maintain({ 'version --json': ok(versionDoc('0.5.131')) }, true)).toMatchObject({
+      kind: 'upgrade',
+      state: 'declined',
+    });
+  });
+
   it('does not replace a foreign installer or proceed after plan drift', async () => {
     const calls: string[][] = [];
     const blocked = await maintainExistingAgentMbx({
@@ -923,14 +966,24 @@ describe('setUpBundledAgentMbx (T16649)', () => {
       stderr?: string;
       leaves?: string | null;
       env?: NodeJS.ProcessEnv;
+      /** A launcher that points at deleted files. */
+      dead?: AgentMbxDeadLauncher;
+      /** Whether the set-up leaves it as it was. */
+      staysDead?: boolean;
+      /** What the launcher answers before and after the set-up: its service, or `null` when it does not run. */
+      answers?: [before: { service: boolean } | null, after: { service: boolean } | null];
     } = {},
   ) {
-    let bin = o.has ?? null;
+    let dead = o.dead ?? null;
+    let bin = o.has ?? o.dead?.path ?? null;
+    const again: boolean[] = [];
     const ran: string[][] = [];
     let asked = 0;
     const result = await setUpBundledAgentMbx({
       env: o.env ?? {},
-      confirm: async () => {
+      deadLauncher: () => dead,
+      confirm: async (repair) => {
+        again.push(repair);
         asked += 1;
         return o.yes ?? true;
       },
@@ -942,16 +995,31 @@ describe('setUpBundledAgentMbx (T16649)', () => {
           o.daemon === undefined ? { reachable: false, version: null } : o.daemon,
       },
       stepRunner: async (argv) => {
+        if (argv[1] === 'version') {
+          const answer = o.answers?.[ran.length === 0 ? 0 : 1] ?? null;
+          const daemon = { reachable: answer?.service === true };
+          return answer
+            ? { exitCode: 0, stdout: versionDoc('0.5.131', { daemon }), stderr: '' }
+            : { exitCode: 127, stdout: '', stderr: 'agentmbx: cannot find node' };
+        }
         ran.push([...argv]);
         if (argv[2] === 'init')
           return { exitCode: o.initCode ?? 0, stdout: '', stderr: 'no space' };
         bin = o.leaves === undefined ? LAUNCHER : o.leaves;
+        if (!o.staysDead) dead = null;
         const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
         return { exitCode, stdout: o.stdout ?? TABLE, stderr: o.stderr ?? '' };
       },
     });
-    return { result, ran, asked };
+    return { result, ran, asked, again };
   }
+
+  const DEAD: AgentMbxDeadLauncher = {
+    path: LAUNCHER,
+    gone: '/home/me/.nvm/versions/node/v24.1.0/bin/node',
+    bundled: true,
+  };
+  const STOPPED = { reachable: false, version: null, others: [], store: '/h/mbx.db' };
 
   it('sets up the bundled copy once, without an owner key, and names the changed agents', async () => {
     const { result, ran, asked } = await setUp();
@@ -983,7 +1051,7 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     ['a command named by hand', { env: { CLEO_AGENTMBX_BIN: '/x/agentmbx' } }],
     ['AgentMBX switched off', { env: { CLEO_AGENTMBX_DISABLE: '1' } }],
   ])('leaves %s alone and asks nothing', async (_, o) => {
-    expect(await setUp(o)).toEqual({ result: null, ran: [], asked: 0 });
+    expect(await setUp(o)).toEqual({ result: null, ran: [], asked: 0, again: [] });
   });
 
   it('runs nothing when declined', async () => {
@@ -1089,5 +1157,172 @@ describe('setUpBundledAgentMbx (T16649)', () => {
     const closed = await setUp({ initCode: 1 });
     expect(closed.ran).toHaveLength(1);
     expect(closed.result).toMatchObject({ state: 'failed', installed: false, reason: 'no space' });
+  });
+
+  it('sets a launcher of its own up again when its Node is gone, keeps the mail, and checks it (T16755)', async () => {
+    const { result, ran, again } = await setUp({
+      dead: DEAD,
+      daemon: STOPPED,
+      answers: [null, { service: true }],
+      stdout: 'claude  unchanged  hooks  ~/.claude/settings.json',
+    });
+    expect(again).toEqual([true]);
+    expect(ran.map((argv) => argv.slice(2))).toEqual([
+      ['init', '--bind', '127.0.0.1'],
+      [...AGENTMBX_SETUP_ARGS],
+    ]);
+    expect(result).toMatchObject({ state: 'done', installed: true, again: true, restart: [] });
+  });
+
+  it('leaves a launcher that found another Node by itself alone, and says what a restart will do (T16755)', async () => {
+    const { result, ran, asked } = await setUp({ dead: DEAD, answers: [{ service: true }, null] });
+    expect([ran, asked]).toEqual([[], 0]);
+    // Installed: the sign-in still links it, and warns.
+    expect(result).toMatchObject({ state: 'failed', installed: true, command: DEAD.path });
+    expect(result?.reason).toMatch(
+      /works now, but may not start again after this computer restarts/,
+    );
+    expect(result?.fix).toBe(`"${DEAD.path}" ${AGENTMBX_SETUP_ARGS.join(' ')}`);
+    // The person's own, whose service is stopped: it runs, so it can be linked.
+    const own = await setUp({
+      dead: { ...DEAD, bundled: false },
+      daemon: STOPPED,
+      answers: [{ service: false }, null],
+    });
+    expect(own.ran).toEqual([]);
+    expect(own.result).toMatchObject({ installed: true, fix: result?.fix });
+  });
+
+  it.each([
+    [
+      'of the person',
+      { dead: { ...DEAD, bundled: false }, daemon: STOPPED },
+      'did not set it up',
+      /init --bind 127\.0\.0\.1 && .* setup --yes/,
+    ],
+    [
+      'beside another install',
+      { dead: DEAD, daemon: { ...STOPPED, others: ['/opt/x/bin/agentmbx'] } },
+      '/opt/x/bin/agentmbx',
+      /^"\/opt\/x\/bin\/agentmbx" setup --yes --no-owner --policy ask$/,
+    ],
+    [
+      'whose service still runs',
+      { dead: DEAD, daemon: { reachable: true, version: '0.5.131' } },
+      'still runs',
+      /setup --yes/,
+    ],
+  ])('leaves a dead launcher %s as it is and names the one command (T16755)', async (_, o, reason, fix) => {
+    const { result, ran, asked } = await setUp(o);
+    expect([ran, asked]).toEqual([[], 0]);
+    expect(result).toMatchObject({
+      state: 'failed',
+      installed: false,
+      reason: expect.stringContaining(reason),
+      fix: expect.stringMatching(fix),
+    });
+    expect(result?.reason).toContain(DEAD.gone);
+  });
+
+  it('claims no repair that the launcher does not confirm (T16755)', async () => {
+    const o = { dead: DEAD, daemon: STOPPED };
+    for (const failed of [
+      await setUp({ ...o, answers: [null, null] }),
+      await setUp({ ...o, answers: [null, { service: true }], staysDead: true }),
+    ]) {
+      expect(failed.result).toMatchObject({ state: 'failed', installed: false });
+      expect(failed.result?.again).toBeUndefined();
+    }
+    const silent = await setUp({ ...o, answers: [null, { service: false }] });
+    expect(silent.result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringContaining('service does not answer'),
+      fix: expect.stringMatching(/agentmbx" daemon install$/),
+    });
+  });
+
+  it('on Windows names the agents to restart and the command that undoes it (T16755)', async () => {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      // No launcher and no service there, and the end is 1.
+      const { result } = await setUp({
+        leaves: null,
+        exitCode: 1,
+        stdout: `${TABLE}\ndaemon: this computer has no systemd user session, so no background service was installed. Start it yourself`,
+      });
+      expect(result).toMatchObject({
+        state: 'failed',
+        installed: false,
+        reason: expect.stringContaining('on Windows'),
+        restart: ['Claude Code', 'Codex'],
+        fix: expect.stringMatching(/: node ".*agentmbx\.js" daemon$/),
+        undo: `node "${join(DIR, 'bin', 'agentmbx.js')}" setup --uninstall --yes`,
+      });
+      expect(result?.command).toBeUndefined();
+    } finally {
+      if (real) Object.defineProperty(process, 'platform', real);
+    }
+  });
+});
+
+describe('findDeadAgentMbxLauncher (T16755)', () => {
+  let home: string;
+  beforeEach(() => {
+    home = allocateScratch({ owner: 'test', purpose: 'dead-launcher' });
+  });
+  afterEach(() => {
+    releaseScratch(home);
+  });
+
+  const put = (path: string, text = ''): string => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    return path;
+  };
+  /** The launcher as `agentmbx setup` writes it. */
+  const launcher = (o: { sea?: string; node?: string; entry?: string }): string => {
+    const q = (path = ''): string => `'${path.replaceAll("'", "'\\''")}'`;
+    return put(
+      join(home, '.local', 'share', 'agentmbx', 'bin', 'agentmbx'),
+      `#!/bin/sh\n# agentmbx launcher (T728). Written by \`agentmbx setup\`; do not edit.\nAGENTMBX_SEA=${q(o.sea)}\nAGENTMBX_NODE=${q(o.node)}\nAGENTMBX_ENTRY=${q(o.entry)}\n`,
+    );
+  };
+
+  it('finds one whose Node or package was deleted, and knows whose it is', () => {
+    const node = put(join(home, "it's", 'bin', 'node'));
+    const lib = join(home, "it's", 'lib', 'node_modules');
+    const entry = put(
+      join(lib, '@cleocode', 'cleo', 'node_modules', 'agentmbx', 'bin', 'agentmbx.js'),
+    );
+    const path = launcher({ node, entry });
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+    rmSync(node);
+    expect(findDeadAgentMbxLauncher(home)).toEqual({ path, gone: node, bundled: true });
+    put(node);
+    rmSync(lib, { recursive: true });
+    expect(findDeadAgentMbxLauncher(home)).toEqual({ path, gone: entry, bundled: true });
+    const own = join(lib, 'agentmbx', 'bin', 'agentmbx.js');
+    launcher({ node, entry: own });
+    expect(findDeadAgentMbxLauncher(home)).toEqual({ path, gone: own, bundled: false });
+    const sea = join(home, 'agentmbx-sea');
+    launcher({ sea });
+    expect(findDeadAgentMbxLauncher(home)).toEqual({ path, gone: sea, bundled: false });
+    put(sea);
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+  });
+
+  it('takes a disk that is not there now for no deletion', () => {
+    launcher({ node: '/Volumes/cleo-no-such-disk/bin/node', entry: '/mnt/cleo-none/agentmbx.js' });
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+  });
+
+  it('judges no launcher it does not know', () => {
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+    const path = launcher({ node: join(home, 'gone') });
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
+    put(path, `#!/bin/sh\nAGENTMBX_NODE='/gone'\nAGENTMBX_ENTRY='/gone.js'\n`);
+    expect(findDeadAgentMbxLauncher(home)).toBeNull();
   });
 });
