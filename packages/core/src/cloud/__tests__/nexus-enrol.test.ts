@@ -2804,7 +2804,7 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
     const newId = '0198a1b2-0000-7000-8000-0000000005e3';
     const t0 = Date.parse('2026-12-01T00:00:00.000Z');
     const at = (ms: number): string => new Date(t0 + ms).toISOString();
-    const attemptId = 'attempt-fixture-0001';
+    const attemptId = '0198a1b2-0000-7000-8000-00000a77e0f1';
     const start = prepareNexusDeviceSplit({
       attemptId,
       origin: API,
@@ -2903,5 +2903,77 @@ describe('MockNexus fixture: production E1 and revocation facts (T16823)', () =>
       true,
     );
     expect(calls.some((c) => c.body?.['deviceId'] === original.device?.deviceId)).toBe(false);
+  });
+
+  it('(g) E2 answers with the server’s exact fields: a device caller names its credential and public keys, a session names neither', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const issued = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const asDevice = (await envelope(await whoamiAs(issued.token))).data ?? {};
+    expect(Object.keys(asDevice).sort()).toEqual([
+      'credential',
+      'device',
+      'entitlement',
+      'organizations',
+      'serverTime',
+      'user',
+    ]);
+    expect(asDevice['user']).toEqual({ id: USER, email: EMAIL, name: 'Dev' });
+    expect(asDevice['credential']).toEqual({
+      kind: 'device',
+      credentialId: issued.credentialId,
+      profile: 'device',
+      scopes: SCOPES_DEVICE,
+      createdAt: server.creds[0]?.createdAt,
+      lastUsedAt: null,
+      idleExpiresAt: expect.stringMatching(/^\d{4}-/),
+    });
+    const device = asDevice['device'] as Record<string, unknown>;
+    expect(Object.keys(device).sort()).toEqual([
+      'arch',
+      'certificate',
+      'certificateKeyVersion',
+      'cliVersion',
+      'createdAt',
+      'current',
+      'deviceId',
+      'encryptionPublicKey',
+      'lastPresenceAt',
+      'lastSeenAt',
+      'lastSyncAt',
+      'name',
+      'platform',
+      'profile',
+      'projects',
+      'replicas',
+      'revokedAt',
+      'signedOutAt',
+      'signingPublicKey',
+      'state',
+    ]);
+    expect(device).toMatchObject({
+      deviceId: DEVICE,
+      // The keys themselves, not fingerprints: E2 is authenticated by this device's credential.
+      signingPublicKey: keys.signing.publicKey,
+      encryptionPublicKey: keys.encryption.publicKey,
+      state: 'active',
+      profile: 'device',
+      current: true,
+    });
+    // No token anywhere, and no fingerprint: those come from the session-authenticated detail read.
+    expect(JSON.stringify(asDevice)).not.toContain(issued.token);
+    expect(JSON.stringify(asDevice)).not.toContain('SHA256:');
+
+    const asSessionCaller = (await envelope(await whoamiAs(session))).data ?? {};
+    expect(asSessionCaller['device']).toBeNull();
+    expect(asSessionCaller['credential']).toEqual({
+      kind: 'session',
+      credentialId: null,
+      profile: null,
+      scopes: SCOPES_DEVICE,
+      createdAt: null,
+      lastUsedAt: null,
+      idleExpiresAt: null,
+    });
   });
 });
