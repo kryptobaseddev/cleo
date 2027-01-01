@@ -2,7 +2,7 @@
 name: ct-council
 description: Convene "The Council" — a 5-advisor, shuffled gate-based peer-review, chairman-synthesis workflow for reviewing a plan, decision, architecture, or piece of work inside the current project. Use when the user says "convene the council" (or "counsel"), "get the council on this", "council review", "run the five advisors", "stress-test this", "get multiple perspectives", or asks for a rigorous multi-angle challenge of a proposal (Contrarian, First Principles, Expansionist, Outsider, Executor → shuffled peer review with pass/fail gates → convergence detector → Chairman verdict). Operates on the current codebase — each advisor grounds their analysis in actual files/commits before opining. Output is validated by scripts/validate.py.
 metadata:
-  version: 1.2.0
+  version: 1.3.0
   tier: on-demand
   install: harness
   stability: stable
@@ -179,7 +179,7 @@ The validator refuses to accept the output if either is missing or malformed. Ph
 
 Full guidance, item types, and format → [references/evidence-pack.md](references/evidence-pack.md).
 
-**For external docs / APIs / specs**, use the `llmtxt:<slug>[@<version>]` evidence-pack item type and fetch compressed overviews via `scripts/llmtxt_ref.py` (api.llmtxt.my). Anonymous reads work for public docs (60/min per IP; anonymous session cookie persisted locally); set `LLMTXT_API_KEY` for private/org docs. Cached under `~/.cache/council/llmtxt/` — indefinitely for pinned versions, 60s for `latest`.
+**For project documentation**, run `cleo docs fetch <slug>` in the authorized project. Cite the project, slug and returned SHA-256 together. An old `llmtxt:` citation identifies historical evidence only. Never fetch it or assume the same slug in this project refers to that record.
 
 ### Phase 1 — Advisor analysis (5 parallel or sequential passes)
 

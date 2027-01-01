@@ -27,47 +27,17 @@ Each item is one of:
 | Test | `path/to/test.ts::test name` | `packages/cleo/test/brain.test.ts::verifyAndStore` |
 | External contract | URL + one-line what it asserts | `ADR-055 — worktree canonicalization` |
 | Data point | metric / measurement + source | `BRAIN has 2440 noise patterns (MEMORY.md line 98)` |
-| Compressed external doc | `llmtxt:<slug>[@<version>]` — fetched via `scripts/llmtxt_ref.py` | `llmtxt:drizzle-orm-v1@beta.3` |
+| Project document | `cleo-doc:<project>/<slug>@<sha256>` | Use the full digest from the same read as the evidence. |
 
 Each item gets a **one-line "why this matters"** annotation. Without it, advisors won't know which lens to apply.
 
-## The `llmtxt:` item type — for external docs, APIs, and specs
+## Cite a local document
 
-When a question touches an external library, API, or standard that the advisors need to cite but the full text would bloat the evidence pack (especially in subagent mode where 5 advisors each receive the pack), use the `llmtxt:<slug>[@<version>]` item type. The `scripts/llmtxt_ref.py` wrapper fetches a compressed overview from api.llmtxt.my and caches it locally.
+Work in the intended, authorized project. Use `cleo docs query "topic"` to locate a record, then `cleo docs fetch <slug>` to inspect it. Take the slug and full SHA-256 from `data.metadata` in the same response as `data.content`. Include the project identity and a short rationale. Send only evidence the recipients may read.
 
-**Fetch and paste:**
+Before relying on a citation, check the project, slug and digest together. If content is unavailable or any value differs, mark the item unverified and obtain the exact revision before counting it. A rationale alone cannot establish the evidence.
 
-```bash
-# Anonymous read (public docs — wrapper persists the anonymous session cookie automatically)
-python3 .claude/skills/council/scripts/llmtxt_ref.py <slug>
-
-# Pinned version (cached indefinitely; immutable)
-python3 .claude/skills/council/scripts/llmtxt_ref.py <slug>@<version>
-
-# Private / org docs require an API key
-LLMTXT_API_KEY="llmtxt_<43-char-token>" python3 .claude/skills/council/scripts/llmtxt_ref.py <slug>
-```
-
-**Caching (automatic):**
-- `<slug>@<version>` → cached indefinitely under `~/.cache/council/llmtxt/<slug>/<version>.md` (immutable per service contract).
-- `<slug>` (latest) → cached 60s to catch lifecycle state transitions.
-- Override cache directory with `COUNCIL_CACHE_DIR`.
-
-**When to use this item type:**
-- Question involves an external library, SDK, API, or spec whose docs are load-bearing.
-- Multiple advisors will cite the same external source (5× distribution in subagent mode compounds the savings).
-- The source has a stable slug + version in the llmtxt catalog.
-
-**When NOT to use it:**
-- The reference is already in your local codebase (use `path:line`).
-- The reference is a git commit (use the sha directly).
-- The source isn't in the llmtxt catalog (use a regular URL citation with a one-line summary).
-
-**Rate limits to respect** (api.llmtxt.my):
-- Anonymous per-IP: 60 reads/min.
-- Session-authenticated: 300/min.
-- API-key Bearer: 600/min.
-- Wrapper surfaces `x-ratelimit-*` warnings to stderr and honors `retry-after` on 429.
+Old `llmtxt:` citations remain legible in previous reports. Do not fetch them, read an old cache or infer a local match from the slug. Locate and verify a local source independently or cite the original published source directly.
 
 ## How to build it
 
@@ -81,7 +51,7 @@ Do this in order. Stop when you have 3–7 solid items.
    - **If `gitnexus` MCP is indexed**: `gitnexus_query({query: "<the owner's question, rephrased as a concept>"})` returns process-grouped execution flows. Then `gitnexus_context({name: "<main symbol>"})` for 360-view. Then `gitnexus_impact({target: "<symbol>", direction: "upstream"})` if the question involves modifying something.
    - **Otherwise**: `grep -rn --include='*.ts' '<keyword>'` for keyword anchors, then `Read` the top hits at relevant line ranges.
 
-4. **Check for ADRs, memory, and docs.** Search `docs/adr/`, `.cleo/memory*`, any referenced `.md` files. Contracts and prior decisions are disproportionately load-bearing for council questions.
+4. **Check for prior decisions.** Use `cleo docs query "topic"` and `cleo memory find "topic"` in the selected project. Fetch the relevant records and check their status before citing them.
 
 5. **Sanity-check with tests.** If a subsystem is involved, find its tests and confirm the current contract. Tests document claimed behavior better than code comments.
 

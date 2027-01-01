@@ -65,7 +65,7 @@ PHASE0_TEMPLATE = """# The Council — {question}
 ## Evidence pack
 
 <!--
-3–7 items. Each item: `path:line | symbol | sha | URL | llmtxt:slug` — one-line rationale.
+3–7 items. Each item: `path:line | symbol | sha | URL | cleo-doc:<project>/<slug>@<sha256>` — one-line rationale.
 The validator (scripts/validate.py) refuses to advance Phase 1 until this section
 is well-formed.
 -->
