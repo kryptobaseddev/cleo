@@ -1,0 +1,118 @@
+import type { NexusDeviceSplitRefusalCode } from '@cleocode/contracts/nexus-device-split.js';
+import type { NexusDeviceSplitLimits, NexusDeviceSplitPlain } from './nexus-device-split-types.js';
+import {
+  canonicalUuid,
+  isObject,
+  sameFingerprints,
+  sameScopes,
+  staleness,
+  timeOf,
+} from './nexus-device-split-validation.js';
+
+/** The injected time and limits of one transition. */
+export interface Context {
+  readonly now: number;
+  readonly limits: NexusDeviceSplitLimits;
+}
+
+/**
+ * Why a server-issued credential cannot belong to this attempt's enrolment:
+ * it has no issuance time, or one further from the local send and receipt
+ * than two clocks can differ.
+ */
+export function issuanceProblem(
+  p: NexusDeviceSplitPlain,
+  createdAt: unknown,
+  ctx: Context,
+): NexusDeviceSplitRefusalCode | null {
+  const issued = timeOf(createdAt);
+  if (issued === null) return 'server-time-missing';
+  const firstSent = timeOf(p.timestamps.firstSentAt);
+  const skew = ctx.limits.serverClockSkewToleranceMs;
+  if (firstSent === null || issued < firstSent - skew || issued > ctx.now + skew) {
+    return 'time-regression';
+  }
+  return null;
+}
+
+/**
+ * Why an E2 answer does not verify the record's new credential, or `null`.
+ * It must come from a call made by that device credential (a session caller
+ * has no credential id), be fresh, carry the server's time, and name the
+ * same account, device, keys, profile, scopes and exact credential id.
+ */
+export function whoamiProblem(
+  p: NexusDeviceSplitPlain,
+  whoami: unknown,
+  ctx: Context,
+): NexusDeviceSplitRefusalCode | null {
+  const held = p.newCredential;
+  if (held === null) return 'state-forbids';
+  if (!isObject(whoami) || whoami['source'] !== 'whoami-new-credential') {
+    return 'verification-mismatch';
+  }
+  const serverTime = timeOf(whoami['serverTime']);
+  if (serverTime === null) return 'server-time-missing';
+  const stale = staleness(whoami['observedAt'], ctx.now, ctx.limits.whoamiMaxAgeMs);
+  if (stale !== null) return stale;
+  // Both are the server's clock: it cannot answer for a credential before issuing it.
+  const issued = timeOf(held.createdAt);
+  if (issued === null || serverTime < issued) return 'time-regression';
+  const credential = whoami['credential'];
+  const user = whoami['user'];
+  const device = whoami['device'];
+  const matches =
+    isObject(credential) &&
+    credential['kind'] === 'device' &&
+    canonicalUuid(credential['credentialId']) === held.credentialId &&
+    credential['profile'] === held.profile &&
+    sameScopes(credential['scopes'], held.scopes) &&
+    isObject(user) &&
+    user['id'] === p.userId &&
+    isObject(device) &&
+    canonicalUuid(device['deviceId']) === p.newDeviceId &&
+    sameFingerprints(device['keys'], p.newKeyFingerprints);
+  return matches ? null : 'verification-mismatch';
+}
+
+/**
+ * Why a reconciliation does not establish the NEW device on the server, or
+ * `null`: its id, key fingerprints, an active state, and a current credential
+ * with the very issuance time, profile and scopes of the one held; plus a
+ * fresh E2 by that credential.
+ */
+export function reconciliationProblem(
+  p: NexusDeviceSplitPlain,
+  reconciliation: unknown,
+  ctx: Context,
+): NexusDeviceSplitRefusalCode | null {
+  const held = p.newCredential;
+  if (held === null) return 'state-forbids';
+  const facts = isObject(reconciliation) ? reconciliation : {};
+  const device = facts['newDevice'];
+  if (
+    facts['source'] !== 'session-device-detail' ||
+    !isObject(device) ||
+    !isObject(facts['whoami'])
+  ) {
+    return 'reconciliation-required';
+  }
+  const stale = staleness(facts['observedAt'], ctx.now, ctx.limits.reconciliationMaxAgeMs);
+  if (stale !== null) return stale;
+  const access = device['access'];
+  const signedInAt = isObject(access) ? timeOf(access['signedInAt']) : null;
+  if (
+    canonicalUuid(device['deviceId']) !== p.newDeviceId ||
+    device['state'] !== 'active' ||
+    !sameFingerprints(device['keys'], p.newKeyFingerprints) ||
+    !isObject(access) ||
+    signedInAt === null ||
+    signedInAt !== timeOf(held.createdAt) ||
+    access['profile'] !== held.profile ||
+    !sameScopes(access['scopes'], held.scopes)
+  ) {
+    return 'reconciliation-mismatch';
+  }
+  const whoami = whoamiProblem(p, facts['whoami'], ctx);
+  return whoami === 'verification-mismatch' ? 'reconciliation-mismatch' : whoami;
+}
