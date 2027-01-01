@@ -4207,20 +4207,18 @@ export function liveLeadName(
  * @param read - The lead board and its sources.
  * @param prs - Whether that read asked GitHub.
  * @param incumbent - The recorded lead, read separately.
- * @param readHeld - Reads crashed sessions and holders of unknown liveness.
  * @param notice - Read-only when another session leads or the lead mailbox is unbound.
  * @param recovery - What the caller reconciled first, if anything.
  * @returns The view, or null when the continuation root has no typed handoff.
  */
-async function leadResumeView(
+async function leadResumeSource(
   projectRoot: string,
   read: Awaited<ReturnType<typeof readLeadWithWait>>,
   prs: boolean,
   incumbent: ResumeLeadBoard['incumbent'],
-  readHeld: () => Promise<HeldWork>,
   notice?: string,
   recovery?: ResumeRecovery,
-): Promise<ResumeLeadView | null> {
+) {
   const { pages, live, jobs } = read;
   // This view carries the directives itself, so their size on the board never decides
   // whether the saved action still matches.
@@ -4229,16 +4227,9 @@ async function leadResumeView(
   const db = nativeDb(projectRoot);
   if (!continuation) return null;
   const [
-    { fitLeadView, noteOmission, compactNoteRead },
+    { noteOmission },
     { isoOf, noteIntent },
-    {
-      newestLeadHandoff,
-      leadActionNumber,
-      leadPrMismatch,
-      targetFix,
-      ambiguousDirection,
-      declaredQueueHeads,
-    },
+    { newestLeadHandoff, leadActionNumber, ambiguousDirection },
   ] = await Promise.all([
     import('./resume-lead-view.js'),
     import('./resume-intent.js'),
@@ -4418,7 +4409,11 @@ async function leadResumeView(
   const context = contextOnly
     ? saved.savedNextAction
     : handoff.success && 'historicalContext' in handoff.data && handoff.data.historicalContext;
+  const taskCursor =
+    'flight.' +
+    hash('sha256', JSON.stringify([projectRoot, inFlight.map(({ id }) => id)]), 'base64url');
   const uncut: LeadViewSource = {
+    taskCursor,
     ...goalRead(read.goal),
     ...(notice && { notice }),
     ...(board.duplicateSessions && {
@@ -4567,6 +4562,51 @@ async function leadResumeView(
       board: notice ? 'cleo session board' : 'cleo resume --board',
     },
   };
+  return { uncut, taskCursor, saved, superseded, prCheck, handoff };
+}
+
+/**
+ * Read only work named in the lead handoff, in its original order (T16646).
+ * @param root - Project root.
+ * @param cursor - Continuation from the task omission or the preceding page.
+ * @returns Current task IDs and states, or null if the named list changed.
+ */
+export async function readLeadTaskPage(root: string, cursor: string) {
+  const match = /^(flight\.[A-Za-z0-9_-]{43})\.(0|[1-9]\d{0,8})$/.exec(cursor);
+  if (!match) return null;
+  const read = await readLeadWithWait(root, false, false, false);
+  const source = await leadResumeSource(root, read, false, read.board.incumbent);
+  if (!source || source.taskCursor !== match[1]) return null;
+  const { inFlight } = source.uncut;
+  const offset = Number(match[2]);
+  if (offset >= inFlight.length) return null;
+  const items = inFlight.slice(offset, offset + 40).map(({ id, state }) => ({ id, state }));
+  const next = offset + items.length;
+  return {
+    authority: 'evidence-only' as const,
+    total: inFlight.length,
+    offset,
+    items,
+    nextCursor: next < inFlight.length ? `${source.taskCursor}.${next}` : null,
+  };
+}
+
+/** Fit the current view while keeping the exact task list addressable. */
+async function leadResumeView(
+  projectRoot: string,
+  read: Awaited<ReturnType<typeof readLeadWithWait>>,
+  prs: boolean,
+  incumbent: ResumeLeadBoard['incumbent'],
+  readHeld: () => Promise<HeldWork>,
+  notice?: string,
+  recovery?: ResumeRecovery,
+) {
+  const source = await leadResumeSource(projectRoot, read, prs, incumbent, notice, recovery);
+  if (!source) return null;
+  const { uncut, saved, superseded, prCheck, handoff } = source;
+  const { live, pages } = read;
+  const { fitLeadView, compactNoteRead } = await import('./resume-lead-view.js');
+  const { declaredQueueHeads, leadPrMismatch, targetFix } = await import('./resume-lead.js');
   // Mark each saved PR against GitHub in spare bytes, never in place of a hold (T15916).
   const markPrs = (view: ResumeLeadView): ResumeLeadView => {
     const { pr } = view.checkpoint;
@@ -4753,7 +4793,10 @@ async function leadResumeView(
   // The count of unknown holders is never dropped. When it finds no room at the end, fit the
   // view again with it, before the optional text spends those bytes (T16165).
   const view = await finish();
-  return view.unknownHolders && view.budget.bytes + 48 > 8192 ? finish(true) : view;
+  return {
+    view: view.unknownHolders && view.budget.bytes + 48 > 8192 ? await finish(true) : view,
+    taskCursor: source.taskCursor,
+  };
 }
 
 /** Name what was retired in spare bytes: each hold, else its count. `omitted` counts them anyway. */
@@ -4804,6 +4847,7 @@ function countedFacts({
 /** The view, then with ever fewer rows that rank below a count. No hold, action or root note goes. */
 function leanerViews(
   view: Omit<ResumeLeadView, 'budget'>,
+  taskCursor: string,
   headsPage = 'cleo session board --lead --prs --no-mbx',
 ): Omit<ResumeLeadView, 'budget'>[] {
   const { cloud: _, ...local } = view;
@@ -4821,7 +4865,10 @@ function leanerViews(
     const count = before ? before.count && before.count + rows : rows;
     pages.push({
       ...page,
-      omitted: [...rest, { section, count, read: before?.read ?? read }],
+      omitted: [
+        ...rest,
+        { section, count, read: section === 'tasks' ? read : (before?.read ?? read) },
+      ],
     });
   };
   const last = () => pages.at(-1) ?? view;
@@ -4831,7 +4878,12 @@ function leanerViews(
   // A view that hides a head cannot be rechecked by its cursor.
   if (heads?.length) leave({ ...last(), prs, cursor: null }, 'prHeads', heads.length, headsPage);
   if (untitled.length)
-    leave({ ...last(), inFlight: [] }, 'tasks', untitled.length, `${view.more.board} --limit 500`);
+    leave(
+      { ...last(), inFlight: [] },
+      'tasks',
+      untitled.length,
+      `cleo session board --lead --cursor ${taskCursor}.0`,
+    );
   return pages;
 }
 
@@ -4874,6 +4926,7 @@ function finishLeadView(
 async function addLeadFacts(
   root: string,
   view: ResumeLeadView,
+  taskCursor: string,
   {
     live,
     cloud,
@@ -4910,13 +4963,16 @@ async function addLeadFacts(
       ...[3, 1]
         .filter((rows) => rows >= (shown?.holders.length ?? 0))
         .map((rows) => ({ ...settled, ...previewHeldWork({ unknownHolders }, rows) })),
-      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unknownHolders: counted })),
+      ...leanerViews(fitted, taskCursor, headsPage).map((page) => ({
+        ...page,
+        unknownHolders: counted,
+      })),
     );
   }
   const facts = countedFacts({ root, live, unmet, moved, decisions });
   for (const key of ['unmetVerdicts', 'movedHeads', 'decisions'] as const) {
     if (!facts[key]) continue;
-    const pages = leanerViews(fitted, headsPage);
+    const pages = leanerViews(fitted, taskCursor, headsPage);
     const last = pages.at(-1) ?? fitted;
     const { count, read } = facts[key];
     fitted = fitLeadAddition(
@@ -4949,7 +5005,10 @@ async function addLeadFacts(
     fitted = fitLeadAddition(
       fitted,
       spare,
-      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, movedHeads: someMoved(0) })),
+      ...leanerViews(fitted, taskCursor, headsPage).map((page) => ({
+        ...page,
+        movedHeads: someMoved(0),
+      })),
     );
   const fewerVerdicts: NonNullable<ResumeLeadView['unmetVerdicts']>[] = [];
   if (unmetVerdicts && unmet) {
@@ -4974,7 +5033,10 @@ async function addLeadFacts(
         ...fitted,
         unmetVerdicts: some(items.length - 1 - i),
       })),
-      ...leanerViews(fitted, headsPage).map((page) => ({ ...page, unmetVerdicts: some(0) })),
+      ...leanerViews(fitted, taskCursor, headsPage).map((page) => ({
+        ...page,
+        unmetVerdicts: some(0),
+      })),
     );
     if (projectLesson && fitted.unmetVerdicts) {
       const shown = fitted.unmetVerdicts.items.length;
@@ -5130,9 +5192,9 @@ async function readLeadContinuity(
     recovery,
   );
   if (!bare) return bare;
-  const view = expandLeadView(withRetiredHolds(bare, read.taskHolds?.since), read);
+  const view = expandLeadView(withRetiredHolds(bare.view, read.taskHolds?.since), read);
   const lead = liveLeadName(incumbent, !!notice);
-  return addLeadFacts(projectRoot, view, read, await readHeld(), lead);
+  return addLeadFacts(projectRoot, view, bare.taskCursor, read, await readHeld(), lead);
 }
 
 /** Add worker counts and child tasks, then finish the view. */
@@ -5308,9 +5370,11 @@ export async function readLeadCheckpointRecovery(projectRoot: string, previous =
   if (!isHandoffValue(value))
     return derived(reason, page ? readNote(continuation, page.beforeNote) : undefined);
   const { readHeldWork } = await import('./orphan-recovery.js');
-  const view = await leadResumeView(projectRoot, read, false, read.board.incumbent, () =>
-    readHeldWork(projectRoot),
-  );
+  const view = (
+    await leadResumeView(projectRoot, read, false, read.board.incumbent, () =>
+      readHeldWork(projectRoot),
+    )
+  )?.view;
   if (!view || !page || !note)
     return unavailable(
       reason + ` No current lead checkpoint could be read from ${continuation}.`,

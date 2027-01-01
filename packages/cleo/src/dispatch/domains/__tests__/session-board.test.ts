@@ -22,6 +22,7 @@ const read = vi.hoisted(() => vi.fn());
 const leadRead = vi.hoisted(() => vi.fn());
 const decisionPage = vi.hoisted(() => vi.fn());
 const headPage = vi.hoisted(() => vi.fn());
+const taskPage = vi.hoisted(() => vi.fn());
 const crashRead = vi.hoisted(() => vi.fn());
 const itemsRead = vi.hoisted(() => vi.fn());
 const leadResume = vi.hoisted(() => vi.fn());
@@ -43,6 +44,7 @@ vi.mock('@cleocode/core/sessions/resume-board.js', async (original) => ({
   readResumeLead: leadRead,
   readLeadDecisionPage: decisionPage,
   readLeadHeadPage: headPage,
+  readLeadTaskPage: taskPage,
   readLeadCheckpointRecovery: crashRead,
   computeLeadContinuity: leadResume,
   readResumeEpicPage: epicRead,
@@ -254,6 +256,29 @@ describe('session.board is a read-only project query (T15277)', () => {
       expect((await handler.query('board', params)).success).toBe(false);
       expect(unsaved).not.toHaveBeenCalled();
       expect(leadRead).not.toHaveBeenCalled();
+    } finally {
+      dispatch.mockRestore();
+    }
+  });
+
+  it('T16646 routes a named task cursor from the CLI and MCP without resuming', async () => {
+    const dispatch = vi.spyOn(cli, 'dispatchFromCli').mockResolvedValue(undefined);
+    const cursor = 'flight.' + 'a'.repeat(43) + '.4';
+    const page = {
+      authority: 'evidence-only',
+      items: [{ id: 'T7', state: 'ready' }],
+      nextCursor: null,
+    };
+    try {
+      await runCommand(sessionCommand, { rawArgs: ['board', '--lead', '--cursor', cursor] });
+      const params = dispatch.mock.calls[0]![3];
+      expect(params).toEqual({ lead: true, cursor });
+      taskPage.mockResolvedValueOnce(page).mockResolvedValueOnce(null);
+      expect((await handler.query('board', params)).data).toEqual(page);
+      expect(taskPage).toHaveBeenCalledExactlyOnceWith('/local-project', cursor);
+      expect((await handler.query('board', params)).success).toBe(false);
+      expect(leadRead).not.toHaveBeenCalled();
+      expect(leadResume).not.toHaveBeenCalled();
     } finally {
       dispatch.mockRestore();
     }

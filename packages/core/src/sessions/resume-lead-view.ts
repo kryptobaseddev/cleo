@@ -60,6 +60,8 @@ export interface LeadViewSource
   handoffRead: string;
   /** Re-read the same open revisions when only a prefix fits. */
   headsRead?: string;
+  /** Cursor prefix for the named work, before any rows are folded away. */
+  taskCursor: string;
   /** Most important first: the last ones are the first left out. */
   holds: LeadHoldSource[];
   directives: (LeadNoteSource & { taskId: string })[];
@@ -186,6 +188,8 @@ export function notesRead(taskId: string, numbers: readonly number[]): string {
   return noteOmission('earlierNotes', taskId, numbers).read;
 }
 
+const EARLIER_RULES = 'May hold standing rules.';
+
 /** Pin the newest page and name the oldest omitted note, even for sparse holds. */
 export function noteOmission(
   section: 'holds' | 'retiredHolds' | 'earlierNotes',
@@ -197,7 +201,7 @@ export function noteOmission(
   const span = last - first + 1;
   const size = Math.min(20, span);
   const warning = [
-    section === 'earlierNotes' && 'May hold standing rules.',
+    section === 'earlierNotes' && EARLIER_RULES,
     span > size && `Follow nextBeforeNote through note ${first}.`,
   ]
     .filter(Boolean)
@@ -331,10 +335,19 @@ function build(
   }
   if (!kept.directives) omit('directives', source.directives.length, source.more.lead);
   const hidden = source.inFlight.slice(rows).map((task) => task.id);
+  // Shorten only the repeated caution, never a hold or a note-page instruction.
+  if (hidden.length > SHOW_IDS && kept.compactOmissions) {
+    for (const [i, item] of omitted.entries()) {
+      if (item.section === 'earlierNotes' && item.warning === EARLIER_RULES)
+        omitted[i] = { ...item, warning: 'Check rules.' };
+    }
+  }
   omit(
     'tasks',
     hidden.length,
-    hidden.length > SHOW_IDS ? `${source.more.board} --limit 500` : `cleo show ${hidden.join(' ')}`,
+    hidden.length > SHOW_IDS
+      ? `cleo session board --lead --cursor ${source.taskCursor}.${rows}`
+      : `cleo show ${hidden.join(' ')}`,
   );
   // At the STOP boundary the board can supply the revisions or their bound cursor.
   omit(
@@ -640,6 +653,8 @@ function fitSource(source: LeadViewSource): ResumeLeadView {
     step: BARE,
     brief: 'text',
     compactReads,
+    // Pay for the task cursor with optional field selectors before fitting whole holds.
+    compactOmissions: source.inFlight.length > SHOW_IDS,
     holds: [],
     blockers: [],
     reason: source.statusReason && cut(source.statusReason, 1200),
