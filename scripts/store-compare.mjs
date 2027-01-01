@@ -18,7 +18,8 @@
  *     open takes no locks and creates no `-wal`/`-shm`/`-journal` sidecar.
  *   - Before opening and after closing, each input file is hashed (sha256) and
  *     its `-wal`/`-shm`/`-journal` sidecars are recorded (existence, size,
- *     mtime, sha256). Any change, or a sidecar that appeared, exits 3.
+ *     mtime, sha256). Any change, or a sidecar that appeared, exits 3. The
+ *     closing snapshot is taken after the detail artifact has been written.
  *   - The only file this tool ever creates is the `--detail` artifact, with
  *     mode 0600 and an exclusive create (it refuses to overwrite).
  *
@@ -48,7 +49,13 @@
  *     name}`). The database itself is only asked for its `_sync_replica` ids,
  *     which identify replicas, not the project: two healthy copies of one
  *     project on two devices legitimately have different replica ids.
- *   - Directories are inventoried once; they are not re-hashed after the run.
+ *   - Directories are hashed once. After the run (and after the detail file is
+ *     written) they are re-listed by path, kind, size and mtime, not re-hashed:
+ *     a same-size edit that also restores the mtime would go unnoticed.
+ *   - `--detail` must resolve (symlinked ancestors followed) outside both
+ *     store copies: not an input file or sidecar path, not inside the directory
+ *     holding either database, not inside an input directory. It is refused
+ *     otherwise, before anything is opened.
  *   - TEXT is hashed as the UTF-8 of the decoded string, so two TEXT values
  *     that differ only in invalid UTF-8 byte sequences may hash equal.
  *
@@ -76,10 +83,11 @@ import {
   readFileSync,
   readlinkSync,
   readSync,
+  realpathSync,
   statSync,
   writeSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -151,6 +159,106 @@ function snapshotInput(dbPath) {
   const sidecars = {};
   for (const suffix of SIDECAR_SUFFIXES) sidecars[suffix] = fileState(dbPath + suffix);
   return { db: fileState(dbPath), sidecars };
+}
+
+/** Path, kind, size and mtime of everything under a directory (no hashing). */
+function listDirState(root) {
+  if (!root) return null;
+  if (!existsSync(root) || !statSync(root).isDirectory()) {
+    throw new UsageError(`not a directory: ${root}`);
+  }
+  const entries = [];
+  const walk = (dir, rel) => {
+    for (const name of readdirSync(dir).sort(cmp)) {
+      const relPath = rel ? `${rel}/${name}` : name;
+      const st = lstatSync(join(dir, name));
+      const kind = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : 'file';
+      entries.push([relPath, kind, kind === 'dir' ? 0 : st.size, st.mtimeMs]);
+      if (kind === 'dir') walk(join(dir, name), relPath);
+    }
+  };
+  walk(root, '');
+  return entries;
+}
+
+const DIR_OPTIONS = ['blobs-a', 'blobs-b', 'attachments-a', 'attachments-b'];
+const PROJECT_JSON_OPTIONS = ['project-json-a', 'project-json-b'];
+
+/** State of every input: both databases with sidecars, project json files, directory listings. */
+function snapshotAll(opts) {
+  const snap = { a: snapshotInput(opts.a), b: snapshotInput(opts.b), other: {} };
+  for (const name of PROJECT_JSON_OPTIONS) {
+    snap.other[name] = opts[name] ? fileState(opts[name]) : null;
+  }
+  for (const name of DIR_OPTIONS) snap.other[name] = listDirState(opts[name]);
+  return snap;
+}
+
+/** Canonical absolute path; a missing tail is appended to its nearest resolved ancestor. */
+function canonicalPath(path) {
+  const abs = resolve(path);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    const parent = dirname(abs);
+    return parent === abs ? abs : join(canonicalPath(parent), basename(abs));
+  }
+}
+
+/** True when `child` is `parent` or lies beneath it (both canonical). */
+const isInside = (child, parent) =>
+  child === parent || child.startsWith(parent.endsWith(sep) ? parent : parent + sep);
+
+/**
+ * Refuse a `--detail` path that is, or lies inside, any input: the artifact
+ * must live outside both store copies. Runs before anything is opened.
+ */
+function assertDetailIsolated(opts) {
+  const detail = resolve(opts.detail);
+  const existing = lstatSync(detail, { throwIfNoEntry: false });
+  if (existing?.isSymbolicLink()) {
+    throw new UsageError(`refusing a detail path that is a symlink: ${opts.detail}`);
+  }
+  if (existing) throw new UsageError(`refusing to overwrite existing detail file: ${opts.detail}`);
+  let parent;
+  try {
+    parent = realpathSync.native(dirname(detail));
+  } catch (err) {
+    throw new UsageError(`detail directory does not exist: ${dirname(detail)} (${err.message})`);
+  }
+  const target = join(parent, basename(detail));
+
+  const files = [];
+  const dirs = [];
+  for (const side of ['a', 'b']) {
+    // Both the file SQLite really opens and the path as given (they differ
+    // when the database path is itself a symlink); sidecars sit beside each.
+    const real = canonicalPath(opts[side]);
+    const given = join(canonicalPath(dirname(resolve(opts[side]))), basename(opts[side]));
+    for (const dbPath of new Set([real, given])) {
+      files.push([dbPath, `input ${side.toUpperCase()} database`]);
+      for (const suffix of SIDECAR_SUFFIXES) {
+        files.push([dbPath + suffix, `input ${side.toUpperCase()} ${suffix} sidecar path`]);
+      }
+      dirs.push([dirname(dbPath), `the directory holding input ${side.toUpperCase()}`]);
+    }
+  }
+  for (const name of PROJECT_JSON_OPTIONS) {
+    if (opts[name]) files.push([canonicalPath(opts[name]), `--${name}`]);
+  }
+  for (const name of DIR_OPTIONS) {
+    if (opts[name]) dirs.push([canonicalPath(opts[name]), `the --${name} directory`]);
+  }
+  const refuse = (what) => {
+    throw new UsageError(
+      `refusing --detail ${opts.detail}: it resolves to ${target}, which ${what}; write the detail artifact outside both store copies`,
+    );
+  };
+  for (const [path, label] of files) if (target === path) refuse(`is ${label}`);
+  for (const [path, label] of dirs) if (isInside(target, path)) refuse(`is inside ${label}`);
+  for (const [path, label] of [...files, ...dirs]) {
+    if (isInside(path, target)) refuse(`contains ${label}`);
+  }
 }
 
 /** The mtime-free view of a snapshot that goes into the comparison body. */
@@ -669,15 +777,13 @@ function parseCli(argv) {
     }
     maxKeys = Number(opts['max-keys']);
   }
-  if (opts.detail && existsSync(opts.detail)) {
-    throw new UsageError(`refusing to overwrite existing detail file: ${opts.detail}`);
-  }
+  if (opts.detail) assertDetailIsolated(opts);
   return { ...opts, maxKeys };
 }
 
 /** Run the comparison. Returns the summary, the detail body and the exit code. */
 export function compareStores(opts) {
-  const before = { a: snapshotInput(opts.a), b: snapshotInput(opts.b) };
+  const before = snapshotAll(opts);
   const warnings = [];
   for (const side of ['a', 'b']) {
     const label = side.toUpperCase();
@@ -755,16 +861,6 @@ export function compareStores(opts) {
     if (result) directoryDetail[kind] = result.detail;
   }
 
-  // Programmatic test seam only (not reachable from the CLI): lets a test
-  // disturb an input between the comparison and the closing snapshot.
-  if (typeof opts.beforeFinalSnapshot === 'function') opts.beforeFinalSnapshot();
-  const after = { a: snapshotInput(opts.a), b: snapshotInput(opts.b) };
-  const unchanged = {
-    a: JSON.stringify(before.a) === JSON.stringify(after.a),
-    b: JSON.stringify(before.b) === JSON.stringify(after.b),
-  };
-  const inputsUnchanged = unchanged.a && unchanged.b;
-
   const entries = Object.values(tables);
   const both = entries.filter((t) => t.presence === 'both');
   const sameSet = (x, y) => JSON.stringify(x) === JSON.stringify(y);
@@ -783,59 +879,7 @@ export function compareStores(opts) {
     directories: Object.values(directories).some((d) => d && (d.onlyA || d.onlyB || d.changed) > 0),
   };
   const identical = !Object.values(differences).some(Boolean);
-  const exitCode = !inputsUnchanged
-    ? EXIT_INPUT_CHANGED
-    : identical
-      ? EXIT_IDENTICAL
-      : EXIT_DIFFERENT;
 
-  const comparison = {
-    result: identical ? 'identical' : 'different',
-    inputsUnchanged,
-    differences,
-    warnings,
-    inputs: {
-      a: {
-        before: publicSnapshot(before.a),
-        after: publicSnapshot(after.a),
-        unchanged: unchanged.a,
-      },
-      b: {
-        before: publicSnapshot(before.b),
-        after: publicSnapshot(after.b),
-        unchanged: unchanged.b,
-      },
-    },
-    identity: {
-      projectJsonA: projectJson.a,
-      projectJsonB: projectJson.b,
-      projectMatch,
-      replicaIdsA: replicas.a,
-      replicaIdsB: replicas.b,
-      sharedReplicaIds:
-        replicas.a && replicas.b ? replicas.a.filter((id) => replicas.b.includes(id)).length : null,
-    },
-    schema: {
-      a: schema.a,
-      b: schema.b,
-      tableSetsMatch: !differences.tableSet,
-      columnSetsMatch: !differences.columnSet,
-      schemaSqlMatch: !differences.schemaSql,
-      excludedA: schema.excludedA,
-      excludedB: schema.excludedB,
-    },
-    totals: {
-      tablesBoth: both.length,
-      tablesOnlyA: entries.filter((t) => t.presence === 'a-only').length,
-      tablesOnlyB: entries.filter((t) => t.presence === 'b-only').length,
-      tablesWithRowDifferences: both.filter((t) => t.onlyA || t.onlyB || t.changed).length,
-      rowsOnlyA: both.reduce((sum, t) => sum + t.onlyA, 0),
-      rowsOnlyB: both.reduce((sum, t) => sum + t.onlyB, 0),
-      rowsChanged: both.reduce((sum, t) => sum + (t.changed ?? 0), 0),
-    },
-    tables,
-    directories,
-  };
   const runMetadata = {
     startedAt: opts.startedAt,
     finishedAt: new Date().toISOString(),
@@ -853,6 +897,102 @@ export function compareStores(opts) {
     },
     mtimeMs: { a: before.a.db.mtimeMs, b: before.b.db.mtimeMs },
   };
+
+  /** Build the report body against one closing snapshot of every input. */
+  const assemble = (after) => {
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    const unchanged = { a: same(before.a, after.a), b: same(before.b, after.b) };
+    // null = that input was not given; otherwise whether it is unchanged.
+    const unchangedOther = (name) =>
+      before.other[name] === null ? null : same(before.other[name], after.other[name]);
+    const inputsUnchanged = unchanged.a && unchanged.b && same(before.other, after.other);
+    const exitCode = !inputsUnchanged
+      ? EXIT_INPUT_CHANGED
+      : identical
+        ? EXIT_IDENTICAL
+        : EXIT_DIFFERENT;
+    const comparison = {
+      result: identical ? 'identical' : 'different',
+      inputsUnchanged,
+      differences,
+      warnings,
+      inputs: {
+        a: {
+          before: publicSnapshot(before.a),
+          after: publicSnapshot(after.a),
+          unchanged: unchanged.a,
+        },
+        b: {
+          before: publicSnapshot(before.b),
+          after: publicSnapshot(after.b),
+          unchanged: unchanged.b,
+        },
+        projectJson: {
+          a: unchangedOther('project-json-a'),
+          b: unchangedOther('project-json-b'),
+        },
+        directories: {
+          blobsA: unchangedOther('blobs-a'),
+          blobsB: unchangedOther('blobs-b'),
+          attachmentsA: unchangedOther('attachments-a'),
+          attachmentsB: unchangedOther('attachments-b'),
+        },
+      },
+      identity: {
+        projectJsonA: projectJson.a,
+        projectJsonB: projectJson.b,
+        projectMatch,
+        replicaIdsA: replicas.a,
+        replicaIdsB: replicas.b,
+        sharedReplicaIds:
+          replicas.a && replicas.b
+            ? replicas.a.filter((id) => replicas.b.includes(id)).length
+            : null,
+      },
+      schema: {
+        a: schema.a,
+        b: schema.b,
+        tableSetsMatch: !differences.tableSet,
+        columnSetsMatch: !differences.columnSet,
+        schemaSqlMatch: !differences.schemaSql,
+        excludedA: schema.excludedA,
+        excludedB: schema.excludedB,
+      },
+      totals: {
+        tablesBoth: both.length,
+        tablesOnlyA: entries.filter((t) => t.presence === 'a-only').length,
+        tablesOnlyB: entries.filter((t) => t.presence === 'b-only').length,
+        tablesWithRowDifferences: both.filter((t) => t.onlyA || t.onlyB || t.changed).length,
+        rowsOnlyA: both.reduce((sum, t) => sum + t.onlyA, 0),
+        rowsOnlyB: both.reduce((sum, t) => sum + t.onlyB, 0),
+        rowsChanged: both.reduce((sum, t) => sum + (t.changed ?? 0), 0),
+      },
+      tables,
+      directories,
+    };
+    return { comparison, exitCode };
+  };
+
+  // The detail artifact is written BEFORE the closing snapshot, so a write this
+  // tool itself caused to an input is caught below. Its body therefore carries
+  // the pre-write verification; the stdout summary carries the final one.
+  if (opts.detail) {
+    const pre = assemble(snapshotAll(opts));
+    const detail = {
+      tool: 'store-compare',
+      formatVersion: FORMAT_VERSION,
+      inputVerification: 'pre-write (the stdout summary carries the final, post-write check)',
+      comparison: pre.comparison,
+      tableDetail,
+      directoryDetail,
+      ...(opts['no-run-metadata'] ? {} : { runMetadata }),
+    };
+    writeDetail(opts.detail, `${JSON.stringify(detail, null, 2)}\n`);
+  }
+  // Programmatic test seam only (not reachable from the CLI): lets a test
+  // disturb an input between the comparison and the closing snapshot.
+  if (typeof opts.beforeFinalSnapshot === 'function') opts.beforeFinalSnapshot();
+  const { comparison, exitCode } = assemble(snapshotAll(opts));
   return { comparison, tableDetail, directoryDetail, runMetadata, exitCode };
 }
 
@@ -995,16 +1135,6 @@ export function main(argv) {
     result = compareStores({ ...opts, startedAt });
     const meta = opts['no-run-metadata'] ? {} : { runMetadata: result.runMetadata };
     const head = { tool: 'store-compare', formatVersion: FORMAT_VERSION };
-    if (opts.detail) {
-      const detail = {
-        ...head,
-        comparison: result.comparison,
-        tableDetail: result.tableDetail,
-        directoryDetail: result.directoryDetail,
-        ...meta,
-      };
-      writeDetail(opts.detail, `${JSON.stringify(detail, null, 2)}\n`);
-    }
     process.stdout.write(
       opts.json
         ? `${JSON.stringify({ ...head, comparison: result.comparison, ...meta }, null, 2)}\n`

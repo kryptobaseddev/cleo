@@ -17,12 +17,15 @@ import { createHash } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -84,6 +87,29 @@ function caseDir() {
   return dir;
 }
 
+/** A fresh directory for output, outside every store copy. */
+function outDir() {
+  const dir = join(ROOT, `out-${++counter}`);
+  mkdirSync(dir);
+  return dir;
+}
+
+/** Relative path → sha256 (or link target) of everything under a directory. */
+function treeState(root) {
+  const state = {};
+  const walk = (dir, rel) => {
+    for (const name of readdirSync(dir).sort()) {
+      const relPath = rel ? `${rel}/${name}` : name;
+      const st = lstatSync(join(dir, name));
+      if (st.isSymbolicLink()) state[relPath] = `link:${readlinkSync(join(dir, name))}`;
+      else if (st.isDirectory()) walk(join(dir, name), relPath);
+      else state[relPath] = sha(join(dir, name));
+    }
+  };
+  walk(root, '');
+  return state;
+}
+
 /** Build a synthetic store: the shared schema + seed, then `extraSql`. */
 function buildStore(dir, name, extraSql = '') {
   const path = join(dir, name);
@@ -117,15 +143,16 @@ const keyOf = (...parts) => parts.map((p) => (p === null ? ['null', null] : ['te
 
 describe('store-compare', () => {
   it('reports identical stores as identical, byte-for-byte reproducibly', () => {
+    const out = outDir();
     const { dir, a, b } = pair();
-    const first = runJson(a, b, ['--detail', join(dir, 'd1.json')]);
-    const second = runJson(a, b, ['--detail', join(dir, 'd2.json')]);
+    const first = runJson(a, b, ['--detail', join(out, 'd1.json')]);
+    const second = runJson(a, b, ['--detail', join(out, 'd2.json')]);
     assert.equal(first.status, 0, first.stderr);
     assert.equal(first.summary.comparison.result, 'identical');
     assert.equal(first.stdout, second.stdout);
     assert.equal(
-      readFileSync(join(dir, 'd1.json'), 'utf8'),
-      readFileSync(join(dir, 'd2.json'), 'utf8'),
+      readFileSync(join(out, 'd1.json'), 'utf8'),
+      readFileSync(join(out, 'd2.json'), 'utf8'),
     );
     assert.equal(first.summary.runMetadata, undefined);
     assert.deepEqual(first.summary.comparison.totals, {
@@ -149,12 +176,13 @@ describe('store-compare', () => {
   });
 
   it('reports a task edited on one side as changed, with column names and no values', () => {
+    const out = outDir();
     const { dir, a, b } = pair(
       '',
       `UPDATE tasks_tasks SET title = 'second edited', notes = 'n2 ${CANARY}-B',
          updated_at = '2026-03-03' WHERE id = 'T-KEY-77'`,
     );
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, ['--detail', detailPath]);
     assert.equal(res.status, 1, res.stderr);
     const t = res.summary.comparison.tables.tasks_tasks;
@@ -195,12 +223,13 @@ describe('store-compare', () => {
   });
 
   it('reports source-only older rows and target-only rows', () => {
+    const out = outDir();
     const { dir, a, b } = pair(
       `INSERT INTO tasks_tasks VALUES ('T-OLD-1', 'old', 'done', 'x', '2020-01-01', '2020-01-02'),
          ('T-OLD-2', 'older', 'done', 'x', '2019-01-01', '2019-01-02')`,
       `INSERT INTO tasks_tasks VALUES ('T-NEW-9', 'new', 'pending', 'y', '2026-09-01', '2026-09-02')`,
     );
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, ['--detail', detailPath]);
     assert.equal(res.status, 1);
     const t = res.summary.comparison.tables.tasks_tasks;
@@ -216,7 +245,7 @@ describe('store-compare', () => {
     );
     assert.equal(d.truncated, false);
 
-    const capped = join(dir, 'capped.json');
+    const capped = join(out, 'capped.json');
     assert.equal(runJson(a, b, ['--detail', capped, '--max-keys', '1']).status, 1);
     const c = JSON.parse(readFileSync(capped, 'utf8'));
     assert.equal(c.tableDetail.tasks_tasks.onlyA.length, 1);
@@ -225,6 +254,7 @@ describe('store-compare', () => {
   });
 
   it('reports docs, decision, evidence and link table differences', () => {
+    const out = outDir();
     const { dir, a, b } = pair(
       `INSERT INTO docs_documents VALUES ('adr-a', 'adr', 'bbb');
        INSERT INTO docs_links VALUES ('adr-a', 'T1');
@@ -235,7 +265,7 @@ describe('store-compare', () => {
        INSERT INTO tasks_evidence_bindings VALUES ('T1', 'testsPassed', 'tool:test');
        INSERT INTO docs_links VALUES ('spec-one', 'T-KEY-77')`,
     );
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, ['--detail', detailPath]);
     assert.equal(res.status, 1);
     const counts = (name) => {
@@ -293,11 +323,12 @@ describe('store-compare', () => {
   });
 
   it('keys composite primary keys and treats NULL key parts deterministically', () => {
+    const out = outDir();
     const { dir, a, b } = pair(
       `INSERT INTO tasks_task_dependencies VALUES ('T1', 'T3')`,
       `INSERT INTO tasks_task_dependencies VALUES (NULL, 'X')`,
     );
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, ['--detail', detailPath]);
     assert.equal(res.status, 1);
     const t = res.summary.comparison.tables.tasks_task_dependencies;
@@ -311,12 +342,13 @@ describe('store-compare', () => {
   });
 
   it('distinguishes 1 from "1" and compares keyless tables by row hash', () => {
+    const out = outDir();
     const { dir, a, b } = pair(
       `INSERT INTO tasks_audit_log VALUES (1, 'same'), ('dup', 'd'), ('dup', 'd')`,
       `UPDATE typed SET v = '1' WHERE id = 1;
        INSERT INTO tasks_audit_log VALUES ('1', 'same'), ('dup', 'd')`,
     );
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, ['--detail', detailPath]);
     assert.equal(res.status, 1);
     const typed = res.summary.comparison.tables.typed;
@@ -370,6 +402,7 @@ describe('store-compare', () => {
   });
 
   it('inventories blob and attachment directories by path, size and hash', () => {
+    const out = outDir();
     const { dir, a, b } = pair();
     for (const side of ['a', 'b']) {
       mkdirSync(join(dir, `blobs-${side}`, 'sha256', 'ab'), { recursive: true });
@@ -380,7 +413,7 @@ describe('store-compare', () => {
     }
     writeFileSync(join(dir, 'blobs-a', 'only-a.md'), 'a');
     writeFileSync(join(dir, 'blobs-b', 'sha256', 'ab', 'only-b.md'), 'b');
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     const res = runJson(a, b, [
       '--blobs-a',
       join(dir, 'blobs-a'),
@@ -523,8 +556,9 @@ describe('store-compare', () => {
   });
 
   it('writes the detail artifact with mode 0600 and refuses to overwrite', () => {
+    const out = outDir();
     const { dir, a, b } = pair();
-    const detailPath = join(dir, 'detail.json');
+    const detailPath = join(out, 'detail.json');
     assert.equal(runJson(a, b, ['--detail', detailPath]).status, 0);
     assert.equal(statSync(detailPath).mode & 0o777, 0o600);
     const original = readFileSync(detailPath, 'utf8');
@@ -618,4 +652,146 @@ describe('store-compare', () => {
       modified.comparison.inputs.a.after.db.sha256,
     );
   });
+
+  it('refuses a --detail path that is, or resolves inside, an input', () => {
+    const { dir, a, b } = pair();
+    const blobsA = join(dir, 'blobs-a');
+    const blobsB = join(dir, 'blobs-b');
+    mkdirSync(join(blobsA, 'sha256'), { recursive: true });
+    mkdirSync(blobsB);
+    mkdirSync(join(dir, 'sub'));
+    writeFileSync(join(blobsA, 'sha256', 'one.md'), 'one');
+    writeFileSync(join(blobsB, 'two.md'), 'two');
+    const pj = join(dir, 'project.json');
+    writeFileSync(pj, JSON.stringify({ schemaVersion: 1, id: 'p', name: 'p' }));
+    const out = outDir();
+    // A symlinked ancestor outside the copies that resolves inside an input directory.
+    symlinkSync(join(blobsA, 'sha256'), join(out, 'via-link'));
+    // A (dangling) symlink as the detail path itself.
+    symlinkSync(join(out, 'link-target.json'), join(out, 'link.json'));
+    const inputs = ['--blobs-a', blobsA, '--blobs-b', blobsB, '--project-json-a', pj];
+
+    const refusals = [
+      [`${a}-wal`, /input A -wal sidecar path/],
+      [`${b}-shm`, /input B -shm sidecar path/],
+      [`${a}-journal`, /input A -journal sidecar path/],
+      [join(blobsA, 'detail.json'), /inside/],
+      [join(blobsA, 'sha256', 'detail.json'), /inside/],
+      [join(dir, 'sub', 'detail.json'), /inside the directory holding input/],
+      [join(out, 'via-link', 'detail.json'), /inside the --blobs-a directory|inside the directory/],
+      [join(out, 'link.json'), /is a symlink/],
+      [pj, /refusing to overwrite/],
+      [a, /refusing to overwrite/],
+      [join(out, 'missing-dir', 'detail.json'), /detail directory does not exist/],
+    ];
+    const before = { dir: treeState(dir), out: treeState(out) };
+    for (const [detail, message] of refusals) {
+      const res = runJson(a, b, [...inputs, '--detail', detail]);
+      assert.equal(res.status, 2, `${detail}: ${res.stderr}`);
+      assert.equal(res.stdout, '', detail);
+      assert.match(res.stderr, message, detail);
+      assert.deepEqual({ dir: treeState(dir), out: treeState(out) }, before, detail);
+    }
+    assert.equal(existsSync(join(out, 'link-target.json')), false);
+
+    // Sidecar paths are refused by name even when the database's directory is
+    // reached another way: here through a symlink to the database itself.
+    const linkedDb = join(out, 'linked.db');
+    symlinkSync(a, linkedDb);
+    const viaDbLink = run(['--a', linkedDb, '--b', b, '--detail', `${linkedDb}-wal`]);
+    assert.equal(viaDbLink.status, 2);
+    assert.match(viaDbLink.stderr, /input A -wal sidecar path/);
+    assert.equal(existsSync(`${linkedDb}-wal`), false);
+    rmSync(linkedDb);
+
+    // An input directory that lives apart from the databases is protected on
+    // its own, directly and through a symlinked ancestor.
+    const apart = join(outDir(), 'attachments');
+    mkdirSync(join(apart, 'deep'), { recursive: true });
+    symlinkSync(join(apart, 'deep'), join(out, 'via-apart'));
+    const apartBefore = treeState(apart);
+    for (const detail of [join(apart, 'deep', 'd.json'), join(out, 'via-apart', 'd.json')]) {
+      const res = run([
+        ...['--a', a, '--b', b, '--attachments-a', apart, '--attachments-b', blobsB],
+        ...['--detail', detail],
+      ]);
+      assert.equal(res.status, 2, detail);
+      assert.match(res.stderr, /inside the --attachments-a directory/, detail);
+      assert.deepEqual(treeState(apart), apartBefore, detail);
+    }
+
+    // Positive case: a separate directory outside both copies.
+    const good = join(outDir(), 'detail.json');
+    const ok = runJson(a, b, [...inputs, '--detail', good]);
+    assert.equal(ok.status, 1, ok.stderr);
+    assert.equal(statSync(good).mode & 0o777, 0o600);
+    assert.equal(ok.summary.comparison.inputsUnchanged, true);
+    assert.deepEqual(ok.summary.comparison.inputs.directories, {
+      blobsA: true,
+      blobsB: true,
+      attachmentsA: null,
+      attachmentsB: null,
+    });
+    assert.deepEqual(ok.summary.comparison.inputs.projectJson, { a: true, b: null });
+    assert.deepEqual(treeState(dir), before.dir);
+    assert.match(JSON.parse(readFileSync(good, 'utf8')).inputVerification, /^pre-write/);
+  });
+
+  it('takes the closing snapshot after the detail write and re-lists directories', () => {
+    const { dir, a, b } = pair();
+    for (const side of ['a', 'b']) {
+      mkdirSync(join(dir, `blobs-${side}`));
+      writeFileSync(join(dir, `blobs-${side}`, 'same.md'), 'same');
+    }
+    const base = {
+      a,
+      b,
+      'blobs-a': join(dir, 'blobs-a'),
+      'blobs-b': join(dir, 'blobs-b'),
+      maxKeys: DEFAULT_MAX_KEYS,
+      startedAt: 'test',
+    };
+    assert.equal(compareStores(base).exitCode, 0);
+
+    // The seam fires after the detail write: the file must already exist, and
+    // a sidecar created at that point must still be caught.
+    const detail = join(outDir(), 'detail.json');
+    let detailExistedAtSeam = false;
+    const late = compareStores({
+      ...base,
+      detail,
+      beforeFinalSnapshot: () => {
+        detailExistedAtSeam = existsSync(detail);
+        writeFileSync(`${a}-wal`, '');
+      },
+    });
+    assert.equal(detailExistedAtSeam, true);
+    assert.equal(late.exitCode, 3);
+    assert.equal(late.comparison.inputs.a.after.sidecars['-wal'].exists, true);
+    // The artifact itself was written before that and records the pre-write check.
+    assert.equal(JSON.parse(readFileSync(detail, 'utf8')).comparison.inputsUnchanged, true);
+    rmSync(`${a}-wal`);
+
+    const added = compareStores({
+      ...base,
+      beforeFinalSnapshot: () => writeFileSync(join(dir, 'blobs-b', 'new.md'), 'new'),
+    });
+    assert.equal(added.exitCode, 3);
+    assert.equal(added.comparison.inputsUnchanged, false);
+    assert.deepEqual(
+      [added.comparison.inputs.a.unchanged, added.comparison.inputs.b.unchanged],
+      [true, true],
+    );
+    assert.equal(added.comparison.inputs.directories.blobsB, false);
+    assert.equal(added.comparison.inputs.directories.blobsA, true);
+    rmSync(join(dir, 'blobs-b', 'new.md'));
+
+    const edited = compareStores({
+      ...base,
+      beforeFinalSnapshot: () => writeFileSync(join(dir, 'blobs-a', 'same.md'), 'longer text'),
+    });
+    assert.equal(edited.exitCode, 3);
+    assert.equal(edited.comparison.inputs.directories.blobsA, false);
+  });
+
 });
