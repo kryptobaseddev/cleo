@@ -52,12 +52,10 @@ import {
   orcaWorkerReportSchema,
   orcaWorkerSettlementSchema,
 } from '@cleocode/contracts/orca-execution.js';
-import { readProcessStartTime } from '@cleocode/worktree';
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
-import { readProcessStartTimeForBroker } from '../identity/peer-credentials.js';
 import { getLogger } from '../logger.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { probePidLiveness } from '../store/pid-alive.js';
@@ -2081,8 +2079,12 @@ function isProcessAlive(pid: number): boolean {
  * fixed there; Linux computes it from the clock, so only `/proc` counts.
  */
 async function readWorkerStartTime(pid: number): Promise<string | null> {
+  // Loaded here: a plain cleo orchestrate status looks at no start time.
+  const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
   const exact = await readProcessStartTimeForBroker(pid);
-  return exact ?? (process.platform === 'darwin' ? readProcessStartTime(pid) : null);
+  if (exact !== null || process.platform !== 'darwin') return exact;
+  const { readProcessStartTime } = await import('@cleocode/worktree');
+  return readProcessStartTime(pid);
 }
 
 /** Whether a start time came from the exact reader; one from `ps` cannot be compared with it. */
