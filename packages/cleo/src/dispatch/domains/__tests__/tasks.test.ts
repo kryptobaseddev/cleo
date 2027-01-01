@@ -85,6 +85,10 @@ vi.mock('@cleocode/core/tasks/complete', async (importOriginal) => ({
   taskComplete: vi.fn(),
   completeTaskStrict: vi.fn(),
 }));
+// The claim fence reads a real store; claim-fence.test.ts covers it (T16850).
+vi.mock('@cleocode/core/tasks/claim-fence', () => ({
+  refuseForeignClaim: vi.fn().mockResolvedValue(null),
+}));
 vi.mock('@cleocode/core/tasks/delete', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/tasks/delete')>()),
   taskDelete: vi.fn(),

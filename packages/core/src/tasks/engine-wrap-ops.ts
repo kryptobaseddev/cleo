@@ -22,6 +22,7 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import {
+  claimAllows,
   claimClockNow,
   isLiveClaim,
   resolveClaimMode,
@@ -488,7 +489,7 @@ export async function taskImport(
  *
  * @param projectRoot - Project root.
  * @param params - Task, optional agent id, and `renew` / `takeOver` / `forceClaim`.
- * @returns The lease held, or `E_TASK_CLAIMED` naming the holder.
+ * @returns The lease held, `E_TASK_CLAIMED` naming the holder, or what an unready task waits for.
  * @task T1568
  * @task T12502
  * @epic T1566
@@ -512,6 +513,15 @@ export async function taskClaim(
     }
     const acc = await getTaskAccessor(projectRoot);
     const mode = resolveClaimMode(params);
+    if (mode !== 'renew') {
+      // T16852: as for a start. A live holder keeps its own claim while its task waits.
+      const held = (await acc.loadSingleTask(taskId))?.claim;
+      const own =
+        held &&
+        isLiveClaim(held, claimClockNow()) &&
+        claimAllows(held, 'renew', claimant.sessionId, claimClockNow(), [], claimant.agentId);
+      if (!own) await (await import('../task-work/index.js')).assertTaskStartable(acc, taskId);
+    }
     const claim = await acc.claimTask(taskId, {
       ...claimant,
       mode,

@@ -67,6 +67,9 @@ const coreSagaRollup = lazyOperation(async () => (await import('@cleocode/core/s
 const taskCurrentGet = lazyOperation(
   async () => (await import('@cleocode/core/session/task-current')).taskCurrentGet,
 );
+const refuseForeignClaim = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/claim-fence')).refuseForeignClaim,
+);
 const taskStart = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).taskStart,
 );
@@ -1390,6 +1393,9 @@ export class TasksHandler implements DomainHandler {
     }
 
     try {
+      // T16850: a session that lost its claim cannot finish the task or change its status.
+      const refused = await refuseForeignClaim(getProjectRoot(), operation, params ?? {});
+      if (refused) return wrapResult(refused, 'mutate', 'tasks', operation, startTime);
       // operation is validated above — cast to the typed key is safe.
       // This is the single documented trust boundary: the registry guarantees
       // `operation` is a valid tasks mutate op name at this point.
