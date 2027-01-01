@@ -2662,6 +2662,7 @@ export async function orchestrateSpawn(
       try {
         await accessor.appendLog({
           action: 'orchestrate.spawn.no-worktree',
+          domain: 'session',
           taskId,
           actor: 'orchestrate-engine',
           details: { reason: '--no-worktree flag set by caller', taskId },

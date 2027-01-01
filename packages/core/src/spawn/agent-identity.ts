@@ -300,6 +300,7 @@ async function recordSpawnGrant(
     const acc = await getTaskAccessor(projectRoot);
     await acc.appendLog({
       action: SPAWN_CLAIM_GRANT_ACTION,
+      domain: 'session',
       taskId,
       actor: identity.agentId,
       sessionId: identity.sessionId,
@@ -400,6 +401,7 @@ async function assessReusedSession(
     await releaseOwnClaim(acc, taskId, identity.sessionId);
     await acc.appendLog({
       action: 'spawn_session_reclaim',
+      domain: 'session',
       taskId,
       actor: identity.agentId,
       sessionId: identity.sessionId,
