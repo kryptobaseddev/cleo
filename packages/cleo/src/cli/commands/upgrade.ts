@@ -5,8 +5,10 @@
  *   - `cleo update <taskId>` (see update.ts) — edit a task's fields
  *   - `cleo self-update` (see self-update.ts) — upgrade the CLI binary via npm
  *
- * This command repairs the CURRENT project's `.cleo/` state in place.
- * It does NOT fetch a new CLI version — only `cleo self-update` does that.
+ * This command repairs the CURRENT project's `.cleo/` state in place, and the
+ * global data with it. Outside every CLEO project it runs the global part
+ * alone and says so (T16902). It does NOT fetch a new CLI version — only
+ * `cleo self-update` does that.
  *
  * Delegates to core upgrade logic. Handles:
  *   - Storage migration (JSON -> SQLite, automatic)
@@ -179,13 +181,15 @@ const agentmbxSubcommand = defineCommand({
 });
 
 /**
- * Upgrade command — unified project maintenance (storage migration, schema repair, structural fixes).
+ * Upgrade command — project and global data maintenance (storage migration,
+ * schema repair, structural fixes). A failed run prints a failure envelope and
+ * exits 1; a run outside every project upgrades the global data alone (T16902).
  */
 export const upgradeCommand = defineCommand({
   meta: {
     name: 'upgrade',
     description:
-      'Unified project maintenance (storage migration, schema repair, structural fixes, doc refresh)',
+      'Update project and global CLEO data (storage migration, schema repair, structural fixes, doc refresh); outside a project only the global part runs. The CLI itself is updated with `cleo self-update`',
   },
   subCommands: {
     workflows: workflowsSubcommand,
@@ -260,7 +264,7 @@ export const upgradeCommand = defineCommand({
     if (firstPositional && cmd.subCommands && firstPositional in cmd.subCommands) return;
 
     const isHuman = args.human === true || (!!process.stdout.isTTY && args.json !== true);
-    const progress = createUpgradeProgress(isHuman);
+    let progress = createUpgradeProgress(isHuman);
 
     try {
       if (args.diagnose) {
@@ -291,18 +295,10 @@ export const upgradeCommand = defineCommand({
       const mapCodebase = !!args['map-codebase'];
       const projectName = args.name as string | undefined;
 
-      progress.start();
-      progress.step(0, 'Analyzing current state');
-
-      if (includeGlobal) {
-        progress.step(1, 'Checking global ~/.cleo data');
-      } else {
-        progress.step(1, 'Checking storage migration needs');
-      }
-
-      progress.step(2, 'Validating schemas');
-      progress.step(3, isDryRun ? 'Previewing changes' : 'Applying fixes');
-
+      // T16902: each step is shown when core starts it, so a run that stops
+      // early, or has no project, never lists a step it did not run.
+      const projectSteps = { storage: 1, repairs: 2, maintenance: 3, global: 1 } as const;
+      let started = false;
       const result = await runUpgrade({
         dryRun: isDryRun,
         includeGlobal,
@@ -314,19 +310,56 @@ export const upgradeCommand = defineCommand({
         cantParses,
         trackCleoFiles: args['track-cleo-files'] === true,
         githubTemplates: args['github-templates'] === true,
+        globalWhenNoProject: true,
+        onStep: (step) => {
+          if (!started) {
+            started = true;
+            progress = createUpgradeProgress(isHuman, step.scope);
+            progress.start();
+            progress.step(0);
+          }
+          progress.step(projectSteps[step.phase]);
+        },
       });
-
-      progress.step(4, 'Verifying results');
+      const globalOnly = result.scope === 'global';
 
       // T14750: install or re-pin this machine's steward unit (cleo maintain).
       const stewardUnit = isDryRun
         ? undefined
         : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
 
+      if (!result.success) {
+        const failed = result.actions.find((a) => a.status === 'error');
+        const message = failed?.details ?? result.errors[0] ?? 'Upgrade failed with errors';
+        progress.error('Upgrade failed with errors');
+        // T16902: a failed upgrade prints a failure envelope, so stdout and the exit code agree.
+        cliError(
+          message,
+          1,
+          {
+            name: 'E_UPGRADE_FAILED',
+            fix: failed?.fix,
+            details: {
+              scope: result.scope,
+              dryRun: result.dryRun,
+              actions: result.actions,
+              errors: result.errors,
+              summary: result.summary,
+              fileChanges: result.fileChanges,
+              stewardUnit,
+            },
+          },
+          { operation: 'upgrade' },
+        );
+        process.exit(1);
+      }
+
+      if (!isDryRun) progress.step(globalOnly ? 2 : 4);
+
       // `cleo upgrade` is the explicit maintenance entrypoint; existing installs below
       // the managed floor are updated in place, never fresh-installed here.
       const agentmbxMaintenance =
-        !isDryRun && result.success && !isCiEnv(process.env)
+        !isDryRun && !isCiEnv(process.env)
           ? await (
               await import('@cleocode/core/orchestrate/agentmbx-host')
             ).maintainExistingAgentMbx({
@@ -354,8 +387,14 @@ export const upgradeCommand = defineCommand({
           });
         }
       }
+      const projectNotice =
+        'No CLEO project found here, so only the global part ran. To upgrade a project, cd into it and run `cleo upgrade`.';
+      if (globalOnly) {
+        pushWarning({ code: 'W_UPGRADE_NO_PROJECT', message: projectNotice, severity: 'info' });
+      }
       cliOutput(
         {
+          scope: result.scope,
           upToDate: result.upToDate,
           dryRun: result.dryRun,
           actions: result.actions,
@@ -371,18 +410,12 @@ export const upgradeCommand = defineCommand({
         { command: 'upgrade' },
       );
 
-      if (!result.success) {
-        progress.error('Upgrade failed with errors');
-        process.exit(1);
-      }
-
-      progress.complete(
-        isDryRun
-          ? 'Preview complete'
-          : agentmbxMaintenance?.state === 'failed'
-            ? 'Project upgrade complete; AgentMBX needs attention'
-            : 'Upgrade complete',
-      );
+      const done = isDryRun
+        ? 'Preview complete'
+        : agentmbxMaintenance?.state === 'failed'
+          ? 'Upgrade complete; AgentMBX needs attention'
+          : 'Upgrade complete';
+      progress.complete(globalOnly ? `${done}. ${projectNotice}` : done);
     } catch (err) {
       if (err instanceof CleoError) {
         progress.error(err.message);

@@ -40,6 +40,7 @@ import {
   getGlobalConfigPath,
   getProjectRoot,
   resolveCleoDir,
+  tryResolveCleoDir,
 } from './paths.js';
 import { readProjectInfoAtDirectory } from './project-scope.js';
 import {
@@ -61,7 +62,11 @@ import { cleanProjectSchemas, ensureGlobalSchemas } from './schema-management.js
 import { acquireLock, forceCheckpointBeforeOperation, type ReleaseFn } from './store/index.js';
 import { describeSnapshotMiss } from './store/snapshot-gate.js';
 // applyPerfPragmas no longer needed here — openCleoDb applies SSoT pragmas (T9189)
-import { checkStorageMigration, type PreflightResult } from './system/storage-preflight.js';
+import {
+  checkStorageMigration,
+  findTaskStorePath,
+  type PreflightResult,
+} from './system/storage-preflight.js';
 
 /** A single upgrade action with status. */
 export interface UpgradeAction {
@@ -72,8 +77,28 @@ export interface UpgradeAction {
   fix?: string;
 }
 
+/**
+ * What an upgrade run covered: a project together with the global data, or the
+ * global data alone because the run started outside every CLEO project (T16902).
+ */
+export type UpgradeScope = 'project' | 'global';
+
+/**
+ * A step an upgrade run has just started, in the order it runs. A project run
+ * reports `storage`, `repairs`, then `maintenance`; a global-only run reports
+ * `global`. A run that stops early reports no later step.
+ */
+export interface UpgradeStep {
+  /** What the run covers. */
+  scope: UpgradeScope;
+  /** The step that started. */
+  phase: 'storage' | 'repairs' | 'maintenance' | 'global';
+}
+
 /** Full upgrade result. */
 export interface UpgradeResult {
+  /** What the run covered (T16902). */
+  scope: UpgradeScope;
   success: boolean;
   upToDate: boolean;
   dryRun: boolean;
@@ -145,6 +170,9 @@ export interface DiagnoseResult {
  * @param options.trackCleoFiles  Remove the project's own ignore rule for `.cleo/`, so the CLEO files
  *   can be tracked (T16780). Without it that rule is left alone.
  * @param options.githubTemplates  Write the missing GitHub issue and PR templates (T16780)
+ * @param options.globalWhenNoProject  Outside every CLEO project, run the global part alone and
+ *   say so, instead of failing (T16902). Callers that name a project they expect leave it off.
+ * @param options.onStep  Called as each step starts, so a caller shows only what ran (T16902)
  * @param options.cwd  Project directory override
  */
 export async function runUpgrade(
@@ -160,6 +188,8 @@ export async function runUpgrade(
     cantParses?: (cantPath: string) => Promise<boolean>;
     trackCleoFiles?: boolean;
     githubTemplates?: boolean;
+    globalWhenNoProject?: boolean;
+    onStep?: (step: UpgradeStep) => void;
     cwd?: string;
   } = {},
 ): Promise<UpgradeResult> {
@@ -169,7 +199,13 @@ export async function runUpgrade(
   const errors: string[] = [];
   let storageMigrationResult: UpgradeResult['storageMigration'];
 
+  // T16902: outside every project there is no project part; the global part still runs.
+  if (options.globalWhenNoProject && tryResolveCleoDir(options.cwd) === null) {
+    return runGlobalOnlyUpgrade(isDryRun, options.includeGlobal ?? false, options.onStep);
+  }
+
   // ── Step 1: Pre-flight storage check ──────────────────────────────
+  options.onStep?.({ scope: 'project', phase: 'storage' });
   let preflight: PreflightResult;
   try {
     preflight = checkStorageMigration(options.cwd);
@@ -180,6 +216,7 @@ export async function runUpgrade(
       details: `Pre-flight check failed: ${String(err)}`,
     });
     return {
+      scope: 'project',
       success: false,
       upToDate: false,
       dryRun: isDryRun,
@@ -194,8 +231,9 @@ export async function runUpgrade(
   const cleoDir = resolveCleoDir(options.cwd);
   // T13409: every project file upgrade edits is backed up first and listed.
   const journal = createUpgradeFileJournal(journalRoot(options.cwd, cleoDir), cleoDir);
-  const dbPath = join(cleoDir, 'tasks.db');
-  const dbExists = existsSync(dbPath);
+  // T16897: the live store is `cleo.db`; the preflight resolves it. Only the
+  // JSON migration below still writes the pre-consolidation `tasks.db`.
+  const dbExists = preflight.details.tasksDbExists;
 
   const legacyRecordCount =
     preflight.details.todoJsonTaskCount +
@@ -239,6 +277,7 @@ export async function runUpgrade(
           });
           errors.push('Cannot acquire migration lock: Another migration is currently in progress');
           return {
+            scope: 'project',
             success: false,
             upToDate: false,
             dryRun: isDryRun,
@@ -275,6 +314,7 @@ export async function runUpgrade(
           });
           errors.push(rewriteRefusal.message);
           return {
+            scope: 'project',
             success: false,
             upToDate: false,
             dryRun: isDryRun,
@@ -549,7 +589,9 @@ export async function runUpgrade(
 
   // ── Step 2: SQLite structural repairs ────────────────────────────
   // Direct Drizzle SQL updates — no TaskFile loading required.
-  if (existsSync(dbPath)) {
+  options.onStep?.({ scope: 'project', phase: 'repairs' });
+  const hasTaskStore = findTaskStorePath(options.cwd) !== null;
+  if (hasTaskStore) {
     try {
       const { runAllRepairs } = await import('./repair.js');
       const repairActions = await runAllRepairs(options.cwd, isDryRun);
@@ -562,7 +604,7 @@ export async function runUpgrade(
   }
 
   // ── Step 2a: Sequence state migration (.sequence/.sequence.json -> SQLite) ──
-  if (existsSync(dbPath)) {
+  if (hasTaskStore) {
     const legacySequenceFiles = ['.sequence', '.sequence.json'].filter((f) =>
       existsSync(join(cleoDir, f)),
     );
@@ -742,110 +784,9 @@ export async function runUpgrade(
     }
   }
 
-  // ── Step 3: Global ~/.cleo check ──────────────────────────────────
-  if (options.includeGlobal) {
-    try {
-      const globalDir = getCleoHome();
-      const globalPreflight = checkStorageMigration(join(globalDir, '..'));
-      if (globalPreflight.migrationNeeded) {
-        actions.push({
-          action: 'global_storage_check',
-          status: isDryRun ? 'preview' : 'skipped',
-          details: `Global (~/.cleo): ${globalPreflight.summary}`,
-          fix: globalPreflight.fix ?? undefined,
-        });
-      } else {
-        actions.push({
-          action: 'global_storage_check',
-          status: 'skipped',
-          details: `Global (~/.cleo): ${globalPreflight.summary}`,
-        });
-      }
-    } catch {
-      // Global check is best-effort
-    }
-  }
-
-  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
-  try {
-    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
-      await import('./llm/global-config-migration.js');
-    if (isDryRun) {
-      if (hasPendingGlobalConfigMigration()) {
-        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
-        actions.push({
-          action: 'global_config_migration',
-          status: 'preview',
-          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
-        });
-      }
-    } else {
-      const mig = migrateGlobalConfig();
-      if (mig.migrated) {
-        const conflictNote =
-          mig.conflicts.length > 0
-            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
-            : '';
-        actions.push({
-          action: 'global_config_migration',
-          status: 'applied',
-          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
-        });
-      } else if (mig.skippedReason === 'error') {
-        actions.push({
-          action: 'global_config_migration',
-          status: 'error',
-          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
-          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
-        });
-        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
-      }
-    }
-  } catch (err) {
-    actions.push({
-      action: 'global_config_migration',
-      status: 'skipped',
-      details: 'Global config migration did not run',
-      reason: err instanceof Error ? err.message : String(err),
-      fix: 'cleo config migrate',
-    });
-  }
-
-  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
-  // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
-  // a thrown error is a skipped step with its reason and fix.
-  try {
-    const { registerOrchestrator } = await import('./system/orchestrator.js');
-    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
-    if (reg.outcome === 'invalid') {
-      actions.push({
-        action: 'orchestrator_registration',
-        status: 'skipped',
-        details: `orchestrator record ${reg.path} left unchanged`,
-        reason: `orchestrator record ${reg.path}: ${reg.reason}`,
-        fix: `mv ${JSON.stringify(reg.path)} ${JSON.stringify(`${reg.path}.invalid`)} && cleo orchestrator register`,
-      });
-    } else {
-      actions.push({
-        action: 'orchestrator_registration',
-        status:
-          reg.outcome === 'created'
-            ? 'applied'
-            : reg.outcome === 'would-create'
-              ? 'preview'
-              : 'skipped',
-        details: `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
-      });
-    }
-  } catch (err) {
-    actions.push({
-      action: 'orchestrator_registration',
-      status: 'skipped',
-      details: 'orchestrator registration did not run',
-      reason: `orchestrator registration failed: ${err instanceof Error ? err.message : String(err)}`,
-      fix: 'cleo orchestrator register',
-    });
-  }
+  // ── Step 3: global config, storage check and orchestrator (shared with a global-only run)
+  options.onStep?.({ scope: 'project', phase: 'maintenance' });
+  await globalConfigActions(isDryRun, options.includeGlobal ?? false, actions, errors);
 
   // ── Step 4a: the project's own rule for .cleo/ (T16780) ──────────
   // Removed only on request, and then never quietly: an error here is reported.
@@ -1256,22 +1197,7 @@ export async function runUpgrade(
       });
     }
 
-    // Install global schemas
-    try {
-      const schemasResult = ensureGlobalSchemas();
-      actions.push({
-        action: 'global_schemas',
-        status: schemasResult.installed + schemasResult.updated > 0 ? 'applied' : 'skipped',
-        details: `Installed ${schemasResult.installed} schemas (${schemasResult.updated} updated)`,
-      });
-    } catch (err) {
-      actions.push({
-        action: 'global_schemas',
-        status: 'error',
-        details: `Global schemas install failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
-      });
-    }
+    globalSchemasAction(actions);
 
     // Clean deprecated project schemas
     try {
@@ -1350,28 +1276,7 @@ export async function runUpgrade(
       });
     }
 
-    // Initialize/upgrade signaldock.db for global agent identity (T224 / T310)
-    // signaldock.db is global-only since T310 — do NOT pass cwd/projectRoot.
-    // Project-local messaging uses conduit.db (see ensureConduitDb below).
-    try {
-      const { ensureGlobalAgentRegistryDb } = await import('./store/agent-registry-store.js');
-      const sdResult = await ensureGlobalAgentRegistryDb();
-      actions.push({
-        action: 'ensure_signaldock_db',
-        status: sdResult.action === 'created' ? 'applied' : 'skipped',
-        details:
-          sdResult.action === 'created'
-            ? 'signaldock.db created with full schema'
-            : 'signaldock.db schema verified',
-      });
-    } catch (err) {
-      actions.push({
-        action: 'ensure_signaldock_db',
-        status: 'error',
-        details: `Global agent registry ensure failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo doctor migrations',
-      });
-    }
+    await globalAgentRegistryAction(actions);
 
     // Initialize conduit.db for project-tier agent messaging (T310)
     try {
@@ -1550,34 +1455,7 @@ export async function runUpgrade(
       });
     }
 
-    // Install core skills. T13409: provider skill dirs only gain or refresh
-    // links into CLEO's own store; a user's file or foreign link is reported.
-    try {
-      const skillsCreated: string[] = [];
-      const skillsWarnings: string[] = [];
-      await initCoreSkills(skillsCreated, skillsWarnings);
-      if (skillsCreated.length > 0) {
-        actions.push({
-          action: 'core_skills',
-          status: 'applied',
-          details: skillsCreated.join(', '),
-        });
-      }
-      if (skillsWarnings.length > 0) {
-        actions.push({
-          action: 'core_skills',
-          status: 'skipped',
-          details: skillsWarnings.join('; '),
-        });
-      }
-    } catch (err) {
-      actions.push({
-        action: 'core_skills',
-        status: 'error',
-        details: `Core skills install failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo doctor global-delivery --repair',
-      });
-    }
+    await coreSkillsActions(actions);
 
     // Register with NEXUS
     try {
@@ -1820,6 +1698,76 @@ export async function runUpgrade(
   // T12326: project credentials off the path-bound KDF (idempotent; dry-run previews).
   actions.push(...(await credentialKdfMigrationActions(getProjectRoot(options.cwd), isDryRun)));
 
+  return buildUpgradeResult(
+    'project',
+    isDryRun,
+    actions,
+    errors,
+    journal.changes,
+    storageMigrationResult,
+  );
+}
+
+/**
+ * Upgrade the global data alone, for a run started outside every CLEO project
+ * (T16902). Runs the global-tier steps a project run also runs and names the
+ * project part it left out.
+ *
+ * @param isDryRun - Preview instead of writing.
+ * @param includeGlobal - Also report the global storage check.
+ * @param onStep - Called as the step starts.
+ * @returns The upgrade result, with `scope: 'global'`.
+ */
+async function runGlobalOnlyUpgrade(
+  isDryRun: boolean,
+  includeGlobal: boolean,
+  onStep?: (step: UpgradeStep) => void,
+): Promise<UpgradeResult> {
+  const actions: UpgradeAction[] = [];
+  const errors: string[] = [];
+  onStep?.({ scope: 'global', phase: 'global' });
+  const details = 'No CLEO project found here, so only the global part ran';
+  actions.push({
+    action: 'project_upgrade',
+    status: 'skipped',
+    details,
+    reason: details,
+    fix: 'cd into a CLEO project and run `cleo upgrade` there',
+  });
+  await globalConfigActions(isDryRun, includeGlobal, actions, errors);
+  if (isDryRun) {
+    actions.push({
+      action: 'global_maintenance',
+      status: 'preview',
+      details: 'Would install global schemas, verify the global agent registry and core skills',
+    });
+  } else {
+    globalSchemasAction(actions);
+    await globalAgentRegistryAction(actions);
+    await coreSkillsActions(actions);
+  }
+  return buildUpgradeResult('global', isDryRun, actions, errors, []);
+}
+
+/**
+ * Build the result of an upgrade run from its actions.
+ *
+ * @param scope - What the run covered.
+ * @param isDryRun - Whether the run was a preview.
+ * @param actions - Every action the run recorded.
+ * @param errors - Every error the run recorded.
+ * @param fileChanges - Project files the run changed.
+ * @param storageMigration - Storage migration sub-result, when one ran.
+ * @returns The upgrade result.
+ */
+function buildUpgradeResult(
+  scope: UpgradeScope,
+  isDryRun: boolean,
+  actions: UpgradeAction[],
+  errors: string[],
+  fileChanges: UpgradeFileChange[],
+  storageMigration?: UpgradeResult['storageMigration'],
+): UpgradeResult {
   const appliedActions = actions.filter((a) => a.status === 'applied');
   const skippedActions = actions.filter((a) => a.status === 'skipped');
   const errorActions = actions.filter((a) => a.status === 'error');
@@ -1835,13 +1783,14 @@ export async function runUpgrade(
   }
 
   return {
+    scope,
     success: !hasErrors,
     upToDate,
     dryRun: isDryRun,
     actions,
     applied: appliedActions.length,
     errors,
-    fileChanges: journal.changes,
+    fileChanges,
     summary: {
       checked: actions.length,
       applied: appliedActions.length,
@@ -1849,8 +1798,220 @@ export async function runUpgrade(
       errors: errorActions.length,
       warnings: summaryWarnings,
     },
-    storageMigration: storageMigrationResult,
+    storageMigration,
   };
+}
+
+/**
+ * Global-tier steps that run before project maintenance: the optional global
+ * storage check, the global config migration (T15338) and the system-tier
+ * orchestrator registration (T15166). None needs a project.
+ *
+ * @param isDryRun - Preview instead of writing.
+ * @param includeGlobal - Also report the global storage check.
+ * @param actions - Receives the actions.
+ * @param errors - Receives the errors.
+ */
+async function globalConfigActions(
+  isDryRun: boolean,
+  includeGlobal: boolean,
+  actions: UpgradeAction[],
+  errors: string[],
+): Promise<void> {
+  // ── Step 3: Global ~/.cleo check ──────────────────────────────────
+  if (includeGlobal) {
+    try {
+      const globalDir = getCleoHome();
+      const globalPreflight = checkStorageMigration(join(globalDir, '..'));
+      if (globalPreflight.migrationNeeded) {
+        actions.push({
+          action: 'global_storage_check',
+          status: isDryRun ? 'preview' : 'skipped',
+          details: `Global (~/.cleo): ${globalPreflight.summary}`,
+          fix: globalPreflight.fix ?? undefined,
+        });
+      } else {
+        actions.push({
+          action: 'global_storage_check',
+          status: 'skipped',
+          details: `Global (~/.cleo): ${globalPreflight.summary}`,
+        });
+      }
+    } catch {
+      // Global check is best-effort
+    }
+  }
+
+  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
+  try {
+    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
+      await import('./llm/global-config-migration.js');
+    if (isDryRun) {
+      if (hasPendingGlobalConfigMigration()) {
+        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
+        actions.push({
+          action: 'global_config_migration',
+          status: 'preview',
+          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
+        });
+      }
+    } else {
+      const mig = migrateGlobalConfig();
+      if (mig.migrated) {
+        const conflictNote =
+          mig.conflicts.length > 0
+            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
+            : '';
+        actions.push({
+          action: 'global_config_migration',
+          status: 'applied',
+          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
+        });
+      } else if (mig.skippedReason === 'error') {
+        actions.push({
+          action: 'global_config_migration',
+          status: 'error',
+          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
+          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
+        });
+        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
+      }
+    }
+  } catch (err) {
+    actions.push({
+      action: 'global_config_migration',
+      status: 'skipped',
+      details: 'Global config migration did not run',
+      reason: err instanceof Error ? err.message : String(err),
+      fix: 'cleo config migrate',
+    });
+  }
+
+  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
+  // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
+  // a thrown error is a skipped step with its reason and fix.
+  try {
+    const { registerOrchestrator } = await import('./system/orchestrator.js');
+    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
+    if (reg.outcome === 'invalid') {
+      actions.push({
+        action: 'orchestrator_registration',
+        status: 'skipped',
+        details: `orchestrator record ${reg.path} left unchanged`,
+        reason: `orchestrator record ${reg.path}: ${reg.reason}`,
+        fix: `mv ${JSON.stringify(reg.path)} ${JSON.stringify(`${reg.path}.invalid`)} && cleo orchestrator register`,
+      });
+    } else {
+      actions.push({
+        action: 'orchestrator_registration',
+        status:
+          reg.outcome === 'created'
+            ? 'applied'
+            : reg.outcome === 'would-create'
+              ? 'preview'
+              : 'skipped',
+        details: `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
+      });
+    }
+  } catch (err) {
+    actions.push({
+      action: 'orchestrator_registration',
+      status: 'skipped',
+      details: 'orchestrator registration did not run',
+      reason: `orchestrator registration failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo orchestrator register',
+    });
+  }
+}
+
+/**
+ * Install the global schemas.
+ *
+ * @param actions - Receives the action.
+ */
+function globalSchemasAction(actions: UpgradeAction[]): void {
+  // Install global schemas
+  try {
+    const schemasResult = ensureGlobalSchemas();
+    actions.push({
+      action: 'global_schemas',
+      status: schemasResult.installed + schemasResult.updated > 0 ? 'applied' : 'skipped',
+      details: `Installed ${schemasResult.installed} schemas (${schemasResult.updated} updated)`,
+    });
+  } catch (err) {
+    actions.push({
+      action: 'global_schemas',
+      status: 'error',
+      details: `Global schemas install failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo upgrade',
+    });
+  }
+}
+
+/**
+ * Create or verify the global agent registry.
+ *
+ * @param actions - Receives the action.
+ */
+async function globalAgentRegistryAction(actions: UpgradeAction[]): Promise<void> {
+  // Initialize/upgrade signaldock.db for global agent identity (T224 / T310)
+  // signaldock.db is global-only since T310 — do NOT pass cwd/projectRoot.
+  // Project-local messaging uses conduit.db (see ensureConduitDb below).
+  try {
+    const { ensureGlobalAgentRegistryDb } = await import('./store/agent-registry-store.js');
+    const sdResult = await ensureGlobalAgentRegistryDb();
+    actions.push({
+      action: 'ensure_signaldock_db',
+      status: sdResult.action === 'created' ? 'applied' : 'skipped',
+      details:
+        sdResult.action === 'created'
+          ? 'signaldock.db created with full schema'
+          : 'signaldock.db schema verified',
+    });
+  } catch (err) {
+    actions.push({
+      action: 'ensure_signaldock_db',
+      status: 'error',
+      details: `Global agent registry ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo doctor migrations',
+    });
+  }
+}
+
+/**
+ * Install the core skills into CLEO's own store and link them for each provider.
+ *
+ * @param actions - Receives the actions.
+ */
+async function coreSkillsActions(actions: UpgradeAction[]): Promise<void> {
+  // Install core skills. T13409: provider skill dirs only gain or refresh
+  // links into CLEO's own store; a user's file or foreign link is reported.
+  try {
+    const skillsCreated: string[] = [];
+    const skillsWarnings: string[] = [];
+    await initCoreSkills(skillsCreated, skillsWarnings);
+    if (skillsCreated.length > 0) {
+      actions.push({
+        action: 'core_skills',
+        status: 'applied',
+        details: skillsCreated.join(', '),
+      });
+    }
+    if (skillsWarnings.length > 0) {
+      actions.push({
+        action: 'core_skills',
+        status: 'skipped',
+        details: skillsWarnings.join('; '),
+      });
+    }
+  } catch (err) {
+    actions.push({
+      action: 'core_skills',
+      status: 'error',
+      details: `Core skills install failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo doctor global-delivery --repair',
+    });
+  }
 }
 
 /**

@@ -11,8 +11,28 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { resolveCleoDir } from '../paths.js';
+import { resolveDualScopeDbPath } from '../store/dual-scope-db.js';
+
+/**
+ * Find the SQLite store that holds the project's tasks.
+ *
+ * The live store is the consolidated `cleo.db`. A `tasks.db` counts only when
+ * no `cleo.db` exists: the store of a version before the consolidation.
+ *
+ * @param cwd - Project directory. Defaults to the current directory.
+ * @returns The store's path, or `null` when the project has no SQLite store.
+ * @throws CleoError when `cwd` is not inside a CLEO project.
+ *
+ * @task T16897
+ */
+export function findTaskStorePath(cwd?: string): string | null {
+  const live = resolveDualScopeDbPath('project', cwd);
+  if (existsSync(live)) return live;
+  const legacy = join(dirname(live), 'tasks.db');
+  return existsSync(legacy) ? legacy : null;
+}
 
 /** Pre-flight check result. */
 export interface PreflightResult {
@@ -32,7 +52,9 @@ export interface PreflightResult {
     archiveJsonTaskCount: number;
     sessionsJsonExists: boolean;
     sessionsJsonCount: number;
+    /** Whether the project has a SQLite task store (`cleo.db`, else a legacy `tasks.db`). */
     tasksDbExists: boolean;
+    /** Size in bytes of that store. */
     tasksDbSize: number;
     configEngine: string | null;
   };
@@ -102,8 +124,9 @@ export function checkStorageMigration(cwd?: string): PreflightResult {
     }
   }
 
-  const dbPath = join(cleoDir, 'tasks.db');
-  if (existsSync(dbPath)) {
+  // T16897: the live store is `cleo.db`; `tasks.db` alone is a pre-consolidation store.
+  const dbPath = findTaskStorePath(cwd);
+  if (dbPath !== null) {
     details.tasksDbExists = true;
     try {
       details.tasksDbSize = statSync(dbPath).size;

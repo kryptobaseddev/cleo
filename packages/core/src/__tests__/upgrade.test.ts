@@ -194,6 +194,18 @@ describe('checkStorageMigration', () => {
     expect(result.summary).toContain('SQLite storage active');
   });
 
+  it('recognises a project whose only store is cleo.db (T16897)', () => {
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    writeFileSync(join(cleoDir, 'cleo.db'), Buffer.alloc(4096));
+
+    const result = checkStorageMigration(tmpDir);
+    expect(result.currentEngine).toBe('sqlite');
+    expect(result.details.tasksDbExists).toBe(true);
+    expect(result.details.tasksDbSize).toBe(4096);
+    expect(result.summary).toContain('SQLite storage active');
+    expect(result.summary).not.toContain('No data found');
+  });
+
   it('counts archive tasks in total', () => {
     writeFileSync(
       join(cleoDir, 'todo.json'),
@@ -493,6 +505,87 @@ describe('runUpgrade structural parity', () => {
     expect(result.actions.some((a) => a.action === 'config_file' && a.status === 'applied')).toBe(
       true,
     );
+  });
+
+  it('runs the structural repairs in a project whose only store is cleo.db (T16897)', async () => {
+    // The first run creates the live store; it never creates the tasks.db decoy.
+    await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(true);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    const preflight = result.actions.find((a) => a.action === 'storage_preflight');
+    expect(preflight?.details).toContain('SQLite storage active');
+    expect(preflight?.details).not.toContain('No data found');
+    const repairs = result.actions.map((a) => a.action);
+    expect(repairs).toContain('fix_missing_sizes');
+    expect(repairs).toContain('fix_completed_at');
+    expect(result.scope).toBe('project');
+  });
+
+  it('outside every project it upgrades the global data alone and says so (T16902)', async () => {
+    const outside = join(tmpDir, '..', `cleo-upgrade-outside-${Date.now()}`);
+    mkdirSync(outside, { recursive: true });
+    const steps: string[] = [];
+    try {
+      const result = await runUpgrade({
+        cwd: outside,
+        dryRun: false,
+        globalWhenNoProject: true,
+        onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+      });
+
+      expect(result.scope).toBe('global');
+      expect(result.success).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(steps).toEqual(['global:global']);
+      const notice = result.actions.find((a) => a.action === 'project_upgrade');
+      expect(notice?.status).toBe('skipped');
+      expect(notice?.details).toContain('No CLEO project found here');
+      expect(notice?.fix).toContain('cd into a CLEO project');
+      const ran = result.actions.map((a) => a.action);
+      expect(ran).toContain('orchestrator_registration');
+      expect(ran).toContain('global_schemas');
+      expect(ran).toContain('ensure_signaldock_db');
+      // No project step ran, and nothing was created where the run started.
+      expect(ran).not.toContain('storage_preflight');
+      expect(ran).not.toContain('gitignore_integrity');
+      expect(existsSync(join(outside, '.cleo'))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a caller that names a project still fails outside one, at the first step (T16902)', async () => {
+    const outside = join(tmpDir, '..', `cleo-upgrade-outside-${Date.now()}`);
+    mkdirSync(outside, { recursive: true });
+    const steps: string[] = [];
+    try {
+      const result = await runUpgrade({
+        cwd: outside,
+        dryRun: false,
+        onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.actions).toEqual([
+        expect.objectContaining({ action: 'storage_preflight', status: 'error' }),
+      ]);
+      expect(steps).toEqual(['project:storage']);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the steps of a project run in the order they start (T16902)', async () => {
+    const steps: string[] = [];
+    await runUpgrade({
+      cwd: tmpDir,
+      dryRun: true,
+      onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+    });
+    expect(steps).toEqual(['project:storage', 'project:repairs', 'project:maintenance']);
   });
 
   it('repairs legacy sibling defaults only with the explicit migration option and reports the backup', async () => {

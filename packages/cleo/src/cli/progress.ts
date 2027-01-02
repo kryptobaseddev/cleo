@@ -184,17 +184,27 @@ export function createDoctorProgress(enabled: boolean): ProgressTracker {
 
 /**
  * Create a progress tracker for upgrade operations.
+ *
+ * @param enabled - Whether progress is shown.
+ * @param scope - `global` for a run outside every CLEO project, which has no project steps (T16902).
+ * @returns The tracker.
  */
-export function createUpgradeProgress(enabled: boolean): ProgressTracker {
+export function createUpgradeProgress(
+  enabled: boolean,
+  scope: 'project' | 'global' = 'project',
+): ProgressTracker {
   return new ProgressTracker({
     enabled,
     prefix: 'CLEO Upgrade',
-    steps: [
-      'Analyzing current state',
-      'Checking storage migration needs',
-      'Validating schemas',
-      'Applying fixes',
-      'Verifying results',
-    ],
+    steps:
+      scope === 'global'
+        ? ['Analyzing current state', 'Upgrading global data', 'Verifying results']
+        : [
+            'Analyzing current state',
+            'Checking storage migration needs',
+            'Validating schemas',
+            'Applying fixes',
+            'Verifying results',
+          ],
   });
 }

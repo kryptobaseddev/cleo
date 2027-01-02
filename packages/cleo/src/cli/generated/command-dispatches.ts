@@ -1801,7 +1801,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'upgrade',
     description:
-      'Unified project maintenance (storage migration, schema repair, structural fixes, doc refresh)',
+      'Update project and global CLEO data (storage migration, schema repair, structural fixes, doc refresh); outside a project only the global part runs. The CLI itself is updated with `cleo self-update`',
     dispatches: [],
     load: async () => (await import('../commands/upgrade.js')).upgradeCommand as CommandDef,
   },
