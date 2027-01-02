@@ -1,0 +1,64 @@
+# Checks of crates/nexus-core while its branches are built (T16826).
+#
+# Only for the branches of that epic, and only when the crate or the workspace
+# files change: nothing in the product uses the crate yet.
+name: nexus-core
+
+on:
+  push:
+    branches:
+      - 'task/T168*'
+    paths:
+      - 'crates/nexus-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/nexus-core.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-core-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: format, clippy, tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: '4'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rustfmt, clippy
+      # Caches ~/.cargo registry/git and target/ dependency builds, keyed on
+      # Cargo.lock, the toolchain and the job.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
+      - name: Format
+        run: cargo fmt -p nexus-core --check
+      - name: Clippy
+        run: cargo clippy -p nexus-core --all-targets --locked -- -D warnings
+      - name: Tests
+        if: ${{ !cancelled() }}
+        run: cargo test -p nexus-core --locked --no-fail-fast
+      - name: Measure this repository
+        run: |
+          set -euo pipefail
+          cargo build --release -p nexus-core --example bench --locked
+          ./target/release/examples/bench .
+          ./target/release/examples/bench . 1
+      - name: Sizes of the grammars
+        run: |
+          set -euo pipefail
+          find target/release/build -name 'libtree-sitter*.a' -exec size -t {} \; \
+            | awk '/TOTALS/ { print $4 }' > sizes.txt
+          find target/release/build -name 'libtree-sitter*.a' -printf '%f\n' | paste - sizes.txt
+          strip -o bench-stripped target/release/examples/bench
+          stat -c '%n %s' bench-stripped
+          gzip -9 -c bench-stripped | wc -c
