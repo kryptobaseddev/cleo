@@ -114,6 +114,96 @@ function isRecord(value: HookJsonValue): value is { readonly [key: string]: Hook
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Longest member a cut Stop payload keeps; ids and paths are far shorter. */
+const MAX_KEPT_MEMBER = 4096;
+
+/** A Stop payload as the dispatcher uses it (T16789). */
+export interface StopPayload {
+  /** The payload as it came, or its short complete members when it was cut or too long. */
+  readonly input: string;
+  /** What was left out, by name and never by content. Absent for a whole payload. */
+  readonly note?: string;
+  /** The session id was not in what arrived, so no goal can go on. */
+  readonly lost?: boolean;
+}
+
+/** The index after the JSON string that opens at `at`, or -1 when it does not end in `text`. */
+function endOfString(text: string, at: number): number {
+  for (let i = at + 1; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === '"') return i + 1;
+  }
+  return -1;
+}
+
+/** The index after the JSON value that starts at `at`, or -1 when it does not end in `text`. */
+function endOfValue(text: string, at: number): number {
+  if (text[at] === '"') return endOfString(text, at);
+  let depth = 0;
+  for (let i = at; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      i = endOfString(text, i) - 1;
+      if (i < 0) return -1;
+    } else if (c === '{' || c === '[') depth++;
+    else if (depth === 0 && (c === ',' || c === '}')) return i;
+    else if (c === '}' || c === ']') depth--;
+  }
+  return -1;
+}
+
+/**
+ * Take a Stop payload apart that is too long, or that a read or write error cut (T16789). JSON that
+ * does not parse is never taken for a whole one: its complete members are read one by one, up to
+ * where the text ends. Claude Code and Codex write session, folder and transcript before the answer;
+ * Kimi writes the transcript after it, so a cut can lose that.
+ *
+ * @param text - What arrived.
+ * @param limit - Longest payload handed on whole, in bytes.
+ * @returns The payload to use and what was left out.
+ * @task T16789
+ */
+export function readStopPayload(text: string, limit: number): StopPayload {
+  if (!text.trimStart().startsWith('{')) return { input: text };
+  if (Buffer.byteLength(text) <= limit) {
+    try {
+      JSON.parse(text);
+      return { input: text };
+    } catch {
+      // Cut on its way, or not JSON at all.
+    }
+  }
+  const kept: Record<string, HookJsonValue> = {};
+  const dropped: string[] = [];
+  let at = text.indexOf('{') + 1;
+  for (;;) {
+    while (/[\s,]/.test(text[at] ?? '')) at++;
+    const keyEnd = text[at] === '"' ? endOfString(text, at) : -1;
+    if (keyEnd < 0) break;
+    let from = keyEnd;
+    while (/[\s:]/.test(text[from] ?? '')) from++;
+    const to = endOfValue(text, from);
+    try {
+      const key: string = JSON.parse(text.slice(at, keyEnd));
+      if (to >= 0 && to - from <= MAX_KEPT_MEMBER) {
+        kept[key] = JSON.parse(text.slice(from, to)) as HookJsonValue;
+      } else dropped.push(key.slice(0, 64));
+    } catch {
+      break;
+    }
+    if (to < 0) break;
+    at = to;
+  }
+  const ids = [kept.session_id, kept.sessionId, kept.conversationId, kept.conversation_id];
+  const lost = !ids.some((id) => typeof id === 'string' && id !== '');
+  const left = dropped.length > 0 ? ` Left out: ${dropped.join(', ')}.` : '';
+  return {
+    input: JSON.stringify(kept),
+    lost,
+    note: `The Stop input was over 1 MiB or broke off.${left}${lost ? ' It did not name the session, so CLEO could not go on with a goal of this session. Send the agent a message to go on.' : ''}`,
+  };
+}
+
 /** What the tick command did. */
 export interface TickRun {
   /** Whether the child was successfully spawned. */

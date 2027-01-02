@@ -69,6 +69,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { Readable } from 'node:stream';
 import type {
   HeavyCommandHookProvider,
   HeavyCommandPlan,
@@ -89,6 +90,8 @@ import {
 export interface HookIo {
   /** The whole of stdin. */
   readonly readStdin: () => Promise<string>;
+  /** Stdin of a Stop, which keeps its start when it is too long or breaks off (T16789). */
+  readonly readStop?: () => Promise<string>;
   readonly writeStdout: (text: string) => void;
   readonly writeStderr: (text: string) => void;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -156,10 +159,53 @@ async function readProcessStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf-8');
 }
 
+/** Most of a Stop kept in memory. Matches `MAX_STOP_BYTES` in `native_stop.rs`. */
+const MAX_STOP_BYTES = 16 * 1024 * 1024;
+
+/** Longest wait for the rest of a Stop over {@link MAX_STDIN_BYTES}. Matches `STOP_REST_LIMIT` there. */
+const STOP_REST_MS = 2_000;
+
+/**
+ * Read the stdin of a Stop (T16789). Over {@link MAX_STOP_BYTES} the rest is read and dropped, so the
+ * harness can finish its write. {@link STOP_REST_MS} after {@link MAX_STDIN_BYTES} the hook goes on
+ * with what it has; reading continues beside it, and does not keep the process alive.
+ * After a read error what came is kept, and `{` when nothing came: `readStopPayload` tells both from
+ * a whole input.
+ *
+ * @param stream - Stdin.
+ * @returns What was kept.
+ */
+export function readStopStream(stream: Readable): Promise<string> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let rest: NodeJS.Timeout | undefined;
+    const done = (failed: boolean): void => {
+      clearTimeout(rest);
+      resolve(failed && size === 0 ? '{' : Buffer.concat(chunks).toString('utf-8'));
+    };
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (size < MAX_STOP_BYTES) chunks.push(buf);
+      size += buf.length;
+      if (size > MAX_STDIN_BYTES) {
+        rest ??= setTimeout(() => {
+          if ('unref' in stream && typeof stream.unref === 'function') stream.unref();
+          done(false);
+        }, STOP_REST_MS);
+      }
+    });
+    stream.once('end', () => done(false));
+    stream.on('error', () => done(true));
+    stream.once('close', () => done(true));
+  });
+}
+
 /** The real process streams. */
 export function processHookIo(): HookIo {
   return {
     readStdin: readProcessStdin,
+    readStop: async () => (process.stdin.isTTY ? '' : readStopStream(process.stdin)),
     writeStdout: (text) => process.stdout.write(text), // stdout-discipline-allowed: PreToolUse hook protocol, the harness parses this JSON (not LAFS, not rendered output) // stdout-write-allowed: PreToolUse hook protocol output read raw by the harness
     writeStderr: (text) => process.stderr.write(text),
     env: process.env,
@@ -1500,12 +1546,22 @@ async function runStopDispatch(rest: readonly string[], io: HookIo): Promise<num
   }
   const deps = entry.processStopDispatchDeps(provider, io.env);
   try {
-    const stdin = await io.readStdin();
+    const read = entry.readStopPayload(await (io.readStop ?? io.readStdin)(), MAX_STDIN_BYTES);
+    const stdin = read.input;
+    if (read.note !== undefined) io.writeStderr(`[cleo hook] ${read.note}\n`);
     // Stop runs independently of the prompt marker. A lost hint must not
     // leave an escaped question pending or prevent goal/ask enforcement.
     if (provider === 'claude-code') await observeQuestion(stdin, io, true).catch(() => undefined);
-    const answer = await entry.stopDispatch(stdin, io.env, deps);
+    // Without its session a Stop must not drive a goal: it could be another session's (T16789).
+    const undriven = read.lost === true && deps.hasGoalWorkspace(stdin);
+    const answer = await entry.stopDispatch(
+      stdin,
+      io.env,
+      undriven ? { ...deps, hasGoalWorkspace: () => false } : deps,
+    );
     if (answer.stdout !== '') io.writeStdout(answer.stdout);
+    // Else only a log would know that the goal is not driven any more.
+    else if (undriven) io.writeStdout(`${JSON.stringify({ systemMessage: read.note })}\n`);
     // T15563: an overrun in-process tick would hold the hook open; leave once stdout is flushed.
     if (answer.tickAbandoned) process.stdout.write('', () => process.exit(0)); // stdout-discipline-allowed: flushes the hook answer above, writes nothing // stdout-write-allowed: flushes the hook answer above, writes nothing
   } catch (err) {

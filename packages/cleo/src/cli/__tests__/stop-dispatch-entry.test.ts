@@ -26,11 +26,13 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { PassThrough, Readable } from 'node:stream';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { lockOf } from '@cleocode/core/goal/contract/parse.js';
 import { SCRATCH_ORPHAN_GRACE_MS, sweepScratch } from '@cleocode/core/paths.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readStopStream, runHookCli } from '../hook-entry.js';
 import {
   ASK_ENFORCE_DEADLINE_MS,
   askEnforceOptedOut,
@@ -1838,4 +1840,146 @@ describe("Codex's user-global Stop hook acts only inside a CLEO project (T14999)
       rmSync(root, { recursive: true, force: true });
     }
   });
+});
+
+describe('a Stop payload over 1 MiB, or cut on its way (T16789)', () => {
+  const SECRET = 'the answer nobody may repeat';
+  /**
+   * The members in the order each harness writes them. Claude Code: the example in its hooks
+   * reference. Kimi: the object its program builds, with members after the answer.
+   */
+  const payload = (provider: string, cwd: string, answer: string) =>
+    JSON.stringify(
+      provider === 'kimi'
+        ? {
+            hook_event_name: 'Stop',
+            session_id: 's-big',
+            cwd,
+            response_text: answer,
+            transcript_path: '/t.jsonl',
+            stop_hook_active: false,
+          }
+        : {
+            session_id: 's-big',
+            transcript_path: '/t.jsonl',
+            cwd,
+            hook_event_name: 'Stop',
+            stop_hook_active: false,
+            last_assistant_message: answer,
+          },
+    );
+  /** Run the hook with `stdin`; what the tick got, and what the harness and the log were told. */
+  async function stop(provider: string, stdin: string) {
+    const seen = join(stateDir, 'tick.json');
+    const said = { out: '', err: '' };
+    vi.stubEnv('CLEO_HOME', join(stateDir, 'cleo-home'));
+    vi.stubEnv('HOME', join(stateDir, 'home'));
+    try {
+      const code = await runHookCli(['stop', '--provider', provider], {
+        readStdin: async () => stdin,
+        writeStdout: (text) => {
+          said.out += text;
+        },
+        writeStderr: (text) => {
+          said.err += text;
+        },
+        env: {
+          CLEO_AGENT_ROLE: 'worker',
+          CLEO_ASK_ENFORCE: 'off',
+          CLEO_GOAL_TICK_COMMAND: `cat > '${seen}'; echo '{"decision":"block","reason":"go on"}'`,
+        },
+        cwd: stateDir,
+      });
+      return { code, ...said, tick: existsSync(seen) ? readFileSync(seen, 'utf8') : null };
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }
+  const project = () => {
+    const cwd = join(stateDir, 'project');
+    mkdirSync(join(cwd, '.cleo', 'goals'), { recursive: true });
+    return cwd;
+  };
+
+  it.each(
+    (['claude-code', 'codex', 'kimi'] as const).flatMap((provider) => [
+      [provider, 'over 1 MiB', (text: string) => text] as const,
+      [provider, 'cut after 200 KiB', (text: string) => text.slice(0, 200 * 1024)] as const,
+    ]),
+  )('%s, %s: the tick still gets the session, its folder and transcript', async (provider, how, way) => {
+    const cwd = project();
+    const text = payload(provider, cwd, `${SECRET} `.repeat(60_000));
+    expect(Buffer.byteLength(text)).toBeGreaterThan(1024 * 1024);
+    const { code, out, err, tick } = await stop(provider, way(text));
+    expect(code).toBe(0);
+    expect(out).toContain('go on');
+    // Kimi writes these after the answer, so a cut takes them.
+    const lost = provider === 'kimi' && how !== 'over 1 MiB';
+    expect(JSON.parse(tick ?? '')).toMatchObject({
+      session_id: 's-big',
+      cwd,
+      ...(lost ? {} : { transcript_path: '/t.jsonl', stop_hook_active: false }),
+    });
+    expect(tick).not.toContain(SECRET);
+    expect(err.split('\n').filter((line) => line.includes('Stop input'))).toHaveLength(1);
+    expect(err).toContain(provider === 'kimi' ? 'response_text' : 'last_assistant_message');
+    expect(out + err).not.toContain(SECRET);
+  });
+
+  it.each([
+    ['with a goal', true],
+    ['without a goal', false],
+  ])('the session itself was lost, %s: only a goal concerns the person', async (_, goal) => {
+    const cwd = goal ? project() : stateDir;
+    const text = JSON.stringify({ cwd, last_assistant_message: SECRET.repeat(5_000) });
+    const { code, out, err } = await stop('claude-code', text.slice(0, 100_000));
+    expect(code).toBe(0);
+    if (goal) expect(JSON.parse(out)).toEqual({ systemMessage: expect.stringContaining('goal') });
+    else expect(out).toBe('');
+    expect(err).toContain('did not name the session');
+    expect(out + err).not.toContain(SECRET);
+  });
+
+  it('leaves a whole payload as it is, and says nothing', async () => {
+    const cwd = project();
+    const text = payload('claude-code', cwd, 'short \ud83d answer');
+    const { err, tick } = await stop('claude-code', text);
+    expect(tick).toBe(text);
+    expect(err).not.toContain('Stop input');
+  });
+
+  it('keeps what it read when reading stdin fails, and tells a failed read from an empty one', async () => {
+    async function* broken(...chunks: string[]) {
+      for (const chunk of chunks) yield Buffer.from(chunk);
+      throw new Error('EIO');
+    }
+    expect(await readStopStream(Readable.from(broken('{"session_id":"s-big",')))).toBe(
+      '{"session_id":"s-big",',
+    );
+    const { err } = await stop('claude-code', await readStopStream(Readable.from(broken())));
+    expect(err).toContain('Stop input');
+    expect(await readStopStream(Readable.from([]))).toBe('');
+  });
+
+  it('drains what is over 16 MiB', async () => {
+    let chunks = 0;
+    async function* long() {
+      for (; chunks < 40; chunks++) yield Buffer.alloc(1024 * 1024, 97);
+    }
+    const kept = (await readStopStream(Readable.from(long()))).length;
+    expect(kept).toBeGreaterThanOrEqual(16 * 1024 * 1024);
+    expect(kept).toBeLessThanOrEqual(17 * 1024 * 1024);
+    expect(chunks).toBe(40);
+  });
+
+  it('does not wait for ever for the rest from a harness that never closes its end', async () => {
+    const stream = new PassThrough();
+    stream.write(Buffer.alloc(2 * 1024 * 1024, 97));
+    expect(await readStopStream(stream)).toHaveLength(2 * 1024 * 1024);
+    // It still takes what comes, so a slow harness gets no broken pipe.
+    await new Promise<void>((resolve, reject) => {
+      stream.write(Buffer.alloc(1024 * 1024, 97), (err) => (err ? reject(err) : resolve()));
+    });
+    expect(stream.destroyed).toBe(false);
+  }, 20_000);
 });

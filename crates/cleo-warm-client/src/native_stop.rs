@@ -15,7 +15,8 @@
 //!    (`?` or a written-decision cue, unless skipped by `CLEO_ASK_ENFORCE=off`,
 //!    `stop_hook_active`, `loop_count >= 1`, or Codex outside a CLEO project)
 //!    falls through to Node unchanged with the exact buffered stdin payload.
-//! 3. Otherwise, exits `0` natively without starting Node (firing a detached
+//! 3. Any Stop over 1 MiB, and any stdin that breaks off, is Node's to decide (T16789).
+//! 4. Otherwise, exits `0` natively without starting Node (firing a detached
 //!    `--refresh-lead-checkpoint` child only when `CLEO_AGENT_ROLE=lead` or an
 //!    active bound session candidate exists in `.cleo/cleo.db`).
 
@@ -25,9 +26,14 @@ use cleo_store::{ProjectStore, StoreError, utc_rfc3339_millis};
 use serde_json::Value;
 use std::io::{IsTerminal, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Matches `MAX_STDIN_BYTES` in `packages/cleo/src/cli/hook-entry.ts`.
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
+/// Most of an oversized Stop handed to Node. Matches `MAX_STOP_BYTES` in `hook-entry.ts`.
+const MAX_STOP_BYTES: usize = 16 * 1024 * 1024;
+/// Longest wait for the rest of an oversized Stop. Matches `STOP_REST_MS` in `hook-entry.ts`.
+const STOP_REST_LIMIT: Duration = Duration::from_secs(2);
 /// Matches `TRANSCRIPT_TAIL_BYTES` in `packages/cleo/src/cli/ask-enforce-entry.ts`.
 const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 
@@ -132,9 +138,10 @@ pub fn try_native_stop(args: &[String], bin_dir: Option<&Path>) -> StopOutcome {
     };
 
     let stdin_bytes = read_bounded_stdin();
-    let payload = if stdin_bytes.len() > MAX_STDIN_BYTES {
-        None
-    } else {
+    if stdin_bytes.len() > MAX_STDIN_BYTES {
+        return StopOutcome::Fallback(read_rest_of_stdin(stdin_bytes));
+    }
+    let payload = {
         let Ok(stdin_text) = std::str::from_utf8(&stdin_bytes) else {
             return StopOutcome::Fallback(stdin_bytes);
         };
@@ -194,18 +201,52 @@ pub fn try_native_stop(args: &[String], bin_dir: Option<&Path>) -> StopOutcome {
 }
 
 /// Read stdin up to `MAX_STDIN_BYTES + 1` bytes (empty when stdin is a terminal),
-/// matching `readProcessStdin` in `packages/cleo/src/cli/hook-entry.ts`.
+/// matching `readStopStream` in `packages/cleo/src/cli/hook-entry.ts`.
 fn read_bounded_stdin() -> Vec<u8> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Vec::new();
     }
     let mut buf = Vec::new();
-    let _ = stdin
+    let read = stdin
         .lock()
         .take((MAX_STDIN_BYTES + 1) as u64)
         .read_to_end(&mut buf);
+    if read.is_err() && buf.is_empty() {
+        // A failed read is no empty Stop: Node takes this for an input that broke off.
+        buf.push(b'{');
+    }
     buf
+}
+
+/// Read what follows an oversized `start` to its end, so the harness can finish its write (T16789).
+/// Keeps up to `MAX_STOP_BYTES` and waits at most `STOP_REST_LIMIT`; the thread goes on reading
+/// while Node runs.
+fn read_rest_of_stdin(start: Vec<u8>) -> Vec<u8> {
+    let (chunks, received) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            match stdin.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => drop(chunks.send(chunk[..n].to_vec())),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let mut kept = start;
+    let deadline = Instant::now() + STOP_REST_LIMIT;
+    // The clock is checked each time: a writer that never pauses always has a chunk ready.
+    while let Some(left) = deadline.checked_duration_since(Instant::now())
+        && let Ok(chunk) = received.recv_timeout(left)
+    {
+        if kept.len() < MAX_STOP_BYTES {
+            kept.extend_from_slice(&chunk);
+        }
+    }
+    kept
 }
 
 fn env_home_dir() -> Option<PathBuf> {
