@@ -33,6 +33,7 @@ const HIDDEN: &str = "Names that start with a dot are left out";
 const DEPENDENCIES: &str = "Installed dependencies are left out";
 const OUTPUT: &str = "Folder of build output that Git does not track";
 const BY_GIT: &str = "Ignored by a Git rule";
+const NO_GIT: &str = "Git was not found: a tracked file that an ignore rule names is left out";
 const BY_CLEO: &str = "Ignored by .cleoignore";
 
 /// A file that belongs to the project.
@@ -63,6 +64,8 @@ struct Repository {
     /// Path of the repository below the root, with a final slash.
     prefix: String,
     tracked: Tracked,
+    /// Git is not installed, so nothing is known to be tracked.
+    without_git: bool,
     /// `.git/info/exclude`, then the global file.
     general: Vec<Gitignore>,
 }
@@ -185,6 +188,7 @@ fn open_repository(
         return Ok(Repository {
             prefix,
             tracked: Tracked::default(),
+            without_git: false,
             general: Vec::new(),
         });
     };
@@ -192,6 +196,7 @@ fn open_repository(
         folder,
         git::time_limit(options.git_timeout, options.known_files),
     )?;
+    let without_git = tracked.is_none();
     let limit = git::time_limit(options.git_timeout, Some(0));
     let global = git::global_excludes(folder, limit)?;
     let own = common_folder(top).join("info").join("exclude");
@@ -203,7 +208,8 @@ fn open_repository(
         .collect();
     Ok(Repository {
         prefix,
-        tracked,
+        tracked: tracked.unwrap_or_default(),
+        without_git,
         general,
     })
 }
@@ -297,6 +303,12 @@ impl Folder {
 
 fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError> {
     let mut listing = Listing::default();
+    let prefix = folder.repository.prefix.trim_end_matches('/');
+    if folder.repository.without_git && folder.path == prefix {
+        // Files are only left out by this, never taken in by mistake.
+        let path = if prefix.is_empty() { "." } else { prefix };
+        listing.leave_out(path.to_owned(), FileStatus::Failed, NO_GIT);
+    }
     let entries = match fs::read_dir(&folder.absolute) {
         Ok(entries) => entries,
         Err(error) => {

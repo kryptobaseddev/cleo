@@ -489,6 +489,38 @@ fn a_git_that_gives_no_answer_is_an_error_that_explains_itself() {
     assert!(start.elapsed() < Duration::from_secs(20));
 }
 
+/// Runs in a process of its own, where no Git can be found.
+#[test]
+#[ignore = "started by a_scan_without_git_says_so"]
+fn scan_in_a_place_without_git() {
+    let root = std::env::var_os("SCAN_ROOT").unwrap();
+    let result = scan_all(Path::new(&root));
+    assert_eq!(paths(&result), ["a.ts"]);
+    assert_eq!(reason(&result, "secret.ts"), "Ignored by a Git rule");
+    assert!(reason(&result, ".").starts_with("Git was not found"));
+}
+
+#[test]
+fn a_scan_without_git_says_so() {
+    let folder = project(&[
+        ("a.ts", ""),
+        ("secret.ts", ""),
+        (".gitignore", "secret.ts\n"),
+    ]);
+    git(folder.path(), &["init", "--quiet"]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "scan_in_a_place_without_git", "--ignored"])
+        .env("SCAN_ROOT", folder.path())
+        .env("PATH", folder.path())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_broken_repository_is_an_error() {
     let folder = project(&[("a.ts", ""), (".git/HEAD", "nonsense")]);

@@ -1,6 +1,6 @@
 //! The little that only Git knows: which files it tracks.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -72,12 +72,14 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     git.is_file() || git.join("HEAD").exists()
 }
 
-/// Lists what Git tracks below `root`.
-pub(crate) fn tracked(root: &Path, limit: Duration) -> Result<Tracked, ScanError> {
-    run(root, &["ls-files", "-z", "--cached"], limit).map(|list| Tracked::from_list(&list))
+/// Lists what Git tracks below `root`. `None` when Git is not installed.
+pub(crate) fn tracked(root: &Path, limit: Duration) -> Result<Option<Tracked>, ScanError> {
+    let list = run(root, &["ls-files", "-z", "--cached"], limit)?;
+    Ok(list.map(|list| Tracked::from_list(&list)))
 }
 
-/// File with the ignore rules of the user, wherever the settings name it.
+/// File with the ignore rules of the user, wherever the settings name it. This
+/// is one question to Git. Without Git it is the place Git would take itself.
 pub(crate) fn global_excludes(root: &Path, limit: Duration) -> Result<Option<PathBuf>, ScanError> {
     let args = [
         "config",
@@ -87,7 +89,7 @@ pub(crate) fn global_excludes(root: &Path, limit: Duration) -> Result<Option<Pat
         "--get",
         "core.excludesFile",
     ];
-    let text = run(root, &args, limit)?;
+    let text = run(root, &args, limit)?.unwrap_or_default();
     let text = String::from_utf8_lossy(&text);
     let text = text.trim();
     if !text.is_empty() {
@@ -101,11 +103,22 @@ pub(crate) fn global_excludes(root: &Path, limit: Duration) -> Result<Option<Pat
     Ok(base.map(|base| base.join("git").join("ignore")))
 }
 
-fn run(root: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, ScanError> {
+/// How one call ended.
+enum Answer {
+    Text(Vec<u8>),
+    Late,
+    NoGit,
+}
+
+/// Asks Git, and once more with more time when it was late. `None` when Git is
+/// not installed.
+fn run(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>>, ScanError> {
     let retry = limit.saturating_mul(RETRY_FACTOR);
     for limit in [limit, retry] {
-        if let Some(output) = attempt(root, args, limit)? {
-            return Ok(output);
+        match attempt(root, args, limit)? {
+            Answer::Text(output) => return Ok(Some(output)),
+            Answer::NoGit => return Ok(None),
+            Answer::Late => {}
         }
     }
     Err(ScanError::Git {
@@ -119,8 +132,8 @@ fn run(root: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, ScanError
     })
 }
 
-/// Runs Git once. `None` when the time was over.
-fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>>, ScanError> {
+/// Runs Git once.
+fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Answer, ScanError> {
     let failed = |what: String| ScanError::Git {
         message: format!("`git {}` failed: {what}", args.join(" ")),
     };
@@ -141,7 +154,11 @@ fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| failed(error.to_string()))?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Answer::NoGit),
+        Err(error) => return Err(failed(error.to_string())),
+    };
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(failed("its output could not be read".to_owned()));
     };
@@ -165,7 +182,7 @@ fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>
                 // them, so nobody waits for them here.
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(None);
+                return Ok(Answer::Late);
             }
             Ok(None) => {
                 thread::sleep(pause);
@@ -179,7 +196,7 @@ fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>
         return Err(failed(String::from_utf8_lossy(&text).trim().to_owned()));
     }
     match output.join() {
-        Ok(Ok(bytes)) => Ok(Some(bytes)),
+        Ok(Ok(bytes)) => Ok(Answer::Text(bytes)),
         Ok(Err(error)) => Err(failed(error.to_string())),
         Err(_) => Err(failed("its output could not be read".to_owned())),
     }
