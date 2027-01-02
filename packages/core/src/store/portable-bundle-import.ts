@@ -144,6 +144,8 @@ export interface ImportPortableBundleInput {
    * other file is placed. The cloud vault keeps machine-local files this way.
    */
   machineLocalFile?: (relPath: string) => 'keep' | 'skip' | null;
+  /** Databases of the destination that stay as they are; the bundle's are not placed (T16899). */
+  keepDatabase?: (relPath: string) => boolean;
 }
 
 /**
@@ -594,7 +596,7 @@ export function replacePortableFile(
 function placeSection(
   stagingDir: string,
   plan: Placement,
-  machineLocalFile: ImportPortableBundleInput['machineLocalFile'],
+  { machineLocalFile, keepDatabase }: ImportPortableBundleInput,
 ): { files: number; dbs: number; kept: string[] } {
   fs.mkdirSync(plan.destDir, { recursive: true });
   const kept: string[] = [];
@@ -611,7 +613,9 @@ function placeSection(
   }
   // A database in a folder that never leaves the device stays out too (T16694), of the checks as well.
   plan.section.databases = plan.section.databases.filter(
-    (d) => !(isDeviceOnlyPath(d.relPath) && machineLocalFile?.(d.relPath) === 'skip'),
+    (d) =>
+      !(isDeviceOnlyPath(d.relPath) && machineLocalFile?.(d.relPath) === 'skip') &&
+      keepDatabase?.(d.relPath) !== true,
   );
   for (const d of plan.section.databases) {
     const src = path.join(stagingDir, d.bundlePath);
@@ -913,7 +917,7 @@ export async function importPortableBundle(
     // ----- 5. place + 6. verify counts ------------------------------------
     const sections: PortableImportSectionResult[] = [];
     for (const plan of plans) {
-      const written = placeSection(extractDir, plan, input.machineLocalFile);
+      const written = placeSection(extractDir, plan, input);
       const counts = compareCounts(plan);
       const hashes = await compareHashes(
         plan,

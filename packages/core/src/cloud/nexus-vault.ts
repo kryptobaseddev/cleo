@@ -5412,6 +5412,62 @@ async function editedSinceSync(t: VaultTarget, synced: VaultStreamState): Promis
   return edited;
 }
 
+/**
+ * The databases here, among those a snapshot would place, whose data is in none of `known`: what the
+ * snapshot and the last sync hold. One that cannot be read counts (T16899).
+ */
+function ownDatabases(
+  t: VaultTarget,
+  placed: ReadonlyArray<{ relPath: string }>,
+  known: ReadonlyArray<VaultManifest['tables']>,
+): string[] {
+  return placed
+    .map((d) => d.relPath)
+    .filter((rel) => !staysHere(t, rel) && fs.existsSync(path.join(sectionRootOf(t), rel)))
+    .filter((rel) => {
+      try {
+        const here = vaultDatabaseEntry(path.join(sectionRootOf(t), rel), {
+          hashKey: hashKeyOf(t.dataKey),
+          root: null,
+        });
+        const same = (x: VaultManifest['tables']) => x[vaultDatabaseKey(rel)]?.hash === here.hash;
+        return here.rows > 0 && !known.some(same);
+      } catch {
+        return true;
+      }
+    });
+}
+
+/** Refuse a restore that would pass by an old database with rows (T16899). */
+function assertNoOldStore(t: VaultTarget, oldStores: readonly string[], force: boolean): void {
+  if (oldStores.length === 0 || force) return;
+  throw vaultError(
+    'E_NEXUS_VAULT_LOCAL_CHANGES',
+    `${t.storeRoot} holds data of an older CLEO (${oldStores.join(', ')}) that was never moved or synced; restoring would pass it by`,
+    `nothing was changed. To keep that data as this store's own, run \`cleo exodus migrate\` in ${t.storeRoot}; to restore anyway, pass --force (a safety backup is taken first)`,
+  );
+}
+
+/**
+ * The safety copy of a store without a `cleo.db`, read back and checked against its own hashes
+ * before anything is replaced (T16899).
+ *
+ * @returns The bundle and the databases it holds.
+ */
+async function checkedSafetyBundle(
+  t: VaultTarget,
+): Promise<{ bundle: string; databases: Set<string> }> {
+  const bundle = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
+  const dir = tempDir('cleo-vault-safety-');
+  try {
+    const { manifest } = await extractPortableBundle(bundle, dir);
+    const section = t.scope === 'global' ? manifest.global?.home : manifest.projects[0];
+    return { bundle, databases: new Set(section?.databases.map((d) => d.relPath)) };
+  } finally {
+    releaseScratch(dir);
+  }
+}
+
 /** @param seen - Receives the stream's head as the server gave it when the restore began. */
 async function restoreNexusVaultImpl(
   opts: NexusVaultRestoreOptions,
@@ -5604,19 +5660,14 @@ async function restoreNexusVaultImpl(
     }
   }
   // T16899: an old database beside which no `cleo.db` was ever made holds work no snapshot knows.
-  const oldStores = hasLocal ? [] : await oldStoresWithRows(t);
-  if (oldStores.length > 0 && !force) {
-    throw vaultError(
-      'E_NEXUS_VAULT_LOCAL_CHANGES',
-      `${t.storeRoot} holds data of an older CLEO (${oldStores.join(', ')}) that was never moved or synced; restoring would pass it by`,
-      `nothing was changed. To keep that data as this store's own, run \`cleo exodus migrate\` in ${t.storeRoot}; to restore anyway, pass --force (a safety backup is taken first)`,
-    );
-  }
+  if (!hasLocal) assertNoOldStore(t, await oldStoresWithRows(t), force);
   // Local files this store never synced (no synced snapshot to judge them by)
   // are kept as they are without --force: never overwritten, never removed (T13020).
-  // Without any database no safety backup can hold them, so there --force keeps them too (T16899).
-  const keepUnsynced = !last && (hasLocal ? !force : oldStores.length === 0);
-  const editedHere = hasLocal || !synced ? new Set<string>() : await editedSinceSync(t, synced);
+  // Without a `cleo.db` --force keeps them too (T16899).
+  const keepUnsynced = !last && (!hasLocal || !force);
+  let editedHere = new Set<string>();
+  // Databases here that the snapshot's never replace (T16899).
+  let keptDatabases = new Set<string>();
   const work = tempDir('cleo-vault-restore-');
   // T13258: the restore-in-progress marker, held from before the safety backup
   // until the placement is done; every store open refuses meanwhile.
@@ -5640,12 +5691,6 @@ async function restoreNexusVaultImpl(
     if (hasLocal) {
       safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
       safety = await safetyInventory(safetyBackup, t);
-    } else if (oldStores.length > 0) {
-      safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
-      warnings.push({
-        code: 'W_NEXUS_VAULT_OLD_STORE',
-        message: `data of an older CLEO in ${t.storeRoot} (${oldStores.join(', ')}) is not in the restored store; the old file(s) stay where they are, and the safety backup ${safetyBackup} holds them with the files that were there`,
-      });
     }
     let tables = 0;
     // Every path the snapshot lists in its section; the rest of the inventory is removed.
@@ -5679,6 +5724,7 @@ async function restoreNexusVaultImpl(
         // This machine keeps its own link, worktree index, scratch, git-tracked
         // files and never-synced files (T13005, T13019, T13020).
         machineLocalFile: placement,
+        keepDatabase: (rel) => keptDatabases.has(rel),
         onStaged: async (extractDir, manifest) => {
           // A project restored onto this machine never lands on another project (T12976).
           if (opts.projectId && !force) {
@@ -5720,6 +5766,58 @@ async function restoreNexusVaultImpl(
           }
           for (const p of snapshotGitTracked(manifest, t)) snapshotTracked.add(p);
           for (const [p, digest] of staged.files) snapshotFiles.set(p, digest);
+          fs.mkdirSync(path.dirname(t.dbPath), { recursive: true });
+          marker ??= holdRestoreMarker(t.dbPath, 'vault');
+          if (!hasLocal) {
+            // T16899: the download took a while and nothing held the folder. Look again under the
+            // marker; an older CLEO does not know the marker, so its database is never replaced.
+            if (fs.existsSync(t.dbPath)) {
+              throw vaultError(
+                'E_NEXUS_VAULT_STORE_BUSY',
+                `another process made ${t.dbPath} while the snapshot was downloaded; nothing was replaced`,
+                'run the command again while no other cleo works in this store',
+              );
+            }
+            const oldStores = await oldStoresWithRows(t);
+            assertNoOldStore(t, oldStores, force);
+            if (synced) editedHere = await editedSinceSync(t, synced);
+            const root = sectionRootOf(t);
+            const differing = ownDatabases(t, section?.databases ?? [], [
+              staged.vault.tables,
+              ...(last ? [last.manifest.tables] : []),
+            ]).filter((rel) => !oldStores.includes(rel));
+            // Git's own copy stays, as with files; when git cannot say, every database does.
+            const gits = (rel: string) => git.mode === 'unknown' || git.tracked.has(rel);
+            keptDatabases = new Set([
+              ...oldStores,
+              ...(section?.databases ?? []).map((d) => d.relPath).filter((rel) => gits(rel)),
+            ]);
+            const own = differing.filter((rel) => !gits(rel));
+            // No safety backup can be made of them without a `cleo.db`, so --force changes nothing here.
+            if (own.length > 0) {
+              throw vaultError(
+                'E_NEXUS_VAULT_LOCAL_CHANGES',
+                `${root} holds database(s) with data the snapshot does not have (${own.join(', ')}); restoring would replace them`,
+                'nothing was changed. Move them out of the folder, then run the command again',
+              );
+            }
+            const keptByGit = differing.filter((rel) => gits(rel));
+            if (keptByGit.length > 0) {
+              warnings.push({
+                code: 'W_NEXUS_VAULT_KEPT_LOCAL',
+                message: `kept the database(s) ${keptByGit.join(', ')} of this Git checkout in place of the snapshot's`,
+              });
+            }
+            if (oldStores.length > 0) {
+              const copy = await checkedSafetyBundle(t);
+              safetyBackup = copy.bundle;
+              const uncopied = oldStores.filter((rel) => !copy.databases.has(rel));
+              warnings.push({
+                code: 'W_NEXUS_VAULT_OLD_STORE',
+                message: `data of an older CLEO in ${t.storeRoot} (${oldStores.join(', ')}) is not in the restored store; the old file(s) stay where they are; safety backup: ${safetyBackup}${uncopied.length > 0 ? `, without ${uncopied.join(', ')}, which cannot be read` : ''}`,
+              });
+            }
+          }
           if ((keepUnsynced || editedHere.size > 0) && git.mode !== 'unknown') {
             const sectionRoot = sectionRootOf(t);
             const snapshotRoot = manifest.projects[0]?.originalPath ?? null;
@@ -5741,8 +5839,6 @@ async function restoreNexusVaultImpl(
             }
           }
           // Checked again under the lock, with the marker held.
-          fs.mkdirSync(path.dirname(t.dbPath), { recursive: true });
-          marker ??= holdRestoreMarker(t.dbPath, 'vault');
           if (hasLocal) await assertStoreQuiescent(t);
           if (!marker.intact()) {
             throw vaultError(

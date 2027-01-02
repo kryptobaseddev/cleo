@@ -68,6 +68,7 @@ import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
 import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
+import { extractPortableBundle } from '../../store/portable-bundle-import.js';
 import { PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
 import { holdRestoreMarker, RESTORE_MARKER_MAX_AGE_MS } from '../../store/restore-marker.js';
@@ -2208,6 +2209,104 @@ describe('cloud vault restore and verify across two devices', () => {
       expect(said).toContain(r.safetyBackup ?? '-');
       expect(fs.existsSync(inCleo(c, 'tasks.db'))).toBe(true);
       expect(taskCount(c)).toBe(5);
+    });
+
+    it.each([
+      false,
+      true,
+    ])('an older CLEO that writes during the download loses nothing (force: %s)', async (force) => {
+      const c = await fresh();
+      fs.mkdirSync(path.join(c.root, '.cleo'), { recursive: true });
+      // After the first look, before the restore holds the folder. It knows no marker.
+      importHooks.beforeImport = () => {
+        oldStore(c, 2);
+        fs.writeFileSync(inCleo(c, 'config.json'), '{"mine":true}');
+      };
+      if (force) {
+        const r = await into(c, { force });
+        const copy = path.join(base, 'copy');
+        fs.mkdirSync(copy);
+        const { extractDir, manifest } = await extractPortableBundle(r.safetyBackup ?? '', copy);
+        const kept = manifest.projects[0]?.databases.find((d) => d.relPath === 'tasks.db');
+        const db = new DatabaseSync(path.join(extractDir, kept?.bundlePath ?? '-'));
+        expect(db.prepare('SELECT count(*) AS n FROM tasks').get()).toEqual({ n: 2 });
+        db.close();
+      } else {
+        const err = await failure(into(c));
+        expect(err).toMatchObject({ code: 'E_NEXUS_VAULT_LOCAL_CHANGES' });
+        expect(fs.readdirSync(path.join(c.root, '.cleo')).sort()).toEqual([
+          'config.json',
+          'tasks.db',
+        ]);
+      }
+      expect(fs.readFileSync(inCleo(c, 'config.json'), 'utf8')).toBe('{"mine":true}');
+      const db = new DatabaseSync(inCleo(c, 'tasks.db'));
+      expect(db.prepare('SELECT count(*) AS n FROM tasks').get()).toEqual({ n: 2 });
+      db.close();
+    });
+
+    it('a cleo.db made during the download is not replaced', async () => {
+      const c = await fresh();
+      fs.mkdirSync(path.join(c.root, '.cleo'), { recursive: true });
+      importHooks.beforeImport = () => fs.writeFileSync(inCleo(c, 'cleo.db'), 'new here');
+      expect((await failure(into(c))).code).toBe('E_NEXUS_VAULT_STORE_BUSY');
+      expect(fs.readFileSync(inCleo(c, 'cleo.db'), 'utf8')).toBe('new here');
+      expect(fs.readdirSync(path.join(c.root, '.cleo'))).toEqual(['cleo.db']);
+    });
+
+    it('--force keeps an old database also when the snapshot has one of that name', async () => {
+      const { a } = await twoMachines();
+      oldStore(a, 1);
+      await on(a, () => pushNexusVault(vopts(a)));
+      const c = await machine('c', '0198a1b2-0000-7000-8000-0000000000d3', uuidv7());
+      oldStore(c, 3);
+      const before = fs.readFileSync(inCleo(c, 'tasks.db'));
+      expect((await into(c, { force: true })).status).toBe('restored');
+      expect(fs.readFileSync(inCleo(c, 'tasks.db')).equals(before)).toBe(true);
+    });
+
+    it('a database of its own in llmtxt/ or blobs/ is never replaced; one that Git tracks is kept and named', async () => {
+      const own = ['blobs/manifest.db', 'llmtxt/llmtxt.db'];
+      const put = (m: Machine, rel: string, value: string) => {
+        fs.mkdirSync(path.dirname(inCleo(m, rel)), { recursive: true });
+        const db = new DatabaseSync(inCleo(m, rel));
+        db.exec('CREATE TABLE IF NOT EXISTS notes (v TEXT)');
+        db.prepare('INSERT INTO notes VALUES (?)').run(value);
+        db.close();
+      };
+      const notes = (file: string) => {
+        const db = new DatabaseSync(file, { readOnly: true });
+        try {
+          return db.prepare('SELECT v FROM notes').all();
+        } finally {
+          db.close();
+        }
+      };
+      const { a } = await twoMachines();
+      for (const rel of own) put(a, rel, 'from a');
+      await on(a, () => pushNexusVault(vopts(a)));
+      const c = await machine('c', '0198a1b2-0000-7000-8000-0000000000d3', uuidv7());
+      for (const rel of own) put(c, rel, 'mine');
+      const err = await failure(into(c));
+      expect(err.code).toBe('E_NEXUS_VAULT_LOCAL_CHANGES');
+      for (const rel of own) {
+        expect(err.message).toContain(rel);
+        expect(notes(inCleo(c, rel))).toEqual([{ v: 'mine' }]);
+      }
+      expect(fs.existsSync(inCleo(c, 'cleo.db'))).toBe(false);
+
+      execFileSync('git', ['init', '-q'], { cwd: c.root });
+      execFileSync('git', ['add', '-f', '.cleo/blobs/manifest.db'], { cwd: c.root });
+      expect((await failure(into(c))).message).not.toContain('blobs/manifest.db');
+      expect((await failure(into(c, { force: true }))).message).toContain('llmtxt/llmtxt.db');
+      expect(notes(inCleo(c, 'llmtxt/llmtxt.db'))).toEqual([{ v: 'mine' }]);
+      fs.rmSync(inCleo(c, 'llmtxt/llmtxt.db'));
+      const r = await into(c);
+      expect(r.status).toBe('restored');
+      expect(notes(inCleo(c, 'blobs/manifest.db'))).toEqual([{ v: 'mine' }]);
+      expect(notes(inCleo(c, 'llmtxt/llmtxt.db'))).toEqual([{ v: 'from a' }]);
+      const kept = r.warnings.find((w) => w.code === 'W_NEXUS_VAULT_KEPT_LOCAL')?.message;
+      expect(kept).toContain('blobs/manifest.db');
     });
 
     it('goes on next to an old database without rows', async () => {
