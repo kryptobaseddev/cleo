@@ -44,6 +44,7 @@ type StandInOptions = {
   shouldStop?: () => string | null;
   callModels?: boolean;
   learnWeights?: boolean;
+  maxEnded?: number;
 };
 type StandInResult = { stoppedBefore?: { step: string; reason: string } };
 const lifecycle = vi.hoisted(() => ({
@@ -503,15 +504,15 @@ describe('cleo maintain core (T14749)', () => {
     }
   });
 
-  it('MT-11: a pass never lets the consolidation call a model or learn link weights (T15926, T15928)', async () => {
+  it('MT-11: a pass calls no model, learns no link weights and has one limit for what it ends (T15926, T15928, T16866)', async () => {
     const target = await makeProject('no-model');
     const seen: unknown[] = [];
     lifecycle.standIn = async (_root, options) => {
-      seen.push(options.callModels, options.learnWeights);
+      seen.push(options.callModels, options.learnWeights, options.maxEnded);
     };
     const { runMaintain } = await import('../maintain.js');
     await runMaintain({ targets: [target] });
-    expect(seen).toEqual([false, false]);
+    expect(seen).toEqual([false, false, 50]);
   });
 
   it('MT-13: a check-only pass reads every store and writes nothing (T15926)', async () => {

@@ -365,7 +365,8 @@ function readReceipt(
  * (every planned link is tried, and only rows carrying the run's pointer and
  * timestamp change). A receipt of {@link repairObservationLinks} puts both columns of its
  * rows back, except where one was changed again since: those are named in `skipped`. A receipt of
- * an eviction (T15929) brings its rows back in every table it changed.
+ * an eviction (T15929), a prune sweep or a fold of equal patterns (T16866) brings its rows back in
+ * every table it changed.
  *
  * @param projectRoot - Project whose brain the run changed.
  * @param receiptPath - The receipt the run wrote.
@@ -407,7 +408,12 @@ export async function rollbackObservationSupersede(
   if (!nativeDb) throw new Error('BRAIN database unavailable for the supersede rollback');
   if (receipt.kind === 'evict') {
     return {
-      restored: restoreEvictedMemoriesNative(nativeDb, receipt.rows, receipt.evictedAt),
+      restored: restoreEvictedMemoriesNative(
+        nativeDb,
+        receipt.rows,
+        receipt.evictedAt,
+        receipt.keepers,
+      ),
       deleted: 0,
     };
   }

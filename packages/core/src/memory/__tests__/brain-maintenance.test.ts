@@ -391,6 +391,40 @@ describe('runPruneSweep — Step 9f prune sweep', () => {
     expect(first.invalidated).toBe(5);
     expect(second.invalidated).toBe(0);
   });
+
+  it('never ends a decision or a verified row, and a dry run counts what the run ends (T16865)', async () => {
+    const db = await openBrainDb(tempDir);
+    ensurePruneCol(db);
+    for (const id of ['noise', 'verified'])
+      insertObs(db, {
+        id,
+        pruneCandidate: 1,
+        qualityScore: 0.05,
+        citationCount: 0,
+        ageOffsetDays: -40,
+      });
+    db.prepare("UPDATE brain_observations SET verified = 1 WHERE id = 'verified'").run();
+    const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+    const accessor = await getBrainAccessor(tempDir);
+    await accessor.addDecision({
+      id: 'D-noise',
+      type: 'technical',
+      decision: 'a decision',
+      rationale: 'a reason',
+      confidence: 'low',
+      qualityScore: 0.05,
+      createdAt: '2020-01-01 00:00:00',
+    });
+    db.prepare("UPDATE brain_decisions SET prune_candidate = 1 WHERE id = 'D-noise'").run();
+
+    const { runPruneSweep } = await import('../brain-maintenance.js');
+    const dry = await runPruneSweep(tempDir);
+    const run = await runPruneSweep(tempDir, { dryRun: false });
+    expect([dry.wouldInvalidate, run.invalidated]).toEqual([1, 1]);
+    expect(run.byTable).toEqual(dry.byTable);
+    expect(run.receipt?.ids).toEqual({ brain_observations: ['noise'] });
+  });
+
   // =========================================================================
   // T13062: dry run is the default; the cap is configurable
   // =========================================================================
