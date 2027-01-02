@@ -204,6 +204,20 @@ describe('T14197 — docs full-text index', () => {
     ]);
   });
 
+  it('T16772: every later delete leaves the connection writable too', async () => {
+    // From the third one on, the row that makes the number small is there already: an upsert
+    // would update it and leave the number as it was.
+    const slugs = ['cellar', 'garden', 'harvest', 'meadow', 'orchard'];
+    for (const slug of slugs) await seed(slug, `${slug} parsnips`);
+    await syncDocsFts(projectRoot);
+    for (const slug of slugs.slice(0, 4)) {
+      await removeDoc(slug);
+      expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1 });
+      await expectWritable();
+    }
+    expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual(['orchard']);
+  });
+
   it('T16772: a delete that fails leaves the index as it was and the connection writable', async () => {
     for (const slug of ['garden', 'harvest', 'orchard']) await seed(slug, `${slug} parsnips`);
     await syncDocsFts(projectRoot);
