@@ -572,9 +572,10 @@ jobs:
         run: node scripts/lint-adr-index-jsonl-frozen.mjs --check-no-growth --base=origin/main
       # T9809 / Saga T9800 SG-WORKTREE-CANON — D009 council verdict:
       # Rejects any git worktree whose path is outside the canonical XDG
-      # location `<cleoHome>/worktrees/<projectHash>/<taskId>/`, and also
+      # location `~/Worktrees.noindex/<project>/<taskId>/` (T14803), and also
       # rejects a `worktrees/` *directory* under `<repo>/.cleo/` (only the
-      # sentinel file `.cleo/worktrees.json` is allowed).
+      # sentinel file `.cleo/worktrees.json` is allowed). It also fails on a
+      # shipped text that names another place than the code (T16744).
       # Pure static analysis of live git state — no user input flows here.
       - name: Worktree Location Lint (T9809)
         if: ${{ !cancelled() }}

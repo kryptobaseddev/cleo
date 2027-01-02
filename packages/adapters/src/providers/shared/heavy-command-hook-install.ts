@@ -807,7 +807,7 @@ export const MISSING_OWNER_CLI =
   `/usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2; ` +
   'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0';
 
-/** A failed write blocks display. Never pipe a permission decision to the harness. */
+/** The hook refuses a subagent's question; a failed save only warns (T16711). Never pipe a permission decision to the harness. */
 export const NATIVE_OWNER_PARK_COMMAND =
   `command -v cleo >/dev/null 2>&1 || { ${MISSING_OWNER_CLI}; }; ` + LEGACY_OWNER_PARK_COMMAND;
 

@@ -895,6 +895,7 @@ export async function endStaleSessions(
     idle.map((s) => s.id),
     projectRoot,
     opts.isHarnessLive,
+    { requirePlace: true },
   );
 
   const excluded: Array<{ sessionId: string; reason: SessionEndStaleExclusion }> = [];

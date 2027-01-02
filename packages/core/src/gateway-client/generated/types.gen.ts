@@ -1435,6 +1435,39 @@ export type QueryTasksPlanResponses = {
 
 export type QueryTasksPlanResponse = QueryTasksPlanResponses[keyof QueryTasksPlanResponses];
 
+export type QueryTasksPlansData = {
+    body?: {
+        /**
+         * Task id, slug or plain words; every open plan without it
+         */
+        query?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/tasks/plans';
+};
+
+export type QueryTasksPlansResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type QueryTasksPlansResponse = QueryTasksPlansResponses[keyof QueryTasksPlansResponses];
+
 export type QueryTasksCompletionListData = {
     body: {
         /**
@@ -10508,9 +10541,9 @@ export type QueryAdminBackupResponse = QueryAdminBackupResponses[keyof QueryAdmi
 export type MutateAdminBackupData = {
     body?: {
         /**
-         * Omit to create a backup; restore takes backupId, restore.file takes file
+         * Omit to create a backup; restore, keep and release take backupId, restore.file takes file
          */
-        action?: 'restore' | 'restore.file';
+        action?: 'restore' | 'restore.file' | 'keep' | 'release';
         /**
          * Kind of the new backup, a plain name (default: snapshot)
          */
@@ -10520,11 +10553,19 @@ export type MutateAdminBackupData = {
          */
         note?: string;
         /**
-         * ID of the backup to restore
+         * Keep the new backup from every rotation, and why
+         */
+        keep?: string;
+        /**
+         * keep, release: why
+         */
+        reason?: string;
+        /**
+         * ID of the backup to restore, keep or release
          */
         backupId?: string;
         /**
-         * Which backup to restore: of this project (default) or of the global store
+         * Which backup the ID names: of this project (default) or of the global store
          */
         scope?: 'project' | 'global';
         /**
@@ -15186,9 +15227,13 @@ export type MutateDocsPublishData = {
          */
         toPath?: string;
         /**
-         * Attachment to publish
+         * Document to publish to a file: a slug or file name (its current version), or an attachment ID or SHA-256 (that version). Required when the owner has several documents
          */
         attachmentId?: string;
+        /**
+         * Check a file publication and report what would be written, without writing. File target only
+         */
+        dryRun?: boolean;
         /**
          * Required document reference for PR publication
          */
@@ -17480,6 +17525,51 @@ export type QueryWorktreeListResponses = {
 };
 
 export type QueryWorktreeListResponse = QueryWorktreeListResponses[keyof QueryWorktreeListResponses];
+
+export type MutateWorktreeCreateData = {
+    body: {
+        /**
+         * Task it is for
+         */
+        taskId: string;
+        /**
+         * Branch, tag or commit to start from (default: the default branch of the remote, fetched now)
+         */
+        base?: string;
+        /**
+         * What it is for; kept in the lifecycle log
+         */
+        purpose?: string;
+        /**
+         * Complete a worktree whose making was cut off
+         */
+        finish?: boolean;
+    };
+    path?: never;
+    query?: never;
+    url: '/v1/worktree/create';
+};
+
+export type MutateWorktreeCreateResponses = {
+    /**
+     * Generic query result — the precise /data shape is not individually contracted. Run with --full to see the verbose record, or --describe for the operation contract.
+     */
+    200: {
+        success: true;
+        data: {
+            [key: string]: unknown;
+        };
+        /**
+         * LAFS response metadata.
+         */
+        meta: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown;
+    };
+};
+
+export type MutateWorktreeCreateResponse = MutateWorktreeCreateResponses[keyof MutateWorktreeCreateResponses];
 
 export type MutateWorktreePruneData = {
     body?: {

@@ -11,6 +11,7 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
+import type { MeaningSearchStatus } from '../memory/search.js';
 import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
 import type { SessionJournalMemorySummary } from '../session-journal.js';
@@ -494,6 +495,8 @@ export interface SessionBriefingMemoryContext {
   recentLearnings: MemoryCompactHit[];
   /** Estimated token weight of this context block. */
   tokensEstimated: number;
+  /** What became of the stored vectors; absent when the context could not be read (T16150). */
+  meaningSearch?: MeaningSearchStatus;
 }
 
 /** Info about the last ended session, for session-start continuity. */
@@ -749,10 +752,11 @@ export interface SessionEndStaleResult {
 /**
  * What a session end did with the harness's AgentMBX mailbox (T15648).
  * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
- * the end: a release was started and the mailbox is gone, but no receipt proves
- * it, so each later end looks the receipt up again. `open` ends the session but
- * leaves the mailbox held: AgentMBX names the calling conversation as its holder
- * and cannot verify it, so only that conversation can give it up (T16186).
+ * the end: a release was sent, the mailbox is still held under the same claim and
+ * no receipt proves the outcome, so each later end looks the receipt up again.
+ * `open` ends the session but leaves its own mailbox held: AgentMBX cannot verify
+ * the calling conversation (T16186), has no proof of the claim, or refuses the
+ * release (T16738). `reason` names the conversation, and only that one can give it up.
  */
 export interface SessionEndMailbox {
   state: 'released' | 'not-held' | 'unchecked' | 'unresolved' | 'open';
@@ -761,6 +765,8 @@ export interface SessionEndMailbox {
   reason?: string;
   /** AgentMBX's id for the release still to be proven, when it returned one. */
   receiptId?: string;
+  /** What this end did not touch because it is not provably this session's, and why (T16738). */
+  left?: string[];
 }
 
 /** A job the ended session registered, for its successor to re-arm (T15648). */

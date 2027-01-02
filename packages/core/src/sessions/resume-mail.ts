@@ -39,7 +39,13 @@ const aggregate = z
           v.lead.stranded - v.lead.strandedUrgent <= v.deliveries - v.urgent)),
   );
 
-async function readBacklog(root: string): Promise<Mail['backlog']> {
+/**
+ * Count the caller's unresolved mail in this project. It reads no message and marks nothing read.
+ *
+ * @param root - Project root.
+ * @returns The counts, or why they are unknown.
+ */
+export async function readBacklog(root: string): Promise<Mail['backlog']> {
   const unavailable = { state: 'unknown', reason: 'unavailable' } as const;
   try {
     const folder = await realpath(root);

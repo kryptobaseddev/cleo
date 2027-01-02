@@ -1,5 +1,4 @@
 /** Launch a reviewed goal through open-goal for the owner, an orchestrator or a lead (T15448). */
-import { spawnSync } from 'node:child_process';
 import {
   appendFileSync,
   closeSync,
@@ -27,8 +26,9 @@ import { GOAL_TICK_PROVIDER_ENV } from '@cleocode/contracts/goal-runtime.js';
 import { z } from 'zod';
 import { safeParseJson } from '../store/parsers.js';
 import { readDraft } from './draft-paths.js';
-import { resolveGoalStartBin } from './runtime.js';
+import { killDescendants, resolveGoalStartBin } from './runtime.js';
 import type { GoalRequestRoute, GoalStartDecision } from './start-authority.js';
+import { awaitEngineStart, oneGoalLine } from './start-child.js';
 import { goalHarnessOf, wireGoalHarness } from './start-wiring.js';
 
 /** The tasks a goal links; none when its draft cannot be read. */
@@ -67,6 +67,11 @@ function refuseUndelegated(
       `Session ${refused.sessionId} is a worker: it may request goal ${slug} but not start it. ${lead} can start or delegate it.`,
       {
         exitCode: ExitCode.VALIDATION_ERROR,
+        // T16745: a lead whose session follows a helper's looks like one until it is proven.
+        details: {
+          ifYouLead:
+            'Claim the lead of this project in AgentMBX under the name of this session (cleo session board --lead shows who holds it), then run it again. The lead of one epic starts from the session cleo orchestrate lead <epicId> gives it.',
+        },
         fix: route?.taskId
           ? `Request it: cleo ask ${route.taskId} --request '${request}'`
           : `Neither this session nor goal ${slug} names a task to ask on. Run cleo focus on the task this is for, then ${start} again for the exact request.`,
@@ -217,7 +222,7 @@ const refusalFixes: Readonly<Record<string, string>> = {
   E_CAPABILITY:
     'Use the OpenCode goal_start tool in a session with the CLEO Goal plugin installed.',
   E_WRITE_REFUSED: 'A newer run record exists; check ocg status --json <slug> before retrying.',
-  E_INTERRUPTED: 'Check ocg status --json <slug> before retrying.',
+  E_INTERRUPTED: 'No run was started. To start it: cleo goal start <slug>',
   E_USAGE: 'Upgrade open-goal to 0.13.3 or later.',
   E_INTERNAL: 'Report the open-goal error, then check ocg status --json <slug>.',
 };
@@ -451,15 +456,20 @@ export async function startGoal(
     // Opened before the launch: a start that cannot be recorded does not happen.
     journal = openJournal(projectRoot);
     // The bin sets source=command in admitStart and authority=guardrail in commitStart.
-    const launch = (flags: readonly string[]) => {
+    const expectedHarness = goalHarnessOf(provider);
+    const matchesRun = (run: GoalRuntimeStart) =>
+      run.slug === slug &&
+      run.lock === lock &&
+      (!needsVerifier ||
+        (run.harness !== 'unknown' && (!expectedHarness || run.harness === expectedHarness)));
+    const launch = async (flags: readonly string[]) => {
       // stderr is captured, not inherited: an older runtime prints prose there.
-      const { status, stdout, stderr, error } = spawnSync(
-        bin.data,
-        ['start', '--json', slug, '--session', session, ...flags],
-        {
+      const { status, stdout, stderr, spawnCode, canRetryUsage } = await awaitEngineStart({
+        bin: bin.data,
+        args: ['start', '--json', slug, '--session', session, ...flags],
+        slug,
+        spawnOptions: {
           cwd: projectRoot,
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
           env: {
             ...process.env,
             [GOAL_TICK_PROVIDER_ENV]: provider,
@@ -470,22 +480,30 @@ export async function startGoal(
                 : undefined,
           },
         },
-      );
+        validateAnswer: (line) => {
+          const body = safeParseJson(line);
+          const run = receipt.safeParse(body);
+          if (run.success && matchesRun(run.data)) return { ok: true };
+          return refusal.safeParse(body).success ? { ok: false } : null;
+        },
+        stopDescendants: killDescendants,
+      });
       // open-goal prints exactly one JSON line on stdout; anything else is unproven.
-      const lines = (stdout ?? '').trim().split('\n');
+      const line = oneGoalLine(stdout);
       // Exit 2 with stderr only is the usage error of a runtime that has no JSON for it.
-      const usage = status === 2 && lines[0] === '' && stderr.trim() !== '';
+      const usage = status === 2 && stdout.trim() === '' && stderr.trim() !== '';
       const body = usage
         ? { ok: false, code: 'E_USAGE', reason: 'open-goal rejected the start arguments.' }
-        : lines.length === 1
-          ? safeParseJson(lines[0]!)
+        : line !== null
+          ? safeParseJson(line)
           : null;
       return {
         status,
         body,
-        stderr: stderr ?? '',
-        spawnCode: error && 'code' in error ? String(error.code) : null,
-        refused: status === 0 ? null : refusal.safeParse(body),
+        stderr,
+        spawnCode,
+        canRetryUsage,
+        refused: status === null || status === 0 ? null : refusal.safeParse(body),
       };
     };
     const { actor, onBehalfOf, delegation } = provenance;
@@ -495,7 +513,7 @@ export async function startGoal(
       delegation: delegation.epicId ? `${delegation.kind}:${delegation.epicId}` : delegation.kind,
       source: provenance.source,
     };
-    let result = launch([
+    let result = await launch([
       '--actor',
       sent.actor,
       '--on-behalf-of',
@@ -506,9 +524,9 @@ export async function startGoal(
       sent.source,
     ]);
     // A usage refusal starts nothing, so a runtime that rejects the flags is safe to ask again.
-    const flagsRejected = result.refused?.data?.code === 'E_USAGE';
+    const flagsRejected = result.canRetryUsage && result.refused?.data?.code === 'E_USAGE';
     const rejectedStderr = flagsRejected ? result.stderr : '';
-    if (flagsRejected) result = launch([]);
+    if (flagsRejected) result = await launch([]);
     const { body, refused } = result;
     // Reported on failure only: a retry that succeeds keeps the rejected attempt quiet.
     const details = {
@@ -534,13 +552,7 @@ export async function startGoal(
     }
     const parsed = result.status === 0 ? receipt.safeParse(body) : null;
     const run = parsed?.success ? parsed.data : null;
-    const expectedHarness = goalHarnessOf(provider);
-    const confirmed =
-      run !== null &&
-      run.slug === slug &&
-      run.lock === lock &&
-      (!needsVerifier ||
-        (run.harness !== 'unknown' && (!expectedHarness || run.harness === expectedHarness)));
+    const confirmed = run !== null && matchesRun(run);
     const entry: GoalStartRecord = {
       timestamp: new Date().toISOString(),
       type: confirmed ? 'started' : 'unconfirmed',

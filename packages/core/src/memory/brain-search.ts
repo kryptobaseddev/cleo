@@ -11,6 +11,7 @@
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
 import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { pushWarning } from '@cleocode/lafs';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
@@ -22,11 +23,14 @@ import type {
 } from '../store/schema/memory-schema.js';
 import { camelRow, typedAll } from '../store/typed-query.js';
 import type { SimilaritySearch } from './brain-similarity.js';
-import { searchSimilarWithStatus } from './brain-similarity.js';
+import { searchSimilarAfterWords } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
 import {
+  countWordsHeld,
   isQuestionFiller,
+  isWeakMatch,
+  questionWords,
   rankFtsAcrossTables,
   recentSince,
   setMatchRank,
@@ -1518,6 +1522,13 @@ export interface HybridSearchOptions {
   peerId?: string;
   /** Include the `global` peer pool when `peerId` is set. Default true. */
   includeGlobal?: boolean;
+  /** Leave the vectors out without a warning: the caller searches them itself (T16150). */
+  skipVectors?: boolean;
+  /**
+   * The stored dates that the caller keeps when it filters the results. Words of any
+   * other row do not count as enough to leave the vectors out (T16150).
+   */
+  keepsDate?: (date: string) => boolean;
 }
 
 /** Graph node types that are BRAIN memory rows, mapped to their table. */
@@ -1570,6 +1581,50 @@ export function recallEligibleDate(
   return typeof row.date === 'string' ? row.date : '';
 }
 
+/** The vector part of a search whose caller leaves it out. */
+const NO_VECTORS: Partial<Awaited<ReturnType<typeof searchSimilarAfterWords>>> &
+  Pick<SimilaritySearch, 'results'> = { results: [] };
+
+/**
+ * Whether the words found more than a weak match, by the rule of `memory find`
+ * ({@link isWeakMatch}, T16150).
+ *
+ * @param query - The question.
+ * @param found - What {@link searchBrain} returned, without rows that a filter drops.
+ * @param keepsDate - Which row dates the caller keeps; all when absent.
+ * @returns `false` when nothing is left, or only weak matches.
+ * @task T16150
+ */
+export function wordsFoundEnough(
+  query: string,
+  found: BrainMemorySearchResult,
+  keepsDate: (date: string) => boolean = () => true,
+): boolean {
+  const hits = rankFtsAcrossTables(found).filter((hit) => keepsDate(hit.date));
+  // A whole match is never weak, so nothing needs to be counted for it.
+  if (hits.some((hit) => !found.partialTypes?.some((type) => type === hit.type))) return true;
+  const words = questionWords(query);
+  return hits.some(
+    (hit) => !isWeakMatch(words, countWordsHeld(words, `${hit.id} ${hit.title} ${hit.text}`), true),
+  );
+}
+
+/**
+ * Tell the caller why its answer comes without the stored vectors (T13948, T16150).
+ *
+ * @param reason - The missing piece.
+ * @task T16150
+ */
+export function warnNotByMeaning(reason: string): void {
+  pushWarning({
+    // @sync-invariant none:local-only a read-path warning; nothing is written
+    code: 'W_MEMORY_VECTOR_UNAVAILABLE',
+    severity: 'warn',
+    message: `Not searched by meaning (${reason}); results come from full-text and graph only`,
+    context: { reason },
+  });
+}
+
 /** How many top FTS hits seed graph-neighbour expansion. */
 const GRAPH_SEED_HITS = 3;
 
@@ -1578,7 +1633,9 @@ const GRAPH_SEED_HITS = 3;
  * Uses Reciprocal Rank Fusion (RRF) for result combination.
  *
  * Algorithm:
- * 1. Run FTS5, vector similarity and optionally code symbol search in parallel.
+ * 1. Run FTS5, then vector similarity, and optionally code symbol search beside them.
+ *    A process without an embedding provider loads the model for the vectors only when
+ *    the words found too little (T16150, {@link searchSimilarAfterWords}).
  * 2. Rank the FTS hits of all four tables as ONE list by BM25 order, recency
  *    and source (T13948, {@link rankFtsAcrossTables}) — no per-type quota.
  * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits.
@@ -1595,7 +1652,10 @@ const GRAPH_SEED_HITS = 3;
  * @param query - Search query text
  * @param projectRoot - Project root directory
  * @param options - Limit, RRF tuning, table and peer scope, and includeCode
- * @returns Array of hybrid results ranked by RRF score descending
+ * @returns Array of hybrid results ranked by RRF score descending. The list has no room
+ *   for a status, so vectors that were not needed are reported as the note
+ *   `W_MEMORY_VECTOR_NOT_NEEDED` (severity `info`); use {@link hybridSearchWithStatus}
+ *   to get the status as a field.
  *
  * @task T5130 (hybrid search), T1058 (code symbol integration), T13948 (ranking)
  */
@@ -1604,7 +1664,39 @@ export async function hybridSearch(
   projectRoot: string,
   options?: HybridSearchOptions,
 ): Promise<HybridResult[]> {
-  if (!query?.trim()) return [];
+  const { results, meaningSearch } = await hybridSearchWithStatus(query, projectRoot, options);
+  if (meaningSearch === 'not-needed')
+    pushWarning({
+      // @sync-invariant none:local-only a read-path note; nothing is written
+      code: 'W_MEMORY_VECTOR_NOT_NEEDED',
+      severity: 'info',
+      message:
+        'Not searched by meaning: the words found enough, so the embedding model was not loaded',
+    });
+  return results;
+}
+
+/**
+ * {@link hybridSearch} that also says what became of the vectors (T16150).
+ *
+ * @param query - Search query text
+ * @param projectRoot - Project root directory
+ * @param options - As for {@link hybridSearch}
+ * @returns The ranked results, and `meaningSearch` unless the query is empty or
+ *   `skipVectors` is set. An unavailable vector layer is a warning as well, with the
+ *   exact reason.
+ * @example
+ * ```ts
+ * const { results, meaningSearch } = await hybridSearchWithStatus('worktree', root);
+ * ```
+ * @task T16150
+ */
+export async function hybridSearchWithStatus(
+  query: string,
+  projectRoot: string,
+  options?: HybridSearchOptions,
+): Promise<{ results: HybridResult[]; meaningSearch?: MeaningSearchStatus }> {
+  if (!query?.trim()) return { results: [] };
 
   const maxResults = options?.limit ?? 10;
   const rrfK = options?.rrfK ?? RRF_K;
@@ -1612,7 +1704,7 @@ export async function hybridSearch(
   const peerId = options?.peerId;
   const includeGlobal = options?.includeGlobal ?? true;
 
-  // --- 1. Run FTS5, vector, and code symbol search in parallel ---
+  // --- 1. Run FTS5, then vector, and code symbol search beside them ---
   const codeSearch = async (): Promise<
     Array<{ id: string; title: string; kind: string; score: number }>
   > => {
@@ -1629,32 +1721,26 @@ export async function hybridSearch(
       return [];
     }
   };
+  const words = searchBrain(projectRoot, query, {
+    limit: maxResults * 3,
+    questionFallback: options?.questionFallback,
+    tables: options?.tables,
+    peerId,
+    includeGlobal,
+  });
   const [ftsResults, vector, codeResults] = await Promise.all([
-    searchBrain(projectRoot, query, {
-      limit: maxResults * 3,
-      questionFallback: options?.questionFallback,
-      tables: options?.tables,
-      peerId,
-      includeGlobal,
-    }),
-    searchSimilarWithStatus(query, projectRoot, maxResults * 3).catch(
-      (err): SimilaritySearch => ({
-        results: [],
-        unavailable: err instanceof Error ? err.message : String(err),
-      }),
-    ),
+    words,
+    options?.skipVectors
+      ? NO_VECTORS
+      : words.then((found) =>
+          searchSimilarAfterWords(query, projectRoot, maxResults * 3, () =>
+            wordsFoundEnough(query, found, options?.keepsDate),
+          ),
+        ),
     codeSearch(),
   ]);
 
-  if (vector.unavailable) {
-    pushWarning({
-      // @sync-invariant none:local-only a read-path warning; nothing is written
-      code: 'W_MEMORY_VECTOR_UNAVAILABLE',
-      severity: 'warn',
-      message: `Vector search unavailable (${vector.unavailable}); results come from full-text and graph only`,
-      context: { reason: vector.unavailable },
-    });
-  }
+  if (vector.unavailable) warnNotByMeaning(vector.unavailable);
 
   // --- 2. FTS hits of all tables as one ranked list (T13948) ---
   const ftsHits = rankFtsAcrossTables(ftsResults);
@@ -1764,5 +1850,5 @@ export async function hybridSearch(
       ...(date !== undefined ? { date } : {}),
     });
   }
-  return results;
+  return { results, ...(vector.status ? { meaningSearch: vector.status } : {}) };
 }

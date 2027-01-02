@@ -148,7 +148,7 @@ export async function closeGoal(root: string, id: string, ended: GoalEnd): Promi
  *
  * @param root - Any checkout of the project.
  * @param id - The row.
- * @returns `false` when the store holds no ended goal there.
+ * @returns `false` when the store does not hold the goal.
  */
 export async function reopenGoal(root: string, id: string): Promise<boolean> {
   const db = (await getDb(root)) as NodeSQLiteDatabase;
@@ -160,7 +160,9 @@ export async function reopenGoal(root: string, id: string): Promise<boolean> {
         .from(tasksGoal)
         .where(eq(tasksGoal.idempotencyKey, id))
         .get();
-      if (!row?.run?.ended) return false;
+      if (!row?.run) return false;
+      // Another caller may have taken the end back a moment before.
+      if (!row.run.ended) return true;
       const { ended: _ended, ...run } = row.run;
       const status = goalStatusOf(run);
       saveRun(tx, id, run, { status, pausedReason: status === 'paused' ? run.status : null });

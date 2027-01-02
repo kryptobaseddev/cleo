@@ -26,7 +26,7 @@
 import { z } from 'zod';
 import type { BrainCognitiveType, BrainMemoryTier, BrainSourceConfidence } from '../brain.js';
 import type { LAFSPage } from '../lafs.js';
-import type { MemoryScope } from '../memory/search.js';
+import type { MeaningSearchStatus, MemoryScope } from '../memory/search.js';
 
 // ============================================================================
 // Shared Memory types (API wire format)
@@ -634,8 +634,13 @@ export interface MemoryReasonSimilarParams {
 export interface MemorySimilarEntry {
   /** Matched entry id. */
   id: string;
-  /** Cosine / vector distance (lower = more similar). */
+  /** Vector distance (lower = more similar). No measure when `byWords` is set: then always 0. */
   distance: number;
+  /**
+   * Found by words shared with the source entry, because the vectors found no other
+   * entry or could not be searched. Its `distance` says nothing (T16150).
+   */
+  byWords?: true;
   /** Entry type/table. */
   type: string;
   /** Display title. */
@@ -644,7 +649,14 @@ export interface MemorySimilarEntry {
   text: string;
 }
 /** Result of `memory.reason.similar`. */
-export type MemoryReasonSimilarResult = MemorySimilarEntry[];
+export interface MemoryReasonSimilarResult {
+  /** The similar entries, best first. */
+  results: MemorySimilarEntry[];
+  /** Number of returned entries. */
+  total: number;
+  /** What became of the stored vectors; absent when the entry has no text (T16150). */
+  meaningSearch?: MeaningSearchStatus;
+}
 
 // --------------------------------------------------------------------------
 // memory.search.hybrid → FTS + vector + graph fusion (RRF)
@@ -681,9 +693,20 @@ export interface MemoryHybridHit {
   ftsRank?: number;
   /** Rank from vector source (0-based; undefined if absent). */
   vecRank?: number;
+  /** Set when only some of the words matched and nothing else supports the hit. */
+  partial?: true;
+  /** Stored date of the entry. */
+  date?: string;
 }
 /** Result of `memory.search.hybrid`. */
-export type MemorySearchHybridResult = MemoryHybridHit[];
+export interface MemorySearchHybridResult {
+  /** The fused hits, best first. */
+  results: MemoryHybridHit[];
+  /** Number of returned hits. */
+  total: number;
+  /** What became of the stored vectors (T16150). */
+  meaningSearch?: MeaningSearchStatus;
+}
 
 // --------------------------------------------------------------------------
 // memory.quality → memory quality report

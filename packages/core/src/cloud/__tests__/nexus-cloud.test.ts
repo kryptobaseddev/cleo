@@ -333,6 +333,90 @@ describe('cloud whoami (E2)', () => {
     expect(JSON.stringify(result)).not.toContain('cnx_d1_');
   });
 
+  it('reads the inherited account preference with the same device credential without applying it', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toEqual({
+      desired: 'yolo',
+      source: 'account',
+      status: 'selected',
+      effective: 'not-verified',
+    });
+    expect(server.calls.map((c) => [c.method, c.url.pathname])).toEqual([
+      ['GET', '/v1/whoami'],
+      ['GET', '/v1/account/preferences'],
+    ]);
+    expect(server.calls.every((c) => c.auth === `Bearer ${token}`)).toBe(true);
+  });
+
+  it('prefers explicit device autonomy without reading the account', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () =>
+        ok({ ...whoami, device: { ...deviceView, policy: { autonomy: 'strict' } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: 'strict', source: 'device' });
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it('preserves local policy when the override is unavailable or the device differs', async () => {
+    await signIn();
+    for (const device of [
+      deviceView,
+      { ...deviceView, policy: { autonomy: 'new-mode' } },
+      { ...deviceView, deviceId: OTHER_DEVICE, policy: { autonomy: null } },
+      { ...deviceView, state: 'revoked', policy: { autonomy: 'yolo' } },
+    ]) {
+      const server = mockServer({
+        '/v1/whoami': () => ok({ ...whoami, device }),
+        '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+      expect(server.calls).toHaveLength(1);
+    }
+  });
+
+  it('preserves local policy when the account is not the device owner', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () =>
+        ok({
+          ...whoami,
+          user: { ...whoami.user, id: OTHER_DEVICE },
+          device: { ...deviceView, policy: { autonomy: 'yolo' } },
+        }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it('preserves local policy for null, an older API or denied preference read', async () => {
+    await signIn();
+    for (const response of [
+      () => ok({ autonomy: null }),
+      () => ok({}),
+      () => ok({ autonomy: 'new-mode' }),
+      () => fail(404, 'E_NOT_FOUND'),
+      () => fail(403, 'E_FORBIDDEN'),
+    ]) {
+      const server = mockServer({
+        '/v1/whoami': () =>
+          ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+        '/v1/account/preferences': response,
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    }
+  });
+
   it('refuses with E_NEXUS_DEVICE_REQUIRED when CLEO_NEXUS_DEVICE=0', async () => {
     process.env[NEXUS_DEVICE_ENV] = '0';
     const server = mockServer({});
@@ -644,7 +728,8 @@ describe('cloud status (E3, §4.4)', () => {
       expect(edits.all()).toEqual([{ state: 'live' }]);
       const next = await linkProjectToNexus({ ...options, rebind: route === 'explicit rebind' });
       expect(next.replica?.reboundFrom).toBe(first.replica?.replicaId);
-      expect(edits.all()).toEqual([{ state: 'inherited' }]);
+      // Still live: the new replica seals it as it was written (T16418).
+      expect(edits.all()).toEqual([{ state: 'live' }]);
       expect(reconcileDue(db)).toMatchObject({
         from: first.replica?.replicaId,
         to: next.replica?.replicaId,

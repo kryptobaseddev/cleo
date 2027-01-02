@@ -17,8 +17,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Text search only: no embedding model decides an order here.
 vi.mock('../brain-similarity.js', () => ({
-  searchSimilar: vi.fn(async () => []),
-  searchSimilarWithStatus: vi.fn(async () => ({ results: [] })),
+  MEANING_HITS: 5,
+  searchesWithProvider: () => true,
+  searchSimilarAfterWords: vi.fn(async () => ({ results: [] })),
 }));
 
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';

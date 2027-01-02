@@ -18,9 +18,7 @@
  * @task T14923
  */
 
-import { execFileSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
@@ -32,16 +30,13 @@ import type {
   SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
 import type { ResumeBoard, ResumeHarnessJobs, ResumeSummary } from '@cleocode/contracts/resume.js';
-import {
-  BACKGROUND_JOBS_FILE,
-  boundedExecOptions,
-  resolveStableDeviceIdPath,
-} from '@cleocode/paths';
+import { BACKGROUND_JOBS_FILE } from '@cleocode/paths';
 import { redactCommand, redactJsonText } from '@cleocode/utils';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
 import { hostBootMs, probePidLiveness } from '../store/pid-alive.js';
+import { rawMachineId } from '../store/writer-lease.js';
 import { readProcessRow } from './terminal-identity.js';
 
 export { BACKGROUND_JOBS_FILE };
@@ -130,30 +125,18 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
   bootAtMs: hostBootMs,
 };
 
-// A host label can change during the same boot. Never expose the raw OS identifier.
 let machineId: string | undefined;
-function localMachineId(): string | undefined {
+/**
+ * A hash of this machine's own id. A host label can change during the same boot, and the
+ * raw OS identifier is never exposed.
+ *
+ * @returns The hash, or `undefined` when the machine gives no id.
+ */
+export function localMachineId(): string | undefined {
   if (machineId) return machineId;
-  try {
-    const id =
-      process.platform === 'darwin'
-        ? execFileSync(
-            '/usr/sbin/ioreg',
-            ['-rd1', '-c', 'IOPlatformExpertDevice'],
-            boundedExecOptions({
-              encoding: 'utf8',
-              timeout: 1000,
-              stdio: ['ignore', 'pipe', 'ignore'],
-            }),
-          ).match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]
-        : readFileSync(
-            process.platform === 'linux' ? '/etc/machine-id' : resolveStableDeviceIdPath(),
-            'utf8',
-          ).trim();
-    if (id) machineId = hash('sha256', `cleo-background-jobs:${id}`);
-  } catch {
-    // A missing machine identity cannot verify a record that has one.
-  }
+  // A missing machine identity cannot verify a record that has one.
+  const id = rawMachineId();
+  if (id) machineId = hash('sha256', `cleo-background-jobs:${id}`);
   return machineId;
 }
 

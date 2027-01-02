@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.38.0
+version: 3.40.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.38.0
+  version: 3.40.0
   tier: core
   install: harness
   covers:
@@ -116,6 +116,11 @@ commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSI
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
 
+Make a worktree with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743), never
+with `git worktree add`: it lies at the one known place and its task, maker and purpose are recorded.
+It starts from the default branch of the remote, fetched now; without an answer it says which local commit it took
+and how old that is. A second call names the existing one; `--finish` completes one that a kill left half-made.
+
 A branch is bound to its task when it is created (T14995): `createWorktree`,
 `cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a
 branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
@@ -146,6 +151,10 @@ The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 naming a `"projectId"`, and `.cleo/config.json` or a byte-identical copy. It lists the
 paths and `git reset -q -- <paths>`; `cleo doctor` runs the same rule (`staged_cleo_state`).
 This repository's `.githooks/pre-commit` calls the template rather than copying it.
+A project may keep all of `.cleo/` out of git by its own rule (T16780): the hook accepts that, and
+`cleo init`, `cleo upgrade` and `cleo doctor --fix` leave the rule. The hook refuses only when
+`.cleo/.gitignore` itself hides CLEO's shared files. `/.cleo/` hides everything; under `/.cleo/*` the
+allow lines of `.cleo/.gitignore` still show files. `cleo upgrade --track-cleo-files` removes the rule.
 
 It also refuses any added or modified `.cleo/` path the shipped `.cleo/.gitignore` EXPLICIT
 DENY rules name (backups, quarantine, logs, caches; T14549). The rules are embedded in the
@@ -705,7 +714,7 @@ CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-comma
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
 (SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook side-file`
 (PreToolUse, stores a state, handoff, plan or to-do file in CLEO before it is written and refuses the clear ones with the id of the record;
-`cleo config set sideFiles.mode enforce|observe|off`, `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
+`cleo config set sideFiles.mode enforce|observe|off` (observe only counts), `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo config set sideFiles.exclude '["<folder>"]'` leaves folders alone; its copies stay on this computer, listed by `cleo save --list` and removed by `cleo save --forget <id>` or `--forget-folder <path>`; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
 Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
 saves the question or finds its existing decision before display. A failed write or a subagent

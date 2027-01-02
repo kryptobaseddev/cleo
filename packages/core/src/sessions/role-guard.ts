@@ -16,9 +16,12 @@ import {
   isDetachedScript,
   isQuietUnrecorded,
   isSessionProvenGone,
+  isStillSilent,
   listSessionBindingKeys,
+  readSilentHolders,
   resolveBoundSession,
   SESSION_LIVE_TTL_MS,
+  type SilentHolders,
   sessionLastSeenMs,
   sessionsHeldByBindings,
   startOwnSession,
@@ -154,12 +157,27 @@ async function conflicts(root: string, target?: string, quiet = false) {
       !stored.some((k) => !mine.has(k.key) && isBindingProcessLive(k.key))
     );
   };
+  // T16742: a session that was silent when another of its name started holds nothing against that
+  // one until it works again. Only what the start recorded counts.
+  const silentBy = new Map<string, SilentHolders>();
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const gaveWay = async (id: string, ids: readonly string[]): Promise<boolean> => {
+    const row = byId.get(id);
+    for (const by of target ? [target] : ids) {
+      if (!row || by === id) continue;
+      const silent = silentBy.get(by) ?? (await readSilentHolders(by, root));
+      silentBy.set(by, silent);
+      if (isStillSilent(silent, row)) return true;
+    }
+    return false;
+  };
   for (const [role, ids] of groups) {
     if (ids.length < 2) continue;
     // The checkpoint wins while active. A dead session being resumed never displaces a live one.
     const live: string[] = [];
     for (const id of ids) {
       if (target && id !== target && (await isIdle(id))) continue;
+      if (id !== target && (await gaveWay(id, ids))) continue;
       // Expiry releases only the role. A live process still holds it even while idle.
       if (expired.has(id)) {
         if ((await sessionsHeldByBindings([id], root)).get(id) !== 'live-harness') continue;

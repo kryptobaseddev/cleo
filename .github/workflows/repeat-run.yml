@@ -141,7 +141,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: .selection
-          sparse-checkout: scripts
+          # ci-repeat-run.mjs imports redact.ts of the utils package.
+          sparse-checkout: |
+            scripts
+            packages/utils/src
       - name: Select the tests
         id: select
         env:
@@ -217,11 +220,18 @@ jobs:
           cp crates/worktree-napi/worktree-napi.linux-x64-gnu.node packages/worktree/native/
           node scripts/packed-install-smoke.mjs
       - name: Run the tests
+        id: tests
         if: ${{ !cancelled() && steps.select.outputs.args != '' }}
         env:
           TESTS: ${{ steps.select.outputs.args }}
+        # A named reporter replaces the two that vitest uses on GitHub, so all three are named.
         # shellcheck disable=SC2086 # word splitting is intended: a list of test files
-        run: pnpm exec vitest run $TESTS
+        run: >-
+          pnpm exec vitest run $TESTS --reporter=default --reporter=github-actions
+          --reporter=json --outputFile.json="$RUNNER_TEMP/changed-tests.json"
+      - name: Name the failed tests
+        if: ${{ failure() && steps.tests.outcome == 'failure' }}
+        run: node "$RUNNER_TEMP/selection/scripts/ci-repeat-run.mjs" failures "$RUNNER_TEMP/changed-tests.json"
       - name: Type check
         if: ${{ !cancelled() }}
         run: pnpm run typecheck

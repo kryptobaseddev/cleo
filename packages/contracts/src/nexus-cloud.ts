@@ -72,6 +72,20 @@ export const nexusCloudCredentialSchema = z.object({
   idleExpiresAt: isoTime.nullable().optional(),
 });
 
+/** Account/device preference only; not a signed AgentMBX policy. */
+export const nexusAutonomyModeSchema = z.enum(['strict', 'balanced', 'yolo']);
+export type NexusAutonomyMode = z.infer<typeof nexusAutonomyModeSchema>;
+export const nexusAccountAutonomySchema = z.object({
+  autonomy: nexusAutonomyModeSchema.nullable(),
+});
+export interface CloudAutonomyPreference {
+  desired: NexusAutonomyMode | null;
+  source: 'device' | 'account' | 'preserve-local';
+  status: 'selected' | 'unset' | 'unavailable';
+  /** This read cannot establish an active owner-signed policy. */
+  effective: 'not-verified';
+}
+
 /** `DeviceView` (§4.1), as far as the CLI reports it. E2 sends a subset. */
 export const nexusCloudDeviceSchema = z.object({
   deviceId: z.string(),
@@ -89,6 +103,8 @@ export const nexusCloudDeviceSchema = z.object({
   profile: profile.optional(),
   /** True for the device whose credential made this request. */
   current: z.boolean().default(false),
+  /** Missing/unknown policy is distinct from an explicit inheritance choice (null). */
+  policy: nexusAccountAutonomySchema.optional().catch(undefined),
   projects: z.number().int().nonnegative().optional(),
   replicas: z.number().int().nonnegative().optional(),
   lastSyncAt: isoTime.nullable().optional(),
@@ -376,6 +392,8 @@ export interface CloudPaging {
 
 /** `cleo cloud whoami` (operation `cloud.whoami`). */
 export interface CloudWhoamiResult extends NexusCloudWhoami {
+  /** Desired mode only; local signed policy is never inferred from this preference. */
+  autonomyPreference?: CloudAutonomyPreference;
   /** API origin asked. */
   apiUrl: string;
   /** Non-fatal problems (logout retries, upgrades). */
@@ -762,16 +780,28 @@ export interface CloudStatusHeld {
   readonly warnDays: number;
 }
 
+/** What waits while undo is near or over its budget, and what to do (T16418). */
+export interface CloudStatusUndoWaiting {
+  /** Local changes not sent yet, or `null` when unknown. */
+  readonly changes: number | null;
+  /** Why they wait: push off or held, offline, refused. */
+  readonly reason: string;
+  /** The one command that helps, or `null` while sync is off on purpose. */
+  readonly command: string | null;
+}
+
 /** `CloudStatusSyncStream.undo`: the store's undo against its budget (journal spec §3.5 Rule 2, D5). */
 export interface CloudStatusUndoBudget {
   /** Undo payload bytes held for unsequenced local transactions. */
   readonly bytes: number;
   /** The budget in bytes (256 MiB by default). */
   readonly budget: number;
-  /** `warn` from 80% (pull to drain it); `exceeded` at 100%, which persists until a rebind. */
+  /** `warn` from 80%; `exceeded` at 100%, until a pull finds it below 80% again. Undo is kept either way. */
   readonly state: 'ok' | 'warn' | 'exceeded';
-  /** When undo first reached the budget (a rebind is scheduled for the next pull), or `null`. */
+  /** When undo first reached the budget, or `null`. */
   readonly exceededAt: string | null;
+  /** What waits and why, from `warn` on (T16418); absent from older results. */
+  readonly waiting?: CloudStatusUndoWaiting;
 }
 
 /**
@@ -800,6 +830,15 @@ export interface CloudStatusIncoming {
   readonly heldSkew: number;
   /** Written by a newer CLEO, waiting for an upgrade here. */
   readonly refusedSchema: number;
+  /**
+   * Of the pending ones: rows of the stream that did not fit when this store
+   * took over the stream's state, each with the reason (T16721). Absent when none.
+   */
+  readonly rows?: ReadonlyArray<{
+    readonly table: string;
+    readonly uid: string;
+    readonly reason: string;
+  }>;
 }
 
 /** Who turned a store's sync off with `cleo sync disable`, when and why (T16333). */

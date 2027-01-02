@@ -195,7 +195,7 @@ stay; `cleo session resume <id>` reopens one.
 
 ### Output Requirements
 
-Subagent output files follow this structure:
+Subagent output, recorded with `cleo docs add`, has this structure:
 
 ```markdown
 # <Title>

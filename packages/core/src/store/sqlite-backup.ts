@@ -67,7 +67,12 @@ import {
   ensureGlobalAgentRegistryDb,
   getGlobalAgentRegistryNativeDb,
 } from './agent-registry-store.js';
-import { applyBackupByteCap, copyVerified, resolveAutoBackupMinAgeMs } from './backup-sidecar.js';
+import {
+  applyBackupByteCap,
+  copyVerified,
+  readHeldBackups,
+  resolveAutoBackupMinAgeMs,
+} from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
 import { getGlobalSaltPath } from './global-salt.js';
 import { getBrainDb, getBrainNativeDb } from './memory-sqlite.js';
@@ -637,6 +642,11 @@ function newestRecentCopy(
   );
 }
 
+/** The backup id of a `<prefix>-<stamp>.db` snapshot, as `cleo backup list` shows it. */
+function sessionEndIdOf(name: string): string {
+  return `session-end-${name.slice(-'YYYYMMDD-HHmmss.db'.length, -'.db'.length)}`;
+}
+
 /**
  * Apply time-spread retention to a single prefix: delete every snapshot not
  * selected by {@link selectSnapshotsToKeep} (latest, quarter-hourly, hourly
@@ -660,7 +670,10 @@ function rotateSnapshots(
   if (!copyVerified(join(backupDir, justWritten))) return;
   try {
     const pattern = snapshotPattern(prefix);
-    const names = readdirSync(backupDir).filter((f) => pattern.test(f));
+    const held = readHeldBackups(backupDir);
+    const names = readdirSync(backupDir).filter(
+      (f) => pattern.test(f) && held.reason(sessionEndIdOf(f)) === null,
+    );
     const keep = selectSnapshotsToKeep(names, {
       pinned: justWritten,
       nowStamp: formatTimestamp(new Date()),
@@ -711,10 +724,12 @@ function pruneLegacyProjectSnapshots(backupDir: string, prefixes: Iterable<strin
       .map(stampOf)
       .sort()[0];
     if (oldestTasks === undefined) return;
+    const held = readHeldBackups(backupDir);
     for (const prefix of prefixes) {
       const pattern = snapshotPattern(prefix);
       for (const name of names) {
         if (!pattern.test(name) || stampOf(name) >= oldestTasks) continue;
+        if (held.reason(sessionEndIdOf(name)) !== null) continue;
         const reason = snapshotRecoveryReason(
           join(backupDir, '..', '..', 'cleo.db'),
           join(backupDir, name),
@@ -1460,8 +1475,11 @@ export async function vacuumIntoGlobalBackup(
     }
     // A failed capture never costs a prior recovery point.
     try {
+      const held = readHeldBackups(backupDir);
       const existing = readdirSync(backupDir)
         .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
+        // T16713: one somebody keeps stays and does not count.
+        .filter((name) => held.reason(sessionEndIdOf(name)) === null)
         .map((name) => ({
           path: join(backupDir, name),
           mtime: statSync(join(backupDir, name)).mtimeMs,

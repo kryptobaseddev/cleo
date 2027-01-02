@@ -266,9 +266,9 @@ export const ADR_070_INVARIANTS: readonly RegisteredInvariant[] = Object.freeze(
   {
     adr: 'ADR-070',
     code: 'ORC-013',
-    name: 'Worktree provisioning at canonical XDG location',
+    name: 'Worktree provisioning at the canonical location',
     description:
-      'Every agent worktree MUST be created under <cleoHome>/worktrees/<projectHash>/<taskId>/ (ADR-055 + Council D009). createWorktree throws E_WT_LOCATION_FORBIDDEN before any git worktree add call when the computed path falls outside the canonical root. CI gate lint-worktree-location.mjs enforces the same invariant on every PR. The single-most-load-bearing orchestration guard after ORC-012.',
+      'Every agent worktree MUST be created under ~/Worktrees.noindex/<project>/<taskId>/ (T14803, superseding the root of ADR-055 and D009). createWorktree throws E_WT_LOCATION_FORBIDDEN before any git worktree add call when the computed path falls outside the canonical root. CI gate lint-worktree-location.mjs enforces the same invariant on every PR. The single-most-load-bearing orchestration guard after ORC-012.',
     severity: 'error',
     runtimeGate: {
       module: WORKTREE_CREATE_MODULE,

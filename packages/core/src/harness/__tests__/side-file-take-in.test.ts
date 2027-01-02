@@ -7,20 +7,20 @@ import {
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { SaveStateInput, SaveStateResult } from '@cleocode/contracts';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { captureSideFiles } from '../side-file-capture.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { captureSideFiles, type SaveSideFile, type SideFileCopy } from '../side-file-capture.js';
 import { sideFilesInCommit, takeInSideFiles } from '../side-file-take-in.js';
 
 let root: string;
 let home: string;
 let repo: string;
-let saved: SaveStateInput[];
+let saved: SideFileCopy[];
 let broken: boolean;
 
 beforeEach(() => {
@@ -34,21 +34,17 @@ beforeEach(() => {
   broken = false;
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 
-const save = async (input: SaveStateInput): Promise<SaveStateResult> => {
+const save: SaveSideFile = async (input) => {
   if (broken) throw new Error('store is busy');
   saved.push(input);
   return {
     id: `id${saved.length}`,
-    agent: input.agent ?? '',
     read: 'cleo save --show',
-    revision: 1,
-    digest: '',
-    changed: true,
     masked: input.text.includes('sk-ant-'),
-    notes: [],
   };
 };
 
@@ -77,7 +73,7 @@ describe('takeInSideFiles', () => {
     put('findings.md');
     put('a.ts');
     expect(await turn()).toEqual([{ path, kind: 'resume', id: 'id1', read: 'cleo save --show' }]);
-    expect(saved).toMatchObject([{ text: 'where I am', source: `file:${path}` }]);
+    expect(saved).toMatchObject([{ text: 'where I am', path }]);
     expect(await turn()).toEqual([]);
     expect(saved).toHaveLength(1);
     // Written again: the next version is stored without another word.
@@ -99,7 +95,7 @@ describe('takeInSideFiles', () => {
   it('stores a page a script wrote without a word, and lets it be committed', async () => {
     const path = put('project-plan.html', '<p>step one</p>');
     expect(await turn()).toEqual([]);
-    expect(saved).toMatchObject([{ kind: 'plan', source: `file:${path}` }]);
+    expect(saved).toMatchObject([{ kind: 'plan', path }]);
     expect(await sideFilesInCommit(session(), [path], env(), save)).toEqual([]);
   });
 
@@ -143,13 +139,33 @@ describe('takeInSideFiles', () => {
     expect(saved).toEqual([]);
   });
 
+  it('takes in nothing from behind an ignored link (T16759)', async () => {
+    const keep = join(root, 'keep');
+    mkdirSync(keep);
+    execFileSync('git', ['init', '-q', keep]);
+    symlinkSync(keep, join(repo, 'notes'));
+    writeFileSync(join(repo, '.gitignore'), 'notes\n');
+    // A write nobody could see or keep is looked at again when the turn ends.
+    const call = { ...session(), input: { command: 'date > notes/RESUME.md' } };
+    await captureSideFiles(call, env(), save);
+    await captureSideFiles({ ...call, project: null }, env(), save);
+    const path = put('notes/RESUME.md');
+    expect(await turn()).toEqual([]);
+    // The session itself works behind the link.
+    const there = { ...session(), cwd: join(repo, 'notes'), sessionId: 's2' };
+    expect(await takeInSideFiles(there, env(), save)).toEqual([]);
+    expect(await sideFilesInCommit(there, [path], env(), save)).toEqual([
+      { path: join(keep, 'RESUME.md'), kind: 'resume' },
+    ]);
+    expect(saved).toEqual([]);
+  });
+
   it('says nothing when only observing, and does nothing when off', async () => {
     put('RESUME.md');
     expect(await turn('observe')).toEqual([]);
-    expect(saved).toHaveLength(1);
     utimesSync(put('TODO.md'), new Date(), new Date(Date.now() + 5_000));
     expect(await turn('off')).toEqual([]);
-    expect(saved).toHaveLength(1);
+    expect(saved).toEqual([]);
   });
 
   it('does not tell the agent to drop a file whose copy has a masked secret', async () => {
@@ -169,6 +185,22 @@ describe('sideFilesInCommit', () => {
     execFileSync('git', ['-C', repo, 'add', 'RESUME.md']);
     expect(await commit([...others, path])).toMatchObject([{ path, id: 'id1' }]);
     expect(saved).toHaveLength(1);
+  });
+
+  it('keeps nothing from a worktree of a private project, whatever git tells its hook (T16765)', async () => {
+    const project = join(repo, 'clones', 'other');
+    const tree = join(home, 'Worktrees.noindex', 'p', 'T9');
+    execFileSync('git', ['init', '-q', project]);
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'clones/\n');
+    const git = ['-C', project, '-c', 'user.name=a', '-c', 'user.email=a@example.org'];
+    execFileSync('git', [...git, 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', [...git, 'worktree', 'add', '-q', '--detach', tree]);
+    const path = join(tree, 'RESUME.md');
+    writeFileSync(path, 'x');
+    // A commit in a linked worktree names its own repository to the hook.
+    vi.stubEnv('GIT_DIR', join(project, '.git', 'worktrees', 'T9'));
+    expect(await commit([path])).toEqual([{ path, kind: 'resume' }]);
+    expect(saved).toEqual([]);
   });
 
   it('lets it through when the person named it, when observing, off, masked or broken', async () => {

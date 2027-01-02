@@ -1,7 +1,7 @@
 ---
 name: ct-task-executor
 description: General implementation task execution for completing assigned CLEO tasks by following instructions and producing concrete deliverables. Handles coding, configuration, documentation work with quality verification against acceptance criteria and progress reporting. Use when executing implementation tasks, completing assigned work, or producing task deliverables. Triggers on implementation tasks, general execution needs, or task completion work.
-version: 2.32.0
+version: 2.33.0
 protocol: implementation
 adrRefs:
   - ADR-070
@@ -17,7 +17,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 2.32.0
+  version: 2.33.0
   tier: core
   install: harness
   covers:
@@ -162,7 +162,7 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
    absolute path into a removed worktree, say) is fixed in place with
    `cleo req replace <id> <REQ-ID> --gate '<json>'`. Prefer a repo-relative command and
    `cwd`; a locked stage also needs `--reason`. Then verify that gate again.
-2. **Document completion** - Write detailed output file
+2. **Document completion** - Record the details with `cleo docs add <id>`
 3. **Update manifest** - Append summary entry
 4. **Complete task** - PR work: put `Closes: <id> AC1,AC2` (or `Refs:` for partial
    delivery) in the PR body and check it with `cleo done --from-merge <pr> --dry-run`.
@@ -194,7 +194,7 @@ Start a dev server, watcher or browser only with `cleo run --class server -- <co
 ## Worktree-Aware CLI Routing (T10389 / ADR-068 amendment §3.1)
 
 When you operate inside an agent-spawned worktree (e.g. under
-`~/.local/share/cleo/worktrees/<hash>/<task>/`), `cleo docs add` and
+`~/Worktrees.noindex/<project>/<taskId>/`), `cleo docs add` and
 `cleo changeset add` automatically route their SSoT writes back to the
 canonical project root. You can pass file paths relative to the
 worktree cwd — the verb pre-resolves them against the worktree before
@@ -316,7 +316,7 @@ Append ONE entry via `cleo manifest append --entry '<json>'` (writes to pipeline
 If all deliverables cannot be produced:
 
 1. Complete what is possible
-2. Document partial progress in output file
+2. Document partial progress on the task with `cleo docs add`
 3. Set manifest `"status": "partial"`
 4. Add blocking items to `needs_followup`
 5. Complete task (partial work is progress)
@@ -326,7 +326,7 @@ If all deliverables cannot be produced:
 
 If work cannot proceed (missing dependencies, access issues, unclear requirements):
 
-1. Document blocking reason in output file
+1. Document blocking reason on the task with `cleo docs add`
 2. Set manifest `"status": "blocked"`
 3. Add blocker details to `needs_followup`
 4. Do NOT complete task
@@ -510,7 +510,7 @@ cleo session gc --max-age 1
 |---------|---------|----------|
 | Skipping acceptance check | Incomplete work | Verify every criterion |
 | Partial deliverables | Missing outputs | Complete all or report partial |
-| Undocumented changes | Lost context | Write detailed output file |
+| Undocumented changes | Lost context | Record the details with `cleo docs add <id>` |
 | Silent failures | Orchestrator unaware | Report via manifest status |
 
 ---

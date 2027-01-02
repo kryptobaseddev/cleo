@@ -865,6 +865,26 @@ export const OPERATIONS: OperationDef[] = [
   {
     gateway: 'query',
     domain: 'tasks',
+    operation: 'plans',
+    description:
+      'tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name',
+    tier: 0,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: [],
+    params: [
+      {
+        name: 'query',
+        type: 'string',
+        required: false,
+        description: 'Task id, slug or plain words; every open plan without it',
+        cli: { positional: true },
+      },
+    ],
+  },
+  {
+    gateway: 'query',
+    domain: 'tasks',
     operation: 'completion.list',
     description: 'tasks.completion.list (query) — list typed completion criteria results',
     tier: 1,
@@ -6730,8 +6750,9 @@ export const OPERATIONS: OperationDef[] = [
         name: 'action',
         type: 'string',
         required: false,
-        description: 'Omit to create a backup; restore takes backupId, restore.file takes file',
-        enum: ['restore', 'restore.file'],
+        description:
+          'Omit to create a backup; restore, keep and release take backupId, restore.file takes file',
+        enum: ['restore', 'restore.file', 'keep', 'release'],
       },
       {
         name: 'type',
@@ -6746,16 +6767,28 @@ export const OPERATIONS: OperationDef[] = [
         description: 'Note to keep with the new backup',
       },
       {
+        name: 'keep',
+        type: 'string',
+        required: false,
+        description: 'Keep the new backup from every rotation, and why',
+      },
+      {
+        name: 'reason',
+        type: 'string',
+        required: false,
+        description: 'keep, release: why',
+      },
+      {
         name: 'backupId',
         type: 'string',
         required: false,
-        description: 'ID of the backup to restore',
+        description: 'ID of the backup to restore, keep or release',
       },
       {
         name: 'scope',
         type: 'string',
         required: false,
-        description: 'Which backup to restore: of this project (default) or of the global store',
+        description: 'Which backup the ID names: of this project (default) or of the global store',
         enum: ['project', 'global'],
       },
       {
@@ -9416,7 +9449,7 @@ export const OPERATIONS: OperationDef[] = [
     domain: 'docs',
     operation: 'remove',
     description:
-      'docs.remove (mutate) — remove an attachment ref from an owner; purges blob when refCount reaches zero',
+      'docs.remove (mutate) — take a document and its earlier versions from an owner; no stored bytes are deleted',
     tier: 1,
     idempotent: true,
     sessionRequired: false,
@@ -9748,7 +9781,15 @@ export const OPERATIONS: OperationDef[] = [
         name: 'attachmentId',
         type: 'string' as const,
         required: false,
-        description: 'Attachment to publish',
+        description:
+          'Document to publish to a file: a slug or file name (its current version), or an attachment ID or SHA-256 (that version). Required when the owner has several documents',
+      },
+      {
+        name: 'dryRun',
+        type: 'boolean' as const,
+        required: false,
+        description:
+          'Check a file publication and report what would be written, without writing. File target only',
       },
       {
         name: 'slugOrId',
@@ -11614,6 +11655,40 @@ export const OPERATIONS: OperationDef[] = [
         type: 'number',
         required: false,
         description: 'Days of inactivity before flagging stale (default 7)',
+      },
+    ] satisfies ParamDef[],
+  },
+  // T16743 — the one command for a worktree made by hand
+  {
+    gateway: 'mutate',
+    domain: 'worktree',
+    operation: 'create',
+    description:
+      'worktree.create (mutate) — make the worktree and branch of a task at the one known place and record task, maker and purpose, or name the worktree the task has already (T16743).',
+    tier: 1,
+    idempotent: true,
+    sessionRequired: false,
+    requiredParams: ['taskId'],
+    params: [
+      { name: 'taskId', type: 'string', required: true, description: 'Task it is for' },
+      {
+        name: 'base',
+        type: 'string',
+        required: false,
+        description:
+          'Branch, tag or commit to start from (default: the default branch of the remote, fetched now)',
+      },
+      {
+        name: 'purpose',
+        type: 'string',
+        required: false,
+        description: 'What it is for; kept in the lifecycle log',
+      },
+      {
+        name: 'finish',
+        type: 'boolean',
+        required: false,
+        description: 'Complete a worktree whose making was cut off',
       },
     ] satisfies ParamDef[],
   },
