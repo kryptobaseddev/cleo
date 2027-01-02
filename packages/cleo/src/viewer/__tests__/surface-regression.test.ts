@@ -145,11 +145,12 @@ async function publish(
   body: string,
   type: string,
   ownerId = 'T11189',
+  mime = 'text/markdown',
 ): Promise<void> {
   const store = createAttachmentStore();
   await store.put(
     Buffer.from(body, 'utf8'),
-    { kind: 'blob', mime: 'text/markdown' } as Parameters<typeof store.put>[1],
+    { kind: 'blob', mime } as Parameters<typeof store.put>[1],
     'task',
     ownerId,
     'viewer-regression-test',
@@ -395,6 +396,33 @@ describe('Viewer API — /api/docs list across all doc types', () => {
 // ─── 3. Docs Detail — /api/docs/:slug ───────────────────────────────────────
 
 describe('Viewer API — /api/docs/:slug detail', () => {
+  it('keeps Page source in JSON and denies reads from an opaque frame', async () => {
+    const page =
+      '<table><tr><td>12</td></tr></table><button>Show</button><script>parent.document.title="wrong"</script>';
+    await publish('data-page', page, 'note', 'T11189', 'text/html');
+    const handle = await startViewerOnOSPort();
+    const base = `http://${handle.host}:${handle.port}`;
+    try {
+      const api = base + '/api/docs/data-page';
+      const response = await fetch(api);
+      expect(response.headers.get('content-type')).toContain('application/json');
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(response.headers.get('cross-origin-resource-policy')).toBe('same-origin');
+      expect(await response.json()).toMatchObject({ data: { mime: 'text/html', content: page } });
+      const shell = await fetch(base + '/docs/data-page');
+      expect(await shell.text()).not.toContain(page);
+      for (const path of ['/api/docs', '/api/docs/data-page', '/api/search?q=data']) {
+        for (const origin of ['null', 'https://outside.invalid']) {
+          const blocked = await fetch(base + path, { headers: { origin } });
+          expect(blocked.status).toBe(403);
+          expect(await blocked.text()).not.toContain('data-page');
+        }
+      }
+    } finally {
+      handle.server.close();
+    }
+  });
+
   it('returns doc detail with content for a published note', async () => {
     const content = '# My Note\n\nThis is a test note.\n';
     await publish('my-note', content, 'note');

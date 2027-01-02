@@ -1,3 +1,4 @@
+import { pageFrame } from '@cleocode/core/docs/page-frame';
 import { Marked } from 'marked';
 
 const markdown = new Marked({
@@ -16,29 +17,23 @@ const markdown = new Marked({
 /** Render a restricted Markdown/MDX page for an opaque-origin frame only. */
 export function renderPage(source: string, htmlPage: boolean, run: boolean) {
   const html = htmlPage || /^\s*(?:<!doctype html|<html\b)/i.test(source);
+  if (html) return { srcdoc: pageFrame(source, run), query: '', interactive: true };
   let query = '';
-  let interactive = html;
-  let body = source;
-  if (!html) {
-    const tokens = markdown.lexer(source);
-    body = '';
-    for (const token of tokens) {
-      if (token.type === 'code' && token.lang === 'cleo-html') {
-        interactive = true;
-        body += token.text;
-        continue;
-      }
-      const component = token.raw.trim().match(/^<CleoQuery q="([^"\n]{1,180})"\s*\/>$/);
-      if (component && !query) query = component[1];
-      else body += markdown.parser([token]);
+  let interactive = false;
+  let body = '';
+  const tokens = markdown.lexer(source);
+  for (const token of tokens) {
+    if (token.type === 'code' && token.lang === 'cleo-html') {
+      interactive = true;
+      body += token.text;
+      continue;
     }
+    const component = token.raw.trim().match(/^<CleoQuery q="([^"\n]{1,180})"\s*\/>$/);
+    if (component && !query) query = component[1];
+    else body += markdown.parser([token]);
   }
-  const scripts = interactive && run ? "'unsafe-inline'" : "'none'";
-  const srcdoc =
-    `<!doctype html><meta charset="utf-8">
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src ${scripts}; base-uri 'none'; form-action 'none'; object-src 'none'">
-    <meta name="referrer" content="no-referrer">
-    <style>
+  const styled =
+    `<style>
       :root{color-scheme:dark;--ink:#f3f6f3;--link:#9fc2ff;--panel:#0a1018;--border:#538dff}
       @media(prefers-color-scheme:light){:root{color-scheme:light;--ink:#11151c;--link:#1747ff;--panel:#eef1f6;--border:#1747ff}}
       body{max-width:74ch;margin:0 auto;padding:28px;color:var(--ink);font:16px/1.7 system-ui;overflow-wrap:anywhere}
@@ -47,5 +42,5 @@ export function renderPage(source: string, htmlPage: boolean, run: boolean) {
       pre{padding:16px;overflow:auto}blockquote{margin-left:0;padding-left:18px;border-left:3px solid var(--border)}
       td,th{border:1px solid #35394b;padding:6px 10px}table{border-collapse:collapse}img{max-width:100%}
     </style>` + body;
-  return { srcdoc, query, interactive };
+  return { srcdoc: pageFrame(styled, interactive && run), query, interactive };
 }

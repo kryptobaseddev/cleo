@@ -1585,6 +1585,7 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
     for (const [label, path] of [
       ['health', '/api/health'],
       ['tasks', '/api/tasks'],
+      ['docs', '/docs'],
     ]) {
       const response = await fetchStudio(`http://127.0.0.1:${port}${path}`, { cookie });
       const bytes = Buffer.from(await response.arrayBuffer());
@@ -1594,6 +1595,14 @@ async function verifyPackedRuntimeInScope(app, root, env, deadlineAt) {
         JSON.stringify({ status: response.status, bytes: bytes.length, sha256: sha256(bytes) }),
       );
       if (response.status !== 200) throw new Error(`${path} returned ${response.status}`);
+      if (
+        label === 'docs' &&
+        !/(?:^|;)\s*frame-src\s+'self'\s*(?:;|$)/i.test(
+          response.headers.get('content-security-policy') ?? '',
+        )
+      ) {
+        throw new Error('Studio must restrict Page frame navigation on /docs.');
+      }
       if (label === 'tasks')
         assertPackedTaskResponse(JSON.parse(bytes.toString('utf8')), taskId, title);
       if (label === 'health') {
