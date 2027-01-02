@@ -23,7 +23,18 @@ export const PLASTICITY_MARKS = {
   hebbian: 'plasticity:counted-hebbian',
 } as const;
 
-const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
+/**
+ * Read a mark.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param key - Its key in `brain_schema_meta`.
+ * @returns Its text, null when it was never set.
+ * @example
+ * ```ts
+ * const mark = readMark(nativeDb, PLASTICITY_MARKS.hebbian);
+ * ```
+ */
+export const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
   const row = nativeDb.prepare('SELECT value FROM main.brain_schema_meta WHERE key = ?').get(key);
   return typeof row?.value === 'string' ? row.value : null;
 };

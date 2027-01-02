@@ -60,13 +60,14 @@ import { randomBytes } from 'node:crypto';
 import type { TransportMessage } from '@cleocode/contracts/llm/normalized-response.js';
 import type { ContextEngine } from '@cleocode/contracts/memory/context-engine.js';
 import { executeForRole } from '../llm/role-executor.js';
-import type { MemoryEvictionImage } from '../store/memory-accessor.js';
+import { type MemoryEvictionImage, writePlasticityMarkNative } from '../store/memory-accessor.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import { brainPageEdges } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
-import { memoryEligibilityClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { storeLearning } from './learnings.js';
 import { storePattern } from './patterns.js';
+import { readMark } from './plasticity-pass.js';
 
 // ============================================================================
 // Constants
@@ -93,6 +94,9 @@ const SYNTHESIS_CITATION_MIN = 3;
 
 /** Maximum tokens for LLM responses. */
 const MAX_RESPONSE_TOKENS = 1024;
+
+/** Key in `brain_schema_meta`: the lessons the last synthesis was made from, as JSON (T16913). */
+const SYNTHESIZED_MARK = 'dream:synthesized-lessons';
 
 /** Source tag written to brain_observations for sleep-consolidation results. */
 const SLEEP_SOURCE = 'sleep-consolidation';
@@ -131,16 +135,6 @@ interface RawLearningRow {
   confidence: number;
   citation_count: number;
   source: string | null;
-  memory_tier: string | null;
-}
-
-/** Minimal pattern row for cluster queries. */
-interface RawPatternRow {
-  id: string;
-  pattern: string;
-  context: string | null;
-  impact: string | null;
-  frequency: number;
   memory_tier: string | null;
 }
 
@@ -869,49 +863,38 @@ async function stepStrengthenPatterns(
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return { synthesized: 0, patternsGenerated: 0 };
 
-  let candidates: RawLearningRow[];
-  try {
-    candidates = typedAll<RawLearningRow>(
-      nativeDb.prepare(
-        `
-        SELECT id, insight, confidence, citation_count, source, memory_tier
-        FROM brain_learnings
-        WHERE citation_count >= ?
-          AND invalid_at IS NULL
-        ORDER BY citation_count DESC, confidence DESC
-        LIMIT 10
-      `,
-      ),
-      SYNTHESIS_CITATION_MIN,
-    );
-  } catch {
-    return { synthesized: 0, patternsGenerated: 0 };
-  }
+  const candidates = typedAll<RawLearningRow>(
+    nativeDb.prepare(
+      `
+      SELECT id, insight, confidence, citation_count, source, memory_tier
+      FROM brain_learnings
+      WHERE citation_count >= ?
+        AND invalid_at IS NULL
+      ORDER BY citation_count DESC, confidence DESC
+      LIMIT 10
+    `,
+    ),
+    SYNTHESIS_CITATION_MIN,
+  );
+  // The same lessons are not put to the model again in every dream (T16913).
+  const lessons = candidates.map(({ id }) => id).sort();
+  const before = readMark(nativeDb, SYNTHESIZED_MARK);
+  const known = new Set<string>(before === null ? [] : JSON.parse(before));
+  if (lessons.every((id) => known.has(id))) return { synthesized: 0, patternsGenerated: 0 };
 
-  if (candidates.length === 0) return { synthesized: 0, patternsGenerated: 0 };
-
-  // Check if we already have a sleep-consolidation pattern from these
-  // (avoid re-synthesizing the same learnings every session)
-  let existingPatterns: RawPatternRow[];
-  try {
-    existingPatterns = typedAll<RawPatternRow>(
-      nativeDb.prepare(
-        `
-        SELECT id, pattern, context, impact, frequency, memory_tier
-        FROM brain_patterns
-        WHERE source_type = ?
-          AND invalid_at IS NULL
-        ORDER BY frequency DESC
-        LIMIT 5
-      `,
-      ),
-      SLEEP_SOURCE,
-    );
-  } catch {
-    existingPatterns = [];
-  }
-
-  const existingPatternTexts = existingPatterns.map((p) => p.pattern.slice(0, 80)).join('; ');
+  // What exists already, whoever made it: the table does not say which ones a dream built. Until
+  // T16913 this asked for a column no store has, so the model was told that there are none.
+  const existingPatterns = typedAll<{ pattern: string }>(
+    nativeDb.prepare(
+      `
+      SELECT pattern FROM brain_patterns
+      WHERE invalid_at IS NULL${autoRowExclusionClause('patterns', 'brain_patterns')}
+      ORDER BY frequency DESC, extracted_at DESC, id
+      LIMIT 30
+    `,
+    ),
+  );
+  const existingPatternTexts = existingPatterns.map((p) => p.pattern.slice(0, 120)).join('; ');
 
   const learningDescriptions = candidates.map((l) => ({
     id: l.id,
@@ -959,10 +942,11 @@ async function stepStrengthenPatterns(
         source: SLEEP_SOURCE,
       });
       if (saved.stored) patternsGenerated++;
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      console.warn('[sleep-consolidation] a pattern was not stored:', err);
     }
   }
+  writePlasticityMarkNative(nativeDb, SYNTHESIZED_MARK, JSON.stringify(lessons));
 
   return { synthesized: candidates.length, patternsGenerated };
 }
@@ -1003,26 +987,21 @@ async function stepGenerateInsights(
     text: string;
   }
 
-  let observations: TextRow[];
-  try {
-    observations = typedAll<TextRow>(
-      nativeDb.prepare(
-        `
-        SELECT id,
-               COALESCE(title, '') || ' ' || COALESCE(narrative, '') AS text
-        FROM brain_observations
-        WHERE created_at >= ?${memoryEligibilityClause('observations')}
-          AND (source_type IS NULL OR source_type NOT IN (?, 'observer-compressed'))
-        ORDER BY quality_score DESC
-        LIMIT 60
-      `,
-      ),
-      recent14d,
-      SLEEP_SOURCE,
-    );
-  } catch {
-    return { clustersProcessed: 0, insightsStored: 0 };
-  }
+  const observations = typedAll<TextRow>(
+    nativeDb.prepare(
+      `
+      SELECT id,
+             COALESCE(title, '') || ' ' || COALESCE(narrative, '') AS text
+      FROM brain_observations
+      WHERE created_at >= ?${memoryEligibilityClause('observations')}
+        AND (source_type IS NULL OR source_type NOT IN (?, 'observer-compressed'))
+      ORDER BY quality_score DESC
+      LIMIT 60
+    `,
+    ),
+    recent14d,
+    SLEEP_SOURCE,
+  );
 
   if (observations.length < 5) return { clustersProcessed: 0, insightsStored: 0 };
 
