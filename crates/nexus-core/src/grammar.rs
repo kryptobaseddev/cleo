@@ -361,7 +361,6 @@ names! {
         UseList = "use_list",
         UseWildcard = "use_wildcard",
         UsingDeclaration = "using_declaration",
-        UsingDeclaration = "using_declaration",
         VarDeclaration = "var_declaration",
         VarSpec = "var_spec",
         VarSpecList = "var_spec_list",
