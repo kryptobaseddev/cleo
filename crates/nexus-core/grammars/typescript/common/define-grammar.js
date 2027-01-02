@@ -556,6 +556,14 @@ module.exports = function defineGrammar(dialect) {
         ),
       ),
 
+      // Inside `declare module` the word stands without `declare`.
+      statement: ($, previous) => choice(
+        previous,
+        alias($._global_augmentation, $.ambient_declaration),
+      ),
+
+      _global_augmentation: $ => seq('global', $.statement_block),
+
       class: $ => prec('literal', seq(
         repeat(field('decorator', $.decorator)),
         'class',
@@ -1104,6 +1112,7 @@ module.exports = function defineGrammar(dialect) {
         'new',
         'readonly',
         'using',
+        'global',
         previous,
       ),
     },
