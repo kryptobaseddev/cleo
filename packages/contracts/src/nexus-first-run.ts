@@ -163,6 +163,13 @@ export interface NexusFirstRunResult {
    * option as `{ command, effect }`; empty otherwise.
    */
   choices: NexusFirstRunChoice[];
+  /**
+   * The knowledge about the person (the computer-wide store), which comes with the sign-in and
+   * needs no project (T16882). `here`: it was merged into this computer and syncs; `off`: the
+   * operator turned its sync off; `missing`: it is not here yet, a warning says why and names the
+   * command. `null` when the run did not try (CI, a read-only device, automatic sync off).
+   */
+  personal: 'here' | 'off' | 'missing' | null;
   /** Non-fatal problems met on the way (secret-free). */
   warnings: CloudWarning[];
 }

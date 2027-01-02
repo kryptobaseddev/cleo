@@ -161,6 +161,19 @@ function projectsBlock(r: NexusFirstRunResult): string {
  * @returns One line, or a short block when projects are listed.
  */
 export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunResult): string {
+  return `${outcomeLine(login, r)}${r.personal === null ? '' : PERSONAL_LINES[r.personal]}`;
+}
+
+/** What the sign-in says about the knowledge about the person, which needs no project (T16882). */
+const PERSONAL_LINES: Record<NonNullable<NexusFirstRunResult['personal']>, string> = {
+  here: '\nThe knowledge about you is on this computer and syncs.',
+  off: '\nThe knowledge about you does not sync: its sync is turned off on this computer (see warnings).',
+  missing:
+    '\nYou are signed in, but the knowledge about you is not on this computer yet (see warnings).',
+};
+
+/** How the first run ended, without the knowledge about the person. */
+function outcomeLine(login: NexusLoginResult, r: NexusFirstRunResult): string {
   const signedIn = nexusLoginSummary(login);
   const name = r.link?.label ? `"${terminalSafe(r.link.label)}"` : 'this project';
   switch (r.state) {
