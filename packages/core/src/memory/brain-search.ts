@@ -1629,6 +1629,13 @@ export function warnNotByMeaning(reason: string): void {
 const GRAPH_SEED_HITS = 3;
 
 /**
+ * How many neighbours one FTS hit may add, the strongest links first (T16896). With 3, 5 or 10 the
+ * rank of the entry somebody opened was the same in 148 real searches; 5 keeps one hit with many
+ * links from filling the list alone.
+ */
+const NEIGHBOURS_PER_HIT = 5;
+
+/**
  * Hybrid search across FTS5, vector similarity, graph neighbors, and optionally code symbols.
  * Uses Reciprocal Rank Fusion (RRF) for result combination.
  *
@@ -1638,7 +1645,8 @@ const GRAPH_SEED_HITS = 3;
  *    the words found too little (T16150, {@link searchSimilarAfterWords}).
  * 2. Rank the FTS hits of all four tables as ONE list by BM25 order, recency
  *    and source (T13948, {@link rankFtsAcrossTables}) — no per-type quota.
- * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits.
+ * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits, the strongest
+ *    link first. Those of a hit only fill places the other sources leave free (T16896).
  *    Only memory rows are returned: task, concept and doc nodes seed the
  *    expansion but are never results (T13948, documented in T13978).
  * 4. Fuse all ranked lists with RRF: score = Σ 1/(rank+rrfK).
@@ -1772,19 +1780,28 @@ export async function hybridSearchWithStatus(
   if (codeHits.length > 0) rrfSources.push({ source: 'code', hits: codeHits });
 
   // --- 4. Graph neighbours of the query's nodes and of the top FTS hits (best-effort) ---
+  // T16896: a neighbour of a hit matches nothing the query says. Ranked beside the hits it pushed
+  // them down: in 148 real searches the entry opened next stood higher without it 12 times and
+  // lower twice. It was among the neighbours of only 1 of the 66 searches whose hits missed it.
+  const fillers: RrfHit[] = [];
   try {
     const accessor = await getBrainAccessor(projectRoot);
-    const seeds = [
+    const named = [
       `concept:${query.toLowerCase().replace(/\s+/g, '-')}`,
       `task:${query}`,
       `doc:${query}`,
+    ];
+    const seeds = [
+      ...named,
       ...ftsHits.slice(0, GRAPH_SEED_HITS).map((hit) => `${hit.type}:${hit.id}`),
     ];
     const graphHits: RrfHit[] = [];
     const seen = new Set<string>();
-    for (const nodeId of seeds) {
+    for (const [i, nodeId] of seeds.entries()) {
       const node = await accessor.getPageNode(nodeId);
       if (!node) continue;
+      const ofHit = i >= named.length;
+      let taken = 0;
       for (const neighbor of await accessor.getNeighbors(nodeId)) {
         // Only memory rows: recall returns decisions, patterns, learnings and
         // observations; task, concept and doc nodes are seeds, not results (T13948).
@@ -1793,8 +1810,9 @@ export async function hybridSearchWithStatus(
           ? neighbor.id.slice(neighbor.nodeType.length + 1)
           : neighbor.id;
         if (seen.has(id)) continue;
+        if (ofHit && ++taken > NEIGHBOURS_PER_HIT) break;
         seen.add(id);
-        graphHits.push({
+        (ofHit ? fillers : graphHits).push({
           id,
           type: neighbor.nodeType,
           title: neighbor.label,
@@ -1809,6 +1827,13 @@ export async function hybridSearchWithStatus(
 
   // --- 5. Fuse with RRF; keep only rows recall may show ---
   const fused = reciprocalRankFusion(rrfSources, rrfK);
+  const ranked = new Map(fused.map((hit) => [hit.id, hit]));
+  for (const hit of fillers) {
+    // A link is evidence for a hit that matches only part of the words, but lifts no score.
+    const known = ranked.get(hit.id);
+    if (!known) fused.push({ ...hit, rrfScore: 0, sources: ['graph'] });
+    else if (!known.sources.includes('graph')) known.sources.push('graph');
+  }
   // Keep the graph seeds and every independently supported hit. A lexical
   // fallback must never crowd those out before the caller can filter it.
   const partial = (hit: RrfResult) =>
