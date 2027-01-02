@@ -42,8 +42,6 @@ export interface StuckTaskRecord {
    * failed attempt (T12962).
    */
   pendingVerify?: number;
-  /** The worker whose end this entry records, so that one end is never counted twice (T16849). */
-  worker?: string;
   /** The start was refused, so no worker ran; it is tried again after `nextRetryAt` (T16849). */
   refused?: true;
 }
@@ -60,10 +58,6 @@ export interface WorkerRunnerSwitch {
   perDay: number;
   /** ISO time it was switched on; it also names this setting, so that no start outlives it. */
   enabledAt: string;
-  /** How many of its workers in a row ended without a result. */
-  emptyEnds: number;
-  /** Why it starts nothing until it is switched on again; `null` while it may start workers. */
-  pausedReason: string | null;
 }
 
 /**
@@ -335,20 +329,13 @@ export async function readSentientState(statePath: string): Promise<SentientStat
 }
 
 /** A stored switch with a gap is off: a missing limit must never mean no limit (T16849). */
-function parseRunnerSwitch(stored: Partial<WorkerRunnerSwitch> | null | undefined) {
-  if (!stored?.adapter || !stored.limit || !stored.perDay || !stored.enabledAt) return null;
-  const { adapter, limit, perDay, enabledAt, epicId, emptyEnds, pausedReason } = stored;
-  // Without the field nobody said "every task", so nothing is allowed.
-  if (epicId === undefined) return null;
-  return {
-    adapter,
-    limit,
-    perDay,
-    enabledAt,
-    epicId,
-    emptyEnds: emptyEnds ?? 0,
-    pausedReason: pausedReason ?? null,
-  };
+function parseRunnerSwitch(
+  stored: Partial<WorkerRunnerSwitch> | null | undefined,
+): WorkerRunnerSwitch | null {
+  const { adapter, limit, perDay, enabledAt, epicId } = stored ?? {};
+  // Without the field for the epic nobody said "every task", so nothing is allowed.
+  if (!adapter || !limit || !perDay || !enabledAt || epicId === undefined) return null;
+  return { adapter, limit, perDay, enabledAt, epicId };
 }
 
 /** The state in the text of its file; the default state for no or malformed text. */

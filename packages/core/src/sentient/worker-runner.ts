@@ -5,9 +5,10 @@
  * settles every worker of its own that has ended, and only then starts the next one, while the
  * limits allow it. The records are the one truth: a turn that dies is picked up by the next.
  *
- * What follows from an end is decided in {@link settleWorker} and nowhere else: it stores the
- * count, the hold and a pause in one write, and marks the record after that. Until the mark is set
- * the task cannot be started, so no way out of a turn can lead to a second payment.
+ * What follows from an end is decided in {@link settleWorker} and nowhere else, and one write to the
+ * record of that worker both stores it and settles the end. Until then the task cannot be started,
+ * so no way out of a turn can lead to a second payment. Holds, failures, starts and a pause are
+ * all read from the records; the state file holds only the switch, so losing it loses no hold.
  *
  * Starting workers costs money, so it is off until somebody names an adapter and the limits.
  *
@@ -16,34 +17,38 @@
  */
 
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isNotNull } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
+import { laneLimits } from '../orchestrate/lane-admission.js';
 import {
   listWorkerRecords,
-  markRunnerWorkerSettled,
+  type RunnerEnd,
   reconcileWorkerExits,
+  releaseRunnerTask,
+  saveRunnerCheck,
+  settleRunnerWorker,
   type WorkerRecord,
 } from '../orchestrate/worker-records.js';
 import { reVerifyWorkerReport } from '../orchestrate/worker-verify.js';
 import { checkAtomicity } from '../orchestration/atomicity.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { acquireLock } from '../store/lock.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { getDb } from '../store/sqlite.js';
 import {
   patchSentientState,
   readSentientState,
-  type StuckTaskRecord,
+  type SentientState,
   type WorkerRunnerSwitch,
 } from './state.js';
 import { readyTasks, whyNothingStartsUnder } from './task-picker.js';
 import {
   MAX_PENDING_VERIFY,
-  MAX_TASK_ATTEMPTS,
   PENDING_VERIFY_MAX_BACKOFF_MS,
   RETRY_BACKOFF_MS,
   type TickOptions,
@@ -53,19 +58,27 @@ import {
 /** The most workers the switch accepts. */
 export const MAX_RUNNER_WORKERS = 10;
 
-/** How many workers it starts in one day when nobody says another number. */
+/** How many workers it starts in 24 hours when nobody says another number. */
 export const DEFAULT_RUNNER_STARTS_PER_DAY = 10;
 
-/** The most starts in one day the switch accepts. */
+/** The most starts in 24 hours the switch accepts. */
 export const MAX_RUNNER_STARTS_PER_DAY = 100;
 
 /** So many workers in a row that end without a result stop the runner: the fault is not the task. */
 export const RUNNER_EMPTY_ENDS = 3;
 
+/** So many workers of one task may fail; the second failure that was paid for tells enough. */
+export const RUNNER_ATTEMPTS = 2;
+
+/** A daemon writes its state every five minutes; after three of them in silence none is at work. */
+const DAEMON_SILENCE_MS = 15 * 60_000;
+
+const DAY_MS = 24 * 60 * 60_000;
+
 /** How long a task whose start was refused is passed over. Nothing was paid for it. */
 const REFUSED_WAIT_MS = 30 * 60_000;
 
-/** `nextRetryAt` of a task that waits for `cleo sentient workers retry`. */
+/** `nextRetryAt` of a task an earlier daemon gave up; `retry` frees it as well. */
 const NEVER = Number.MAX_SAFE_INTEGER;
 
 /** What the tick writes to the project's memory about an end. */
@@ -84,12 +97,36 @@ function unsettled(records: readonly WorkerRecord[]): WorkerRecord[] {
   return records.filter((r) => r.runner === 'open' && r.stoppedAt !== null).reverse();
 }
 
-/** Starts since midnight, from the stored records: by the runner, and by somebody else. */
-function startsToday(records: readonly WorkerRecord[]): { runner: number; others: number } {
-  const midnight = new Date().setHours(0, 0, 0, 0);
-  const today = records.filter((record) => Date.parse(record.startedAt) >= midnight);
-  const byRunner = today.filter((record) => record.runner !== undefined).length;
-  return { runner: byRunner, others: today.length - byRunner };
+/** Starts of the last 24 hours, from the stored records: by the runner, and by somebody else. */
+function recentStarts(records: readonly WorkerRecord[]): { runner: number; others: number } {
+  const recent = records.filter((record) => Date.parse(record.startedAt) > Date.now() - DAY_MS);
+  const byRunner = recent.filter((record) => record.runner !== undefined).length;
+  return { runner: byRunner, others: recent.length - byRunner };
+}
+
+/** What the last settled end of each task says about its next start; nothing after a `retry`. */
+function lastEnds(records: readonly WorkerRecord[]): Map<string, RunnerEnd> {
+  const ends = new Map<string, RunnerEnd>();
+  for (const record of [...records].sort((a, b) => a.startedAt.localeCompare(b.startedAt))) {
+    if (!record.runnerEnd) continue;
+    if (record.runnerEnd.released) ends.delete(record.taskId);
+    else ends.set(record.taskId, record.runnerEnd);
+  }
+  return ends;
+}
+
+/** Why the runner is paused under this setting: too many empty ends in a row at any time. */
+function whyPaused(runner: WorkerRunnerSwitch, records: readonly WorkerRecord[]): string | null {
+  const ended = records
+    .filter((record) => record.runnerSwitch === runner.enabledAt && record.runnerEnd)
+    .sort((a, b) => String(a.stoppedAt).localeCompare(String(b.stoppedAt)));
+  let empty = 0;
+  for (const { runnerEnd, taskId } of ended) {
+    empty = runnerEnd?.empty ? empty + 1 : 0;
+    if (empty >= RUNNER_EMPTY_ENDS)
+      return `${empty} workers in a row ended without a result, last for ${taskId}; check that ${runner.adapter} works and is logged in, then switch on again`;
+  }
+  return null;
 }
 
 /** Why the runner may start nobody now although it is on, or `null`. */
@@ -98,7 +135,8 @@ async function whyNobodyStarts(
   records: readonly WorkerRecord[],
   projectRoot: string,
 ): Promise<{ stopped: boolean; reason: string } | null> {
-  if (runner.pausedReason) return { stopped: true, reason: runner.pausedReason };
+  const paused = whyPaused(runner, records);
+  if (paused) return { stopped: true, reason: paused };
   const closed = runner.epicId
     ? await whyNothingStartsUnder(await getTaskAccessor(projectRoot), runner.epicId)
     : null;
@@ -106,30 +144,52 @@ async function whyNobodyStarts(
   const open = running(records).length;
   if (open >= runner.limit)
     return { stopped: false, reason: `${open} of at most ${runner.limit} workers run` };
-  const today = startsToday(records).runner;
-  return today >= runner.perDay
-    ? { stopped: false, reason: `${today} of ${runner.perDay} starts of today are used` }
+  const recent = recentStarts(records).runner;
+  return recent >= runner.perDay
+    ? { stopped: false, reason: `${recent} of ${runner.perDay} starts in 24 hours are used` }
     : null;
+}
+
+/** Whether a daemon runs ticks for this project. */
+function ticks({ pid, startedAt, lastTickAt, lastCronFiredAt }: SentientState): boolean {
+  const beats = [startedAt, lastTickAt, lastCronFiredAt].map((at) => Date.parse(at ?? '') || 0);
+  return (
+    pid !== null &&
+    probePidLiveness(pid) !== 'gone' &&
+    Math.max(...beats) > Date.now() - DAEMON_SILENCE_MS
+  );
 }
 
 /** The one line that says whether workers start by themselves, and what stops them. */
 async function runnerLine(
-  runner: WorkerRunnerSwitch | null,
+  state: SentientState,
   records: readonly WorkerRecord[],
   projectRoot: string,
 ): Promise<string> {
+  const { workerRunner: runner } = state;
   const open = running(records).length;
-  const today = startsToday(records);
   if (!runner)
     return `Background workers are off. ${open} worker(s) run, started by hand or before it was switched off.`;
   const why = await whyNobodyStarts(runner, records, projectRoot);
-  const what = runner.epicId ? `epic ${runner.epicId}` : 'EVERY ready task';
+  const recent = recentStarts(records);
+  const { maxPerLane } = await laneLimits(projectRoot);
+  const lane =
+    runner.limit > maxPerLane
+      ? ` (but never more than ${maxPerLane}, the lane limit orchestrate.maxPerLane)`
+      : '';
+  const others = recent.others > 0 ? ` (${recent.others} more started by hand)` : '';
   return [
-    runner.pausedReason
-      ? `Background workers are PAUSED: ${runner.pausedReason}.`
+    whyPaused(runner, records)
+      ? `Background workers are PAUSED: ${why?.reason}.`
       : `Background workers are ON${why?.stopped ? `, but nothing starts: ${why.reason}` : ''}.`,
-    `${runner.adapter}, ${what}, ${open} of at most ${runner.limit} run now,`,
-    `${today.runner} of ${runner.perDay} today${today.others > 0 ? ` (${today.others} more started by hand)` : ''}.`,
+    `${runner.adapter}, ${runner.epicId ? `epic ${runner.epicId}` : 'EVERY ready task'},`,
+    `${open} of at most ${runner.limit}${lane} run now,`,
+    `${recent.runner} of ${runner.perDay} started in 24 hours${others}.`,
+    ...(ticks(state)
+      ? []
+      : [
+          'No daemon is at work for this project, so nothing starts by itself: cleo sentient start.',
+        ]),
     'Off: cleo sentient workers off',
   ].join(' ');
 }
@@ -140,7 +200,7 @@ export interface WorkerRunnerRequest {
   adapter: string;
   /** Most workers that may run in the project at once. */
   limit: number;
-  /** Most workers it starts in one day. */
+  /** Most workers it starts in 24 hours. */
   perDay?: number;
   /** The epic whose tasks it starts, or `null` for every ready task of the project. */
   epicId: string | null;
@@ -206,37 +266,63 @@ export async function enableWorkerRunner(
     epicId,
     perDay,
     enabledAt: new Date().toISOString(),
-    emptyEnds: 0,
-    pausedReason: null,
   };
   await patchSentientState(statePath, { workerRunner: runner });
   return runner;
 }
 
-/**
- * Switch the background runner off. Workers that run go on; a start under way ends at its gate.
- *
- * @param statePath - The project's sentient state file.
- */
-export async function disableWorkerRunner(statePath: string): Promise<void> {
-  await patchSentientState(statePath, { workerRunner: null });
+/** Held while a start is being decided: from the last look at the switch until the gate is open. */
+function lockDecision(statePath: string): Promise<() => Promise<void>> {
+  return acquireLock(join(dirname(statePath), 'worker-runner-start'), {
+    retries: 30,
+    stale: 10_000,
+    onCompromised: () => undefined,
+  });
 }
 
 /**
- * Let the runner start a held task again.
+ * Switch the background runner off. Workers that run go on. It returns once a start that was being
+ * decided is either through or withdrawn: nobody starts after that.
  *
  * @param statePath - The project's sentient state file.
- * @param taskId - The task.
- * @returns `false` when it was not held.
+ * @throws CleoError when such a start takes too long; the runner is off all the same.
  */
-export async function retryRunnerTask(statePath: string, taskId: string): Promise<boolean> {
-  let held = false;
+export async function disableWorkerRunner(statePath: string): Promise<void> {
+  await patchSentientState(statePath, { workerRunner: null });
+  let decided: () => Promise<void>;
+  try {
+    decided = await lockDecision(statePath);
+  } catch (cause) {
+    // @sync-invariant none:local-only the switch is off already; only the last start is not known
+    throw new CleoError(
+      ExitCode.LOCK_TIMEOUT,
+      'Background workers are off, but the start of one worker was not decided in time.',
+      { fix: 'See whether it runs: cleo sentient workers status', cause },
+    );
+  }
+  await decided();
+}
+
+/**
+ * Let the runner start a task again that it holds, would try later or passes over.
+ *
+ * @param projectRoot - Project root.
+ * @param statePath - The project's sentient state file.
+ * @param taskId - The task.
+ * @returns `false` when nothing kept it.
+ */
+export async function retryRunnerTask(
+  projectRoot: string,
+  statePath: string,
+  taskId: string,
+): Promise<boolean> {
+  let kept = await releaseRunnerTask(taskId, projectRoot);
   await patchSentientState(statePath, ({ stuckTasks }) => {
     const { [taskId]: entry, ...rest } = stuckTasks;
-    held = entry !== undefined;
+    kept ||= entry !== undefined;
     return { stuckTasks: rest };
   });
-  return held;
+  return kept;
 }
 
 /** What the background runner is set to, and what it waits for. */
@@ -245,11 +331,11 @@ export interface WorkerRunnerStatus {
   runner: WorkerRunnerSwitch | null;
   /** Every running worker of the project. */
   running: { taskId: string; instanceId: string; byRunner: boolean }[];
-  /** Starts since midnight. Only those of the runner count against its limit. */
-  startedToday: { runner: number; others: number };
+  /** Starts of the last 24 hours. Only those of the runner count against its limit. */
+  recentStarts: { runner: number; others: number };
   /** Tasks it starts only after `cleo sentient workers retry`. */
   held: { taskId: string; reason: string }[];
-  /** Tasks it passes over for now, because their start was refused. */
+  /** Tasks it passes over for now: their start was refused, or is tried again later. */
   passedOver: { taskId: string; reason: string }[];
   /** All of it in one line. */
   line: string;
@@ -269,14 +355,34 @@ export async function workerRunnerStatus(
   statePath: string,
   everyTask = false,
 ): Promise<WorkerRunnerStatus> {
-  const { workerRunner: runner, stuckTasks } = await readSentientState(statePath);
+  const state = await readSentientState(statePath);
+  const { workerRunner: runner, stuckTasks } = state;
   const records = await listWorkerRecords(projectRoot);
-  const entries = Object.entries(stuckTasks).map(([taskId, task]) => ({
-    taskId,
-    reason: task.lastReason,
-    held: task.nextRetryAt === NEVER,
-    refused: task.refused === true && task.nextRetryAt > Date.now(),
-  }));
+  const kept = [
+    ...[...lastEnds(records)].map(([taskId, end]) => ({
+      taskId,
+      reason: end.reason,
+      until: end.outcome === 'held' ? NEVER : (end.retryAt ?? 0),
+    })),
+    ...Object.entries(stuckTasks).map(([taskId, entry]) => ({
+      taskId,
+      reason: entry.lastReason,
+      until: entry.nextRetryAt,
+    })),
+  ].filter(({ until }) => until > Date.now());
+  const closed = new Set(
+    (
+      await (
+        await getTaskAccessor(projectRoot)
+      ).loadTasks(
+        kept.map(({ taskId }) => taskId),
+        { summary: true },
+      )
+    )
+      .filter((task) => TERMINAL_TASK_STATUSES.has(task.status))
+      .map((task) => task.id),
+  );
+  const keptOpen = kept.filter(({ taskId }) => !closed.has(taskId));
   const unfit =
     everyTask && runner
       ? (await readyTasks(projectRoot, runner.epicId ?? undefined)).flatMap(
@@ -290,13 +396,17 @@ export async function workerRunnerStatus(
       instanceId,
       byRunner: by !== undefined,
     })),
-    startedToday: startsToday(records),
-    held: entries.filter((e) => e.held).map(({ taskId, reason }) => ({ taskId, reason })),
+    recentStarts: recentStarts(records),
+    held: keptOpen
+      .filter(({ until }) => until === NEVER)
+      .map(({ taskId, reason }) => ({ taskId, reason })),
     passedOver: [
-      ...entries.filter((e) => e.refused).map(({ taskId, reason }) => ({ taskId, reason })),
+      ...keptOpen
+        .filter(({ until }) => until !== NEVER)
+        .map(({ taskId, reason }) => ({ taskId, reason })),
       ...unfit,
     ],
-    line: await runnerLine(runner, records, projectRoot),
+    line: await runnerLine(state, records, projectRoot),
   };
 }
 
@@ -329,116 +439,97 @@ async function verify(
   }
 }
 
+/** What follows from an end, but for the check of finished work that cannot run yet. */
+function judgeEnd(
+  worker: WorkerRecord,
+  verdict: { accepted: boolean; pending?: true } | undefined,
+  closed: boolean,
+  failures: number,
+): RunnerEnd {
+  const { taskId, instanceId } = worker;
+  const status = worker.result?.status ?? worker.exitStatus ?? 'partial';
+  const again = `look at ${taskId}, then cleo sentient workers retry ${taskId}`;
+  const held = (reason: string): RunnerEnd => ({ outcome: 'held', reason, attempts: failures });
+  if (verdict && !verdict.accepted)
+    return held(
+      `worker ${instanceId} reported complete, but its work ${verdict.pending ? 'could not be checked' : 'failed the check'}; ${again}`,
+    );
+  if (closed)
+    return {
+      outcome: 'done',
+      reason: `worker ${instanceId} ended; ${taskId} is closed`,
+      attempts: 0,
+    };
+  if (verdict) return held(`worker ${instanceId} finished; the task is still open`);
+  const empty = worker.result?.source === 'report' ? {} : { empty: true as const };
+  if (status !== 'failed')
+    return { ...held(`worker ${instanceId} ended ${status}; ${again}`), ...empty };
+  const retryAt = Date.now() + (RETRY_BACKOFF_MS[0] ?? 30_000);
+  // No process was let through the gate, so nothing was paid for.
+  if (worker.pid === null)
+    return {
+      outcome: 'retry',
+      reason: `the start of worker ${instanceId} did not succeed`,
+      attempts: failures,
+      retryAt,
+      ...empty,
+    };
+  const attempts = failures + 1;
+  const reason = `worker ${instanceId} failed (${attempts} of ${RUNNER_ATTEMPTS}); ${again}`;
+  return attempts < RUNNER_ATTEMPTS
+    ? { outcome: 'retry', reason, attempts, retryAt, ...empty }
+    : { outcome: 'held', reason, attempts, ...empty };
+}
+
 /**
- * Settle one ended worker of the runner: the only place where an end is counted, a task is held
- * and the runner is paused.
+ * Settle one ended worker of the runner: the only place where an end is counted and a task held.
  *
- * @returns What became of it, or `null` while its check has to wait.
+ * @returns What became of it, or `null` when there is nothing to do yet or any more.
  */
 async function settleWorker(
   worker: WorkerRecord,
   options: TickOptions,
   receipts: WorkerEndReceipts,
 ): Promise<TickOutcome | null> {
-  const { taskId, instanceId } = worker;
+  const { taskId, instanceId, recordId, runnerCheck } = worker;
   const { projectRoot, statePath } = options;
-  const earlier = (await readSentientState(statePath)).stuckTasks[taskId];
-  const mine = earlier?.worker === instanceId ? earlier : undefined;
-  if (mine && mine.pendingVerify === undefined) {
-    // A turn died after it stored this end and before the mark.
-    await markRunnerWorkerSettled(worker.recordId, projectRoot);
-    return null;
-  }
-  if (mine && mine.nextRetryAt > Date.now()) return null;
-
-  const status = worker.result?.status ?? worker.exitStatus ?? 'partial';
-  const attempts = earlier?.attempts ?? 0;
-  const entry = (lastReason: string, nextRetryAt: number, count = attempts): StuckTaskRecord => ({
-    attempts: count,
-    lastFailureAt: new Date().toISOString(),
-    nextRetryAt,
-    lastReason,
-    worker: instanceId,
-  });
-  const verdict = status === 'complete' ? await verify(taskId, options) : undefined;
-  if (verdict?.pending && (mine?.pendingVerify ?? 0) < MAX_PENDING_VERIFY) {
-    const count = (mine?.pendingVerify ?? 0) + 1;
-    const wait = Math.min(
-      (RETRY_BACKOFF_MS[0] ?? 30_000) * 2 ** (count - 1),
-      PENDING_VERIFY_MAX_BACKOFF_MS,
+  if (runnerCheck && runnerCheck.nextAt > Date.now()) return null;
+  const complete = (worker.result?.status ?? worker.exitStatus) === 'complete';
+  const verdict = complete ? await verify(taskId, options) : undefined;
+  const count = (runnerCheck?.count ?? 0) + 1;
+  if (verdict?.pending && count <= MAX_PENDING_VERIFY) {
+    const wait = (RETRY_BACKOFF_MS[0] ?? 30_000) * 2 ** (count - 1);
+    await saveRunnerCheck(
+      recordId,
+      { count, nextAt: Date.now() + Math.min(wait, PENDING_VERIFY_MAX_BACKOFF_MS) },
+      projectRoot,
     );
-    const reason = `the work of ${instanceId} could not be checked yet (${count} of ${MAX_PENDING_VERIFY})`;
-    // The record keeps its mark off: the task stays taken until the check has an answer.
-    await patchSentientState(statePath, ({ stuckTasks }) => ({
-      stuckTasks: {
-        ...stuckTasks,
-        [taskId]: { ...entry(reason, Date.now() + wait), pendingVerify: count },
-      },
-    }));
-    return { kind: 'backoff', taskId, detail: reason };
+    const detail = `the work of ${instanceId} could not be checked yet (${count} of ${MAX_PENDING_VERIFY})`;
+    return { kind: 'backoff', taskId, detail };
   }
 
   const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
   const closed = task ? TERMINAL_TASK_STATUSES.has(task.status) : true;
-  const again = `look at ${taskId}, then cleo sentient workers retry ${taskId}`;
-  let next: StuckTaskRecord | null;
-  if (verdict)
-    next = verdict.accepted
-      ? closed
-        ? null
-        : entry(`worker ${instanceId} finished; the task is still open`, NEVER)
-      : entry(
-          `worker ${instanceId} reported complete, but its work ${verdict.pending ? 'could not be checked' : 'failed the check'}; ${again}`,
-          NEVER,
-        );
-  else if (closed) next = null;
-  else if (status === 'failed') {
-    const count = attempts + 1;
-    const wait = RETRY_BACKOFF_MS[count - 1] ?? NEVER;
-    next = entry(
-      `worker ${instanceId} failed (${count} of ${MAX_TASK_ATTEMPTS}); ${again}`,
-      count >= MAX_TASK_ATTEMPTS ? NEVER : Date.now() + wait,
-      count,
-    );
-  } else next = entry(`worker ${instanceId} ended ${status}; ${again}`, NEVER);
+  const failures = lastEnds(await listWorkerRecords(projectRoot)).get(taskId)?.attempts ?? 0;
+  const end = judgeEnd(worker, verdict, closed, failures);
+  if (!(await settleRunnerWorker(recordId, end, projectRoot))) return null;
 
+  // Figures and memory: a turn that dies here loses a count, and never doubles one.
   const success = verdict?.accepted === true;
-  const failure = verdict?.accepted === false || status === 'failed';
-  const empty = !closed && status !== 'complete' && worker.result?.source !== 'report';
-  await patchSentientState(statePath, ({ stuckTasks, stats, workerRunner }) => {
-    const { [taskId]: _replaced, ...others } = stuckTasks;
-    const emptyEnds = empty ? (workerRunner?.emptyEnds ?? 0) + 1 : 0;
-    return {
-      stuckTasks: next ? { ...others, [taskId]: next } : others,
-      stats: {
-        ...stats,
-        tasksCompleted: stats.tasksCompleted + (success ? 1 : 0),
-        tasksFailed: stats.tasksFailed + (failure ? 1 : 0),
-      },
-      // An end under an earlier setting says nothing about this one.
-      ...(workerRunner && worker.runnerSwitch === workerRunner.enabledAt
-        ? {
-            workerRunner: {
-              ...workerRunner,
-              emptyEnds,
-              pausedReason:
-                workerRunner.pausedReason ??
-                (emptyEnds >= RUNNER_EMPTY_ENDS
-                  ? `${emptyEnds} workers in a row ended without a result, last for ${taskId}; check that ${workerRunner.adapter} works and is logged in, then switch on again`
-                  : null),
-            },
-          }
-        : {}),
-    };
-  });
-  await markRunnerWorkerSettled(worker.recordId, projectRoot);
+  const failure = verdict ? !success : worker.result?.status === 'failed';
+  await patchSentientState(statePath, ({ stats }) => ({
+    stats: {
+      ...stats,
+      tasksCompleted: stats.tasksCompleted + (success ? 1 : 0),
+      tasksFailed: stats.tasksFailed + (failure ? 1 : 0),
+    },
+  }));
   if (success) await receipts.succeeded(taskId);
-  if (failure) await receipts.failed(taskId, next?.attempts ?? 0, next?.lastReason ?? status);
+  if (failure) await receipts.failed(taskId, end.attempts, end.reason);
   if (success)
     return { kind: 'success', taskId, detail: `worker ${instanceId} finished ${taskId}` };
-  return next
-    ? { kind: next.nextRetryAt === NEVER ? 'stuck' : 'failure', taskId, detail: next.lastReason }
-    : { kind: 'waiting', taskId, detail: `worker ${instanceId} ended; ${taskId} is closed` };
+  const kinds = { done: 'waiting', held: 'stuck', retry: 'failure' } as const;
+  return { kind: kinds[end.outcome], taskId, detail: end.reason };
 }
 
 /** Codes of a start that did not happen for a reason that is not the task's. */
@@ -455,7 +546,10 @@ async function startWorker(
   taskId: string,
   runner: WorkerRunnerSwitch,
   options: TickOptions,
-  wanted: () => Promise<boolean>,
+  asks: {
+    wanted: () => Promise<boolean>;
+    admit: () => Promise<(() => Promise<void>) | null>;
+  },
 ): Promise<TickOutcome> {
   const { projectRoot, statePath } = options;
   await patchSentientState(statePath, ({ stats }) => ({
@@ -470,7 +564,7 @@ async function startWorker(
       undefined,
       projectRoot,
       undefined,
-      { autoComplete: false, byRunner: { switchedOnAt: runner.enabledAt, wanted } },
+      { autoComplete: false, byRunner: { switchedOnAt: runner.enabledAt, ...asks } },
     );
     if (answer.success) {
       const { status, instanceId } = answer.data as { status?: string; instanceId?: string };
@@ -545,14 +639,26 @@ export async function runWorkerTurn(
   /** Whether the setting still stands under which a worker was, or is to be, started. */
   const stands = async (enabledAt: string | undefined): Promise<boolean> => {
     const { workerRunner, killSwitch } = await readSentientState(statePath);
-    return (
-      !lost && !killSwitch && !workerRunner?.pausedReason && workerRunner?.enabledAt === enabledAt
-    );
+    return !lost && !killSwitch && workerRunner?.enabledAt === enabledAt;
+  };
+  /** The last look at the switch; an `off` waits until the answer is called. */
+  const admit = async (enabledAt: string | undefined) => {
+    const decided = await lockDecision(statePath).catch(() => null);
+    if (!decided || (await stands(enabledAt))) return decided;
+    await decided();
+    return null;
   };
   try {
-    await reconcileWorkerExits(projectRoot, undefined, async (record) =>
-      record.runner ? stands(record.runnerSwitch) : (await setting()) !== null,
-    );
+    const before = await setting();
+    const paused = before && whyPaused(before, await listWorkerRecords(projectRoot));
+    await reconcileWorkerExits(projectRoot, undefined, async (record, open) => {
+      if (!before || paused) return false;
+      const decided = await admit(record.runner ? record.runnerSwitch : before.enabledAt);
+      if (!decided) return false;
+      open();
+      await decided();
+      return true;
+    });
     let last: TickOutcome | null = null;
     for (const worker of unsettled(await listWorkerRecords(projectRoot)))
       last = (await settleWorker(worker, options, receipts)) ?? last;
@@ -565,6 +671,12 @@ export async function runWorkerTurn(
     if (why) return last ?? { kind: 'waiting', taskId: null, detail: why.reason };
 
     const { stuckTasks } = await readSentientState(statePath);
+    const ends = lastEnds(records);
+    const keptUntil = (id: string): number => {
+      const end = ends.get(id);
+      const until = end?.outcome === 'held' ? NEVER : (end?.retryAt ?? 0);
+      return Math.max(until, stuckTasks[id]?.nextRetryAt ?? 0);
+    };
     // Held by a session, or left by one: who takes that over is decided by a lead, with proof.
     const claimed = (await getDb(projectRoot))
       .select({ id: tasksTasks.id })
@@ -578,12 +690,13 @@ export async function runWorkerTurn(
     const within = runner.epicId ?? options.scopeEpicId ?? options.scopeSagaId;
     const task = (await readyTasks(projectRoot, within)).find(
       (ready) =>
-        !taken.has(ready.id) &&
-        (stuckTasks[ready.id]?.nextRetryAt ?? 0) <= Date.now() &&
-        whyUnfit(ready) === null,
+        !taken.has(ready.id) && keptUntil(ready.id) <= Date.now() && whyUnfit(ready) === null,
     );
     if (!task) return last ?? { kind: 'no-task', taskId: null, detail: 'no task can be started' };
-    return await startWorker(task.id, runner, options, () => stands(runner.enabledAt));
+    return await startWorker(task.id, runner, options, {
+      wanted: () => stands(runner.enabledAt),
+      admit: () => admit(runner.enabledAt),
+    });
   } finally {
     await unlock().catch(() => undefined);
   }

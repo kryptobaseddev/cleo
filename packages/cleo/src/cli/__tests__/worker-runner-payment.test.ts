@@ -15,6 +15,7 @@ import { runTick, type TickOptions } from '@cleocode/core/sentient/tick';
 import {
   disableWorkerRunner,
   enableWorkerRunner,
+  retryRunnerTask,
   type WorkerRunnerRequest,
   workerRunnerStatus,
 } from '@cleocode/core/sentient/worker-runner';
@@ -74,16 +75,15 @@ async function endWorkers(status?: 'complete' | 'blocked' | 'failed') {
     await vi.waitFor(() => expect(() => process.kill(-(pid ?? 0), 0)).toThrow(), 10_000);
   }
 }
-/** Let every waiting retry be due now. */
+/** Let every repeated check and every later try be due now. */
 const due = () =>
-  patchSentientState(statePath(), ({ stuckTasks }) => ({
-    stuckTasks: Object.fromEntries(
-      Object.entries(stuckTasks).map(([id, entry]) => [
-        id,
-        entry.nextRetryAt === Number.MAX_SAFE_INTEGER ? entry : { ...entry, nextRetryAt: 0 },
-      ]),
-    ),
-  }));
+  query(
+    `UPDATE tasks_agent_instances SET metadata_json = json_replace(metadata_json, '$.runnerCheck.nextAt', 0) RETURNING id`,
+  ) &&
+  query(
+    `UPDATE tasks_agent_instances SET metadata_json = json_replace(metadata_json, '$.runnerEnd.retryAt', 0)
+     WHERE json_extract(metadata_json, '$.runnerEnd.outcome') = 'retry' RETURNING id`,
+  );
 /** `claude` writes its line; then it stays, or ends at once as one that is not logged in. */
 function claude(then: string) {
   writeFileSync(
@@ -173,19 +173,39 @@ describe.skipIf(process.platform === 'win32')(
       expect(await held()).toEqual(['T7001', 'T7002']);
     }, 120_000);
 
-    it('2: counts an end once when the turn died between the hold and the mark', async () => {
+    it('2: pays for a second try of a failed worker, and for no third', async () => {
       await on();
       await startsWorkerFor('T7001');
       await endWorkers('failed');
+      expect(await turn()).toMatchObject({ kind: 'failure', taskId: 'T7001' });
       await turn();
-      const before = (await state()).stuckTasks['T7001'];
-      expect(before).toMatchObject({ attempts: 1 });
-      query(
-        "UPDATE tasks_agent_instances SET metadata_json = json_set(metadata_json, '$.runner', 'open') RETURNING id",
-      );
-      await turn();
-      expect((await state()).stuckTasks['T7001']).toEqual(before);
       expect(starts()).toHaveLength(1);
+      await due();
+      await startsWorkerFor('T7001');
+      await endWorkers('failed');
+      for (let i = 0; i < 3; i++) {
+        await turn();
+        await due();
+      }
+      expect(starts()).toHaveLength(2);
+      expect(await held()).toEqual(['T7001']);
+      expect((await state()).stats).toMatchObject({ tasksFailed: 2 });
+    }, 120_000);
+
+    it.each(['lost', 'damaged'])('2: keeps its holds when the state file is %s', async (how) => {
+      await on();
+      await startsWorkerFor('T7001');
+      await endWorkers('blocked');
+      await turn();
+      if (how === 'lost') rmSync(statePath());
+      else writeFileSync(statePath(), '{"workerRunner": {');
+      expect(await turn()).toMatchObject({ kind: 'off' });
+      await on();
+      expect(await held()).toEqual(['T7001']);
+      await turn();
+      expect(starts()).toHaveLength(1);
+      expect(await retryRunnerTask(root, statePath(), 'T7001')).toBe(true);
+      await startsWorkerFor('T7001');
     }, 120_000);
 
     it('3: holds a task at once whose finished work fails the check', async () => {
@@ -231,6 +251,46 @@ describe.skipIf(process.platform === 'win32')(
       expect(starts()).toEqual([]);
       expect(await open()).toEqual([]);
     }, 120_000);
+
+    it('4: answers an off only when a start that is being decided is through or withdrawn', async () => {
+      await on();
+      for (const [i, delay] of [0, 30, 90, 200, 400].entries()) {
+        const id = `T71${i}0`;
+        await change(i === 0 ? 'T7001' : `T71${i - 1}0`, { status: 'cancelled', claim: undefined });
+        await task(id);
+        await on();
+        const before = starts().length;
+        const turned = turn();
+        // From the moment the process waits at the gate, the decision is near.
+        await vi.waitFor(async () => expect(await open()).toHaveLength(1), {
+          timeout: 20_000,
+          interval: 5,
+        });
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        await disableWorkerRunner(statePath());
+        const through = (await open()).filter((worker) => worker.pid !== null).length;
+        await turned;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        expect(starts().length - before, `off after ${delay} ms`).toBe(through);
+        await endWorkers('blocked');
+        await turn();
+      }
+    }, 180_000);
+
+    it('4: lets an off wait for the decision about a start', async () => {
+      const { acquireLock } = await import('@cleocode/core/store/lock');
+      await on();
+      const decided = await acquireLock(join(root, '.cleo/worker-runner-start'));
+      let answered = false;
+      const off = disableWorkerRunner(statePath()).then(() => {
+        answered = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect((await state()).workerRunner).toBeNull();
+      expect(answered).toBe(false);
+      await decided();
+      await off;
+    }, 60_000);
 
     it('4: loses no write when several processes write the state at once', async () => {
       const script = `import { incrementStats } from '${join(PACKAGE, '../core/dist/sentient/state.js')}';
@@ -313,17 +373,45 @@ describe.skipIf(process.platform === 'win32')(
       await startsWorkerFor('T7002');
       expect(await turn()).toMatchObject({
         kind: 'waiting',
-        detail: '2 of 2 starts of today are used',
+        detail: '2 of 2 starts in 24 hours are used',
       });
       expect(starts()).toHaveLength(2);
-      expect(await line()).toContain('2 of 2 today.');
+      expect(await line()).toContain('2 of 2 started in 24 hours.');
       query(
         "UPDATE tasks_agent_instances SET metadata_json = json_remove(metadata_json, '$.runner') WHERE task_id = 'T7001' RETURNING id",
       );
-      expect(await line()).toContain('1 of 2 today (1 more started by hand)');
+      expect(await line()).toContain('1 of 2 started in 24 hours (1 more started by hand)');
       await change('T7001', { status: 'done', claim: undefined });
       await endWorkers('blocked');
       await startsWorkerFor('T7003');
+    }, 60_000);
+
+    it('counts the starts of the last 24 hours, not of the calendar day', async () => {
+      await on({ perDay: 1 });
+      await startsWorkerFor('T7001');
+      await endWorkers('blocked');
+      await turn();
+      await task('T7002');
+      const startedAgo = (hours: number) =>
+        query(
+          `UPDATE tasks_agent_instances SET started_at = '${new Date(Date.now() - hours * 3_600_000).toISOString()}' RETURNING id`,
+        );
+      startedAgo(23.9);
+      expect(await turn()).toMatchObject({ kind: 'waiting' });
+      startedAgo(24.1);
+      await startsWorkerFor('T7002');
+    }, 60_000);
+
+    it('says that no daemon is at work, and when the lane limit is lower', async () => {
+      await on({ limit: 5 });
+      expect(await line()).toContain('never more than 2, the lane limit');
+      expect(await line()).toContain('No daemon is at work');
+      await patchSentientState(statePath(), {
+        pid: process.pid,
+        lastCronFiredAt: new Date().toISOString(),
+      });
+      await on({ limit: 2 });
+      expect(await line()).not.toMatch(/No daemon|lane/);
     }, 60_000);
 
     it('goes by priority, then by the number of the id, and by subtasks before their parent', async () => {
@@ -362,8 +450,6 @@ describe.skipIf(process.platform === 'win32')(
       expect((await on()).enabledAt).not.toBe(earlier?.enabledAt);
       await endWorkers();
       await turn();
-      // It is settled, but it says nothing about the new setting.
-      expect((await state()).workerRunner).toMatchObject({ emptyEnds: 0 });
       expect(await held()).toEqual(['T7001']);
       expect(starts()).toHaveLength(1);
     }, 60_000);

@@ -922,11 +922,15 @@ export interface OrchestrateSpawnExecuteOpts {
   leadMailbox?: string;
   /**
    * T16849 — the background runner starts this worker: it settles the end itself, and a start
-   * that could not be repaired after a crash is refused. `wanted` is asked again before the record
-   * and before the gate opens, because making the worktree takes time: a runner that was switched
-   * off or set anew meanwhile starts nobody.
+   * that could not be repaired after a crash is refused. `wanted` is asked again before the record,
+   * because making the worktree takes time. `admit` is asked before the gate opens; its answer is
+   * called once the process is through, and until then an `off` waits. `null` starts nobody.
    */
-  byRunner?: { switchedOnAt: string; wanted: () => Promise<boolean> };
+  byRunner?: {
+    switchedOnAt: string;
+    wanted: () => Promise<boolean>;
+    admit: () => Promise<(() => Promise<void>) | null>;
+  };
   /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
   waitForWorker?: {
     /** Called once with the worker it waits for. */
@@ -1838,6 +1842,7 @@ async function executeSpawn(
         );
       }
     }
+    const admission: { done: (() => Promise<void>) | null } = { done: null };
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,
@@ -1874,9 +1879,10 @@ async function executeSpawn(
             onProcessStarted: async (pid: number) => {
               if (brokerSocket) await registerRootPidWithBroker(pid);
               // Last: the gate opens when this returns.
-              if (opts.byRunner && !(await opts.byRunner.wanted())) {
+              if (opts.byRunner) {
+                admission.done = await opts.byRunner.admit();
                 // @sync-invariant none:local-only the process ends at the gate; its harness never runs
-                throw new Error('The background runner was switched off or set anew.');
+                if (!admission.done) throw new Error('The background runner was switched off.');
               }
               if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
             },
@@ -1995,7 +2001,7 @@ async function executeSpawn(
     }
 
     // Execute spawn
-    const result = await adapter.spawn(cleoSpawnContext);
+    const result = await adapter.spawn(cleoSpawnContext).finally(() => admission.done?.());
     // T15383: idempotent post-spawn registration fallback for adapters that
     // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
     if (brokerSocket && result.status !== 'failed' && result.ownership?.pid !== undefined) {

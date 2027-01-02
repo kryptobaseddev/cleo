@@ -50,6 +50,7 @@ import {
   extractFixActionFromNotesJson,
   parseFixAction,
 } from '@cleocode/core/sentient/execute-action.js';
+import { resolveSentientRoot } from '@cleocode/core/sentient/project-root.js';
 import { safeRunProposeTick } from '@cleocode/core/sentient/propose-tick.js';
 import { patchSentientState, readSentientState } from '@cleocode/core/sentient/state.js';
 import { safeRunTick } from '@cleocode/core/sentient/tick.js';
@@ -71,7 +72,7 @@ import { cliError, cliOutput } from '../renderers/index.js';
 const projectArgs = {
   project: {
     type: 'string' as const,
-    description: 'Project root (defaults to process cwd)',
+    description: 'A folder of the project (default: the current one)',
   },
   json: {
     type: 'boolean' as const,
@@ -79,9 +80,14 @@ const projectArgs = {
   },
 };
 
-/** Resolve the project root from the provided arg or fall back to cwd. */
+/** The project of the given folder, or of cwd; outside every project the command ends here. */
 function resolveProjectRoot(arg: string | undefined): string {
-  return arg && arg.length > 0 ? arg : processCwd();
+  try {
+    return resolveSentientRoot(arg || processCwd());
+  } catch (err) {
+    emitFailure('E_NOT_FOUND', err instanceof Error ? err.message : String(err), false, 'sentient');
+    throw err;
+  }
 }
 
 /**
@@ -357,12 +363,13 @@ const workersOnSub = defineCommand({
     },
     limit: {
       type: 'string' as const,
-      description: 'Most workers that may run in the project at once, 1 to 10',
+      description:
+        'Most workers that may run in the project at once, 1 to 10; the lane limit (orchestrate.maxPerLane, default 2) applies as well',
       required: true,
     },
     'per-day': {
       type: 'string' as const,
-      description: 'Most workers it starts in one day, 1 to 100 (default: 10)',
+      description: 'Most workers it starts in 24 hours, 1 to 100 (default: 10)',
     },
     epic: { type: 'string' as const, description: 'Start only tasks below this epic' },
     all: {
@@ -415,8 +422,8 @@ const workersRetrySub = defineCommand({
     id: { type: 'positional' as const, description: 'Task id', required: true },
   },
   run: ({ args }) =>
-    runWorkersVerb(args, async (_projectRoot, statePath) =>
-      (await (await workerRunner()).retryRunnerTask(statePath, args.id))
+    runWorkersVerb(args, async (projectRoot, statePath) =>
+      (await (await workerRunner()).retryRunnerTask(projectRoot, statePath, args.id))
         ? `${args.id} may be started again.`
         : `${args.id} was not held.`,
     ),

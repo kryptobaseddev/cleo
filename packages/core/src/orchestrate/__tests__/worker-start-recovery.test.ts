@@ -292,9 +292,9 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
     const { patchSentientState } = await import('../../sentient/state.js');
     const { runTick } = await import('../../sentient/tick.js');
     const turn = async (enabledAt: string | null) => {
-      const setting = { adapter: 'claude-code', limit: 1, perDay: 1, epicId: null, emptyEnds: 0 };
+      const setting = { adapter: 'claude-code', limit: 1, perDay: 1, epicId: null };
       await patchSentientState(statePath, {
-        workerRunner: enabledAt ? { ...setting, enabledAt, pausedReason: null } : null,
+        workerRunner: enabledAt ? { ...setting, enabledAt } : null,
       });
       await runTick({ projectRoot: env.tempDir, statePath });
       await new Promise((resolve) => setTimeout(resolve, 200));

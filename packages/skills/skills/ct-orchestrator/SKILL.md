@@ -395,20 +395,22 @@ are closed without a command. For other adapters, and on Windows, a cut-off star
 **Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
 --limit 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
 `--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
-without the owner's word. `--per-day <n>` (default 10) caps the starts since midnight. `--limit` counts
+without the owner's word. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
 every open worker record of the project, also those started by hand; the lane limit
-(`orchestrate.maxPerLane`, 2) applies as well. A start by hand at the same moment can give one more.
+(`orchestrate.maxPerLane`, 2) applies as well, and the line says so when it is the lower one. A start by hand at the same moment can give one more.
 Order: by priority, then by the number of the id; a task comes after its open subtasks. Left out are
 tasks that any session holds or left with a claim, that wait for somebody (`waitingOn`, `blockedBy`,
 `owner-decision`, an unapproved release), that lie below a closed or waiting parent, or whose start
 is refused, for example without `files`. A tick repairs cut-off starts, settles ended workers, then
 starts at most one. A task is held until `cleo sentient workers retry <taskId>` when its worker
 finished but the task is still open, when the work failed the check, or when it ended without a
-failure; only a worker that failed is tried again, at most three times. Three workers in a row
+failure; only a worker that failed is tried again, once. Three workers in a row
 without a result pause the runner, until `workers on` is given again. A closed epic starts nothing.
 `cleo sentient workers status` shows the switch, the running workers, the held tasks and those passed
 over; `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
-used, on macOS and Linux, and on one computer per project.
+used, on macOS and Linux, and on one computer per project. From a subfolder or a linked worktree
+these commands mean the project's main checkout. `off` answers once nobody can start any more.
+Without a daemon (`cleo sentient start`) nothing starts by itself, and the line says that too.
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,

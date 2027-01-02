@@ -7,11 +7,14 @@ import { spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
 import { listWorkerRecords } from '@cleocode/core/orchestrate/worker-records';
@@ -121,7 +124,7 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(starts()).toEqual([]);
 
     expect(await on(1)).toContain(
-      'ON. claude-code, EVERY ready task, 0 of at most 1 run now, 0 of 10 today.',
+      'ON. claude-code, EVERY ready task, 0 of at most 1 run now, 0 of 10 started in 24 hours.',
     );
     const off = await runner('workers', 'off');
     expect(off.body.data.line, off.label).toContain('off');
@@ -169,6 +172,71 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(await tick()).toMatchObject({ kind: 'started', taskId: 'T7001' });
     expect((await open())[0]).toMatchObject({ taskId: 'T7001', attempt: 2 });
   }, 180_000);
+
+  it.each([
+    'a subfolder',
+    'a linked worktree',
+  ])('means the project, not the folder, from %s', async (where) => {
+    const folder = where === 'a subfolder' ? join(root, 'docs/deep') : join(root, 'home/linked');
+    if (where === 'a subfolder') mkdirSync(folder, { recursive: true });
+    else
+      expect(
+        spawnSync('git', ['worktree', 'add', '-q', folder, '-b', 'linked'], { cwd: root }).status,
+      ).toBe(0);
+    const there = (...args: string[]) =>
+      run(
+        [
+          '/bin/sh',
+          '-c',
+          'cd "$0" && exec "$@"',
+          folder,
+          process.execPath,
+          CLI,
+          'sentient',
+          ...args,
+          '--json',
+        ],
+        nobody(),
+      );
+    const set = await there('workers', 'on', '--adapter', 'claude-code', '--limit', '1', '--all');
+    expect(set.code, set.label).toBe(0);
+    expect((await runner('workers', 'status')).body.data.runner).toEqual(set.body.data.runner);
+    expect(await tick()).toMatchObject({ kind: 'started', taskId: 'T7001' });
+    await vi.waitFor(() => expect(starts()).toHaveLength(1), 10_000);
+    await endWorker();
+    await tick();
+    const seen = await there('workers', 'status');
+    expect(seen.body.data.held, seen.label).toMatchObject([{ taskId: 'T7001' }]);
+    // Setting it anew from there forgets no hold.
+    await there('workers', 'on', '--adapter', 'claude-code', '--limit', '1', '--all');
+    await there('tick');
+    expect(starts()).toHaveLength(1);
+    await there('workers', 'retry', 'T7001');
+    expect((await runner('workers', 'status')).body.data.held).toEqual([]);
+    const off = await there('workers', 'off');
+    expect(off.code, off.label).toBe(0);
+    expect((await runner('workers', 'status')).body.data.runner).toBeNull();
+    expect(await tick()).toMatchObject({ kind: 'off' });
+    expect(starts()).toHaveLength(1);
+    expect(existsSync(join(folder, '.cleo/sentient-state.json'))).toBe(false);
+  }, 180_000);
+
+  it('refuses a folder outside every project, and names it', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'cleo-no-project-'));
+    try {
+      const env = { ...nobody(), CLEO_ROOT: undefined, CLEO_DIR: undefined };
+      for (const verb of ['off', 'status']) {
+        const answer = await run(
+          [process.execPath, CLI, 'sentient', 'workers', verb, '--project', folder, '--json'],
+          env,
+        );
+        expect(answer.code, answer.label).not.toBe(0);
+        expect(answer.label).toContain(`${folder} belongs to no CLEO project`);
+      }
+    } finally {
+      rmSync(folder, { recursive: true });
+    }
+  }, 60_000);
 
   it('leaves a task alone that another session left with its claim', async () => {
     await crash('ses_20260101000000_c4a500', 'T7000');

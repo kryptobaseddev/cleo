@@ -30,6 +30,7 @@ import { computeEpicStatus, computeOverallStatus } from '../orchestration/status
 import { validateSpawnReadiness } from '../orchestration/validate-spawn.js';
 import type { EnrichedWave } from '../orchestration/waves.js';
 import { getEnrichedWaves, planEpicWaves } from '../orchestration/waves.js';
+import { resolveStoreCleoDir } from '../paths.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { isSagaShape } from '../sagas/enforcement.js';
 import { resolveSagaMemberIds } from '../sagas/storage.js';
@@ -259,7 +260,8 @@ function listedWorkers(
 
 /** One line while workers start by themselves (T16849); nothing while that is off. */
 async function runnerReport(root: string): Promise<{ workerRunner?: string }> {
-  const statePath = join(root, '.cleo', 'sentient-state.json');
+  // A linked worktree has none of its own: the switch belongs to the project.
+  const statePath = join(resolveStoreCleoDir(root), 'sentient-state.json');
   if (!existsSync(statePath)) return {};
   const { readSentientState } = await import('../sentient/state.js');
   const { workerRunner } = await readSentientState(statePath);

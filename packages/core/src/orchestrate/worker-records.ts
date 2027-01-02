@@ -152,6 +152,25 @@ export interface WorkerStarter {
   gateDir?: string;
 }
 
+/** What the background runner made of the end of one of its workers (T16849). */
+export interface RunnerEnd {
+  /**
+   * `done`: nothing follows. `held`: the task is not started again until somebody asks for it.
+   * `retry`: it is, after `retryAt`.
+   */
+  outcome: 'done' | 'held' | 'retry';
+  /** Why, for the status. */
+  reason: string;
+  /** Paid failures of the task up to this one. */
+  attempts: number;
+  /** Unix epoch ms; only for `retry`. */
+  retryAt?: number;
+  /** It ended without a result; several in a row pause the runner. */
+  empty?: true;
+  /** Somebody asked for another try, which also forgets the failures. */
+  released?: true;
+}
+
 /** A persisted record of one spawned worker process. */
 export interface WorkerRecord extends OrcaWorkerSettlement {
   /** `tasks_agent_instances.id` of the record. */
@@ -178,6 +197,10 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   runner?: 'open' | 'settled';
   /** The setting of the runner it was started under (`enabledAt`); another one never finishes it. */
   runnerSwitch?: string;
+  /** What followed from its end; stored in the same write that settles it. */
+  runnerEnd?: RunnerEnd;
+  /** How often its finished work could not be checked yet, and when it is tried again. */
+  runnerCheck?: { count: number; nextAt: number };
   /** The process that started the worker, and the start gate it used, if any (T16855). */
   starter?: WorkerStarter;
   /** Which start of the task this is, from 1; absent on records from before T16853. */
@@ -241,6 +264,8 @@ export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'lifetime' | 'role'>> &
     | 'starter'
     | 'runner'
     | 'runnerSwitch'
+    | 'runnerEnd'
+    | 'runnerCheck'
     | 'attempt'
     | 'claimEpoch'
     | keyof OrcaWorkerSettlement
@@ -265,6 +290,8 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   starter?: WorkerStarter;
   runner?: 'open' | 'settled';
   runnerSwitch?: string;
+  runnerEnd?: RunnerEnd;
+  runnerCheck?: { count: number; nextAt: number };
   attempt?: number;
   worktree: string;
   leadMailbox?: string | null;
@@ -386,6 +413,8 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     ...(meta.starter ? { starter: meta.starter } : {}),
     ...(meta.runner ? { runner: meta.runner } : {}),
     ...(meta.runnerSwitch ? { runnerSwitch: meta.runnerSwitch } : {}),
+    ...(meta.runnerEnd ? { runnerEnd: meta.runnerEnd } : {}),
+    ...(meta.runnerCheck ? { runnerCheck: meta.runnerCheck } : {}),
     ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
     ...(meta.dispatchClaimEpoch !== undefined ? { claimEpoch: meta.dispatchClaimEpoch } : {}),
     worktree: meta.worktree,
@@ -2085,6 +2114,9 @@ function isWorkerRecordNeeded(record: WorkerRecord, taskClosed: boolean): boolea
   if (record.stoppedAt === null) return true;
   // The background runner has not looked at its end yet.
   if (record.runner === 'open') return true;
+  // It alone keeps its open task from being started, and paid for, again.
+  if (record.runnerEnd && record.runnerEnd.outcome !== 'done' && !record.runnerEnd.released)
+    if (!taskClosed) return true;
   // Unread mail, or a mailbox whose mail was never counted.
   if (record.mailbox && record.mailboxEnd?.unread !== 0) return true;
   // An open task may still retry an Orca worker from its record.
@@ -2206,8 +2238,12 @@ async function assessProcess(
   return current === startedAt ? 'running' : 'gone';
 }
 
-/** Whether a cut-off start may go on: for every record, or as the caller decides for each. */
-export type FinishStarts = boolean | ((record: WorkerRecord) => Promise<boolean>);
+/**
+ * Whether a cut-off start may go on: for every record, or as the caller decides for each. Such a
+ * caller opens the gate itself with `open`, and answers whether it did, so that its decision and
+ * the opening can be one step for others.
+ */
+export type FinishStarts = boolean | ((record: WorkerRecord, open: () => void) => Promise<boolean>);
 
 /** How long a process at the start gate may take to follow a signal. */
 const GATE_SIGNAL_MS = 10_000;
@@ -2250,11 +2286,14 @@ async function recoverStart(
       (claim.epoch ?? 0) === record.claimEpoch &&
       // A start whose lease ran out is outdated: nobody waits for it any more.
       isLiveClaim(claim);
-    // Asked last, so that a runner switched off a moment ago lets nobody through.
-    if (own && !(typeof finishStarts === 'function' ? await finishStarts(record) : finishStarts))
-      return 'starting';
-    signalStartGate(gateDir, own ? 'release' : 'abort');
-    if (!own) {
+    if (own) {
+      const open = () => signalStartGate(gateDir, 'release');
+      if (typeof finishStarts === 'function') {
+        if (!(await finishStarts(record, open))) return 'starting';
+      } else if (finishStarts) open();
+      else return 'starting';
+    } else {
+      signalStartGate(gateDir, 'abort');
       await gateFollows(() => !isAlive(pid));
       return isAlive(pid) ? 'unproved' : 'never-ran';
     }
@@ -2378,20 +2417,76 @@ function workerStillOpenError(record: WorkerRecord, state: keyof typeof START_RE
 }
 
 /**
- * Note that the background runner has dealt with the end of its worker (T16849). Only after what
- * follows from that end is stored: a runner that dies in between looks at the same end again.
+ * Settle the end of a worker of the background runner: what follows from it and the mark that it
+ * is settled are one write, so that an end is never lost and never counted twice (T16849).
  *
  * @param recordId - The worker record.
+ * @param end - What follows.
+ * @param cwd - Project root.
+ * @returns `false` when it was settled before.
+ */
+export async function settleRunnerWorker(
+  recordId: string,
+  end: RunnerEnd,
+  cwd: string,
+): Promise<boolean> {
+  const settled = (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled', '$.runnerEnd', json(${JSON.stringify(end)}))`,
+    })
+    .where(
+      and(
+        eq(tasksAgentInstances.id, recordId),
+        sql`json_extract(${tasksAgentInstances.metadataJson}, '$.runner') = 'open'`,
+      ),
+    )
+    .run();
+  return Number(settled.changes) === 1;
+}
+
+/**
+ * Note that the finished work of a worker of the background runner could not be checked yet.
+ *
+ * @param recordId - The worker record; its end stays unsettled.
+ * @param check - How often so far, and when it is tried again.
  * @param cwd - Project root.
  */
-export async function markRunnerWorkerSettled(recordId: string, cwd: string): Promise<void> {
+export async function saveRunnerCheck(
+  recordId: string,
+  check: { count: number; nextAt: number },
+  cwd: string,
+): Promise<void> {
   (await getDb(cwd))
     .update(tasksAgentInstances)
     .set({
-      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled')`,
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runnerCheck', json(${JSON.stringify(check)}))`,
     })
     .where(eq(tasksAgentInstances.id, recordId))
     .run();
+}
+
+/**
+ * Let the background runner start a task again that it holds or would try later.
+ *
+ * @param taskId - The task.
+ * @param cwd - Project root.
+ * @returns `false` when no settled end kept it.
+ */
+export async function releaseRunnerTask(taskId: string, cwd: string): Promise<boolean> {
+  const meta = tasksAgentInstances.metadataJson;
+  const released = (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({ metadataJson: sql`json_set(${meta}, '$.runnerEnd.released', json('true'))` })
+    .where(
+      and(
+        eq(tasksAgentInstances.taskId, taskId),
+        sql`json_extract(${meta}, '$.runnerEnd.outcome') IN ('held', 'retry')`,
+        sql`json_extract(${meta}, '$.runnerEnd.released') IS NULL`,
+      ),
+    )
+    .run();
+  return Number(released.changes) > 0;
 }
 
 /** A task's native worker records. A damaged record of another task does not matter here. */

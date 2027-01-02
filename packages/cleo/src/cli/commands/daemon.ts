@@ -32,11 +32,12 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_PORT } from '@cleocode/contracts/gateway/defaults.js';
 import { readGatewayToken, renewGatewayToken } from '@cleocode/core/gateway-client/token';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '@cleocode/core/gc/daemon.js';
+import { resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import {
   bootstrapDaemon as bootstrapSentientDaemon,
   getSentientDaemonStatus,
@@ -236,7 +237,8 @@ const startCommand = defineCommand({
     // --foreground: run the sentient daemon bootstrap in-process so that
     // systemd / launchd can own the process lifecycle.
     if (foreground) {
-      const projectRoot = process.cwd();
+      // The project's main checkout, where `cleo sentient` looks too; a service may run elsewhere.
+      const projectRoot = dirname(resolveStoreCleoDir(process.cwd()));
       cliOutput(
         {
           pid: process.pid,
