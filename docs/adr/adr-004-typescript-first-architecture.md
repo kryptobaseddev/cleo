@@ -91,3 +91,13 @@ Technology choices:
 - Store layer: `src/store/`
 - Build configuration: `build.mjs`, `tsconfig.json`
 - Package definition: `package.json`
+
+## Amendment of 2027-01-02 under D11321
+
+This amendment is accepted. It supersedes the TypeScript-first language policy above and preserves the decision to move application logic out of Bash.
+
+Reviewed by the second CLEO lead, the AgentMBX lead and the AKB-core lead.
+
+CLEO retains ADR-004’s move away from Bash for application logic. Under D11321, Rust is the target for shared domain logic and the runtime, including process supervision, storage, IPC, recovery and scheduling. Keep TypeScript for versioned HostPlugin adapters, Studio UI, host APIs and compatibility. Node remains the supported shell during migration. Route the CLI, MCP and Studio through shared core operations and projections. Record the owner, consumers and retirement criteria for each boundary in the ADR-078 registry.
+
+Migrate claims and storage first, then the runner. CLEO owns tasks, evidence, sessions, lead checkpoints and recovery of worker starts, claims and termination. Under ADR-100, OpenGoal owns the state and recovery of each goal run. A Rust supervisor may replace the worker start gate and deadline only after proving that the deadline still terminates the worker when the supervisor itself has been killed. While both languages write a table, enforce each conditional mutation in the SQL statement. Verify bundled SQLite compatibility, writer coordination and recovery before expanding Rust writes.

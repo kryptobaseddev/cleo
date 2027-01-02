@@ -130,3 +130,13 @@ Every stage ships independently, keeps instant fallback to `node bin/cleo.js`, a
 - Goal runtime integration: `cleo docs fetch adr-097-a1-integrate-goal-runtime`
 - Prior ADRs: `docs/adr/adr-004-typescript-first-architecture.md`, `docs/adr/adr-010-node-sqlite-engine-choice.md`, `docs/adr/ADR-078-boundary-registry.md`, `docs/adr/ADR-087-worktree-ffi-topology.md`
 - Performance Scorecard (`T15341`, PR #3373): GitHub Actions run `50755445984`
+
+## Amendment of 2027-01-02 under D11321
+
+Only this amendment is accepted. The preceding proposal remains proposed wherever this amendment does not explicitly adopt it.
+
+Reviewed by the second CLEO lead, the AgentMBX lead and the AKB-core lead.
+
+AgentMBX owns the message transport, in TypeScript today with Rust as the target, and the signed bytes, replay rules, leases, mail policy and owner approval of messages. CLEO never writes the mail store or signs an envelope. Require identical signed bytes against the same test vectors. Run no Rust writer beside the current daemon. Keep the macOS signing helper outside CLEO. AKB-core defines knowledge and memory revision semantics and enforces policy for the actor and grants supplied by the host. CLEO Docs retains its revisions, approvals and access rules under D11312. SQLite remains authoritative for memory until T16339 proves the switch. llmtxt supplies exact LTXP and LMD projections. A digest verifies content only. The host rechecks grants at delivery and returns indistinguishable responses for revoked and missing material.
+
+NEXUS owns the global registry and cross-project control plane. Keep CANT and its language server separate. Move one operation at a time. Record the hardware, workload, fixture digest and rollback plan. Require T15358 parity on outputs, stable identifiers, exit codes, authorization, retries and crash recovery, then compare matched workloads under T15341. Report latency, memory, bytes, provider tokens and cost separately against the 100× target. Repair broken functions. Retire only superseded or duplicate implementations after independent review of parity, performance, restore and rollback evidence. Preserve migration utilities and archive legacy data with a manifest.
