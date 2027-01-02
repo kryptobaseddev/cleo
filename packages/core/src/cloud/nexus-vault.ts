@@ -75,6 +75,7 @@ import type {
   CloudVerifyResult,
   CloudWarning,
   PortableBundleManifest,
+  PortableSectionBase,
 } from '@cleocode/contracts';
 import {
   type Checkpoint,
@@ -123,6 +124,7 @@ import {
 import {
   integrityCheck,
   isDeviceOnlyPath,
+  isHeldBackLogin,
   leftOutByRules,
   PROJECT_SHARED_RULES,
   type SectionRules,
@@ -371,6 +373,30 @@ const staysHere = (t: VaultTarget, relPath: string): boolean =>
 /** The login files of this store's section that no snapshot carries although CLEO did not write them. */
 const loginsHere = (t: VaultTarget): ReadonlySet<string> =>
   fs.existsSync(t.dbPath) ? new Set(strayLogins(sectionScan(t).scan).all) : new Set();
+
+/** The files of an unpacked snapshot that are a login: a restore never places them (T16873). */
+function incomingLogins(
+  t: VaultTarget,
+  section: PortableSectionBase | null | undefined,
+  extractDir: string,
+): string[] {
+  const rules = sectionRules(t);
+  return (section?.files ?? [])
+    .filter((f) => isHeldBackLogin(path.join(extractDir, f.bundlePath), f.relPath, rules))
+    .map((f) => f.relPath)
+    .sort();
+}
+
+/** Names, short, the login files of a snapshot that were not placed; nothing when there are none. */
+const loginsHeldBack = (paths: readonly string[]): CloudWarning[] =>
+  paths.length === 0
+    ? []
+    : [
+        {
+          code: 'W_NEXUS_VAULT_LOGINS_HELD_BACK',
+          message: `${paths.length} file(s) of the snapshot look like a login and were not placed: ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}. Sign in again on this computer, or bring them over by hand.`,
+        },
+      ];
 
 /** Names, short, the login files a snapshot leaves out (T16873); nothing when there are none. */
 function loginsLeftOut(t: VaultTarget): CloudWarning[] {
@@ -5286,7 +5312,10 @@ async function pullVaultOnlyEntries(a: {
       removed,
     }).other;
     const broughtBack = known.filter((p) => staged.files.has(p) && !isHere(p) && !removed.has(p));
-    const logins = loginsHere(t);
+    const heldBack = incomingLogins(t, section, extractDir);
+    warnings.push(...loginsHeldBack(heldBack));
+    for (const p of heldBack) staged.files.delete(p);
+    const logins = new Set([...loginsHere(t), ...heldBack]);
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
@@ -5631,7 +5660,7 @@ async function restoreNexusVaultImpl(
     const snapshotFiles = new Map<string, string>();
     // Never-synced local files kept in place of the snapshot's copies (T13020).
     const keptUnsynced: string[] = [];
-    const logins = loginsHere(t);
+    const logins = new Set(loginsHere(t));
     const placement = (rel: string): 'keep' | 'skip' | null => {
       const own = staysHere(t, rel) || logins.has(rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
@@ -5695,7 +5724,12 @@ async function restoreNexusVaultImpl(
             listed.add(e.relPath);
           }
           for (const p of snapshotGitTracked(manifest, t)) snapshotTracked.add(p);
-          for (const [p, digest] of staged.files) snapshotFiles.set(p, digest);
+          const heldBack = incomingLogins(t, section, extractDir);
+          warnings.push(...loginsHeldBack(heldBack));
+          for (const p of heldBack) logins.add(p);
+          for (const [p, digest] of staged.files) {
+            if (!logins.has(p)) snapshotFiles.set(p, digest);
+          }
           if (keepUnsynced && git.mode !== 'unknown') {
             const sectionRoot = sectionScan(t).sectionRoot;
             const snapshotRoot = manifest.projects[0]?.originalPath ?? null;

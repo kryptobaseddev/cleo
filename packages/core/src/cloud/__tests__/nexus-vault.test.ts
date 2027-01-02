@@ -68,7 +68,7 @@ import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
 import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
-import { PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
+import { PROJECT_SECTION_RULES, PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
 import { holdRestoreMarker, RESTORE_MARKER_MAX_AGE_MS } from '../../store/restore-marker.js';
 import {
@@ -234,13 +234,17 @@ vi.mock('../../store/restore-marker.js', async (importOriginal) => {
 /** Runs right after the vault exports a bundle (inside a genesis snapshot, T13390). */
 const exportHooks = vi.hoisted(() => ({
   afterExport: null as ((outputPath: string) => void) | null,
+  /** Export as the local safety copy does (T16873). */
+  local: false,
 }));
 vi.mock('../../store/portable-bundle.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../store/portable-bundle.js')>();
   return {
     ...mod,
     exportPortableBundle: async (input: Parameters<typeof mod.exportPortableBundle>[0]) => {
-      const out = await mod.exportPortableBundle(input);
+      const out = await mod.exportPortableBundle(
+        exportHooks.local ? { ...input, sharesIdentity: false } : input,
+      );
       exportHooks.afterExport?.(input.outputPath);
       return out;
     },
@@ -1979,6 +1983,21 @@ async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
   return { result, relinked };
 }
 
+/** Run `fn` with the export of a CLEO that knew no login files in copied folders (T16873). */
+async function beforeLoginRules<T>(fn: () => Promise<T>): Promise<T> {
+  const rules = PROJECT_SECTION_RULES as { secretRemedy: (relPath: string) => string | null };
+  const now = rules.secretRemedy;
+  rules.secretRemedy = () => null;
+  // The local safety copy is the one export that still takes a login by its content.
+  exportHooks.local = true;
+  try {
+    return await fn();
+  } finally {
+    rules.secretRemedy = now;
+    exportHooks.local = false;
+  }
+}
+
 /** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals (`rows`), the goal folders, format 3. */
 async function asRelease30<T>(fn: () => Promise<T>, rows = true): Promise<T> {
   const names = DEVICE_ONLY_TABLES.project as string[];
@@ -2130,26 +2149,38 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(fs.readFileSync(link, 'utf8')).toBe(login);
   });
 
-  it('a login file is in no snapshot, and one of an older CLEO is never placed (T16873)', async () => {
+  it('a login file is in no snapshot, and one of an older CLEO is never placed, whatever its name (T16873)', async () => {
     const { a, b } = await twoMachines();
     const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    const login = JSON.stringify({ accessToken: 'LOGIN-VALUE-4c1d9e77a0b2' });
     fs.mkdirSync(at(a, 'copied'), { recursive: true });
     fs.writeFileSync(at(a, 'copied/.env.local'), 'PIN=old-login');
+    fs.writeFileSync(at(a, 'copied/link-data.json'), login);
     fs.writeFileSync(at(a, 'copied/readme.md'), 'kept');
-    // An older CLEO had no rule for it.
-    const rules = PROJECT_SHARED_RULES as { secretRemedy: (relPath: string) => string | null };
-    const now = rules.secretRemedy;
-    rules.secretRemedy = () => null;
-    try {
-      await on(a, () => pushNexusVault(vopts(a)));
-    } finally {
-      rules.secretRemedy = now;
-    }
+    await on(a, () => beforeLoginRules(() => pushNexusVault(vopts(a))));
     const old = fs.readdirSync((await unpackHead(a, 'old')).dir, { recursive: true }).map(String);
     expect(old.some((n) => n.endsWith('.env.local'))).toBe(true);
-    await restoreOntoB(b);
-    expect(fs.existsSync(at(b, 'copied/readme.md'))).toBe(true);
-    expect(fs.existsSync(at(b, 'copied/.env.local'))).toBe(false);
+    expect(old.some((n) => n.endsWith('copied/link-data.json'))).toBe(true);
+
+    // A computer without a store, then the same one with it.
+    for (const force of [false, true]) {
+      const restored = await on(b, () =>
+        restoreNexusVault(
+          force
+            ? vopts(b, { mode: 'restore', force: true })
+            : vopts(b, { mode: 'restore', projectId: REMOTE_PROJECT, into: b.root }),
+        ),
+      );
+      const held = restored.warnings.filter((w) => w.code === 'W_NEXUS_VAULT_LOGINS_HELD_BACK');
+      expect(held).toHaveLength(1);
+      expect(held[0]?.message).toContain('copied/.env.local, copied/link-data.json');
+      expect(held[0]?.message).not.toContain('LOGIN-VALUE');
+      expect(fs.existsSync(at(b, 'copied/readme.md'))).toBe(true);
+      expect(fs.existsSync(at(b, 'copied/.env.local'))).toBe(false);
+      expect(fs.existsSync(at(b, 'copied/link-data.json'))).toBe(false);
+    }
+    // What was held back is no local change of B: a later pull goes on.
+    await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
 
     // The next snapshot of the same device has it no more, and its own copy stays.
     exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");

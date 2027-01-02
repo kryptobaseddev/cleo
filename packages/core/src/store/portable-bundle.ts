@@ -74,10 +74,13 @@ import {
   clearSnapshotTables,
   countRows,
   GLOBAL_HOME_RULES,
+  isLoginByContent,
   keepSnapshotRows,
   LEGACY_STORE_BASENAMES,
   LEGACY_TABLE_MAP,
+  LOGIN_TEXT_REMEDY,
   MEMORY_TABLES,
+  NEEDED_FOR_RESTORE,
   PRIMARY_STORE_BASENAME,
   PROJECT_SECTION_RULES,
   PROJECT_SHARED_RULES,
@@ -455,6 +458,13 @@ function toArchive(prefix: string, relPath: string): string {
   return `${prefix}/${relPath}`;
 }
 
+function loginInNeededFile(root: string, paths: readonly string[]): PortableBundleError {
+  return new PortableBundleError(
+    'E_LOGIN_IN_NEEDED_FILE',
+    `Nothing was written: ${paths.join(', ')} in ${root} holds a login, and a restore needs that file. Move the login to the credential store (\`cleo auth migrate-project-secrets\` for a project), then try again.`,
+  );
+}
+
 /**
  * Stage one root into the archive staging directory.
  *
@@ -482,10 +492,7 @@ async function stageSection(
     scan.files.push(...logins.byContent);
     scan.secrets = scan.secrets.filter((s) => !logins.byContent.includes(s.relPath));
   } else if (!state.includeSecrets && logins.needed.length > 0) {
-    throw new PortableBundleError(
-      'E_LOGIN_IN_NEEDED_FILE',
-      `Nothing was written: ${logins.needed.join(', ')} in ${root} holds a login, and a restore needs that file. Move the login to the credential store (\`cleo auth migrate-project-secrets\` for a project), then try again.`,
-    );
+    throw loginInNeededFile(root, logins.needed);
   }
   const section: PortableSectionBase = {
     originalRoot: root,
@@ -647,6 +654,13 @@ async function stageSection(
     fs.mkdirSync(path.dirname(staged), { recursive: true });
     fs.copyFileSync(src, staged);
     fs.chmodSync(staged, fs.statSync(src).mode & 0o777);
+    // Judged on the very bytes that would travel: the file can have changed since the walk (T16873).
+    if (state.sharesIdentity && !state.includeSecrets && isLoginByContent(staged, relPath)) {
+      if (NEEDED_FOR_RESTORE.has(relPath)) throw loginInNeededFile(root, [relPath]);
+      fs.rmSync(staged);
+      section.requiresReentry.push({ relPath, remedy: LOGIN_TEXT_REMEDY });
+      return;
+    }
     const entry: PortableFileEntry = {
       relPath,
       bundlePath: archivePath,

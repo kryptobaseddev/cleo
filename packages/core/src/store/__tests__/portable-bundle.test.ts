@@ -1048,6 +1048,24 @@ describe('portable bundle v2 (T12318)', () => {
       expect(await inside(safety.bundlePath)).toEqual(expect.arrayContaining(named));
     });
 
+    it('a file that became a login with the same size and time as before stays out too', async () => {
+      const text = (value: string) => JSON.stringify({ apiKey: value.padEnd(30, 'x') });
+      const file = path.join(home, 'swap.json');
+      const when = new Date('2026-12-01T00:00:00Z');
+      write(home, 'swap.json', text('$NAME'));
+      fs.utimesSync(file, when, when);
+      const before = await exportAll('before');
+      expect((await archiveEntries(before.bundlePath)).some((e) => e.endsWith('swap.json'))).toBe(
+        true,
+      );
+      write(home, 'swap.json', text(LOGIN));
+      fs.utimesSync(file, when, when);
+      const after = await exportAll('after');
+      expect((await archiveEntries(after.bundlePath)).some((e) => e.endsWith('swap.json'))).toBe(
+        false,
+      );
+    });
+
     it('a login in a file that a restore needs stops the bundle', async () => {
       write(
         path.join(projectRoot, '.cleo'),

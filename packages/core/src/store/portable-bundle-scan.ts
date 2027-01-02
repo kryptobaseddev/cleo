@@ -305,11 +305,12 @@ export const CONFIG_HOME_RULES: SectionRules = {
 // Files whose content is a login (T16873)
 // ---------------------------------------------------------------------------
 
-const LOGIN_TEXT_REMEDY =
+/** What a bundle says about a file that is a login by its content. */
+export const LOGIN_TEXT_REMEDY =
   'File that looks like a login by its content and is in no rule. Put it back by hand on the target machine.';
 
 /** Files a restore cannot do without: one that holds a login stops the copy instead of staying out. */
-const NEEDED_FOR_RESTORE: ReadonlySet<string> = new Set([
+export const NEEDED_FOR_RESTORE: ReadonlySet<string> = new Set([
   'config.json',
   'project.json',
   'project-id',
@@ -360,25 +361,56 @@ function holdsLogin(text: string): boolean {
   );
 }
 
-/** What {@link looksLikeLogin} found, by path, size and time: one push walks a root several times. */
+/**
+ * Whether the content of a file is a login, as far as CLEO can tell: a help, no guarantee. It knows
+ * private keys and JSON, environment and `.npmrc` files with a filled login field. It does not judge
+ * a file over 64 KB, nor document texts, which may show what a login looks like.
+ *
+ * @param abs - The file to read.
+ * @param relPath - Its path in the section.
+ * @returns `true` when it holds one; what it holds is never returned.
+ * @task T16873
+ */
+export function isLoginByContent(abs: string, relPath: string): boolean {
+  if (DOCUMENT_TEXT_DIRS.test(relPath)) return false;
+  try {
+    const { size } = fs.lstatSync(abs);
+    return size > 0 && size <= LOGIN_FILE_MAX_BYTES && holdsLogin(fs.readFileSync(abs, 'utf8'));
+  } catch {
+    return false; // gone or unreadable: the copy of it fails by name
+  }
+}
+
+/**
+ * What a walk found, by file and its times: one push walks a root several times. The change time is
+ * part of the key, which no program can set back. An export judges the bytes it copied once more.
+ */
 const judged = new Map<string, boolean>();
 
 function looksLikeLogin(abs: string, relPath: string): boolean {
-  if (DOCUMENT_TEXT_DIRS.test(relPath)) return false;
-  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
-  if (!stat || stat.size === 0 || stat.size > LOGIN_FILE_MAX_BYTES) return false;
-  const key = `${abs}\n${stat.size}\n${stat.mtimeMs}`;
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false, bigint: true });
+  if (!stat) return false;
+  const key = [abs, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('\n');
   let login = judged.get(key);
   if (login === undefined) {
-    try {
-      login = holdsLogin(fs.readFileSync(abs, 'utf8'));
-    } catch {
-      return false; // unreadable: the copy of it fails by name
-    }
+    login = isLoginByContent(abs, relPath);
     judged.set(key, login);
   }
   return login;
 }
+
+/**
+ * Whether a file of a snapshot is a login that a restore holds back: one a rule names, or one by its
+ * content, unless a restore needs the file.
+ *
+ * @param abs - The unpacked file.
+ * @param relPath - Its path in the section.
+ * @param rules - Walk rules of the section.
+ * @task T16873
+ */
+export const isHeldBackLogin = (abs: string, relPath: string, rules: SectionRules): boolean =>
+  rules.secretRemedy(relPath) !== null ||
+  (!NEEDED_FOR_RESTORE.has(relPath) && isLoginByContent(abs, relPath));
 
 /**
  * The login files of a scan that lie where CLEO keeps none (T16873): an `.env` in a copied
