@@ -1081,9 +1081,13 @@ async function composeBriefing(
       if (lines.length > 5) {
         warnings.push(`W_SYNC_NUMBERS: ${lines.length - 5} more. Run cleo cloud conflicts --all`);
       }
-      const { briefingConflictLines } = await import('../store/sync/entry-conflicts.js');
-      for (const line of briefingConflictLines(db, focus?.currentTask ?? null))
-        warnings.push(`W_SYNC_CONFLICTS: ${line}`);
+      // T16876: open conflicts, and entries deleted while somebody edited them.
+      const { hasOpenConflict } = await import('../store/sync/held.js');
+      if (hasOpenConflict(db)) {
+        const { briefingConflictLines } = await import('../store/sync/entry-conflicts.js');
+        for (const line of briefingConflictLines(db, focus?.currentTask ?? null))
+          warnings.push(`W_SYNC_CONFLICTS: ${line}`);
+      }
     }
   } catch (error) {
     warnings.push(

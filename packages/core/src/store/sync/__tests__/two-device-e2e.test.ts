@@ -89,6 +89,7 @@ import { listConflicts } from '../conflicts.js';
 import { briefingConflictLines, taskConflictLines } from '../entry-conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
+import { hasOpenConflict, openTaskConflicts } from '../held.js';
 import { encodeHlc, parseHlc } from '../hlc.js';
 import { inboxCounts } from '../inbox.js';
 import { W_SYNC_OLD_REOPENS_UNREADABLE, waitingOldReopens } from '../old-reopens.js';
@@ -4511,6 +4512,10 @@ describe('a delete stays, and the edit that did not know of it can bring the ent
       /title: here "words of A" \(20\d\d-.+Z\), there "words of B" \(20\d\d-.+Z, device dev-b\)/,
     );
     expect(taskConflictLines(a.db, 'T2')).toEqual([]);
+    // The way `cleo show` and `cleo focus` read it, and a store with nothing open.
+    expect(await openTaskConflicts('T1', join(dir, 'a'))).toEqual([line]);
+    expect(hasOpenConflict(a.db, 'tasks_tasks')).toBe(true);
+    expect(hasOpenConflict(a.db, 'brain_decisions')).toBe(false);
     const said = briefingConflictLines(a.db, 'T1');
     expect(said).toHaveLength(2);
     expect(said[1]).toContain('T1: title: here "words of A"');
