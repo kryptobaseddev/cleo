@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { getCleoScratchRoot } from '@cleocode/paths';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { packBundle } from '../backup-pack.js';
 import { BundleError, cleanupStaging, unpackBundle } from '../backup-unpack.js';
 
@@ -119,6 +119,20 @@ describe('T350 backup-unpack', () => {
   // -------------------------------------------------------------------------
   // Encrypted bundle — happy path
   // -------------------------------------------------------------------------
+
+  it('never writes the decrypted bundle into the system temp folder (T15068)', async () => {
+    const bundlePath = await createBundle({ encrypt: true, passphrase: 'hunter2' });
+    // A temp folder that is not there: whoever writes into it fails.
+    const missing = path.join(tmpRoot, 'no-temp-folder');
+    for (const name of ['TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, missing);
+    try {
+      const result = await unpackBundle({ bundlePath, passphrase: 'hunter2' });
+      expect(result.manifest.backup.encrypted).toBe(true);
+      cleanupStaging(result.stagingDir);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('unpacks an encrypted bundle with correct passphrase', async () => {
     const bundlePath = await createBundle({ encrypt: true, passphrase: 'hunter2' });

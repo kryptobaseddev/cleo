@@ -40,17 +40,23 @@ import type {
   PortableTableComparison,
 } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
-import { extract as tarExtract, list as tarList } from 'tar';
+import { Parser, type ReadEntry, extract as tarExtract, list as tarList } from 'tar';
 import { generateProjectHash } from '../nexus/hash.js';
-import { getCleoConfigDir, getCleoHome } from '../paths.js';
+import { allocateScratch, getCleoConfigDir, getCleoHome, releaseScratch } from '../paths.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import {
+  decryptFileChunks,
   decryptFileStream,
   encryptedBundleVersion,
   STREAM_FORMAT_VERSION,
 } from './backup-crypto.js';
 import { type CredentialTargets, reentryFor, unsealCredentials } from './credential-transfer.js';
-import { allSections, computeManifestHash, PortableBundleError } from './portable-bundle.js';
+import {
+  allSections,
+  BUNDLE_STAGING_TTL_MS,
+  computeManifestHash,
+  PortableBundleError,
+} from './portable-bundle.js';
 import {
   isUnderRoot,
   relocateDatabase,
@@ -114,8 +120,6 @@ export interface ImportPortableBundleInput {
    * table count differs from the manifest, instead of returning `lossless: false`.
    */
   requireLossless?: boolean;
-  /** Directory in which to create the staging directory (defaults to the parent of `cleoHome`). */
-  stagingParent?: string;
   /**
    * Called after placement for projects whose global registry row could not be
    * rewritten in a bundled global store (project-only bundles). Receives the
@@ -178,6 +182,50 @@ export function applyPathMappings(original: string, maps: readonly PathMapping[]
   return best ? relocatePath(original, best.from, best.to) : original;
 }
 
+/** Tar options that read `manifest.json` into `found` and skip every other entry. */
+function collectManifest(found: { text: string | null }) {
+  return {
+    filter: (p: string) => p === 'manifest.json',
+    onReadEntry: (entry: ReadEntry) => {
+      const chunks: Buffer[] = [];
+      entry.on('data', (c: Buffer) => chunks.push(c));
+      entry.on('end', () => {
+        found.text = Buffer.concat(chunks).toString('utf-8');
+      });
+    },
+  };
+}
+
+/**
+ * Read `manifest.json` of an encrypted portable bundle. The whole bundle is
+ * decrypted and authenticated first, piece by piece in memory: nothing is
+ * written to disk, and nothing is returned of a bundle that was changed.
+ *
+ * @param bundlePath - Encrypted bundle (format version 2).
+ * @param passphrase - Its passphrase.
+ * @returns The manifest text, or null when the archive holds none.
+ * @throws {Error} On a wrong passphrase or a changed bundle.
+ *
+ * @task T16801
+ */
+export async function readEncryptedManifest(
+  bundlePath: string,
+  passphrase: string,
+): Promise<string | null> {
+  const found: { text: string | null } = { text: null };
+  const parser = new Parser(collectManifest(found));
+  // A wrong passphrase turns the archive into noise. Authentication below reports that.
+  let broken = false;
+  parser.on('error', () => {
+    broken = true;
+  });
+  await decryptFileChunks(bundlePath, passphrase, (chunk) => {
+    if (found.text === null && !broken && chunk.length > 0) parser.write(chunk);
+  });
+  if (found.text === null && !broken) parser.end();
+  return found.text;
+}
+
 /**
  * Peek at a bundle and report whether it is a portable (manifest v2) bundle.
  *
@@ -199,17 +247,7 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
   if (version !== null) return version === STREAM_FORMAT_VERSION ? 'v2' : 'v1';
   const found: { text: string | null } = { text: null };
   try {
-    await tarList({
-      file: bundlePath,
-      filter: (p) => p === 'manifest.json',
-      onReadEntry: (entry) => {
-        const chunks: Buffer[] = [];
-        entry.on('data', (c: Buffer) => chunks.push(c));
-        entry.on('end', () => {
-          found.text = Buffer.concat(chunks).toString('utf-8');
-        });
-      },
-    });
+    await tarList({ file: bundlePath, ...collectManifest(found) });
   } catch {
     return 'unknown';
   }
@@ -824,9 +862,12 @@ export async function importPortableBundle(
 ): Promise<PortableImportResult> {
   const cleoHome = path.resolve(input.cleoHome ?? getCleoHome());
   const configHome = path.resolve(input.configHome ?? getCleoConfigDir());
-  const stagingParent = path.resolve(input.stagingParent ?? path.dirname(cleoHome));
-  fs.mkdirSync(stagingParent, { recursive: true });
-  const stagingDir = fs.mkdtempSync(path.join(stagingParent, '.cleo-import-'));
+  // T16795: private, and swept after a kill. Files are copied from here, so it may be another disk.
+  const stagingDir = allocateScratch({
+    owner: 'store/portable-bundle-import',
+    purpose: 'import',
+    ttlMs: BUNDLE_STAGING_TTL_MS,
+  });
 
   try {
     // ----- 1. decrypt + extract, 2. verify --------------------------------
@@ -1007,7 +1048,7 @@ export async function importPortableBundle(
     }
     return result;
   } finally {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
+    releaseScratch(stagingDir);
   }
 }
 
