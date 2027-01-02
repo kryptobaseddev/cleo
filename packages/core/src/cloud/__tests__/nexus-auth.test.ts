@@ -761,7 +761,7 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
     expect(row?.state).toBe('signed-in');
   });
 
-  it('an unreadable device store keeps the session rows and names the error (review M1)', async () => {
+  it('corrupt store refuses legacy status because corruption may hide a recovery hold', async () => {
     await store.put(API, {
       token: TOKEN,
       tokenType: 'Bearer',
@@ -772,10 +772,59 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
     writeFileSync(devices.location, '{not json');
     const { fetchImpl } = mockNexus();
     const rows = await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices });
-    expect(rows.map((r) => r.state).sort()).toEqual(['signed-in', 'unverified']);
-    expect(rows.find((r) => r.state === 'unverified')?.summary).toMatch(
-      /device credentials unreadable/,
-    );
+    expect(rows.map((r) => r.state)).toEqual(['unverified']);
+    expect(rows[0]?.summary).toMatch(/not valid JSON/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(readFileSync(devices.location, 'utf-8')).toBe('{not json');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'unverified canonical permissions or symlink never trigger a legacy probe',
+    async () => {
+      await store.put(API, {
+        token: TOKEN,
+        tokenType: 'Bearer',
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        user: { id: 'u-1', email: 'cached@example.test' },
+        organization: null,
+      });
+      const heldBytes = JSON.stringify({ version: 2, devices: {}, copiedDeviceRecoveryHold: null });
+      writeFileSync(devices.location, heldBytes, { mode: 0o644 });
+      chmodSync(devices.location, 0o644);
+      const { fetchImpl } = mockNexus();
+      const opts = { store, fetch: fetchImpl, deviceStore: devices };
+      expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(readFileSync(devices.location, 'utf-8')).toBe(heldBytes);
+      expect(statSync(devices.location).mode & 0o777).toBe(0o644);
+
+      rmSync(devices.location);
+      const target = join(dir, 'held-target.json');
+      writeFileSync(target, heldBytes, { mode: 0o600 });
+      symlinkSync(target, devices.location);
+      expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(readFileSync(target, 'utf-8')).toBe(heldBytes);
+    },
+  );
+
+  it('unexpected canonical read I/O failure never probes a leftover session', async () => {
+    await store.put(API, {
+      token: TOKEN,
+      tokenType: 'Bearer',
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      user: { id: 'u-1', email: 'cached@example.test' },
+      organization: null,
+    });
+    const { fetchImpl } = mockNexus();
+    const read = vi.spyOn(devices, 'list').mockRejectedValue(new Error('simulated EIO'));
+    try {
+      expect(await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices }))
+        .toMatchObject([{ state: 'unverified' }]);
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('a session of another user on the same origin is still shown (review L3)', async () => {

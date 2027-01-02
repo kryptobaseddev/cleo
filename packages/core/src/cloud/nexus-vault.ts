@@ -236,6 +236,7 @@ import {
 import { canonicalGlobalReplicaBinder } from './nexus-attach.js';
 import { NexusAccountError } from './nexus-auth.js';
 import { nexusQueryPath } from './nexus-cloud.js';
+import { NexusDeviceStore } from './nexus-device.js';
 import { nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { readNexusProjectLink } from './nexus-link.js';
 import {
@@ -391,6 +392,9 @@ async function resolveTarget(
   opts: NexusVaultCommandOptions,
   mode: 'push' | 'read',
 ): Promise<VaultTarget> {
+  // Recheck after connecting and before any automatic replica bind or key
+  // mint. A background command may have opened its connection before a hold.
+  (opts.deviceStore ?? new NexusDeviceStore()).assertNoRecoveryHold();
   if (opts.scope === 'global') {
     const cleoHome = getCleoHome();
     const dbPath = path.join(cleoHome, 'cleo.db');
