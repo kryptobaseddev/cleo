@@ -213,6 +213,10 @@ describe('T14197 — docs full-text index', () => {
     for (const slug of slugs.slice(0, 4)) {
       await removeDoc(slug);
       expect(await syncDocsFts(projectRoot)).toMatchObject({ removed: 1 });
+      // Asked for itself: Node 24 does not throw for a number too large here, Node 26 does.
+      const { native } = await bindTasksDomain(projectRoot);
+      const wide = `SELECT last_insert_rowid() > ${Number.MAX_SAFE_INTEGER} AS wide`;
+      expect(native.prepare(wide).get(), slug).toEqual({ wide: 0 });
       await expectWritable();
     }
     expect(await searchDocsFts(projectRoot, 'parsnips', 10)).toEqual(['orchard']);
