@@ -53,13 +53,6 @@ fn uses_of(facts: &FileFacts, wanted: &str) -> Vec<String> {
     );
     all.extend(
         facts
-            .imports
-            .iter()
-            .filter(|one| one.imported.is_some_and(has))
-            .map(|_| "import".to_owned()),
-    );
-    all.extend(
-        facts
             .exports
             .iter()
             .filter(|one| one.local.is_some_and(has))
@@ -321,10 +314,23 @@ fn second_every_way_to_use_a_type_leaves_a_trace() {
         "class B<@Order T> {}",
     ];
     let mut all: Vec<(&str, String)> = Vec::new();
-    all.extend(ts.iter().map(|one| ("a.ts", (*one).to_owned())));
-    all.extend(tsx.iter().map(|one| ("a.tsx", (*one).to_owned())));
-    all.extend(py.iter().map(|one| ("a.py", format!("{one}\n"))));
-    all.extend(rs.iter().map(|one| ("a.rs", (*one).to_owned())));
+    // A real file has to import the name. The import itself is not counted.
+    all.extend(
+        ts.iter()
+            .map(|one| ("a.ts", format!("import {{ Order }} from './o';\n{one}\n"))),
+    );
+    all.extend(
+        tsx.iter()
+            .map(|one| ("a.tsx", format!("import {{ Order }} from './o';\n{one}\n"))),
+    );
+    all.extend(
+        py.iter()
+            .map(|one| ("a.py", format!("from o import Order\n{one}\n"))),
+    );
+    all.extend(
+        rs.iter()
+            .map(|one| ("a.rs", format!("use o::Order;\n{one}\n"))),
+    );
     all.extend(
         go.iter()
             .map(|one| ("a.go", format!("package p\n\n{one}\n"))),
@@ -1159,4 +1165,59 @@ fn second_how_much_of_this_repository_is_unknown() {
             .any(|key| key.starts_with("typescript") || key.starts_with("javascript")),
         "every answer about TypeScript is partial: {unknown:?}"
     );
+}
+
+/// Settings that are given on the command line win over every file, so the file
+/// of the user could be passed on without starting what it names.
+#[cfg(unix)]
+#[test]
+fn second_the_settings_of_the_user_could_be_passed_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let folder = project(&[("repo/a.ts", "")]);
+    let root = folder.path().join("repo");
+    git(&root, &["init", "--quiet"]);
+    git(&root, &["add", "a.ts"]);
+    let (program, mark) = (folder.path().join("program"), folder.path().join("was-run"));
+    fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    put(
+        folder.path(),
+        "settings",
+        format!("[core]\n\tfsmonitor = {}\n", program.display()).as_bytes(),
+    );
+    for (care, runs) in [(None, true), (Some("core.fsmonitor=false"), false)] {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(&root)
+            .env("GIT_CONFIG_GLOBAL", folder.path().join("settings"));
+        command
+            .args(care.iter().flat_map(|one| ["-c", *one]))
+            .args(["ls-files", "--cached"]);
+        assert!(command.output().unwrap().status.success());
+        assert_eq!(mark.exists(), runs, "{care:?}");
+        let _ = fs::remove_file(&mark);
+    }
+}
+
+#[test]
+fn second_keys_of_maps_and_lists_are_uses() {
+    for (made, is_used) in [
+        ("map[int]string{Home: \"a\"}", true),
+        ("[3]string{Home: \"a\"}", true),
+        ("[...]string{Home: \"a\"}", true),
+        ("[]map[int]string{{Home: \"a\"}}", true),
+        ("Shop{Home: 1}", false),
+        ("[]Shop{{Home: 1}}", false),
+    ] {
+        let source = format!(
+            "package a\n\nconst Home = 1\n\ntype Shop struct{{ Home int }}\n\nvar all = {made}\n"
+        );
+        let found = accesses(facts(&read("a.go", &source)));
+        assert_eq!(
+            found.iter().any(|one| one.contains("read Home")),
+            is_used,
+            "{made}: {found:?}"
+        );
+    }
 }
