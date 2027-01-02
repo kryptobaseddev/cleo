@@ -469,6 +469,18 @@ describe('T998 — NEXUS plasticity', () => {
         const revPair = pairs.find((p) => p.sourceId === 'beta' && p.targetId === 'alpha');
         expect(fwdPair).toBeDefined();
         expect(revPair).toBeDefined();
+        // Each retrieval is given out once (T16868).
+        expect(await extractNexusPairsFromRetrievalLog(tempDir2)).toEqual([]);
+        brainDb
+          ?.prepare(
+            `INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source)
+             VALUES ('q1', ?, 2, 'find')`,
+          )
+          .run(JSON.stringify(['alpha', 'gamma']));
+        expect((await extractNexusPairsFromRetrievalLog(tempDir2)).map((p) => p.targetId)).toEqual([
+          'gamma',
+          'alpha',
+        ]);
       } finally {
         closeBrainDb();
         delete process.env['CLEO_DIR'];
