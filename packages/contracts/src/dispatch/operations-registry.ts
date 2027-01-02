@@ -1658,6 +1658,14 @@ export const OPERATIONS: OperationDef[] = [
     requiredParams: ['query'],
     params: [
       { name: 'query', type: 'string', required: true, description: 'Search text' },
+      {
+        name: 'also',
+        type: 'array',
+        required: false,
+        description:
+          'Up to eight further wordings of the same question, such as a likely title, the technical terms, the cause or the fix. Search goes by words, so add some whenever the entry may use other words',
+        cli: { flag: 'also' },
+      },
       { name: 'limit', type: 'number', required: false, description: 'Maximum results' },
       { name: 'tables', type: 'array', required: false, description: 'Memory tables to search' },
       {

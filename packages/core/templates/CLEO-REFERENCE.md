@@ -156,7 +156,7 @@ List/find default to excluding archived rows; `--include-archive` applies the sa
 
 | Step | Command | ~Tokens |
 |------|---------|---------|
-| Search | `cleo memory find "query"` includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
+| Search | `cleo memory find "query" --also "other words"` (repeatable, up to 8) includes marked partial hits. Use `--exact-only` to exclude them. | 50/hit |
 | Context | `cleo memory timeline <id>` | 200-500 |
 | Details | `cleo memory fetch <id>` | 500/entry |
 | Save | `cleo memory observe "text" --title "title"` | — |
@@ -170,6 +170,8 @@ Memory context: `cleo memory digest` defaults to a live project summary; no `--b
 
 <!-- CLEO-INJECTION:section=memory-jit -->
 ## Memory Protocol (JIT)
+
+Search goes by words: whenever the entry may use other words than you, add 2-4 wordings with `--also` (likely title, technical terms, cause or fix) instead of searching again.
 
 | Need | Command |
 |------|---------|

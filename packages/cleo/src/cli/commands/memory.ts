@@ -225,6 +225,11 @@ const findCommand = defineCommand({
       description: 'Search query',
       required: true,
     },
+    also: {
+      type: 'string',
+      description:
+        'A further wording of the same question, repeatable up to 8 times: a likely title, the technical terms, the cause or the fix. Search goes by words, so add some whenever the entry may use other words; the reply is one list and foundBy names the wording of a hit the question missed',
+    },
     type: {
       type: 'string',
       description:
@@ -279,8 +284,10 @@ const findCommand = defineCommand({
       description: 'Output as JSON',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const query = args.query;
+    const { flagValues } = await import('../repeated-flags.js');
+    const also = flagValues(rawArgs, 'also');
     const memType = args.type as string | undefined;
 
     if (
@@ -313,6 +320,14 @@ const findCommand = defineCommand({
         { fix: 'Omit --include-partial to keep those filters.' },
       );
     }
+    if (also.length && filtered) {
+      // @sync-invariant none:input-shape incompatible search flags
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        '--also cannot be combined with --pattern-type, --min-confidence or --actionable.',
+        { fix: 'Omit --also to keep those filters.' },
+      );
+    }
     const includePartial =
       !filtered && !args['exact-only'] && !negatedFlag(args, 'include-partial');
     // T15659: only a requested partial search refuses when a store cannot be read.
@@ -329,6 +344,7 @@ const findCommand = defineCommand({
         'find',
         {
           query,
+          ...(also.length && { also }),
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           lessons: true,
           ...partial,
@@ -339,6 +355,7 @@ const findCommand = defineCommand({
     } else if (
       memType === 'pattern' &&
       !args.history &&
+      !also.length &&
       !args.docs &&
       !args.compact &&
       !includePartial
@@ -357,6 +374,7 @@ const findCommand = defineCommand({
     } else if (
       memType === 'learning' &&
       !args.history &&
+      !also.length &&
       !args.docs &&
       !args.compact &&
       !includePartial
@@ -381,6 +399,7 @@ const findCommand = defineCommand({
         'find',
         {
           query,
+          ...(also.length && { also }),
           limit: args.limit !== undefined ? parseInt(args.limit, 10) : undefined,
           includeHistory: args.history,
           ...partial,

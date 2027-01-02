@@ -37,6 +37,24 @@ describe('memory find authority filters', () => {
     );
   });
 
+  it('passes every --also on, for lessons and one type too, and not with learning filters (T16940)', async () => {
+    const also = ['--also', 'release tag', '--also=second wording'];
+    for (const rest of [[], ['--type', 'lesson'], ['--type', 'pattern', '--exact-only']]) {
+      await runCommand(memoryCommand, { rawArgs: ['find', 'rush', ...also, ...rest] });
+      expect(dispatch).toHaveBeenLastCalledWith(
+        'query',
+        'memory',
+        'find',
+        expect.objectContaining({ query: 'rush', also: ['release tag', 'second wording'] }),
+        expect.any(Object),
+      );
+    }
+    await expect(
+      runCommand(memoryCommand, {
+        rawArgs: ['find', 'rush', ...also, '--type', 'learning', '--actionable'],
+      }),
+    ).rejects.toThrow('--also cannot be combined');
+  });
   it('dispatches only decisions for --type decision', async () => {
     await runCommand(memoryCommand, { rawArgs: ['find', 'rush', '--type', 'decision'] });
     expect(dispatch).toHaveBeenCalledWith(

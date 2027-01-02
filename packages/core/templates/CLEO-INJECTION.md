@@ -26,7 +26,7 @@ Before acting: `cleo briefing inject --section <name>`.
 | `task-creation` | file tasks, batches, sagas, subtasks; hit acceptance, priority or depth errors |
 | `task-discovery` | search, dedupe, reconcile overlap, read `data.population` |
 | `task-relationships` | add `depends` / `blockedBy` / `relates` |
-| `memory` · `memory-jit` | search/fetch BRAIN, look up decisions |
+| `memory` · `memory-jit` | search BRAIN (`--also` other words), decisions |
 | `nexus` | query the symbol graph (`impact`, `context`, freshness) |
 | `data-location` | suspect store corruption or read `.cleo/*.db` |
 | `orchestration` · `playbooks` · `spawn-tiers` | run an epic, spawn workers, worktrees, playbooks, HITL tokens |

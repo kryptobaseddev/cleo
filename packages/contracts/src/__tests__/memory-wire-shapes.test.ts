@@ -62,6 +62,7 @@ type _BrainCompactHitShape = {
   byMeaning?: true;
   partial?: true;
   matchedHistoricalIds?: string[];
+  foundBy?: string;
   id: string;
   type: 'decision' | 'pattern' | 'learning' | 'observation' | 'doc';
   observationType?: 'decision';
@@ -110,7 +111,7 @@ type _SearchBrainCompactResultShape = {
     flag: '--include-partial';
     parameter: 'includePartial';
   };
-  wordsCovered?: { best: number; of: number };
+  wordsCovered?: { best: number; of: number; wording?: string };
   weakMatch?: true;
   searchedInstead?: Array<{ word: string; used: string }>;
   meaningSearch?:
