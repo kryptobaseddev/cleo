@@ -23,18 +23,20 @@ import {
 
 /** Change only with the set, and say here why. The questions were written before any candidate ran. */
 const FROZEN = {
-  core: 'cc504db7811698634d0006b9dd836bd5ee80fbeaf789e0aad0870484f7a2f338',
+  // A text full of lines that look like entries and sources was added, and Q197 about it. The
+  // lengths of made texts are drawn from the core, so the made sets changed with it.
+  core: 'abcf0c86d18751c3c4b4728a1c5d489edf573ae4cc4e0056938f9fd43f7b014a',
   // Four questions are retired and asked anew; 45 more, spellings, rivals and forms were added.
-  questions: '5aff6e134922daf8d459ce5a0544c16aa08121658dd6bf1e10123af5bbf836c1',
+  questions: 'cdccd2ced8c40fb57bf9ea3c423ea490cc6f99426e6f93eab322820e3d829f57',
 };
 
 const MADE = {
-  1000: 'c4bed75b8dfa88ddb9f9ba71220c4fc51587114bb12632001663e61c6807e41d',
-  3000: '4e66715e7cd11532058408cf597bb84f7996a205d4b3cc268332ff732f91ccb9',
+  1000: '57b9991bd8120a773bfb4d9c3be1398bd656c3bb2165ae87a1351556eb334dcb',
+  3000: 'b13ea617361cfaec59bbd85b6a8e76e84fbdcbee78d7d5ed740e9ff486b28079',
   // Values around 2 MiB were added.
   edges: 'c11e12cb64d11e1bf61efdb7536ef41aeb74e6f3753b6f2c24620da7f8c045de',
-  practice: '288154cee00d42fa123429498f117b58340ec708aa02e14c0dd5233d08efd417',
-  unseen: '18a21ec927f31f30cb78c9bbf893a4ae11db94ad4f44423c51ee19e482f3c225',
+  practice: '1acfad062457ad490df4f9fec1266d38164b699c3a378cd4f29ee4b739236cc4',
+  unseen: '793692fc886bd80cb187eb6b086f37e0c0c28d8ecbfa51faacf9359fcf291f63',
 };
 /** Questions and answers of the two quizzes, with rivals since the scoring was repaired. Of the unseen one nobody reads more than this. */
 const QUIZ = {
@@ -98,6 +100,7 @@ class Answerer {
         .map(({ scope, id }) => [scope + '/' + id, id])
         .find(([name]) => !this.entries[name])[1];
     }
+    if (step.field === 'source') return record.evidence[0].source;
     if (step.field) return record[step.field];
     return new RegExp(step.find).exec(record.text)?.[1];
   }
@@ -335,7 +338,9 @@ describe('T16857 AC2: what the core holds', () => {
       /^$/,
       /\0/,
       /\x1b/,
-      /\u2028/,
+      /\u2028- cites/,
+      /\u2029- harbour/,
+      /\u0085p\//,
       /^\ufeff/,
       /\u00e9/,
       /e\u0301/,
@@ -421,7 +426,7 @@ function disagreements(records, asked) {
 
 describe('T16857 AC3: questions and their answers', () => {
   it('asks for five kinds of work and every outcome', () => {
-    expect(questions).toHaveLength(192);
+    expect(questions).toHaveLength(193);
     expect(questions.map(({ id }) => id)).toEqual(readQuestions().map(({ id }) => id));
     expect(new Set(questions.map(({ id }) => id)).size).toBe(questions.length);
     expect(Object.keys(count(questions, ({ work }) => work)).sort()).toEqual([

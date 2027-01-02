@@ -14,9 +14,12 @@
  *                                       tell it in the same way.
  *                                       Without revision: the one in force. null for what
  *                                       the reader may not know, just as for what is not there
- *   view(bytes, {reader, history, at, ids?}) -> text
+ *   view(bytes, {reader, history, at, ids?, aliases?, denied?}) -> text
  *                                       what an agent gets: all that is in force for this
- *                                       reader, open proposals marked. ids: "scope/id"
+ *                                       reader, open proposals marked. ids: what was chosen,
+ *                                       "scope/id" or a second name; aliases: {second name:
+ *                                       "scope/id"}; denied: entries whose right was taken
+ *                                       away after the choice, to be treated as never there
  *   save(bytes, changes) -> bytes       one save. changes: [{base, file}], base the address
  *                                       of the revision before, or null. An unknown base is
  *                                       an error. May give {store, read, written}: the bytes
@@ -67,7 +70,7 @@
  * This is asked on the set and on its twin, which has other letters: a module that knows the
  * core cannot give back what does not stand in the text. Its size is told.
  * What a text says besides the values (legend, headings, sentences) is printed in full as
- * fixed_words. A person reads and approves it with --approve; advice on how to answer does not
+ * fixed_words, collected on the core and on 1000. A person reads and approves it with --approve; advice on how to answer does not
  * belong there, and no program can judge that. Whether anybody understands a view is for
  * knowledge-ask.mjs to find out.
  *
@@ -95,7 +98,9 @@
  *                 the new ones in the order of the changes, none twice
  *   rights        read_rights, view_hidden (the same text as if the hidden records had never
  *                 been there), view_no_past (without history the same as if there had never
- *                 been a past), pairs (the same from sets that differ in their past)
+ *                 been a past), view_revoked (the same as if an entry had never been there, when
+ *                 it was chosen, by name or second name, and then denied), pairs (the same from
+ *                 sets that differ in their past)
  *   withdrawal    read_not_in_force
  *   stale         stale_told
  *   past_state    state_exact (the whole store after each of several saves), state_unknown
@@ -199,7 +204,7 @@ const ABILITIES = {
   old_revision: ['get_old', 'read_old', 'read_at_time'],
   view: ['view_back'],
   save: ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'],
-  rights: ['read_rights', 'view_hidden', 'view_no_past', 'pairs'],
+  rights: ['read_rights', 'view_hidden', 'view_no_past', 'view_revoked', 'pairs'],
   withdrawal: ['read_not_in_force'],
   stale: ['stale_told'],
   past_state: ['state_exact', 'state_unknown'],
@@ -1111,7 +1116,7 @@ export function identify({ module, view }) {
   };
 }
 
-const VIEW_CHECKS = ['view_back', 'view_hidden', 'view_no_past'];
+const VIEW_CHECKS = ['view_back', 'view_hidden', 'view_no_past', 'view_revoked'];
 /** The text that a new process gives of a newly packed store. */
 async function newView(newDriver, files, query) {
   const driver = newDriver();
@@ -1147,7 +1152,7 @@ async function proveView(newBack, texts) {
 
 async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGoBack }) {
   const { records, files } = set;
-  const wrong = { view_hidden: [], view_no_past: [] };
+  const wrong = { view_hidden: [], view_no_past: [], view_revoked: [] };
   const texts = [];
   let views = 0;
   let ms = 0;
@@ -1206,6 +1211,43 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     }
     if (pure !== null) await driver.close(pure);
   }
+  // Chosen while the reader might see it, by its name or by a second one, and forbidden before
+  // the text is made: then the text is as if the entry had never been there.
+  const seen = shownTo(records, { ...VIEWERS.A, at: LATEST });
+  const linked = new Set(records.flatMap(({ links = [] }) => links.map(entryOf)));
+  const names = [...new Set(seen.inForce.map(entryOf))];
+  const some = new Set([
+    ...seen.proposals.slice(0, 1).map(entryOf),
+    ...spread(
+      names.filter((name) => linked.has(name)),
+      3,
+    ),
+    ...spread(names, Math.min(4, limits.ones)),
+  ]);
+  for (const [turn, name] of [...some].entries()) {
+    const gone = await open(
+      filesOf(
+        files,
+        records.filter((record) => entryOf(record) !== name),
+      ),
+    );
+    const other = names.find((one) => one !== name);
+    const second = 'project/a-second-name';
+    for (const choice of [
+      {},
+      { ids: [name, other] },
+      { ids: [other, second], aliases: { [second]: name } },
+    ]) {
+      const query = {
+        ...(turn % 2 ? VIEWERS.A_without_history : VIEWERS.A),
+        at: LATEST,
+        ...choice,
+      };
+      await look(file, query);
+      await alike('view_revoked', gone, query, await look(file, { ...query, denied: [name] }));
+    }
+    await driver.close(gone);
+  }
   if (twin) {
     const other = await open(twin.files);
     for (const at of spread(momentsOf(twin.records), Math.min(4, limits.moments))) {
@@ -1253,13 +1295,7 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     share_of_values: proof && proof.same / proof.values,
     bytes: bytesOf(twin !== null),
     bytes_of_this_set: bytesOf(false),
-    fixed_words: {
-      sha256: sha256(JSON.stringify([empty, fixed])),
-      bytes: Buffer.byteLength(fixed.join('\n')),
-      approved: 'no',
-      for_an_empty_set: empty,
-      lines: fixed,
-    },
+    fixed_words: { for_an_empty_set: empty, lines: fixed },
   };
   const checks = {
     view_back: proof && {
@@ -1272,6 +1308,7 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     },
     view_hidden: tally(views, wrong.view_hidden),
     view_no_past: tally(views, wrong.view_no_past),
+    view_revoked: tally(views, wrong.view_revoked),
   };
   checks.view_back ??= { status };
   return { checks, view, ms: ms / views };
@@ -2093,14 +2130,13 @@ async function checkLimit(driver, { bytes, limit }) {
  * @param {{module?: string, command?: string[], offers?: string[], view?: string}} candidate -
  *   A plain name or a path, or a program with what it offers besides; and a view.
  * @param {{set?: object, count?: (text: string) => number, limits?: object,
- *   bomb?: {bytes: Uint8Array, limit: number}, approve?: string[]}} options - The set, a
- *   counter of tokens, how much is tried, a small file that unpacks to more than a limit, and
- *   the digest of fixed words with the name of who approved them.
+ *   bomb?: {bytes: Uint8Array, limit: number}}} options - The set, a counter of tokens, how
+ *   much is tried, and a small file that unpacks to more than a limit.
  * @returns {Promise<object>} The report, as JSON.
  */
 export async function checkCandidate(
   candidate,
-  { set = buildSet('core'), count, limits, bomb, approve } = {},
+  { set = buildSet('core'), count, limits, bomb } = {},
 ) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'knowledge-check-')));
   const { size } = set.manifest;
@@ -2220,9 +2256,7 @@ export async function checkCandidate(
         const query = { ...VIEWERS.A, at: LATEST };
         view.tokens = count((await driver.view(file, query)).value);
       }
-      if (approve?.[0] === view.fixed_words.sha256)
-        view.fixed_words.approved = `yes, by ${approve[1]}`;
-      if (size !== 'core') delete view.fixed_words;
+      if (!['core', '1000'].includes(size)) delete view.fixed_words;
       report.view = { ...view, module: identify(shownBy), ...(quiet && { leaves_out: undefined }) };
     }
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
@@ -2346,9 +2380,9 @@ async function main() {
     const from = performance.now();
     const reports = [];
     for (const set of sets) {
-      reports.push(await checkCandidate(candidate, { set, count, bomb, approve }));
+      reports.push(await checkCandidate(candidate, { set, count, bomb }));
     }
-    candidates.push(inAll(reports));
+    candidates.push(inAll(reports, approve));
     progress(candidates.length, asked.length, candidates.at(-1).name, from);
   }
   const broken = values.broken ? await checkAllBroken() : [];
@@ -2359,11 +2393,19 @@ async function main() {
   }
 }
 
-/** One candidate on several sets: it is as good as on the worst of them. */
-function inAll(reports) {
+/**
+ * One candidate on several sets: it is as good as on the worst of them. Its fixed words are
+ * those of the core and of 1000 together. approve: their digest and who read them.
+ */
+export function inAll(reports, approve = []) {
   const views = reports.map(({ view }) => view?.status).filter(Boolean);
   const view = ['failed', 'not proven', 'partial', 'lossless'].find((one) => views.includes(one));
   const [{ name, view: first }] = reports;
+  const fixed = reports.flatMap((report) => report.view?.fixed_words ?? []);
+  const lines = [...new Set(fixed.flatMap((one) => one.lines))];
+  const digest = sha256(JSON.stringify([fixed[0]?.for_an_empty_set, lines]));
+  const approved = approve[0] === digest ? `yes, by ${approve[1]}` : 'no';
+  for (const report of reports) delete report.view?.fixed_words;
   return {
     name,
     passed: reports.every(({ passed }) => passed),
@@ -2371,7 +2413,13 @@ function inAll(reports) {
       status: view,
       module: first.module,
       share_of_values: Math.min(...reports.map((report) => report.view?.share_of_values ?? 0)),
-      fixed_words_approved: first.fixed_words?.approved ?? 'no',
+      fixed_words_approved: approved,
+      fixed_words: {
+        sha256: digest,
+        bytes: Buffer.byteLength(lines.join('\n')),
+        for_an_empty_set: fixed[0]?.for_an_empty_set,
+        lines,
+      },
     },
     reports,
   };

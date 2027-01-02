@@ -12,6 +12,7 @@ import {
   compareFiles,
   FOLDER,
   firstDifference,
+  inAll,
   score,
   summarise,
   VIEWS,
@@ -250,11 +251,15 @@ describe('T16857 AC4: the checker', () => {
   )('finds %s lossless, and takes an approval of its fixed words', async (view) => {
     const candidate = { module: 'jsonl', view };
     const { view: first, passed } = await checkCandidate(candidate, { set, limits: few });
-    expect([first.status, passed, first.fixed_words.approved]).toEqual(['lossless', true, 'no']);
+    expect([first.status, passed]).toEqual(['lossless', true]);
     expect(first.fixed_words.lines.join('\n')).not.toMatch(/Brevia|manifest|Fenn/);
-    const approve = [first.fixed_words.sha256, 'a reader'];
-    const again = await checkCandidate(candidate, { set, limits: few, approve });
-    expect(again.view.fixed_words.approved).toBe('yes, by a reader');
+    const report = () => ({ passed, view: { ...first } });
+    const { sha256, lines } = inAll([report(), report()]).view.fixed_words;
+    expect(lines).toEqual(first.fixed_words.lines);
+    expect(inAll([report()], [sha256, 'a reader']).view.fixed_words_approved).toBe(
+      'yes, by a reader',
+    );
+    expect(inAll([report()], ['0', 'a reader']).view.fixed_words_approved).toBe('no');
   });
 
   it('counts what stands in names of files', async () => {

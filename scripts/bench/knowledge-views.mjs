@@ -1,9 +1,18 @@
 /**
  * Views of knowledge for an agent, each with its exact way back (T16857).
  *
- *   view(files, {reader, history, at, ids?}) -> text
+ *   view(files, {reader, history, at, ids?, aliases?, denied?}) -> text
  *   back(text, query) -> the entries that the text shows, with every field that it shows
  *   leaves_out (optional): says what a view leaves out on purpose
+ *
+ * ids is what was chosen, earlier: names of entries ("scope/id") or second names, which
+ * aliases = {"second name": "scope/id"} leads to an entry. denied lists the entries whose right
+ * was taken away between the choice and this call. For them the text is the same, byte for
+ * byte, as if they had never been there. resolve() of knowledge-set.mjs knows denied, and
+ * shownTo() knows all three.
+ *
+ * A text that holds lines like those of the view itself stands between two fences, longer than
+ * any in it, so that nobody takes its lines for an entry or a source.
  *
  * lines and prose are plain. codes and grouped are examples of dense views: marks with a
  * legend, and a heading for what several entries share. knowledge-check.mjs explains how back
@@ -14,22 +23,23 @@ import { canonical, encode, entryOf, readable, recordIn, resolve } from './knowl
 export const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
 /** One record as its file, if this reader may have it at this moment. */
-export function readFiles(files, { id, scope, revision, reader, history = true, at }) {
+export function readFiles(files, { id, scope, revision, reader, history = true, at, denied }) {
   const records = recordsIn(files);
   const wanted = (record) => record.id === id && record.scope === scope;
-  const now = resolve(records, { reader, history, at }).inForce.find(wanted);
+  const now = resolve(records, { reader, history, at, denied }).inForce.find(wanted);
   if (revision === undefined || !history) {
     return now && (revision ?? now.revision) === now.revision ? encode(now) : null;
   }
-  const may = readable(records, reader);
+  const may = readable(records, reader, denied);
   const old = records.find((record) => wanted(record) && record.revision === revision);
   return old && may(old) && Date.parse(old.recorded) <= Date.parse(at) ? encode(old) : null;
 }
 
 /** What a view has to show: the records in force and the open proposals. */
-export function shownTo(records, { reader, history, at, ids }) {
-  const { inForce, proposals } = resolve(records, { reader, history, at });
-  const asked = (record) => !ids || ids.includes(entryOf(record));
+export function shownTo(records, { ids, aliases = {}, ...query }) {
+  const { inForce, proposals } = resolve(records, query);
+  const names = ids?.map((name) => aliases[name] ?? name);
+  const asked = (record) => !names || names.includes(entryOf(record));
   return { inForce: inForce.filter(asked), proposals: proposals.filter(asked) };
 }
 const viewWith = (show) => (files, query) => {
@@ -56,16 +66,59 @@ const filled = (record) =>
       ([, value]) => (value !== undefined && value?.length !== 0) || value === '',
     ),
   );
-/** Cuts a text at every match of a head, and reads each part with its match. */
-function partsOf(text, head, read) {
-  const heads = [...text.matchAll(head)];
-  return heads.map((match, index) =>
-    read(
-      match.groups,
-      text.slice(match.index + match[0].length, heads[index + 1]?.index ?? text.length),
-    ),
-  );
+/** Lines that a view could have written itself, after any line break that there is. */
+const LOOKALIKE =
+  /(?:^|[\n\r\u0085\u2028\u2029])(?:## |[-+*] .*[/"]|[gp]\/\S+@\d|PROPOSAL |@\d+ |= |\((?:Holds|no text|\w+, revision )|\[About |\x60{3}|~\d*$|\d+ bytes that are no text$)/;
+/** A text, between fences when it could be taken for something else. */
+function framed(text) {
+  if (!LOOKALIKE.test(text)) return text;
+  const longest = Math.max(2, ...(text.match(/\x60+/g) ?? []).map((run) => run.length));
+  const fence = '\x60'.repeat(longest + 1);
+  return `${fence}\n${text}\n${fence}`;
 }
+/**
+ * Cuts a text into entries: a head, a text that may be framed, and what body finds after it.
+ * Within a frame no head is looked for.
+ */
+function partsOf(text, head, body, { missing, bytes }, read) {
+  const parts = [];
+  head.lastIndex = 0;
+  for (let match = head.exec(text); match; ) {
+    let from = head.lastIndex;
+    let inside;
+    const open = /^\x60{3,}\n/.exec(text.slice(from, text.indexOf('\n', from) + 1))?.[0];
+    if (open) {
+      const end = text.indexOf(`\n${open}`, from + open.length);
+      inside = text.slice(from + open.length, end);
+      from = end + open.length;
+      head.lastIndex = from;
+    }
+    const next = head.exec(text);
+    const [, content, links, proofs] = body.exec(text.slice(from, next?.index ?? text.length));
+    const size = inside === undefined && bytes.exec(content)?.[1];
+    const isMissing = size || (inside === undefined && content === missing);
+    const { title, ...rest } = match.groups;
+    parts.push(
+      read(
+        {
+          ...rest,
+          title: title === missing.replace('text', 'title') ? undefined : title,
+          text: isMissing ? undefined : (inside ?? content),
+          body: size ? { bytes: Number(size) } : undefined,
+        },
+        links,
+        proofs,
+      ),
+    );
+    match = next;
+  }
+  return parts;
+}
+/** What a pattern with two or three groups finds in whole lines. */
+const inLines = (text, pattern, names) =>
+  [...text.matchAll(new RegExp(`(?<![^\\n])${pattern}(?=\\n)`, 'g'))].map(([, ...values]) =>
+    Object.fromEntries(names.map((name, index) => [name, values[index]])),
+  );
 
 // --- prose
 const DONE = {
@@ -95,11 +148,11 @@ function notesOn(text) {
 const NOTICE = 'OPEN PROPOSAL, not in force: ';
 const PROSE_HEAD = new RegExp(
   [
-    `^## (?:${NOTICE})?(?<scope>project|global)/(?<id>[^\\s:]+): (?<title>[^\\n]*)\\n`,
+    `(?<![^\\n])## (?:${NOTICE})?(?<scope>project|global)/(?<id>[^\\s:]+): (?<title>[^\\n]*)\\n`,
     `\\((?<kind>\\w+), revision (?<revision>\\d+), (?<done>\\w+) by (?<author>[^\\n]+) on (?<recorded>\\S+)\\)\\n`,
     '(?:\\(Holds(?: from (?<valid_from>\\S+?))?(?: until (?<valid_until>\\S+?))?\\.\\)\\n)?\\n',
   ].join(''),
-  'gm',
+  'g',
 );
 const PROSE_BODY =
   /^([\s\S]*?)\n\n(?:\[About the text above: [^\n]*\]\n\n)?((?:- \w+ (?:project|global)\/\S+\n)*)((?:- [^\n]*?: "[^\n]*"\n)*)\n$/;
@@ -116,7 +169,9 @@ const prose = {
       const holds = from || until ? `(Holds${from}${until}.)\n` : '';
       const content = record.body
         ? `${record.body.bytes} bytes that are no text`
-        : (record.text ?? '(no text)');
+        : record.text === undefined
+          ? '(no text)'
+          : framed(record.text);
       const title = `## ${label}${entryOf(record)}: ${record.title ?? '(no title)'}`;
       const notes = notesOn(record.text ?? '');
       return `${title}\n(${facts})\n${holds}\n${content}\n\n${notes}${links.join('')}${proofs.join('')}\n`;
@@ -127,27 +182,20 @@ const prose = {
     ].join('');
   }),
   back: (text) =>
-    partsOf(text, PROSE_HEAD, ({ done, title, revision, ...head }, rest) => {
-      const [, content, links, proofs] = PROSE_BODY.exec(rest);
-      const bytes = /^(\d+) bytes that are no text$/.exec(content)?.[1];
-      return filled({
-        ...head,
-        revision: Number(revision),
-        change: turned(DONE)[done],
-        title: title === '(no title)' ? undefined : title,
-        text: bytes || content === '(no text)' ? undefined : content,
-        body: bytes && { bytes: Number(bytes) },
-        links: [...links.matchAll(/^- (\w+) (\w+)\/(\S+)$/gm)].map(([, type, scope, id]) => ({
-          type,
-          scope,
-          id,
-        })),
-        evidence: [...proofs.matchAll(/^- ([^\n]*?): "([^\n]*)"$/gm)].map(([, source, quote]) => ({
-          source,
-          quote,
-        })),
-      });
-    }),
+    partsOf(
+      text,
+      PROSE_HEAD,
+      PROSE_BODY,
+      { missing: '(no text)', bytes: /^(\d+) bytes that are no text$/ },
+      ({ done, revision, ...rest }, links, proofs) =>
+        filled({
+          ...rest,
+          revision: Number(revision),
+          change: turned(DONE)[done],
+          links: inLines(links, '- (\\w+) (\\w+)/(\\S+)', ['type', 'scope', 'id']),
+          evidence: inLines(proofs, '- ([^\\n]*?): "([^\\n]*)"', ['source', 'quote']),
+        }),
+    ),
 };
 
 // --- dense views: a head line, "= title", the text, "+" for links and "*" for proofs
@@ -173,33 +221,23 @@ const bodyOf = (record, type = same, scope = same) => {
     (to) => `+ ${type(to.type)} ${scope(to.scope)}/${to.id}\n`,
   );
   const proofs = (record.evidence ?? []).map(({ source, quote }) => `* ${source} "${quote}"\n`);
-  const content = record.body ? `~${record.body.bytes}` : (record.text ?? '~');
+  const content = record.body
+    ? `~${record.body.bytes}`
+    : record.text === undefined
+      ? '~'
+      : framed(record.text);
   return `\n= ${record.title ?? '~'}\n${content}\n${links.join('')}${proofs.join('')}`;
 };
-const DENSE_BODY = /^([^\n]*)\n([\s\S]*?)\n((?:\+ \w+ \w+\/\S+\n)*)((?:\* [^\n]* "[^\n]*"\n)*)$/;
-function readBody(rest, type = same, scope = same) {
-  const [, title, content, links, proofs] = DENSE_BODY.exec(rest);
-  const bytes = /^~(\d+)$/.exec(content)?.[1];
-  return {
-    title: title === '~' ? undefined : title,
-    text: bytes || content === '~' ? undefined : content,
-    body: bytes && { bytes: Number(bytes) },
-    links: [...links.matchAll(/^\+ (\w+) (\w+)\/(\S+)$/gm)].map(([, by, where, id]) => ({
-      type: type(by),
-      scope: scope(where),
-      id,
-    })),
-    evidence: [...proofs.matchAll(/^\* ([^\n]*?) "([^\n]*)"$/gm)].map(([, source, quote]) => ({
-      source,
-      quote,
-    })),
-  };
-}
+const DENSE_BODY = /^([\s\S]*?)\n((?:\+ \w+ \w+\/\S+\n)*)((?:\* [^\n]* "[^\n]*"\n)*)$/;
+const DENSE = { missing: '~', bytes: /^~(\d+)$/ };
+const linksIn = (links) => inLines(links, '\\+ (\\w+) (\\w+)/(\\S+)', ['type', 'scope', 'id']);
+const proofsIn = (proofs) => inLines(proofs, '\\* ([^\\n]*?) "([^\\n]*)"', ['source', 'quote']);
+const TITLE = '\\n= (?<title>[^\\n]*)\\n';
 const HELD = '(?: >(?<valid_from>\\S+))?(?: <(?<valid_until>\\S+))?';
 
 const CODES_HEAD = new RegExp(
-  `^(?:PROPOSAL )?(?<scope>[gp])/(?<id>\\S+)@(?<revision>\\d+) (?<kind>[DFLPOTM])(?<change>[+~!^<?]) (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}\\n= `,
-  'gm',
+  `(?<![^\\n])(?:PROPOSAL )?(?<scope>[gp])/(?<id>\\S+)@(?<revision>\\d+) (?<kind>[DFLPOTM])(?<change>[+~!^<?]) (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}${TITLE}`,
+  'g',
 );
 const codes = {
   view: viewWith((inForce, proposals) => {
@@ -223,26 +261,27 @@ const codes = {
     ].join('');
   }),
   back: (text) =>
-    partsOf(text, CODES_HEAD, ({ scope, kind, change, revision, ...head }, rest) =>
+    partsOf(text, CODES_HEAD, DENSE_BODY, DENSE, (head, links, proofs) =>
       filled({
         ...head,
-        scope: turned(SCOPES)[scope],
-        kind: turned(KINDS)[kind],
-        change: turned(CHANGES)[change],
-        revision: Number(revision),
-        ...readBody(
-          rest,
-          (type) => turned(LINKS)[type],
-          (where) => turned(SCOPES)[where],
-        ),
+        scope: turned(SCOPES)[head.scope],
+        kind: turned(KINDS)[head.kind],
+        change: turned(CHANGES)[head.change],
+        revision: Number(head.revision),
+        links: linksIn(links).map(({ type, scope, id }) => ({
+          type: turned(LINKS)[type],
+          scope: turned(SCOPES)[scope],
+          id,
+        })),
+        evidence: proofsIn(proofs),
       }),
     ),
 };
 
 const GROUP = /^## (project|global) (\w+)$/;
 const GROUPED_HEAD = new RegExp(
-  `^(?:(?<heading>## (?:project|global) \\w+)\\n|PROPOSAL (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d+) (?<change>[a-z]+) (?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)\\n= `,
-  'gm',
+  `(?<![^\\n])(?:(?<heading>## (?:project|global) \\w+)\\n|PROPOSAL (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d+) (?<change>[a-z]+) (?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)${TITLE}`,
+  'g',
 );
 const grouped = {
   view: viewWith((inForce, proposals) => {
@@ -257,7 +296,8 @@ const grouped = {
   }),
   back(text) {
     let [scope, kind] = [];
-    return partsOf(text, GROUPED_HEAD, ({ heading, minute, revision, ...head }, rest) => {
+    return partsOf(text, GROUPED_HEAD, DENSE_BODY, DENSE, (found, links, proofs) => {
+      const { heading, minute, revision, ...head } = found;
       if (heading) [, scope, kind] = GROUP.exec(heading);
       return filled({
         ...head,
@@ -265,7 +305,8 @@ const grouped = {
         kind: head.kind ?? kind,
         revision: Number(revision),
         recorded: `${minute}:00Z`,
-        ...readBody(rest),
+        links: linksIn(links),
+        evidence: proofsIn(proofs),
       });
     });
   },
@@ -366,6 +407,7 @@ export function fixedLines(text, records) {
       ? line
           .replace(/\d{4}-\d\d-\d\dT[\d:]+(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?/g, '#')
           .replace(names, '#')
+          .replace(/(\{[^{}]*\})(?:,\1)+/g, '$1,…')
           .replace(/\d+/g, (number) => (numbers.has(number) ? '#' : number))
       : line,
   );

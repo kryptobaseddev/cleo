@@ -198,6 +198,7 @@
     {"id":"Q193","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which pickup point is registered with separate marks instead of composed letters?"},
     {"id":"Q194","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which lane of the sorter takes a parcel of 20 kg: lane 01 (digit zero) or lane O1 (letter O)?"},
     {"id":"Q195","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"A parcel has been missing since 20 September 2031. Count 21 September as the first day it is missing. On which date is the number of days reached after which it may be refunded?"},
-    {"id":"Q196","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The second run of the customs manifest job starts before the ferry with the island parcels leaves. Take both times as UTC. How many minutes before?"}
+    {"id":"Q196","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The second run of the customs manifest job starts before the ferry with the island parcels leaves. Take both times as UTC. How many minutes before?"},
+    {"id":"Q197","work":"read","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which source is the proof for our own entry about the print of the old terminal?"}
   ]
 }

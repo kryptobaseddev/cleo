@@ -17,6 +17,7 @@ import {
 import {
   buildSet,
   encode,
+  entryOf,
   keyOf,
   LATEST,
   makeSet,
@@ -24,7 +25,7 @@ import {
   recordIn,
   sha256,
 } from './knowledge-set.mjs';
-import { recordsIn, VIEWS } from './knowledge-views.mjs';
+import { recordsIn, shownTo, VIEWS } from './knowledge-views.mjs';
 
 const { jsonl, journal: parted } = BASELINES;
 /** JSON Lines whose unpacking spoils records. All the rest works on the spoiled ones. */
@@ -247,6 +248,33 @@ export const BROKEN = {
     ...jsonl,
     view: kept(({ at, ids }, bytes) => JSON.stringify([at, ids, bytes.length]), jsonl.view),
   },
+  view_keeps_to_the_choice: {
+    caught_by: ['view_revoked'],
+    ...jsonl,
+    view: (bytes, { denied: _, ...query }) => jsonl.view(bytes, query),
+  },
+  view_counts_the_choice: {
+    caught_by: ['view_revoked'],
+    ...jsonl,
+    back: (text) => jsonl.back(text.slice(text.indexOf('\n') + 1)),
+    view(bytes, query) {
+      const chosen = { ...query, denied: [] };
+      const { inForce } = shownTo(recordsIn(jsonl.unpack(bytes)), chosen);
+      return `${inForce.length} entries were chosen\n${jsonl.view(bytes, query)}`;
+    },
+  },
+  view_names_a_lost_second_name: {
+    caught_by: ['view_revoked'],
+    ...jsonl,
+    back: (text) => jsonl.back(text.replace(/^\(.*\n/gm, '')),
+    view(bytes, query) {
+      const records = recordsIn(jsonl.unpack(bytes));
+      const lost = Object.entries(query.aliases ?? {}).filter(
+        ([, name]) => query.denied?.includes(name) && records.some((one) => entryOf(one) === name),
+      );
+      return jsonl.view(bytes, query) + lost.map(([second]) => `(${second} is gone)\n`).join('');
+    },
+  },
   view_tells_of_a_past: {
     caught_by: ['view_no_past'],
     ...jsonl,
@@ -280,6 +308,8 @@ export const BROKEN = {
     flattens_white_space: (text) => text.replaceAll('\\r\\n', '\\n'),
   }),
   ...told('prose', {
+    lets_a_text_speak: (text) =>
+      text.replace(/(?<![^\n])(\x60{3,})\n(What the old terminal[\s\S]*?)\n\1\n/g, '$2\n'),
     drops_signs: (text) => text.replaceAll(/[\^$*{}\\]/g, ''),
     speaks_in_small_letters: (text) => text.toLowerCase(),
   }),

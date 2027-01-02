@@ -281,8 +281,11 @@ export const readQuestions = () => readJson('knowledge-questions.json').question
 /** The answers to them, in the same order. */
 export const readAnswers = () => readJson('knowledge-answers.json').answers;
 
-/** For each entry, whether this reader may know it. The newest published revision decides for all. */
-export function readable(records, reader) {
+/**
+ * For each entry, whether this reader may know it. The newest published revision decides for all
+ * of it. denied names entries whose right was taken away since, whatever the records say.
+ */
+export function readable(records, reader, denied = []) {
   const newest = new Map();
   for (const record of records) {
     const known = newest.get(entryOf(record));
@@ -291,7 +294,8 @@ export function readable(records, reader) {
     }
   }
   return (record) =>
-    reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true;
+    !denied.includes(entryOf(record)) &&
+    (reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true);
 }
 
 /**
@@ -300,8 +304,8 @@ export function readable(records, reader) {
  * A proposal is open while the revision it builds on is in force. Without history
  * there are no proposals either.
  */
-export function resolve(records, { reader, at, history = true }) {
-  const may = readable(records, reader);
+export function resolve(records, { reader, at, history = true, denied }) {
+  const may = readable(records, reader, denied);
   const now = Date.parse(at);
   const top = new Map();
   const written = records.filter((record) => Date.parse(record.recorded) <= now && may(record));
