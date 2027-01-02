@@ -1465,7 +1465,7 @@ function decayMark(nativeDb: DatabaseSync): DecayMark {
   try {
     const at = nativeDb
       .prepare(
-        `SELECT MAX(started_at) AS at FROM brain_consolidation_events
+        `SELECT MAX(started_at) AS at FROM main.brain_consolidation_events
          WHERE succeeded = 1 AND step_results_json LIKE '%"homeostaticDecay":%'`,
       )
       .get()?.at;
