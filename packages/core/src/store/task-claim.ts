@@ -30,9 +30,11 @@
 import type {
   ClaimHolderLiveness,
   Session,
+  Task,
   TaskClaim,
   TaskClaimedDetails,
   TaskClaimMode,
+  TaskWriteGuard,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
@@ -458,6 +460,33 @@ export function sameClaimAgent(
  */
 export function isClosedClaimHolder(status: Session['status'] | undefined): boolean {
   return status === 'ended' || status === 'orphaned';
+}
+
+/**
+ * The guard for a write behind the claim fence (T16850).
+ *
+ * The epoch tells whether somebody took the task since the fence read it. A holder whose claim had
+ * run out can renew it with the same epoch, so a live claim must also be the caller's.
+ *
+ * @param task - The task, read inside the write transaction.
+ * @param epoch - The epoch the fence read.
+ * @param cwd - Project root, to resolve the caller's session.
+ * @returns The guard of a write that changes no field.
+ * @example
+ * ```ts
+ * await tx.updateTaskFields(task.id, {}, await fencedClaimGuard(task, 3, root));
+ * ```
+ */
+export async function fencedClaimGuard(
+  task: Pick<Task, 'claim'>,
+  epoch: number,
+  cwd?: string,
+): Promise<TaskWriteGuard> {
+  const now = claimClockNow();
+  const base = { expectedEpoch: epoch, keepVersion: true };
+  if (!isLiveClaim(task.claim, now)) return base;
+  const { resolveBoundSessionId } = await import('./session-store.js');
+  return { ...base, claim: { sessionId: await resolveBoundSessionId(cwd), mode: 'release', now } };
 }
 
 /** Why a running lease stands, and the next command that works (T15922). */

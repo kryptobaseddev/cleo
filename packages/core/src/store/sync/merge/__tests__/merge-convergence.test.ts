@@ -50,7 +50,8 @@ import { PIPELINE_STAGES } from '../../../../lifecycle/stages.js';
 import { encodeHlc } from '../../hlc.js';
 import { canonicalJson } from '../../sealer-values.js';
 import { applyOp } from '../engine.js';
-import { mergeSpecFor, TASK_STAGE_MERGE_ORDER, TASK_STATUS_LEAVE_OPS } from '../rules.js';
+import { TASK_STAGE_MERGE_ORDER, TASK_STATUS_LEAVE_OPS } from '../rules.js';
+import { mergeSpecFor } from '../spec.js';
 import type { MergeContext, OpOutcome, RowState, TableMergeSpec } from '../types.js';
 
 const REPLICAS = [

@@ -238,8 +238,8 @@ export async function readActiveReplicaId(
 }
 
 /**
- * `_sync_meta` key of a retirement the open pass owes the stream (T13337): a
- * rollback or cross-filesystem-move rebind recorded it in the rebind's own
+ * `_sync_meta` key of a retirement a rebind owes the stream (T13337): a
+ * rollback, a cross-filesystem move, or a new enrolment (T16747) recorded it in the rebind's own
  * transaction, and `settleRetireDue` (store/sync/rebind.ts) turns it into the
  * signed `retire` transaction and the pending server rebind.
  */
@@ -259,8 +259,28 @@ export interface RetireDue {
    * server can hold is at or below this.
    */
   readonly hwm: Readonly<Record<string, number>>;
+  /**
+   * The old id gets no late segment: it ends at the last one the server took,
+   * and what was packed after it goes out under the new id (T16747).
+   */
+  readonly endsAtLastSent?: boolean;
   /** When the store rebound. */
   readonly at: string;
+}
+
+/** Record a retirement the store owes, in the caller's transaction; one an unused id in between owed is carried on. */
+function putRetireDue(db: DatabaseSync, due: RetireDue): void {
+  const owed = retireDue(db);
+  const value =
+    owed !== null && owed.to === due.from
+      ? {
+          ...due,
+          from: owed.from,
+          hwm: owed.hwm,
+          ...(owed.endsAtLastSent ? { endsAtLastSent: true } : {}),
+        }
+      : due;
+  putSyncMeta(db, RETIRE_DUE_KEY, JSON.stringify(value), due.at);
 }
 
 /**
@@ -1057,12 +1077,11 @@ function bindPass(
         scope: opts.scope,
         reasons,
         hwm,
+        // An older file of a store whose id `link --rebind` had ended already.
+        ...(entry?.retireReason === 'device-reenrolled' ? { endsAtLastSent: true } : {}),
         at: now.toISOString(),
       };
-      db.prepare(
-        'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ' +
-          'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      ).run(RETIRE_DUE_KEY, JSON.stringify(due), due.at);
+      putRetireDue(db, due);
     }
     return { row: current, previous: row, reasons, retires };
   };
@@ -1137,24 +1156,36 @@ export function rebindReplica(
   const { deviceId, registry } = resolveContext(opts);
   const identity = fileIdentity(opts.dbPath, opts.stat);
   const realpath = realpathSync(opts.dbPath);
-  const { previous, current, hwm } = withImmediateTransaction(db, () => {
+  const { previous, current, hwm, prev, own } = withImmediateTransaction(db, () => {
     const row = activeReplica(db, opts.scope);
     // @sync-invariant none:local-only no active replica to rebind; machine-local bookkeeping
     if (!row) throw new Error(`no active ${opts.scope} replica to rebind`);
     opts.checkProjectBinding?.(projectReplicaBinding(db, row, realpath));
     const persisted = storeHwm(db, row.replicaId);
     const next = rebindInTransaction(db, row, identity, deviceId, [reason], now, 'explicit');
-    return { previous: row, hwm: persisted, current: next };
+    // The retired replica is a retire candidate (§1.5 "Retirement"; T13109) only
+    // when it was this device's own replica of this file: registered here at
+    // this path with this nonce, or, when the registry lost it, bound by this
+    // device. A copy (another path) or another device's store retires nothing.
+    const entry = registry.get(row.replicaId);
+    const mine = entry
+      ? (rebindOpts.identityProven === true || entry.dbRealpath === realpath) &&
+        entry.nonce === row.nonce
+      : row.deviceId === deviceId;
+    if (mine && reason === 'device-reenrolled') {
+      // T16747: `link --rebind` and a new enrolment end the old id, too.
+      putRetireDue(db, {
+        from: row.replicaId,
+        to: next.replicaId,
+        scope: opts.scope,
+        reasons: [reason],
+        hwm: persisted,
+        endsAtLastSent: true,
+        at: now.toISOString(),
+      });
+    }
+    return { previous: row, hwm: persisted, current: next, prev: entry, own: mine };
   });
-  // The retired replica is a retire candidate (§1.5 "Retirement"; T13109) only
-  // when it was this device's own replica of this file: registered here at
-  // this path with this nonce, or, when the registry lost it, bound by this
-  // device. A copy (another path) or another device's store retires nothing.
-  const prev = registry.get(previous.replicaId);
-  const own = prev
-    ? (rebindOpts.identityProven === true || prev.dbRealpath === realpath) &&
-      prev.nonce === previous.nonce
-    : previous.deviceId === deviceId;
   if (own && rebindOpts.recordRetirement !== false) {
     registry.upsert(
       previous.replicaId,
