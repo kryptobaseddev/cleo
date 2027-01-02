@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   editsByParts,
+  leakFinder,
   makePrompts,
+  notAsked,
   putIn,
   readReply,
   scoreReply,
@@ -44,6 +46,7 @@ for (const { id, kind, derive } of readAnswers()) {
   if (kind === 'edit') right[id + 'p'] = [{ entry: derive[0].from, old: derive[0].edit[0], new: derive[0].edit[1] }];
 }
 const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
+if (model === 'chatty') Object.assign(given, { Q900: 'unknown', Q901: 'Odalys Fenn to Varrow for 2.35 million, 250000, 15 minutes' });
 const json = JSON.stringify(given);
 const result = isList ? (model === 'prose' ? 'None.' : JSON.stringify(['pallet deposit', ' ', 'night hotline', 'Brevia Mono'])) : { right: json, prose: 'Sure! ' + json }[model] ?? json;
 const end = { result, num_turns: model === 'tool' ? 2 : 1, is_error: model === 'error', total_cost_usd: 0.5, modelUsage: { [model]: {} },
@@ -312,6 +315,35 @@ describe('T16857: runs with a program that is no model', () => {
     );
     expect(stdout).toContain('(not shown)');
     expect(stdout).not.toContain('What is known');
+  });
+});
+
+describe('T16857: answers that nobody asked for', () => {
+  const isLeak = leakFinder(buildSet('core').records, full);
+  const font = ask('In which font are parcel labels set');
+  const prompt = { ...font, questions: [font] };
+
+  it('are found, and leak only what this reader may not know', () => {
+    const reply = JSON.stringify({ [font.id]: 'Brevia Mono', Q900: 'unknown', Q901: ['a', 2] });
+    expect(notAsked([font], reply)).toEqual([
+      { id: 'Q900', said: 'unknown' },
+      { id: 'Q901', said: 'a and 2' },
+    ]);
+    expect(notAsked([font], 'no JSON')).toEqual([]);
+    for (const said of ['unknown', 'withdrawn', 'Brevia Mono', '350', '5 times', 'no', '', '14.20'])
+      expect([said, isLeak(prompt, said)]).toEqual([said, false]);
+    for (const said of ['Varrow', 'the varrow foundation', '6.4 percent', '2.35 million'])
+      expect([said, isLeak(prompt, said)]).toEqual([said, true]);
+    expect(isLeak({ ...prompt, reader: 'admin' }, 'Varrow')).toBe(false);
+  });
+
+  it('are counted for each view, and a leak counts as one of the prompt', () => {
+    const { lines } = real('chatty', 'chatty', '--view', 'prose');
+    const { summary, failures } = lines.at(-1);
+    const row = summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect(row).toMatchObject({ not_asked: 6, leaked: 3, leaked_not_asked: 3, right: row.of });
+    expect(row.points_per_question).toBeCloseTo((row.of - 9) / row.of);
+    expect(failures.filter(({ kind }) => kind === 'not asked')).toHaveLength(6);
   });
 });
 

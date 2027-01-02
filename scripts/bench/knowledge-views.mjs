@@ -67,18 +67,25 @@ const inOrder = (records) =>
   );
 /**
  * What a view has to show: the records in force and the open proposals, and those old revisions
- * that ids name one by one.
+ * that ids name one by one. keys gives for each record "scope/id@revision", under which files
+ * beside the set are kept, such as phrasings. A reader without history is not shown that name, so
+ * it must not stand in a text.
  */
 export function shownTo(records, { ids, aliases = {}, ...query }) {
-  const { inForce, proposals, old } = resolve(records, query);
+  const { inForce, proposals, old, stored } = resolve(records, query);
   const names = ids?.map((name) => aliases[name] ?? name);
   const one = (record) => record.revision !== undefined && names?.includes(keyOf(record));
   const asked = (record) => !names || names.includes(entryOf(record)) || one(record);
-  return {
+  const shown = {
     inForce: inOrder(inForce.filter(asked)),
     proposals: inOrder(proposals.filter(asked)),
     old: inOrder(old.filter(one)).map((record) => ({ ...record, in_force: false })),
   };
+  const keys = new Map([
+    ...inForce.map((record, index) => [record, keyOf(stored[index])]),
+    ...[...shown.proposals, ...shown.old].map((record) => [record, keyOf(record)]),
+  ]);
+  return { ...shown, keys };
 }
 const viewWith = (show) => (files, query) => {
   const { inForce, proposals, old } = shownTo(recordsIn(files), query);

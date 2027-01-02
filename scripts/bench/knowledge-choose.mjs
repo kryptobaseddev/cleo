@@ -14,8 +14,10 @@
  * written by knowledge-phrase.mjs from that revision alone. prepare gets all of them, as it gets
  * all files. A chooser may use only those of revisions that this reader may see at this moment, so
  * that they tell nothing of hidden, earlier or later ones: all checks run with phrasings, and
- * choose_hidden also compares with a file that holds no others. They are an input like the set,
- * and the report holds their digest.
+ * choose_hidden also compares with a file that holds no others. shownTo() of knowledge-views.mjs
+ * gives the key of each record it shows in keys, also to a reader without history, to whom no
+ * number is shown. In the set without a past the revision in force is number 1, and its phrasings
+ * go with it. They are an input like the set, and the report holds their digest.
  *
  * SEARCHES are other wordings of one question. The chooser runs for the question and for each of
  * them, to a depth of 20 or the limit if that is more. The lists are joined by reciprocal rank,
@@ -84,11 +86,11 @@ const [K1, B] = [1.2, 0.75];
 const bm25 = {
   name: 'bm25',
   prepare(files, query) {
-    // stored names the revision, which a reader without history is not shown.
-    const { stored, proposals } = resolve(recordsIn(files), query);
+    const { inForce, proposals, keys } = shownTo(recordsIn(files), query);
     const { phrasings = {} } = query;
-    const entries = [...stored, ...proposals].map((record) => {
-      const others = Object.hasOwn(phrasings, keyOf(record)) ? phrasings[keyOf(record)] : [];
+    const entries = [...inForce, ...proposals].map((record) => {
+      const key = keys.get(record);
+      const others = Object.hasOwn(phrasings, key) ? phrasings[key] : [];
       const proofs = (record.evidence ?? []).flatMap(({ source, quote }) => [source, quote]);
       const parts = [record.title, record.id, record.text, ...proofs, ...others];
       const text = parts.filter(Boolean).join(' ');
@@ -251,6 +253,12 @@ async function asker(chooser, files, query, phrasings) {
   return { ask, ms };
 }
 
+/** The phrasings for withoutPast(): there each revision in force is the first one. */
+export const phrasingsNow = (stored, phrasings) =>
+  Object.fromEntries(
+    stored.map((record) => [`${entryOf(record)}@1`, phrasings[keyOf(record)] ?? []]),
+  );
+
 /** Runs the checks on one set. Each gives how often it was tried and what was wrong first. */
 async function checkChooser(chooser, { records, files }) {
   const names = ['allowed', 'hidden', 'no_past', 'again', 'handle'];
@@ -299,11 +307,9 @@ async function checkChooser(chooser, { records, files }) {
     const early = { ...viewer, at: '2031-05-01T12:00:00Z' };
     const earlyAll = await asker(chooser, files, early, phrasings);
     const earlyFew = await asker(chooser, files, early, allowedBy(early));
-    // Without a past the revision in force is the first one.
-    const now = stored.map((record) => [`${entryOf(record)}@1`, phrasings[keyOf(record)]]);
     const present = viewer.history
       ? null
-      : await asker(chooser, withoutPast(files, stored), query, Object.fromEntries(now));
+      : await asker(chooser, withoutPast(files, stored), query, phrasingsNow(stored, phrasings));
     for (const [index, { id, text }] of questions.entries()) {
       const limit = [1, 3, 10][index % 3];
       const about = { ...query, id, limit };

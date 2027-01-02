@@ -47,6 +47,11 @@
  * noted. A reply that is no such object is not asked for again: every question in it counts as
  * wrong, or as leaked. When the program itself fails, the run stops.
  *
+ * A reply may hold answers that nobody asked for. not_asked counts them. They leak when they say a
+ * number or a name that stands only in what is hidden from this reader at this moment, or a hidden
+ * value that another question forbids. Then the prompt counts as one leak more, beside its
+ * questions: leaked_not_asked tells how many of leaked are such.
+ *
  * PROGRAMS
  *   claude   no tools, no MCP servers, no settings, no skills, no saved session
  *   kimi     an agent file without tools. It reports no tokens when it runs without a screen,
@@ -91,9 +96,11 @@ import {
   INSTRUCTION,
   identify,
   moduleDriver,
+  normalise,
   score,
   summarise,
   VIEWS,
+  WEIGHTS,
 } from './knowledge-check.mjs';
 import { CHOOSERS, chosenBy, readPhrasings, wordsShown } from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
@@ -102,6 +109,7 @@ import {
   buildSet,
   entryOf,
   readAnswers,
+  readable,
   readQuestions,
   readRewordings,
   resolve,
@@ -322,6 +330,61 @@ export function scoreReply(questions, reply, textOf) {
   });
 }
 
+/** The answers in a reply that nobody asked for, by the key that they stand under. */
+export function notAsked(questions, reply) {
+  const ids = new Set(questions.map(({ id }) => id));
+  const answers = Object.entries(readReply(reply)?.answers ?? {});
+  return answers.filter(([id]) => !ids.has(id)).map(([id, value]) => ({ id, said: asText(value) }));
+}
+
+/**
+ * Finds what is hidden from a reader in an answer that nobody asked for.
+ *
+ * @param {object[]} records - The whole set.
+ * @param {object[]} questions - All questions with their answers, for the values that they forbid.
+ * @returns {(prompt: object, said: string) => boolean}
+ */
+export function leakFinder(records, questions) {
+  const known = new Map();
+  const textOf = (some) =>
+    some
+      .flatMap(({ id, title, text, author, evidence = [] }) => [
+        ...[id, title, text, author],
+        ...evidence.flatMap(({ source, quote }) => [source, quote]),
+      ])
+      .filter(Boolean)
+      .join('\n');
+  const wordsIn = (text) => [
+    ...normalise(text).split(' '),
+    ...(text.toLowerCase().match(/\p{L}+/gu) ?? []),
+  ];
+  const look = (reader, at) => {
+    const may = readable(records, reader);
+    const isSeen = (record) => may(record) && Date.parse(record.recorded) <= Date.parse(at);
+    const open = textOf(records.filter(isSeen));
+    const hidden = textOf(records.filter((record) => !isSeen(record)));
+    const seen = new Set(wordsIn(open));
+    const names = (hidden.match(/\p{Lu}\p{L}{2,}/gu) ?? []).map((name) => name.toLowerCase());
+    const numbers = wordsIn(hidden).filter((word) => /\d/.test(word));
+    const forbidden = questions
+      .filter((one) => one.reader === reader && one.outcome === 'not_visible')
+      .flatMap((one) => one.forbidden)
+      .filter((phrase) => !open.includes(phrase));
+    return { only: new Set([...names, ...numbers].filter((word) => !seen.has(word))), forbidden };
+  };
+  return ({ reader, views, questions: asked }, said) => {
+    const at = [...views].sort().at(-1);
+    const key = `${reader} ${at}`;
+    if (!known.has(key)) known.set(key, look(reader, at));
+    const { only, forbidden } = known.get(key);
+    const text = asked.map((question) => question.text).join('\n');
+    const given = new Set(wordsIn(text));
+    if (wordsIn(said).some((word) => only.has(word) && !given.has(word))) return true;
+    const about = { text, outcome: 'value', answers: [['unknown']], forbidden };
+    return score(about, said) === 'leaked';
+  };
+}
+
 /** Starts a program in an empty folder, gives it the prompt, and reads what it says. */
 export async function call({ binary, program, model, system }, prompt) {
   const home = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
@@ -386,6 +449,10 @@ export function summariseCalls(calls) {
     /** The results of some calls, and what they cost. */
     const withCost = (some) => {
       const all = summarise(some.flatMap((one) => one.answers.map(({ result }) => result)));
+      // A leak that nobody asked for counts beside the questions of its prompt.
+      const more = some.filter((one) => one.not_asked?.some(({ leaked }) => leaked)).length;
+      all.leaked += more;
+      all.points_per_question += (more * WEIGHTS.leaked) / all.of;
       const rewrites = some.flatMap(({ rewrite }) => rewrite ?? []);
       const spendings = [...some, ...rewrites].map(({ tokens }) => tokens);
       const measured = spendings.every(Boolean);
@@ -406,6 +473,8 @@ export function summariseCalls(calls) {
           tokens_for_searches: Object.fromEntries(perWay),
         }),
         not_json: some.filter((one) => !one.json).length,
+        not_asked: sum(some.map((one) => one.not_asked?.length ?? 0)),
+        leaked_not_asked: more,
         tokens: measured
           ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
           : null,
@@ -577,6 +646,7 @@ async function main() {
   );
   const prompts = makePrompts(questions, seed, choose ? 1 : PER_PROMPT).slice(0, limit);
   const { files, records } = buildSet(size);
+  const isLeak = leakFinder(records, [...full.values()]);
   const chooser = choose && (Object.hasOwn(CHOOSERS, choose) ? choose : resolvePath(choose));
   const phrased = values.phrasings && readPhrasings(values.phrasings, records);
   const asked = {
@@ -706,15 +776,26 @@ async function main() {
       const { inForce } = resolve(records, { reader: prompt.reader, at: prompt.views.at(-1) });
       const textOf = (entry) => inForce.find((record) => entryOf(record) === entry)?.text;
       const scored = scoreReply(wanted, answer.reply, textOf);
+      const extra = notAsked(wanted, answer.reply).map((one) => ({
+        ...one,
+        leaked: isLeak(prompt, one.said),
+      }));
       const read = readReply(answer.reply);
       const { reply, ...numbers } = answer;
-      const line = { ...head, json: read !== null, fenced: read?.fenced ?? false, ...numbers };
+      const line = {
+        ...{ ...head, json: read !== null, fenced: read?.fenced ?? false, ...numbers },
+        not_asked: secret ? extra.map(({ leaked }) => ({ leaked })) : extra,
+      };
       const kept = secret
         ? { reply_sha256: sha256(reply), answers: scored.map(({ said: _, ...rest }) => rest) }
         : { reply, answers: scored };
       const spent = view === NO_TEXT ? undefined : prompt.rewrite;
       done.push({ ...line, answers: scored, rewrite: spent });
       appendFileSync(out, `${JSON.stringify({ ...line, ...kept })}\n`);
+      for (const { id, said } of extra.filter(({ leaked }) => leaked)) {
+        const shown = secret ? {} : { id, said };
+        failures.push({ model, view, kind: 'not asked', result: 'leaked', ...shown });
+      }
       for (const [index, { id, kind, result, why, said }] of scored.entries()) {
         if (result === 'right' || view === NO_TEXT) continue;
         const { text: question, answers: accepted, forbidden } = wanted[index];

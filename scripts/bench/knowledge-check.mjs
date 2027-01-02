@@ -1341,7 +1341,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, offer
   };
   const look = async (from, query, of = records) => {
     const text = await show(from, query);
-    const shown = Object.values(shownTo(of, query)).flat();
+    const { inForce, proposals, old } = shownTo(of, query);
+    const shown = [...inForce, ...proposals, ...old];
     texts.push({ text, query, shown, isTwin: of !== records });
     return text;
   };

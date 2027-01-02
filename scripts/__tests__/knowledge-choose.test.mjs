@@ -1,11 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { withoutEntries } from '../bench/knowledge-check.mjs';
+import { withoutEntries, withoutPast } from '../bench/knowledge-check.mjs';
 import {
   BROKEN_CHOOSERS,
   CHOOSERS,
   checkBrokenChooser,
   joined,
   judgeChooser,
+  phrasingsNow,
   wordsShown,
 } from '../bench/knowledge-choose.mjs';
 import {
@@ -13,10 +14,11 @@ import {
   entryOf,
   keyOf,
   LATEST,
-  readable,
   readAnswers,
+  readable,
   readQuestions,
   readRewordings,
+  resolve,
 } from '../bench/knowledge-set.mjs';
 import { recordsIn } from '../bench/knowledge-views.mjs';
 
@@ -89,6 +91,25 @@ describe('T16857: choosers', () => {
         expect(shown).toEqual(wordsShown(pure, query));
         expect(shown.length).toBeLessThan(wordsShown(records, query).length);
       }
+    }
+  });
+
+  it('takes the phrasings of the revision in force, with and without a past', () => {
+    const { records, files } = buildSet('core');
+    const query = { reader: 'A', history: false, at: LATEST };
+    const { stored } = resolve(records, query);
+    const phrasings = {
+      'project/courier-retry@1': ['zebra umbrella'],
+      'project/courier-retry@2': ['violin lantern'],
+    };
+    const { prepare, choose } = CHOOSERS.bm25;
+    const past = prepare(files, { ...query, phrasings });
+    const now = phrasingsNow(stored, phrasings);
+    const none = prepare(withoutPast(files, stored), { ...query, phrasings: now });
+    for (const handle of [past, none]) {
+      const ask = (question) => choose(handle, { ...query, question, limit: 3 });
+      expect(ask('violin lantern')).toEqual(['project/courier-retry']);
+      expect(ask('zebra umbrella')).toEqual([]);
     }
   });
 
