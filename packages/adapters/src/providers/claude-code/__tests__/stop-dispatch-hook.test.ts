@@ -127,7 +127,7 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     writeFileSync(join(bin, 'cleo'), '#!/bin/sh\necho shown\necho noise >&2\nexit 1\n', {
       mode: 0o700,
     });
-    writeFileSync(join(markers, 'later.stored'), 'D1\t/a\n');
+    mkdirSync(join(markers, 'later.stored'));
     expect(submit('later')).toBe('shown\n');
     expect(submit('other')).toBe('');
   });

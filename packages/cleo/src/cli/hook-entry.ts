@@ -1344,17 +1344,24 @@ async function rememberDialog(cwd: string, dialog: unknown, io: HookIo): Promise
 
 /** Show the person once what was stored while nobody was here (T16862). */
 async function showUnseen(cwd: string, input: Record<string, unknown>, io: HookIo): Promise<void> {
-  const { isPersonPrompt, takeUnseen } = await import('@cleocode/core/harness/person-present.js');
+  const { isPersonPrompt, unseenQuestions } = await import(
+    '@cleocode/core/harness/person-present.js'
+  );
   if (!isPersonPrompt(input)) return;
   const { getProjectRoot } = await import('@cleocode/core/paths.js');
-  const unseen = await takeUnseen(getProjectRoot(cwd), io.env);
+  const unseen = await unseenQuestions(getProjectRoot(cwd), io.env);
   if (!unseen) return;
-  io.writeStdout(
-    `${JSON.stringify({
-      systemMessage: unseen.forPerson,
-      hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: unseen.forAgent },
-    })}\n`,
-  );
+  if (unseen.forPerson !== null)
+    io.writeStdout(
+      `${JSON.stringify({
+        systemMessage: unseen.forPerson,
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: unseen.forAgent,
+        },
+      })}\n`,
+    );
+  unseen.shown();
 }
 
 // A native question is observable before Stop. Only a matching tool from

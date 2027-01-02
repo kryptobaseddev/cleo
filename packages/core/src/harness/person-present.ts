@@ -11,6 +11,7 @@
  * @task T16862
  */
 
+import { hash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -20,7 +21,8 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  unlinkSync,
+  rmdirSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -33,7 +35,7 @@ type JsonObject = { readonly [key: string]: HookJsonValue };
 
 /**
  * Minutes without an input after which nobody counts as present. Measured on 216 answered dialogs:
- * the 61 that this refuses had stopped their session for 302 hours.
+ * the 50 that this refuses had stopped their session for 287 hours.
  */
 export const PERSON_LIMIT_MINUTES = 30;
 
@@ -83,9 +85,19 @@ const isAnsweredDialog = (result: HookJsonValue | undefined): boolean =>
   Object.keys(result.answers).length > 0 &&
   result.afkTimeoutMs === undefined;
 
+/** The author an origin names. Without one nobody knows, however the input was typed or queued. */
+const authorNamed = (origin: HookJsonValue | undefined): 'person' | 'unnamed' | null =>
+  !isRecord(origin) ? 'unnamed' : origin.kind === 'human' ? 'person' : null;
+
 /** Who may have written one line of a session file of Claude Code or Codex. */
 function authorOf(line: JsonObject): 'person' | 'unnamed' | null {
-  const { payload, message, origin } = line;
+  const { payload, message, origin, attachment } = line;
+  if (line.type === 'attachment') {
+    // What came while the agent worked. Claude Code names its author, also for its own notices.
+    if (!isRecord(attachment) || attachment.type !== 'queued_command') return null;
+    if (line.isSidechain === true || attachment.isMeta === true) return null;
+    return mayBeInput(attachment.prompt) ? authorNamed(attachment.origin) : null;
+  }
   if (line.type === 'event_msg' && isRecord(payload)) {
     // Codex 0.180 writes finished items; older ones wrote `user_message`. Neither names an author.
     const { item } = payload;
@@ -98,13 +110,11 @@ function authorOf(line: JsonObject): 'person' | 'unnamed' | null {
   if (isAnsweredDialog(line.toolUseResult)) return 'person';
   if (line.isMeta === true || line.isCompactSummary === true) return null;
   if (!isRecord(message) || !mayBeInput(message.content)) return null;
-  if (isRecord(origin)) return origin.kind === 'human' ? 'person' : null;
-  if (line.promptSource === 'typed' || line.promptSource === 'queued') return 'person';
-  return line.promptSource === 'system' ? null : 'unnamed';
+  return line.promptSource === 'system' ? null : authorNamed(origin);
 }
 
 /** Lines that are written when they happen. Others, like a file snapshot, can carry an older time. */
-const TURNS = new Set(['user', 'assistant', 'system', 'event_msg', 'response_item']);
+const TURNS = new Set(['user', 'assistant', 'system', 'event_msg', 'response_item', 'attachment']);
 
 /** The newest inputs of a session file, and whether it was read back to `since`. */
 function inputsSince(file: string, since: number) {
@@ -122,7 +132,7 @@ function inputsSince(file: string, since: number) {
       for (const text of lines.reverse()) {
         // Only a line that is too old or may be an input is parsed. A long answer is not.
         const seen = Date.parse(/"timestamp":\s*"([^"]{10,40})"/.exec(text)?.[1] ?? '');
-        if (!(seen < since) && !/"(?:user|event_msg)"/.test(text)) continue;
+        if (!(seen < since) && !/"(?:user|event_msg|queued_command)"/.test(text)) continue;
         let line: HookJsonValue;
         try {
           line = JSON.parse(text) as HookJsonValue;
@@ -133,6 +143,8 @@ function inputsSince(file: string, since: number) {
         const at = isRecord(line) ? Date.parse(String(line.timestamp)) : Number.NaN;
         if (Number.isNaN(at) || !isRecord(line) || !TURNS.has(String(line.type))) continue;
         if (at < since) {
+          // An attachment can wait in the queue before it is written.
+          if (isRecord(line) && line.type === 'attachment') continue;
           reached = true;
           break;
         }
@@ -276,21 +288,27 @@ export function dialogRefusal(reason: string, notStored?: string): string {
     : `${why} The question is NOT stored (${notStored}): try \`cleo ask <taskId> --request '<question JSON>'\` again and name it in your next report; ${GO_ON}.`;
 }
 
-/** Where the ids wait that a session has not shown yet. The prompt hook looks only for this file. */
-function unseenFile(env: Env): string | undefined {
+/**
+ * The folder of the questions a session has not shown yet, one file each, so that two processes
+ * never rewrite what the other wrote. The prompt hook of the shell looks only for this folder.
+ */
+function unseenFolder(env: Env): string | undefined {
   const session = env.CLAUDE_CODE_SESSION_ID;
   if (!session || !/^[\w-]+$/.test(session)) return undefined;
   return join(env.HOME || homedir(), '.cache', 'cleo', 'owner-wait', `${session}.stored`);
 }
 
-function readUnseen(file: string): { root: string; id: string }[] {
-  if (!existsSync(file)) return [];
-  return readFileSync(file, 'utf-8')
-    .split('\n')
-    .flatMap((line) => {
-      const [id, root] = line.split('\t');
-      return id && root ? [{ id, root }] : [];
-    });
+/** Write one file into a folder that another process may remove while it is empty. */
+function addUnseen(folder: string, name: string, text: string): void {
+  for (let attempt = 0; ; attempt++) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    try {
+      writeFileSync(join(folder, name), text, { mode: 0o600 });
+      return;
+    } catch (error) {
+      if (attempt === 9) throw error;
+    }
+  }
 }
 
 /**
@@ -302,17 +320,15 @@ function readUnseen(file: string): { root: string; id: string }[] {
  * @returns Whether the session will show them. Without it `cleo briefing` still lists them.
  */
 export function rememberUnseen(root: string, ids: readonly string[], env: Env): boolean {
-  const file = unseenFile(env);
-  if (!file) return false;
+  const folder = unseenFolder(env);
+  if (!folder) return false;
   try {
-    const held = readUnseen(file);
-    const added = ids.filter((id) => !held.some((row) => row.id === id && row.root === root));
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    if (added.length > 0)
-      writeFileSync(file, added.map((id) => `${id}\t${root}\n`).join(''), {
-        flag: 'a',
-        mode: 0o600,
-      });
+    for (const id of ids)
+      addUnseen(
+        folder,
+        hash('sha256', `${root}\n${id}`).slice(0, 32),
+        JSON.stringify({ id, root }),
+      );
     return true;
   } catch {
     return false;
@@ -334,41 +350,71 @@ export function isPersonPrompt(input: {
   return typeof input.prompt === 'string' && mayBeWords(input.prompt);
 }
 
+/** The entries of this project. One that is still being written is left for the next time. */
+function unseenOf(folder: string, root: string): { file: string; id: string }[] {
+  return readdirSync(folder).flatMap((name) => {
+    const file = join(folder, name);
+    try {
+      const entry = JSON.parse(readFileSync(file, 'utf-8')) as HookJsonValue;
+      return isRecord(entry) && entry.root === root && typeof entry.id === 'string'
+        ? [{ file, id: entry.id }]
+        : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Stored questions for a person who is here again. */
+export interface UnseenQuestions {
+  /** What the person reads; null when none of them is open any more. */
+  readonly forPerson: string | null;
+  /** What the agent is told. */
+  readonly forAgent: string;
+  /** Call it after the prompt got the text. A crash before shows a question twice, never not at all. */
+  readonly shown: () => void;
+}
+
 /**
- * The open questions this session has not shown yet, each given out once.
+ * The open questions this session has not shown yet.
  *
  * @param root - Project root.
  * @param env - Environment with the session.
- * @returns What the person reads and what the agent is told, or null when there is none.
+ * @returns The questions, or null when none waits.
  */
-export async function takeUnseen(
-  root: string,
-  env: Env,
-): Promise<{ readonly forPerson: string; readonly forAgent: string } | null> {
-  const file = unseenFile(env);
-  const held = file ? readUnseen(file) : [];
-  const ids = new Set(held.filter((row) => row.root === root).map((row) => row.id));
-  if (!file || ids.size === 0) return null;
+export async function unseenQuestions(root: string, env: Env): Promise<UnseenQuestions | null> {
+  const folder = unseenFolder(env);
+  if (!folder || !existsSync(folder)) return null;
+  const waiting = unseenOf(folder, root);
+  if (waiting.length === 0) return null;
   const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
-  const open = (await listOpenOwnerQuestions(root)).filter((q) => ids.has(q.decisionId));
-  const others = held.filter((row) => row.root !== root);
-  if (others.length > 0)
-    writeFileSync(file, others.map((row) => `${row.id}\t${row.root}\n`).join(''), { mode: 0o600 });
-  else unlinkSync(file);
-  if (open.length === 0) return null;
-  const lines = open.map(
-    (q) =>
-      `${q.decisionId}${q.taskId ? ` (${q.taskId})` : ''}: ${q.question} [${q.options.join(' | ')}]`,
-  );
+  const ids = new Set(waiting.map(({ id }) => id));
+  const lines = (await listOpenOwnerQuestions(root))
+    .filter((q) => ids.has(q.decisionId))
+    .map(
+      (q) =>
+        `${q.decisionId}${q.taskId ? ` (${q.taskId})` : ''}: ${q.question} [${q.options.join(' | ')}]`,
+    );
   return {
-    forPerson: [
-      'CLEO: a question for you is open. Nobody was here when it was asked.',
-      ...lines,
-    ].join('\n'),
+    forPerson:
+      lines.length === 0
+        ? null
+        : ['CLEO: a question for you is open. Nobody was here when it was asked.', ...lines].join(
+            '\n',
+          ),
     forAgent: [
       'The person is here now and sees these open owner questions, which were stored without a dialog:',
       ...lines,
       'This input answers none of them unless it says so. They stay open until they are answered; ask again with the dialog where you need the answer now.',
     ].join('\n'),
+    shown: () => {
+      for (const { file } of waiting) rmSync(file, { force: true });
+      try {
+        // Refused while it holds a question that came meanwhile.
+        rmdirSync(folder);
+      } catch {
+        // It is looked at again at the next prompt.
+      }
+    },
   };
 }

@@ -830,7 +830,7 @@ export const SILENT_PROMPT_WAIT_COMMAND =
  * then shows, so its stdout reaches Claude Code.
  */
 export const PROMPT_MARKER_TEST =
-  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID.stored" ] || exit 0 ;; esac; ';
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || [ -d "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID.stored" ] || exit 0 ;; esac; ';
 
 /** The prompt hook of Claude Code. */
 export const NATIVE_PROMPT_WAIT_COMMAND =

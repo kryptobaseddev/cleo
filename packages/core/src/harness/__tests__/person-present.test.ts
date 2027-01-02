@@ -1,8 +1,10 @@
 /** Whether a person sits at a session (T16862). Every session file here is made up. */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as ownerAsk from '../../tasks/owner-ask.js';
 import {
   dialogAdvice,
   dialogRefusal,
@@ -10,7 +12,11 @@ import {
   personLimitMinutes,
   personPresent,
   rememberUnseen,
+  unseenQuestions,
 } from '../person-present.js';
+
+/** The built module, for processes of their own. */
+const BUILT = new URL('../../../dist/harness/person-present.js', import.meta.url).href;
 
 let dir: string;
 beforeEach(() => {
@@ -81,6 +87,28 @@ describe('personPresent', () => {
     expect(stateOf(sdk(45))).toBe('away');
     // A person before it is still there.
     expect(stateOf(user(10, 'Go on', typed), sdk(5))).toBe('here');
+  });
+
+  it('takes an input that was queued for a person only when its origin says so', () => {
+    const queued = (origin?: object, over: object = {}) => ({
+      type: 'attachment',
+      timestamp: minutesAgo(5),
+      attachment: {
+        type: 'queued_command',
+        prompt: 'Go on',
+        commandMode: 'prompt',
+        origin,
+        ...over,
+      },
+    });
+    // Typed while the agent worked: Claude Code writes it as an attachment, or as a turn of its own.
+    expect(stateOf(queued({ kind: 'human' }))).toBe('here');
+    for (const kind of ['task-notification', 'peer', 'auto-continuation'])
+      expect(stateOf(queued({ kind })), kind).toBe('away');
+    expect(stateOf(queued({ kind: 'human' }, { prompt: '[mbx] 1 new: from a' }))).toBe('away');
+    // Nobody can tell who queued these.
+    expect(stateOf(queued())).toBe('unknown');
+    expect(stateOf(user(5, 'Go on', { promptSource: 'queued' }))).toBe('unknown');
   });
 
   it('takes the limit from the environment', () => {
@@ -195,10 +223,96 @@ it('shows stored questions at the prompt of a person, not at mail or a notificat
     expect(isPersonPrompt(input), JSON.stringify(input)).toBe(false);
 });
 
-it('keeps an id once, and nothing without a session', () => {
-  const env = { HOME: dir, CLAUDE_CODE_SESSION_ID: 'ses-1' };
-  expect(rememberUnseen('/a', ['D1'], env)).toBe(true);
-  expect(rememberUnseen('/a', ['D1', 'D2'], env)).toBe(true);
-  expect(rememberUnseen('/a', ['D1'], { HOME: dir })).toBe(false);
-  expect(rememberUnseen('/a', ['D1'], { HOME: dir, CLAUDE_CODE_SESSION_ID: '../x' })).toBe(false);
+describe('the questions that wait for a person', () => {
+  const env = () => ({ HOME: dir, CLAUDE_CODE_SESSION_ID: 'ses-1' });
+  const folder = () => join(dir, '.cache', 'cleo', 'owner-wait', 'ses-1.stored');
+  const openNow = (...ids: string[]) =>
+    vi.spyOn(ownerAsk, 'listOpenOwnerQuestions').mockResolvedValue(
+      ids.map((decisionId) => ({
+        decisionId,
+        taskId: null,
+        question: `Question ${decisionId}?`,
+        options: ['Yes', 'No'],
+        askedAt: minutesAgo(1),
+      })),
+    );
+  afterEach(() => vi.restoreAllMocks());
+
+  it('keeps an id once, and nothing without a session', () => {
+    expect(rememberUnseen('/a', ['D1'], env())).toBe(true);
+    expect(rememberUnseen('/a', ['D1', 'D2'], env())).toBe(true);
+    expect(readdirSync(folder())).toHaveLength(2);
+    expect(rememberUnseen('/a', ['D1'], { HOME: dir })).toBe(false);
+    expect(rememberUnseen('/a', ['D1'], { HOME: dir, CLAUDE_CODE_SESSION_ID: '../x' })).toBe(false);
+  });
+
+  it('loses no question that is stored while another prompt shows the earlier ones', async () => {
+    openNow('D1', 'D2', 'D3');
+    rememberUnseen('/a', ['D1'], env());
+    const first = await unseenQuestions('/a', env());
+    expect(first?.forPerson).toContain('D1');
+    // Stored after the prompt read the folder, and before it cleared what it showed.
+    rememberUnseen('/a', ['D2'], env());
+    first?.shown();
+    const second = await unseenQuestions('/a', env());
+    expect(second?.forPerson).toContain('D2');
+    expect(second?.forPerson).not.toContain('D1');
+    second?.shown();
+    expect(existsSync(folder())).toBe(false);
+    rememberUnseen('/a', ['D3'], env());
+    expect((await unseenQuestions('/a', env()))?.forPerson).toContain('D3');
+  });
+
+  it('shows a question again when the prompt died before it was handed over', async () => {
+    openNow('D1');
+    rememberUnseen('/a', ['D1'], env());
+    await unseenQuestions('/a', env());
+    expect((await unseenQuestions('/a', env()))?.forPerson).toContain('D1');
+  });
+
+  it('leaves the questions of another project and an unfinished entry', async () => {
+    openNow('D1');
+    rememberUnseen('/a', ['D1'], env());
+    rememberUnseen('/b', ['D9'], env());
+    writeFileSync(join(folder(), 'half'), '{"id":"D5",');
+    (await unseenQuestions('/a', env()))?.shown();
+    expect(readdirSync(folder())).toHaveLength(2);
+    expect(await unseenQuestions('/a', env())).toBeNull();
+  });
+
+  it('loses none of many processes that store while others show', async () => {
+    const script = `
+      import { rememberUnseen } from ${JSON.stringify(BUILT)};
+      for (let i = 0; i < 40; i++)
+        if (!rememberUnseen('/a', [process.argv[1] + i], process.env)) process.exitCode = 1;`;
+    const writers = ['x', 'y', 'z'].map(
+      (who) =>
+        new Promise((done) =>
+          spawn(process.execPath, ['--input-type=module', '-e', script, who], {
+            env: { ...process.env, ...env() },
+            stdio: 'inherit',
+          }).on('exit', done),
+        ),
+    );
+    const all = ['x', 'y', 'z'].flatMap((who) => Array.from({ length: 40 }, (_, i) => who + i));
+    openNow(...all);
+    const seen = new Set<string>();
+    const take = async () => {
+      const unseen = await unseenQuestions('/a', env());
+      for (const [id] of unseen?.forPerson?.matchAll(/^[xyz]\d+/gm) ?? []) seen.add(id);
+      unseen?.shown();
+    };
+    let running = true;
+    const exits = Promise.all(writers).then((codes) => {
+      running = false;
+      return codes;
+    });
+    while (running) {
+      await take();
+      await new Promise((next) => setTimeout(next, 1));
+    }
+    expect(await exits).toEqual([0, 0, 0]);
+    await take();
+    expect([...seen].sort()).toEqual([...all].sort());
+  });
 });
