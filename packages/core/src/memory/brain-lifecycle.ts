@@ -1050,7 +1050,9 @@ export async function runConsolidation(
     const { applyStdpPlasticity, shouldRunPlasticity } = await import('./brain-stdp.js');
     const shouldRun = await shouldRunPlasticity(projectRoot, sessionId ?? null, 2);
     if (shouldRun) {
-      const stdpResult = await applyStdpPlasticity(projectRoot);
+      const stdpResult = await applyStdpPlasticity(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
       result.stdpPlasticity = stdpResult;
     } else {
       // Gate blocked execution — default result
@@ -1074,7 +1076,9 @@ export async function runConsolidation(
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
     const { applyHomeostaticDecay } = await import('./brain-stdp.js');
-    const decayResult = await applyHomeostaticDecay(projectRoot);
+    const decayResult = await applyHomeostaticDecay(projectRoot, {
+      shouldStop: options.shouldStop,
+    });
     result.homeostaticDecay = decayResult;
   } catch (err) {
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
