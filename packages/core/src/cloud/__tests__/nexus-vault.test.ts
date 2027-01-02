@@ -2309,6 +2309,35 @@ describe('cloud vault restore and verify across two devices', () => {
       expect(kept).toContain('blobs/manifest.db');
     });
 
+    it.each([
+      ['Git cannot answer', 'unknown'],
+      ['Git tracks a cleo.db that is missing', 'tracked'],
+    ])('places every database that is missing here when %s', async (_name, git) => {
+      const { a } = await twoMachines();
+      fs.mkdirSync(path.join(a.root, '.cleo', 'blobs'), { recursive: true });
+      const blobs = new DatabaseSync(inCleo(a, 'blobs/manifest.db'));
+      blobs.exec("CREATE TABLE notes (v TEXT); INSERT INTO notes VALUES ('from a')");
+      blobs.close();
+      await on(a, () => pushNexusVault(vopts(a)));
+      const c = await machine('c', '0198a1b2-0000-7000-8000-0000000000d3', uuidv7());
+      if (git === 'unknown') {
+        fs.mkdirSync(path.join(c.root, '.git'), { recursive: true });
+      } else {
+        fs.mkdirSync(path.join(c.root, '.cleo'), { recursive: true });
+        fs.writeFileSync(inCleo(c, 'cleo.db'), 'tracked');
+        execFileSync('git', ['init', '-q'], { cwd: c.root });
+        execFileSync('git', ['add', '-f', '.cleo/cleo.db'], { cwd: c.root });
+        fs.rmSync(inCleo(c, 'cleo.db'));
+      }
+      const r = await into(c);
+      expect(r.status).toBe('restored');
+      expect(r.warnings.some((w) => w.code === 'W_NEXUS_VAULT_GIT_UNKNOWN')).toBe(
+        git === 'unknown',
+      );
+      expect(taskCount(c)).toBe(5);
+      expect(fs.existsSync(inCleo(c, 'blobs/manifest.db'))).toBe(true);
+    });
+
     it('goes on next to an old database without rows', async () => {
       const c = await fresh();
       oldStore(c, 0);
