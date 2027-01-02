@@ -68,6 +68,7 @@ import {
 } from '@cleocode/contracts/nexus-cloud.js';
 import { z } from 'zod';
 import { getCleoHome, resolveCleoDir } from '../paths.js';
+import { syncEnablePushCommand } from '../store/sync/repair.js';
 import { NexusAccountError, resolveNexusApiUrl } from './nexus-auth.js';
 import {
   assertNexusCloudDeviceMode,
@@ -87,7 +88,7 @@ import {
   nexusOriginKey,
 } from './nexus-credentials.js';
 import { NexusDeviceStore, UnreadableNexusDevice } from './nexus-device.js';
-import { nexusHomeReplicaListSchema } from './nexus-home.js';
+import { nexusHomeHeadSchema, nexusHomeReplicaListSchema } from './nexus-home.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Warning: the replica list (who holds the project) could not be read for `cleo cloud status` (T13290). */
@@ -820,7 +821,12 @@ function recoveryState(
   const project = store.scope === 'project';
   if (
     (project && (remote.verdict !== 'ok' || remote.replica?.attachedElsewhere)) ||
-    reasons.some((reason) => reason !== 'genesis-missing') ||
+    reasons.some(
+      (reason) =>
+        reason !== 'genesis-missing' &&
+        reason !== 'never-sent' &&
+        !(reason === 'genesis-unverified' && head),
+    ) ||
     !['credential.valid', 'device.registered', 'device.active'].every((id) =>
       remote.checks.some((c) => c.id === id && c.ok),
     ) ||
@@ -894,18 +900,27 @@ function syncSummary(
     if (!remote.stream?.headCheckpointId && !projectReasons.includes('genesis-missing'))
       projectReasons.push('genesis-missing');
     const home = global?.stream;
-    if (attached && !globalReasons.includes('genesis-missing')) {
+    const cutMissing = globalReasons.indexOf('genesis-missing');
+    if (attached && cutMissing === -1) {
       if (
         home &&
         home.streamId !== homeStream(remote.user.id) &&
         !globalReasons.includes('stream-mismatch')
       )
         globalReasons.push('stream-mismatch');
-      // Older home listings expose only the segment head. A positive
-      // sequence corroborates the local cut. Zero alone proves nothing.
-      if (home?.headCheckpointId === undefined) {
-        if (!home?.headSeq) globalReasons.push('genesis-unverified');
-      } else if (!home.headCheckpointId) globalReasons.push('genesis-missing');
+      // Not read, or data without a start: the local cut stays unproven. An
+      // empty stream under a local cut lost its start (a server reset).
+      if (home === undefined || (home?.headSeq && !home.headCheckpointId))
+        globalReasons.push('genesis-unverified');
+      else if (!home?.headCheckpointId) globalReasons.push('genesis-missing');
+    } else if (
+      attached &&
+      globalStore?.genesisCut === null &&
+      home !== undefined &&
+      !home?.headSeq &&
+      !home?.headCheckpointId
+    ) {
+      globalReasons[cutMissing] = 'never-sent';
     }
     if (
       !local.linkPath ||
@@ -1437,8 +1452,15 @@ export async function getNexusCloudStatus(
         ? 'attention'
         : connectionVerdict;
     if (connectionVerdict === 'ok') {
+      // T16462: a global store nobody sent is a choice to offer, not a fault.
+      const neverSent = summary.replicationReasons.global.includes('never-sent');
+      if (neverSent)
+        warnings.push({
+          code: 'W_NEXUS_GLOBAL_NEVER_SENT',
+          message: `The global store was never sent to Cleo Nexus. Projects sync without it. To send it, run \`${syncEnablePushCommand('global')}\`.`,
+        });
       const blocked = (['project', 'global'] as const).filter(
-        (scope) => !summary.replicationReady[scope],
+        (scope) => !summary.replicationReady[scope] && !(scope === 'global' && neverSent),
       );
       if (blocked.length)
         warnings.push({
@@ -1476,6 +1498,22 @@ export async function getNexusCloudStatus(
   }
 }
 
+/** The home stream's head (T16462); `undefined`, with a warning, when it could not be read. */
+async function homeHeadOf(
+  conn: NexusCloudConnection,
+  warnings: CloudWarning[],
+): Promise<CloudStatusGlobalStore['stream']> {
+  try {
+    return (await conn.find('/v1/account/me', nexusHomeHeadSchema))?.homeStream;
+  } catch (err) {
+    warnings.push({
+      code: 'W_NEXUS_GLOBAL_UNREADABLE',
+      message: `could not read what the global store's stream holds: ${err instanceof Error ? err.message : String(err)}`,
+    });
+    return undefined;
+  }
+}
+
 /**
  * This device's global store (the main brain) on the account's home stream
  * (T12952): attached or not, its presence, and how many devices attach one.
@@ -1486,7 +1524,10 @@ async function globalStoreOf(
   warnings: CloudWarning[],
 ): Promise<CloudStatusGlobalStore> {
   try {
-    const list = await conn.find('/v1/account/home/replicas', nexusHomeReplicaListSchema);
+    const [list, stream] = await Promise.all([
+      conn.find('/v1/account/home/replicas', nexusHomeReplicaListSchema),
+      homeHeadOf(conn, warnings),
+    ]);
     if (list === null) {
       return { supported: false, attached: false, replicaId: null, presenceAt: null, devices: 0 };
     }
@@ -1504,7 +1545,7 @@ async function globalStoreOf(
       replicaId: mine?.replicaId ?? null,
       presenceAt: mine?.presenceAt ?? null,
       devices: new Set(list.replicas.map((r) => r.deviceId)).size,
-      stream: list.stream ?? null,
+      ...(stream === undefined ? {} : { stream }),
       deviceSync: list.replicas.map((r) => ({
         deviceId: r.deviceId,
         lastSyncAt: r.lastSyncAt ?? null,

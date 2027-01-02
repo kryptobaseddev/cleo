@@ -27,6 +27,7 @@ import {
 import { createDeviceRevocation, signerKeys, type TrustedSigners } from './keys.js';
 import { NexusAccountError } from './nexus-auth.js';
 import { listNexusCloudDevices, listNexusCloudProjects } from './nexus-cloud.js';
+import { nexusHomeHeadSchema } from './nexus-home.js';
 import {
   connectNexusVault,
   type NexusAccountKey,
@@ -205,13 +206,6 @@ const whoamiPolicySchema = z.looseObject({
     .nullish(),
 });
 
-/** The part of `GET /v1/account/me` that says what the home stream holds; null while there is none. */
-const homeHeadSchema = z.looseObject({
-  homeStream: z
-    .looseObject({ headSeq: z.number(), headCheckpointId: z.string().nullable() })
-    .nullable(),
-});
-
 const NOTHING_YET: StreamHead = { headSeq: 0, headCheckpointId: null };
 
 const refusal = (message: string, fix: string) =>
@@ -239,7 +233,7 @@ async function accountStreams(
       'run the command again; if it stays like this, report it',
     );
   }
-  const home = await conn.call('GET', '/v1/account/me', homeHeadSchema);
+  const home = await conn.call('GET', '/v1/account/me', nexusHomeHeadSchema);
   const streams = [
     {
       streamId: homeStream(conn.userId),

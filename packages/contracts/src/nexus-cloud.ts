@@ -533,6 +533,8 @@ export type CloudReplicationReason =
   | 'genesis-missing'
   | 'genesis-pending'
   | 'genesis-unverified'
+  /** Nothing was ever sent on this stream: not from this store, and the server holds nothing (T16462). */
+  | 'never-sent'
   | 'reconcile-pending'
   | `${'capture' | 'seal' | 'push' | 'pull'}-suppressed`
   | 'stream-mismatch'
@@ -941,7 +943,7 @@ export interface CloudStatusGlobalStore {
   presenceAt: string | null;
   /** Devices with a global store attached to the account. */
   devices: number;
-  /** The home stream's head, when the server reports it (T13717); absent or `null` otherwise. */
+  /** The home stream's head (T13717): `null` while the account has none, absent when it was not read (T16462). */
   stream?: { streamId: string; headSeq: number; headCheckpointId?: string | null } | null;
   /** Each attached device's last sync, from the same list (T13717). */
   deviceSync?: ReadonlyArray<{ deviceId: string; lastSyncAt: string | null }>;

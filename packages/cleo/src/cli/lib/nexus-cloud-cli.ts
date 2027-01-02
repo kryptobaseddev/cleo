@@ -139,8 +139,12 @@ export function cloudStatusSummary(r: CloudStatusResult): string {
       );
     } else if (s.openConflicts !== null) parts.push(`${s.openConflicts} open conflict(s)`);
   }
-  parts.push(`global recovery ${s.recovery.global.state}`);
-  const blocked = (['project', 'global'] as const).filter((scope) => !s.replicationReady[scope]);
+  // Never sent is no fault (T16462): its warning names the command that sends it.
+  const neverSent = s.replicationReasons.global.includes('never-sent');
+  parts.push(neverSent ? 'global store never sent' : `global recovery ${s.recovery.global.state}`);
+  const blocked = (['project', 'global'] as const).filter(
+    (scope) => !s.replicationReady[scope] && !(scope === 'global' && neverSent),
+  );
   const note = blocked.length ? ` Replication not ready for ${blocked.join(' and ')}.` : '';
   return `Cloud status: ${r.verdict}.${note} ${parts.join('; ')}.${ownership}${devicesClause(r.holders ?? [])}${syncSummary(r)}`;
 }
