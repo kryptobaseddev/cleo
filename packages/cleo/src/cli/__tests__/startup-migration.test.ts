@@ -3,8 +3,7 @@
  *
  * Verifies that `migrateSignaldockToConduit` is invoked at CLI startup when
  * `needsSignaldockToConduitMigration` returns true, and is skipped when it
- * returns false. Also verifies that `ensureConduitDb`, `ensureGlobalAgentRegistryDb`,
- * and `validateGlobalSalt` are called as part of the startup sequence.
+ * returns false. Startup validates the global salt and defers database opens.
  *
  * Because `packages/cleo/src/cli/index.ts` executes its startup block at
  * module-load time, we use `vi.resetModules()` + dynamic import to exercise
@@ -14,14 +13,27 @@
  * @epic T310
  */
 
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks — must be defined before any imports so vi can hoist them.
 // ---------------------------------------------------------------------------
 const {
-  detectAndRemoveLegacyGlobalFilesMock,
-  detectAndRemoveStrayProjectNexusMock,
   getProjectRootMock,
   needsSignaldockToConduitMigrationMock,
   migrateSignaldockToConduitMock,
@@ -30,8 +42,6 @@ const {
   validateGlobalSaltMock,
   getGlobalSaltMock,
   getLoggerMock,
-  isCleanupMarkerSetMock,
-  setCleanupMarkerMock,
   isMissingProjectErrorMock,
   withWarningCollectorMock,
 } = vi.hoisted(() => {
@@ -42,8 +52,6 @@ const {
     debug: vi.fn(),
   };
   return {
-    detectAndRemoveLegacyGlobalFilesMock: vi.fn(),
-    detectAndRemoveStrayProjectNexusMock: vi.fn(),
     getProjectRootMock: vi.fn().mockReturnValue('/test/project'),
     needsSignaldockToConduitMigrationMock: vi.fn().mockReturnValue(false),
     migrateSignaldockToConduitMock: vi.fn().mockReturnValue({ status: 'no-op', errors: [] }),
@@ -60,10 +68,6 @@ const {
         Buffer.from('deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c', 'hex'),
       ),
     getLoggerMock: vi.fn().mockReturnValue(logInstance),
-    // T9028: one-shot marker mocks — default to false (marker not set) so
-    // existing tests continue to exercise the cleanup code path.
-    isCleanupMarkerSetMock: vi.fn().mockReturnValue(false),
-    setCleanupMarkerMock: vi.fn(),
     // T12733: startup classifies "no project here" through this predicate.
     // Its full rule set is covered in core's missing-project-error.test.ts;
     // here it recognises the E_NO_PROJECT signal these tests throw.
@@ -77,13 +81,6 @@ const {
 
 // T13126: startup imports narrow CORE modules, not the `@cleocode/core/internal`
 // barrel, so each module is mocked where the CLI now imports it from.
-vi.mock('@cleocode/core/store/cleanup-legacy', () => ({
-  detectAndRemoveLegacyGlobalFiles: detectAndRemoveLegacyGlobalFilesMock,
-  detectAndRemoveStrayProjectNexus: detectAndRemoveStrayProjectNexusMock,
-  // T9028: one-shot cleanup marker helpers
-  isCleanupMarkerSet: isCleanupMarkerSetMock,
-  setCleanupMarker: setCleanupMarkerMock,
-}));
 vi.mock('@cleocode/core/store/global-salt', () => ({
   validateGlobalSalt: validateGlobalSaltMock,
   getGlobalSalt: getGlobalSaltMock,
@@ -268,9 +265,6 @@ describe('CLI startup: T310 migration hook (T360)', () => {
     getGlobalSaltMock.mockReturnValue(
       Buffer.from('deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c', 'hex'),
     );
-    // T9028: default — marker not set, so cleanup runs (existing test behaviour preserved)
-    isCleanupMarkerSetMock.mockReturnValue(false);
-    setCleanupMarkerMock.mockReset();
   });
 
   afterEach(async () => {
@@ -389,62 +383,6 @@ describe('CLI startup: T310 migration hook (T360)', () => {
     // ensureConduitDb MUST NOT be called during startup (T9029 deferred-open)
     expect(ensureConduitDbMock).not.toHaveBeenCalled();
   });
-
-  // T9028: one-shot marker tests
-  it('T9028: skips both cleanup functions when marker is already set (fast path)', async () => {
-    isCleanupMarkerSetMock.mockReturnValue(true);
-
-    const { runStartupMaintenance } = await import('../index.js');
-    await runStartupMaintenance();
-
-    // Marker is set → neither cleanup function should run
-    expect(detectAndRemoveLegacyGlobalFilesMock).not.toHaveBeenCalled();
-    expect(detectAndRemoveStrayProjectNexusMock).not.toHaveBeenCalled();
-    // setCleanupMarker should NOT be called again when marker already exists
-    expect(setCleanupMarkerMock).not.toHaveBeenCalled();
-  });
-
-  it('T9028: runs both cleanup functions and writes marker on first run (marker not set)', async () => {
-    isCleanupMarkerSetMock.mockReturnValue(false);
-
-    const { runStartupMaintenance } = await import('../index.js');
-    await runStartupMaintenance();
-
-    // No marker → both cleanup functions should run
-    expect(detectAndRemoveLegacyGlobalFilesMock).toHaveBeenCalled();
-    expect(detectAndRemoveStrayProjectNexusMock).toHaveBeenCalledWith('/test/project');
-    // After successful sweep, marker should be written
-    expect(setCleanupMarkerMock).toHaveBeenCalled();
-  });
-
-  it('T9028: writes marker even when cleanup functions return errors (non-fatal)', async () => {
-    isCleanupMarkerSetMock.mockReturnValue(false);
-    detectAndRemoveLegacyGlobalFilesMock.mockReturnValue({
-      removed: [],
-      errors: [{ file: 'x', error: 'EPERM' }],
-    });
-
-    const { runStartupMaintenance } = await import('../index.js');
-    await expect(runStartupMaintenance()).resolves.not.toThrow();
-    // Marker should still be written to prevent re-running a no-op sweep
-    expect(setCleanupMarkerMock).toHaveBeenCalled();
-  });
-
-  it('T9028: skips stray-nexus cleanup when getProjectRoot throws (no project context)', async () => {
-    isCleanupMarkerSetMock.mockReturnValue(false);
-    getProjectRootMock.mockImplementation(() => {
-      throw new Error('E_NO_PROJECT: no .cleo directory found');
-    });
-
-    const { runStartupMaintenance } = await import('../index.js');
-    await expect(runStartupMaintenance()).resolves.not.toThrow();
-    // Global cleanup runs even without project context
-    expect(detectAndRemoveLegacyGlobalFilesMock).toHaveBeenCalled();
-    // Stray nexus cleanup requires a project path — should be skipped
-    expect(detectAndRemoveStrayProjectNexusMock).not.toHaveBeenCalled();
-    // Marker should still be written for the empty-project-root path
-    expect(setCleanupMarkerMock).toHaveBeenCalled();
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -495,3 +433,96 @@ describe('CLI subCommands wiring (native citty)', () => {
     void mod;
   });
 });
+
+const cliPath = resolve(import.meta.dirname, '../../../dist/cli/index.js');
+
+it.skipIf(!existsSync(cliPath))(
+  'T16898 preserves populated files on first startup, repeat commands and both doctor scans',
+  () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-preserve-')));
+    try {
+      const home = join(root, 'global');
+      const project = join(root, 'project');
+      const local = join(project, '.cleo');
+      mkdirSync(home);
+      mkdirSync(local, { recursive: true });
+      const names = [
+        'workspace.db',
+        'workspace.db.bak-pre-rename',
+        'workspace.db-shm',
+        'workspace.db-shm-wal',
+        'nexus-pre-cleo.db.bak',
+      ];
+      const targets = [...names.map((name) => join(home, name)), join(local, 'nexus.db')];
+      for (const file of targets) {
+        const db = new DatabaseSync(file);
+        try {
+          db.exec('CREATE TABLE preserved (value TEXT)');
+          db.prepare('INSERT INTO preserved VALUES (?)').run(file);
+        } finally {
+          db.close();
+        }
+      }
+      writeFileSync(join(home, '.cleanup-old-version'), 'preserve');
+      const fingerprint = (file: string) =>
+        createHash('sha256').update(readFileSync(file)).digest('hex');
+      const preserved = () =>
+        [home, local].flatMap((dir) =>
+          readdirSync(dir)
+            .filter((name) => name.startsWith('.cleanup-') || targets.includes(join(dir, name)))
+            .sort()
+            .map((name) => [dir, name, fingerprint(join(dir, name))]),
+        );
+      const before = preserved();
+      expect(before).toHaveLength(targets.length + 1);
+      function run(...args: string[]) {
+        const result = spawnSync(process.execPath, [cliPath, ...args, '--json'], {
+          cwd: project,
+          encoding: 'utf8',
+          timeout: 30000,
+          env: {
+            PATH: process.env['PATH'],
+            SystemRoot: process.env['SystemRoot'],
+            HOME: root,
+            USERPROFILE: root,
+            CLEO_ROOT: project,
+            CLEO_HOME: home,
+            CLEO_NO_UPDATE_NOTICE: '1',
+            CLEO_DISABLE_AUTO_SYNC: '1',
+            CLEO_STEWARD_UNIT_DISABLE: '1',
+            CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+            CI: 'true',
+          },
+        });
+        expect(result.status, result.stderr + result.stdout).toBe(0);
+        expect(preserved()).toEqual(before);
+        const output: object = JSON.parse(result.stdout);
+        expect(output).toMatchObject({ success: true });
+        return output;
+      }
+      // Run before a normal invocation could mask a write to a pristine home.
+      for (const dryRun of [true, false]) {
+        const listing = () =>
+          readdirSync(root, { recursive: true, withFileTypes: true })
+            .map((entry) => join(entry.parentPath, entry.name))
+            .sort();
+        const initial = listing();
+        const output = run('doctor', '--scan-stray-nexus-dbs', ...(dryRun ? ['--dry-run'] : []));
+        expect(listing()).toEqual(initial);
+        expect(output).toMatchObject({
+          meta: { operation: 'doctor.scan-stray-nexus-dbs' },
+          data: {
+            dryRun,
+            legacy: { files: names, removed: 0 },
+            stray: { path: join(local, 'nexus.db'), found: true, removed: false },
+          },
+        });
+      }
+      // The version subcommand, unlike --version, goes through normal maintenance.
+      run('version');
+      run('version');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
