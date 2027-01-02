@@ -820,8 +820,9 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
     const { fetchImpl } = mockNexus();
     const read = vi.spyOn(devices, 'list').mockRejectedValue(new Error('simulated EIO'));
     try {
-      expect(await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices }))
-        .toMatchObject([{ state: 'unverified' }]);
+      expect(
+        await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices }),
+      ).toMatchObject([{ state: 'unverified' }]);
       expect(fetchImpl).not.toHaveBeenCalled();
     } finally {
       read.mockRestore();

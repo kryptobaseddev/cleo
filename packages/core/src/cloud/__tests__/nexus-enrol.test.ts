@@ -55,6 +55,12 @@ import {
   NexusDeviceStoreError,
 } from '../nexus-device.js';
 import {
+  applyNexusDeviceSplitEvent,
+  nexusDeviceSplitKeyFingerprint,
+  prepareNexusDeviceSplit,
+  redactNexusDeviceSplit,
+} from '../nexus-device-split.js';
+import {
   defaultNexusDeviceName,
   ensureNexusDeviceCredential,
   loginToNexusDevice,
@@ -66,12 +72,6 @@ import {
   W_NEXUS_LOGIN_RACE_BOTH_LIVE,
   W_NEXUS_TEST_BEARER_IGNORED,
 } from '../nexus-enrol.js';
-import {
-  applyNexusDeviceSplitEvent,
-  nexusDeviceSplitKeyFingerprint,
-  prepareNexusDeviceSplit,
-  redactNexusDeviceSplit,
-} from '../nexus-device-split.js';
 import { linkProjectToNexus } from '../nexus-link.js';
 import { connectNexusVault, escrowContext, unlockNexusAccountKey } from '../nexus-vault-keys.js';
 import { NexusVaultState } from '../nexus-vault-state.js';
@@ -2149,85 +2149,88 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
   });
 
-  it.skipIf(process.platform === 'win32')('a copied-device hold fences reopened readers before auth or vault traffic', async () => {
-    const original = await loginToNexusDevice(flow());
-    // vitest.setup.ts points HOME at a sandbox under the temp root, whose sticky
-    // world-writable ancestor (/tmp, mode 1777) the hold rightly refuses. The
-    // account record still names the real home: an owner-only directory there.
-    holdHome = mkdtempSync(join(realpathSync(userInfo().homedir), '.nexus-hold-enrol-test-'));
-    const copied = {
-      home: holdHome,
-      devices: new NexusDeviceStore(join(holdHome, 'nexus-device.json'), {
-        cleoHome: holdHome,
-        lockWaitMs: 10_000,
-      }),
-      sessions: new FileNexusTokenStore(join(holdHome, 'nexus-credentials.json')),
-    };
-    const entry = (await devices.get(API, USER))?.unseal();
-    if (!entry || !entry.current) throw new Error('missing synthetic original');
-    await copied.devices.update((tx) => tx.set(API, USER, entry));
-    await loginToNexusDevice(flow());
-    const activeToken = await storedToken();
-    const staleResponse = await server.fetch(`${API}/v1/whoami`, {
-      headers: { Authorization: `Bearer ${entry.current.token}` },
-    });
-    expect(staleResponse.status).toBe(401);
+  it.skipIf(process.platform === 'win32')(
+    'a copied-device hold fences reopened readers before auth or vault traffic',
+    async () => {
+      const original = await loginToNexusDevice(flow());
+      // vitest.setup.ts points HOME at a sandbox under the temp root, whose sticky
+      // world-writable ancestor (/tmp, mode 1777) the hold rightly refuses. The
+      // account record still names the real home: an owner-only directory there.
+      holdHome = mkdtempSync(join(realpathSync(userInfo().homedir), '.nexus-hold-enrol-test-'));
+      const copied = {
+        home: holdHome,
+        devices: new NexusDeviceStore(join(holdHome, 'nexus-device.json'), {
+          cleoHome: holdHome,
+          lockWaitMs: 10_000,
+        }),
+        sessions: new FileNexusTokenStore(join(holdHome, 'nexus-credentials.json')),
+      };
+      const entry = (await devices.get(API, USER))?.unseal();
+      if (!entry?.current) throw new Error('missing synthetic original');
+      await copied.devices.update((tx) => tx.set(API, USER, entry));
+      await loginToNexusDevice(flow());
+      const activeToken = await storedToken();
+      const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+        headers: { Authorization: `Bearer ${entry.current.token}` },
+      });
+      expect(staleResponse.status).toBe(401);
 
-    const path = copied.devices.location;
-    const before = JSON.parse(readFileSync(path, 'utf-8'));
-    const expected = {
-      origin: API,
-      userId: USER,
-      deviceId: entry.deviceId,
-      credentialId: entry.current.credentialId,
-    };
-    const receiptStart = server.calls.length;
-    await copied.devices.holdForCopiedDeviceRecovery(expected);
-    const held = readFileSync(path, 'utf-8');
-    expect(JSON.parse(held)).toMatchObject({ version: 2, devices: before.devices });
-    // New store instances model separate processes re-reading durable state.
-    const reopened = new NexusDeviceStore(path, { cleoHome: copied.home });
-    await reopened.holdForCopiedDeviceRecovery(expected);
-    const opts = flow({ deviceStore: reopened, store: copied.sessions });
-    for (const call of [
-      () => reopened.get(API, USER),
-      () => reopened.list(),
-      () => reopened.update(() => undefined),
-      () => loginToNexusDevice(opts),
-      () => upgradeNexusSession(opts),
-      () => ensureNexusDeviceCredential(opts),
-      () => connectNexusVault(opts),
-    ]) {
-      await expect(call()).rejects.toMatchObject({ code: 'E_NEXUS_DEVICE_RECOVERY_HELD' });
-    }
-    // Even a leftover legacy session must not be probed by default status.
-    await copied.sessions.put(API, {
-      token: server.session(false),
-      tokenType: 'Bearer',
-      expiresAt: null,
-      user: { id: USER, email: EMAIL },
-      organization: null,
-    });
-    expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
-    expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
-    // A damaged/missing marker must not revive any legacy session probe.
-    const heldFile = JSON.parse(held);
-    for (const invalid of [
-      JSON.stringify({ ...heldFile, copiedDeviceRecoveryHold: null }),
-      JSON.stringify({ version: 2, devices: heldFile.devices }),
-      '{damaged-json',
-    ]) {
-      writeFileSync(path, invalid, { mode: 0o600 });
+      const path = copied.devices.location;
+      const before = JSON.parse(readFileSync(path, 'utf-8'));
+      const expected = {
+        origin: API,
+        userId: USER,
+        deviceId: entry.deviceId,
+        credentialId: entry.current.credentialId,
+      };
+      const receiptStart = server.calls.length;
+      await copied.devices.holdForCopiedDeviceRecovery(expected);
+      const held = readFileSync(path, 'utf-8');
+      expect(JSON.parse(held)).toMatchObject({ version: 2, devices: before.devices });
+      // New store instances model separate processes re-reading durable state.
+      const reopened = new NexusDeviceStore(path, { cleoHome: copied.home });
+      await reopened.holdForCopiedDeviceRecovery(expected);
+      const opts = flow({ deviceStore: reopened, store: copied.sessions });
+      for (const call of [
+        () => reopened.get(API, USER),
+        () => reopened.list(),
+        () => reopened.update(() => undefined),
+        () => loginToNexusDevice(opts),
+        () => upgradeNexusSession(opts),
+        () => ensureNexusDeviceCredential(opts),
+        () => connectNexusVault(opts),
+      ]) {
+        await expect(call()).rejects.toMatchObject({ code: 'E_NEXUS_DEVICE_RECOVERY_HELD' });
+      }
+      // Even a leftover legacy session must not be probed by default status.
+      await copied.sessions.put(API, {
+        token: server.session(false),
+        tokenType: 'Bearer',
+        expiresAt: null,
+        user: { id: USER, email: EMAIL },
+        organization: null,
+      });
       expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
-      expect(readFileSync(path, 'utf-8')).toBe(invalid);
-    }
-    writeFileSync(path, held, { mode: 0o600 });
-    expect(readFileSync(path, 'utf-8')).toBe(held);
-    expect(server.calls.slice(receiptStart)).toEqual([]);
-    expect(server.live(original.device?.deviceId ?? '-').map((c) => c.token)).toEqual([
-      activeToken,
-    ]);
-  });
+      expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
+      // A damaged/missing marker must not revive any legacy session probe.
+      const heldFile = JSON.parse(held);
+      for (const invalid of [
+        JSON.stringify({ ...heldFile, copiedDeviceRecoveryHold: null }),
+        JSON.stringify({ version: 2, devices: heldFile.devices }),
+        '{damaged-json',
+      ]) {
+        writeFileSync(path, invalid, { mode: 0o600 });
+        expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+        expect(readFileSync(path, 'utf-8')).toBe(invalid);
+      }
+      writeFileSync(path, held, { mode: 0o600 });
+      expect(readFileSync(path, 'utf-8')).toBe(held);
+      expect(server.calls.slice(receiptStart)).toEqual([]);
+      expect(server.live(original.device?.deviceId ?? '-').map((c) => c.token)).toEqual([
+        activeToken,
+      ]);
+    },
+  );
 
   it('a fresh account: login mints and escrows the key and certifies the device; what push does first then writes nothing', async () => {
     const result = await loginToNexusDevice(flow());

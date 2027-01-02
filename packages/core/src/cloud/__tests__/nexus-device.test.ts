@@ -19,8 +19,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  realpathSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -260,10 +260,7 @@ describe.skipIf(!posix)('copied-device hold', () => {
     ] as const) {
       chmodSync(component, mode);
       try {
-        await storeError(
-          store.holdForCopiedDeviceRecovery(expected),
-          'E_NEXUS_DEVICE_DIR_UNSAFE',
-        );
+        await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_DIR_UNSAFE');
         expect(statSync(component).mode & 0o777).toBe(mode);
         expect(readFileSync(location, 'utf-8')).toBe(bytes);
         expect(readdirSync(home)).toEqual(before);
@@ -277,7 +274,9 @@ describe.skipIf(!posix)('copied-device hold', () => {
     symlinkSync(dir, ancestorLink, 'dir');
     for (const alias of [homeLink, join(ancestorLink, 'home')]) {
       await storeError(
-        new NexusDeviceStore(join(alias, 'nexus-device.json')).holdForCopiedDeviceRecovery(expected),
+        new NexusDeviceStore(join(alias, 'nexus-device.json')).holdForCopiedDeviceRecovery(
+          expected,
+        ),
         'E_NEXUS_DEVICE_DIR_UNSAFE',
       );
       expect(readFileSync(location, 'utf-8')).toBe(bytes);
