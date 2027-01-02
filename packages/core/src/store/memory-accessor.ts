@@ -334,6 +334,16 @@ export interface PatternKeeperImage {
   lastSeenAfter: string;
 }
 
+/** Change how often a pattern occurred. The new number is written, since sync carries values. */
+function addOccurrences(nativeDb: DatabaseSync, id: string, count: number): void {
+  const now = nativeDb
+    .prepare('SELECT occurrence_count AS n FROM main.brain_patterns WHERE id = ?')
+    .get(id);
+  nativeDb
+    .prepare('UPDATE main.brain_patterns SET occurrence_count = ? WHERE id = ?')
+    .run(Number(now?.n ?? 1) + count, id);
+}
+
 /**
  * Give `invalid_at` to listed memories in one transaction (T15929). Each row is checked again:
  * one that was verified or ended meanwhile is left alone, and so is an equal pattern whose keeper
@@ -371,12 +381,7 @@ export function evictMemoriesNative(
     for (const { into } of changed) {
       if (!into) continue;
       folded.add(into.id);
-      nativeDb
-        .prepare(
-          `UPDATE main.brain_patterns
-           SET occurrence_count = COALESCE(occurrence_count, 1) + ? WHERE id = ?`,
-        )
-        .run(into.count, into.id);
+      addOccurrences(nativeDb, into.id, into.count);
     }
     for (const { id, lastSeenAfter } of keepers)
       if (folded.has(id))
@@ -423,11 +428,7 @@ export function restoreEvictedMemoriesNative(
     for (const { into } of restored) {
       if (!into) continue;
       given.add(into.id);
-      nativeDb
-        .prepare(
-          'UPDATE main.brain_patterns SET occurrence_count = occurrence_count - ? WHERE id = ?',
-        )
-        .run(into.count, into.id);
+      addOccurrences(nativeDb, into.id, -into.count);
     }
     for (const { id, lastSeenBefore, lastSeenAfter } of keepers)
       if (given.has(id))
@@ -477,6 +478,27 @@ export function keepJudgedMemoriesNative(
             .run(at, reason, at, id).changes > 0,
       ).length,
   );
+}
+
+/**
+ * Write how far a learning step has come (T16864), in the transaction of the changes it stands for.
+ * `brain_schema_meta` belongs to this store file alone and never syncs.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param key - The step's key.
+ * @param mark - The place.
+ * @example
+ * ```ts
+ * writePlasticityMarkNative(nativeDb, 'plasticity:counted-stdp', '3955');
+ * ```
+ */
+export function writePlasticityMarkNative(nativeDb: DatabaseSync, key: string, mark: string): void {
+  nativeDb
+    .prepare(
+      `INSERT INTO main.brain_schema_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(key, mark);
 }
 
 /** The supersession links one `decision-store` call asks for (T15658). */
