@@ -304,6 +304,28 @@ fn text_of_reason(reason: DynamicReason) -> &'static str {
 /// Number of symbols that a person checks.
 const SAMPLE: usize = 60;
 
+/// Says whether a symbol is a test or stands in a file of tests.
+fn is_test(root: &Path, scan: &ScanResult, graph: &Graph, node: u32) -> bool {
+    let Some(Node::Symbol(file, symbol)) = graph.nodes.get(node as usize) else {
+        return false;
+    };
+    let file = &scan.files[*file as usize];
+    let in_tests = file.path.split('/').any(|step| {
+        matches!(step, "test" | "tests" | "__tests__" | "tests.rs")
+            || step.starts_with("test_")
+            || step.ends_with("_tests.rs")
+            || step.contains(".test.")
+    });
+    let line = file
+        .facts
+        .as_ref()
+        .map_or(1, |facts| facts.symbols[*symbol as usize].start_line);
+    let text = std::fs::read_to_string(root.join(&file.path)).unwrap_or_default();
+    let first = (line as usize).saturating_sub(7);
+    let mut above = text.lines().take(line as usize).skip(first);
+    in_tests || above.any(|line| line.contains("#[test]") || line.contains("::test"))
+}
+
 /// Shows symbols that nobody uses, and every other place of their name.
 fn sample(root: &Path, seed: u64) -> Result<(), Box<dyn Error>> {
     let scan = scan(root, &ScanOptions::default())?;
@@ -314,7 +336,13 @@ fn sample(root: &Path, seed: u64) -> Result<(), Box<dyn Error>> {
         let id = graph.id(&scan, *node);
         !id.starts_with("packages/nexus/") && !id.starts_with("packages/contracts/src/graph.ts")
     });
-    println!("seed {seed}, {SAMPLE} of {} symbols", clear.len());
+    // A runner calls tests, so nobody does in the code. They would fill the list.
+    let all = clear.len();
+    clear.retain(|node| !is_test(root, &scan, &graph, *node));
+    println!(
+        "seed {seed}, {SAMPLE} of {} symbols that are no tests, of {all}",
+        clear.len()
+    );
     let mut state = seed;
     for left in (1..=clear.len()).rev().take(SAMPLE) {
         // Steele, Lea and Flood 2014, "Fast splittable pseudorandom number
