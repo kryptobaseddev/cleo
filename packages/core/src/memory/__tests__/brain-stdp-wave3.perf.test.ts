@@ -17,6 +17,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 vi.setConfig({ testTimeout: 300_000 });
 
@@ -56,7 +57,9 @@ describe.skipIf(!RUN_PERF)('T695 — STDP O(n²) complexity canary (RUN_PERF=1 r
     async function setupDb(dir: string) {
       closeBrainDb();
       await getBrainDb(dir);
-      return getBrainNativeDb(dir)!;
+      const db = getBrainNativeDb(dir)!;
+      nodesForRetrievals(db);
+      return db;
     }
 
     async function measureRun(

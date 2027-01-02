@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -50,7 +51,9 @@ async function setupDb(dir: string) {
   );
   closeBrainDb();
   await getBrainDb(dir);
-  return getBrainNativeDb(dir)!;
+  const db = getBrainNativeDb(dir)!;
+  nodesForRetrievals(db);
+  return db;
 }
 
 /** Insert a brain_page_edges co_retrieved row with full plasticity fields. */
@@ -513,6 +516,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -561,6 +565,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -595,6 +600,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -642,7 +648,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     closeBrainDb();
 
     const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, 'ses_consol', 'manual');
+    const result = await runConsolidation(tempDir, 'ses_consol', 'manual', { learnWeights: true });
 
     // Result must include all three step fields
     expect(result).toBeDefined();
@@ -733,7 +739,9 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     closeBrainDb();
 
     const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, 'ses_order', 'session_end');
+    const result = await runConsolidation(tempDir, 'ses_order', 'session_end', {
+      learnWeights: true,
+    });
 
     // Step 9a must have run (field exists)
     expect(result.rewardBackfilled).toBeDefined();
@@ -769,9 +777,11 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const { runConsolidation } = await import('../brain-lifecycle.js');
 
     // Should not throw even on empty DB
-    await expect(runConsolidation(tempDir, null, 'maintenance')).resolves.toBeDefined();
+    await expect(
+      runConsolidation(tempDir, null, 'maintenance', { learnWeights: true }),
+    ).resolves.toBeDefined();
 
-    const result = await runConsolidation(tempDir, null, 'maintenance');
+    const result = await runConsolidation(tempDir, null, 'maintenance', { learnWeights: true });
     expect(result).toBeDefined();
     // Fields should still exist (populated as 0 or empty defaults)
     expect(typeof result.deduplicated).toBe('number');
@@ -787,7 +797,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const { runConsolidation } = await import('../brain-lifecycle.js');
 
     // Run with 'maintenance' trigger
-    await runConsolidation(tempDir, null, 'maintenance');
+    await runConsolidation(tempDir, null, 'maintenance', { learnWeights: true });
 
     const nativeDb2 = await setupDb(tempDir);
 
@@ -814,7 +824,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const nativeDb3 = await setupDb(tempDir);
     closeBrainDb();
 
-    await runConsolidation(tempDir, null, 'manual');
+    await runConsolidation(tempDir, null, 'manual', { learnWeights: true });
 
     const nativeDb4 = await setupDb(tempDir);
     let count: unknown;

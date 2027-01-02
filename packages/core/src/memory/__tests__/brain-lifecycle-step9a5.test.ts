@@ -140,7 +140,7 @@ describe('T994 — runConsolidation Step 9a.5 (correlateOutcomes)', () => {
     closeBrainDb();
 
     const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, null, 'scheduled');
+    const result = await runConsolidation(tempDir, null, 'scheduled', { learnWeights: true });
 
     // Core fields from steps before and after 9a.5 must be present
     expect(result.deduplicated).toBeGreaterThanOrEqual(0); // Step 1

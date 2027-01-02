@@ -9,8 +9,11 @@
  * @task T13947
  */
 
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildTraceText } from '../dispatch-trace-format.js';
 
 const { nativeDb } = vi.hoisted(() => ({ nativeDb: { current: null as DatabaseSync | null } }));
@@ -43,9 +46,15 @@ const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000)
   .replace('T', ' ')
   .slice(0, 19);
 
+// An eviction writes its receipt below the project root (T15929).
+let root = '';
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'cleo-auto-rows-'));
+});
 afterEach(() => {
   nativeDb.current?.close();
   nativeDb.current = null;
+  rmSync(root, { recursive: true, force: true });
 });
 
 describe('runTierPromotion skips auto rows (T13947)', () => {
@@ -82,7 +91,7 @@ describe('runTierPromotion skips auto rows (T13947)', () => {
        VALUES ('O-real', 'Worktree incident', 'cancel destroys the named worktree', ?, 'short', 4)`,
     ).run(tenDaysAgo);
 
-    const result = await runTierPromotion('/fake/project');
+    const result = await runTierPromotion(root);
 
     expect(result.promoted.map((p) => p.id).sort()).toEqual(['O-real', 'P-real']);
     const tier = (table: string, id: string) =>
@@ -102,7 +111,7 @@ describe('runTierPromotion skips auto rows (T13947)', () => {
     insert.run('O-current', tenDaysAgo, 'short', null);
     insert.run('O-short', tenDaysAgo, 'short', 'O-current');
     insert.run('O-medium', tenDaysAgo, 'medium', 'O-current');
-    const { promoted } = await runTierPromotion('/fake/project');
+    const { promoted } = await runTierPromotion(root);
     expect(new Set(promoted.map((entry) => entry.id))).toEqual(new Set(['O-current']));
   });
 });
