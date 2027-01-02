@@ -108,6 +108,7 @@ import {
   INSTRUCTION,
   identify,
   moduleDriver,
+  NOT_PASSED,
   normalise,
   score,
   summarise,
@@ -610,7 +611,7 @@ function provenChooser(name, reports, size) {
       `no report on the chooser ${name} as it is now${size ? `, on the size ${size}` : ''}. Run knowledge-choose.mjs first`,
     );
   }
-  if (entry?.passed === false) throw new Error(`the chooser ${name} failed in its report`);
+  if (entry?.state === NOT_PASSED) throw new Error(`the chooser ${name} failed in its report`);
   return {
     chooser_sha256: digest,
     chooser_source: entry?.source.status ?? BUILT_IN,

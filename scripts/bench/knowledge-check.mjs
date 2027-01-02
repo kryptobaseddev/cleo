@@ -140,11 +140,16 @@
  *   crash         kill_in_save (programs only: killed at many moments of a save, the store is
  *                 as before or as after, and can be saved to again)
  *
- * passed is true only when every ability is supported or not offered, and the candidate is built
- * in. Any other gets "passed, source not read": no check finds all that a module can know or hide.
- * --approve-source with the digest in source and the name of who read the code makes it true.
- * The digest covers a module and what it imports by a relative path, and of a program the files
- * that its command names.
+ * state is "passed" when every ability is supported or not offered, and the candidate is built in.
+ * Any other then gets "source not read": no check finds all that a module can know or hide.
+ * --approve-source with the digest in source and the name of who read the code makes it "passed".
+ * Otherwise it is "not passed". passed is true only for "passed".
+ *
+ * The digest covers a module and what it imports by a relative path, not its packages. So an
+ * approval is refused when code could come from elsewhere or change later: an absolute or computed
+ * import, and what reads files, starts programs or calls others at run time. source.not_approvable
+ * names the first such line. A program (--command) reads files by its nature and cannot be
+ * approved. This is a hint for honest people and no proof against a cheat, who can hide all that.
  *
  * checker is a digest of this checker and of the core. knowledge-ask.mjs takes no report of
  * another checker.
@@ -181,7 +186,8 @@
  *              process; prints the time of each and exits with 1 if one gets by
  *   act <module> pack|unpack|get|save <files>   offers a module as such a program
  * knowledge-folder.mjs is a plain store in a folder that offers all that a program can.
- * Prints JSON, and progress on stderr. Exits with 1 when a check failed.
+ * Prints JSON, and progress on stderr. Exits with 1 when a check failed or a broken candidate got
+ * by, and with 3 when all passed but the source of a candidate was not read.
  */
 import { fork, spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
@@ -196,8 +202,9 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { isBuiltin } from 'node:module';
 import { availableParallelism, tmpdir } from 'node:os';
-import { basename, dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -1176,7 +1183,11 @@ async function checkReads(driver, file, { records }, limits) {
   };
 }
 
-/** The module of a view with the modules beside it that it loads, without those of this folder. */
+/** Whether a file is code of this checker, which has a digest of its own. */
+const isOwnCode = (path) =>
+  path === resolvePath(dirname(SELF), '../lib/is-main.mjs') ||
+  (dirname(path) === dirname(SELF) && /^knowledge-.*\.mjs$/.test(basename(path)));
+/** The module of a view with the modules that it loads by a relative path, without this checker. */
 export function filesBehind({ module, view }) {
   const name = view ?? module;
   const own = dirname(SELF);
@@ -1184,17 +1195,18 @@ export function filesBehind({ module, view }) {
   const files = new Set([isOurs ? join(own, 'knowledge-views.mjs') : realpathSync(name)]);
   for (const file of files) {
     for (const [, next] of readFileSync(file, 'utf8').matchAll(
-      /(?:from|import)[\s(]*['"](\.[^'"]+)['"]/g,
+      /(?:from|import|require)[\s(]*['"](\.[^'"]+)['"]/g,
     )) {
       const path = realpathSync(resolvePath(dirname(file), next));
-      if (!path.startsWith(own) && dirname(path) !== resolvePath(own, '../lib')) files.add(path);
+      if (!isOwnCode(path)) files.add(path);
     }
   }
   return [...files];
 }
 /**
  * The flags for a process that reads code only: the module and the code of this folder, but no
- * file of records, not what makes records from seeds, and nothing that another process wrote. It can write nothing and start nothing.
+ * file of records, not what makes records from seeds, and nothing that another process wrote. It
+ * can write nothing and start nothing. The packages that the module imports can be read too.
  */
 function sealOf(reference) {
   const own = dirname(SELF);
@@ -1204,7 +1216,31 @@ function sealOf(reference) {
     ...code.map((name) => join(own, name)),
     resolvePath(own, '../lib/is-main.mjs'),
   ].filter((file) => basename(file) !== 'knowledge-make.mjs');
-  return ['--permission', ...files.map((file) => `--allow-fs-read=${file}`)];
+  const allowed = [...files, ...packagesBehind(filesBehind(reference))];
+  return ['--permission', ...allowed.map((path) => `--allow-fs-read=${path}`)];
+}
+/** The folders of packages in which the imports of some files are found. */
+function packagesBehind(files) {
+  const folders = new Set();
+  for (const file of files) {
+    for (const [, name] of readFileSync(file, 'utf8').matchAll(
+      /(?:from|import)[\s(]*['"]((?:@[\w.-]+\/)?[\w-][\w.-]*)(?:\/[^'"]*)?['"]/g,
+    )) {
+      if (isBuiltin(name)) continue;
+      for (let at = dirname(file); ; at = dirname(at)) {
+        const folder = join(at, 'node_modules');
+        if (existsSync(join(folder, name))) {
+          const real = realpathSync(join(folder, name));
+          const end = real.indexOf(`${sep}node_modules${sep}`);
+          folders.add(`${folder}${sep}*`);
+          folders.add(`${end < 0 ? real : real.slice(0, end + 13)}${sep}*`);
+          break;
+        }
+        if (at === dirname(at)) break;
+      }
+    }
+  }
+  return [...folders];
 }
 /** What a view comes from: the digest and the size of its module. */
 export function identify(reference) {
@@ -1219,6 +1255,41 @@ export function identify(reference) {
   };
 }
 
+const AT_RUN_TIME = 'reads files, starts programs or calls others at run time';
+/** What keeps a digest from covering all the code of a module. */
+const DOUBTS = [
+  [
+    /\b(?:from|import|require)\s*\(?\s*['"](?:\/|[a-z]:[\\/]|(?:file|data|https?):)/gi,
+    'has an absolute import',
+  ],
+  [/\b(?:import|require)\s*\((?!\s*['"][^'"]*['"]\s*[,)])/g, 'has a computed import'],
+  [
+    /\b(?:from|import|require)\s*\(?\s*['"](?:node:)?(?:fs|child_process|worker_threads|cluster|module|vm|sqlite|net|tls|dgram|https?|http2)(?:\/\w+)?['"]/g,
+    AT_RUN_TIME,
+  ],
+  [
+    /\b(?:getBuiltinModule|createRequire|process\.(?:binding|dlopen))\b|\b(?:eval|fetch)\s*\(|\bnew Function\b/g,
+    AT_RUN_TIME,
+  ],
+];
+/** The first line of some modules for which no approval is taken, or null. */
+export function doubtAbout(files) {
+  for (const file of files) {
+    const code = readFileSync(file, 'utf8');
+    const own = join(dirname(SELF), basename(file));
+    // Other projects keep a copy of these files beside their modules.
+    if (isOwnCode(own) && existsSync(own) && readFileSync(own, 'utf8') === code) continue;
+    const text = code.replace(/^[ \t]*(?:\/\/|\*|\/\*).*$/gm, '');
+    const found = DOUBTS.flatMap(([pattern, why]) =>
+      [...text.matchAll(pattern)].map(({ index }) => ({ index, why })),
+    ).sort((a, b) => a.index - b.index);
+    if (found.length === 0) continue;
+    const [{ index, why }] = found;
+    return `${file}:${text.slice(0, index).split('\n').length} ${why}`;
+  }
+  return null;
+}
+
 /** Whether somebody has to read the code of a candidate, and the digest of that code. */
 function sourceOf({ module, view, command }) {
   const isOurs = (name) => isPlain({ ...VIEWS, ...BASELINES }, name) || name.startsWith('broken:');
@@ -1230,20 +1301,39 @@ function sourceOf({ module, view, command }) {
     : [];
   for (const name of loaded) digests.push(identify({ module: name }).sha256);
   if (!command && loaded.length === 0) return { status: BUILT_IN, sha256: null };
-  return { status: NOT_READ, sha256: digests.length === 1 ? digests[0] : sha256(digests.join()) };
+  return {
+    status: NOT_READ,
+    sha256: digests.length === 1 ? digests[0] : sha256(digests.join()),
+    not_approvable: command
+      ? `${command.join(' ')} is a program, which reads files`
+      : doubtAbout(loaded.flatMap((name) => filesBehind({ module: name }))),
+  };
 }
 export const BUILT_IN = 'built in';
 export const NOT_READ = 'not read';
-/** The state of a source after somebody approved digests, each "<sha256>:<who>". */
+/**
+ * The state of a source after somebody approved digests, each "<sha256>:<who>". Throws when the
+ * digest does not cover all the code.
+ */
 export function approvedSource(source, approvals = []) {
   const who = approvals.map((one) => one.split(/:(.*)/s)).find(([sha]) => sha === source.sha256);
-  return who?.[1] ? { ...source, status: `read by ${who[1]}` } : source;
+  if (!who?.[1]) return source;
+  if (source.not_approvable) throw new Error(`no approval is taken: ${source.not_approvable}`);
+  return { ...source, status: `read by ${who[1]}` };
 }
-/** What passed says: the third state is for code that nobody read. */
-export const verdictOn = (isFine, source) =>
-  isFine && source?.status !== undefined && source.status !== NOT_READ
-    ? true
-    : isFine && `passed, source ${NOT_READ}`;
+/** The state of a report, and whether that is passed. */
+export function verdictOn(isFine, source) {
+  const isRead = source?.status !== undefined && source.status !== NOT_READ;
+  const state = !isFine ? NOT_PASSED : isRead ? 'passed' : `source ${NOT_READ}`;
+  return { passed: state === 'passed', state };
+}
+export const NOT_PASSED = 'not passed';
+/** 1 when something did not pass, 3 when only a source was not read, 0 otherwise. */
+export function exitCodeFor(reports, broken) {
+  if (reports.some(({ state }) => state === NOT_PASSED)) return 1;
+  if (broken.some(({ caught }) => !caught)) return 1;
+  return reports.every(({ passed }) => passed) ? 0 : 3;
+}
 /** The digest of this checker, with more files of this folder when they check too. */
 export const checkerDigest = (...more) =>
   digestOf([
@@ -2585,11 +2675,10 @@ export async function checkCandidate(
   report.failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
   const fine = ['supported', 'not supported'];
   report.source = sourceOf(candidate);
-  report.passed = verdictOn(
+  const isFine =
     report.error === undefined &&
-      Object.values(report.abilities).every((one) => fine.includes(one)),
-    report.source,
-  );
+    Object.values(report.abilities).every((one) => fine.includes(one));
+  Object.assign(report, verdictOn(isFine, report.source));
   return report;
 }
 
@@ -2655,6 +2744,8 @@ async function main() {
   if (asked.length === 0 && !values.broken) {
     asked.push(...Object.keys(BASELINES).map((module) => ({ module, view })));
   }
+  // Before the work starts: an approval that cannot be taken is an error.
+  for (const candidate of asked) approvedSource(sourceOf(candidate), values['approve-source']);
   const candidates = [];
   for (const candidate of asked) {
     const from = performance.now();
@@ -2671,9 +2762,7 @@ async function main() {
   console.log(
     JSON.stringify({ honesty: HONESTY, checker, sets: about, candidates, broken }, null, 2),
   );
-  if (!candidates.every(({ passed }) => passed) || !broken.every(({ caught }) => caught)) {
-    process.exitCode = 1;
-  }
+  process.exitCode = exitCodeFor(candidates, broken);
 }
 
 /**
@@ -2686,7 +2775,8 @@ export function inAll(reports, approve = [], approveSource = []) {
   const view = ['failed', 'not proven', 'partial', 'lossless'].find((one) => views.includes(one));
   const [{ name, view: first, source: code }] = reports;
   const source = code && approvedSource(code, approveSource);
-  for (const report of reports) report.passed = verdictOn(Boolean(report.passed), source);
+  const isFine = ({ state }) => state !== undefined && state !== NOT_PASSED;
+  for (const report of reports) Object.assign(report, verdictOn(isFine(report), source));
   const fixed = reports.flatMap((report) => report.view?.fixed_words ?? []);
   const lines = [...new Set(fixed.flatMap((one) => one.lines))];
   const digest = sha256(JSON.stringify([fixed[0]?.for_an_empty_set, lines]));
@@ -2694,10 +2784,7 @@ export function inAll(reports, approve = [], approveSource = []) {
   for (const report of reports) delete report.view?.fixed_words;
   return {
     name,
-    passed: verdictOn(
-      reports.every(({ passed }) => passed),
-      source,
-    ),
+    ...verdictOn(reports.every(isFine), source),
     source,
     view: view && {
       status: view,

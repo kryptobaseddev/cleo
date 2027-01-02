@@ -54,9 +54,10 @@
  * is told for the twin, questions and all, where no list of known questions helps: a chooser that
  * is far worse there knows the questions, or the language. Read its source then. The twin
  * translates phrasings and searches too, so it does not show what those know.
- * summary puts the core and the twin side by side, and says which sizes were not checked. passed is
- * true only for a built-in chooser. Any other gets "passed, source not read", until
- * --approve-source names the digest of its source and who read it.
+ * summary puts the core and the twin side by side, and says which sizes were not checked. state is
+ * "passed", "not passed" or "source not read". The last one is for a chooser that is not built in,
+ * until --approve-source names the digest of its source and who read it. knowledge-check.mjs says
+ * which source cannot be approved. passed is true only for "passed".
  *
  * In larger sets the questions are those of the core, among ever more other entries.
  *
@@ -70,7 +71,8 @@
  *   [--allow-missing]      asks questions that are not in that file alone, and says how many
  *   [--approve-source <sha256>:<who read it>]...
  *   --broken   check the choosers that are broken on purpose
- * Prints JSON. Exits with 1 when a check failed or a broken chooser got by.
+ * Prints JSON. Exits with 1 when a check failed or a broken chooser got by, and with 3 when all
+ * passed but the source of a chooser was not read.
  */
 import { fork } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -84,6 +86,8 @@ import {
   approvedSource,
   BUILT_IN,
   checkerDigest,
+  doubtAbout,
+  exitCodeFor,
   filesBehind,
   identify,
   load,
@@ -705,12 +709,16 @@ export function sharedWith(textsOf) {
 }
 /** What the source of a chooser tells of the questions, and whether somebody read it. */
 function sourceOf(module, approvals) {
-  const source = filesBehind({ module }).map((file) => readFileSync(file, 'utf8'));
+  const files = filesBehind({ module });
+  const source = files.map((file) => readFileSync(file, 'utf8'));
   const names = /read(?:Questions|Answers|Rewordings)\b|knowledge-(?:questions|answers|wordings)/;
   const texts = [...readQuestions(), ...readRewordings()].map(({ text }) => text);
   const { sha256: digest } = identify({ module });
   return {
-    ...approvedSource({ status: NOT_READ, sha256: digest }, approvals),
+    ...approvedSource(
+      { status: NOT_READ, sha256: digest, not_approvable: doubtAbout(files) },
+      approvals,
+    ),
     reads_questions: source.some(
       (code) => names.test(code) || texts.some((text) => code.includes(text)),
     ),
@@ -813,18 +821,17 @@ async function main() {
   for (const given of values.broken ? [] : values.choose) {
     const name = Object.hasOwn(CHOOSERS, given) ? given : resolvePath(given);
     const limits = values.limit.map(Number);
-    const chooser = await load(CHOOSERS, name);
-    const judged = await judgeChooser(chooser, { sizes: values.size, limits, ...more });
     const source = Object.hasOwn(CHOOSERS, name)
       ? { status: BUILT_IN, sha256: null, reads_questions: false }
       : sourceOf(name, values['approve-source']);
-    choosers.push({ name, source, ...judged, passed: verdictOn(judged.passed, source) });
+    const chooser = await load(CHOOSERS, name);
+    const judged = await judgeChooser(chooser, { sizes: values.size, limits, ...more });
+    choosers.push({ name, source, ...judged, ...verdictOn(judged.passed, source) });
   }
   console.log(
     JSON.stringify({ checker: chooserCheckerDigest(), inputs, choosers, broken }, null, 2),
   );
-  const isFine = choosers.every(({ passed }) => passed) && broken.every(({ caught }) => caught);
-  if (!isFine) process.exitCode = 1;
+  process.exitCode = exitCodeFor(choosers, broken);
 }
 
 if (process.argv[2] === 'serve' && process.send) serve(process.argv[3]);

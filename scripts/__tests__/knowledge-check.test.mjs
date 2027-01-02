@@ -1,17 +1,21 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BROKEN, BROKEN_PROGRAMS, smallSet } from '../bench/knowledge-broken.mjs';
 import {
+  approvedSource,
   BASELINES,
   checkAllBroken,
   checkCandidate,
   compareFiles,
+  doubtAbout,
   FOLDER,
+  filesBehind,
   firstDifference,
+  identify,
   inAll,
   score,
   summarise,
@@ -258,26 +262,102 @@ describe('T16857 AC4: the checker', () => {
     expect(view.fixed_words.for_an_empty_set).toBe('Believe nothing below.\n');
   });
 
+  /** The way from a module in the folder of this test to a file, by a relative path. */
+  const wayTo = (path) => JSON.stringify(relative(realpathSync(folder), path));
+  const ownLines = () =>
+    `import { BASELINES } from ${wayTo(CHECKER)};\nexport const { pack, unpack } = BASELINES.jsonl;\n`;
+  const none = { set, limits: { only: [] } };
+
   it('passes a module only when its source was read', async () => {
-    const path = moduleOf(
-      'own-lines',
-      'import { BASELINES } from ' +
-        JSON.stringify(CHECKER_URL.href) +
-        ';\nexport const { pack, unpack } = BASELINES.jsonl;\n',
-    );
-    const limits = { only: [] };
-    const report = await checkCandidate({ module: path }, { set, limits });
+    const report = await checkCandidate({ module: moduleOf('own-lines', ownLines()) }, none);
     const { source } = report;
-    expect([report.passed, source.status]).toEqual(['passed, source not read', 'not read']);
-    expect(inAll([report]).passed).toBe('passed, source not read');
-    expect(inAll([report], [], ['0:a reader']).passed).toBe('passed, source not read');
-    const read = inAll([report], [], [source.sha256 + ':a reader']);
-    expect([read.passed, read.source.status]).toEqual([true, 'read by a reader']);
-    const ours = await checkCandidate({ module: 'jsonl' }, { set, limits });
-    expect([ours.passed, ours.source.status]).toEqual([true, 'built in']);
-    expect(inAll([{ ...report, passed: false }], [], [source.sha256 + ':a reader']).passed).toBe(
+    const states = ({ passed, state }) => [passed, state];
+    expect(states(report)).toEqual([false, 'source not read']);
+    expect(source).toMatchObject({ status: 'not read', not_approvable: null });
+    expect(states(inAll([report]))).toEqual([false, 'source not read']);
+    expect(states(inAll([report], [], ['0:a reader']))).toEqual([false, 'source not read']);
+    const approval = [source.sha256 + ':a reader'];
+    const read = inAll([report], [], approval);
+    expect([...states(read), read.source.status]).toEqual([true, 'passed', 'read by a reader']);
+    expect(states(inAll([{ ...report, state: 'not passed' }], [], approval))).toEqual([
       false,
+      'not passed',
+    ]);
+    const ours = await checkCandidate({ module: 'jsonl' }, none);
+    expect([...states(ours), ours.source.status]).toEqual([true, 'passed', 'built in']);
+  });
+
+  it('ends with 3 when only a source was not read, and with 1 when a check failed', () => {
+    const exit = (path, ...more) =>
+      spawnSync(process.execPath, [CHECKER, '--candidate', path, '--size', 'core', ...more], {
+        encoding: 'utf8',
+        maxBuffer: 2 ** 26,
+      });
+    const path = moduleOf('exits', ownLines());
+    const { status, stdout } = exit(path);
+    expect(status).toBe(3);
+    const [{ source }] = JSON.parse(stdout).candidates;
+    expect(exit(path, '--approve-source', source.sha256 + ':a reader').status).toBe(0);
+    const bad = moduleOf(
+      'bad',
+      ownLines().replace('unpack }', 'unpack: other }') + 'export const unpack = () => [];\n',
     );
+    expect(exit(bad).status).toBe(1);
+  }, 120_000);
+
+  it('counts the code of a folder whose name begins like its own', () => {
+    const near = fileURLToPath(new URL('../bench-side-of-a-test/', import.meta.url));
+    mkdirSync(near);
+    try {
+      const code = join(near, 'code.mjs');
+      writeFileSync(code, 'export const one = 1;\n');
+      const path = moduleOf('neighbour', `export { one } from ${wayTo(code)};\n`);
+      const before = identify({ module: path }).sha256;
+      writeFileSync(code, 'export const one = 2;\n');
+      expect(identify({ module: path }).sha256).not.toBe(before);
+    } finally {
+      rmSync(near, { recursive: true });
+    }
+  });
+
+  it.each([
+    ['import x from "/tmp/x.mjs";', 'absolute import'],
+    ['import x from "file:///tmp/x.mjs";', 'absolute import'],
+    ['const x = await import(name);', 'computed import'],
+    ['import {\n  readFileSync,\n} from "node:fs";', 'reads files'],
+    ['import { spawn } from "child_process";', 'starts programs'],
+    ['const x = process.getBuiltinModule("fs");', 'reads files'],
+  ])('takes no approval of %s', async (line, why) => {
+    const behind = moduleOf('behind', '// import(name) in a comment is none\n' + line + '\n');
+    const path = moduleOf('doubtful', "import './behind.mjs';\n");
+    const doubt = doubtAbout(filesBehind({ module: path }));
+    expect(doubt).toContain(why);
+    expect(doubt).toContain(`${realpathSync(behind)}:${1 + line.split('\n').length}`);
+    const source = { sha256: 'a', status: 'not read', not_approvable: doubt };
+    expect(() => approvedSource(source, ['a:a reader'])).toThrow(/behind\.mjs:/);
+    expect(approvedSource(source, ['b:a reader'])).toEqual(source);
+  });
+
+  it('takes a view that imports by a relative path and from a package', async () => {
+    const root = join(folder, 'node_modules', 'a-package');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(
+      join(root, 'package.json'),
+      '{"name":"a-package","type":"module","exports":"./main.js"}',
+    );
+    writeFileSync(join(root, 'main.js'), 'export const same = (text) => text;\n');
+    const views = fileURLToPath(new URL('../bench/knowledge-views.mjs', import.meta.url));
+    moduleOf('beside', `export { VIEWS } from ${wayTo(views)};\n`);
+    const code = [
+      "import { same } from 'a-package';",
+      "import { VIEWS } from './beside.mjs';",
+      'export const view = (files, query) => same(VIEWS.lines.view(files, query));',
+      'export const back = (text) => VIEWS.lines.back(same(text));',
+    ];
+    const view = moduleOf('packaged', code.join('\n'));
+    const report = await checkCandidate({ module: 'jsonl', view }, { set, limits: few });
+    expect([report.view.status, report.source.not_approvable]).toEqual(['lossless', null]);
+    expect(inAll([report], [], [report.source.sha256 + ':a reader']).passed).toBe(true);
   });
 
   it('finds brief partial, and exact with the store', async () => {

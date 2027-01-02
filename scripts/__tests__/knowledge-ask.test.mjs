@@ -6,11 +6,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -574,7 +575,7 @@ describe('T16857: one question at a time', () => {
   it('takes a chooser from a file only with a report, and names its source in every row', () => {
     const path = join(folder, 'chooser.mjs');
     const report = join(folder, 'chooser.json');
-    const from = JSON.stringify(new URL('../bench/knowledge-choose.mjs', import.meta.url).href);
+    const from = JSON.stringify(relative(realpathSync(folder), CHOOSE));
     const code = `import { CHOOSERS } from ${from};\nexport const { prepare, choose } = CHOOSERS.bm25;\n`;
     writeFileSync(path, code);
     const args = ['--view', 'prose', '--choose', path];
@@ -586,8 +587,8 @@ describe('T16857: one question at a time', () => {
       writeFileSync(report, stdout);
       return JSON.parse(stdout).choosers[0];
     };
-    const { source, passed } = check();
-    expect([source.status, passed]).toEqual(['not read', 'passed, source not read']);
+    const { source, passed, state } = check();
+    expect([source.status, passed, state]).toEqual(['not read', false, 'source not read']);
     expect(check('--approve-source', source.sha256 + ':a reader').passed).toBe(true);
     const { lines } = real('right', 'with-report', ...args, '--report', report);
     for (const row of lines.at(-1).summary) {

@@ -14,7 +14,7 @@ read after them, a save that is killed, rights, withdrawal, damage and stale cop
 lossless when its own way back gives every entry it has to show, from the text alone, and what it
 says besides is printed for a person to approve. Sizes count names and are those of text that
 nobody can know. What a format does not offer counts neither as passed nor as failed, and a view may
-say that it is partial. A candidate from a file passes only as "source not read", until somebody
+say that it is partial. A candidate from a file is "source not read" instead of passed, until somebody
 approves the digest of its code. Made text gives no compression ratio. `knowledge-broken.mjs` holds the candidates that must be caught.
 `scripts/bench/knowledge-ask.mjs` asks a model about such a text without a word on how it is written,
 and counts right, unknown, wrong and leaked answers, scored by the rules in `knowledge-score.mjs`,

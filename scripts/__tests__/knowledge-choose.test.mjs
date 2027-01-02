@@ -174,7 +174,7 @@ describe('T16857: choosers', () => {
         encoding: 'utf8',
         maxBuffer: 2 ** 26,
       });
-      expect(run.status).toBe(0);
+      expect(run.status).toBe(3);
       const [{ source, on_twin }] = JSON.parse(run.stdout).choosers;
       expect([source.reads_questions, on_twin.looks_known]).toEqual([true, false]);
     } finally {
