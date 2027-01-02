@@ -30,6 +30,7 @@ import { getLogger } from '../logger.js';
 import {
   applyBackupByteCap,
   formatBackupTimestamp,
+  readBackupContent,
   rotateBackupDir,
   writeBackupSidecar,
 } from './backup-sidecar.js';
@@ -184,6 +185,7 @@ export function writeMigrationSnapshot(
     timestamp: new Date().toISOString(),
     note,
     files: ['cleo.db'],
+    holds: readBackupContent(plan.snapshotPath),
     ...(options.pinnedReason !== undefined
       ? { pinned: true, pinnedReason: options.pinnedReason }
       : {}),
