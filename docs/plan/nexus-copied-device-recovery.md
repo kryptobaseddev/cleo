@@ -24,3 +24,30 @@ A second physical computer can inherit the same device UUID and key material fro
 - After independent device recovery, separately test owner-scoped mail reachability and safe new project attachment on a disposable fixture. Do not infer a recovered mailbox, wake, or cloud sync from a new device ID.
 
 This proposal does not implement recovery or establish that it is safe to repair any live syncing project.
+## Implementation sequencing and cross-process safety gate
+
+An in-place credential-only change is not sufficient: the canonical device store is read by unattended and foreground consumers. A recovery command cannot guarantee the "no sync" contract just by omitting cloud calls itself. Implement the following together before making the command available:
+
+| Source location | Required behavior |
+|---|---|
+| `packages/core/src/cloud/nexus-device.ts`: `makeEntrySchema`, `mapSecrets`, `NexusDeviceStore.update`, `applyEnrolIntent` | Versioned recovery record with old origin/user/device/credential CAS, fresh identity and intent owner, phase, and sealed fresh private keys/token. Persist it atomically under the same device lock; do not add it as an unvalidated loose field because secret leaves would not be mapped. Store the stale sealed old evidence separately with owner-only permissions and explicit retention; not in `retired`. Do not expose the fresh credential from ordinary reads. Unknown format must refuse rather than downgrade. |
+| `packages/core/src/cloud/nexus-enrol.ts`: `loginToNexusDevice`, `prepareInTx`, `prepare`, `store`, `upgradeNexusSession`, `ensureNexusDeviceCredential` | Explicit, owner-authorized copied-device flow only. Select an exact local old ID and account; verify old E2 reply is 401 `credential-revoked` / `revokedReason=reenrolled`, not a generic 401 or timeout. Confirm a fresh session's E2 owner matches the local entry; enforce pending-slot refusal and CAS old credential before writing intent. No ordinary login, upgrade or credential acquisition allowed while recovery pending. Do not use the existing replace/retire path or normal login account setup. Recheck exact intent before E1 and before saving; check issued and E2-confirmed device ID, credential ID and owner. |
+| `packages/core/src/cloud/nexus-logout.ts`: `retryNexusDeviceEnds` and explicit logout | Pending recovery must not trigger E9/E10 on the copied ID or mutate it as a side effect of retry. Require explicit post-recovery cleanup of a fresh identity only; never enqueue old ID. |
+| Device rotation and all consumers of `currentBearer` or `current` | Audit direct reads as well as the common ensure function; a fresh pending credential remains quarantined. Refuse rotation, signing, migration and new login while recovery intent is active. |
+| `packages/core/src/cloud/nexus-vault.ts`: global target's `canonicalGlobalReplicaBinder().ensure()`, project target's `nexusDeviceId === conn.deviceId`; `packages/core/src/sentient/daemon-entry.ts`: minute `autoCloudSync` tick | Persist a per-origin/account recovery hold before enrolling. The hold must stop foreground and background sync, including the global stream, before any local replica binding/lease/write. Fresh account-only identity verification does not release the hold. Release each sync/relay attachment only through a separate verified operator action. Test already-running workers and restart; do not assume passing an empty project context prevents background work. |
+
+### Recovery state machine
+
+`none → intent persisted → fresh E1 issued/unknown → fresh E2 verified → independent account identity, sync and mail holds retained → explicit scoped attachment`.
+
+The canonical stale credential must remain untouched until fresh credential and matching E2 are durable, and the hold must be durable even across process death or downgrade. Correctness depends on server E1 re-enrollment semantics: after a lost E1 acknowledgment, reauthenticate with the same owner and retry exactly the newly created UUID + keys; do not automatically choose another identity after a conflict. The same-ID retry must never touch the old copied ID. An ambiguous response stays on hold. Concurrent regular login, rotation, logout, or automatic sync is refused before a network call. If any precondition changes, refuse without state mutation; a fresh server-side ID already issued is reported for owner review.
+
+### Additional executable gates before enabling recovery
+
+- Interleave recovery with ordinary E1, logout/revoke, credential acquisition, session upgrade, daemon tick, and global vault binding. Assert no E1 on old ID, no E9/E10, no project/replica APIs, no local binding changes while held.
+- Inject a crash after fresh intent write, E1 dispatch, fresh token write, and E2 confirmation. Restart and prove exact same new identity survives; a foreign account cannot advance it. Recovery state is sealed and neither old nor new credential is surfaced via diagnostics.
+- Prove that a still-active A credential, an untyped refusal, or an unreachable network cannot start B recovery; existing pending/retired/race slots fail closed.
+- Check older installed builds cannot silently ignore a recovery hold and consume the new credential; until this is covered keep fresh credentials quarantined rather than publishing them to the canonical store.
+- For metadata-only diagnosis, `NexusDeviceStore.listIdentityMetadata()` can compare stored IDs without reading machine-key material. Its slot flags indicate file contents, not active server authorization. A CLI renderer can expose that exact projection, not sealed/raw entries.
+
+The metadata-only store method is a diagnostic foundation, not an implemented recovery command. In-place recovery remains blocked pending the cross-process gate and compatibility coverage above.
