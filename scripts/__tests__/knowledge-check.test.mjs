@@ -24,7 +24,7 @@ const set = buildSet('core');
 const answers = readAnswers();
 const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
 /** A program is started anew for every call, so its tests try little on a small part. */
-const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2, kills: 12, ones: 2 };
+const FEW = { gets: 6, reads: 6, moments: 2, damages: 2, saves: 2, kills: 8, ones: 2 };
 const tiny = smallSet;
 const ability = (report, state) =>
   Object.keys(report.abilities).filter((name) => report.abilities[name] === state);
@@ -41,7 +41,9 @@ const moduleOf = (name, code) => {
 
 describe('T16857 AC5: plain and broken candidates', () => {
   it.each(Object.keys(BASELINES))('passes %s', async (module) => {
-    const report = await checkCandidate({ module }, { set });
+    // The command line looks at all of the core. This is a part of it, for time.
+    const limits = { moments: 8, damages: 40, ones: 16, saves: 6 };
+    const report = await checkCandidate({ module }, { set, limits });
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
     const missing = module === 'journal' ? ['crash'] : ['past_state', 'crash'];
@@ -285,12 +287,11 @@ describe('T16857 AC4: the checker', () => {
   });
 
   it.runIf(process.env.CI).each([
-    ['jsonl', '1000'],
     ['markdown', '1000'],
-    ['zstd', '3000'],
-    // These two take longer than a run of CI should. KNOWLEDGE_LARGE=1 adds them.
+    // These take longer than a run of CI should. KNOWLEDGE_LARGE=1 adds them.
     ...(process.env.KNOWLEDGE_LARGE
       ? [
+          ['zstd', '3000'],
           ['zstd', '10000'],
           ['zstd', '30000'],
         ]

@@ -17,6 +17,7 @@ import {
   keyOf,
   LATEST,
   readAnswers,
+  readable,
   readQuestions,
   resolve,
 } from '../bench/knowledge-set.mjs';
@@ -26,8 +27,9 @@ const FROZEN = {
   // A text full of lines that look like entries and sources was added, and Q197 about it. The
   // lengths of made texts are drawn from the core, so the made sets changed with it.
   core: 'abcf0c86d18751c3c4b4728a1c5d489edf573ae4cc4e0056938f9fd43f7b014a',
-  // Four questions are retired and asked anew; 45 more, spellings, rivals and forms were added.
-  questions: 'cdccd2ced8c40fb57bf9ea3c423ea490cc6f99426e6f93eab322820e3d829f57',
+  // Five questions are retired, four of them asked anew. 45 more were added, and spellings,
+  // rivals and forms.
+  questions: '9553b32b0ff55bf8e3330d6f6dd3c7e08583235cc089c034cea5029f14ae087e',
 };
 
 const MADE = {
@@ -373,6 +375,29 @@ describe('T16857 AC2: what the core holds', () => {
     for (const bytes of raw) expect(Buffer.from(bytes.toString('utf8')).equals(bytes)).toBe(false);
   });
 
+  it('names no hidden entry where a reader can see it', () => {
+    const at = LATEST;
+    const names = new Set(records.map(entryOf));
+    for (const reader of ['A', 'B']) {
+      for (const history of [true, false]) {
+        const { inForce, proposals } = resolve(records, { reader, history, at });
+        const shown = [...inForce, ...proposals];
+        const may = readable(records, reader);
+        const hidden = records.filter((record) => !may(record));
+        const words = JSON.stringify(shown);
+        for (const { id, title } of hidden) {
+          const isShared = shown.some((record) => record.id === id);
+          if (!isShared) expect([id, words.includes(id)]).toEqual([id, false]);
+          if (title) expect([title, words.includes(title)]).toEqual([title, false]);
+        }
+        const probe = shown.find(({ id }) => id === 'probe-target');
+        expect(Object.keys(probe)).not.toContain('links');
+      }
+    }
+    const sources = records.flatMap(({ evidence = [] }) => evidence.map(({ source }) => source));
+    expect(sources.filter((source) => names.has(source))).toEqual([]);
+  });
+
   it('has pairs that look the same to a reader without the past', () => {
     for (const { left, right } of buildPairs()) {
       const seen = ({ records: all }) =>
@@ -426,7 +451,7 @@ function disagreements(records, asked) {
 
 describe('T16857 AC3: questions and their answers', () => {
   it('asks for five kinds of work and every outcome', () => {
-    expect(questions).toHaveLength(193);
+    expect(questions).toHaveLength(192);
     expect(questions.map(({ id }) => id)).toEqual(readQuestions().map(({ id }) => id));
     expect(new Set(questions.map(({ id }) => id)).size).toBe(questions.length);
     expect(Object.keys(count(questions, ({ work }) => work)).sort()).toEqual([
@@ -449,7 +474,7 @@ describe('T16857 AC3: questions and their answers', () => {
     const { retired } = JSON.parse(
       readFileSync(new URL('../bench/knowledge-questions.json', import.meta.url), 'utf8'),
     );
-    expect(Object.keys(retired)).toEqual(['Q108', 'Q129', 'Q166', 'Q171']);
+    expect(Object.keys(retired)).toEqual(['Q069', 'Q108', 'Q129', 'Q166', 'Q171']);
     for (const id of Object.keys(retired))
       expect(questions.some((one) => one.id === id)).toBe(false);
   });

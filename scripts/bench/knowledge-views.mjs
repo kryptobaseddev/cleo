@@ -11,6 +11,10 @@
  * byte, as if they had never been there. resolve() of knowledge-set.mjs knows denied, and
  * shownTo() knows all three.
  *
+ * A link is shown only when its target is in all that this reader may see at this moment, before
+ * ids choose from it, and with history also what is no longer in force. Any other link is absent
+ * without a trace. resolve() does that.
+ *
  * A text that holds lines like those of the view itself stands between two fences, longer than
  * any in it, so that nobody takes its lines for an entry or a source.
  *
@@ -22,17 +26,22 @@ import { canonical, encode, entryOf, readable, recordIn, resolve } from './knowl
 
 export const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
-/** One record as its file, if this reader may have it at this moment. */
+/**
+ * One record as a file, if this reader may have it at this moment. It differs from the stored
+ * file when that has links which this reader may not follow.
+ */
 export function readFiles(files, { id, scope, revision, reader, history = true, at, denied }) {
   const records = recordsIn(files);
   const wanted = (record) => record.id === id && record.scope === scope;
-  const now = resolve(records, { reader, history, at, denied }).inForce.find(wanted);
+  const { inForce, asSeen } = resolve(records, { reader, history, at, denied });
+  const now = inForce.find(wanted);
   if (revision === undefined || !history) {
     return now && (revision ?? now.revision) === now.revision ? encode(now) : null;
   }
   const may = readable(records, reader, denied);
   const old = records.find((record) => wanted(record) && record.revision === revision);
-  return old && may(old) && Date.parse(old.recorded) <= Date.parse(at) ? encode(old) : null;
+  const isThere = old && may(old) && Date.parse(old.recorded) <= Date.parse(at);
+  return isThere ? encode(asSeen(old)) : null;
 }
 
 /** What a view has to show: the records in force and the open proposals. */

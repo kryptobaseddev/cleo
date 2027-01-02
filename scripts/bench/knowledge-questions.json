@@ -1,6 +1,7 @@
 {
   "about": "T16857: what an agent is asked about knowledge-set.json. work: search, read, diff, verify or edit. views: the moments whose state answers it. The answers are in knowledge-answers.json; an agent under test must not see that file. A question that is changed gets a new id, and the old id is not used again.",
   "retired": {
+    "Q069": "It asked for a link to a missing entry, and no reader is shown such a link any more.",
     "Q108": "Another entry that the reader may see holds a price list with a size M. Asked anew as Q148.",
     "Q129": "It could be read as the first and the last day of the permit. Asked anew as Q149.",
     "Q166": "It did not say which day counts as the first. Asked anew as Q195.",
@@ -75,7 +76,6 @@
     {"id":"Q066","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The procedure for a new label applies to a printer pool. Who owns the pool?"},
     {"id":"Q067","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The decision to check addresses early cites an observation. How many of the wasted labels lacked a house number?"},
     {"id":"Q068","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The decision about photos at the door cites complaints. How many were about photos?"},
-    {"id":"Q069","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which entry does the procedure for a ferry that stays in port cite, although the set holds no such entry?"},
     {"id":"Q070","work":"diff","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-03-18T11:00:00Z","2031-04-09T13:25:00Z"],"text":"Revision 7 to revision 8 of the customs manifest route: how many runs a night were there before and after?"},
     {"id":"Q071","work":"diff","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-04-09T13:25:00Z","2031-04-10T06:50:00Z"],"text":"Revision 8 to revision 9 of the customs manifest route: from which second start time to which?"},
     {"id":"Q072","work":"diff","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-05-22T16:10:00Z","2031-07-02T10:45:00Z"],"text":"Revision 10 to revision 11 of the customs manifest route: from how many parcels per file to how many?"},

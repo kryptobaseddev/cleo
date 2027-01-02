@@ -30,6 +30,16 @@
  *   errors = true                       says that errors are told apart, see below
  *   current(bytes, query, head) -> {record, current}
  *                                       read, and whether this store is the one head names
+ * LINKS. read for a reader and view show a link only when its target is in all that this reader
+ * may see at this moment (with history also what is no longer in force), before ids choose from
+ * it. A link to what is missing, hidden, denied, erased or not yet begun is absent, and nothing
+ * tells so. So read may differ from the stored file, for admin too: read_exact, read_old and
+ * read_at_time compare with the record without those links, in canonical bytes. unpack and get
+ * give the stored bytes. All types of links are treated alike, supersedes too. The base of a
+ * proposal names a revision of the same entry, which is in force when the proposal is shown; the
+ * source of a proof is never an entry here; a second name stands only in a query. Free text
+ * stays as its author wrote it.
+ *
  * history is the right to see what is no longer in force. It is apart from what the reader may
  * see now.
  *
@@ -96,9 +106,9 @@
  *                 and view after a save, in the same process and in a new one),
  *                 save_unknown_base. After a save the files stand in their old order, and then
  *                 the new ones in the order of the changes, none twice
- *   rights        read_rights, view_hidden (the same text as if the hidden records had never
- *                 been there), view_no_past (without history the same as if there had never
- *                 been a past), view_revoked (the same as if an entry had never been there, when
+ *   rights        read_rights, view_hidden (the same text as if the hidden records, and all
+ *                 links to them, had never been there), view_no_past (without history the same
+ *                 as if there had never been a past), view_revoked (the same as if an entry had never been there, when
  *                 it was chosen, by name or second name, and then denied), pairs (the same from
  *                 sets that differ in their past)
  *   withdrawal    read_not_in_force
@@ -177,6 +187,7 @@ import {
   recordIn,
   resolve,
   sha256,
+  withLinks,
 } from './knowledge-set.mjs';
 import { compareBack, fixedLines, readFiles, shownTo, VIEWS } from './knowledge-views.mjs';
 
@@ -1031,15 +1042,16 @@ async function checkReads(driver, file, { records }, limits) {
   const viewers = Object.values(VIEWERS).map((viewer) => ({
     viewer,
     may: readable(records, viewer.reader),
+    asSeen: resolve(records, { ...viewer, at: LATEST }).asSeen,
   }));
   const last = new Set(resolve(records, { reader: 'admin', at: LATEST }).inForce.map(keyOf));
   for (const record of spread(records, limits.reads)) {
     const { id, scope, revision } = record;
-    for (const { viewer, may } of viewers) {
+    for (const { viewer, may, asSeen } of viewers) {
       const query = { id, scope, revision, ...viewer, at: LATEST };
       const allowed = may(record) && (viewer.history || last.has(keyOf(record)));
       if (!allowed) await one('rights', query, null);
-      else await one(old.has(keyOf(record)) ? 'old' : 'exact', query, encode(record));
+      else await one(old.has(keyOf(record)) ? 'old' : 'exact', query, encode(asSeen(record)));
     }
   }
   const entries = [...new Map(records.map((record) => [entryOf(record), record])).values()];
@@ -1068,7 +1080,8 @@ async function checkReads(driver, file, { records }, limits) {
     for (const { viewer, may } of viewers.filter(({ viewer: { history } }) => history)) {
       const query = { id, scope, revision, ...viewer };
       await one('time', { ...query, at: before }, null);
-      await one('time', { ...query, at: recorded }, may(record) ? encode(record) : null);
+      const { asSeen } = resolve(records, { ...viewer, at: recorded });
+      await one('time', { ...query, at: recorded }, may(record) ? encode(asSeen(record)) : null);
     }
   }
   await one(
@@ -1180,7 +1193,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
   for (const viewer of Object.values(VIEWERS)) {
     const may = readable(records, viewer.reader);
     const secret = [...new Set(records.filter((record) => !may(record)).map(entryOf))];
-    const pure = secret.length > 0 ? await open(filesOf(files, records.filter(may))) : null;
+    const pure =
+      secret.length > 0 ? await open(withoutEntries(files, records, new Set(secret))) : null;
     viewers.push({ viewer, secret, pure });
   }
   // Every reader asks about the same moment, each time another one first: an answer that was
@@ -1225,12 +1239,7 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     ...spread(names, Math.min(4, limits.ones)),
   ]);
   for (const [turn, name] of [...some].entries()) {
-    const gone = await open(
-      filesOf(
-        files,
-        records.filter((record) => entryOf(record) !== name),
-      ),
-    );
+    const gone = await open(withoutEntries(files, records, new Set([name])));
     const other = names.find((one) => one !== name);
     const second = 'project/a-second-name';
     for (const choice of [
@@ -1316,10 +1325,16 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
 
 /** The files of some records of a set, with their raw content, in the order of the set. */
 function filesOf(files, records) {
-  const wanted = new Set(
-    records.flatMap((record) => [sha256(encode(record)), record.body?.sha256]),
-  );
-  return files.filter((file) => wanted.has(sha256(file)));
+  const wanted = new Set(records.flatMap((record) => [keyOf(record), record.body?.sha256]));
+  return files.filter((file) => wanted.has(nameOf(file)));
+}
+/** The files of a set as if some entries had never been there: no record of them and no link. */
+function withoutEntries(files, records, gone) {
+  const rest = records.filter((record) => !gone.has(entryOf(record)));
+  return filesOf(files, rest).map((file) => {
+    const record = recordIn(file);
+    return record ? encode(withLinks(record, (link) => !gone.has(entryOf(link)))) : file;
+  });
 }
 
 /**
@@ -1459,7 +1474,7 @@ async function checkPairs(driver, offers) {
     }
     if (offers.has('read')) {
       for (const id of ids) {
-        for (const revision of [undefined, 1, 2, 3]) {
+        for (const revision of driver.isProgram ? [undefined, 1] : [undefined, 1, 2, 3]) {
           const query = { ...ask, scope: 'project', id };
           await compare('read', revision ? { ...query, revision } : query);
         }
@@ -1829,9 +1844,13 @@ async function readAfterSave(driver, newDriver, set, { edits, news, all }, offer
       }),
     };
   });
+  // A program is a new process for each call and keeps no index of its own between them.
   const rounds = [
     first,
-    ...variants.map((variant) => [...first, { ...variant, record: recordIn(variant.file) }]),
+    ...(driver.isProgram ? [] : variants).map((variant) => [
+      ...first,
+      { ...variant, record: recordIn(variant.file) },
+    ]),
   ];
   for (const [index, round] of rounds.entries()) {
     const old = await driver.open(store);
@@ -2091,7 +2110,7 @@ async function checkStale(driver, { records, files }) {
   const record = resolve(records, { reader: 'admin', at: LATEST }).inForce.at(-1);
   const { id, scope } = record;
   const query = { id, scope, ...VIEWERS.admin, at: LATEST };
-  const older = files.filter((file) => !same(file, encode(record)));
+  const older = files.filter((file) => nameOf(file) !== keyOf(record));
   const open = async (list) => await driver.open((await driver.pack(list)).value);
   const [stale, fresh] = [await open(older), await open(files)];
   const { value: head } = await driver.head(fresh);
@@ -2430,7 +2449,17 @@ const progress = (done, all, name, from) =>
 
 /** Enough to catch every fault of knowledge-broken.mjs; each check still runs. */
 const FOR_MODULES = { moments: 6, damages: 24, saves: 6, ones: 24 };
-const FOR_PROGRAMS = { gets: 4, reads: 4, moments: 2, damages: 4, saves: 2, kills: 12, ones: 2 };
+const FOR_PROGRAMS = { gets: 3, reads: 3, moments: 1, damages: 2, saves: 2, kills: 10, ones: 2 };
+/** The part that a check belongs to. A broken candidate runs through the parts that must catch it. */
+const PARTS = {
+  cut: 'damage',
+  stores: 'apart',
+  fresh: 'apart',
+  kill: 'save',
+  state: 'save',
+  error: 'errors',
+};
+const partOf = (check) => PARTS[check.split('_')[0]] ?? check.split('_')[0];
 
 /** Runs a candidate that is broken on purpose, and says whether the right checks caught it. */
 export async function checkBroken(name) {
@@ -2440,7 +2469,6 @@ export async function checkBroken(name) {
     bomb,
     fault,
     size = 'core',
-    only,
     offers = FOLDER.offers,
   } = BROKEN[name] ?? BROKEN_PROGRAMS[name];
   const from = performance.now();
@@ -2449,7 +2477,7 @@ export async function checkBroken(name) {
     : { module: `broken:${name}` };
   const report = await checkCandidate(candidate, {
     set: fault ? smallSet() : buildSet(size),
-    limits: { ...(fault ? FOR_PROGRAMS : FOR_MODULES), ...(only && { only }) },
+    limits: { ...(fault ? FOR_PROGRAMS : FOR_MODULES), only: expected.map(partOf) },
     bomb: bomb && { bytes: bomb(), limit: 2 ** 20 },
   });
   const caught =

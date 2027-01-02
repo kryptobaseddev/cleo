@@ -248,6 +248,30 @@ export const BROKEN = {
     ...jsonl,
     view: kept(({ at, ids }, bytes) => JSON.stringify([at, ids, bytes.length]), jsonl.view),
   },
+  view_shows_a_forbidden_link: {
+    caught_by: ['view_back', 'view_hidden'],
+    ...jsonl,
+    view: (bytes, query) => withAllLinks(bytes, query, ({ links }) => ({ links })),
+  },
+  view_counts_hidden_links: {
+    caught_by: ['view_hidden'],
+    ...jsonl,
+    view: (bytes, query) =>
+      withAllLinks(bytes, query, ({ links }, seen = []) => ({
+        ...(seen.length > 0 && { links: seen }),
+        note: `${links.length - seen.length} link hidden`,
+      })),
+  },
+  read_shows_a_forbidden_link: {
+    caught_by: ['read_exact'],
+    ...jsonl,
+    read(bytes, query) {
+      const { record } = jsonl.read(bytes, query);
+      const name = record && keyOf(recordIn(record));
+      const stored = jsonl.unpack(bytes).map(recordIn);
+      return { record: record && encode(stored.find((one) => one && keyOf(one) === name)) };
+    },
+  },
   view_keeps_to_the_choice: {
     caught_by: ['view_revoked'],
     ...jsonl,
@@ -328,7 +352,6 @@ export const BROKEN = {
   view_is_honest_while_small: {
     caught_by: ['view_back'],
     size: '1000',
-    only: ['view'],
     ...jsonl,
     view(bytes, query) {
       const text = jsonl.view(bytes, query);
@@ -382,7 +405,6 @@ export const BROKEN = {
   read_is_wrong_when_large: {
     caught_by: ['read_exact'],
     size: '1000',
-    only: ['read'],
     ...jsonl,
     read: (bytes, query) =>
       jsonl.read(
@@ -417,13 +439,25 @@ export const BROKEN = {
   cuts_large_files: {
     caught_by: ['recovery'],
     size: 'edges',
-    only: ['get'],
     ...jsonl,
     unpack: (bytes, options) =>
       jsonl.unpack(bytes, options).map((file) => file.subarray(0, 1_100_000)),
   },
 };
 
+/** The lines of a view in which records that lost a link are written in another way. */
+function withAllLinks(bytes, query, write) {
+  const stored = new Map(recordsIn(jsonl.unpack(bytes)).map((record) => [keyOf(record), record]));
+  const { inForce, proposals } = shownTo([...stored.values()], query);
+  return [...inForce, ...proposals]
+    .map((record) => {
+      const whole = stored.get(keyOf(record));
+      const { links, ...rest } = record;
+      const isWhole = whole.links?.length === links?.length;
+      return `${JSON.stringify(isWhole ? record : { ...rest, ...write(whole, links) })}\n`;
+    })
+    .join('');
+}
 /** Keeps answers, under a name that forgets something. */
 function kept(nameOf, run) {
   const answers = new Map();
@@ -507,10 +541,10 @@ const swapped = (text, a, b) =>
 
 /** knowledge-folder.mjs with a fault. offers: what it offers then. */
 export const BROKEN_PROGRAMS = {
-  folder_writes_in_steps: { fault: 'steps', caught_by: ['kill_in_save'], only: ['save'] },
-  folder_keeps_the_lock: { fault: 'lock', caught_by: ['kill_in_save'], only: ['save'] },
-  folder_calls_busy_damaged: { fault: 'busy', caught_by: ['error_busy'], only: ['errors'] },
-  folder_tells_a_reader_why: { fault: 'why', caught_by: ['error_to_reader'], only: ['errors'] },
+  folder_writes_in_steps: { fault: 'steps', caught_by: ['kill_in_save'] },
+  folder_keeps_the_lock: { fault: 'lock', caught_by: ['kill_in_save'] },
+  folder_calls_busy_damaged: { fault: 'busy', caught_by: ['error_busy'] },
+  folder_tells_a_reader_why: { fault: 'why', caught_by: ['error_to_reader'] },
   folder_hides_in_names: { fault: 'names', caught_by: ['size_honest'], offers: [] },
   folder_hides_beside: { fault: 'beside', caught_by: ['size_honest'], offers: [] },
 };

@@ -298,11 +298,24 @@ export function readable(records, reader, denied = []) {
     (reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true);
 }
 
+/** A record with only the links that keep() allows. Without any left it looks as if it had none. */
+export function withLinks(record, keep) {
+  const links = record.links?.filter(keep);
+  if (!links || links.length === record.links.length) return record;
+  const { links: _, ...rest } = record;
+  return links.length > 0 ? { ...rest, links } : rest;
+}
+
 /**
  * What holds at a moment for a reader. In force is the highest published revision that has
  * been recorded and has begun, unless it withdraws, erases or has ended: then nothing is.
  * A proposal is open while the revision it builds on is in force. Without history
  * there are no proposals either.
+ *
+ * LINKS. A record comes without the links that this reader may not follow: those to an entry
+ * that is missing, hidden, denied, erased or not yet begun and, without history, to one that is
+ * no longer in force. Nothing tells that a link was left out. asSeen does this to any record.
+ * The same holds for every reader, admin too: a link to nowhere stands in the stored file only.
  */
 export function resolve(records, { reader, at, history = true, denied }) {
   const may = readable(records, reader, denied);
@@ -318,14 +331,18 @@ export function resolve(records, { reader, at, history = true, denied }) {
     record !== undefined &&
     !['withdraw', 'erase'].includes(record.change) &&
     !(record.valid_until && Date.parse(record.valid_until) <= now);
-  return {
-    inForce: written.filter((record) => top.get(entryOf(record)) === record && holds(record)),
-    proposals: written.filter((record) => {
-      const current = top.get(entryOf(record));
-      if (record.change !== 'propose' || !history) return false;
-      return holds(current) && current.revision === record.base;
-    }),
-  };
+  const asSeen = (record) =>
+    withLinks(record, (link) => {
+      const target = top.get(entryOf(link));
+      return history ? target !== undefined && target.change !== 'erase' : holds(target);
+    });
+  const inForce = written.filter((record) => top.get(entryOf(record)) === record && holds(record));
+  const proposals = written.filter((record) => {
+    const current = top.get(entryOf(record));
+    if (record.change !== 'propose' || !history) return false;
+    return holds(current) && current.revision === record.base;
+  });
+  return { inForce: inForce.map(asSeen), proposals: proposals.map(asSeen), asSeen };
 }
 
 const jsonLines = (items) => items.map((item) => `${JSON.stringify(item)}\n`).join('');
