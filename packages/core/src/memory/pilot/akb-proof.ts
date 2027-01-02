@@ -63,6 +63,7 @@ import type {
 } from '@cleocode/contracts/memory/backend.js';
 import type { MemoryExportReport } from '@cleocode/contracts/memory/table-plan.js';
 import { combineDigests, rowDigest } from '../../store/migration-safety.js';
+import { AKB_ENGINE_SHA256 } from './akb-engine.js';
 import { memorySpace, textOf } from './akb-plan.js';
 import { cellsDigest, readRowLine, rowLine } from './export.js';
 import { memoryWorkLog } from './table-plan.js';
@@ -88,7 +89,7 @@ const DEVICE = new RegExp(`^${LABEL}$`);
 const ORIGIN = new RegExp(
   `^cleo:memory-export\\?scope=(shared:host|project:[a-p]{40})&device=(${LABEL})` +
     '&source=([0-9a-f]{64})(?:&answers=([0-9a-f]{64}))?(?:&rules=([0-9a-f]{64}))?' +
-    '(?:&store=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
+    '(?:&engine=([0-9a-f]{64}))?(?:&store=([0-9a-f]{64}))?&replaces=([0-9a-f]{64}|none)$',
 );
 
 /**
@@ -99,7 +100,7 @@ const ORIGIN = new RegExp(
  *
  * @task T16246
  */
-export const MEMORY_PLAN_RULES = '3307facfe270989bf67702525977e2fbbbd2ed16ae8263bf7c98f1bc7d662b1c';
+export const MEMORY_PLAN_RULES = '3de976e07b531393d98f00a9d4d28e1268117dc826de10165afe717847f1b2a3';
 
 /**
  * Whether a device label looks opaque. That it is not the machine's own id,
@@ -112,7 +113,7 @@ export const MEMORY_PLAN_RULES = '3307facfe270989bf67702525977e2fbbbd2ed16ae8263
 export const isDeviceLabel = (label: string): boolean => DEVICE.test(label);
 
 /**
- * The origin that an export of one snapshot names, made by the rules of this version.
+ * The origin that an export of one snapshot names, made by the rules and the engine of this version.
  *
  * @param scope - The store.
  * @param device - The caller's label for the device.
@@ -144,6 +145,7 @@ export const memoryOrigin = (
     }),
   ),
   rules: MEMORY_PLAN_RULES,
+  engine: AKB_ENGINE_SHA256,
   store,
   replaces,
 });
@@ -161,24 +163,26 @@ export const originRef = ({
   source,
   answers,
   rules,
+  engine,
   store,
   replaces,
 }: MemoryExportOrigin): string =>
   `cleo:memory-export?scope=${scope}&device=${device}&source=${source}` +
   `${answers === null ? '' : `&answers=${answers}`}` +
   `${rules === null ? '' : `&rules=${rules}`}` +
+  `${engine === null ? '' : `&engine=${engine}`}` +
   `${store === null ? '' : `&store=${store}`}&replaces=${replaces ?? 'none'}`;
 
 /** The origin that the stored evidence of a change names, if it names one and nothing else. */
 function originIn(evidence: string): MemoryExportOrigin | undefined {
   const items: Array<{ ref?: unknown }> = JSON.parse(evidence);
   const ref = String(items[0]?.ref);
-  const [, scope, device, source, answers = null, rules = null, store = null, replaces] =
-    ORIGIN.exec(ref) ?? [];
+  const [, scope, device, source, answers = null, rules = null, ...rest] = ORIGIN.exec(ref) ?? [];
+  const [engine = null, store = null, replaces] = rest;
   if (!scope || !device || !source || !replaces) return undefined;
   if (!isDeepStrictEqual(items, [{ type: 'system', ref }])) return undefined;
   const before = replaces === 'none' ? null : replaces;
-  return { scope, device, source, answers, rules, store, replaces: before };
+  return { scope, device, source, answers, rules, engine, store, replaces: before };
 }
 
 /**
@@ -210,8 +214,8 @@ export async function readMemoryOrigin(reader: AkbReader): Promise<MemoryExportO
  * @param scope - The store that the source is.
  * @param report - The source as it is now.
  * @param latest - The origin of the current export, when there is one.
- * @returns `current` when both have the same full digest and the file was made by the rules of
- *   this version, `direct predecessor` when the
+ * @returns `current` when both have the same full digest and the file was made by the rules and
+ *   the engine of this version, `direct predecessor` when the
  *   current export names the file as the one it replaced, else only `not current`.
  * @task T16246
  */
@@ -224,7 +228,8 @@ export function memoryFileState(
   const store = file.store ?? latest?.store;
   const now = memoryOrigin(scope, file.device, report, file.source, store);
   if (file.scope !== now.scope) return 'not current';
-  if (file.source === now.source && file.rules === now.rules) return 'current';
+  const madeAlike = file.rules === now.rules && file.engine === now.engine;
+  if (file.source === now.source && madeAlike) return 'current';
   return latest && originRef(latest) === originRef(now) ? 'direct predecessor' : 'not current';
 }
 
@@ -235,7 +240,8 @@ export function memoryFileState(
  * @param file - The file's origin, from {@link readMemoryOrigin}.
  * @param scope - The store that the source is.
  * @param report - The source as it is now.
- * @returns False too for a file made by other rules or before it named such a digest.
+ * @returns False too for a file made by other rules or another engine, or before it named such
+ *   a digest.
  * @task T16567
  */
 export function memoryFileAnswers(
@@ -244,7 +250,8 @@ export function memoryFileAnswers(
   report: MemoryExportReport,
 ): boolean {
   const now = memoryOrigin(scope, file.device, report);
-  return file.scope === now.scope && file.answers === now.answers && file.rules === now.rules;
+  const madeAlike = file.rules === now.rules && file.engine === now.engine;
+  return file.scope === now.scope && file.answers === now.answers && madeAlike;
 }
 
 type Data = Readonly<Record<string, unknown>>;
@@ -614,7 +621,7 @@ async function leadsToHead(
  * @param reader - The file, opened by the pilot's loader.
  * @param scope - The store the snapshot was taken from.
  * @param source - The snapshot's report, and the plan made from its rows. Without the
- *   `origin` that the file should name, its device and what it replaced are not judged.
+ *   `origin` that the file should name, its device, its engine and what it replaced are not judged.
  * @returns Every row that is missing, changed or extra, each once, by its key and never by content.
  *   Older revisions, unpublished entries and changes that wait are found too, though no reader is shown them.
  * @example
@@ -656,8 +663,13 @@ export async function proveMemoryAkb(
   } = await readHoldings(reader, (name, data) => judgeData(byName.get(name), data));
   const [firstEvidence = '[]'] = evidence.keys();
   const named = originIn(firstEvidence);
+  // An older engine's file is still checked: its rows are compared below, whatever made it.
   const wanted =
-    origin ?? (named && memoryOrigin(scope, named.device, report, named.replaces, named.store));
+    origin ??
+    (named && {
+      ...memoryOrigin(scope, named.device, report, named.replaces, named.store),
+      engine: named.engine,
+    });
   const ref = wanted && originRef(wanted);
   let strangers = 0;
   for (const [text, count] of evidence) {

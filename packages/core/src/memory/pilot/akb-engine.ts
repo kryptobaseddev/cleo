@@ -2,10 +2,8 @@
  * The only way to the vendored AKB engine, for the memory pilot that is off by
  * default. Importing this module does not touch the engine file.
  *
- * The file is `dist/engine-file.js` of `@cleocode/akb-core` 0.14.0, unchanged and
- * with its licence notices: npm tarball SHA-256
- * d1cb4e4a03d5cca8407bd0277fa74e6cc5128096a04823e27dec4d8faeeadb40, built from
- * commit 07144707c6516627f2ae08195bbad41c74893dee.
+ * The file is `dist/engine-file.js` of `@cleocode/akb-core`, unchanged and with its
+ * licence notices. `vendor/akb/manifest.json` names its version, npm tarball and commit.
  *
  * The engine opens SQLite itself, outside `openCleoDb`, and the database-open
  * lints cannot see that in minified code. A writable open adds tables, and its
@@ -46,8 +44,14 @@ import type {
   AkbTables,
 } from '@cleocode/contracts/memory/akb-engine.js';
 
-/** Trusted pin, kept in code so that it cannot change together with the file. */
-const SHA256 = '9b42c2688165548ae928cdfe0f6da5039715444a81ee9c8e14c74a259e9bae96';
+/**
+ * The SHA-256 of the engine file. A trusted pin, kept in code so that it cannot change together
+ * with the file. An export names it, and only the engine that made an export answers from it.
+ *
+ * @task T16148
+ * @task T16791
+ */
+export const AKB_ENGINE_SHA256 = '8ba6d78f878e6b4fc77fe14e5c86219f693c162c4bbcd83b41ec5e627fafc236';
 
 /** The same place from `src` and from `dist`. */
 const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));
@@ -105,9 +109,9 @@ function runCheckedBytes(): VendoredEngine {
     );
   }
   const found = hash('sha256', bytes);
-  if (found !== SHA256) {
+  if (found !== AKB_ENGINE_SHA256) {
     throw new Error(
-      `The AKB engine at ${file} was changed and was not run: its SHA-256 is ${found}, expected ${SHA256}. Restore the file from Git.`,
+      `The AKB engine at ${file} was changed and was not run: its SHA-256 is ${found}, expected ${AKB_ENGINE_SHA256}. Restore the file from Git.`,
     );
   }
 

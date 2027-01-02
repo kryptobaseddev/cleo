@@ -5,9 +5,9 @@
  *
  * CLEO answers with the functions behind its commands, AKB with the checked reader of
  * an export. Each row is asked twice: of both sides, and once more as a negative control
- * that must give another answer. For rights and for validity the control is a changed
- * store: one memory in a copy is no longer private, or no longer replaced, and AKB answers
- * from an export of that copy. In the other rows the control swaps an answer of one side
+ * that must give another answer. For rights, validity and the status the control is a changed
+ * store: one memory in a copy is no longer private, no longer replaced, or says its status in
+ * its text, and AKB answers from an export of that copy. In the other rows the control swaps an answer of one side
  * for a wrong one. That shows that the row can tell the two apart, not what another store
  * would give. The exports here are of a project store; both scopes are compared row by row in
  * akb-compare.test.ts.
@@ -163,6 +163,8 @@ describe('what each operation gives in CLEO and in AKB', () => {
     'no longer replaced':
       'UPDATE brain_decisions SET superseded_by = NULL, invalid_at = NULL, ' +
       "confirmation_state = 'proposed' WHERE id = 'D-old'",
+    'says its status in the text':
+      "UPDATE brain_decisions SET rationale = 'Two writers proposed it' WHERE id = 'D-lock'",
   } as const;
 
   const LOCK = 'decision:D-lock';
@@ -174,6 +176,10 @@ describe('what each operation gives in CLEO and in AKB', () => {
   const FIFTH = 'observation:O-fifth';
   const OLD = 'decision:D-old';
   const PEER = 'observation:O-peer';
+  const TWICE = 'observation:O-twice';
+  const CONFIG = 'observation:O-config';
+  const DEPOT = 'observation:O-depot';
+  const CONTEXT = 'observation:O-context';
   const SAID = 'Rotate the ledger under a lock\n\nTwo writers met';
 
   const TABLE: readonly Row[] = [
@@ -263,15 +269,61 @@ describe('what each operation gives in CLEO and in AKB', () => {
     {
       operation: 'find',
       what: 'the beginning of a word',
-      verdict: 'different',
+      verdict: 'equal',
       reason:
-        'The pinned engine compares whole words, so a short beginning finds nothing. A loss of AKB.',
+        'Both find it. AKB does so only from three letters on, and only when nothing else ' +
+        'matches. That is new in 0.16.0: 0.14.0 and 0.15.2 found nothing, a loss of AKB.',
       ask: async ({ cleo, akb }) => ({
         cleo: await cleo.find('arc'),
         akb: await akb.find('arc'),
       }),
+      gives: { cleo: [YEAR], akb: [YEAR] },
+      wrong: 'no longer replaced',
+    },
+    {
+      operation: 'find',
+      what: 'two letters that begin a word',
+      verdict: 'different',
+      reason: 'AKB completes a word from three letters on, and CLEO any. A loss of AKB.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('ar'), akb: await akb.find('ar') }),
       gives: { cleo: [YEAR], akb: [] },
-      wrong: ({ akb }) => ({ akb: { find: () => akb.find('archive') } }),
+      wrong: ({ akb }) => ({ akb: { find: () => akb.find('arc') } }),
+    },
+    {
+      operation: 'find',
+      what: 'the beginning of a word that ends in s',
+      verdict: 'different',
+      reason:
+        'AKB 0.16.0 takes the last s for a plural and cuts it before it looks for beginnings. ' +
+        'Two letters are left here, too few. A loss of AKB, as with ses and obs.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('bes'), akb: await akb.find('bes') }),
+      gives: { cleo: [CONFIG], akb: [] },
+      wrong: ({ akb }) => ({ akb: { find: () => akb.find('beside') } }),
+    },
+    {
+      operation: 'find',
+      what: 'the status of a memory, as a whole word and by its beginning',
+      verdict: 'equal',
+      reason:
+        'Neither searches it. AKB searches the values of an entry, so the status is a name ' +
+        'there. As a value it was found, as a whole word with AKB 0.14.0 already.',
+      ask: async ({ cleo, akb }) => ({
+        cleo: [await cleo.find('proposed'), await cleo.find('pro')],
+        akb: [await akb.find('proposed'), await akb.find('pro')],
+      }),
+      gives: { cleo: [[], []], akb: [[], []] },
+      wrong: 'says its status in the text',
+    },
+    {
+      operation: 'find',
+      what: 'a short beginning that several words share',
+      verdict: 'different',
+      reason:
+        'Both find the same four memories and order them differently. CLEO has the one first ' +
+        'that says such a word twice, AKB the one with the word that no other memory has.',
+      ask: async ({ cleo, akb }) => ({ cleo: await cleo.find('con'), akb: await akb.find('con') }),
+      gives: { cleo: [TWICE, CONTEXT, CONFIG, DEPOT], akb: [CONTEXT, TWICE, CONFIG, DEPOT] },
+      wrong: ({ cleo }) => ({ akb: { find: (words) => cleo.find(words) } }),
     },
     {
       operation: 'find',
@@ -526,6 +578,10 @@ describe('what each operation gives in CLEO and in AKB', () => {
         ['O-fourth', 'The mirror is a day behind', 6, 'global'],
         ['O-fifth', 'The mirror has another clock', 7, 'global'],
         ['O-peer', 'A numbatmarker for one peer', 8, 'synthetic-peer'],
+        ['O-twice', 'The config names the config that comes next', 8, 'global'],
+        ['O-config', 'A config lies beside each depot in the north', 8, 'global'],
+        ['O-depot', 'Every depot of the south has a config of its own', 8, 'global'],
+        ['O-context', 'The context of a parcel is its route', 8, 'global'],
       ];
     for (const [id, narrative, n, peerId] of notes) {
       await accessor.addObservation({

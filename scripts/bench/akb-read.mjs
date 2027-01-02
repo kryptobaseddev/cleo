@@ -14,7 +14,10 @@
  * closed the file once before, so their opening is a warm reopen. What a cold one costs
  * is measured apart: from the start of a fresh process to its first permitted answer.
  *
- * It only runs when called: CI does not. After nine minutes it stops, says where, and
+ * "each call" is the ordinary reader opened, asked once and closed again for every call.
+ * A second table takes one checked opening apart, step by step as `akb-read.ts` does it.
+ *
+ * It only runs when called: CI does not. After twenty minutes it stops, says where, and
  * fails.
  *
  * Usage (after `pnpm run build`): node scripts/bench/akb-read.mjs [memories ...]
@@ -43,8 +46,12 @@ const SIZES = [100, 1_000, 10_000];
 /** Fresh processes for each median. Odd, so that one of them is the median. */
 const SAMPLES = 5;
 const CALLS = 10;
-/** All of it, with some seconds left to clean up. */
-const MOST_MS = 530_000;
+/** Processes for the calls with commits, by size: at 10,000 each call takes a digest of a second. */
+const commitSamples = (size) => (size < 10_000 ? SAMPLES : 3);
+/** Calls in a process that opens the file anew for each: at 10,000 an opening takes ten seconds. */
+const REOPENED = 2;
+/** All of it. */
+const MOST_MS = 1_200_000;
 const ARMS = ['raw', 'ordinary', 'pinned'];
 const WORDS = 'queue cache index retry batch token parser writer reader ledger branch'.split(' ');
 const scope = { scope: 'project', projectId: 'synthetic-one' };
@@ -117,6 +124,8 @@ async function make(storePath, file, device, count) {
   assert.equal(hits.length, CALLS, 'too few memories to read from');
   return {
     rows: tables.reduce((sum, { rows }) => sum + rows, 0),
+    // Every table that is not empty on both sides.
+    tables: tables.filter(({ rows, carried }) => rows !== 0 || carried !== 0),
     keys: hits.map(({ key }) => key),
   };
 }
@@ -161,6 +170,21 @@ async function openReader(storePath, file, device, arm) {
   return openCurrentMemoryExport({ backend: 'akb', storePath, scope, file, device, caller });
 }
 
+/** A commit that touches a task and no memory. */
+const commit = (db) => db.prepare("UPDATE tasks SET title = ? WHERE id = 'T1'").run(randomUUID());
+
+/** A stopwatch: `times` holds the milliseconds of each named step. */
+function stopwatch() {
+  const times = {};
+  const timed = async (name, step) => {
+    const start = performance.now();
+    const result = await step();
+    times[name] = performance.now() - start;
+    return result;
+  };
+  return { times, timed };
+}
+
 const digestOf = (entries) =>
   createHash('sha256')
     .update(JSON.stringify(entries.map(({ title, data, citation }) => [title, data, citation])))
@@ -178,6 +202,63 @@ async function first(storePath, file, device, key, arm) {
   return { time, said: digestOf([entry]) };
 }
 
+/** What a checked opening does, step by step without the gate; then the gate itself. */
+async function parts(storePath, file, device, key) {
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  const { memoryReader, readMemoryOrigin } = await load('memory/pilot/akb-proof');
+  const { exportMemoryTables } = await load('memory/pilot/export');
+  await load('memory/pilot/akb-read');
+  const { times, timed } = stopwatch();
+  const digest = () => exportMemoryTables(storePath, scope.scope);
+
+  const raw = await timed('loader and file checks', () => loadAkbEngine('akb').openStore(file));
+  const broken = await timed('verifyIntegrity', () => raw.verifyIntegrity());
+  assert.equal(broken.length, 0);
+  // The real function, whose own integrity check was timed above and is left out here.
+  const checked = {
+    verifyIntegrity: async () => broken,
+    readTables: (read) => raw.readTables(read),
+  };
+  const origin = await timed('origin', () => readMemoryOrigin(checked));
+  assert.equal(origin?.device, device);
+  await timed('store digest', digest);
+  const plain = await timed('first answer', () => raw.get(memoryReader(scope, 'personal'), key));
+  await raw.close();
+
+  const reader = await timed('whole opening', () =>
+    openReader(storePath, file, device, 'ordinary'),
+  );
+  const writer = new DatabaseSync(storePath);
+  commit(writer);
+  writer.close();
+  await timed('digest after a commit', digest);
+  const entry = await timed('call after a commit', () => reader.get(key));
+  await reader.close();
+  assert.equal(entry?.key, key);
+  assert.equal(digestOf([plain]), digestOf([entry]));
+  return { times, said: digestOf([entry]) };
+}
+
+/** Calls that each open the file through the gate, ask once and close it. */
+async function reopened(storePath, file, device, keys) {
+  const { loadAkbEngine } = await load('memory/pilot/akb-engine');
+  await load('memory/pilot/akb-read');
+  // As in `calls`: an engine that has opened this file once.
+  await (await loadAkbEngine('akb').openStore(file)).close();
+  const { times, timed } = stopwatch();
+  const said = [];
+  for (const [i, key] of JSON.parse(keys).slice(0, REOPENED).entries()) {
+    const entry = await timed(`get ${i + 1}`, async () => {
+      const reader = await openReader(storePath, file, device, 'ordinary');
+      const found = await reader.get(key);
+      await reader.close();
+      return found;
+    });
+    said.push(digestOf([entry]));
+  }
+  return { times, said };
+}
+
 /** Ten calls, one after the other, and how long each took in milliseconds. */
 async function calls(storePath, file, device, keys, arm, commits) {
   const { loadAkbEngine } = await load('memory/pilot/akb-engine');
@@ -191,13 +272,7 @@ async function calls(storePath, file, device, keys, arm, commits) {
   await before.close();
   const asked = arm === 'pinned' ? await pin(known) : () => 0;
 
-  const times = {};
-  const timed = async (name, step) => {
-    const start = performance.now();
-    const result = await step();
-    times[name] = performance.now() - start;
-    return result;
-  };
+  const { times, timed } = stopwatch();
   const reader = await timed('warm reopen', () => openReader(storePath, file, device, arm));
 
   const writer = new DatabaseSync(storePath);
@@ -207,19 +282,19 @@ async function calls(storePath, file, device, keys, arm, commits) {
   for (const [i, key] of JSON.parse(keys).entries()) {
     if (commits === 'true') {
       const before = version();
-      writer.prepare("UPDATE tasks SET title = ? WHERE id = 'T1'").run(randomUUID());
+      commit(writer);
       assert.notEqual(version(), before, 'the commit did not reach the store');
     }
     const entry = await timed(`get ${i + 1}`, () => reader.get(key));
     assert.equal(entry?.key, key);
-    said.push(entry);
+    said.push(digestOf([entry]));
   }
   assert.equal(asked(), arm === 'pinned' ? CALLS : 0);
   watcher.close();
   writer.close();
   await reader.close();
   await timed('digest', () => exportMemoryTables(storePath, scope.scope));
-  return { times, said: digestOf(said) };
+  return { times, said };
 }
 
 function main(sizes) {
@@ -252,19 +327,23 @@ function main(sizes) {
       assert.equal(child.status, 0, child.stderr);
       return JSON.parse(child.output[3]);
     };
-    const median = (values) => values.sort((a, b) => a - b)[(SAMPLES - 1) / 2];
+    const median = (values) => values.sort((a, b) => a - b)[(values.length - 1) / 2];
     const ms = (values) => median(values).toFixed(3);
 
     console.log(`## Checked reads of an AKB memory export
 
-Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â· milliseconds, medians of ${SAMPLES} fresh processes each
+Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â· milliseconds, medians over fresh processes, as many as "Processes" says
 
 "start to first answer" is the whole of a fresh process that opens the file for the first time and asks once, Node's own start included. "warm reopen" is the opening in a process that has opened and closed the file before; the ten calls follow it. The first does not depend on commits, so it stands once.
 
 "digest" is one digest of the store alone, which the gate takes at the opening and after a commit. "raw" has no gate.
 
-| Memories | Source rows | Commit before each call | Reader | start to first answer | warm reopen | ${Array.from({ length: CALLS }, (_, i) => `get ${i + 1}`).join(' | ')} | digest |
-|${' ---: |'.repeat(CALLS + 7)}`);
+"Opened" says which rows are which. "once": one reader stays open for all ten calls. "each call": every call opens the file, asks once and closes it, so its time holds all three; it is the ordinary reader, for ${REOPENED} calls. Both go through every check of the gate before and after each answer, except "raw".
+
+| Memories | Source rows | Commit before each call | Reader | Opened | Processes | start to first answer | warm reopen | ${Array.from({ length: CALLS }, (_, i) => `get ${i + 1}`).join(' | ')} | digest |
+|${' ---: |'.repeat(CALLS + 9)}`);
+    const partRows = [];
+    const tableRows = [];
 
     /** Measure one size and print a row for each reader. False when the time is over. */
     const measure = (size) => {
@@ -273,6 +352,9 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
       doing = `${size}: making the store and its export`;
       const made = run('make', store, file, device, String(size));
       if (!made) return false;
+      for (const { table, rows, carried } of made.tables) {
+        tableRows.push(`| ${size} | ${table} | ${rows} | ${carried} |`);
+      }
 
       doing = `${size}: the first answers`;
       const firsts = Object.fromEntries(ARMS.map((arm) => [arm, []]));
@@ -287,18 +369,55 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
       }
       assert.equal(heard.size, 1, 'the readers gave different first answers');
 
+      doing = `${size}: the parts of an opening`;
+      const opening = [];
+      for (let i = 0; i < SAMPLES; i++) {
+        const one = run('parts', store, file, device, made.keys[0]);
+        if (!one) return false;
+        opening.push(one.times);
+        heard.add(one.said);
+      }
+      assert.equal(heard.size, 1, 'the parts gave another first answer');
+      const names = Object.keys(opening[0]);
+      if (partRows.length === 0) {
+        partRows.push(
+          `| Memories | ${names.join(' | ')} |`,
+          `|${' ---: |'.repeat(names.length + 1)}`,
+        );
+      }
+      const medians = names.map((name) => ms(opening.map((times) => times[name])));
+      partRows.push(`| ${[size, ...medians].join(' | ')} |`);
+
+      const keys = JSON.stringify(made.keys);
+      doing = `${size}: an opening for each call`;
+      const anew = [];
       const answers = new Set();
+      const answersAnew = new Set();
+      for (let i = 0; i < SAMPLES; i++) {
+        const one = run('reopened', store, file, device, keys);
+        if (!one) return false;
+        anew.push(one.times);
+        answersAnew.add(one.said.join());
+      }
+      const each = Array.from({ length: CALLS }, (_, i) =>
+        i < REOPENED ? ms(anew.map((times) => times[`get ${i + 1}`])) : '-',
+      );
+      console.log(
+        `| ${[size, made.rows, 'no', 'ordinary', 'each call', SAMPLES, '-', '-', ...each, '-'].join(' | ')} |`,
+      );
+
       for (const commits of [false, true]) {
+        const samples = commits ? commitSamples(size) : SAMPLES;
         doing = `${size}: the calls, ${commits ? 'with' : 'without'} commits`;
         const taken = Object.fromEntries(ARMS.map((arm) => [arm, []]));
-        for (let i = 0; i < SAMPLES; i++) {
+        for (let i = 0; i < samples; i++) {
           // Alternate, so that a busy moment on the machine touches all.
           for (const arm of ARMS) {
-            const keys = JSON.stringify(made.keys);
             const one = run('calls', store, file, device, keys, arm, String(commits));
             if (!one) return false;
             taken[arm].push(one.times);
-            answers.add(one.said);
+            answers.add(one.said.join());
+            answersAnew.add(one.said.slice(0, REOPENED).join());
           }
         }
         for (const arm of ARMS) {
@@ -310,6 +429,8 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
             made.rows,
             commits ? 'yes' : 'no',
             arm,
+            'once',
+            samples,
             commits ? '-' : ms(firsts[arm]),
             ...cells,
           ];
@@ -317,9 +438,25 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
         }
       }
       assert.equal(answers.size, 1, 'the readers gave different answers');
+      assert.equal(answersAnew.size, 1, 'a new opening gave another answer');
       return true;
     };
-    if (!sizes.every(measure)) {
+    const finished = sizes.every(measure);
+    console.log(`
+## The parts of one checked opening
+
+Medians of ${SAMPLES} fresh processes each. The modules are loaded before. The first five are the steps of the opening one by one, on a reader without the gate: "loader and file checks" opens the file for the first time, "origin" is that step without its verifyIntegrity, "store digest" reads every memory and document row of the store, and "first answer" is one get. "whole opening" is the gate's own, afterwards in the same process. Then another connection commits a change to a task: "digest after a commit" is the digest alone, "call after a commit" one get through the gate that stayed open, which takes its own digest.
+
+${partRows.join('\n')}
+
+## Source rows
+
+The sum of "Rows" is the "Source rows" above: it counts rows that are not carried too. Tables where both numbers are zero are left out. The store here is a project store with one task, and no memory in it replaces another. The one of \`akb-export.mjs\` is a global store where one memory in ten is replaced, so the two counts need not agree.
+
+| Memories | Table | Rows | Carried |
+| ---: | --- | ---: | ---: |
+${tableRows.join('\n')}`);
+    if (!finished) {
       console.log(
         `\nStopped after ${MOST_MS / 1_000} seconds, at ${doing}. The rest was not measured.`,
       );
@@ -332,7 +469,7 @@ Node ${process.version} on ${process.platform}-${process.arch} Â· files cached Â
 
 if (process.env.AKB_READ_ROOT) {
   const [step, ...args] = process.argv.slice(2);
-  writeSync(3, JSON.stringify(await { make, first, calls }[step](...args)));
+  writeSync(3, JSON.stringify(await { make, first, parts, reopened, calls }[step](...args)));
 } else {
   const asked = process.argv.slice(2).map(Number);
   main(asked.length > 0 ? asked : SIZES);
