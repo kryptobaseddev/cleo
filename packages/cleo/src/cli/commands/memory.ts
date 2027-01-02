@@ -286,8 +286,11 @@ const findCommand = defineCommand({
   },
   async run({ args, rawArgs }) {
     const query = args.query;
-    const { flagValues } = await import('../repeated-flags.js');
-    const also = flagValues(rawArgs, 'also');
+    // Loaded only when asked for: every other find would pay for the modules.
+    const also =
+      args.also === undefined
+        ? []
+        : (await import('../repeated-flags.js')).flagValues(rawArgs, 'also');
     const memType = args.type as string | undefined;
 
     if (

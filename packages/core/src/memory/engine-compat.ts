@@ -62,7 +62,7 @@ import { MEANING_DISTANCE, MEANING_HITS, searchSimilarOnDemand } from './brain-s
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import { memoryEligibilityClause } from './eligibility.js';
-import { joinWordings, MOST_WORDINGS, otherWordings, type WordingHits } from './find-wordings.js';
+import type { WordingHits } from './find-wordings.js';
 import {
   type DecisionGetRow,
   fetchGlobalBrain,
@@ -1122,20 +1122,24 @@ export async function memoryFind(
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
-  const also = otherWordings(params.query, params.also);
-  if (also.length > MOST_WORDINGS) {
-    // @sync-invariant none:input-shape reject too many wordings before any read
-    return engineError(
-      'E_INVALID_INPUT',
-      `At most ${MOST_WORDINGS} further wordings, got ${also.length}.`,
-      {
-        fix: 'Keep the ones that differ most from the question.',
-      },
-    );
+  let found: EngineResult<SearchBrainCompactResult>;
+  if (params.also?.length) {
+    const { MOST_WORDINGS, otherWordings } = await import('./find-wordings.js');
+    const also = otherWordings(params.query, params.also);
+    if (also.length > MOST_WORDINGS) {
+      // @sync-invariant none:input-shape reject too many wordings before any read
+      return engineError(
+        'E_INVALID_INPUT',
+        `At most ${MOST_WORDINGS} further wordings, got ${also.length}.`,
+        { fix: 'Keep the ones that differ most from the question.' },
+      );
+    }
+    found = also.length
+      ? await findInWordings(params, also, resolveRoot(projectRoot))
+      : await findByWords(params, projectRoot);
+  } else {
+    found = await findByWords(params, projectRoot);
   }
-  const found = also.length
-    ? await findInWordings(params, also, resolveRoot(projectRoot))
-    : await findByWords(params, projectRoot);
   if (!found.success) return found;
   // Every search that can use the vectors has done so in a long-lived host, and says it.
   if (isLongLivedBrainHost())
@@ -1276,6 +1280,7 @@ async function findInWordings(
     for (const scope of found.data.unavailableScopes ?? []) unavailable.add(scope);
     others.push({ wording, hits: found.data.results });
   }
+  const { joinWordings } = await import('./find-wordings.js');
   const joined = joinWordings(asked.data.results, others);
   const results = joined.slice(0, limit);
 
