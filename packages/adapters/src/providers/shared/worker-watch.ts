@@ -42,8 +42,8 @@ $1 ~ /^[0-9]+$/ && $7 ~ /^[0-9]+:[0-9]+:[0-9]+$/ {
   if (index($0, mark)) ours[$1]
 }
 END {
-  if (!(me in up)) exit
-  if (known == "" && group[root] == root) ours[root]
+  if (!(me in up) || ((root in up) && group[root] != root)) exit
+  if (known == "" && (root in up)) ours[root]
   n = split(known, k, " ")
   for (i = 1; i <= n; i++) {
     if (k[i] ~ /^g/) { g = substr(k[i], 2); if (!(g in up)) own[g]; continue }
