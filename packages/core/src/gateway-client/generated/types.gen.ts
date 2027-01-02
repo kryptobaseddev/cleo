@@ -2664,6 +2664,10 @@ export type QueryMemoryFindData = {
          */
         query: string;
         /**
+         * Up to eight further wordings of the same question, such as a likely title, the technical terms, the cause or the fix. Search goes by words, so add some whenever the entry may use other words
+         */
+        also?: Array<string>;
+        /**
          * Maximum results
          */
         limit?: number;
