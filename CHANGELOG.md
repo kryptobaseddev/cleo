@@ -1,5 +1,58 @@
 # Changelog
 
+## [2027.1.1] (2027-01-02)
+
+### What is new
+
+- **Projects that were moved or put back go on syncing.** The first `cleo cloud sync` after a move or a restore is no longer refused, and a backup that was put back twice no longer stops sync for good. After `cleo project link --rebind` the old id of the store is retired on Cleo Nexus.
+- **Nothing is dropped without a word.** An edit that a later delete on another computer replaces, and two computers that create the same row with different content, now open a conflict in `cleo cloud conflicts`.
+- **Deletes that nobody made are no longer sent.** Before v2026.12.34 a repair or an update could record a delete for a row that was only missing here. Such deletes are held back and named; `cleo doctor sync-journal` lists them without changing anything.
+- **A snapshot names the files it would lose.** A lost document file stops it, and so does a sudden large loss of at least 10 files. Other missing files are a warning until they are back or you confirm with `cleo cloud push --confirm-missing`. On a project that syncs, `cleo cloud pull` brings lost files back.
+- **`cleo cloud pull` and `cleo cloud restore` say first what they replace,** and a plain pull refuses when the same file was changed here and in the snapshot.
+- **A refused snapshot says why,** since when, and which command helps, also in `cleo cloud status`.
+- **Agents keep out of each other's tasks.** A worker whose claim was taken over can no longer complete, cancel, delete or move the task. A task that waits for another one, or for an answer of the owner, can no longer be claimed or started.
+- `cleo cloud status` warns of tasks that were reopened before v2026.12.25 in a way sync will refuse, before they are applied.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo`.
+3. Run `cleo upgrade` once in every project. If you come from v2026.12.34 or older, first read point 3 of the notes of v2027.1.0 about `.gitignore`.
+
+This version changes no database tables. Update every computer that syncs the same project.
+
+### Looks different on purpose
+
+- `cleo cloud sync` or `cleo cloud push` can stop where it went on before: for a lost document file, a large loss, or held deletes that are already in a signed package. Changes of other computers still arrive, and the message names the next step.
+- There can be more entries in `cleo cloud conflicts`. Before, the older value was lost without an entry.
+- `cleo claim` and `cleo start` refuse a task with open dependencies or status blocked.
+- `cleo complete` and the other commands that change a task are refused while another session holds it. The owner uses a session started with `cleo session start --owner`.
+
+### Known
+
+- A backup put back when nothing was sent since still needs `cleo project link`.
+- After a pull, a file that is here but not in the newest snapshot of another computer is not compared until the next push.
+- A file you edit while a pull is still downloading can be replaced. The edit is then only in the safety backup.
+- A saved first snapshot that lacks a document is refused each time. The message names the way out, which moves two files by hand.
+- `cleo cancel`, `cleo delete` and bulk moves read the claims just before they write, so a claim taken in that moment is missed. A lead passes for every task.
+- Two computers that are offline can still both claim the same task.
+- The points under "Known" in the notes of v2027.1.0 still hold, except the one about older versions of a document.
+
+### Added
+
+- Cloud status names old-style reopens that sync will refuse, before they are applied. _(provenance: [T16487](https://github.com/kryptobaseddev/cleo/search?q=T16487&type=commits))_
+- A snapshot also names the other files it would lose, and a pull brings lost files back _(provenance: [T16798](https://github.com/kryptobaseddev/cleo/search?q=T16798&type=commits))_
+
+### Fixed
+
+- When Cleo Nexus refuses a snapshot or has retired a copy, cleo says why, since when, and which command helps. _(provenance: [T16797](https://github.com/kryptobaseddev/cleo/search?q=T16797&type=commits))_
+- Sync records a conflict for every edit a delete or a second copy of the same row replaces _(provenance: [T16716](https://github.com/kryptobaseddev/cleo/search?q=T16716&type=commits), [T16717](https://github.com/kryptobaseddev/cleo/search?q=T16717&type=commits))_
+- cleo project link --rebind retires the old id of the store on Cleo Nexus _(provenance: [T16747](https://github.com/kryptobaseddev/cleo/search?q=T16747&type=commits))_
+- A project restored twice from the same backup syncs again _(provenance: [T16781](https://github.com/kryptobaseddev/cleo/search?q=T16781&type=commits), [T16747](https://github.com/kryptobaseddev/cleo/search?q=T16747&type=commits))_
+- Deletes an older CLEO recorded for rows that were only missing are no longer sent _(provenance: [T16784](https://github.com/kryptobaseddev/cleo/search?q=T16784&type=commits))_
+- The first sync after a project was moved or put back is no longer refused _(provenance: [T16793](https://github.com/kryptobaseddev/cleo/search?q=T16793&type=commits))_
+- A worker that lost its claim can no longer finish or move the task, and a task that waits cannot be claimed or started _(provenance: [T16850](https://github.com/kryptobaseddev/cleo/search?q=T16850&type=commits), [T16852](https://github.com/kryptobaseddev/cleo/search?q=T16852&type=commits))_
+
 ## [2027.1.0] (2027-01-02)
 
 ### What is new
