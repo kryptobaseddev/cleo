@@ -21,16 +21,19 @@
 import { existsSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { SigningBrokerServerHandle } from '@cleocode/core/identity/signing-broker.js';
 import { disableTaskRowCache, enableTaskRowCache } from '@cleocode/core/store/task-row-cache.js';
 import {
+  cleanupLegacyWarmFiles,
   readWarmState,
   releaseStartLock,
   WARM_START_NONCE_ENV,
   type WarmDaemonState,
+  type WarmRunPaths,
   warmRunPaths,
   writeWarmState,
 } from './lifecycle.js';
-import { startWarmServer } from './server.js';
+import { startWarmServer, type WarmServerHandle } from './server.js';
 
 /** What the CLI entry hands the daemon. */
 export interface WarmDaemonOptions {
@@ -40,6 +43,20 @@ export interface WarmDaemonOptions {
   readonly entryPath: string;
   /** Runs one CLI invocation for the current request. */
   readonly run: () => Promise<void>;
+  /** Override resolved daemon paths (used by multi-daemon tests). */
+  readonly paths?: WarmRunPaths;
+}
+
+/** Running warm daemon handle returned by {@link startWarmDaemonRuntime} (T15753). */
+export interface WarmDaemonRuntimeHandle {
+  /** Underlying warm socket server handle. */
+  readonly server: WarmServerHandle;
+  /** Per-socket signing broker handle, or null when broker startup failed. */
+  readonly signingBroker: SigningBrokerServerHandle | null;
+  /** Resolved warm daemon paths for this instance. */
+  readonly paths: WarmRunPaths;
+  /** Close the warm server and its keyed signing broker without exiting the process. */
+  close(reason?: string): Promise<void>;
 }
 
 /**
@@ -76,13 +93,24 @@ function installFiles(entryPath: string): string[] {
 }
 
 /**
- * Serve warm requests until a signal, the idle window, the memory cap or a
- * changed install ends the daemon; then tear the CLI runtime down once and exit.
+ * Start a warm daemon server and its per-socket signing broker without
+ * installing process signal handlers or calling `process.exit` (T15753).
  *
- * @param opts - Version, entry path and request runner from the CLI entry.
+ * The warm socket binds FIRST (securing its runtime directory and rejecting
+ * duplicate listeners on the same socket) before starting the keyed signing
+ * broker at {@link WarmRunPaths.brokerSocket}. Closing this handle closes only
+ * its own broker and private directory, never touching any other warm daemon's
+ * files.
+ *
+ * @param opts - Version, entry path, request runner, and optional paths.
+ * @param onClosed - Optional hook run after the server and broker have closed.
+ * @returns Handle for the running warm server and signing broker.
  */
-export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
-  const paths = warmRunPaths();
+export async function startWarmDaemonRuntime(
+  opts: WarmDaemonOptions,
+  onClosed?: (reason: string) => void,
+): Promise<WarmDaemonRuntimeHandle> {
+  const paths = opts.paths ?? warmRunPaths();
   const socketPath = paths.socket;
   // T15091: the start lock's nonce, handed over by the spawner; released once
   // this daemon listens. Failed automatic starts retain the lock for backoff.
@@ -106,30 +134,17 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
   };
   // T15095: keep parsed task rows between requests, dropped on any store write.
   enableTaskRowCache();
-  // T15383: host the in-memory signing broker alongside the long-lived warm
-  // daemon inside a private 0o700 directory (`signing-broker/broker.sock` at
-  // 0o600) and retain the FULL handle (including its in-memory admin capability)
-  // via `setInProcessSigningBroker` — never exporting any bearer token to env.
-  let signingBroker:
-    | import('@cleocode/core/identity/signing-broker.js').SigningBrokerServerHandle
-    | null = null;
+
+  let signingBroker: SigningBrokerServerHandle | null = null;
   let clearInProcessBroker: (() => void) | null = null;
-  try {
-    const { setInProcessSigningBroker, startSigningBrokerServer } = await import(
-      '@cleocode/core/identity/signing-broker.js'
-    );
-    signingBroker = await startSigningBrokerServer({
-      socketPath: join(paths.runDir, 'signing-broker', 'broker.sock'),
-      removeDirOnClose: true,
-    });
-    setInProcessSigningBroker(signingBroker);
-    clearInProcessBroker = () => setInProcessSigningBroker(null);
-  } catch (err) {
-    signingBroker = null;
-    process.stderr.write(
-      `[cleo warm] signing broker failed to start (agent signing disabled): ${err instanceof Error ? err.message : String(err)}\n`,
-    );
-  }
+  let brokerClosed: Promise<void> | null = null;
+  const closeBrokerOnce = (): Promise<void> => {
+    if (brokerClosed) return brokerClosed;
+    clearInProcessBroker?.();
+    brokerClosed = signingBroker ? signingBroker.close().catch(() => undefined) : Promise.resolve();
+    return brokerClosed;
+  };
+
   const handle = await startWarmServer({
     socketPath,
     tokenPath: paths.token,
@@ -143,32 +158,84 @@ export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
     onServed: record,
     onClose: (reason) => {
       if (readWarmState(paths.state)?.pid === process.pid) rmSync(paths.state, { force: true });
-      void (async () => {
-        process.stderr.write(`[cleo warm] closing: ${reason}\n`);
-        // Bounded: after a request timeout the hung command may hold what
-        // the teardown waits for.
-        setTimeout(() => process.exit(0), 5000).unref();
-        try {
-          clearInProcessBroker?.();
-          if (signingBroker) await signingBroker.close().catch(() => undefined);
-          disableTaskRowCache();
-          const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
-          await shutdownCliRuntime();
-        } finally {
-          process.exit(0);
-        }
-      })();
+      void closeBrokerOnce().finally(() => {
+        onClosed?.(reason);
+      });
     },
   });
+
+  // T15383 / T15753: host the in-memory signing broker alongside this warm
+  // daemon inside its own keyed 0o700 directory (`paths.brokerSocket`, keyed
+  // by `getWarmSocketKey(socketPath)`) so multiple warm daemons per CLEO home
+  // never unlink or delete each other's broker socket or directory. Started
+  // after `startWarmServer` so a losing same-socket racer never touches a live
+  // daemon's broker and `dirname(socketPath)` is already verified 0o700.
+  try {
+    const { getInProcessSigningBroker, setInProcessSigningBroker, startSigningBrokerServer } =
+      await import('@cleocode/core/identity/signing-broker.js');
+    const started = await startSigningBrokerServer({
+      socketPath: paths.brokerSocket,
+      removeDirOnClose: true,
+    });
+    signingBroker = started;
+    setInProcessSigningBroker(started);
+    clearInProcessBroker = () => {
+      if (getInProcessSigningBroker() === started) {
+        setInProcessSigningBroker(null);
+      }
+    };
+  } catch (err) {
+    signingBroker = null;
+    process.stderr.write(
+      `[cleo warm] signing broker failed to start (agent signing disabled): ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  }
+
+  // T15753: clean up dead pre-upgrade `run/warm.{sock,token,json,lock}` files.
+  void cleanupLegacyWarmFiles(paths).catch(() => false);
+
   if (nonce) releaseStartLock(paths.lock, nonce);
   record(0);
+  return {
+    server: handle,
+    signingBroker,
+    paths,
+    close: async (reason = 'closed') => {
+      await handle.close(reason);
+      await closeBrokerOnce();
+    },
+  };
+}
+
+/**
+ * Serve warm requests until a signal, the idle window, the memory cap or a
+ * changed install ends the daemon; then tear the CLI runtime down once and exit.
+ *
+ * @param opts - Version, entry path and request runner from the CLI entry.
+ */
+export async function serveWarmDaemon(opts: WarmDaemonOptions): Promise<void> {
+  const runtime = await startWarmDaemonRuntime(opts, (reason) => {
+    void (async () => {
+      process.stderr.write(`[cleo warm] closing: ${reason}\n`);
+      // Bounded: after a request timeout the hung command may hold what
+      // the teardown waits for.
+      setTimeout(() => process.exit(0), 5000).unref();
+      try {
+        disableTaskRowCache();
+        const { shutdownCliRuntime } = await import('@cleocode/core/shutdown');
+        await shutdownCliRuntime();
+      } finally {
+        process.exit(0);
+      }
+    })();
+  });
   // `on`, never `once`: an exit hook a command loads (the signal-exit
   // pattern) re-raises the signal when it finds itself the only listener left,
   // which would kill the daemon before it closes. close() runs once.
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-    process.on(signal, () => void handle.close(signal));
+    process.on(signal, () => void runtime.server.close(signal));
   }
   process.stderr.write(
-    `${JSON.stringify({ warmDaemon: 'ready', pid: process.pid, version: opts.version, socket: socketPath })}\n`,
+    `${JSON.stringify({ warmDaemon: 'ready', pid: process.pid, version: opts.version, socket: runtime.paths.socket })}\n`,
   );
 }
