@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::evidence::{Capabilities, FileStatus};
 use crate::facts::FileFacts;
-use crate::scan::Words;
+use crate::words::Words;
 
 /// Hash of the source of this crate and of its pinned grammars.
 pub(crate) const BUILD: &str = env!("NEXUS_CORE_FINGERPRINT");

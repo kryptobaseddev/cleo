@@ -11,7 +11,6 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tree_sitter::{ParseOptions, ParseState, Parser, Point, Tree};
@@ -22,131 +21,14 @@ use crate::evidence::{self, Assessment, Capabilities, FileStatus, Role};
 use crate::facts::FileFacts;
 use crate::grammar::Grammar;
 use crate::walk::{Found, WalkOptions, walk};
+use crate::words::{Words, is_torn};
 use crate::{LeftOut, ScanError, languages, sql};
-
-/// What is known about the words of a file that was not read whole. A name that
-/// stands in such a file may be used there without anyone seeing how.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Words {
-    /// The facts cover the file, or it is no code.
-    Complete,
-    /// Nothing is known: the file could use any name. Its words could not be
-    /// read, or nobody knows what the file is.
-    Unknown,
-    /// Every word of the file once, sorted.
-    Listed(Vec<Box<str>>),
-}
-
-fn is_part_of_word(one: char) -> bool {
-    one.is_alphanumeric() || matches!(one, '_' | '$')
-}
-
-fn words_in(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|one: char| !is_part_of_word(one))
-        .filter(|word| !word.is_empty() && !word.starts_with(|one: char| one.is_ascii_digit()))
-}
-
-/// Says whether a text was made from UTF-16: its first two bytes, which say so,
-/// are no UTF-8. All words in it would be torn apart.
-fn is_wide(text: &str) -> bool {
-    text.starts_with("\u{FFFD}\u{FFFD}")
-}
-
-impl Words {
-    fn of(text: &str) -> Self {
-        if is_wide(text) {
-            return Self::Unknown;
-        }
-        let mut words: Vec<&str> = words_in(text).collect();
-        words.sort_unstable();
-        words.dedup();
-        Self::Listed(words.into_iter().map(Into::into).collect())
-    }
-
-    /// Words of a file that is too large to be parsed, read piece by piece.
-    /// Unknown when it cannot be read, when the time is over, or when the words
-    /// themselves would take too much memory.
-    fn of_large(path: &Path, is_over: &dyn Fn() -> bool) -> Self {
-        Self::collect_large(path, is_over).unwrap_or(Self::Unknown)
-    }
-
-    fn collect_large(path: &Path, is_over: &dyn Fn() -> bool) -> Option<Self> {
-        let mut file = File::open(path).ok()?;
-        let mut words: FxHashSet<Box<str>> = FxHashSet::default();
-        let mut held = 0;
-        // What was read and not looked at: a word may go on in the next piece.
-        let mut open = Vec::new();
-        let mut is_first = true;
-        loop {
-            if is_over() || held + open.len() > MAX_WORD_BYTES {
-                return None;
-            }
-            let before = open.len();
-            let count = file
-                .by_ref()
-                .take(PIECE_BYTES)
-                .read_to_end(&mut open)
-                .ok()?;
-            let is_end = |byte: &u8| byte.is_ascii() && !is_part_of_word(char::from(*byte));
-            let length = if count == 0 {
-                open.len()
-            } else {
-                let last = open[before..].iter().rposition(is_end);
-                last.map_or(0, |at| before + at + 1)
-            };
-            let text = String::from_utf8_lossy(&open[..length]);
-            if std::mem::take(&mut is_first) && is_wide(&text) {
-                return None;
-            }
-            for word in words_in(&text) {
-                if !words.contains(word) {
-                    held += word.len() + size_of::<Box<str>>();
-                    words.insert(word.into());
-                }
-            }
-            if count == 0 {
-                break;
-            }
-            open.drain(..length);
-        }
-        let mut words: Vec<Box<str>> = words.into_iter().collect();
-        words.sort_unstable();
-        Some(Self::Listed(words))
-    }
-
-    /// Words of a file with this result, from its text if there is one.
-    fn of_gap(assessment: &Assessment, text: Option<&str>) -> Self {
-        match assessment.capabilities.role {
-            _ if assessment.status == FileStatus::Analyzed => Self::Complete,
-            Role::Executable | Role::Sql => text.map_or(Self::Unknown, Self::of),
-            Role::Unknown => Self::Unknown,
-            _ => Self::Complete,
-        }
-    }
-
-    /// Says whether the file could use a name in a way that no fact shows.
-    #[must_use]
-    pub fn may_hold(&self, name: &str) -> bool {
-        match self {
-            Self::Complete => false,
-            Self::Unknown => true,
-            Self::Listed(words) => words
-                .binary_search_by(|word| word.as_ref().cmp(name))
-                .is_ok(),
-        }
-    }
-}
 
 /// Largest file that is parsed. Code of people is smaller; what is larger is
 /// generated or data.
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 512 * 1024;
 /// Time for one file. A normal one takes a few milliseconds.
 pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 1_000;
-/// A file that is too large is read in pieces of this size.
-const PIECE_BYTES: u64 = 256 * 1024;
-/// Memory for the words of one such file. Code holds far fewer.
-const MAX_WORD_BYTES: usize = 32 * 1024 * 1024;
 /// A run that is killed loses at most the work of this time.
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -474,7 +356,13 @@ impl Run<'_> {
             let language = languages::language_of_path(path).map(str::to_owned);
             (
                 None,
-                reading(language, evidence::unread(path, status, reason), None, None),
+                reading(
+                    path,
+                    language,
+                    evidence::unread(path, status, reason),
+                    None,
+                    None,
+                ),
                 false,
             )
         };
@@ -489,7 +377,7 @@ impl Run<'_> {
             let is_code = matches!(reading.capabilities.role, Role::Executable | Role::Sql);
             if is_code {
                 reading.words =
-                    self.within_time(|is_over| Words::of_large(&found.absolute, is_over));
+                    self.within_time(|is_over| Words::of_large(path, &found.absolute, is_over));
             }
             result
         };
@@ -565,7 +453,7 @@ impl Run<'_> {
         if reader.is_none() && language != Some("sql") {
             let text = String::from_utf8_lossy(bytes);
             return (
-                reading(name, evidence::other(path, bytes), None, Some(&text)),
+                reading(path, name, evidence::other(path, bytes), None, Some(&text)),
                 true,
             );
         }
@@ -577,9 +465,17 @@ impl Run<'_> {
                 let reason = format!("E_ENCODING: the content is not valid UTF-8 at byte {at}");
                 let assessment = evidence::undecodable(path, reason);
                 let text = String::from_utf8_lossy(bytes);
-                return (reading(name, assessment, None, Some(&text)), true);
+                return (reading(path, name, assessment, None, Some(&text)), true);
             }
         };
+        // A reader of code meets a syntax error there. SQL is read past anything,
+        // and a file of zero bytes must not count as read.
+        let has_many_zeros = || text.bytes().filter(|byte| *byte == 0).count() > text.len() / 3;
+        if is_torn(text) && (reader.is_none() || has_many_zeros()) {
+            let reason = "E_ENCODING: zero bytes stand inside of words, as in UTF-16".to_owned();
+            let assessment = evidence::undecodable(path, reason);
+            return (reading(path, name, assessment, None, Some(text)), true);
+        }
         let language = language.unwrap_or_default();
         let limit = self.options.parse_timeout_ms;
         // The last line of defence: nothing in here is meant to panic, but a
@@ -596,13 +492,16 @@ impl Run<'_> {
         let reason = match result {
             Ok(Some(facts)) => {
                 let assessment = assess(language, &facts);
-                return (reading(name, assessment, Some(facts), Some(text)), true);
+                return (
+                    reading(path, name, assessment, Some(facts), Some(text)),
+                    true,
+                );
             }
             Ok(None) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
             Err(_) => "E_EXTRACT: a fault in the reader of this language".to_owned(),
         };
         let assessment = evidence::failed(language, reason);
-        (reading(name, assessment, None, Some(text)), false)
+        (reading(path, name, assessment, None, Some(text)), false)
     }
 }
 
@@ -636,13 +535,24 @@ fn assess(language: &str, facts: &FileFacts) -> Assessment {
     }
 }
 
+/// Words of a file with this result, from its text if there is one.
+fn words_of_gap(path: &str, assessment: &Assessment, text: Option<&str>) -> Words {
+    match assessment.capabilities.role {
+        _ if assessment.status == FileStatus::Analyzed => Words::Complete,
+        Role::Executable | Role::Sql => text.map_or(Words::Unknown, |text| Words::of(path, text)),
+        Role::Unknown => Words::Unknown,
+        _ => Words::Complete,
+    }
+}
+
 fn reading(
+    path: &str,
     language: Option<String>,
     assessment: Assessment,
     facts: Option<FileFacts>,
     text: Option<&str>,
 ) -> Reading {
-    let words = Words::of_gap(&assessment, text);
+    let words = words_of_gap(path, &assessment, text);
     let Assessment {
         status,
         reason,

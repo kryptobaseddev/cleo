@@ -28,6 +28,7 @@ mod scan;
 mod sql;
 mod text;
 mod walk;
+mod words;
 
 pub use cache::{Cache, CacheEntry};
 pub use evidence::{Basis, Capabilities, Capability, Classification, FileStatus, Role};
@@ -39,12 +40,13 @@ pub use facts::{
 pub use languages::language_of_path;
 pub use scan::{
     DEFAULT_MAX_SOURCE_BYTES, DEFAULT_PARSE_TIMEOUT_MS, OnCache, OnProgress, ScanOptions,
-    ScanResult, ScanSummary, ScannedFile, Words, scan,
+    ScanResult, ScanSummary, ScannedFile, scan,
 };
 pub use sql::{
     SqlConstraint, SqlConstraintKind, SqlFacts, SqlKind, SqlObject, SqlReference, SqlRename,
     SqlTarget,
 };
+pub use words::Words;
 
 use serde::{Deserialize, Serialize};
 
