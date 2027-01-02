@@ -20,7 +20,6 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -186,7 +185,7 @@ async function inspectAction(bundlePath: string): Promise<void> {
       return;
     }
 
-    // Decrypt to a tmp file, then inspect the plain tarball.
+    // Decrypt in memory, then inspect the plain tarball.
     const { decryptBundle } = await import('@cleocode/core/internal');
     const encrypted_buf = fs.readFileSync(resolved);
 
@@ -220,46 +219,34 @@ async function inspectAction(bundlePath: string): Promise<void> {
       return;
     }
 
-    // Write decrypted tarball to a tmpfile, inspect it, then clean up.
-    const tmpPath = path.join(os.tmpdir(), `cleo-inspect-${process.pid}-${Date.now()}.tar.gz`);
-    try {
-      fs.writeFileSync(tmpPath, decryptedBuf);
-      await inspectTarball(tmpPath, resolved, encrypted);
-    } finally {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup errors
-      }
-    }
+    inspectTarball(decryptedBuf, resolved, encrypted);
     return;
   }
 
   // Unencrypted bundle — inspect directly.
-  await inspectTarball(resolved, resolved, false);
+  inspectTarball(fs.readFileSync(resolved), resolved, false);
 }
 
 /**
- * Reads `manifest.json` from a (possibly decrypted) tar.gz file and prints
+ * Reads `manifest.json` from a (possibly decrypted) tar.gz and prints
  * the formatted inspect report.
  *
- * @param tarPath - Absolute path to the `.tar.gz` file to read.
+ * @param compressed - The `.tar.gz`, decrypted when it was encrypted. It is never written to disk.
  * @param displayPath - Path shown in the report (original bundle path).
  * @param encrypted - Whether the original bundle was encrypted.
  * @task T363
  * @epic T311
  */
-async function inspectTarball(
+function inspectTarball(
   // cli-boundary-ok: tar/manifest parsing now imported from core; this is the CLI wrapper
-  tarPath: string,
+  compressed: Buffer,
   displayPath: string,
   encrypted: boolean,
-): Promise<void> {
+): void {
   // Decompress the gz stream into a Buffer, then parse the tar manually.
-  const compressedBuf = fs.readFileSync(tarPath);
   let tarBuf: Buffer;
   try {
-    tarBuf = zlib.gunzipSync(compressedBuf);
+    tarBuf = zlib.gunzipSync(compressed);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     cliError(`Failed to decompress bundle: ${msg}`, 71, { name: 'E_DECOMPRESS_FAILED' });
