@@ -83,9 +83,17 @@ export function computeRequiredBytes(totalSourceBytes: number, largestSourceByte
  * Global-scoped sources live under `getCleoHome()`.
  */
 function buildSourceDescriptors(cwd?: string): LegacyDbDescriptor[] {
-  const cleoDir = resolveCleoDir(cwd);
-  const cleoHome = getCleoHome();
+  return legacySourcesIn(resolveCleoDir(cwd), getCleoHome());
+}
 
+/**
+ * The legacy databases of a project folder and a CLEO home, present or not.
+ *
+ * @param cleoDir - A project's `.cleo` folder.
+ * @param cleoHome - A CLEO home.
+ * @returns One descriptor per legacy database.
+ */
+export function legacySourcesIn(cleoDir: string, cleoHome: string): LegacyDbDescriptor[] {
   return [
     // Project-tier — go into consolidated project-scope cleo.db
     {
