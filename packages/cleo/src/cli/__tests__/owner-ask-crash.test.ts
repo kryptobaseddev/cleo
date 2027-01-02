@@ -28,6 +28,7 @@ import {
 } from '@cleocode/core/tasks/owner-ask.js';
 import { runCommand } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NATIVE_OWNER_PARK_COMMAND } from '../../../../adapters/src/providers/shared/heavy-command-hook-install.js';
 import { askCommand } from '../commands/ask.js';
 import { runHookCli } from '../hook-entry.js';
 
@@ -423,6 +424,56 @@ describe('a dialog where nobody sits (T16862)', () => {
     hook({ hook_event_name: 'UserPromptSubmit', prompt: text, ...(source && { source }) });
   const openIds = async () =>
     (await listOpenOwnerQuestions(fixture.tempDir)).map(({ decisionId }) => decisionId);
+
+  // The installed shell command and the real CLI, against a store that stays locked for longer.
+  it.each([
+    ['refuses at the time limit where nobody sits', 45, 2],
+    ['opens at the time limit where somebody sits', 1, 0],
+  ] as const)(
+    'with a locked store %s',
+    async (_, minutes, expected) => {
+      const bin = join(fixture.tempDir, 'bin');
+      mkdirSync(bin);
+      const cli = resolve(import.meta.dirname, '../../../bin/cleo.js');
+      writeFileSync(join(bin, 'cleo'), `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, {
+        mode: 0o700,
+      });
+      const transcript_path = typedAt(minutes);
+      const writer = new DatabaseSync(resolve(fixture.cleoDir, 'cleo.db'));
+      writer.exec('BEGIN IMMEDIATE');
+      const said = { stdout: '', stderr: '' };
+      try {
+        const started = Date.now();
+        const child = spawn('/bin/sh', ['-c', NATIVE_OWNER_PARK_COMMAND], {
+          cwd: fixture.tempDir,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH}`,
+            CLEO_ROOT: fixture.tempDir,
+            CLEO_PROJECT_ROOT: fixture.tempDir,
+            CLAUDE_PROJECT_DIR: fixture.tempDir,
+          },
+        });
+        child.stdout.on('data', (chunk) => (said.stdout += chunk));
+        child.stderr.on('data', (chunk) => (said.stderr += chunk));
+        child.stdin.end(JSON.stringify({ ...nativeCall(), transcript_path }));
+        expect(await once(child, 'close')).toEqual([expected, null]);
+        // It was the limit that ended it, not an early failure.
+        expect(Date.now() - started).toBeGreaterThan(8_500);
+        expect(Date.now() - started).toBeLessThan(15_000);
+      } finally {
+        writer.exec('ROLLBACK');
+        writer.close();
+      }
+      if (expected === 2) {
+        expect(said.stdout).toBe('');
+        expect(said.stderr).toContain('CLEO keeps this question dialog closed: no person typed');
+        expect(said.stderr).toContain('NOT stored (the store gave no answer within 9 seconds)');
+      } else expect(JSON.parse(said.stdout).systemMessage).toContain('may not be stored');
+      expect(await openIds()).toEqual([]);
+    },
+    30_000,
+  );
 
   it('is refused and stored once, then shown once at the next prompt of a person', async () => {
     const away = typedAt(45);

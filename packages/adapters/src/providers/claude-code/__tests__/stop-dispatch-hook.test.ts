@@ -119,6 +119,10 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
         expect(child).toMatchObject({ status: 2, stdout: '' });
     }
     expect(run('echo no >&2; exit 2')).toMatchObject({ status: 2, stdout: '', stderr: 'no\n' });
+    // Ended at its time limit where nobody sits: it could not exit with 2, so it said so.
+    const ended = run("echo no >&2; printf 'cleo-refused'; kill -9 $$");
+    expect(ended).toMatchObject({ status: 2, stdout: '' });
+    expect(ended.stderr).toContain('no\n');
     // The CLI gets the whole input, and what it says reaches Claude Code.
     const input = '{"q":"50% \\\\n $HOME `x` \'y\'"}';
     expect(run('/bin/cat', input)).toMatchObject({ status: 0, stdout: input, stderr: '' });

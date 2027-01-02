@@ -813,8 +813,8 @@ const UNCONFIRMED_QUESTION =
   'CLEO warning: the cleo hook gave no answer, so this owner question may not be stored. The dialog opens without it.';
 
 /**
- * The shell command before a question dialog. Only exit 2 of the CLI, its clear no, keeps the dialog
- * closed. When the CLI is missing, crashes or is killed, the dialog opens with a warning for the
+ * The shell command before a question dialog. Only a clear no of the CLI keeps the dialog closed:
+ * exit 2, or `cleo-refused` as its last word when its time limit ended it. When the CLI is missing, crashes or is killed, the dialog opens with a warning for the
  * person and the agent; a subagent's stays closed, because it never asks the person (T16862).
  *
  * @param run - The CLI call with `--park`, as shell text; null when there is no CLI.
@@ -829,6 +829,8 @@ export function ownerParkCommand(run: string | null): string {
           `out=$(printf '%s' "$in" | ${run} --open-on-failure)`,
           'c=$?',
           `[ "$c" -eq 2 ] && exit 2`,
+          // The CLI was ended at its time limit and nobody sits there; the reason is on stderr.
+          'case "$out" in *cleo-refused) exit 2 ;; esac',
           `[ "$c" -eq 0 ] && { printf '%s' "$out"; exit 0; }`,
         ]),
     'case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac',

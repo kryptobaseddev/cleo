@@ -12,6 +12,6 @@ An open question dialog stops an agent until somebody answers. In Claude Code, C
 - `cleo ask` says with the stored question whether to open a dialog: `dialog.open` is `open`, `skip` or `unknown`, with the reason and the next step.
 - Where CLEO cannot tell whether a person is there, it says so, and a dialog opens as before.
 - What a dialog returns after it closed by itself is never recorded as the owner's answer. After a refused dialog no relayed answer counts until the owner answered one.
-- Only a clear no of CLEO keeps a dialog closed. When the hook is missing, crashes, gets no input or takes longer than about ten seconds, the dialog opens, and the person and the agent read that the question may not be stored. A subagent's dialog stays closed.
+- Only a clear no of CLEO keeps a dialog closed. When the hook is missing, crashes, gets no input or takes longer than about ten seconds, the dialog opens, and the person and the agent read that the question may not be stored. Where nobody sits it stays closed at that time limit, too, also while a store is locked. A subagent's dialog stays closed.
 
 Run `cleo upgrade` in a project to get the new hooks.

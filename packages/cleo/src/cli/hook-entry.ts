@@ -1323,6 +1323,12 @@ function providerArg(rest: readonly string[]): string | undefined {
 /** Longest the hook before a dialog may run: with the start of the process about ten seconds. */
 const PARK_LIMIT_MS = 9_000;
 
+/**
+ * A refusal at that limit. A process that a locked store blocks can only be killed, so it cannot
+ * exit with 2: the shell command of the hook (`ownerParkCommand`) takes this word on stdout for a no.
+ */
+const REFUSED_AT_LIMIT = 'cleo-refused';
+
 /** Tell the person and the agent something about a dialog that opens now (stderr of exit 0 reaches neither). */
 function warnAtDialog(io: HookIo, warning: string): void {
   const text = `CLEO warning: ${warning}`;
@@ -1352,12 +1358,11 @@ const isSubagentInput = (stdin: string, io: HookIo): boolean =>
   io.env.CLEO_AGENT_ROLE === 'subagent' ||
   /"agent_id"\s*:\s*"[^"]/.test(stdin);
 
+/** What became of the question of a refused dialog. */
+type SavedQuestion = 'shown' | 'briefing' | { readonly notStored: string };
+
 /** Refuse a dialog where nobody sits (T16862), with what became of its question. */
-async function refuseDialog(
-  io: HookIo,
-  absent: string,
-  saved: 'shown' | 'briefing' | { readonly notStored: string },
-): Promise<'away'> {
+async function refuseDialog(io: HookIo, absent: string, saved: SavedQuestion): Promise<'away'> {
   const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
   io.writeStderr(`${dialogRefusal(absent, saved)}\n`);
   return 'away';
@@ -1396,7 +1401,12 @@ async function showUnseen(cwd: string, input: Record<string, unknown>, io: HookI
 
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
-async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
+async function observeQuestion(
+  stdin: string,
+  io: HookIo,
+  atStop = false,
+  atLimit?: (last: { readonly err: string; readonly out: string }) => void,
+) {
   if (!stdin.includes('"hook_event_name"')) return false;
   let input: Record<string, unknown>;
   try {
@@ -1449,6 +1459,15 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
   );
   if (event === 'PreToolUse') {
     const absent = await entry.nobodyHere(stdin, io.env);
+    // Known before anything is saved: where nobody sits, the time limit refuses, too (T16862).
+    const refuseAtLimit = async (saved: SavedQuestion) => {
+      if (!absent || !atLimit) return;
+      const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
+      atLimit({ err: `${dialogRefusal(absent, saved)}\n`, out: REFUSED_AT_LIMIT });
+    };
+    await refuseAtLimit({
+      notStored: `the store gave no answer within ${PARK_LIMIT_MS / 1000} seconds`,
+    });
     try {
       const saved = await parkAskToolQuestions(
         cwd,
@@ -1459,6 +1478,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
       );
       if (!saved) return 'unbound';
       if (absent && saved !== 'empty') {
+        await refuseAtLimit('briefing');
         const shown = await rememberDialog(cwd, input.tool_input, io).catch(() => false);
         return refuseDialog(io, absent, shown ? 'shown' : 'briefing');
       }
@@ -1501,7 +1521,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
  * Stop is advisory. Before a dialog, 2 refuses a subagent's question or one where nobody sits; every
- * failure only warns (T16862).
+ * failure only warns, except that the time limit refuses, too, where nobody sits (T16862).
  */
 async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./ask-enforce-entry.js');
@@ -1515,11 +1535,13 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
   let stdin = '';
   try {
     // An installed hook without this flag takes the end of the process for a no.
-    if (rest.includes('--open-on-failure') && io.ownProcess)
-      (await import('./side-file-entry.js')).limitRun(PARK_LIMIT_MS);
+    const atLimit =
+      rest.includes('--open-on-failure') && io.ownProcess
+        ? (await import('./side-file-entry.js')).limitRun(PARK_LIMIT_MS)
+        : undefined;
     stdin = await io.readStdin();
     if (provider === 'claude-code') {
-      const observed = await observeQuestion(stdin, io);
+      const observed = await observeQuestion(stdin, io, false, atLimit);
       if (park) {
         if (observed === 'away') return 2;
         if (observed === 'child' || isSubagentInput(stdin, io)) {
