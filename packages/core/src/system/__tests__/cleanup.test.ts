@@ -97,6 +97,29 @@ describe('cleanupSystem logs target', () => {
     expect(remaining).toBe(1);
   });
 
+  it('keeps rows when archive fails and old config omits the flag', async () => {
+    await writeFile(
+      join(cleoDir, 'config.json'),
+      JSON.stringify({ logging: { auditRetentionDays: 30 } }),
+    );
+    const timestamp = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    await insertAuditRows(projectRoot, [{ id: 'old', timestamp, action: 'add', taskId: 'T1' }]);
+    const logs = join(cleoDir, 'backups', 'logs');
+    await mkdir(join(cleoDir, 'backups'), { recursive: true });
+    await writeFile(logs, 'not a directory');
+    const rotated = join(cleoDir, 'audit-log-2026-01-01.json');
+    await writeFile(rotated, '{}');
+
+    expect(await cleanupSystem(projectRoot, { target: 'logs' })).toMatchObject({
+      prunedRows: 0,
+      archivedRows: 0,
+      deleted: 0,
+      pruneError: 'archive_failed',
+    });
+    expect(await countAuditRows(projectRoot)).toBe(1);
+    await expect(access(rotated)).resolves.toBeUndefined();
+  });
+
   it('does not prune or delete when dryRun=true', async () => {
     await writeFile(
       join(cleoDir, 'config.json'),
