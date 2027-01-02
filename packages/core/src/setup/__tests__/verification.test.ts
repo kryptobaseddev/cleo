@@ -24,7 +24,7 @@
  * @epic T9591
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _resetCleoPlatformPathsCache } from '@cleocode/paths';
@@ -93,7 +93,7 @@ function restoreEnv(): void {
  * Create an isolated temp directory and pin env vars so writes never touch
  * the real developer environment.
  *
- * Returns the `.cleo` directory path so tests can pre-populate `brain.db`.
+ * Returns the `.cleo` directory path so tests can pre-populate `cleo.db`.
  */
 function makeTempRoot(): { root: string; projectRoot: string; cleoDir: string } {
   const root = join(
@@ -524,11 +524,10 @@ describe('verification section — signaldock-reachability check', () => {
 });
 
 describe('verification section — brain-db check', () => {
-  it('PASS when brain.db exists', async () => {
+  it('PASS with just the consolidated store', async () => {
     const { projectRoot, cleoDir } = makeTempRoot();
     stubPool(0);
-    // Create a dummy brain.db file.
-    writeFileSync(join(cleoDir, 'brain.db'), 'SQLite format 3\x00');
+    writeFileSync(join(cleoDir, 'cleo.db'), 'SQLite format 3\x00');
 
     const runner = new WizardRunner([createVerificationSection()]);
     const io = new StubWizardIO();
@@ -537,11 +536,23 @@ describe('verification section — brain-db check', () => {
     expect(io.infos.some((m) => m.includes('brain-db') && m.includes('PASS'))).toBe(true);
   });
 
-  it('FAIL when brain.db is missing', async () => {
-    const { projectRoot } = makeTempRoot();
+  it('FAIL with only a retired store, without creating cleo.db', async () => {
+    const { projectRoot, cleoDir } = makeTempRoot();
     stubPool(0);
-    // brain.db deliberately not created.
+    writeFileSync(join(cleoDir, 'brain.db'), 'retired');
 
+    const runner = new WizardRunner([createVerificationSection()]);
+    const io = new StubWizardIO();
+    await runner.runSection('verification', io, { nonInteractive: false, projectRoot });
+
+    expect(io.infos.some((m) => m.includes('brain-db') && m.includes('FAIL'))).toBe(true);
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(false);
+  });
+
+  it('FAIL when cleo.db is a directory', async () => {
+    const { projectRoot, cleoDir } = makeTempRoot();
+    stubPool(0);
+    mkdirSync(join(cleoDir, 'cleo.db'));
     const runner = new WizardRunner([createVerificationSection()]);
     const io = new StubWizardIO();
     await runner.runSection('verification', io, { nonInteractive: false, projectRoot });
@@ -572,7 +583,7 @@ describe('verification section — summary line', () => {
     // Set up a nearly all-PASS environment.
     stubPool(1);
     stubLoadConfigOk();
-    writeFileSync(join(cleoDir, 'brain.db'), 'SQLite format 3\x00');
+    writeFileSync(join(cleoDir, 'cleo.db'), 'SQLite format 3\x00');
     // No harness → harness-reach SKIP. SignalDock disabled → SKIP.
     stubConfigValues({
       'harness.active': undefined,

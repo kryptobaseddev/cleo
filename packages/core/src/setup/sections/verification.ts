@@ -16,8 +16,7 @@
  *                                  Code → `claude` found on PATH (PATHEXT-aware).
  *   5. **signaldock-reach**    — if `signaldock.enabled`, HTTP GET to
  *                                `<endpoint>/health` (3 s); SKIP otherwise.
- *   6. **brain-db**            — `brain.db` exists on disk and opens
- *                                without error.
+ *   6. **brain-db**            — `cleo.db` is a readable file.
  *
  * Each check yields a {@link VerificationCheck} carrying `PASS`, `FAIL`, or
  * `SKIP`. The runner aggregates results and surfaces them via {@link WizardIO}:
@@ -33,9 +32,6 @@
  * @see `cleo docs fetch e-cleo-setup-v2` §4.9, §5.2 T9594
  */
 
-import { existsSync } from 'node:fs';
-import { access } from 'node:fs/promises';
-import { join } from 'node:path';
 import { findOnPath } from '@cleocode/paths';
 import {
   conduitFetch,
@@ -44,7 +40,7 @@ import {
 } from '../../conduit/cloud-endpoint.js';
 import { getConfigValue, loadConfig } from '../../config.js';
 import { getCredentialPool } from '../../llm/credential-pool.js';
-import { resolveCleoDir } from '../../paths.js';
+import { readableProjectDbPath, resolveCleoDir } from '../../paths.js';
 import type {
   WizardIO,
   WizardOptions,
@@ -357,38 +353,17 @@ async function runAgentRegistryReachabilityCheck(cwd?: string): Promise<Verifica
   }
 }
 
-/**
- * Check 6 — BRAIN database is present and opens cleanly.
- *
- * We perform a lightweight existence + read-access check rather than a full
- * Drizzle open (which would trigger migrations). The section must remain
- * read-only (VERIF-1).
- *
- * @internal
- */
+/** Keep the brain-db result key for wizard clients after store consolidation. */
 async function runBrainDbCheck(cwd?: string): Promise<VerificationCheck> {
   const name = 'brain-db';
   try {
-    const cleoDir = resolveCleoDir(cwd);
-    const dbPath = join(cleoDir, 'brain.db');
-
-    if (!existsSync(dbPath)) {
-      return {
-        name,
-        status: 'FAIL',
-        message: `brain.db not found at ${dbPath} — run cleo init`,
-      };
-    }
-
-    // Verify read access — access(path, fs.constants.R_OK) is sufficient.
-    await access(dbPath);
-
-    return { name, status: 'PASS', message: `brain.db accessible at ${dbPath}` };
+    const dbPath = await readableProjectDbPath(resolveCleoDir(cwd));
+    return { name, status: 'PASS', message: `cleo.db accessible at ${dbPath}` };
   } catch (err) {
     return {
       name,
       status: 'FAIL',
-      message: `brain.db check failed: ${err instanceof Error ? err.message : String(err)}`,
+      message: `cleo.db check failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 }

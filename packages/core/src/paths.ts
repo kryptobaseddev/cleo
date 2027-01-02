@@ -28,6 +28,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { access, constants, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir, hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -145,6 +146,19 @@ export function runWithWorktreeScopeFromEnv<T>(fn: () => T): T {
   if (!wtRoot) return fn();
   const projHash = process.env['CLEO_PROJECT_HASH'] ?? '';
   return worktreeScope.run({ worktreeRoot: wtRoot, projectHash: projHash }, fn);
+}
+
+/**
+ * Return the project store path after checking read access without opening or migrating it.
+ *
+ * @internal
+ */
+export async function readableProjectDbPath(cleoDir: string): Promise<string> {
+  const path = join(cleoDir, 'cleo.db');
+  // @sync-invariant none:local-only Setup and registry diagnostics only inspect a local file.
+  if (!(await stat(path)).isFile()) throw new Error(`Expected a regular file at ${path}`);
+  await access(path, constants.R_OK);
+  return path;
 }
 
 /**

@@ -5,8 +5,8 @@
  * Five sequential steps, each failing gracefully so one broken project
  * cannot abort the others:
  *
- *   Step 1 – NEXUS integrity check: every registered project's tasks.db,
- *             brain.db, and project-info.json are accessible and valid.
+ *   Step 1 – NEXUS integrity check: each local project has a readable cleo.db
+ *             and parseable project-info.json.
  *   Step 2 – Temp-project GC: projects with no recent activity (> 30 days),
  *             no .git directory, and no recent file changes are flagged in
  *             ~/.local/share/cleo/audit/temp-gc.jsonl.  Auto-delete is
@@ -40,7 +40,7 @@ import { join } from 'node:path';
 import { getLogger } from '../logger.js';
 import { projectLastActivity } from '../nexus/project-activity.js';
 import { nexusList, nexusUnregister } from '../nexus/registry.js';
-import { getCleoHome } from '../paths.js';
+import { getCleoHome, readableProjectDbPath } from '../paths.js';
 import { pruneOrphanedWorktrees } from '../spawn/branch-lock.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -69,7 +69,7 @@ const LOG = 'cross-project-hygiene';
 export interface NexusIntegrityResult {
   /** Total registered projects examined (projects on another machine are not). */
   total: number;
-  /** Projects whose tasks.db, brain.db, and project-info.json are all healthy. */
+  /** Projects whose cleo.db and project-info.json are all healthy. */
   healthy: number;
   /** Projects with at least one accessibility failure. */
   degraded: number;
@@ -273,8 +273,7 @@ async function appendAuditLine(auditPath: string, record: unknown): Promise<void
  *
  * Tests:
  *   • Project directory exists on disk.
- *   • `.cleo/tasks.db` is readable.
- *   • `.cleo/brain.db` is readable (optional — warn if missing).
+ *   • `.cleo/cleo.db` is a readable file.
  *   • `.cleo/project-info.json` is parseable JSON.
  *
  * Never throws.
@@ -321,16 +320,10 @@ export async function runNexusIntegrityCheck(): Promise<NexusIntegrityResult> {
 
     const cleoDir = join(proj.path, '.cleo');
 
-    // tasks.db readable?
-    const tasksDb = join(cleoDir, 'tasks.db');
-    if (!existsSync(tasksDb)) {
-      problems.push('tasks.db missing');
-    }
-
-    // brain.db readable? (warn only)
-    const brainDb = join(cleoDir, 'brain.db');
-    if (!existsSync(brainDb)) {
-      problems.push('brain.db missing');
+    try {
+      await readableProjectDbPath(cleoDir);
+    } catch {
+      problems.push('cleo.db missing or unreadable');
     }
 
     // project-info.json parseable?
@@ -465,7 +458,7 @@ interface EpicRecord {
  * Detect epics with similar titles across registered projects.
  *
  * Algorithm:
- *   1. For each registered project, load epic titles from tasks.db via getTaskAccessor.
+ *   1. For each registered project, load epic titles via getTaskAccessor.
  *   2. Build n-gram sets for each normalised title.
  *   3. Group by Jaccard similarity ≥ {@link DUPLICATE_EPIC_SIMILARITY_THRESHOLD}.
  *   4. Groups spanning ≥ 2 distinct projects are returned as duplicates.

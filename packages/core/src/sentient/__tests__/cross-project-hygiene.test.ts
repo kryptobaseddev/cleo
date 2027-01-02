@@ -13,7 +13,7 @@
  * @task T1637
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -85,17 +85,14 @@ function makeTmpDir(): string {
 async function makeProject(
   parent: string,
   name: string,
-  opts: { tasksDb?: boolean; brainDb?: boolean; projectInfo?: boolean | 'invalid' } = {},
+  opts: { store?: boolean; projectInfo?: boolean | 'invalid' } = {},
 ): Promise<string> {
   const root = join(parent, name);
   const cleoDir = join(root, '.cleo');
   await mkdir(cleoDir, { recursive: true });
 
-  if (opts.tasksDb !== false) {
-    writeFileSync(join(cleoDir, 'tasks.db'), 'placeholder');
-  }
-  if (opts.brainDb !== false) {
-    writeFileSync(join(cleoDir, 'brain.db'), 'placeholder');
+  if (opts.store !== false) {
+    writeFileSync(join(cleoDir, 'cleo.db'), 'placeholder');
   }
   if (opts.projectInfo === 'invalid') {
     writeFileSync(join(cleoDir, 'project-info.json'), 'not-json');
@@ -150,7 +147,7 @@ describe('runNexusIntegrityCheck', () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  it('reports healthy when all files present', async () => {
+  it('reports healthy with just cleo.db and project-info.json', async () => {
     const root = await makeProject(tmp, 'proj-healthy');
     vi.spyOn(nexusRegistry, 'nexusList').mockResolvedValueOnce([
       mockProject('aaa111', root, 'proj-healthy'),
@@ -175,15 +172,23 @@ describe('runNexusIntegrityCheck', () => {
     expect(result.issues[0]?.problems[0]).toMatch(/not reachable/i);
   });
 
-  it('reports degraded when tasks.db missing', async () => {
-    const root = await makeProject(tmp, 'proj-notasks', { tasksDb: false });
+  it('ignores retired stores and never initializes a missing local store', async () => {
+    const root = await makeProject(tmp, 'proj-retired', { store: false });
+    const cleoDir = join(root, '.cleo');
+    writeFileSync(join(cleoDir, 'tasks.db'), 'retired');
+    writeFileSync(join(cleoDir, 'brain.db'), 'retired');
+    const healthy = await makeProject(tmp, 'proj-current');
     vi.spyOn(nexusRegistry, 'nexusList').mockResolvedValueOnce([
-      mockProject('ccc333', root, 'proj-notasks'),
+      mockProject('ccc333', root, 'proj-retired'),
+      mockProject('ddd444', healthy, 'proj-current'),
     ]);
 
     const result = await runNexusIntegrityCheck();
     expect(result.degraded).toBe(1);
-    expect(result.issues[0]?.problems).toContain('tasks.db missing');
+    expect(result.healthy).toBe(1);
+    expect(result.issues[0]?.projectPath).toBe(root);
+    expect(result.issues[0]?.problems).toEqual(['cleo.db missing or unreadable']);
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(false);
   });
 
   it('reports degraded when project-info.json is invalid JSON', async () => {
