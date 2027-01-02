@@ -14,7 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** What the curator was shown, and what it answers. */
 const model = vi.hoisted(() => ({
-  setUp: true,
+  /** What the resolver finds, and what logins are stored. */
+  resolved: {} as Record<string, unknown>,
+  logins: [] as Array<{ disabled?: boolean }>,
   seen: [] as Array<Array<{ id: string; age_days: number; text: string }>>,
   answer: (_ids: string[]): string | null => null,
 }));
@@ -30,8 +32,14 @@ vi.mock('../../llm/role-executor.js', () => ({
 
 vi.mock('../../llm/role-resolver.js', async (original) => ({
   ...(await original<typeof import('../../llm/role-resolver.js')>()),
-  resolveLLMForRole: async () => (model.setUp ? { credential: {}, sealedCredential: {} } : {}),
+  resolveLLMForRole: async () => model.resolved,
 }));
+vi.mock('../../llm/credentials-store.js', async (original) => ({
+  ...(await original<typeof import('../../llm/credentials-store.js')>()),
+  listCredentials: async () => model.logins,
+}));
+
+const NONE = { source: 'implicit-fallback', credential: null };
 
 import { runConsolidation } from '../brain-lifecycle.js';
 import { rollbackObservationSupersede } from '../observation-supersede.js';
@@ -60,7 +68,7 @@ const warned = (): string => vi.mocked(console.warn).mock.calls.flat().join('\n'
 describe('the model prune of a dream (T16870)', () => {
   beforeEach(async () => {
     model.seen.length = 0;
-    model.setUp = true;
+    Object.assign(model, { resolved: { source: 'cross-provider', credential: {} }, logins: [] });
     model.answer = () => null;
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-model-prune-'));
@@ -217,11 +225,25 @@ describe('the model prune of a dream (T16870)', () => {
   });
 
   it.each([
-    ['no model is set up', { setUp: false, callModels: true }],
-    ['the run may not call one', { setUp: true, callModels: false }],
-  ])('when %s the rule decides, and the run says so', async (_what, { setUp, callModels }) => {
-    model.setUp = setUp;
-    const result = await runConsolidation(tempDir, null, 'manual', { ...RUN, callModels });
+    [
+      'a configured model that is stopped or has no login',
+      { resolved: { source: 'role', credential: null } },
+    ],
+    ['a login that has expired', { resolved: NONE, logins: [{}] }],
+  ])('with %s no stale memory ends: it is set up and only does not answer', async (_what, state) => {
+    Object.assign(model, state);
+    const result = await runConsolidation(tempDir, null, 'manual', RUN);
+    expect(result.sleepConsolidation).toMatchObject({ pruned: 0, pruneDecidedBy: 'nobody' });
+    expect([ended(), result.failedSteps?.map(({ step }) => step)]).toEqual([[], ['3']]);
+  });
+
+  it.each([
+    ['no model is set up', { resolved: NONE }, {}],
+    ['the only login was switched off', { resolved: NONE, logins: [{ disabled: true }] }, {}],
+    ['the run may not call one', {}, { callModels: false }],
+  ])('when %s the rule decides, and the run says so', async (_what, state, options) => {
+    Object.assign(model, state);
+    const result = await runConsolidation(tempDir, null, 'manual', { ...RUN, ...options });
     expect(result.sleepConsolidation).toMatchObject({ pruned: 0, pruneDecidedBy: 'rule' });
     expect(result.tierPromotions.evicted).toHaveLength(4);
     expect(result.failedSteps).toBeUndefined();

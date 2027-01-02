@@ -738,11 +738,17 @@ async function stepMergeDuplicates(
 // Step 2: Prune Stale Entries
 // ============================================================================
 
-/** Whether a model is set up for the dream: its provider has a credential. */
+/**
+ * Whether a model is set up for the dream, whatever became of it: the configuration names one, one
+ * was found, or a login is stored. A stopped local model and an expired login are set up as well,
+ * they only do not answer. A local model that no configuration names leaves no trace once it stops.
+ */
 async function hasModel(projectRoot: string): Promise<boolean> {
   const { resolveLLMForRole } = await import('../llm/role-resolver.js');
-  const { credential, sealedCredential } = await resolveLLMForRole(SLEEP_ROLE, { projectRoot });
-  return Boolean(credential && sealedCredential);
+  const { source, credential } = await resolveLLMForRole(SLEEP_ROLE, { projectRoot });
+  if (source !== 'implicit-fallback' || credential) return true;
+  const { listCredentials } = await import('../llm/credentials-store.js');
+  return (await listCredentials()).some(({ disabled }) => disabled !== true);
 }
 
 /** What the model is shown of one candidate: the text columns of its table. */
