@@ -294,9 +294,9 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
   const text = body?.bytes.toString('utf8') ?? '';
   const about = task && { taskId: task.id, slug: row.slug, text };
   const { planGoal, planNext } = await import('./context.js');
-  // The step the last save gave and a goal of another project are read as briefing reads them.
+  // The step the last save gave and the goal a plan names are read as briefing reads them.
   const asked = about && (await planGoal(root, about).catch(() => null));
-  const running = asked && 'missing' in asked ? null : asked;
+  const running = asked && 'elsewhere' in asked ? null : asked;
   const known = about && (await planNext(root, about, running).catch(() => null));
   const free = first && {
     text: first.text,
@@ -325,7 +325,7 @@ async function readView(shared: Shared, row: OpenPlanRow): Promise<HeldPlan> {
         ? null
         : { what: waits, ...(question && { read: `cleo ask show ${question}` }) },
     goal: running ? goalOf(running) : (found?.goal ?? null),
-    ...(asked && 'missing' in asked && !found && { goalMissing: asked.missing }),
+    ...(asked && 'elsewhere' in asked && !found && { goalElsewhere: asked.elsewhere }),
     change,
     open: `cleo plan ${ref}`,
     version: row.slug ? ((await readDocHeadVersionUid(root, row.slug)) ?? null) : null,

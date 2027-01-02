@@ -368,6 +368,16 @@ interface Entry {
   deadline: number;
 }
 
+/** How the source of a part begins that an agent of another project wrote here ({@link writePart}). */
+const PART_SOURCE = 'from:';
+
+/**
+ * Whether a save came as a part from another project. It tells this project something, and its
+ * steps are those of the agent there (T16858).
+ */
+export const isFromElsewhere = ({ source }: Pick<SavedState, 'source'>): boolean =>
+  source.startsWith(PART_SOURCE);
+
 /** What is left of the caller's time. */
 function timeLeft(deadline: number): number {
   const left = Math.floor(deadline - performance.now());
@@ -484,7 +494,7 @@ async function writePart(
     if (root === undefined) throw error;
     const { id, masked } = await writeState(root, {
       ...entry,
-      source: `from:${from}:${entry.source}`,
+      source: `${PART_SOURCE}${from}:${entry.source}`,
       text: part.text,
       task: part.task,
     });

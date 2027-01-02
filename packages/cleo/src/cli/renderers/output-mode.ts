@@ -616,7 +616,7 @@ export function renderSummary(data: unknown, operation?: string): OutputModeResu
         plan.people.join(', ') || 'nobody',
         plan.next && `next ${truncateString(plan.next.text.replace(/\s+/gu, ' '), 80)}`,
         plan.waitsFor && `waits for ${plan.waitsFor.what}`,
-        plan.goalMissing && `goal ${plan.goalMissing}`,
+        plan.goalElsewhere && `names ${plan.goalElsewhere}`,
       ]
         .filter(Boolean)
         .join(' | '),

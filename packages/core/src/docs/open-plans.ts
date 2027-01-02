@@ -42,21 +42,19 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
   try {
     const { planGoal, planNext } = await import('../plan/context.js');
     const asked = await planGoal(root, plan);
-    const missing = asked && 'missing' in asked ? asked.missing : undefined;
-    const goal = asked && !('missing' in asked) ? asked : null;
+    const elsewhere = asked && 'elsewhere' in asked ? asked.elsewhere : undefined;
+    const goal = asked && !('elsewhere' in asked) ? asked : null;
     const next = await planNext(root, plan, goal);
-    // Only its files are read there, so an end recorded in that store is not known here.
-    const where = goal?.project ? `, project ${goal.project}, as its files say` : '';
     const source =
       next?.source === 'save'
         ? `last save: cleo save --show ${next.ref}`
         : next?.source === 'plan-change'
           ? `the plan was changed, version ${next.ref}`
           : `${next?.ref}, first open criterion of ${goal ? `goal ${goal.slug}` : plan.taskId}`;
-    if (!goal && !next && !missing) return undefined;
+    if (!goal && !next && !elsewhere) return undefined;
     return {
-      ...(goal && { goal: `${goal.slug} (${goal.status}${where}): ${goal.continue}` }),
-      ...(missing && { goal: missing }),
+      ...(goal && { goal: `${goal.slug} (${goal.status}): ${goal.continue}` }),
+      ...(elsewhere && { elsewhere }),
       ...(next && { next: `${next.text} (${source})` }),
     };
   } catch {

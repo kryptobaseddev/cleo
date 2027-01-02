@@ -19,6 +19,7 @@ import { bindTasksDomain, closeAllDatabases, hasSavedRecords } from '../../store
 import { SYNC_CATALOG } from '../../store/sync/merge/sync-catalog.generated.js';
 import { classifyTable } from '../../store/table-classification.js';
 import {
+  isFromElsewhere,
   listSavedStates,
   parseSaveInput,
   readSavedState,
@@ -201,6 +202,12 @@ describe('saveState', () => {
     // The part does not take the place of what the agent saves there itself.
     const own = await saveState({ project: other, agent: 'lead', text: 'own' });
     expect(own.replaced).toBeUndefined();
+    // And it is known as one that came from elsewhere (T16858).
+    const inOther = await listSavedStates(other);
+    expect(inOther.map((state) => [state.text, isFromElsewhere(state)])).toEqual([
+      ['own', false],
+      ['for two', true],
+    ]);
   });
 
   it('keeps the parts of two projects with one display name apart', async () => {

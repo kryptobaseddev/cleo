@@ -42,10 +42,13 @@ export interface FoundPlanGoal extends PlanGoal {
   readonly found: OpenGoal;
 }
 
-/** The plan names a goal of another project, and that project has no such open goal. */
-export interface MissingPlanGoal {
-  /** Says so, with the command that lists the goals there. */
-  readonly missing: string;
+/**
+ * The plan names a goal of another project. It is no goal of this plan: who follows its command or
+ * its next step works in the wrong project (T16858).
+ */
+export interface GoalElsewhere {
+  /** Names the goal and its project, or that none is open there. Never a command. */
+  readonly elsewhere: string;
 }
 
 const oneLine = (text: string): string => {
@@ -218,16 +221,17 @@ async function goalOnOtherLine(root: string, text: string, projects: readonly Na
 /**
  * The goal of a plan: the one made from it, else one that serves its task, else one its text names, by its name or in a
  * goal command with a task. A task the text only mentions is no link. Only then, and never for a
- * caller of another computer, a goal of another project. A line that names another project speaks of the goals there.
+ * caller of another computer, a goal of another project, which is only named. A line that names another project speaks
+ * of the goals there.
  *
  * @param projectRoot - Project root.
  * @param plan - The plan.
- * @returns The goal with the command that goes on with it, that a named one is missing, or `null`.
+ * @returns The goal of this project with the command that goes on with it, what the plan names elsewhere, or `null`.
  */
 export async function planGoal(
   projectRoot: string,
   plan: PlanText,
-): Promise<FoundPlanGoal | MissingPlanGoal | null> {
+): Promise<FoundPlanGoal | GoalElsewhere | null> {
   const root = realpathSync(projectRoot);
   const all = (await openGoals(root)).filter(({ inHarness }) => !inHarness);
   // One that can go on stands before one that stopped short.
@@ -260,34 +264,43 @@ export async function planGoal(
       ? undefined
       : (goalOnItsLine(ours, projects, 'isOn') ??
         (await goalOnOtherLine(root, free, projects).catch(() => undefined))));
-  const goal = own ?? elsewhere?.goal;
-  if (!goal) {
+  if (!own) {
+    // Only its files are read there, so an end recorded in that store is not known here.
+    if (elsewhere)
+      return {
+        elsewhere: `goal ${elsewhere.goal.slug} in project ${elsewhere.project} (${elsewhere.goal.run.status}, as its files say), not work of this project`,
+      };
     // No other goal stands in for the one a command names in its project.
     const asked = lines.filter((line) => line.replace(ANY_GOAL_COMMAND, '') !== line);
     const project = isForThisComputer() && projects.find(({ owns }) => asked.some(owns));
-    if (!project) return null;
-    const read = `cd ${shellQuote(project.root)} && cleo goal status --open`;
-    return { missing: `none found in project ${project.name}: ${read}` };
+    return project
+      ? { elsewhere: `a goal in project ${project.name} that is not open there` }
+      : null;
   }
-  const go = continueWith(goal, goal.root);
-  const folder = goal.root === root ? '' : `cd ${shellQuote(goal.root)} && `;
+  const go = continueWith(own, own.root);
+  const folder = own.root === root ? '' : `cd ${shellQuote(own.root)} && `;
   return {
-    slug: goal.slug,
-    status: goal.run.status,
-    ...(elsewhere && { project: elsewhere.project }),
-    continue: go ? `${folder}${go}` : (undriven(goal) ?? 'cleo goal status --open'),
-    found: goal,
+    slug: own.slug,
+    status: own.run.status,
+    continue: go ? `${folder}${go}` : (undriven(own) ?? 'cleo goal status --open'),
+    found: own,
   };
 }
 
-/** The step of the newest save about the plan. A save that gives none hides no older one. */
+/**
+ * The step of the newest save about the plan. A save that gives none hides no older one, and one
+ * that came from another project gives a step of the agent there, not of this plan (T16858).
+ */
 async function savedStep(
   root: string,
   plan: PlanText,
 ): Promise<{ readonly at: number; readonly next: PlanNext } | undefined> {
-  const { listSavedStates, SAVED_STATE_KIND } = await import('../sessions/save-state.js');
-  for (const { id, kind, taskId, links, text, createdAt } of await listSavedStates(root)) {
-    if (kind !== SAVED_STATE_KIND) continue;
+  const { isFromElsewhere, listSavedStates, SAVED_STATE_KIND } = await import(
+    '../sessions/save-state.js'
+  );
+  for (const save of await listSavedStates(root)) {
+    const { id, kind, taskId, links, text, createdAt } = save;
+    if (kind !== SAVED_STATE_KIND || isFromElsewhere(save)) continue;
     const about =
       taskId === plan.taskId ||
       links.tasks.includes(plan.taskId) ||
