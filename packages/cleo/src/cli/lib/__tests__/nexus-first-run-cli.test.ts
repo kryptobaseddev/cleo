@@ -631,6 +631,7 @@ describe('human summary', () => {
       'declined',
       'link-failed',
       'backup-failed',
+      'on-hold',
       'restore-failed',
     ] as const) {
       expect(nexusFirstRunSummary(LOGIN, firstRun({ state, nextCommand: 'NEXT-CMD' }))).toContain(

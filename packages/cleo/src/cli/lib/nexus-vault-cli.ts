@@ -22,6 +22,7 @@ import type {
   CloudLeaseReleaseResult,
   CloudNumberReport,
   CloudPushResult,
+  CloudRepairResult,
   CloudRestoreNext,
   CloudRestoreResult,
   CloudSyncPushEnableResult,
@@ -107,6 +108,36 @@ export async function runCloudPush(args: Args): Promise<void> {
 }
 
 /**
+ * `cleo cloud repair start|finish` (T16391).
+ *
+ * @param args - Parsed args.
+ */
+export async function runCloudRepair(args: Args): Promise<void> {
+  const action = stringArg(args, 'action');
+  if (action !== 'start' && action !== 'finish') {
+    failNexus(
+      Object.assign(new Error(`unknown action '${action}'`), {
+        code: 'E_VALIDATION',
+        fix: 'use `cleo cloud repair start` or `cleo cloud repair finish`',
+      }),
+      'cloud.repair',
+    );
+  }
+  await runCloudRead<CloudRepairResult>(
+    `cloud.repair.${action}`,
+    async () => {
+      const m = await import(/* webpackIgnore: true */ '@cleocode/core/cloud/nexus-repair-hold.js');
+      const opts = { apiUrl: nexusApiUrlArg(args) };
+      return action === 'start' ? m.startCloudRepair(opts) : m.finishCloudRepair(opts);
+    },
+    (r) =>
+      r.status === 'finished'
+        ? `The repaired project is uploaded (snapshot ${r.checkpointId}) and the hold is over: other computers may sync again.`
+        : `This project is on hold in Cleo Nexus since ${r.since} for a repair on this computer. Repair it, then run \`cleo cloud repair finish\`.`,
+  );
+}
+
+/**
  * `cleo sync enable push [--scope]`: record the store's genesis cut and push
  * its genesis checkpoint (T12343 S4-1b), turning capture, sealing and pull
  * on with it (T13549).
@@ -116,11 +147,18 @@ export async function runCloudPush(args: Args): Promise<void> {
 export async function runSyncEnablePush(args: Args): Promise<void> {
   await runCloudRead<CloudSyncPushEnableResult>(
     'sync.enable.push',
-    async () => (await vaultModule()).enableSyncPush(common(args, 'sync.enable.push')),
+    async () =>
+      (await vaultModule()).enableSyncPush({
+        ...common(args, 'sync.enable.push'),
+        onHeld: (w) =>
+          process.stderr.write(`Turning sync on by hand. ${terminalSafe(w.message)}\n`),
+      }),
     (r) =>
       r.status === 'already'
         ? `Push is already on for ${r.streamId} (genesis cut at capture ${r.cut}).`
-        : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
+        : r.status === 'kept-off'
+          ? `Nothing was sent for ${r.streamId}. ${terminalSafe(r.warnings.at(-1)?.message ?? '')}`
+          : `Push is on for ${r.streamId}: genesis cut at capture ${r.cut}, checkpoint ${r.snapshot?.checkpointId}${r.status === 'resumed' ? ' (resumed)' : ''}.`,
   );
 }
 
@@ -198,7 +236,9 @@ export async function runCloudSync(args: Args): Promise<void> {
         .flatMap((st) => [
           st.status === 'synced'
             ? `${st.streamId}: sent ${st.sent} segment(s), received ${st.received}, applied ${st.applied}${st.held > 0 ? `, ${st.held} held` : ''}${st.conflicts > 0 ? `, ${st.conflicts} in conflict` : ''} (at ${st.after} of ${st.head}).`
-            : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
+            : st.refusedKind === 'held' && st.refused
+              ? terminalSafe(st.refused)
+              : `${st.streamId ?? st.scope}: ${st.status}${st.refused ? ` (${st.refused})` : ''}.`,
           ...(st.numbers ? numberLines(st.numbers).map(terminalSafe) : []),
         ])
         .join('\n'),

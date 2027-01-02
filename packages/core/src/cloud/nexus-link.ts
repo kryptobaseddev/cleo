@@ -4,8 +4,8 @@
  *
  * ## What is sent
  *
- * `POST /v1/projects` with `{ projectId, label }`, plus `initialKey` for a
- * new project:
+ * `POST /v1/projects` with `{ projectId, label }`, plus `remoteUrl` for a
+ * hosted repository and `initialKey` for a new project:
  *
  * - `projectId` is the tracked, immutable `.cleo/project-id`
  *   (`readDeclaredProjectIdentity`), the key the server stores projects under,
@@ -22,7 +22,13 @@
  *   unlock the account key) gets it from its first `cleo cloud push`
  *   (cleo-nexus #33).
  *
- * No filesystem path, git remote or directory layout is ever sent.
+ * - `remoteUrl` (T16373) is the `origin` address in plaintext, only as
+ *   `host/owner/repo` ({@link sharedGitAddress}), so another computer finds the
+ *   project by its clone. Left out for any other remote, and for a project
+ *   whose sync was turned off by hand; such a project's re-link sends no
+ *   registration at all and only attaches this copy.
+ *
+ * No filesystem path, git user, credential or directory layout is ever sent.
  *
  * ## Idempotency
  *
@@ -55,6 +61,7 @@ import {
 } from '@cleocode/contracts/nexus-cloud.js';
 import { type DeclaredProjectIdentity, readDeclaredProjectIdentity } from '@cleocode/paths';
 import { shellQuote } from '../lib/shell-quote.js';
+import { findGitRemoteUrl, sharedGitAddress } from '../nexus/identity.js';
 import { resolveOrCwd, resolveStoreCleoDir } from '../paths.js';
 import { getProjectDisplayName } from '../project-info.js';
 import { withLock } from '../store/file-utils.js';
@@ -435,7 +442,7 @@ async function newInitialProjectKey(
 }
 
 /**
- * Register the project with Nexus (label only, never a path; a new project
+ * Register the project with Nexus (label and `host/owner/repo`, never a path; a new project
  * with its first data key when the server takes it) and persist the binding
  * in `.cleo/nexus-link.json`. Idempotent.
  *
@@ -469,10 +476,10 @@ export async function linkProjectToNexus(
       'run `cleo init` or `cleo upgrade` to assign one',
     );
   }
+  // Read before credential upgrade or registration. Status imports the link reader.
+  const { readNexusLocalReplicaId } = await import('./nexus-cloud-status.js');
+  const local = await readNexusLocalReplicaId(projectRoot);
   if (opts.rebind !== true) {
-    // Read before credential upgrade or registration. Status imports the link reader.
-    const { readNexusLocalReplicaId } = await import('./nexus-cloud-status.js');
-    const local = await readNexusLocalReplicaId(projectRoot);
     if (local.unreadable) {
       // @sync-invariant none:local-only an unreadable local binding is not proof the store is unbound
       throw new NexusAccountError(
@@ -506,12 +513,29 @@ export async function linkProjectToNexus(
 
   const projectId = identity.projectId;
   const label = resolveLinkLabel(projectRoot, opts.label);
+  // T16373: a project whose sync was turned off by hand sends no address, and an existing link
+  // keeps what Cleo Nexus has. A store that cannot be read may be such a project.
+  const offByHand = local.offByHand === true || local.unreadable;
+  const linked = offByHand ? readNexusProjectLink(projectRoot, apiUrl) : null;
+  const kept = linked?.remoteProjectId === projectId ? linked : null;
+  const remoteUrl = offByHand ? null : sharedGitAddress(await findGitRemoteUrl(projectRoot));
 
   const warnings: string[] = handle ? [...handle.warnings] : [];
+  if (offByHand) {
+    const why = local.unreadable
+      ? 'the project store could not be read'
+      : 'sync is turned off by hand here';
+    warnings.push(
+      kept
+        ? `${why}, so the name and Git address in Cleo Nexus were left as they are`
+        : `${why}, so the Git address was not sent`,
+    );
+  }
   // Onboarding B: a new project is registered with its first data key. A 9.24
   // session has no account key, so it never sends one.
   let initialKey: InitialProjectKey | undefined;
-  const probe = handle ? await probeInitialKey(opts, apiUrl, bearer, projectId) : 'no-key';
+  const probe =
+    handle && kept === null ? await probeInitialKey(opts, apiUrl, bearer, projectId) : 'no-key';
   if (probe === 'key') {
     const minted = await newInitialProjectKey(opts, apiUrl, projectId);
     if ('initialKey' in minted) initialKey = minted.initialKey;
@@ -527,13 +551,19 @@ export async function linkProjectToNexus(
     token: bearer,
     ...(opts.fetch ? { fetch: opts.fetch } : {}),
   });
-  let registered: Awaited<ReturnType<typeof registerProject>>;
+  let registered: Pick<
+    Awaited<ReturnType<typeof registerProject>>,
+    'streamId' | 'created' | 'initialKeyVersion'
+  > & { project: Pick<NexusProjectLink, 'organizationId' | 'label'> & { projectId: string } };
   try {
-    registered = await registerLinkedProject(http, {
-      projectId,
-      label,
-      ...(initialKey ? { initialKey } : {}),
-    });
+    registered = kept
+      ? { project: { ...kept, projectId }, streamId: kept.streamId, created: false }
+      : await registerLinkedProject(http, {
+          projectId,
+          label,
+          ...(remoteUrl !== null ? { remoteUrl } : {}),
+          ...(initialKey ? { initialKey } : {}),
+        });
   } catch (err) {
     throw deviceMode ? nexusApiErrorToAccountError(err) : toLinkError(err);
   }

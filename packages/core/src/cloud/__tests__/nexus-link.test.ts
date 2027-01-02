@@ -10,13 +10,16 @@
  * @task T12712
  */
 
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProjectDisplayName } from '../../project-info.js';
 import { withLock } from '../../store/file-utils.js';
+import { markSyncDisabled } from '../../store/sync/disable.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import {
   linkProjectToNexus,
@@ -207,6 +210,39 @@ describe('linkProjectToNexus', () => {
     // The 9.24 session (CLEO_NEXUS_DEVICE=0) cannot attach a replica.
     expect(result.replica).toBeNull();
     expect(result.warnings).toEqual([]);
+  });
+
+  it('sends the Git address as host/owner/repo, without user, token or port (T16373)', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: projectRoot });
+    git('init', '-q');
+    git('remote', 'add', 'origin', 'https://me:secret@github.com:443/Acme/Widget.git?x=secret');
+    const { fetchImpl, bodies } = mockProjects();
+    await linkProjectToNexus({ apiUrl: API, store, projectRoot, fetch: fetchImpl });
+    git('remote', 'set-url', 'origin', join(base, 'bare.git'));
+    await linkProjectToNexus({ apiUrl: API, store, projectRoot, fetch: fetchImpl });
+    expect(bodies).toEqual([
+      { projectId: PROJECT_ID, label: 'Team Board', remoteUrl: 'github.com/acme/widget' },
+      { projectId: PROJECT_ID, label: 'Team Board' },
+    ]);
+  });
+
+  it('a project whose sync is off by hand sends no address and updates no link (T16373)', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: projectRoot });
+    git('init', '-q');
+    git('remote', 'add', 'origin', 'https://github.com/acme/widget.git');
+    const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+    markSyncDisabled(db, { reason: 'large backlog' });
+    db.close();
+    const { fetchImpl, bodies } = mockProjects();
+    const link = (label?: string) =>
+      linkProjectToNexus({ apiUrl: API, store, projectRoot, fetch: fetchImpl, label });
+    const first = await link();
+    expect(first.warnings).toEqual([expect.stringContaining('Git address was not sent')]);
+    const again = await link('Renamed');
+    expect(bodies).toEqual([{ projectId: PROJECT_ID, label: 'Team Board' }]);
+    expect(again.alreadyLinked).toBe(true);
+    expect(again.link).toMatchObject({ label: 'Team Board', streamId: `project:${PROJECT_ID}` });
+    expect(again.warnings).toEqual([expect.stringContaining('were left as they are')]);
   });
 
   it('keeps other origins it cannot read, and cached replica fields, on rewrite (review L4)', async () => {

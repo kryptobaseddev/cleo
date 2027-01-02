@@ -147,6 +147,34 @@ describe('autoCloudSync (T13468)', () => {
     }
   });
 
+  it('a held project is neither a success nor a failure, and waits for the interval (T16382)', async () => {
+    let now = new Date();
+    const broken = synced();
+    broken.streams[0]!.status = 'failed';
+    await autoCloudSync(project, 'tick', seams({ now, sync: async () => broken }).opts);
+    expect(autoSyncWarning(home, [streamId])).not.toBeNull();
+    const response = synced();
+    Object.assign(response.streams[0]!, {
+      status: 'refused',
+      refused: 'on hold',
+      refusedKind: 'held',
+    });
+    now = new Date(now.getTime() + AUTO_SYNC_INTERVAL_MS);
+    const sync = vi.fn(async () => response);
+    const { opts } = seams({ now, sync });
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('synced');
+    expect(readAutoSyncState(home, streamId)).toEqual({
+      lastAttemptAt: now.toISOString(),
+      lastError: null,
+    });
+    expect(readAutoSyncState(home).lastOkAt).toBeDefined();
+    // The advice to run the sync again went with the old failure.
+    expect(autoSyncWarning(home, [streamId, 'global'])).toBeNull();
+    opts.now = new Date(now.getTime() + 60_000);
+    expect(await autoCloudSync(project, 'tick', opts)).toBe('throttled');
+    expect(sync).toHaveBeenCalledTimes(1);
+  });
+
   it('T15950 a skipped run uses its slot and keeps the last success and failure', async () => {
     const start = new Date();
     const response = synced();

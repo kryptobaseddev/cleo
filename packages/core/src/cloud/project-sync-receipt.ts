@@ -63,13 +63,23 @@ export async function projectSyncHint(root: string, db: DatabaseSync): Promise<P
   if (!replica || link.replicaId !== replica)
     return { text: 'Replica mismatch. Check cleo cloud status.' };
   const { projectStream } = await import('./streams.js');
+  const stream = link.streamId || projectStream(link.remoteProjectId);
+  const { readSyncHold, storeHoldLine } = await import('../store/sync/hold.js');
+  const hold = readSyncHold(db);
+  // T16382: the same line as cloud sync and cloud status. Its count may grow between two reads.
+  if (hold !== null)
+    return {
+      text: storeHoldLine(db, stream, replica, hold),
+      key: `held:${hold.source}:${hold.reason}:${hold.since}`,
+      ageReserve: 12,
+    };
   const { killSwitchVar, readSyncFlags, SYNC_FLAGS } = await import('../store/sync/flags.js');
   const flags = readSyncFlags(db);
   const off = SYNC_FLAGS.some(
     (f) => f !== 'sync.strict' && (!flags[f] || process.env[killSwitchVar(f)] === '0'),
   );
   const dbPath = join(dirname(path), 'cleo.db');
-  const file = receipt(api, dbPath, link.streamId || projectStream(link.remoteProjectId), replica);
+  const file = receipt(api, dbPath, stream, replica);
   const [transfer, idle] = await Promise.all(
     [file, `${file}.idle`].map((path) => readFile(path, 'utf8').catch(() => '')),
   );

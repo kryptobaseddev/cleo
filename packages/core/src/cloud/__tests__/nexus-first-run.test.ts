@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import type {
   CloudPushResult,
   CloudRestoreResult,
+  CloudWarning,
   NexusNamedProject,
   NexusProjectLink,
   NexusProjectLinkResult,
@@ -41,6 +42,7 @@ const defaults = vi.hoisted(() => ({
   link: vi.fn(),
   push: vi.fn(),
   enableSync: vi.fn(async () => ({})),
+  heldWarning: vi.fn(async () => null),
 }));
 vi.mock('../nexus-link.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-link.js')>();
@@ -48,7 +50,12 @@ vi.mock('../nexus-link.js', async (importOriginal) => {
 });
 vi.mock('../nexus-vault.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../nexus-vault.js')>();
-  return { ...mod, pushNexusVault: defaults.push, enableSyncPush: defaults.enableSync };
+  return {
+    ...mod,
+    pushNexusVault: defaults.push,
+    enableSyncPush: defaults.enableSync,
+    syncHeldWarning: defaults.heldWarning,
+  };
 });
 
 const API = 'https://api.nexus.test';
@@ -184,6 +191,7 @@ function stubs() {
       restoreResult(),
     ),
     cloudBackup: vi.fn(async () => false),
+    heldWarning: vi.fn(async (_q: unknown): Promise<CloudWarning | null> => null),
     listProjects: vi.fn(
       async (): Promise<NexusNamedProjectsResult> => ({
         apiUrl: API,
@@ -210,6 +218,7 @@ function run(
     push: s.push,
     restore: s.restore,
     cloudBackup: s.cloudBackup,
+    heldWarning: s.heldWarning,
     listProjects: s.listProjects,
     confirm: s.confirm,
     enableSync: s.enableSync,
@@ -253,6 +262,25 @@ describe('guided first run inside an unlinked project', () => {
     expect(r.backup).toEqual({ status: 'pushed', snapshot: pushResult().snapshot });
     expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
     expect(r.nextCommand).toBeNull();
+  });
+
+  it.each([
+    'yes',
+    'unattended',
+    'prompt',
+  ] as const)('a project on hold is linked with consent %s, but no backup is sent (T16381)', async (consent) => {
+    const s = stubs();
+    const held = { code: 'W_SYNC_HELD', message: 'on hold' };
+    s.heldWarning.mockResolvedValueOnce(held);
+    s.enableSync.mockResolvedValue({ warnings: [held] });
+    const r = await run(s, { consent });
+    expect(r).toMatchObject({ state: 'on-hold', backup: null, nextCommand: 'cleo login nexus' });
+    expect(r.link?.remoteProjectId).toBe(PROJECT_ID);
+    expect(r.warnings).toEqual([held]);
+    expect(s.heldWarning).toHaveBeenCalledWith(
+      expect.objectContaining({ projectRoot, projectId: PROJECT_ID }),
+    );
+    expect(s.push).not.toHaveBeenCalled();
   });
 
   it('a terminal is asked once and a yes links and backs up', async () => {
@@ -309,6 +337,7 @@ describe('guided first run inside an unlinked project', () => {
       apiUrl: API,
       projectRoot,
       consent: 'prompt',
+      cloudBackup: async () => false,
       link: s.link,
       push: s.push,
     });
@@ -414,10 +443,44 @@ describe('guided first run inside an unlinked project', () => {
     expect(r.backup?.status).toBe('up-to-date');
   });
 
+  it.each([
+    'yes',
+    'unattended',
+    'prompt',
+  ] as const)('a lookup that fails is not "no backup": %s links and sends nothing (T16373)', async (consent) => {
+    const s = stubs();
+    s.cloudBackup.mockRejectedValueOnce(
+      new NexusAccountError('E_NEXUS_UNREACHABLE', 'no answer from the API'),
+    );
+    const r = await run(s, { consent });
+    expect(r.state).toBe('link-failed');
+    expect(r.nextCommand).toBe('cleo login nexus');
+    expect(r.warnings).toEqual([
+      {
+        code: W_NEXUS_FIRST_RUN_LINK,
+        message: expect.stringContaining('E_NEXUS_UNREACHABLE: no answer from the API'),
+      },
+    ]);
+    for (const step of [s.confirm, s.link, s.push, s.restore, s.enableSync]) {
+      expect(step).not.toHaveBeenCalled();
+    }
+  });
+
+  it('the questions say that the Git address is sent (T16373)', () => {
+    for (const q of [NEXUS_FIRST_RUN_QUESTION, NEXUS_FIRST_RUN_RESTORE_QUESTION]) {
+      expect(q).toContain('Git address (like github.com/owner/repo)');
+    }
+  });
+
   it('without stubs it links with linkProjectToNexus and pushes with pushNexusVault', async () => {
     defaults.link.mockResolvedValueOnce(linkResult());
     defaults.push.mockResolvedValueOnce(pushResult());
-    const r = await runNexusFirstRun({ apiUrl: API, projectRoot, consent: 'yes' });
+    const r = await runNexusFirstRun({
+      apiUrl: API,
+      projectRoot,
+      consent: 'yes',
+      cloudBackup: async () => false,
+    });
     expect(r.state).toBe('backed-up');
     expect(defaults.link).toHaveBeenCalledWith(
       expect.objectContaining({ apiUrl: API, projectRoot }),
@@ -743,6 +806,7 @@ describe('login leaves the linked project syncing (T13549)', () => {
       apiUrl: API,
       projectRoot,
       consent: 'yes',
+      cloudBackup: async () => false,
       readAutoSync: async () => undefined,
     });
     expect(defaults.enableSync).toHaveBeenCalledTimes(2);

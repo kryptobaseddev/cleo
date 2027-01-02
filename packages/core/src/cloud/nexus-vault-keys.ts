@@ -83,6 +83,7 @@ import {
 import { redactNexusDeviceSecrets, type SealedNexusDevice } from './nexus-device.js';
 import { ensureNexusDeviceCredential, nexusApiErrorToAccountError } from './nexus-enrol.js';
 import { NexusVaultState } from './nexus-vault-state.js';
+import type { RepairUpload } from './repair-upload.js';
 
 /**
  * A snapshot blob upload or download aborts after this long with no bytes moving. It bounds a
@@ -133,6 +134,8 @@ export interface NexusVaultConnection {
   readonly blobFetch: FetchLike;
   readonly state: NexusVaultState;
   readonly warnings: CloudWarning[];
+  /** Set by `cleo cloud repair finish` only: its writes carry the hold id (T16391). */
+  readonly repair?: RepairUpload;
   /** A request whose failure stays a raw {@link NexusError} (callers handle server codes). */
   raw<T>(method: string, path: string, schema: ResponseSchema<T>, body?: unknown): Promise<T>;
   /** {@link NexusVaultConnection.raw}, with failures mapped to {@link NexusAccountError}. */

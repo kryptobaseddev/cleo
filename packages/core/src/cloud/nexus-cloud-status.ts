@@ -90,6 +90,7 @@ import { NexusDeviceStore, UnreadableNexusDevice } from './nexus-device.js';
 import { nexusHomeReplicaListSchema } from './nexus-home.js';
 import type { NexusVaultState } from './nexus-vault-state.js';
 import { homeStream, projectStream } from './streams.js';
+import type { SyncHoldAnswer } from './sync-hold.js';
 
 /** Warning: the replica list (who holds the project) could not be read for `cleo cloud status` (T13290). */
 export const W_NEXUS_STATUS_HOLDERS = 'W_NEXUS_STATUS_HOLDERS';
@@ -214,6 +215,8 @@ export interface NexusLocalReplicaRead {
    * means "unknown", not "unbound", so the caller must not conclude not-linked.
    */
   readonly unreadable: boolean;
+  /** `true` when `cleo sync disable` turned this store's sync off (T16373). */
+  readonly offByHand?: boolean;
   /** `W_NEXUS_REPLICA_UNREADABLE` when `unreadable`. */
   readonly warning: CloudWarning | null;
 }
@@ -250,12 +253,16 @@ function unreadableStore(reason: string): NexusLocalReplicaRead {
 export async function readNexusLocalReplicaId(projectRoot: string): Promise<NexusLocalReplicaRead> {
   // The project store path, as resolveDualScopeDbPath('project', root) builds it.
   const path = join(resolveCleoDir(projectRoot), 'cleo.db');
-  const { activeReplica, projectReplicaBinding } = await import('../store/sync/replica.js');
+  const [{ activeReplica, projectReplicaBinding }, { isSyncDisabledByOperator }] =
+    await Promise.all([import('../store/sync/replica.js'), import('../store/sync/disable.js')]);
   const read = await readStoreSnapshot(path, (db) => {
     const row = activeReplica(db, 'project');
-    return row
-      ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
-      : { replicaId: null };
+    return {
+      ...(row
+        ? { replicaId: row.replicaId, replicaBinding: projectReplicaBinding(db, row, path) }
+        : { replicaId: null }),
+      ...(isSyncDisabledByOperator(db) ? { offByHand: true } : {}),
+    };
   });
   if (read.kind === 'absent') return { replicaId: null, unreadable: false, warning: null };
   if (read.kind === 'unreadable') return unreadableStore(read.reason);
@@ -399,11 +406,13 @@ async function streamJournalFacts(
     { genesisCutOf, genesisPending },
     { lastApplyFailure, readStreamCursor },
     { inboxCounts, leftOutRows },
+    { unsentSealedOps },
   ] = await Promise.all([
     import('../store/sync/schema.js'),
     import('../store/sync/genesis.js'),
     import('../store/sync/pull.js'),
     import('../store/sync/inbox.js'),
+    import('../store/sync/segments.js'),
   ]);
   const stream = linked ?? storeStream(db, hasTable, GENESIS_CUT_KEY_PREFIX);
   const inbox = stream !== null && hasTable(db, '_sync_inbox') ? inboxCounts(db, stream) : {};
@@ -435,18 +444,7 @@ async function streamJournalFacts(
     };
   }
   // A store not yet bound counts every sealed txn (inherited ones never are).
-  const unsent = (
-    db
-      .prepare(
-        `SELECT coalesce(sum(t.op_count), 0) AS n FROM _sync_txn t
-          WHERE (?1 IS NULL OR t.replica = ?1)
-            AND (t.state = 'sealed'
-                 OR EXISTS (SELECT 1 FROM _sync_segment_txn st JOIN _sync_segment s
-                              ON s.stream = st.stream AND s.replica_id = st.replica_id AND s.replica_seq = st.replica_seq
-                             WHERE st.stream = ?2 AND st.txn = t.txn AND s.state = 'sealed'))`,
-      )
-      .get(replica, stream) as { n: number }
-  ).n;
+  const unsent = unsentSealedOps(db, stream, replica);
   const pushed = db
     .prepare(
       "SELECT max(server_seq) AS seq FROM _sync_segment WHERE stream = ? AND state = 'pushed'",
@@ -502,6 +500,7 @@ export async function readStoreSyncStream(
     { activeReplica, reconcileDue },
     { conflictCounts },
     { readSyncDisabled },
+    { readSyncHold },
     { undoWaiting },
     { readAutoSyncState },
   ] = await Promise.all([
@@ -515,6 +514,7 @@ export async function readStoreSyncStream(
     import('../store/sync/replica.js'),
     import('../store/sync/conflicts.js'),
     import('../store/sync/disable.js'),
+    import('../store/sync/hold.js'),
     import('../store/sync/undo-waiting.js'),
     import('./auto-sync.js'),
   ]);
@@ -568,6 +568,7 @@ export async function readStoreSyncStream(
       strict: flags['sync.strict'],
     },
     disabled,
+    hold: readSyncHold(db),
     unsealedOps: backlog.live,
     oldestUnsealedAtMs: backlog.oldestAtMs,
     lastSealedSeq,
@@ -1425,15 +1426,33 @@ export async function getNexusCloudStatus(
     linkPath: isLocal && project?.link ? project.linkPath : null,
     credentialsPath: devices.location,
   };
-  const notSignedIn = (): CloudStatusResult => ({
-    verdict: 'not-signed-in',
-    connectionVerdict: 'not-signed-in',
-    summary: emptySummary(local, sync),
-    local,
-    remote: null,
-    ...withSync,
-    warnings,
-  });
+  // The hold as Cleo Nexus reports it, else as this store remembers it (T16382).
+  const { holdInForce, syncHoldAnswer, W_SYNC_HELD } = await import('./sync-hold.js');
+  const { syncHoldLine } = await import('../store/sync/hold.js');
+  const warnOfHold = (answer: SyncHoldAnswer): void => {
+    const store = sync?.streams.find((st) => st.scope === 'project');
+    const hold = store ? holdInForce(answer, store.hold ?? null) : null;
+    if (!store || hold === null || warnings.some((w) => w.code === W_SYNC_HELD)) return;
+    warnings.push({
+      code: W_SYNC_HELD,
+      message: syncHoldLine(hold, {
+        ...(store.unsentOps.known ? { unsent: store.unsentOps.value } : {}),
+        pulling: store.flags.pull && !store.suppressed?.includes('pull'),
+      }),
+    });
+  };
+  const notSignedIn = (): CloudStatusResult => {
+    warnOfHold('unanswered');
+    return {
+      verdict: 'not-signed-in',
+      connectionVerdict: 'not-signed-in',
+      summary: emptySummary(local, sync),
+      local,
+      remote: null,
+      ...withSync,
+      warnings,
+    };
+  };
   if (!(await hasLocalCredential(apiUrl, devices, sessions, warnings))) return notSignedIn();
   try {
     const conn = await connectNexusCloud({
@@ -1451,6 +1470,7 @@ export async function getNexusCloudStatus(
       .then((m) => m.readAgentMbxLinkStatus({ apiUrl, signedIn: true }))
       .catch(() => null);
     const remote = await remoteStatus(conn, projectId, replicaId, opts.now, warnings);
+    warnOfHold(syncHoldAnswer(remote));
     await addRelayLinkCheck(conn, remote);
     const agentMbxWarning = (await agentMbx)?.warning;
     if (agentMbxWarning) warnings.push(agentMbxWarning);
@@ -1542,6 +1562,7 @@ export async function getNexusCloudStatus(
       return notSignedIn();
     }
     if (err instanceof NexusAccountError && err.code === 'E_NEXUS_UNREACHABLE') {
+      warnOfHold('unanswered');
       throw new NexusCloudOfflineError(
         err.message,
         { local, summary: emptySummary(local, sync), warnings, ...withSync },

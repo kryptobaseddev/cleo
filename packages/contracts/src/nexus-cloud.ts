@@ -299,6 +299,14 @@ export const NEXUS_FEATURE_PROJECT_INITIAL_KEY = 'project.initial-key';
  */
 export const NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE = 'manifest.snapshot-authoritative';
 
+/** A project's sync hold as Cleo Nexus reports it (T471): `held: false` once it was released. */
+export const nexusSyncHoldSchema = z.object({
+  held: z.boolean(),
+  reason: z.string().nullable().default(null),
+  since: isoTime.nullable().default(null),
+  releasedAt: isoTime.nullable().default(null),
+});
+
 /** `NexusStatus` (E3 `GET /v1/status`). */
 export const nexusCloudStatusSchema = z.object({
   serverTime: isoTime.optional(),
@@ -318,6 +326,14 @@ export const nexusCloudStatusSchema = z.object({
       organizationId: z.string().nullable(),
       organizationName: z.string().nullable(),
       role: z.string().nullable(),
+      /** `null`: never held. Absent: the server does not know holds (T16381). */
+      syncHold: z
+        .union([nexusSyncHoldSchema, z.literal('unreadable')])
+        .nullable()
+        .optional()
+        .catch('unreadable'),
+      /** Whether the server refuses the writes of others during a hold; absent: unknown (T16391). */
+      syncHoldEnforced: z.boolean().optional().catch(undefined),
     })
     .nullable(),
   replica: z
@@ -369,6 +385,8 @@ export type NexusCloudProjectListItem = z.infer<typeof nexusCloudProjectListItem
 export type NexusCloudProjectDetail = z.infer<typeof nexusCloudProjectDetailSchema>;
 /** Parsed `StatusCheck`. */
 export type NexusCloudStatusCheck = z.infer<typeof nexusCloudStatusCheckSchema>;
+/** Parsed project sync hold. */
+export type NexusSyncHold = z.infer<typeof nexusSyncHoldSchema>;
 /** Parsed `NexusStatus`. */
 export type NexusCloudStatus = z.infer<typeof nexusCloudStatusSchema>;
 
@@ -843,6 +861,22 @@ export interface CloudStatusIncoming {
   }>;
 }
 
+/**
+ * What a store remembers about a hold on its project (T16381, T16382). Separate from
+ * {@link CloudSyncDisabled}: that is a person turning sync off here, this is Cleo Nexus not taking
+ * writes for the project.
+ */
+export interface SyncHold {
+  /** `server`: Nexus said so. `unconfirmed`: a restore could not learn whether there is a hold. */
+  readonly source: 'server' | 'unconfirmed';
+  /** The reason code Nexus gave (`repair`, `first-upload`, `manual`), or `null`. */
+  readonly reason: string | null;
+  /** Since when (ISO timestamp), or `null`. */
+  readonly since: string | null;
+  /** When this computer last learned it (ISO timestamp). */
+  readonly checkedAt: string;
+}
+
 /** Who turned a store's sync off with `cleo sync disable`, when and why (T16333). */
 export interface CloudSyncDisabled {
   /** When (ISO timestamp). */
@@ -878,6 +912,8 @@ export interface CloudStatusSyncStream {
   readonly flags: CloudSyncFlags;
   /** Sync was turned off here on purpose (T16333); `null` when it was not, absent from older results. */
   readonly disabled?: CloudSyncDisabled | null;
+  /** The hold on the project this store remembers (T16382); `null` without one, absent from older results. */
+  readonly hold?: SyncHold | null;
   /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */

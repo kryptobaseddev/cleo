@@ -67,12 +67,13 @@ export const CLOCK_AHEAD_KEY = 'sync.clock_ahead';
 
 /**
  * Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already, or with
- * `planRefused`: the server takes nothing new until the workspace has a plan.
+ * `refused`: the server takes nothing new, until the workspace has a plan or the project's hold ends.
  */
 export type SegmentUploader = (
   segment: PersistedSegment,
 ) => Promise<
-  { readonly seq: number; readonly duplicate: boolean } | { readonly planRefused: string }
+  | { readonly seq: number; readonly duplicate: boolean }
+  | { readonly refused: string; readonly refusedKind: 'plan' | 'held' }
 >;
 
 /** Options for {@link pushStream}. */
@@ -94,6 +95,8 @@ export interface PushStreamOptions {
   readonly serverOffsetMs: number | null;
   /** The server's last stored `replicaSeq` for this replica on the stream, or null when unknown or none. */
   readonly serverLastReplicaSeq: number | null;
+  /** The line of the hold Cleo Nexus put on the project: nothing is sealed or sent (T16382). */
+  readonly heldLine?: string | null;
   /** The device registry, whose high-water mark advances after each persist. */
   readonly registry?: ReplicaRegistry;
   /** Wall clock. @defaultValue Date.now */
@@ -121,6 +124,7 @@ export interface PushStreamOptions {
  *   against the stream yet (§1.5 N7, T13335);
  * - `plan`: the server takes no new changes without a running plan. Segments
  *   before the refusal may be stored; the rest stay unsent;
+ * - `held`: Cleo Nexus takes no writes for the project (T16382). The same holds.
  * - `private-rows`: an older release packed rows that no longer leave this
  *   device (T16694). That segment and every later one stay unsent;
  * - `unrecorded-deletes`: an older release packed deletes of rows that were
@@ -134,6 +138,7 @@ export type PushRefusal =
   | 'store-behind'
   | 'reconcile-pending'
   | 'plan'
+  | 'held'
   | 'private-rows'
   | 'unrecorded-deletes';
 
@@ -222,6 +227,7 @@ export async function pushStream(
       refusedKind: 'genesis-pending',
     });
   }
+  if (o.heldLine) return empty(o.stream, { refused: o.heldLine, refusedKind: 'held' });
   // §1.5 (T13335): a store that rebound pushes nothing until its copy
   // reconcile has run against the stream.
   const due = reconcileDue(db);
@@ -337,10 +343,10 @@ export async function pushStream(
       });
     }
     const stored = await o.upload(seg);
-    if ('planRefused' in stored) {
+    if ('refused' in stored) {
       return empty(o.stream, {
-        refused: stored.planRefused,
-        refusedKind: 'plan',
+        refused: stored.refused,
+        refusedKind: stored.refusedKind,
         sealed,
         built,
         pushed,

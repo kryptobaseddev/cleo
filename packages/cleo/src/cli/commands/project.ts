@@ -310,7 +310,7 @@ const reregisterSubCommand = defineCommand({
 /**
  * `cleo project link` — register this project with Cleo Nexus under its
  * `.cleo/project-id`, with its display name as a plaintext label (`--label`
- * overrides; never a path), and record the binding in `.cleo/nexus-link.json`.
+ * overrides; never a path) and its Git address (`host/owner/repo`), and record the binding in `.cleo/nexus-link.json`.
  * Idempotent; re-linking after a rename updates the label. Logic:
  * `@cleocode/core/cloud/nexus-link.js`.
  *
@@ -320,7 +320,7 @@ const linkSubCommand = defineCommand({
   meta: {
     name: 'link',
     description:
-      'Register this project with Cleo Nexus under its project id (.cleo/project-id) with its name as a plaintext label (--label overrides; never a filesystem path). Idempotent: re-linking after a rename updates the label. Requires cleo login nexus.',
+      'Register this project with Cleo Nexus under its project id (.cleo/project-id) with its name as a plaintext label (--label overrides; never a filesystem path) and its Git address (host/owner/repo only). Idempotent: re-linking after a rename updates the label. Requires cleo login nexus.',
   },
   args: {
     label: {

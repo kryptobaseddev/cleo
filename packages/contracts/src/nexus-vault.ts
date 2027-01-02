@@ -224,7 +224,9 @@ export interface CloudSyncPushEnableResult {
    * own writes and pulls the stream's after it, with no genesis of its own (T13312). A store that
    * never synced with the stream joins too, keeping its own rows (see `merged`, T13466).
    * `kept-off`: an automatic enable (login, cloud restore) left a store the operator turned off
-   * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911).
+   * with `cleo sync disable` off and warned `W_SYNC_DISABLED_KEPT` (T14911), or a project on hold in
+   * Cleo Nexus, or without an answer about it, off and warned `W_SYNC_HELD` (T16381). An enable by
+   * hand is also kept off when it would have to send a snapshot of a project on hold (T16382).
    */
   status: 'enabled' | 'resumed' | 'already' | 'joined' | 'kept-off';
   /**
@@ -294,6 +296,8 @@ export interface CloudSyncStreamResult {
   status: 'synced' | 'disabled' | 'paused' | 'not-attached' | 'refused' | 'failed';
   /** Why this stream did not sync fully, or null. */
   refused: string | null;
+  /** `held`: the only refusal is a hold on the project in Cleo Nexus (T16382); absent otherwise. */
+  refusedKind?: 'held';
   /** What to do about a `failed` stream, when the failure says it (T16797). */
   fix?: string;
   /**
@@ -467,6 +471,19 @@ export interface CloudVaultStatusResult {
   pendingChanges: CloudVaultTableDiff[];
   lastSynced: string | null;
   leases: CloudVaultLease[];
+  warnings: CloudWarning[];
+}
+
+/** `cleo cloud repair start|finish` (T16391). It never carries the hold's id. */
+export interface CloudRepairResult {
+  apiUrl: string;
+  projectId: string;
+  /** `started`: the project is on hold for this computer; `already`: it was; `finished`: uploaded and released. */
+  status: 'started' | 'already' | 'finished';
+  /** Since when the hold is or was in force (ISO timestamp). */
+  since: string;
+  /** The confirmed snapshot of the repaired store; `null` before `finished`. */
+  checkpointId: string | null;
   warnings: CloudWarning[];
 }
 
