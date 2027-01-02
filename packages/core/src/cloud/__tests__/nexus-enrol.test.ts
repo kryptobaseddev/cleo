@@ -28,7 +28,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, hostname, tmpdir } from 'node:os';
+import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import type { DeviceCertificateRecord } from '@cleocode/contracts/cloud';
@@ -2151,7 +2151,10 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
 
   it.skipIf(process.platform === 'win32')('a copied-device hold fences reopened readers before auth or vault traffic', async () => {
     const original = await loginToNexusDevice(flow());
-    holdHome = mkdtempSync(join(realpathSync(homedir()), '.nexus-hold-enrol-test-'));
+    // vitest.setup.ts points HOME at a sandbox under the temp root, whose sticky
+    // world-writable ancestor (/tmp, mode 1777) the hold rightly refuses. The
+    // account record still names the real home: an owner-only directory there.
+    holdHome = mkdtempSync(join(realpathSync(userInfo().homedir), '.nexus-hold-enrol-test-'));
     const copied = {
       home: holdHome,
       devices: new NexusDeviceStore(join(holdHome, 'nexus-device.json'), {

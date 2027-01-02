@@ -27,7 +27,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { DeviceScope } from '@cleocode/contracts/cloud';
@@ -207,7 +207,9 @@ describe.skipIf(!posix)('copied-device hold', () => {
   beforeEach(() => {
     // The hold intentionally rejects even sticky writable ancestors such as
     // /tmp; use an isolated owner-only directory under the actual home path.
-    dir = mkdtempSync(join(realpathSync(homedir()), '.nexus-hold-test-'));
+    // vitest.setup.ts points HOME at a sandbox under the temp root, so the real
+    // home comes from the account record, never from homedir().
+    dir = mkdtempSync(join(realpathSync(userInfo().homedir), '.nexus-hold-test-'));
     home = join(dir, 'home');
     location = join(home, 'nexus-device.json');
   });
