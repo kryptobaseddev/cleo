@@ -635,7 +635,7 @@ describe('loginToNexusDevice: fresh enrolment (§3.3 steps 1-10)', () => {
     if (process.platform !== 'win32') expect(statSync(devices.location).mode & 0o777).toBe(0o600);
     expect(existsSync(join(home, 'nexus-credentials.json'))).toBe(false);
     // T16860: the E2 answer about the new credential is kept as a receipt.
-    expect(readNexusReceipts(home)[API]).toMatchObject({
+    expect(readNexusReceipts(home)[0]).toMatchObject({
       userId: USER,
       deviceId: result.device?.deviceId,
       deviceState: 'active',

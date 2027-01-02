@@ -131,7 +131,7 @@ const ask = (response: () => Response) =>
   });
 const status = () =>
   readOnboardingStatus({ context: 'terminal', cleoHome: home, homeDir: base, now: NOW });
-const receipt = () => readNexusReceipts(home)[API];
+const receipt = () => readNexusReceipts(home).find((r) => r.origin === API);
 
 describe('receipt of an accepted sign-in', () => {
   it('keeps what the server answered, without a secret, and status shows it with its age', async () => {
@@ -140,6 +140,8 @@ describe('receipt of an accepted sign-in', () => {
     await ask(() => ok(whoami()));
 
     expect(receipt()).toEqual({
+      origin: API,
+      order: 1,
       checkedAt: SERVER_TIME,
       credential: CREDENTIAL,
       userId: USER,
@@ -282,7 +284,7 @@ describe('receipt of another sign-in', () => {
 
     await ask(() => ok(whoami()));
     const newer = receipt();
-    if (old) await recordNexusAnswer({ store: devices, device: old }, whoami());
+    if (old) await recordNexusAnswer({ store: devices, device: old }, 99, whoami());
     expect(receipt()).toEqual(newer);
   });
 
@@ -355,5 +357,116 @@ describe('receipt of a sign-out', () => {
     await signOut(() => Promise.reject(new Error('offline')));
     expect(receipt()).toBeUndefined();
     expect(await status()).toMatchObject({ account: 'unknown', next: null });
+  });
+});
+
+describe('several requests and several accounts', () => {
+  const OTHER = '0198a1b2-0000-7000-8000-0000000000ab';
+  /** Ask with an answer that arrives only when the returned function is called. */
+  const slow = (response: () => Response) => {
+    let release = (): void => {};
+    const gate = new Promise<void>((done) => {
+      release = done;
+    });
+    let started = (): void => {};
+    const sent = new Promise<void>((done) => {
+      started = done;
+    });
+    const result = nexusCloudWhoami({
+      apiUrl: API,
+      fetch: async () => {
+        started();
+        await gate;
+        return response();
+      },
+      deviceStore: devices,
+      store: sessions,
+      userId: USER,
+    }).catch(() => null);
+    return {
+      sent,
+      answer: async (): Promise<void> => {
+        release();
+        await result;
+      },
+    };
+  };
+  const signSessionIn = (apiUrl: string, userId: string) =>
+    sessions.put(apiUrl, {
+      token: `session-${userId}`,
+      tokenType: 'Bearer',
+      expiresAt: null,
+      user: { id: userId, email: 'person@example.test' },
+      organization: null,
+    });
+
+  it('loses no receipt when several are written at once', async () => {
+    const origins = Array.from({ length: 6 }, (_, i) => `https://api${i}.nexus.test`);
+    for (const origin of origins) await signSessionIn(origin, USER);
+    const me = { user: { id: USER, email: 'person@example.test' }, organizations: [] };
+    await getNexusAccountStatus({
+      deviceStore: devices,
+      store: sessions,
+      fetch: answering(() => ok(me)),
+    });
+    const text = readFileSync(join(home, NEXUS_RECEIPT_FILE), 'utf8');
+    expect(origins.filter((o) => !text.includes(o))).toEqual([]);
+  });
+
+  it('a slow older success does not replace a newer refusal; a later success does', async () => {
+    await signIn();
+    const older = slow(() => ok(whoami()));
+    await older.sent;
+    await expect(ask(() => refuse(401, { reason: 'account-disabled' }))).rejects.toThrow();
+    await older.answer();
+    expect((await status()).accountReceipt?.refusal).toBe('account-disabled');
+    await ask(() => ok(whoami()));
+    expect((await status()).account).toBe('signed_in');
+  });
+
+  it('a refusal on a plain read gives way only to a later check', async () => {
+    await signIn();
+    const list = (response: () => Response) =>
+      listNexusCloudDevices({
+        apiUrl: API,
+        fetch: answering(response),
+        deviceStore: devices,
+        store: sessions,
+        userId: USER,
+      });
+    await ask(() => ok(whoami()));
+    await expect(list(() => refuse(401, { reason: 'account-disabled' }))).rejects.toThrow();
+    expect(receipt()?.refusal).toBe('account-disabled');
+    await ask(() => ok(whoami()));
+    expect(receipt()?.refusal).toBeNull();
+  });
+
+  it('a slow older refusal does not replace a newer success', async () => {
+    await signIn();
+    const older = slow(() => refuse(401, { reason: 'account-disabled' }));
+    await older.sent;
+    await ask(() => ok(whoami()));
+    await older.answer();
+    expect((await status()).account).toBe('signed_in');
+  });
+
+  it('keeps a receipt per account and picks none of several', async () => {
+    await signIn();
+    await signSessionIn(API, OTHER);
+    const me = { user: { id: OTHER, email: 'other@example.test' }, organizations: [] };
+    await getNexusAccountStatus({
+      deviceStore: devices,
+      store: sessions,
+      fetch: async (input) => ok(input.endsWith('/whoami') ? whoami() : me),
+    });
+    const text = readFileSync(join(home, NEXUS_RECEIPT_FILE), 'utf8');
+    expect([USER, OTHER].filter((id) => !text.includes(id))).toEqual([]);
+    expect(await status()).toMatchObject({
+      account: 'unknown',
+      deviceRegistration: 'unknown',
+      accountReason: 'several_sign_ins',
+      accountReceipt: null,
+      next: null,
+    });
   });
 });

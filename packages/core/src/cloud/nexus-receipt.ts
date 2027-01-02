@@ -1,20 +1,29 @@
 /**
- * The last answer Cleo Nexus gave about this home's sign-in, kept locally in
- * `<cleoHome>/nexus-receipt.json` (T16860).
+ * The last answer Cleo Nexus gave about each sign-in of this home, kept locally
+ * in `<cleoHome>/nexus-receipt.json` (T16860).
  *
- * Holds only what the server answered, never a secret. It is bound to the
- * credential it was asked with, so a later sign-in, rotation or sign-out makes
- * it stop counting. No answer (offline, a timeout, a 5xx) changes nothing, and
- * a receipt that cannot be written never fails the command.
+ * A receipt is an observation: it signs nobody in and registers nothing. It
+ * holds only what the server answered, never a secret.
+ *
+ * - **One per sign-in.** A receipt belongs to one API origin, account, device,
+ *   signing key and credential. A later sign-in or rotation replaces it; two
+ *   accounts, or a session and a device, never share one.
+ * - **Ordered by request, not by clock.** A check takes a number before it is
+ *   sent, under the file's lock. An answer never replaces that of a later
+ *   request, so a refusal stays until a request sent after it succeeds.
+ * - **One lock** covers each read, merge and write.
+ * - No answer (offline, a timeout, a 5xx) changes no receipt, and a receipt that
+ *   cannot be written never fails the command.
  *
  * @task T16860
  * @epic T15310
  */
 
-import { readFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJson } from '../store/atomic.js';
+import { withLock } from '../store/lock.js';
 import { type Http, NexusError, type ResponseSchema } from './http.js';
 import {
   type NexusTokenStore,
@@ -30,21 +39,25 @@ export const NEXUS_RECEIPT_FILE = 'nexus-receipt.json';
 export const NEXUS_RECEIPT_SCHEMA = 1;
 
 const receiptSchema = z.object({
-  /** The server's time of its answer, or this computer's when it sent none. */
-  checkedAt: z.iso.datetime(),
+  /** API origin of the sign-in. */
+  origin: z.string(),
+  /** Account of the local entry; null for a session that never learned it. */
+  userId: z.string().nullable(),
+  /** Device of the local entry; null for a session. */
+  deviceId: z.string().nullable(),
+  /** Public signing key of the local entry; null for a session. */
+  signingPublicKey: z.string().nullable(),
   /**
-   * The stored credential the question was asked with: its id, or a session's creation
-   * time. Null after a sign-out ended and the entry holds none.
+   * The stored credential the question was asked with: its id, or a session's
+   * creation time. Null after a sign-out ended and the entry holds none.
    */
   credential: z.string().nullable(),
-  /** User the server named; the local entry's for a refusal. */
-  userId: z.string().nullable(),
+  /** Number of the request; see {@link beginNexusCheck}. */
+  order: z.number().int().nonnegative(),
+  /** The server's time of its answer, or this computer's when it sent none. */
+  checkedAt: z.iso.datetime(),
   /** `device.state` as answered (`active`, `signed-out`, `revoked`), else null. */
   deviceState: z.string().nullable(),
-  /** `device.deviceId` as answered, else null. */
-  deviceId: z.string().nullable(),
-  /** `device.signingPublicKey` as answered, else null. */
-  signingPublicKey: z.string().nullable(),
   /** `device.certificateKeyVersion` as answered; null before the device is certified. */
   keyGeneration: z.number().int().nullable(),
   /** Why the server refused the credential (`details.reason` or `revokedReason`), else null. */
@@ -53,11 +66,21 @@ const receiptSchema = z.object({
 
 const fileSchema = z.object({
   version: z.literal(NEXUS_RECEIPT_SCHEMA),
-  receipts: z.record(z.string(), receiptSchema),
+  /** The last number given to a request. */
+  order: z.number().int().nonnegative(),
+  receipts: z.array(receiptSchema),
 });
+
+type ReceiptFile = z.infer<typeof fileSchema>;
 
 /** One stored server answer. */
 export type NexusReceipt = z.infer<typeof receiptSchema>;
+
+/** The local sign-in a receipt is about. */
+export type NexusSignInIdentity = Pick<
+  NexusReceipt,
+  'origin' | 'userId' | 'deviceId' | 'signingPublicKey' | 'credential'
+>;
 
 /** Who was asked about: a device credential or a session, with the store it came from. */
 export type NexusCheckedCredential =
@@ -83,82 +106,175 @@ const answerSchema = z.looseObject({
 /** The routes whose answer names the caller. */
 const ACCOUNT_ROUTE = /^\/v1\/(?:whoami|status|account\/me)(?:\?|$)/;
 
-/**
- * Every receipt of a CLEO home by API origin. Read-only; a missing, malformed
- * or newer file reads as none.
- *
- * @param cleoHome - CLEO home to read.
- * @returns Receipts keyed by origin.
- */
-export function readNexusReceipts(cleoHome: string): Readonly<Record<string, NexusReceipt>> {
+/** A missing, malformed or newer file reads as empty. */
+function readReceiptFile(cleoHome: string): ReceiptFile {
   try {
-    const raw: unknown = JSON.parse(readFileSync(join(cleoHome, NEXUS_RECEIPT_FILE), 'utf8'));
-    return fileSchema.parse(raw).receipts;
+    return fileSchema.parse(JSON.parse(readFileSync(join(cleoHome, NEXUS_RECEIPT_FILE), 'utf8')));
   } catch {
-    return {};
+    return { version: NEXUS_RECEIPT_SCHEMA, order: 0, receipts: [] };
   }
 }
 
-/** Put the receipt of `origin` beside the store file at `location`. */
-async function write(location: string, origin: string, receipt: NexusReceipt): Promise<void> {
+/** Read, change and write the file under its lock; `change` returns null to write nothing. */
+async function updateReceipts(
+  location: string,
+  change: (file: ReceiptFile) => Promise<ReceiptFile | null>,
+): Promise<void> {
+  if (!isAbsolute(location)) return;
   const cleoHome = dirname(location);
-  await atomicWriteJson(
-    join(cleoHome, NEXUS_RECEIPT_FILE),
-    {
-      version: NEXUS_RECEIPT_SCHEMA,
-      receipts: { ...readNexusReceipts(cleoHome), [origin]: receipt },
+  // Fails at once in a read-only home instead of waiting for a lock it cannot make.
+  accessSync(cleoHome, fsConstants.W_OK);
+  const path = join(cleoHome, NEXUS_RECEIPT_FILE);
+  await withLock(
+    path,
+    async () => {
+      const next = await change(readReceiptFile(cleoHome));
+      if (next !== null) await atomicWriteJson(path, next, { mode: 0o600 });
     },
-    { mode: 0o600 },
+    { retries: 6 },
   );
 }
 
-/** Save `receipt`, unless the credential it is about is no longer the stored one. */
+/**
+ * Every receipt of a CLEO home. Read-only.
+ *
+ * @param cleoHome - CLEO home to read.
+ * @returns The receipts, at most one per sign-in.
+ */
+export function readNexusReceipts(cleoHome: string): readonly NexusReceipt[] {
+  return readReceiptFile(cleoHome).receipts;
+}
+
+/**
+ * Take the number of an account check. Call it before the request is sent.
+ *
+ * @param store - The store the credential is in.
+ * @returns The number, or `null` when none could be taken; then nothing is recorded.
+ */
+export async function beginNexusCheck(store: {
+  readonly location: string;
+}): Promise<number | null> {
+  let order: number | null = null;
+  try {
+    await updateReceipts(store.location, async (file) => {
+      order = file.order + 1;
+      return { ...file, order };
+    });
+    return order;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether two receipts are about the same account on the same device, whatever the credential. */
+function sameSlot(a: NexusSignInIdentity, b: NexusSignInIdentity): boolean {
+  return a.origin === b.origin && a.userId === b.userId && a.deviceId === b.deviceId;
+}
+
+/**
+ * Whether a receipt is about exactly this stored sign-in.
+ *
+ * @param a - A receipt or sign-in.
+ * @param b - The other one.
+ * @returns `true` for the same origin, account, device, signing key and credential.
+ */
+export function sameNexusSignIn(a: NexusSignInIdentity, b: NexusSignInIdentity): boolean {
+  return (
+    sameSlot(a, b) && a.signingPublicKey === b.signingPublicKey && a.credential === b.credential
+  );
+}
+
+/** The sign-in `who` names, or null when its store holds another credential by now. */
+async function storedIdentity(who: NexusCheckedCredential): Promise<NexusSignInIdentity | null> {
+  if ('device' in who) {
+    const { origin, userId, deviceId } = who.device;
+    const credential = who.device.unseal().current?.credentialId;
+    const stored = who.store
+      .storedSignIns()
+      .find((d) => d.origin === origin && d.userId === userId && d.deviceId === deviceId);
+    return stored && credential !== undefined && stored.credentialId === credential
+      ? { origin, userId, deviceId, signingPublicKey: stored.signingPublicKey, credential }
+      : null;
+  }
+  const origin = nexusOriginKey(who.session.apiUrl);
+  const credential = who.session.createdAt;
+  const stored = await who.store.get(origin);
+  return stored?.createdAt === credential
+    ? {
+        origin,
+        userId: who.session.user?.id ?? null,
+        deviceId: null,
+        signingPublicKey: null,
+        credential,
+      }
+    : null;
+}
+
+/** What the server said, without the sign-in it is about. */
+type Observation = Omit<NexusReceipt, keyof NexusSignInIdentity | 'order'>;
+
+/**
+ * Save what the server said about `who`, unless a later request already
+ * answered or the credential is no longer the stored one.
+ */
 async function save(
   who: NexusCheckedCredential,
-  receipt: Omit<NexusReceipt, 'credential'>,
+  order: number | null,
+  observe: (identity: NexusSignInIdentity) => Observation | null,
 ): Promise<void> {
+  if (order === null) return;
   try {
-    if (!isAbsolute(who.store.location)) return;
-    let origin: string;
-    let credential: string | undefined;
-    if ('device' in who) {
-      origin = who.device.origin;
-      credential = who.device.unseal().current?.credentialId;
-      // An answer for a replaced credential must not hide the newer one's receipt.
-      if (!who.store.storedSignIns().some((c) => c.credentialId === credential)) return;
-    } else {
-      origin = nexusOriginKey(who.session.apiUrl);
-      credential = who.session.createdAt;
-      if ((await who.store.get(origin))?.createdAt !== credential) return;
-    }
-    if (credential === undefined) return;
-    await write(who.store.location, origin, { ...receipt, credential });
+    await updateReceipts(who.store.location, async (file) => {
+      const identity = await storedIdentity(who);
+      if (identity === null) return null;
+      const seen = observe(identity);
+      const held = file.receipts.find((r) => sameNexusSignIn(r, identity));
+      // A refusal on a plain read has the number of the last check before it, so it
+      // follows that check and gives way to any later one.
+      if (held && (seen?.refusal ? order < held.order : order <= held.order)) return null;
+      const others = file.receipts.filter((r) => !sameSlot(r, identity));
+      return {
+        ...file,
+        receipts: seen === null ? others : [...others, { ...identity, order, ...seen }],
+      };
+    });
   } catch {
     // A read-only or damaged home must not fail the command that asked the server.
   }
 }
 
 /**
- * Keep what the server answered about the caller.
+ * Keep what the server answered about the caller. An answer about another
+ * account, device or key proves nothing about this sign-in: it is not kept, and
+ * the receipt there was goes.
  *
  * @param who - The stored credential the question was asked with.
+ * @param order - The request's number ({@link beginNexusCheck}).
  * @param answer - The `data` of the answer. One that names no user is ignored.
  */
 export async function recordNexusAnswer(
   who: NexusCheckedCredential,
+  order: number | null,
   answer: unknown,
 ): Promise<void> {
   const parsed = answerSchema.safeParse(answer);
   if (!parsed.success) return;
   const { serverTime, user, device } = parsed.data;
-  await save(who, {
-    checkedAt: serverTime ?? new Date().toISOString(),
-    userId: user.id,
-    deviceState: device?.state ?? null,
-    deviceId: device?.deviceId ?? null,
-    signingPublicKey: device?.signingPublicKey ?? null,
-    keyGeneration: device?.certificateKeyVersion ?? null,
-    refusal: null,
+  await save(who, order, (identity) => {
+    const other =
+      (identity.userId !== null && user.id !== identity.userId) ||
+      (device &&
+        identity.deviceId !== null &&
+        (device.deviceId !== identity.deviceId ||
+          (device.signingPublicKey ?? identity.signingPublicKey) !== identity.signingPublicKey));
+    return other
+      ? null
+      : {
+          checkedAt: serverTime ?? new Date().toISOString(),
+          deviceState: device?.state ?? null,
+          keyGeneration: device?.certificateKeyVersion ?? null,
+          refusal: null,
+        };
   });
 }
 
@@ -168,23 +284,25 @@ export async function recordNexusAnswer(
  * sign-in and is ignored.
  *
  * @param who - The stored credential the question was asked with.
+ * @param order - The request's number ({@link beginNexusCheck}).
  * @param err - What the request threw.
  */
-export async function recordNexusRefusal(who: NexusCheckedCredential, err: unknown): Promise<void> {
+export async function recordNexusRefusal(
+  who: NexusCheckedCredential,
+  order: number | null,
+  err: unknown,
+): Promise<void> {
   if (!(err instanceof NexusError)) return;
   const reason = err.details?.['reason'];
   if (typeof reason !== 'string') return;
   if (err.status !== 401 && !(err.status === 403 && reason === 'device-not-enrolled')) return;
   const why = err.details?.['revokedReason'];
-  await save(who, {
+  await save(who, order, () => ({
     checkedAt: new Date().toISOString(),
-    userId: 'device' in who ? who.device.userId : (who.session.user?.id ?? null),
     deviceState: null,
-    deviceId: 'device' in who ? who.device.deviceId : null,
-    signingPublicKey: null,
     keyGeneration: null,
     refusal: reason === 'credential-revoked' && typeof why === 'string' ? why : reason,
-  });
+  }));
 }
 
 /**
@@ -206,19 +324,27 @@ export async function recordNexusSignOut(
   confirmed: boolean,
 ): Promise<void> {
   try {
-    const entry = store
-      .storedSignIns()
-      .find((d) => d.origin === origin && d.userId === userId && d.deviceId === deviceId);
-    if (entry === undefined || entry.holdsCredential) return;
-    await write(store.location, origin, {
-      checkedAt: new Date().toISOString(),
-      credential: null,
-      userId,
-      deviceState: confirmed ? 'signed-out' : null,
-      deviceId,
-      signingPublicKey: null,
-      keyGeneration: null,
-      refusal: null,
+    await updateReceipts(store.location, async (file) => {
+      const entry = store
+        .storedSignIns()
+        .find((d) => d.origin === origin && d.userId === userId && d.deviceId === deviceId);
+      if (entry === undefined || entry.holdsCredential) return null;
+      const { signingPublicKey } = entry;
+      const identity = { origin, userId, deviceId, signingPublicKey, credential: null };
+      return {
+        ...file,
+        receipts: [
+          ...file.receipts.filter((r) => !sameSlot(r, identity)),
+          {
+            ...identity,
+            order: file.order,
+            checkedAt: new Date().toISOString(),
+            deviceState: confirmed ? 'signed-out' : null,
+            keyGeneration: null,
+            refusal: null,
+          },
+        ],
+      };
     });
   } catch {
     // The sign-out itself succeeded; a receipt that cannot be written never fails it.
@@ -247,6 +373,11 @@ export async function checkedNexusRequest<T>(
   schema: ResponseSchema<T>,
   body?: unknown,
 ): Promise<T> {
+  const check = ACCOUNT_ROUTE.test(path);
+  // Only a check can say "accepted", so only a check needs a number of its own.
+  const order = check
+    ? await beginNexusCheck(who.store)
+    : readReceiptFile(dirname(who.store.location)).order;
   let raw: unknown;
   const keep: ResponseSchema<T> = {
     safeParse: (data) => {
@@ -254,12 +385,13 @@ export async function checkedNexusRequest<T>(
       return schema.safeParse(data);
     },
   };
+  let answer: T;
   try {
-    const answer = await http.request(method, path, keep, body);
-    if (ACCOUNT_ROUTE.test(path)) await recordNexusAnswer(who, raw);
-    return answer;
+    answer = await http.request(method, path, keep, body);
   } catch (err) {
-    await recordNexusRefusal(who, err);
+    await recordNexusRefusal(who, order, err);
     throw err;
   }
+  if (check) await recordNexusAnswer(who, order, raw);
+  return answer;
 }

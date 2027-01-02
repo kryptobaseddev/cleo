@@ -256,7 +256,7 @@ describe('cleo cloud rotate (E8)', () => {
     expect(api.live.has(c0)).toBe(false);
     expect(api.live.has(c1)).toBe(true);
     // T16860: that use is the receipt of the new credential.
-    expect(Object.values(readNexusReceipts(dirname(store.location)))).toMatchObject([
+    expect(readNexusReceipts(dirname(store.location))).toMatchObject([
       { credential: r.credentialId, refusal: null },
     ]);
     expect(r).toMatchObject({ resumed: false, replayed: false, previousEnded: true });

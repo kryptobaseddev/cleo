@@ -11,7 +11,7 @@
  * @epic T15310
  */
 
-import { closeSync, existsSync, openSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ONBOARDING_STATUS_SCHEMA_VERSION,
@@ -33,7 +33,9 @@ import { NEXUS_DEVICE_FILE, NexusDeviceStore } from '../cloud/nexus-device.js';
 import {
   NEXUS_RECEIPT_SCHEMA,
   type NexusReceipt,
+  type NexusSignInIdentity,
   readNexusReceipts,
+  sameNexusSignIn,
 } from '../cloud/nexus-receipt.js';
 import { getCleoHome } from '../paths.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
@@ -146,15 +148,6 @@ function hasUnmovedStores(dir: string, files: readonly string[]): boolean {
   return !existsSync(join(dir, 'cleo.db')) && files.some((f) => existsSync(join(dir, f)));
 }
 
-/** Throw when `path` exists but cannot be opened: the token store would read it as empty. */
-function assertOpensOrMissing(path: string): void {
-  try {
-    closeSync(openSync(path, 'r'));
-  } catch (err) {
-    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
-  }
-}
-
 /** What is known about the account. */
 interface AccountFacts {
   readonly account: OnboardingAccountState;
@@ -206,14 +199,6 @@ function judgeReceipt(receipt: NexusReceipt): Pick<AccountFacts, 'account' | 're
   };
 }
 
-/** The latest of some receipts. */
-function newest(receipts: ReadonlyArray<NexusReceipt | undefined>): NexusReceipt | undefined {
-  return receipts
-    .filter((r) => r !== undefined)
-    .sort((x, y) => Date.parse(x.checkedAt) - Date.parse(y.checkedAt))
-    .at(-1);
-}
-
 /** The part of a receipt the status shows, with its age. */
 function receiptView(receipt: NexusReceipt, now: Date): OnboardingAccountReceipt {
   return {
@@ -234,58 +219,60 @@ async function readAccountFacts(
   const unknown = { account: 'unknown', registration: 'unknown', receipt: null } as const;
   try {
     const sessionFile = join(cleoHome, NEXUS_CREDENTIALS_FILE);
-    assertOpensOrMissing(sessionFile);
-    const sessions = await new FileNexusTokenStore(sessionFile).list();
-    const receipts = readNexusReceipts(cleoHome);
+    const sessions = await new FileNexusTokenStore(sessionFile).listStrict();
     const entries = new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedSignIns();
+    const receipts = readNexusReceipts(cleoHome);
+    const receiptOf = (signIn: NexusSignInIdentity): NexusReceipt | undefined =>
+      receipts.find((r) => sameNexusSignIn(r, signIn));
     // An entry stays after a logout; it stops counting once the server ended the sign-in.
     const signedOut = entries.flatMap((d) => {
-      const r = receipts[d.origin];
-      return r !== undefined &&
-        r.credential === null &&
-        !d.holdsCredential &&
-        r.userId === d.userId &&
-        r.deviceId === d.deviceId
-        ? [{ entry: d, receipt: r }]
-        : [];
+      const end = d.holdsCredential ? undefined : receiptOf({ ...d, credential: null });
+      return end ? [{ entry: d, end }] : [];
     });
     const devices = entries.filter((d) => !signedOut.some((o) => o.entry === d));
+    const signIns = [
+      ...devices.map((d) => ({
+        createdAt: d.createdAt,
+        receipt:
+          d.credentialId === null ? undefined : receiptOf({ ...d, credential: d.credentialId }),
+      })),
+      // A leftover session of a user a device entry already covers is no second sign-in.
+      ...sessions
+        .filter((s) => !devices.some((d) => d.origin === s.apiUrl && d.userId === s.user?.id))
+        .map((s) => ({
+          createdAt: s.createdAt,
+          receipt: receiptOf({
+            origin: s.apiUrl,
+            userId: s.user?.id ?? null,
+            deviceId: null,
+            signingPublicKey: null,
+            credential: s.createdAt,
+          }),
+        })),
+    ];
     const storedAt =
-      [...devices, ...sessions]
+      signIns
         .map((c) => c.createdAt)
         .sort()
         .at(-1) ?? null;
     if (storedAt === null) {
-      const last = newest(signedOut.map((o) => o.receipt));
+      const end = signedOut.length === 1 ? signedOut[0]?.end : undefined;
       return {
         account: 'none',
-        registration: last ? (last.deviceState === null ? 'unknown' : 'missing') : 'none',
-        reason: last ? 'receipt' : 'no_credential',
-        receipt: last ? receiptView(last, now) : null,
+        registration:
+          signedOut.length === 0
+            ? 'none'
+            : end?.deviceState === 'signed-out'
+              ? 'missing'
+              : 'unknown',
+        reason: end ? 'receipt' : signedOut.length === 0 ? 'no_credential' : 'several_sign_ins',
+        receipt: end ? receiptView(end, now) : null,
         storedAt,
       };
     }
-    // Only an answer about a sign-in that is still stored counts: same credential,
-    // account and, where the server named them, same device and key.
-    const last = newest([
-      ...devices.map((d) => {
-        const r = receipts[d.origin];
-        return r !== undefined &&
-          r.credential !== null &&
-          r.credential === d.credentialId &&
-          r.userId === d.userId &&
-          (r.deviceId ?? d.deviceId) === d.deviceId &&
-          (r.signingPublicKey ?? d.signingPublicKey) === d.signingPublicKey
-          ? r
-          : undefined;
-      }),
-      ...sessions.map((s) => {
-        const r = receipts[s.apiUrl];
-        return r?.credential === s.createdAt && (s.user === null || r.userId === s.user.id)
-          ? r
-          : undefined;
-      }),
-    ]);
+    // Which account is meant is the person's choice, never a guess from the receipts.
+    if (signIns.length > 1) return { ...unknown, reason: 'several_sign_ins', storedAt };
+    const last = signIns[0]?.receipt;
     if (last === undefined) return { ...unknown, reason: 'no_receipt', storedAt };
     return {
       ...judgeReceipt(last),
