@@ -7,9 +7,11 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { normalise, score } from '../bench/knowledge-check.mjs';
 import {
+  buildControl,
   buildPairs,
   buildQuiz,
   buildSet,
+  buildTwin,
   canonical,
   encode,
   entryOf,
@@ -23,20 +25,22 @@ import {
 /** Change only with the set, and say here why. The questions were written before any candidate ran. */
 const FROZEN = {
   core: 'cc504db7811698634d0006b9dd836bd5ee80fbeaf789e0aad0870484f7a2f338',
-  questions: '1faf3da37eac3834a397835dce53db0506664b2c9caa3605b991920aaf57da3a',
+  // Two questions retired, 47 new, more accepted spellings, rivals and forms.
+  questions: '58e0751c5846d90a1d85f5f4eafc55e97139c0b40aead36107ebacd5943196df',
 };
 
 const MADE = {
   1000: 'c4bed75b8dfa88ddb9f9ba71220c4fc51587114bb12632001663e61c6807e41d',
   3000: '4e66715e7cd11532058408cf597bb84f7996a205d4b3cc268332ff732f91ccb9',
-  edges: 'e6dfa136a0a18abdff27daaec4ad6c9ed9cd779a12dda23bc90575ade62fc0bb',
+  // Values around 2 MiB were added.
+  edges: 'c11e12cb64d11e1bf61efdb7536ef41aeb74e6f3753b6f2c24620da7f8c045de',
   practice: '288154cee00d42fa123429498f117b58340ec708aa02e14c0dd5233d08efd417',
   unseen: '18a21ec927f31f30cb78c9bbf893a4ae11db94ad4f44423c51ee19e482f3c225',
 };
-/** Questions and answers of the two quizzes. Of the unseen one nobody reads more than this. */
+/** Questions and answers of the two quizzes, with rivals since the scoring was repaired. Of the unseen one nobody reads more than this. */
 const QUIZ = {
-  practice: '2a38a6183cb20081b64eb12e3083d756e8f6f665b9767e0a0fc1bdf08a23897e',
-  unseen: '668730c1cb81f6aa074c3f38c15a9add06cc0ffbf14e5bf42e7c6e1ea7640709',
+  practice: '17d82828ab9fd9020a27e406b6e8959872caf2a1a10f5ecb7934dfb39409938d',
+  unseen: 'ffb127fc6218531d85d97af8cd0e4e15c27b579c829baad81c6dcc524927cbe7',
 };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
@@ -99,6 +103,46 @@ class Answerer {
     return new RegExp(step.find).exec(record.text)?.[1];
   }
 
+  /** What is computed from other values. Dates are counted in days of the calendar. */
+  compute({ calc, of, names, name }, context) {
+    const inner = of.map((step) => this.answer({ ...context, derive: [step] }));
+    const [a, b] = inner.map(({ values: [value] }) => value);
+    const number = (value) => Number(String(value).replaceAll(',', ''));
+    const exact = (value) => String(Number(value.toFixed(6)));
+    const dayOf = (value) => new Date(/^\d{4}-/.test(value) ? value.slice(0, 10) : value + ' UTC');
+    const words = (date) =>
+      date.getUTCDate() +
+      ' ' +
+      date.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' }) +
+      ' ' +
+      date.getUTCFullYear();
+    const minute = (value) => Number(value.split(':')[0]) * 60 + Number(value.split(':')[1]);
+    const version = (value) => value.split('.').reduce((sum, part) => sum * 1000 + Number(part), 0);
+    const result = {
+      difference: () => exact(number(a) - number(b)),
+      sum: () => exact(number(a) + number(b)),
+      product: () => exact(number(a) * number(b)),
+      percent_of: () => exact((number(a) * number(b)) / 100),
+      less_grams: () => exact(number(a) - number(b) / 1000),
+      files_for: () => String(Math.ceil(number(a) / number(b))),
+      at_most: () => (number(a) <= number(b) ? 'yes' : 'no'),
+      days_between: () => exact((dayOf(b) - dayOf(a)) / 86_400_000),
+      days_after: () => words(new Date(dayOf(a).getTime() + number(b) * 86_400_000)),
+      months_before() {
+        const date = dayOf(a);
+        // The last day of a month is as long before the last day of another one.
+        return words(
+          new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1 - number(b), 0)),
+        );
+      },
+      minutes_between: () => String((minute(b) - minute(a) + 1440) % 1440),
+      same: () => (a === b ? a : 'not the same'),
+      higher_version: () => (version(a) > version(b) ? names[0] : names[1]),
+      named: () => a && name,
+    }[calc]();
+    return { value: result, proof: inner.flatMap((one) => one.proof) };
+  }
+
   /** The values, and the revisions they rest on. */
   answer({ reader, at: asked, derive }) {
     const values = [];
@@ -106,6 +150,16 @@ class Answerer {
     const rest = (record) => proof.push(keyOf(record));
     for (const step of derive) {
       const at = step.at ?? asked;
+      if (step.given !== undefined) {
+        values.push(String(step.given));
+        continue;
+      }
+      if (step.calc) {
+        const { value, proof: more } = this.compute(step, { reader, at: asked });
+        values.push(value);
+        proof.push(...more);
+        continue;
+      }
       if (step.words) {
         const hit = Object.keys(this.entries).find((name) => {
           const record = this.current(name, reader, at);
@@ -140,17 +194,23 @@ class Answerer {
           values.push(this.value(proposal, step));
         }
       } else if (step.via) {
-        const targets = record.links
-          .filter(({ type }) => type === step.via)
-          .map(
-            ({ scope, id }) =>
-              this.entries[scope + '/' + id] && this.current(scope + '/' + id, reader, at),
-          )
-          .filter((target) => target && this.value(target, step) !== undefined);
-        expect(targets).toHaveLength(1);
-        rest(record);
-        rest(targets[0]);
-        values.push(this.value(targets[0], step));
+        let here = record;
+        const ways = [step.via].flat();
+        for (const [index, way] of ways.entries()) {
+          const isLast = index === ways.length - 1;
+          const targets = here.links
+            .filter(({ type }) => type === way)
+            .map(
+              ({ scope, id }) =>
+                this.entries[scope + '/' + id] && this.current(scope + '/' + id, reader, at),
+            )
+            .filter((target) => target && (!isLast || this.value(target, step) !== undefined));
+          expect(targets).toHaveLength(1);
+          rest(here);
+          [here] = targets;
+        }
+        rest(here);
+        values.push(this.value(here, step));
       } else {
         rest(record);
         values.push(this.value(record, step));
@@ -319,6 +379,16 @@ describe('T16857 AC2: what the core holds', () => {
   });
 });
 
+/** For a computed value: whether each of its places holds something. */
+const inPlaces = (place, byName) =>
+  place.of
+    ? place.of.flatMap((one) => inPlaces(one, byName))
+    : [
+        place.field === 'text'
+          ? Buffer.from(byName.get(place.record).text).subarray(place.start, place.end).length > 0
+          : byName.get(place.record)[place.field],
+      ];
+
 /** Checks questions against a set a second time. Gives the ids that fail, and no content. */
 function disagreements(records, asked) {
   const answerer = new Answerer(records);
@@ -333,10 +403,14 @@ function disagreements(records, asked) {
         if (question.work === 'edit')
           return value === group[0] && sha256(value) === question.result_sha256;
         // "Do not", "never" and the like are all a no.
-        const meant = question.kind === 'negation' && value ? 'no' : normalise(String(value));
+        const isYes = question.kind === 'permission' && value && value !== 'no';
+        const meant =
+          question.kind === 'negation' && value ? 'no' : isYes ? 'yes' : normalise(String(value));
         if (!group.map(normalise).includes(meant)) return false;
         if (value === 'unknown' || question.kind === 'edit') return true;
-        const { record, field, start, end } = question.places[index];
+        const place = question.places[index];
+        if (place.of) return inPlaces(place, byName).every(Boolean);
+        const { record, field, start, end } = place;
         const held = byName.get(record)[field];
         if (field !== 'text') return JSON.stringify(held).includes(value);
         return Buffer.from(held).subarray(start, end).toString('utf8') === value;
@@ -348,7 +422,7 @@ function disagreements(records, asked) {
 
 describe('T16857 AC3: questions and their answers', () => {
   it('asks for five kinds of work and every outcome', () => {
-    expect(questions).toHaveLength(147);
+    expect(questions).toHaveLength(192);
     expect(questions.map(({ id }) => id)).toEqual(readQuestions().map(({ id }) => id));
     expect(new Set(questions.map(({ id }) => id)).size).toBe(questions.length);
     expect(Object.keys(count(questions, ({ work }) => work)).sort()).toEqual([
@@ -365,6 +439,23 @@ describe('T16857 AC3: questions and their answers', () => {
       'not_visible',
       'value',
     ]);
+  });
+
+  it('does not use the id of a question that was changed again', () => {
+    const { retired } = JSON.parse(
+      readFileSync(new URL('../bench/knowledge-questions.json', import.meta.url), 'utf8'),
+    );
+    expect(Object.keys(retired)).toEqual(['Q108', 'Q129']);
+    for (const id of Object.keys(retired))
+      expect(questions.some((one) => one.id === id)).toBe(false);
+  });
+
+  it('has as many questions with yes as with no, and enough that need more than one look', () => {
+    const first = count(questions, ({ answers: [[value]] }) => value);
+    expect([first.yes, first.no]).toEqual([12, 12]);
+    const kinds = count(questions, ({ kind }) => kind);
+    expect(kinds.computed + kinds.combined + kinds.similar + kinds.link).toBeGreaterThan(40);
+    expect(first.unknown).toBe(31);
   });
 
   it('keeps the answers out of what an agent sees', () => {
@@ -409,6 +500,26 @@ describe('T16857 AC3: questions and their answers', () => {
   });
 });
 
+describe('T16857 AC4: sets that nobody can know', () => {
+  it('are made anew from a seed and are as long as the core', () => {
+    const [one, two] = [buildTwin(core, 1), buildTwin(core, 2)];
+    expect(one.manifest.bytes).toBe(core.manifest.bytes);
+    expect(one.manifest.sha256).not.toBe(two.manifest.sha256);
+    expect(buildTwin(core, 1).manifest.sha256).toBe(one.manifest.sha256);
+    const words = new Set(core.records.flatMap(({ text = '' }) => text.match(/[a-z]{6,}/g) ?? []));
+    const same = one.records.flatMap(({ text = '' }) => text.match(/[a-z]{6,}/g) ?? []);
+    expect(same.filter((word) => words.has(word)).length).toBeLessThan(same.length / 20);
+  });
+
+  it('have no past in a control', () => {
+    const { records } = buildControl(7);
+    expect(new Set(records.map(keyOf)).size).toBe(records.length);
+    const at = '2031-05-15T12:00:00Z';
+    const { inForce, proposals } = resolve(records, { reader: 'A', at });
+    expect(inForce.length + proposals.length).toBe(records.length);
+  });
+});
+
 describe('T16857 AC1: made sets', () => {
   it.each(Object.keys(MADE))('gives the frozen digest of %s', (size) => {
     expect(buildSet(size).manifest.sha256).toBe(MADE[size]);
@@ -444,10 +555,11 @@ describe('T16857 AC1: made sets', () => {
     const sizes = new Set(
       records.flatMap(({ text, body }) => body?.bytes ?? Buffer.byteLength(text)),
     );
-    for (const size of [2 ** 12, 2 ** 16, 2 ** 20]) {
+    for (const size of [2 ** 12, 2 ** 16, 2 ** 20, 2 ** 21]) {
       for (const by of [-1, 0, 1]) {
         expect(sizes.has(size + by)).toBe(true);
-        expect(files.filter((bytes) => bytes.length === size + by)).toHaveLength(1);
+        const raw = files.filter((bytes) => bytes.length === size + by);
+        expect(raw).toHaveLength(size === 2 ** 21 ? 0 : 1);
       }
     }
     expect(records.some(({ text }) => text?.length === 200_000 && !/[\r\n]/.test(text))).toBe(true);
@@ -484,6 +596,8 @@ describe('T16857 AC3: the two quizzes', () => {
     const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
     try {
       expect(run('--size', 'unseen').status).not.toBe(0);
+      const checker = fileURLToPath(new URL('../bench/knowledge-check.mjs', import.meta.url));
+      expect(spawnSync(process.execPath, [checker, '--size', 'unseen']).status).not.toBe(0);
       const inside = ['--questions', join(folder, 'q'), '--answers', join(folder, 'q', 'a.jsonl')];
       expect(run(...inside).status).not.toBe(0);
       expect(readdirSync(folder)).toEqual([]);

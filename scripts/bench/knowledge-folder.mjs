@@ -37,11 +37,21 @@ const args = process.argv.slice(2);
 const fault = args[0] === '--fault' ? args.splice(0, 2)[1] : null;
 const [action, store, ...rest] = args;
 
+/** Where the fault beside keeps what should be in the store. */
+const beside = (name) =>
+  join(rest[0] && action === 'pack' ? rest[0] : store, '..', '..', `beside-${name.trim()}`);
+
 const partNames = () =>
   readdirSync(store)
     .filter((name) => /^\d{6}\.jsonl$/.test(name))
     .sort();
 function load() {
+  if (fault === 'names') {
+    const parts = readdirSync(store).sort();
+    return Buffer.from(parts.map((name) => name.slice(5)).join(''), 'base64url');
+  }
+  if (fault === 'beside')
+    return readFileSync(beside(readFileSync(join(store, '000001.jsonl'), 'utf8')));
   const names = partNames();
   if (names.length === 0) throw fail('damaged', 'damaged: no part is here');
   return Buffer.concat(names.map((name) => readFileSync(join(store, name))));
@@ -118,7 +128,18 @@ const ACTIONS = {
       .map((name) => readFileSync(join(store, name)));
     const [to] = rest;
     mkdirSync(to);
-    writeFileSync(join(to, '000001.jsonl'), journal.pack(files));
+    const packed = journal.pack(files);
+    if (fault === 'names') {
+      const text = packed.toString('base64url');
+      for (let at = 0; at < text.length; at += 200) {
+        const number = String(at / 200).padStart(5, '0');
+        writeFileSync(join(to, number + text.slice(at, at + 200)), '');
+      }
+    } else if (fault === 'beside') {
+      const name = sha256(packed);
+      writeFileSync(beside(name), packed);
+      writeFileSync(join(to, '000001.jsonl'), `${name}\n`);
+    } else writeFileSync(join(to, '000001.jsonl'), packed);
   },
   unpack: () => writeAll(rest[0], journal.unpack(load(), {})),
   get() {

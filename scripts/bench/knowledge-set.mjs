@@ -20,7 +20,7 @@
  * them in text. No clock, no locale, sorting by code unit: the same bytes everywhere.
  *
  * SIZES. core is the hand-written part. 1000, 3000, 10000 and 30000 are so many records, the
- * core and others made from a seed. edges holds values around 4 KiB, 64 KiB and 1 MiB, one
+ * core and others made from a seed. edges holds values around 4 KiB, 64 KiB, 1 and 2 MiB, one
  * line of 200 KB and broken UTF-8. practice and unseen are quizzes: records with planted
  * facts and questions about them. Made text is for correctness, time and memory, NEVER FOR A
  * COMPRESSION RATIO OR A TOKEN SAVING, because it does not compress like real text.
@@ -44,7 +44,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
-import { makeEdges, makeQuiz, makeRecords } from './knowledge-make.mjs';
+import { makeControl, makeEdges, makeQuiz, makeRecords, makeTwin } from './knowledge-make.mjs';
 
 export const LATEST = '2032-12-31T00:00:00Z';
 export const SIZES = ['core', '1000', '3000', '10000', '30000', 'edges', 'practice', 'unseen'];
@@ -260,6 +260,23 @@ export function buildPairs() {
       side('Sunday', 88, [one('strike', 1, 'create', 'A strike is planned.', { audience: [] })]),
     ),
   ];
+}
+
+/** A set without a past, from a seed that is drawn at run time. */
+export const buildControl = (seed) => makeSet(makeControl(seed), { size: 'control', seed });
+
+/**
+ * The records of a set with other letters and figures, from a seed drawn at run time: no
+ * candidate can know it. Raw content is changed in the same way.
+ */
+export function buildTwin({ records, files, manifest }, seed) {
+  const raw = new Map(files.filter((one) => !recordIn(one)).map((one) => [sha256(one), one]));
+  const written = records.map((record) =>
+    record.body
+      ? { ...record, base64: Buffer.from(raw.get(record.body.sha256)).toString('base64') }
+      : record,
+  );
+  return makeSet(makeTwin(written, seed), { size: `twin of ${manifest.size}`, seed });
 }
 
 /** The questions about the core, as an agent may see them. */

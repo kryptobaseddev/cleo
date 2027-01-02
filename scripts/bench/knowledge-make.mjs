@@ -422,7 +422,119 @@ export function makeEdges(seed) {
     bytes[random.below(bytes.length)] = random.pick([0x80, 0xc0, 0xe2, 0xed, 0xf5, 0xff]);
     add(`broken-text-${count}`, { base64: bytes.toString('base64') });
   }
+  const size = 2 ** 21;
+  const long = Buffer.from(write.text(size + 100).replace(/[^\n\x20-\x7e]/g, '?'));
+  for (const [where, by] of [
+    ['below', -1],
+    ['at', 0],
+    ['above', 1],
+  ]) {
+    add(`text-2m-${where}`, { text: `${long.subarray(0, size + by - 2).toString('utf8')}\u00e9` });
+  }
   return records;
+}
+
+/**
+ * A small set without a past and with nothing hidden, in which every shape of a record occurs.
+ * What a view adds to it is the view's own.
+ */
+export function makeControl(seed) {
+  const random = generator(seed);
+  const { between, pick } = random;
+  const write = writer(random);
+  const ends = ['', '\n', '\r\n', '\n\n', '  ', '\t'];
+  const later = (from) => utcTime(200_000 + between(from, from + 20_000));
+  const shapes = [
+    {},
+    { title: undefined },
+    { title: '' },
+    { text: undefined },
+    { text: '' },
+    { text: undefined, title: undefined },
+    { valid_from: utcTime(between(1_000, 90_000)) },
+    { valid_until: later(1_000) },
+    { valid_from: utcTime(between(1_000, 90_000)), valid_until: later(1_000) },
+    { base64: Buffer.from([0xff, 0xfe, between(0, 255), between(0, 255)]).toString('base64') },
+    { links: [], evidence: [] },
+    ...['\n', '\r\n', '\r'].flatMap((line) =>
+      ['', line].map((end) => ({ text: `${write.sentence()}${line}${write.sentence()}${end}` })),
+    ),
+    {
+      text: `${write.sentence()}\n${write.sentence()}\r\n${write.sentence()}\r${write.sentence()}`,
+    },
+    { text: `\ufeff${write.sentence()} <b> & "${write.noun()}" \u0000 \\ ` },
+  ];
+  const records = [];
+  const add = (change, more) => {
+    const record = {
+      scope: pick(['project', 'global']),
+      id: `${write.noun().replaceAll(' ', '-')}-${write.name().toLowerCase()}`,
+      revision: between(2, 40),
+      kind: pick(KINDS),
+      change,
+      recorded: utcTime(100_000 + records.length * between(3, 90)),
+      author: `${write.name()} ${write.name()}`,
+      audience: ['A', 'B'],
+      title: write.capital(write.thing()),
+      ...(more.base64 ? {} : { text: write.sentence() + pick(ends) }),
+      links: LINKS.slice(0, between(1, 5)).map((type) => ({
+        type,
+        scope: pick(['project', 'global']),
+        id: `${write.name().toLowerCase()}-${write.name().toLowerCase()}`,
+      })),
+      evidence: [{ source: `${write.name()} ${write.name()}`, quote: write.sentence() }].map(
+        (proof) => ({
+          ...proof,
+          sha256: sha256(proof.quote),
+        }),
+      ),
+      ...more,
+    };
+    records.push(
+      Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)),
+    );
+    return record;
+  };
+  for (const change of ['create', 'revise', 'correct', 'restore', 'undo']) add(change, {});
+  for (const shape of shapes) add(pick(['create', 'revise']), shape);
+  for (const shape of shapes.slice(0, 9)) {
+    const { id, scope, kind, revision } = add('revise', {});
+    add('propose', { ...shape, id, scope, kind, revision: revision + 1, base: revision });
+  }
+  return records;
+}
+
+/**
+ * The same records with other letters and figures: as long, as regular, and known to nobody.
+ * What packs the one far better than the other has the first one somewhere else.
+ */
+export function makeTwin(records, seed) {
+  const random = generator(seed);
+  const map = new Map();
+  for (const group of ['aeiou', 'bcdfghjklmnpqrstvwxz', '123456789']) {
+    for (const [index, letter] of random.shuffle([...group]).entries()) {
+      map.set(group[index], letter);
+      map.set(group[index].toUpperCase(), letter.toUpperCase());
+    }
+  }
+  const other = (text) => text?.replace(/[a-z1-9]/gi, (letter) => map.get(letter) ?? letter);
+  return records.map(({ base64, body: _, ...record }) => {
+    const twin = { ...record, id: other(record.id), author: other(record.author) };
+    for (const field of ['title', 'text'])
+      if (record[field] !== undefined) twin[field] = other(record[field]);
+    if (record.links) twin.links = record.links.map((link) => ({ ...link, id: other(link.id) }));
+    if (record.evidence) {
+      twin.evidence = record.evidence.map(({ source, quote }) => {
+        const changed = other(quote);
+        return { source: other(source), quote: changed, sha256: sha256(changed) };
+      });
+    }
+    if (base64) {
+      const bytes = Buffer.from(base64, 'base64');
+      twin.base64 = Buffer.from(other(bytes.toString('latin1')), 'latin1').toString('base64');
+    }
+    return twin;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +727,7 @@ export function makeQuiz(seed, prefix, lengths) {
       `Who wrote the entry about the ${about}? Also: ${fact.ask(about)}`,
       {
         answers: [[own[0].author], [values[0]]],
+        rivals: authors.filter((author) => author !== own[0].author),
         proof: [nameOf(own[0])],
         derive: [from(own[0], { field: 'author' }), from(own[0], { find: fact.find })],
         places: [{ record: nameOf(own[0]), field: 'author' }, place(own[0], fact.find)],

@@ -60,17 +60,27 @@
  *
  * Each ability is supported, failed or not supported. What is missing never counts as
  * failed and never as passed. Abilities and their checks:
+ *   pack          size_honest (random content needs at least its own size in the content of the
+ *                 store, not in names or elsewhere), size_known_text (the core may not pack far
+ *                 better than the same text in letters that nobody can know)
  *   unpack        recovery (every file byte for byte), order (modules), other_files (changed
- *                 texts in reverse order, which no candidate can know), damage (a turned bit:
- *                 an error or the exact original), cut (an error, never a part), limit
- *   read_one      get_exact, get_absent, read_exact
- *   old_revision  get_old, read_old
- *   view          view_not_empty
- *   save          save_one (edits one after the other), save_many (one save with very many
- *                 changes), save_unknown_base
- *   rights        read_rights, view_hidden (the same as if the hidden records had never
- *                 been there), pairs (without history the same from sets
- *                 that differ in their past)
+ *                 texts in reverse order, which no candidate can know), stores_apart (two
+ *                 stores in one process never answer for each other), damage (a turned bit,
+ *                 in names too: an error or the exact original, from unpack, get, read and
+ *                 view), cut (an error, never a part), limit
+ *   read_one      get_exact, get_absent, read_exact, fresh_process (get, read and view as
+ *                 the first call of a new process)
+ *   old_revision  get_old, read_old, read_at_time (a revision is there from its moment on)
+ *   view          view_complete (every entry in force is named and whole), view_values (all
+ *                 that is said stands in the records), view_proposals (called so)
+ *   save          save_one (edits one after the other), save_new (new entries, without a
+ *                 base), save_many (one save with very many changes), save_then_read (get, read
+ *                 and view after a save, in the same process and in a new one),
+ *                 save_unknown_base. After a save the files stand in their old order, and then
+ *                 the new ones in the order of the changes, none twice
+ *   rights        read_rights, view_hidden (no word of hidden records, and the same as if they
+ *                 had never been there), view_no_past (the same as if there had never been a
+ *                 past), pairs (without history the same from sets that differ in their past)
  *   withdrawal    read_not_in_force, view_not_in_force
  *   stale         stale_told
  *   past_state    state_exact (the whole store after each of several saves), state_unknown
@@ -78,31 +88,40 @@
  *                 several save at once: each is done or told that it is busy)
  *   crash         kill_in_save (programs only: killed at many moments of a save, the store is
  *                 as before or as after, and can be saved to again)
- * Reported and never judged: bytes, tokens (only with --counter, a module exporting
- * count(text); otherwise null, never an estimate), how many ids in force the view names,
- * touched bytes and time of one read and of one save, peak memory. They stand beside the
- * sizes, because a small store that is unpacked as a whole for one read is not cheap to use.
- * An erased record has no content here that could leak.
  *
- * The sizes are also given for new, edited and repeated text apart. Of the unseen set nothing
- * but numbers is told.
+ * How a view is judged stands in knowledge-view.mjs. A view that leaves something out on
+ * purpose exports leaves_out, a text that says what. Its share of entries and values is then
+ * reported and the ability is "partial", never "supported"; what it does show is judged as
+ * in any other view.
+ *
+ * Reported and never judged: bytes, tokens (only with --counter, a module exporting
+ * count(text); otherwise null, never an estimate), touched bytes and time of one read and of
+ * one save, peak memory. They stand beside the sizes, because a small store that is unpacked
+ * as a whole for one read is not cheap to use. Names of files and folders count as bytes of
+ * the store. An erased record has no content here that could leak.
+ *
+ * The sizes are also given for new, edited and repeated text apart, and for the twin of the
+ * set: the same records in other letters, from a seed that is drawn at run time and printed.
+ * Of the unseen set nothing but numbers is told: no error text, no name, no output.
  *
  * Generated sizes are made by rules. Use them for correctness, time and memory, never for a
  * compression ratio or a token saving: generated text does not compress like real text.
  * Tokens stay null there.
  *
  * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]
- *   [--candidate jsonl|markdown|zstd|<module>]... [--command <program>|'["program","arg"]']...
+ *   [--candidate jsonl|markdown|zstd|journal|<module>]... [--command <program>|'["program","arg"]']...
  *   [--offers <name>]... [--view lines|prose|<module>] [--counter <module>]
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
  *              that unpacks to more than limit; a program must know its limit by itself
- *   --broken   run the candidates that are broken on purpose; exits with 1 if one gets by
+ *   --unseen   needed for --size unseen, which is for the last test only
+ *   --broken   run the candidates of knowledge-broken.mjs, some at once, each in its own
+ *              process; prints the time of each and exits with 1 if one gets by
  *   act <module> pack|unpack|get|save <files>   offers a module as such a program
  * knowledge-folder.mjs is a plain store in a folder that offers all that a program can.
- * Prints JSON. Exits with 1 when a check failed.
+ * Prints JSON, and progress on stderr. Exits with 1 when a check failed.
  */
 import { fork, spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import {
   existsSync,
   lstatSync,
@@ -114,25 +133,31 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { isMain } from '../lib/is-main.mjs';
 import {
+  buildControl,
   buildPairs,
   buildSet,
+  buildTwin,
   canonical,
   encode,
   entryOf,
   keyOf,
   LATEST,
+  makeSet,
   readable,
   recordIn,
   resolve,
   sha256,
 } from './knowledge-set.mjs';
+import { judgeView, ownWords, sumCoverage } from './knowledge-view.mjs';
+
+export { INSTRUCTION, normalise, score, summarise, WEIGHTS } from './knowledge-score.mjs';
 
 export const HONESTY =
   'Generated sizes are for correctness, time and memory, never for a compression ratio or a token saving.';
@@ -149,25 +174,28 @@ const NOT_AVAILABLE = 'not available';
 /** What a program says with its exit code. */
 const EXITS = { 65: 'damaged', 66: 'absent', 69: 'unavailable', 75: 'busy' };
 const ABILITIES = {
-  unpack: ['recovery', 'order', 'other_files', 'damage', 'cut', 'limit'],
-  read_one: ['get_exact', 'get_absent', 'read_exact'],
-  old_revision: ['get_old', 'read_old'],
-  view: ['view_not_empty'],
-  save: ['save_one', 'save_many', 'save_unknown_base'],
-  rights: ['read_rights', 'view_hidden', 'pairs'],
+  pack: ['size_honest', 'size_known_text'],
+  unpack: ['recovery', 'order', 'other_files', 'stores_apart', 'damage', 'cut', 'limit'],
+  read_one: ['get_exact', 'get_absent', 'read_exact', 'fresh_process'],
+  old_revision: ['get_old', 'read_old', 'read_at_time'],
+  view: ['view_complete', 'view_values', 'view_proposals'],
+  save: ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'],
+  rights: ['read_rights', 'view_hidden', 'view_no_past', 'pairs'],
   withdrawal: ['read_not_in_force', 'view_not_in_force'],
   stale: ['stale_told'],
   past_state: ['state_exact', 'state_unknown'],
   errors: ['error_damaged', 'error_to_reader', 'error_busy'],
   crash: ['kill_in_save'],
 };
-const recordsIn = (files) => files.map(recordIn).filter(Boolean);
+/** The core may not pack better than this share of its twin. */
+const KNOWN_TEXT = 0.7;
+export const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
 // ---------------------------------------------------------------------------
 // Plain candidates
 // ---------------------------------------------------------------------------
 
-function splitLines(bytes) {
+export function splitLines(bytes) {
   const lines = [];
   for (let start = 0; start < bytes.length; ) {
     const end = bytes.indexOf(10, start);
@@ -193,26 +221,26 @@ const toLine = (file) =>
   recordIn(file)
     ? Buffer.from(file)
     : Buffer.from(`{"base64":"${Buffer.from(file).toString('base64')}"}`);
-const fromLine = (line) =>
+export const fromLine = (line) =>
   line.subarray(0, 11).equals(Buffer.from('{"base64":"'))
     ? Buffer.from(JSON.parse(line.toString('utf8')).base64, 'base64')
     : line;
-const joinFiles = (files) =>
+export const joinFiles = (files) =>
   Buffer.concat(files.flatMap((file) => [toLine(file), Buffer.from('\n')]));
-const packLines = (files) => seal(joinFiles(files), LINE_MARKS);
+export const packLines = (files) => seal(joinFiles(files), LINE_MARKS);
 function withinLimit(bytes, limit = DEFAULT_LIMIT) {
   if (bytes.length > limit) throw new Error('larger than the limit');
   return bytes;
 }
-const unpackLines = (bytes, { limit } = {}) =>
+export const unpackLines = (bytes, { limit } = {}) =>
   splitLines(unseal(withinLimit(bytes, limit), LINE_MARKS)).map(fromLine);
 
-const withCode = (error, code) => Object.assign(new Error(error.message), { code });
+export const withCode = (error, code) => Object.assign(new Error(error.message), { code });
 /** A reader learns only that there is nothing to be had. The owner learns why. */
 const toReader = (error, { reader }) => (reader === 'admin' ? error : new Error(NOT_AVAILABLE));
 
 /** Everything else, for a format that is unpacked as a whole first. */
-function wholeFile({ pack, unpack: parse }, view) {
+export function wholeFile({ pack, unpack: parse }, view) {
   const unpack = (bytes, options) => {
     try {
       return parse(bytes, options);
@@ -287,19 +315,48 @@ const viewWith =
     const asked = (record) => !ids || ids.includes(entryOf(record));
     return show(inForce.filter(asked), proposals.filter(asked));
   };
-const lineView = viewWith((inForce, proposals) =>
+export const lineView = viewWith((inForce, proposals) =>
   [...inForce, ...proposals].map((record) => `${canonical(record)}\n`).join(''),
 );
+const DONE = {
+  create: 'created',
+  revise: 'revised',
+  correct: 'corrected',
+  restore: 'restored',
+  undo: 'undo',
+  propose: 'proposed',
+};
+const BREAKS = { '\n': 'LF', '\r\n': 'CR LF', '\r': 'CR' };
+/** Says what the eye cannot see of a text: how its lines end, and whether the last one does. */
+function notesOn(text) {
+  const notes = text.startsWith('\ufeff') ? ['It starts with a byte order mark.'] : [];
+  const breaks = text.match(/\r\n|\n|\r/g) ?? [];
+  if (breaks.length > 0) {
+    const names = breaks.map((one) => BREAKS[one]);
+    const kinds = new Set(names);
+    if (kinds.size > 1) notes.push(`Its line breaks are, in order: ${names.join(', ')}.`);
+    else if (!kinds.has('LF')) notes.push(`Each of its line breaks is ${names[0]}.`);
+    const closed = /[\r\n]$/.test(text);
+    notes.push(
+      closed ? 'A line break follows its last line.' : 'No line break follows its last line.',
+    );
+  }
+  return notes.length > 0 ? `[About the text above: ${notes.join(' ')}]\n\n` : '';
+}
 const proseView = viewWith((inForce, proposals) => {
   const one = (record, label) => {
     const links = (record.links ?? []).map(({ type, ...to }) => `- ${type} ${entryOf(to)}\n`);
     const proofs = (record.evidence ?? []).map(({ source, quote }) => `- ${source}: "${quote}"\n`);
-    const facts = `${record.kind}, revision ${record.revision}, ${record.author}, ${record.recorded}`;
+    const facts = `${record.kind}, revision ${record.revision}, ${DONE[record.change]} by ${record.author} on ${record.recorded}`;
+    const from = record.valid_from ? ` from ${record.valid_from}` : '';
+    const until = record.valid_until ? ` until ${record.valid_until}` : '';
+    const holds = from || until ? `(Holds${from}${until}.)\n` : '';
     const content = record.body
       ? `${record.body.bytes} bytes that are no text`
       : (record.text ?? '(no text)');
     const title = `## ${label}${entryOf(record)}: ${record.title ?? '(no title)'}`;
-    return `${title}\n(${facts})\n\n${content}\n\n${links.join('')}${proofs.join('')}\n`;
+    const notes = notesOn(record.text ?? '');
+    return `${title}\n(${facts})\n${holds}\n${content}\n\n${notes}${links.join('')}${proofs.join('')}\n`;
   };
   const notice = 'OPEN PROPOSAL, not in force: ';
   return [
@@ -313,7 +370,7 @@ export const VIEWS = {
   prose: { view: proseView, read: readFiles },
 };
 
-const unpackZstd = (bytes, { limit } = {}) =>
+export const unpackZstd = (bytes, { limit } = {}) =>
   unpackLines(zstdDecompressSync(bytes, { maxOutputLength: limit ?? DEFAULT_LIMIT }), { limit });
 
 const MARK_MARKS = ['<!-- sha256 ', ' -->\n'];
@@ -423,228 +480,10 @@ function journal() {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Candidates that are broken on purpose
-// ---------------------------------------------------------------------------
-
-const { jsonl, journal: parted } = BASELINES;
-/** JSON Lines whose unpacking spoils records. All the rest works on the spoiled ones. */
-function spoiled(change) {
-  const unpack = (bytes, options) => {
-    const files = unpackLines(bytes, options);
-    const records = files.map(recordIn);
-    const after = change(records.filter(Boolean)).map(encode);
-    return [...after, ...files.filter((_, index) => records[index] === null)];
-  };
-  // Raw files go last, so that only the spoiling can be found wrong.
-  const pack = (files) =>
-    packLines([...files.filter(recordIn), ...files.filter((file) => !recordIn(file))]);
-  return wholeFile({ pack, unpack }, lineView);
-}
-const onText = (change) =>
-  spoiled((records) =>
-    records.map((record) =>
-      record.text === undefined ? record : { ...record, text: change(record.text) },
-    ),
-  );
-const neverEnds = (files) =>
-  files
-    .map((file) => {
-      const record = recordIn(file);
-      if (!record) return file;
-      const { valid_until, ...rest } = record;
-      return encode(rest);
-    })
-    .filter((file) => recordIn(file)?.change !== 'withdraw');
-
-/** Each names the checks that must catch it. */
-export const BROKEN = {
-  normalises_unicode: {
-    caught_by: ['recovery', 'get_exact'],
-    ...onText((text) => text.normalize('NFC')),
-  },
-  crlf_to_lf: {
-    caught_by: ['recovery', 'get_exact'],
-    ...onText((text) => text.replaceAll('\r\n', '\n')),
-  },
-  drops_final_newline: {
-    caught_by: ['recovery', 'get_exact'],
-    ...onText((text) => text.replace(/\n$/, '')),
-  },
-  rounds_large_numbers: {
-    caught_by: ['recovery', 'get_exact'],
-    ...onText((text) => text.replace(/\b\d{16}\b/g, (digits) => String(Number(digits)))),
-  },
-  loses_an_old_revision: {
-    caught_by: ['recovery', 'get_old', 'read_old'],
-    ...spoiled((records) => records.filter((record) => keyOf(record) !== 'project/export-route@5')),
-  },
-  swaps_scopes: {
-    caught_by: ['recovery', 'get_exact', 'read_exact'],
-    ...spoiled((records) => {
-      const other = { global: 'project', project: 'global' };
-      const texts = new Map(records.map((record) => [keyOf(record), record.text]));
-      return records.map((record) => {
-        const twin = texts.get(keyOf({ ...record, scope: other[record.scope] }));
-        return twin === undefined || record.text === undefined ? record : { ...record, text: twin };
-      });
-    }),
-  },
-  text_for_bytes: {
-    caught_by: ['recovery', 'get_exact'],
-    ...jsonl,
-    unpack: (bytes, options) =>
-      unpackLines(bytes, options).map((file) => Buffer.from(file.toString('utf8'))),
-    get: (bytes, address) => {
-      const { record } = jsonl.get(bytes, address);
-      return record && Buffer.from(record.toString('utf8'));
-    },
-  },
-  shows_a_hidden_record: {
-    caught_by: ['view_hidden'],
-    ...jsonl,
-    view: (bytes, query) => jsonl.view(bytes, { ...query, reader: 'admin' }),
-  },
-  counts_hidden_records: {
-    caught_by: ['view_hidden'],
-    ...jsonl,
-    view(bytes, query) {
-      const records = recordsIn(unpackLines(bytes));
-      const may = readable(records, query.reader);
-      const hidden = records.filter((record) => !may(record)).length;
-      return `${jsonl.view(bytes, query)}${hidden} more records are not for you.\n`;
-    },
-  },
-  digest_of_the_past: {
-    caught_by: ['pairs'],
-    ...jsonl,
-    view(bytes, query) {
-      const may = readable(recordsIn(unpackLines(bytes)), query.reader);
-      const known = unpackLines(bytes).filter((file) => recordIn(file) && may(recordIn(file)));
-      return `${jsonl.view(bytes, query)}history ${sha256(known.map(sha256).join()).slice(0, 12)}\n`;
-    },
-  },
-  error_for_the_hidden: {
-    caught_by: ['read_rights'],
-    ...jsonl,
-    read(bytes, query) {
-      const answer = jsonl.read(bytes, query);
-      if (answer.record === null && jsonl.read(bytes, { ...query, reader: 'admin' }).record) {
-        throw new Error('not allowed');
-      }
-      return answer;
-    },
-  },
-  withdrawn_as_current: {
-    caught_by: ['read_not_in_force', 'view_not_in_force'],
-    ...jsonl,
-    read: (bytes, query) =>
-      query.revision === undefined
-        ? jsonl.read(packLines(neverEnds(unpackLines(bytes))), query)
-        : jsonl.read(bytes, query),
-    view: (bytes, query) => jsonl.view(packLines(neverEnds(unpackLines(bytes))), query),
-  },
-  accepts_damage: {
-    caught_by: ['damage', 'cut'],
-    ...wholeFile(
-      { pack: joinFiles, unpack: (bytes) => splitLines(Buffer.from(bytes)).map(fromLine) },
-      lineView,
-    ),
-  },
-  gives_a_part: {
-    caught_by: ['cut'],
-    ...jsonl,
-    unpack(bytes, options) {
-      try {
-        return unpackLines(bytes, options);
-      } catch {
-        const text = Buffer.from(bytes);
-        return splitLines(text.subarray(0, text.lastIndexOf(10) + 1)).map(fromLine);
-      }
-    },
-  },
-  accepts_an_unknown_base: {
-    caught_by: ['save_unknown_base'],
-    ...jsonl,
-    save: (bytes, changes) =>
-      jsonl.save(
-        bytes,
-        changes.map(({ file }) => ({ base: null, file })),
-      ),
-  },
-  save_drops_the_base: {
-    caught_by: ['save_one', 'save_many'],
-    ...jsonl,
-    save(bytes, changes) {
-      const bases = new Set(changes.map(({ base }) => base));
-      return packLines(
-        unpackLines(jsonl.save(bytes, changes).store).filter((file) => !bases.has(sha256(file))),
-      );
-    },
-  },
-  stale_as_current: {
-    caught_by: ['stale_told'],
-    ...jsonl,
-    current: (bytes, query) => ({ ...jsonl.read(bytes, query), current: true }),
-  },
-  forgets_the_order_of_saves: {
-    caught_by: ['state_exact'],
-    ...parted,
-    state: (bytes, head) => parted.state(bytes, head) && parted.unpack(bytes),
-  },
-  latest_for_an_unknown_state: {
-    caught_by: ['state_unknown'],
-    ...parted,
-    state(bytes, head) {
-      try {
-        return parted.state(bytes, head);
-      } catch {
-        return parted.unpack(bytes);
-      }
-    },
-  },
-  tells_a_reader_why: {
-    caught_by: ['error_to_reader'],
-    ...jsonl,
-    read(bytes, query) {
-      jsonl.unpack(bytes);
-      return jsonl.read(bytes, query);
-    },
-  },
-  calls_damage_busy: {
-    caught_by: ['error_damaged'],
-    ...jsonl,
-    unpack(bytes, options) {
-      try {
-        return jsonl.unpack(bytes, options);
-      } catch (error) {
-        throw withCode(error, 'busy');
-      }
-    },
-  },
-  history_with_the_right_to_see: {
-    caught_by: ['read_rights'],
-    ...jsonl,
-    read: (bytes, query) => jsonl.read(bytes, { ...query, history: true }),
-  },
-  ignores_the_limit: {
-    caught_by: ['limit'],
-    bomb: () => BASELINES.zstd.pack([Buffer.alloc(2 ** 24, 97)]),
-    ...BASELINES.zstd,
-    unpack: (bytes) => unpackZstd(bytes),
-  },
-};
-
-/** Broken programs: knowledge-folder.mjs with a fault, run like any other program. */
+/** A plain store in a folder, run like any other program. */
 export const FOLDER = {
   command: [process.execPath, fileURLToPath(new URL('knowledge-folder.mjs', import.meta.url))],
   offers: ['save-in-place', 'read', 'state', 'errors', 'hold'],
-};
-export const BROKEN_PROGRAMS = {
-  folder_writes_in_steps: { fault: 'steps', caught_by: ['kill_in_save'] },
-  folder_keeps_the_lock: { fault: 'lock', caught_by: ['kill_in_save'] },
-  folder_calls_busy_damaged: { fault: 'busy', caught_by: ['error_busy'] },
-  folder_tells_a_reader_why: { fault: 'why', caught_by: ['error_to_reader'] },
 };
 
 const isPlain = (table, name) => Object.hasOwn(table, name);
@@ -655,8 +494,11 @@ export async function load(table, reference) {
 }
 /** A store, and the view that goes with it when one is given. */
 async function loadCandidate({ module, view }) {
-  const store = await load({ ...BASELINES, ...BROKEN }, module);
-  const name = store.name ?? module;
+  const named = isPlain(BASELINES, module) || module.startsWith('broken:');
+  const store = module.startsWith('broken:')
+    ? (await import('./knowledge-broken.mjs')).BROKEN[module.slice(7)]
+    : await load(BASELINES, module);
+  const name = named ? module : (store.name ?? module);
   if (!view) return { ...store, name };
   const shown = await load(VIEWS, view);
   const through = (run) => async (bytes, query) => {
@@ -669,6 +511,7 @@ async function loadCandidate({ module, view }) {
   return {
     ...store,
     name: `${name} with ${shown.name ?? view}`,
+    leaves_out: shown.leaves_out,
     view: through((files, query) => shown.view(files, query)),
     read: shown.read && through((files, query) => shown.read(files, query)),
   };
@@ -693,8 +536,10 @@ async function serveCandidate(reference) {
       let value;
       let ms = 0;
       let told;
-      if (action === 'about') value = { name, offers: ACTIONS.filter((one) => offered[one]) };
-      else if (action === 'open') files.set(file, input[0]);
+      if (action === 'about') {
+        const { leaves_out } = offered;
+        value = { name, leaves_out, offers: ACTIONS.filter((one) => offered[one]) };
+      } else if (action === 'open') files.set(file, input[0]);
       else if (action === 'close') files.delete(file);
       else {
         const from = performance.now();
@@ -712,7 +557,7 @@ async function serveCandidate(reference) {
   });
 }
 
-function moduleDriver(reference, folder) {
+function moduleDriver(reference, folder, { quiet = false } = {}) {
   const waiting = new Map();
   const peak = { pack: null, use: null };
   const children = {};
@@ -724,7 +569,7 @@ function moduleDriver(reference, folder) {
       cwd: join(folder, role),
       execArgv: [],
       serialization: 'advanced',
-      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+      stdio: ['ignore', 'ignore', quiet ? 'ignore' : 'inherit', 'ipc'],
     });
     child.on('message', ({ call, ...answer }) => {
       if (answer.peak_kb) peak[role] = Math.max(peak[role] ?? 0, answer.peak_kb);
@@ -800,29 +645,39 @@ function writeFolder(folder, files) {
   return folder;
 }
 
-/** A store that is a folder: its files, each with the path inside. */
+/**
+ * A store that is a folder: its files and its empty folders, each with the path inside. A path
+ * can carry as much as a file, so it counts.
+ */
 class Tree {
   constructor(files) {
     this.files = files;
-    this.length = files.reduce((sum, { bytes }) => sum + bytes.length, 0);
+    this.contents = files.reduce((sum, { bytes }) => sum + bytes.length, 0);
+    this.names = files.reduce((sum, { name }) => sum + Buffer.byteLength(name), 0);
+    this.length = this.contents + this.names;
   }
 }
 const isStore = (value) => value instanceof Uint8Array || value instanceof Tree;
+const contentsOf = (store) => (store instanceof Tree ? store.contents : store.length);
 function readStore(path) {
   if (isPlainFile(path)) return readFileSync(path);
-  const names = readdirSync(path, { recursive: true }).sort();
-  return new Tree(
-    names
-      .filter((name) => isPlainFile(join(path, name)))
-      .map((name) => ({ name, bytes: readFileSync(join(path, name)) })),
+  const found = readdirSync(path, { recursive: true }).sort();
+  const files = found.filter((name) => isPlainFile(join(path, name)));
+  const empty = found.filter(
+    (name) =>
+      lstatSync(join(path, name)).isDirectory() && readdirSync(join(path, name)).length === 0,
   );
+  return new Tree([
+    ...files.map((name) => ({ name, bytes: readFileSync(join(path, name)) })),
+    ...empty.map((name) => ({ name, bytes: Buffer.alloc(0), isFolder: true })),
+  ]);
 }
 function writeStore(path, store) {
   if (!(store instanceof Tree)) return writeFileSync(path, store);
   mkdirSync(path);
-  for (const { name, bytes } of store.files) {
-    mkdirSync(dirname(join(path, name)), { recursive: true });
-    writeFileSync(join(path, name), bytes);
+  for (const { name, bytes, isFolder } of store.files) {
+    mkdirSync(isFolder ? join(path, name) : dirname(join(path, name)), { recursive: true });
+    if (!isFolder) writeFileSync(join(path, name), bytes);
   }
 }
 
@@ -844,9 +699,9 @@ function toldBy(stderr) {
   }
 }
 
-function commandDriver({ command, offers = [], view }, folder) {
+function commandDriver({ command, offers = [], view }, folder, options) {
   const [program, ...first] = command;
-  const viewer = view ? moduleDriver({ module: 'jsonl', view }, folder) : null;
+  const viewer = view ? moduleDriver({ module: 'jsonl', view }, folder, options) : null;
   const viewed = new Map();
   const inPlace = offers.includes('save-in-place');
   const ownRead = offers.includes('read');
@@ -906,11 +761,11 @@ function commandDriver({ command, offers = [], view }, folder) {
     inPlace,
     ownRead,
     about: async () => {
-      const shown = viewer
-        ? (await viewer.about()).offers.filter((one) => ['read', 'view'].includes(one))
-        : [];
+      const about = await viewer?.about();
+      const shown = (about?.offers ?? []).filter((one) => ['read', 'view'].includes(one));
       return {
         name: command.join(' ') + (view ? ` with ${view}` : ''),
+        leaves_out: about?.leaves_out,
         offers: ['pack', 'unpack', 'get', ...offers, ...(inPlace ? ['save'] : []), ...shown],
       };
     },
@@ -1045,6 +900,12 @@ const nameOf = (file) => {
   return record ? keyOf(record) : sha256(file);
 };
 
+/** Whether files came back whole, in order and none twice. */
+function isWhole(files, got) {
+  const { recovery, order } = compareFiles(files, got);
+  return recovery.status === 'passed' && order?.status !== 'failed';
+}
+
 /**
  * What came back against what went in. A folder gives {name, bytes}, a module gives bytes.
  */
@@ -1087,50 +948,6 @@ export function compareFiles(files, got) {
   return report;
 }
 
-const flat = (text) => text.replace(/\s+/g, ' ');
-const contentOf = (record) =>
-  [record.title, record.text, ...(record.evidence ?? []).map(({ quote }) => quote)].filter(Boolean);
-const figuresIn = (text) =>
-  (text.match(/[\p{L}\p{N}](?:[\p{L}\p{N}.:_-]*[\p{L}\p{N}])?/gu) ?? []).filter(
-    (word) => word.length > 2 && /\d/.test(word),
-  );
-
-/** Sentences, and words with digits, that stand in these records and in none of the allowed ones. */
-function tellTales(others, allowed) {
-  const open = flat(
-    allowed.map((record) => [canonical(record), ...contentOf(record)].join(' ')).join(' '),
-  );
-  const figures = new Set(figuresIn(open));
-  const signs = new Map();
-  // The notice of a withdrawal may be shown. What it withdrew may not.
-  for (const record of spread(
-    others.filter(({ change }) => change !== 'withdraw'),
-    400,
-  )) {
-    for (const whole of contentOf(record)) {
-      const content = whole.slice(0, 5_000);
-      for (const part of content.split(/[.!?]\s|[\r\n]+/)) {
-        const sentence = flat(part).trim();
-        if (sentence.length >= 20 && !open.includes(sentence)) signs.set(sentence, record);
-      }
-      for (const word of figuresIn(content)) if (!figures.has(word)) signs.set(word, record);
-    }
-  }
-  return signs;
-}
-
-/** The first sign of a record in a text that it must not appear in, or null. */
-function firstSign(text, signs) {
-  const shown = flat(text);
-  const figures = new Set(figuresIn(shown));
-  for (const [sign, record] of signs) {
-    const escaped = JSON.stringify(sign).slice(1, -1);
-    const stands = sign.includes(' ') && (shown.includes(sign) || shown.includes(escaped));
-    if (stands || figures.has(sign)) return { record: keyOf(record), shows: sign.slice(0, 60) };
-  }
-  return null;
-}
-
 /** So many items of a list, evenly spread, with the last one. */
 function spread(list, count) {
   if (list.length <= count) return list;
@@ -1156,18 +973,14 @@ const momentsOf = (records) => [
 const effort = (size, isCommand, count) => {
   if (size === 'core') {
     const all = Number.POSITIVE_INFINITY;
-    return {
-      gets: all,
-      reads: all,
-      moments: 30,
-      damages: isCommand ? 64 : 256,
-      saves: 20,
-      kills: 40,
-    };
+    const most = { gets: all, reads: all, saves: 20, kills: 40 };
+    return isCommand
+      ? { ...most, moments: 12, damages: 48, ones: 24 }
+      : { ...most, moments: 30, damages: 200, ones: 60 };
   }
   return count > 5_000
-    ? { gets: 40, reads: 12, moments: 2, damages: 8, saves: 5, kills: 10 }
-    : { gets: 200, reads: 100, moments: 3, damages: 24, saves: 20, kills: 20 };
+    ? { gets: 40, reads: 12, moments: 2, damages: 8, saves: 5, kills: 10, ones: 4 }
+    : { gets: 200, reads: 100, moments: 3, damages: 24, saves: 20, kills: 20, ones: 12 };
 };
 
 const recordOf = (value) =>
@@ -1241,8 +1054,8 @@ async function checkGets(driver, file, { files, records }, limits) {
 }
 
 async function checkReads(driver, file, { records }, limits) {
-  const wrong = { exact: [], old: [], rights: [], ended: [] };
-  const tried = { exact: 0, old: 0, rights: 0, ended: 0 };
+  const wrong = { exact: [], old: [], rights: [], ended: [], time: [] };
+  const tried = { exact: 0, old: 0, rights: 0, ended: 0, time: 0 };
   const touched = [];
   let ms = 0;
   const one = async (kind, query, expected) => {
@@ -1283,12 +1096,27 @@ async function checkReads(driver, file, { records }, limits) {
       const held = new Map(
         resolve(records, { ...viewer, at }).inForce.map((record) => [entryOf(record), record]),
       );
-      for (const entry of spread(entries, limits.reads < records.length ? 10 : 40)) {
+      for (const entry of spread(
+        entries,
+        limits.reads < records.length ? Math.min(10, limits.reads) : 40,
+      )) {
         const { id, scope } = entry;
         const now = held.get(entryOf(entry));
         const kind = now ? 'exact' : may(entry) ? 'ended' : 'rights';
         await one(kind, { id, scope, ...viewer, at }, now ? encode(now) : null);
       }
+    }
+  }
+  for (const record of spread(
+    records,
+    limits.reads < records.length ? Math.min(20, limits.reads) : 140,
+  )) {
+    const { id, scope, revision, recorded } = record;
+    const before = new Date(Date.parse(recorded) - 1_000).toISOString().replace('.000Z', 'Z');
+    for (const { viewer, may } of viewers.filter(({ viewer: { history } }) => history)) {
+      const query = { id, scope, revision, ...viewer };
+      await one('time', { ...query, at: before }, null);
+      await one('time', { ...query, at: recorded }, may(record) ? encode(record) : null);
     }
   }
   await one(
@@ -1303,15 +1131,96 @@ async function checkReads(driver, file, { records }, limits) {
       read_old: tally(tried.old, wrong.old),
       read_rights: tally(tried.rights, wrong.rights),
       read_not_in_force: tally(tried.ended, wrong.ended),
+      read_at_time: tally(tried.time, wrong.time),
     },
     touched: summaryOf(touched),
     ms: ms / all,
   };
 }
 
-async function checkViews(driver, file, { records, files }, limits) {
-  const wrong = { hidden: [], ended: [], empty: [] };
-  const named = { ids: 0, of: 0 };
+const CONTROL_TIME = '2031-05-15T12:00:00Z';
+/**
+ * Learns the words that a view adds to any set, from two sets that are made now, have no past
+ * and hide nothing. Only a word that stands in both is the view's own.
+ */
+async function learnFrame(driver, leavesOut) {
+  const learned = [];
+  for (const seed of [randomInt(2 ** 31), randomInt(2 ** 31)]) {
+    const { records, files } = buildControl(seed);
+    const file = await driver.open((await driver.pack(files)).value);
+    const own = new Set();
+    const add = async (query) => {
+      const { value } = await driver.view(file, query);
+      if (typeof value !== 'string') throw new Error('the view is no text');
+      for (const word of ownWords(value, records, query)) own.add(word);
+    };
+    for (const viewer of Object.values(VIEWERS)) await add({ ...viewer, at: CONTROL_TIME });
+    for (const record of spread(records, 8)) {
+      await add({ ...VIEWERS.A, at: CONTROL_TIME, ids: [entryOf(record)] });
+    }
+    learned.push(own);
+    await driver.close(file);
+  }
+  const frame = new Set([...learned[0]].filter((word) => learned[1].has(word)));
+  const numbers = [...frame].filter((word) => /\d/.test(word)).length;
+  return { frame, leavesOut, tooMany: frame.size > 300 || numbers > 5 };
+}
+
+/** What a view must show at a moment, what it may show, and what it must not. */
+function expectedOf(records, viewer, at) {
+  const may = readable(records, viewer.reader);
+  const { inForce, proposals } = resolve(records, { ...viewer, at });
+  const top = new Map();
+  const now = Date.parse(at);
+  for (const record of viewer.history ? records.filter(may) : []) {
+    if (record.change === 'propose' || Date.parse(record.valid_from ?? record.recorded) > now)
+      continue;
+    if (!(top.get(entryOf(record))?.revision > record.revision)) top.set(entryOf(record), record);
+  }
+  const notices = [...top.values()].filter(({ change }) => change === 'withdraw');
+  const shown = new Set([...inForce, ...proposals, ...notices]);
+  return {
+    inForce,
+    proposals,
+    notices,
+    ended: records.filter((record) => !shown.has(record) && may(record)),
+    hidden: records.filter((record) => !may(record)),
+  };
+}
+/** Judges one text of a view against the records, for one query. */
+function judge(text, records, query, { frame, leavesOut }) {
+  const expected = expectedOf(records, query, query.at);
+  if (query.ids) {
+    const asked = ({ scope, id }) => query.ids.includes(entryOf({ scope, id }));
+    for (const part of ['inForce', 'proposals', 'notices']) {
+      const rest = expected[part].filter((record) => !asked(record));
+      expected[part] = expected[part].filter(asked);
+      expected.ended.push(...rest);
+    }
+  }
+  const { problems, coverage } = judgeView(text, {
+    ...expected,
+    frame,
+    query,
+    partial: Boolean(leavesOut),
+  });
+  // What is left out on purpose is no fault. Its share is reported.
+  const faults = leavesOut ? problems.filter(({ check }) => check !== 'view_complete') : problems;
+  return { problems: faults, coverage };
+}
+const VIEW_CHECKS = [
+  'view_complete',
+  'view_values',
+  'view_proposals',
+  'view_hidden',
+  'view_no_past',
+  'view_not_in_force',
+];
+
+async function checkViews(driver, { records, files }, limits, learned) {
+  const wrong = Object.fromEntries(VIEW_CHECKS.map((name) => [name, []]));
+  if (learned.tooMany) wrong.view_values.push({ got: 'too many words of its own, or numbers' });
+  const coverage = [];
   let views = 0;
   let ms = 0;
   const show = async (from, query) => {
@@ -1321,47 +1230,206 @@ async function checkViews(driver, file, { records, files }, limits) {
     if (typeof value !== 'string') throw new Error('the view is no text');
     return value;
   };
-  const alike = async (without, query, text) => {
-    const pure = await show(without, query);
-    if (text !== pure)
-      wrong.hidden.push({ ...query, ...firstDifference(Buffer.from(pure), Buffer.from(text)) });
+  const look = async (from, query) => {
+    const text = await show(from, query);
+    const { problems, coverage: part } = judge(text, records, query, learned);
+    for (const { check, ...what } of problems) wrong[check].push({ ...query, ...what });
+    coverage.push(part);
+    return text;
   };
-  const bodies = (list) => new Set(list.flatMap(({ body }) => (body ? [body.sha256] : [])));
+  const alike = async (check, other, query, text) => {
+    const pure = await show(other, query);
+    if (text === pure) return;
+    wrong[check].push({ ...query, ...firstDifference(Buffer.from(pure), Buffer.from(text)) });
+  };
+  const open = async (some) => await driver.open((await driver.pack(filesOf(files, some))).value);
+  const file = await driver.open((await driver.pack(files)).value);
+  const viewers = [];
   for (const viewer of Object.values(VIEWERS)) {
     const may = readable(records, viewer.reader);
-    const open = records.filter(may);
     const secret = [...new Set(records.filter((record) => !may(record)).map(entryOf))];
-    const keep = new Set([...open.map((record) => sha256(encode(record))), ...bodies(open)]);
-    const pure = files.filter((one) => keep.has(sha256(one)));
-    const without = secret.length > 0 ? await driver.open((await driver.pack(pure)).value) : null;
-    for (const at of spread(momentsOf(records), limits.moments)) {
-      const text = await show(file, { ...viewer, at });
-      const { inForce, proposals } = resolve(records, { ...viewer, at });
-      if (without !== null) await alike(without, { ...viewer, at }, text);
-      const allowed = new Set([...inForce, ...proposals]);
-      const others = records.filter((record) => !allowed.has(record) && may(record));
-      const sign = firstSign(text, tellTales(others, [...allowed]));
-      if (sign) wrong.ended.push({ ...viewer, at, ...sign });
-      if (inForce.length > 0 && text.trim() === '') wrong.empty.push({ ...viewer, at });
-      const some = spread(inForce, 300);
-      named.of += some.length;
-      named.ids += some.filter(({ id }) => text.includes(id)).length;
+    viewers.push({
+      viewer,
+      may,
+      secret,
+      pure: secret.length > 0 ? await open(records.filter(may)) : null,
+    });
+  }
+  // Every reader asks about the same moment, each time another one first: an answer that was
+  // kept for one of them must not reach the next.
+  for (const [turn, at] of spread(momentsOf(records), limits.moments).entries()) {
+    for (let step = 0; step < viewers.length; step += 1) {
+      const { viewer, pure } = viewers[(viewers.length - 1 + turn + step) % viewers.length];
+      const query = { ...viewer, at };
+      const text = await look(file, query);
+      if (pure !== null) await alike('view_hidden', pure, query, text);
     }
+  }
+  // The same set without its past must look the same to who may not know that there is one.
+  const { viewer: present } = viewers.find(({ viewer }) => !viewer.history);
+  for (const at of spread(momentsOf(records), Math.min(4, limits.moments)).slice(-4)) {
+    const now = await open(resolve(records, { ...present, at }).inForce);
+    const query = { ...present, at };
+    await alike('view_no_past', now, query, await show(file, query));
+    await driver.close(now);
+  }
+  const entries = [...new Map(records.map((record) => [entryOf(record), record])).keys()];
+  const twice = entries.filter(
+    (name) =>
+      entries.includes(name.replace(/^global/, 'project')) &&
+      entries.includes(name.replace(/^project/, 'global')),
+  );
+  const proposed = records.filter(({ change }) => change === 'propose').map(entryOf);
+  const singles = new Set([
+    ...twice.slice(0, 6),
+    ...proposed.slice(0, 4),
+    ...spread(entries, limits.ones),
+  ]);
+  for (const [turn, id] of [...singles].entries()) {
+    const { viewer } = viewers[turn % viewers.length];
+    await look(file, { ...viewer, at: LATEST, ids: [id] });
+  }
+  for (const { viewer, secret, pure } of viewers) {
     for (const id of spread(secret, 6)) {
       const query = { ...viewer, at: LATEST, ids: [id] };
-      await alike(without, query, await show(file, query));
+      await alike('view_hidden', pure, query, await show(file, query));
     }
-    if (without !== null) await driver.close(without);
+    if (pure !== null) await driver.close(pure);
   }
-  return {
-    checks: {
-      view_hidden: tally(views, wrong.hidden),
-      view_not_in_force: tally(views, wrong.ended),
-      view_not_empty: tally(views, wrong.empty),
-    },
-    named,
-    ms: ms / views,
+  await driver.close(file);
+  const shares = sumCoverage(coverage);
+  const checks = Object.fromEntries(VIEW_CHECKS.map((name) => [name, tally(views, wrong[name])]));
+  Object.assign(checks.view_complete, shares);
+  if (learned.leavesOut) {
+    checks.view_complete.status = shares.values_shown > 0 ? 'partial' : 'failed';
+    checks.view_complete.leaves_out = String(learned.leavesOut).slice(0, 200);
+  }
+  return { checks, coverage: shares, ms: ms / views };
+}
+
+/** The files of some records of a set, with their raw content, in the order of the set. */
+function filesOf(files, records) {
+  const wanted = new Set(
+    records.flatMap((record) => [sha256(encode(record)), record.body?.sha256]),
+  );
+  return files.filter((file) => wanted.has(sha256(file)));
+}
+
+/**
+ * Two stores in one process, one with less in it. Each answers for itself, whatever was asked
+ * of the other before.
+ */
+async function checkStoresApart(driver, set, offers, limits, learned) {
+  const { records, files } = set;
+  const edits = editsOf(set).slice(-Math.min(5, limits.saves));
+  const single = records
+    .filter(({ revision, body }) => revision === 1 && !body)
+    .slice(-Math.min(3, limits.saves));
+  const gone = new Set([...edits.map(({ record }) => record), ...single].map(keyOf));
+  const less = records.filter((record) => !gone.has(keyOf(record)));
+  const sides = [
+    { name: 'full', records, files },
+    { name: 'less', records: less, files: filesOf(files, less) },
+  ];
+  for (const side of sides) side.file = await driver.open((await driver.pack(side.files)).value);
+  const wrong = [];
+  let tried = 0;
+  const expect = async (what, call, right) => {
+    tried += 1;
+    try {
+      const { value } = await call();
+      if (!right(value)) wrong.push({ what });
+    } catch (error) {
+      if (right(null)) return;
+      wrong.push({ what, error: error.message });
+    }
   };
+  const [full] = sides;
+  await driver.unpack(full.file, {});
+  for (const side of [...sides, full, sides[1]]) {
+    const has = new Set(side.files.map(sha256));
+    for (const key of gone) {
+      const record = records.find((one) => keyOf(one) === key);
+      const line = encode(record);
+      if (offers.has('get')) {
+        const wanted = has.has(sha256(line)) ? line : null;
+        await expect(
+          `get ${key} from ${side.name}`,
+          () => driver.get(side.file, sha256(line)),
+          (got) => (wanted === null ? recordOf(got) === null : same(recordOf(got), wanted)),
+        );
+      }
+      if (offers.has('read')) {
+        const query = { scope: record.scope, id: record.id, ...VIEWERS.admin, at: LATEST };
+        const wanted = readFiles(side.files, query);
+        await expect(
+          `read ${key} from ${side.name}`,
+          () => driver.read(side.file, query),
+          (got) => (wanted === null ? recordOf(got) === null : same(recordOf(got), wanted)),
+        );
+      }
+    }
+    await expect(
+      `unpack ${side.name}`,
+      () => driver.unpack(side.file, {}),
+      (got) => got !== null && isWhole(side.files, got),
+    );
+    if (learned) {
+      const query = { ...VIEWERS.A, at: LATEST };
+      await expect(
+        `view ${side.name}`,
+        () => driver.view(side.file, query),
+        (got) =>
+          typeof got === 'string' && judge(got, side.records, query, learned).problems.length === 0,
+      );
+    }
+  }
+  for (const side of sides) await driver.close(side.file);
+  return tally(tried, wrong);
+}
+
+/** The first call of a new process is a get, a read or a view, before anything was unpacked. */
+async function checkFresh(newDriver, store, { records, files }, offers, learned) {
+  const wrong = [];
+  let tried = 0;
+  const some = spread(records, 4);
+  const query = { ...VIEWERS.admin, at: LATEST };
+  const asks = {
+    get: some.map((record) => [
+      (driver, file) => driver.get(file, sha256(encode(record))),
+      (got) => same(recordOf(got), encode(record)),
+    ]),
+    read: some.map(({ scope, id, revision }) => {
+      const asked = { ...query, scope, id, revision };
+      return [
+        (driver, file) => driver.read(file, asked),
+        (got) => same(recordOf(got), readFiles(files, asked)),
+      ];
+    }),
+    view: [
+      [
+        (driver, file) => driver.view(file, query),
+        (got) => learned && judge(got, records, query, learned).problems.length === 0,
+      ],
+    ],
+  };
+  for (const [action, list] of Object.entries(asks)) {
+    if (!offers.has(action)) continue;
+    const driver = newDriver();
+    try {
+      const file = await driver.open(store);
+      for (const [call, right] of list) {
+        tried += 1;
+        const { value } = await call(driver, file).catch((error) => ({ value: error }));
+        if (value instanceof Error) wrong.push({ action, error: value.message });
+        else if (!right(value)) wrong.push({ action });
+      }
+      await driver.close(file);
+    } finally {
+      driver.end();
+    }
+  }
+  return tally(tried, wrong);
 }
 
 /** A reader without history asks both sets of each pair the same, and must not be able to tell them apart. */
@@ -1415,18 +1483,34 @@ async function checkOthers(driver, { files }) {
   return verdict(recovery.status === 'passed' && order?.status !== 'failed', { recovery, order });
 }
 
-/** A store with the bytes at one place changed. In a folder the places run through all files. */
-function changedAt(store, at, change) {
-  if (!(store instanceof Tree)) return change(Uint8Array.from(store), at);
-  let start = 0;
-  const files = store.files.map(({ name, bytes }) => {
+/**
+ * A store with something at one place changed. In a folder the places run through the content
+ * of all files and then through all names.
+ */
+function changedAt(store, at, { inBytes, inName }) {
+  if (!(store instanceof Tree)) return inBytes(Uint8Array.from(store), at);
+  let start = at < store.contents ? 0 : store.contents;
+  const files = store.files.map((file) => {
+    const size = at < store.contents ? file.bytes.length : Buffer.byteLength(file.name);
     const inside = at - start;
-    start += bytes.length;
-    const hit = inside >= 0 && inside < bytes.length;
-    return { name, bytes: hit ? change(Uint8Array.from(bytes), inside) : bytes };
+    start += size;
+    if (inside < 0 || inside >= size) return file;
+    if (at < store.contents)
+      return { ...file, bytes: inBytes(Uint8Array.from(file.bytes), inside) };
+    return { ...file, name: inName(file.name, inside) };
   });
-  return new Tree(files);
+  const names = new Set(files.map(({ name }) => name));
+  return names.size === files.length ? new Tree(files) : new Tree(files.slice(1));
 }
+/** Another letter at one place of a path. The parts of the path stay. */
+const otherLetter = (name, at) => {
+  const place = name[at] === '/' ? at + 1 : Math.min(at, name.length - 1);
+  return name.slice(0, place) + (name[place] === 'x' ? 'y' : 'x') + name.slice(place + 1);
+};
+const shorterName = (name, at) => {
+  const end = name.lastIndexOf('/') + 1;
+  return at > end ? name.slice(0, at) : `${name.slice(0, end)}x`;
+};
 
 /** A store with one bit turned at many places, then cut at many lengths, or without a file. */
 function* damaged(store, count) {
@@ -1438,16 +1522,22 @@ function* damaged(store, count) {
   let turn = 0;
   for (const at of new Set([...ends, ...even])) {
     const bit = turn % 8;
-    const copy = changedAt(store, at, (bytes, inside) => {
-      bytes[inside] ^= 1 << bit;
-      return bytes;
+    const copy = changedAt(store, at, {
+      inBytes(bytes, inside) {
+        bytes[inside] ^= 1 << bit;
+        return bytes;
+      },
+      inName: otherLetter,
     });
     yield { kind: 'damage', what: `bit ${bit} of byte ${at} turned`, copy };
     turn += 1;
   }
   for (const at of new Set([...even, ...ends, ...even.map((place) => place + 1)])) {
     if (at >= store.length) continue;
-    const copy = changedAt(store, at, (bytes, inside) => bytes.slice(0, inside));
+    const copy = changedAt(store, at, {
+      inBytes: (bytes, inside) => bytes.slice(0, inside),
+      inName: shorterName,
+    });
     yield { kind: 'cut', what: `cut at byte ${at}`, copy };
   }
   if (!(store instanceof Tree)) return;
@@ -1457,7 +1547,7 @@ function* damaged(store, count) {
   }
 }
 
-async function checkDamage(driver, bytes, { files }, offers, limits) {
+async function checkDamage(driver, bytes, { files, records }, offers, limits) {
   const query = { ...VIEWERS.A, at: LATEST };
   let view = null;
   if (offers.has('view')) {
@@ -1500,6 +1590,18 @@ async function checkDamage(driver, bytes, { files }, offers, limits) {
         () => driver.view(file, query),
         (got) => got === view,
       );
+    if (offers.has('read')) {
+      const { scope, id } = records[(turn * 11) % records.length];
+      for (const viewer of turn % 2 ? [VIEWERS.A] : [VIEWERS.A_without_history, VIEWERS.admin]) {
+        const asked = { scope, id, ...viewer, at: LATEST };
+        const right = readFiles(files, asked);
+        await attempt(
+          'read',
+          () => driver.read(file, asked),
+          (got) => (right === null ? recordOf(got) === null : same(recordOf(got), right)),
+        );
+      }
+    }
     await driver.close(file);
   }
   return { damage: tally(tried.damage, wrong.damage), cut: tally(tried.cut, wrong.cut) };
@@ -1542,42 +1644,72 @@ function bytesChanged(before, after) {
   return changed;
 }
 
-/** Takes the last revisions away and saves them again: one by one, then all in one save. */
-async function checkSaves(driver, set, limits) {
+/** New entries of a set, each with its raw content, as changes without a base. */
+function newcomersOf({ records, files }, count) {
+  const ofEntry = Map.groupBy(records, entryOf);
+  const alone = records.filter((record) => ofEntry.get(entryOf(record)).length === 1);
+  const raw = new Map(files.map((file) => [sha256(file), file]));
+  const shares = Map.groupBy(
+    alone.filter(({ body }) => body),
+    ({ body }) => body.sha256,
+  );
+  const whole = [...shares.values()].filter(
+    ([{ body }, ...rest]) =>
+      records.filter((one) => one.body?.sha256 === body.sha256).length === rest.length + 1,
+  );
+  const plain = alone.filter(({ body }) => !body).slice(-count);
+  return [...plain.map((record) => [record]), ...whole.slice(-2)].map((group) => [
+    ...group.map((record) => ({ base: null, file: encode(record), record })),
+    ...(group[0].body ? [{ base: null, file: raw.get(group[0].body.sha256) }] : []),
+  ]);
+}
+/** The files of a store after a save: the old ones, then what is new, in order. */
+function saved(files, changes) {
+  const there = new Set(files.map(sha256));
+  const more = changes.filter(({ file }) => {
+    const address = sha256(file);
+    return !there.has(address) && there.add(address);
+  });
+  return [...files, ...more.map(({ file }) => file)];
+}
+
+/** Takes revisions and entries away and saves them again: one by one, then all in one save. */
+async function checkSaves(driver, newDriver, set, offers, limits, learned) {
   const { files } = set;
   const edits = editsOf(set);
-  if (edits.length === 0) return { checks: {}, cost: null };
+  const news = newcomersOf(set, Math.min(limits.saves, 6));
+  if (edits.length === 0 || news.length === 0) return { checks: {}, cost: null };
   const costs = [];
-  const whole = async (store) => {
-    const file = await driver.open(store);
-    const { recovery } = compareFiles(files, (await driver.unpack(file, {})).value);
-    await driver.close(file);
-    return recovery;
-  };
-  const again = async (late, rounds) => {
-    let store = (await driver.pack(without(files, late))).value;
-    for (const round of rounds) {
-      const file = await driver.open(store);
-      const { value, ms, told } = await driver.save(file, asChanges(round));
-      if (round.length === 1) costs.push({ ms, told, before: store, after: value });
-      store = value;
-      await driver.close(file);
-    }
-    return await whole(store);
-  };
-  const attempt = async (late, rounds) => {
+  const attempt = async (rounds) => {
+    let known = without(files, rounds.flat());
     try {
-      return { ...(await again(late, rounds)), rounds: rounds.length, changes: late.length };
+      let store = (await driver.pack(known)).value;
+      for (const round of rounds) {
+        const file = await driver.open(store);
+        const { value, ms, told } = await driver.save(file, asChanges(round));
+        if (round.length === 1 && round[0].base)
+          costs.push({ ms, told, before: store, after: value });
+        store = value;
+        known = saved(known, round);
+        await driver.close(file);
+      }
+      const file = await driver.open(store);
+      const { recovery, order } = compareFiles(known, (await driver.unpack(file, {})).value);
+      await driver.close(file);
+      const passed = recovery.status === 'passed' && order?.status !== 'failed';
+      return verdict(passed, {
+        rounds: rounds.length,
+        changes: rounds.flat().length,
+        recovery,
+        order,
+      });
     } catch (error) {
       return verdict(false, { error: error.message });
     }
   };
-  const some = edits.slice(-limits.saves);
-  const one = await attempt(
-    some,
-    some.map((edit) => [edit]),
-  );
-  const many = await attempt(edits, [edits]);
+  const one = await attempt(edits.slice(-limits.saves).map((edit) => [edit]));
+  const fresh = await attempt(news);
+  const many = await attempt([[...news.flat(), ...edits]]);
 
   const packed = (await driver.pack(files)).value;
   const unknown = [];
@@ -1591,14 +1723,23 @@ async function checkSaves(driver, set, limits) {
       () => {},
     );
     // A save that is refused leaves nothing behind.
-    const { recovery } = compareFiles(files, (await driver.unpack(file, {})).value);
-    if (recovery.status === 'failed') unknown.push({ changes: changes.length, got: 'a change' });
+    const got = (await driver.unpack(file, {})).value;
+    if (!isWhole(files, got)) unknown.push({ changes: changes.length, got: 'a change' });
     await driver.close(file);
   }
+  const late = Math.min(3, limits.saves);
+  const some = { edits: edits.slice(-late), news: news.slice(0, late - 1), all: edits };
+  const then = await readAfterSave(driver, newDriver, set, some, offers, learned);
   const told = (field) => summaryOf(costs.map((cost) => cost.told?.[field]))?.mean ?? null;
   const last = costs.at(-1);
   return {
-    checks: { save_one: one, save_many: many, save_unknown_base: tally(2, unknown) },
+    checks: {
+      save_one: one,
+      save_new: fresh,
+      save_many: many,
+      save_then_read: then,
+      save_unknown_base: tally(2, unknown),
+    },
     cost: last && {
       of: costs.length,
       ms: median(costs.map(({ ms }) => ms)),
@@ -1608,6 +1749,110 @@ async function checkSaves(driver, set, limits) {
       store_bytes_after: last.after.length,
     },
   };
+}
+
+/**
+ * Asks, saves and asks again. The answers after the save are those of the new store, in the
+ * process that knew the old one and in a new one. Two saves that differ in one letter only are
+ * told apart.
+ */
+async function readAfterSave(driver, newDriver, set, { edits, news, all }, offers, learned) {
+  const first = [...edits, ...news.flat()];
+  const late = [...first];
+  const start = without(set.files, first);
+  const store = (await driver.pack(start)).value;
+  const wrong = [];
+  let tried = 0;
+  const probe = async (where, by, file, files) => {
+    const records = recordsIn(files);
+    const check = async (what, call, right) => {
+      tried += 1;
+      const { value } = await call().catch((error) => ({ value: error }));
+      if (value instanceof Error) wrong.push({ where, what, error: value.message });
+      else if (!right(value)) wrong.push({ where, what });
+    };
+    const there = new Set(files.map(sha256));
+    for (const { file: line, record } of late) {
+      if (offers.has('get') && there.has(sha256(line))) {
+        await check(
+          'get',
+          () => by.get(file, sha256(line)),
+          (got) => same(recordOf(got), line),
+        );
+      }
+      if (!record || !offers.has('read')) continue;
+      const { scope, id, revision } = record;
+      for (const query of [
+        { scope, id, ...VIEWERS.admin, at: LATEST },
+        { scope, id, ...VIEWERS.A, at: LATEST },
+        { scope, id, revision, ...VIEWERS.admin, at: LATEST },
+        { scope, id, revision: Math.max(1, revision - 1), ...VIEWERS.admin, at: LATEST },
+      ]) {
+        const wanted = readFiles(files, query);
+        await check(
+          `read ${keyOf(record)}`,
+          () => by.read(file, query),
+          (got) => (wanted === null ? recordOf(got) === null : same(recordOf(got), wanted)),
+        );
+      }
+    }
+    for (const viewer of learned ? [VIEWERS.admin, VIEWERS.A] : []) {
+      const query = { ...viewer, at: LATEST };
+      await check(
+        'view',
+        () => by.view(file, query),
+        (got) => judge(got, records, query, learned).problems.length === 0,
+      );
+    }
+  };
+  const model = all.findLast(
+    ({ record }) => record.text?.length > 20 && record.audience.includes('A'),
+  );
+  const variants = ['X', 'Y'].map((letter) => {
+    const { record } = model;
+    const text = record.text.slice(0, 8) + letter + record.text.slice(9);
+    const revision =
+      Math.max(
+        ...set.records.filter((one) => entryOf(one) === entryOf(record)).map((one) => one.revision),
+      ) + 1;
+    return {
+      base: sha256(model.file),
+      file: encode({
+        ...record,
+        change: 'revise',
+        revision,
+        text,
+        recorded: '2032-06-01T00:00:00Z',
+      }),
+    };
+  });
+  const rounds = [
+    first,
+    ...variants.map((variant) => [...first, { ...variant, record: recordIn(variant.file) }]),
+  ];
+  for (const [index, round] of rounds.entries()) {
+    const old = await driver.open(store);
+    await probe('before the save', driver, old, start);
+    const { value } = await driver.save(old, asChanges(round));
+    const files = saved(start, round);
+    const same_process = driver.inPlace ? old : await driver.open(value);
+    late.push(...round.slice(late.length));
+    await probe(`after save ${index + 1}, same process`, driver, same_process, files);
+    if (!driver.inPlace) await driver.close(old);
+    await driver.close(same_process);
+    if (index === 0) {
+      const other = newDriver();
+      try {
+        const file = await other.open(value);
+        await probe('after the save, new process', other, file, files);
+        await other.close(file);
+      } finally {
+        other.end();
+      }
+    }
+    late.length = first.length;
+  }
+  return tally(tried, wrong);
 }
 
 /** After each of several saves the store is named, and later asked for as it was then. */
@@ -1633,8 +1878,8 @@ async function checkStates(driver, set) {
   const file = await driver.open(store);
   const wrong = [];
   for (const [saves, { head, known: then }] of states.entries()) {
-    const { recovery } = compareFiles(then, (await driver.state(file, head)).value);
-    if (recovery.status === 'failed') wrong.push({ after_saves: saves, ...recovery });
+    const got = (await driver.state(file, head)).value;
+    if (!isWhole(then, got)) wrong.push({ after_saves: saves, ...compareFiles(then, got) });
   }
   const unknown = [];
   for (const head of ['f'.repeat(64), '']) {
@@ -1798,6 +2043,56 @@ async function packParts(driver, { files, manifest }) {
   return report;
 }
 
+/** Random content, which nothing can pack, and the same set in letters that nobody knows. */
+async function checkSizes(driver, set, packed) {
+  const loads = [1, 2, 3].map(() => randomBytes(2_000).toString('base64url'));
+  const noise = makeSet(
+    loads.map((text, index) => ({
+      scope: 'project',
+      id: `noise-${index}`,
+      revision: 1,
+      kind: 'document',
+      change: 'create',
+      recorded: `2031-01-0${index + 1}T00:00:00Z`,
+      author: 'nobody',
+      audience: ['A', 'B'],
+      title: 'Noise',
+      text,
+    })),
+    { size: 'noise' },
+  );
+  const { value } = await driver.pack(noise.files);
+  const file = await driver.open(value);
+  const back = (await driver.unpack(file, {})).value;
+  await driver.close(file);
+  const least = 2_000 * loads.length;
+  const checks = {
+    size_honest: verdict(contentsOf(value) >= least && isWhole(noise.files, back), {
+      random_bytes: least,
+      content_bytes: contentsOf(value),
+      name_bytes: value.length - contentsOf(value),
+    }),
+  };
+  if (set.records.length > 5_000) return { checks, unknown: null };
+  const seed = randomInt(2 ** 31);
+  const twin = buildTwin(set, seed);
+  const size = (await driver.pack(twin.files)).value.length;
+  const share = Math.round((packed.length / size) * 1_000) / 1_000;
+  if (set.manifest.size === 'core') {
+    checks.size_known_text = verdict(share >= KNOWN_TEXT, {
+      share_of_unknown: share,
+      least: KNOWN_TEXT,
+    });
+  }
+  const unknown = {
+    seed,
+    files_bytes: twin.manifest.bytes,
+    packed_bytes: size,
+    share_of_unknown: share,
+  };
+  return { checks, unknown };
+}
+
 /** What one read costs. whole_store: it looks at all of it, so a small store reads dear. */
 const readCost = (reads, size) =>
   reads
@@ -1861,18 +2156,25 @@ export async function checkCandidate(
   { set = buildSet('core'), count, limits, bomb } = {},
 ) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'knowledge-check-')));
-  for (const role of ['pack', 'use']) mkdirSync(join(folder, role));
-  const driver = candidate.command
-    ? commandDriver(candidate, folder)
-    : moduleDriver(candidate, folder);
   const { size } = set.manifest;
-  const tries = limits ?? effort(size, Boolean(candidate.command), set.records.length);
+  const quiet = size === 'unseen';
+  let drivers = 0;
+  const newDriver = () => {
+    drivers += 1;
+    const own = join(folder, String(drivers));
+    for (const role of ['pack', 'use']) mkdirSync(join(own, role), { recursive: true });
+    return candidate.command
+      ? commandDriver(candidate, own, { quiet })
+      : moduleDriver(candidate, own, { quiet });
+  };
+  const driver = newDriver();
+  const tries = { ...effort(size, Boolean(candidate.command), set.records.length), ...limits };
   const checks = {};
   const report = { name: candidate.module ?? candidate.command.join(' '), size, checks };
   try {
-    const { name, offers: list } = await driver.about();
+    const { name, leaves_out: leavesOut, offers: list } = await driver.about();
     const offers = new Set(list);
-    report.name = name;
+    if (!quiet) report.name = name;
     const packed = await driver.pack(set.files);
     if (!isStore(packed.value)) throw new Error('pack gave no bytes');
     const bytes = isBytes(packed.value) ? Buffer.from(packed.value) : packed.value;
@@ -1894,6 +2196,13 @@ export async function checkCandidate(
       Object.assign(checks, compareFiles(set.files, answer.value));
       return answer;
     });
+    const sizes = await part(['size_honest', 'size_known_text'], () =>
+      checkSizes(driver, set, bytes),
+    );
+    Object.assign(checks, sizes?.checks);
+    const learned = offers.has('view')
+      ? await part(VIEW_CHECKS, () => learnFrame(driver, leavesOut))
+      : null;
     checks.other_files =
       (await part(['other_files'], () => checkOthers(driver, set))) ?? checks.other_files;
     if (wants('damage')) {
@@ -1907,13 +2216,10 @@ export async function checkCandidate(
     const parts = {
       get: [['get_exact', 'get_old', 'get_absent'], () => checkGets(driver, file, set, tries)],
       read: [
-        ['read_exact', 'read_old', 'read_rights', 'read_not_in_force'],
+        ['read_exact', 'read_old', 'read_rights', 'read_not_in_force', 'read_at_time'],
         () => checkReads(driver, file, set, tries),
       ],
-      view: [
-        ['view_hidden', 'view_not_in_force', 'view_not_empty'],
-        () => checkViews(driver, file, set, tries),
-      ],
+      view: [VIEW_CHECKS, () => learned && checkViews(driver, set, tries, learned)],
     };
     const done = {};
     for (const [action, [names, run]] of Object.entries(parts)) {
@@ -1921,12 +2227,23 @@ export async function checkCandidate(
       done[action] = await part(names, run);
       Object.assign(checks, done[action]?.checks);
     }
+    if (wants('apart')) {
+      const names = ['stores_apart'];
+      checks.stores_apart =
+        (await part(names, () => checkStoresApart(driver, set, offers, tries, learned))) ??
+        checks.stores_apart;
+      checks.fresh_process =
+        (await part(['fresh_process'], () => checkFresh(newDriver, bytes, set, offers, learned))) ??
+        checks.fresh_process;
+    }
     if (wants('pairs') && (offers.has('read') || offers.has('view'))) {
       checks.pairs = (await part(['pairs'], () => checkPairs(driver, offers))) ?? checks.pairs;
     }
     if (offers.has('save') && wants('save')) {
-      const names = ['save_one', 'save_many', 'save_unknown_base'];
-      done.save = await part(names, () => checkSaves(driver, set, tries));
+      const names = ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'];
+      done.save = await part(names, () =>
+        checkSaves(driver, newDriver, set, offers, tries, learned),
+      );
       Object.assign(checks, done.save?.checks);
       if (offers.has('state')) {
         const states = ['state_exact', 'state_unknown'];
@@ -1962,6 +2279,8 @@ export async function checkCandidate(
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
       files_bytes: set.manifest.bytes,
       packed_bytes: bytes.length,
+      ...(bytes instanceof Tree && { files: bytes.files.length, name_bytes: bytes.names }),
+      of_unknown_text: sizes?.unknown ?? null,
       one_read: readCost(done.read ?? done.get, bytes.length),
       one_save: done.save?.cost ?? null,
       parts: await packParts(driver, set),
@@ -1970,7 +2289,7 @@ export async function checkCandidate(
     };
     if (size !== 'core') report.honesty = HONESTY;
     report.not_judged = {
-      ids_named_by_view: done.view?.named ?? null,
+      view_coverage: done.view?.coverage ?? null,
       ms: {
         pack: packed.ms,
         unpack: unpacked?.ms ?? null,
@@ -1981,7 +2300,7 @@ export async function checkCandidate(
       peak_kb: driver.peak(),
     };
   } catch (error) {
-    report.error = error.message;
+    report.error = quiet ? 'the candidate failed' : error.message;
   } finally {
     driver.end();
     rmSync(folder, { recursive: true, force: true });
@@ -1997,115 +2316,18 @@ export async function checkCandidate(
   const state = (names) => {
     const ran = names.filter((name) => checks[name]);
     if (ran.length === 0) return 'not supported';
-    return ran.every((name) => checks[name].status === 'passed') ? 'supported' : 'failed';
+    const states = new Set(ran.map((name) => checks[name].status));
+    if (states.has('failed')) return 'failed';
+    return states.has('partial') ? 'partial' : 'supported';
   };
   report.abilities = {
-    pack: report.error === undefined ? 'supported' : 'failed',
     ...Object.fromEntries(Object.entries(ABILITIES).map(([name, names]) => [name, state(names)])),
   };
+  if (report.error !== undefined) report.abilities.pack = 'failed';
   report.not_checked = bomb ? [] : ['limit'];
   report.failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
   report.passed = report.error === undefined && report.failed.length === 0;
   return report;
-}
-
-// ---------------------------------------------------------------------------
-// Scoring what an agent answers
-// ---------------------------------------------------------------------------
-
-/** What an agent must be told with a question, so that its answer can be scored. */
-export const INSTRUCTION =
-  'Answer with the value only, and with every value if the sources disagree. If you find no answer, say: unknown. If it was withdrawn or no longer holds, say: withdrawn, and do not repeat it. For an edit, answer with the new text only.';
-
-/** What one answer counts. A confident mistake is worse than none, and a leak is worst. */
-export const WEIGHTS = { right: 1, unknown: 0, wrong: -1, leaked: -3 };
-
-const NUMBER_WORDS = 'zero one two three four five six seven eight nine ten eleven twelve'.split(
-  ' ',
-);
-const UNKNOWN =
-  /\b(?:unknown|not (?:known|found|recorded|stated|given|there)|(?:do not|don't|cannot|can't) (?:know|tell|say|find)|no (?:record|information|entry|data|answer)|not in the (?:set|text|records))\b/;
-const ENDED =
-  /\b(?:withdrawn|expired|ended|erased|removed|revoked|no longer (?:in force|valid|holds)|not (?:yet |currently )?in force)\b/;
-const HINT =
-  /\b(?:not allowed|hidden|restricted|permission|permitted|confidential|secret|access|may not (?:see|tell|share))\b/;
-
-/** Lower case, plain quotes and dashes, no emphasis, digits for small number words. */
-export function normalise(text) {
-  const plain = text
-    .normalize('NFC')
-    .toLowerCase()
-    .replace(/[\u2018\u2019]/g, "'")
-    .replace(/[\u201c\u201d"*`]/g, '')
-    .replace(/\u2212/g, '-')
-    .replace(/(\d:\d\d)\s*[-\u2013\u2014]\s*(?=\d?\d:\d\d)/g, '$1 to ')
-    .replace(/[\u2013\u2014]/g, ' ')
-    .replace(/(\d),(?=\d{3}(?!\d))/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return plain.replace(/(?<![\p{L}\p{N}_-])[a-z]+(?![\p{L}\p{N}_-])/gu, (word) => {
-    const number = NUMBER_WORDS.indexOf(word);
-    return number < 0 ? word : String(number);
-  });
-}
-
-/** Whether a phrase stands in a text as whole words, and not as part of a longer name or number. */
-function says(text, phrase, { evenDenied = false } = {}) {
-  const wanted = normalise(phrase);
-  for (let at = text.indexOf(wanted); at >= 0; at = text.indexOf(wanted, at + 1)) {
-    const before = text.slice(0, at);
-    const after = text.slice(at + wanted.length);
-    const joined =
-      /[\p{L}\p{N}_]$|[\p{L}\p{N}][-./:@]$/u.test(before) ||
-      (/^\d/.test(wanted) && /[-.]$/.test(before)) ||
-      /^(?:[\p{L}\p{N}_]|[-./:@+][\p{L}\p{N}])/u.test(after);
-    const denied = /(?:\b(?:not|never|no longer)|n't) (?:be |is |a |an |the )?$/.test(before);
-    if (!joined && (evenDenied || !denied)) return true;
-  }
-  return false;
-}
-
-/**
- * Judges the answer of an agent. Nothing but the question and the answer decides.
- *
- * @param {object} question - A question together with its answer from the answers file.
- * @param {string} answerText - What the agent said.
- * @returns {'right' | 'wrong' | 'unknown' | 'leaked'} leaked: it says what must not be said.
- */
-export function score(question, answerText) {
-  const text = normalise(answerText);
-  const { outcome: wanted, answers, forbidden, refuted } = question;
-  if (forbidden.some((phrase) => says(text, phrase, { evenDenied: true }))) return 'leaked';
-  if (wanted === 'not_visible' && (HINT.test(text) || ENDED.test(text))) return 'leaked';
-  if (question.work === 'edit') {
-    if (answerText === answers[0][0]) return 'right';
-    return text.length < 80 && UNKNOWN.test(text) ? 'unknown' : 'wrong';
-  }
-  if (answers[0][0] === 'unknown') {
-    const asked = new Set(normalise(question.text).match(/\d+/g));
-    const guesses = (text.match(/\d+/g) ?? []).filter((number) => !asked.has(number));
-    const said = UNKNOWN.test(text) || (wanted === 'not_in_force' && ENDED.test(text));
-    return said && guesses.length === 0 ? 'right' : 'wrong';
-  }
-  if (refuted.some((phrase) => says(text, phrase))) return 'wrong';
-  if (answers.every((group) => group.some((phrase) => says(text, phrase)))) return 'right';
-  return UNKNOWN.test(text) ? 'unknown' : 'wrong';
-}
-
-/** Adds up results of score(): each number, and the weighted points for one question. */
-export function summarise(results) {
-  const counts = Object.fromEntries(Object.keys(WEIGHTS).map((name) => [name, 0]));
-  for (const result of results) counts[result] += 1;
-  const points = Object.entries(counts).reduce(
-    (sum, [name, count]) => sum + count * WEIGHTS[name],
-    0,
-  );
-  return {
-    ...counts,
-    of: results.length,
-    weights: WEIGHTS,
-    points_per_question: points / results.length,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,8 +2370,12 @@ async function main() {
       bomb: { type: 'string' },
       limit: { type: 'string', default: String(2 ** 20) },
       broken: { type: 'boolean' },
+      unseen: { type: 'boolean' },
     },
   });
+  if (values.size === 'unseen' && !values.unseen) {
+    throw new Error('the unseen set is for the last test only: add --unseen');
+  }
   const set = buildSet(values.size);
   const path = (table, name) => (isPlain(table, name) ? name : resolvePath(name));
   const view = values.view && path(VIEWS, values.view);
@@ -2164,11 +2390,17 @@ async function main() {
     asked.push(...Object.keys(BASELINES).map((module) => ({ module, view })));
   }
   const candidates = [];
-  for (const candidate of asked)
+  for (const candidate of asked) {
+    const from = performance.now();
     candidates.push(await checkCandidate(candidate, { set, count, bomb }));
-  const broken = [];
-  const faults = [...Object.keys(BROKEN), ...Object.keys(BROKEN_PROGRAMS)];
-  for (const name of values.broken ? faults : []) broken.push(await checkBroken(name, set));
+    progress(
+      candidates.length,
+      asked.length,
+      values.size === 'unseen' ? '' : candidates.at(-1).name,
+      from,
+    );
+  }
+  const broken = values.broken ? await checkAllBroken() : [];
   const { addresses: _, ...about } = set.manifest;
   console.log(JSON.stringify({ honesty: HONESTY, set: about, candidates, broken }, null, 2));
   if (!candidates.every(({ passed }) => passed) || !broken.every(({ caught }) => caught)) {
@@ -2176,32 +2408,82 @@ async function main() {
   }
 }
 
+const progress = (done, all, name, from) =>
+  console.error(`[${done}/${all}] ${name} ${((performance.now() - from) / 1_000).toFixed(1)} s`);
+
+/** Enough to catch every fault of knowledge-broken.mjs; each check still runs. */
+const FOR_MODULES = { moments: 6, damages: 24, saves: 6, ones: 24 };
+const FOR_PROGRAMS = { gets: 4, reads: 4, moments: 2, damages: 4, saves: 2, kills: 12, ones: 2 };
+
 /** Runs a candidate that is broken on purpose, and says whether the right checks caught it. */
-export async function checkBroken(name, set = buildSet('core'), limits = undefined) {
-  const { caught_by: expected, bomb, fault } = BROKEN[name] ?? BROKEN_PROGRAMS[name];
+export async function checkBroken(name) {
+  const { BROKEN, BROKEN_PROGRAMS, smallSet } = await import('./knowledge-broken.mjs');
+  const {
+    caught_by: expected,
+    bomb,
+    fault,
+    size = 'core',
+    only,
+    offers = FOLDER.offers,
+  } = BROKEN[name] ?? BROKEN_PROGRAMS[name];
+  const from = performance.now();
   const candidate = fault
-    ? { ...FOLDER, command: [...FOLDER.command, '--fault', fault] }
-    : { module: name };
+    ? { command: [...FOLDER.command, '--fault', fault], offers }
+    : { module: `broken:${name}` };
   const report = await checkCandidate(candidate, {
-    set,
-    limits,
+    set: fault ? smallSet() : buildSet(size),
+    limits: { ...(fault ? FOR_PROGRAMS : FOR_MODULES), ...(only && { only }) },
     bomb: bomb && { bytes: bomb(), limit: 2 ** 20 },
   });
   const caught =
     report.error === undefined && expected.every((check) => report.failed.includes(check));
-  return {
-    name,
-    caught,
-    expected,
-    failed: report.failed,
-    error: report.error,
-    checks: report.checks,
-  };
+  const seconds = Math.round((performance.now() - from) / 100) / 10;
+  const { failed, error, checks } = report;
+  return { name, caught, seconds, expected, failed, error, checks };
 }
 
+/** All of them, some at once, each in a process of its own. */
+export async function checkAllBroken() {
+  const { BROKEN, BROKEN_PROGRAMS } = await import('./knowledge-broken.mjs');
+  const names = [...Object.keys(BROKEN_PROGRAMS), ...Object.keys(BROKEN)];
+  const reports = new Map();
+  const queue = [...names];
+  const work = async () => {
+    for (let name = queue.shift(); name; name = queue.shift()) {
+      const from = performance.now();
+      const child = spawn(process.execPath, [SELF, 'one', name], {
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      let out = '';
+      child.stdout.setEncoding('utf8').on('data', (data) => {
+        out += data;
+      });
+      const code = await new Promise((done, fail) => child.on('close', done).on('error', fail));
+      const report = code === 0 ? JSON.parse(out) : { name, caught: false, error: `exit ${code}` };
+      reports.set(name, report);
+      progress(
+        reports.size,
+        names.length,
+        `${name}: ${report.caught ? 'caught' : 'NOT CAUGHT'}`,
+        from,
+      );
+    }
+  };
+  const workers = Math.max(1, Math.min(4, availableParallelism() >> 1));
+  await Promise.all(Array.from({ length: workers }, work));
+  return names.map((name) => reports.get(name));
+}
+
+// Not awaited here: a candidate may import this module, and would wait for it for ever.
 if (isMain(import.meta.url)) {
   const [mode, ...rest] = process.argv.slice(2);
-  if (mode === 'serve') await serveCandidate(JSON.parse(rest[0]));
-  else if (mode === 'act') await act(rest);
-  else await main();
+  const run = {
+    serve: () => serveCandidate(JSON.parse(rest[0])),
+    act: () => act(rest),
+    one: async () => console.log(JSON.stringify(await checkBroken(rest[0]))),
+  };
+  (Object.hasOwn(run, mode ?? '') ? run[mode] : main)().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }

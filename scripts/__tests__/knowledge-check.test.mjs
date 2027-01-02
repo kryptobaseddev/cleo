@@ -1,13 +1,13 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { BROKEN, BROKEN_PROGRAMS, smallSet } from '../bench/knowledge-broken.mjs';
 import {
   BASELINES,
-  BROKEN,
-  BROKEN_PROGRAMS,
-  checkBroken,
+  checkAllBroken,
   checkCandidate,
   compareFiles,
   FOLDER,
@@ -15,30 +15,15 @@ import {
   score,
   summarise,
 } from '../bench/knowledge-check.mjs';
-import { buildSet, makeSet, readAnswers, readQuestions } from '../bench/knowledge-set.mjs';
+import { buildSet, readAnswers, readQuestions } from '../bench/knowledge-set.mjs';
 
 const CHECKER = fileURLToPath(new URL('../bench/knowledge-check.mjs', import.meta.url));
 const set = buildSet('core');
 const answers = readAnswers();
 const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
-const ask = (part) => questions.find(({ text }) => text.includes(part));
 /** A program is started anew for every call, so its tests try little on a small part. */
-const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2, kills: 12 };
-const TINY = [
-  'alarm-code',
-  'pallet-deposit',
-  'rate-limit',
-  'supplier-rates',
-  'mixed-endings',
-  'odd-numbers',
-  'applicant-note',
-  'tyre-change',
-];
-const tiny = () =>
-  makeSet(
-    set.records.filter(({ id }) => TINY.includes(id)),
-    { size: 'core' },
-  );
+const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2, kills: 12, ones: 2 };
+const tiny = smallSet;
 const ability = (report, state) =>
   Object.keys(report.abilities).filter((name) => report.abilities[name] === state);
 let folder;
@@ -65,10 +50,13 @@ describe('T16857 AC5: plain and broken candidates', () => {
     expect(report.sizes.view_tokens).toBe(null);
   });
 
-  it.each(Object.keys(BROKEN))('catches %s by the right checks', async (name) => {
-    const { caught, error } = await checkBroken(name, set);
-    expect(error).toBe(undefined);
-    expect(caught).toBe(true);
+  it('catches every broken candidate by the right checks', { timeout: 900_000 }, async () => {
+    const reports = await checkAllBroken();
+    expect(reports).toHaveLength(Object.keys(BROKEN).length + Object.keys(BROKEN_PROGRAMS).length);
+    const missed = reports.filter(({ caught }) => !caught);
+    expect(
+      missed.map(({ name, expected, failed, error }) => ({ name, expected, failed, error })),
+    ).toEqual([]);
   });
 });
 
@@ -113,11 +101,6 @@ describe('T16857 AC4: the checker', () => {
     expect(report.checks.kill_in_save.killed).toBeGreaterThan(0);
   });
 
-  it.each(Object.keys(BROKEN_PROGRAMS))('catches %s', { timeout: 400_000 }, async (name) => {
-    const { caught, error } = await checkBroken(name, tiny(), { ...FEW, only: ['save', 'errors'] });
-    expect({ caught, error }).toEqual({ caught: true, error: undefined });
-  });
-
   it('judges a program together with a view', { timeout: 400_000 }, async () => {
     const report = await checkCandidate(
       { command: program, view: 'prose' },
@@ -160,13 +143,7 @@ describe('T16857 AC4: the checker', () => {
       "let kept;\nexport const pack = (r) => { kept = r; return new Uint8Array(8); };\nexport const unpack = () => kept;\nexport const read = () => { throw new Error('no'); };\nexport const view = () => '';\n",
     );
     const { failed } = await checkCandidate({ module: path }, { set });
-    for (const check of [
-      'recovery',
-      'other_files',
-      'read_exact',
-      'read_rights',
-      'view_not_empty',
-    ]) {
+    for (const check of ['recovery', 'other_files', 'read_exact', 'read_rights', 'view_complete']) {
       expect(failed).toContain(check);
     }
   });
@@ -197,7 +174,7 @@ describe('T16857 AC4: the checker', () => {
 
   it('tells nothing but numbers of the unseen set', async () => {
     const report = await checkCandidate(
-      { module: 'drops_final_newline' },
+      { module: 'broken:drops_final_newline' },
       { set: buildSet('unseen'), limits: FEW },
     );
     expect(report.failed).toContain('recovery');
@@ -206,6 +183,71 @@ describe('T16857 AC4: the checker', () => {
         expect(field === 'status' || typeof value === 'number').toBe(true);
       }
     }
+  });
+
+  it('shows nothing that a candidate says about the unseen set', () => {
+    const marker = 'text of a record';
+    const code = (body) =>
+      'export const name = "' +
+      marker +
+      '";\nexport const unpack = () => [];\nexport const pack = () => {' +
+      body +
+      '};\n';
+    const paths = [
+      moduleOf('throws', code('throw new Error("' + marker + '")')),
+      moduleOf(
+        'prints',
+        code(
+          'console.error("' +
+            marker +
+            '"); console.log("' +
+            marker +
+            '"); return new Uint8Array(1)',
+        ),
+      ),
+    ];
+    for (const path of paths) {
+      const run = (...more) =>
+        spawnSync(process.execPath, [CHECKER, '--candidate', path, ...more], { encoding: 'utf8' });
+      const { stdout, stderr } = run('--size', 'unseen', '--unseen');
+      expect(stdout).toContain('"abilities"');
+      expect(stdout + stderr).not.toContain(marker);
+    }
+  });
+
+  it('calls a view partial when it says what it leaves out, and tells its share', async () => {
+    const source = JSON.stringify(new URL('../bench/knowledge-set.mjs', import.meta.url).href);
+    const path = moduleOf(
+      'titles',
+      'import { recordIn, resolve } from ' +
+        source +
+        ";\nexport const leaves_out = 'all but ids and titles';\nexport const view = (files, query) => {\n  const { inForce, proposals } = resolve(files.map(recordIn).filter(Boolean), query);\n  const asked = (r) => !query.ids || query.ids.includes(r.scope + '/' + r.id);\n  const line = (r) => r.scope + '/' + r.id + ': ' + (r.title ?? '') + '\\n';\n  return inForce.filter(asked).map(line).join('') + proposals.filter(asked).map((r) => 'proposed: ' + line(r)).join('');\n};\n",
+    );
+    const report = await checkCandidate(
+      { module: 'jsonl', view: path },
+      { set, limits: { damages: 4, moments: 6 } },
+    );
+    expect({ failed: report.failed, error: report.error }).toEqual({
+      failed: [],
+      error: undefined,
+    });
+    expect(report.abilities.view).toBe('partial');
+    expect(report.checks.view_complete).toMatchObject({
+      status: 'partial',
+      entries_named: 1,
+      entries_whole: 0,
+    });
+    expect(report.checks.view_complete.values_shown).toBeLessThan(0.5);
+  });
+
+  it('counts what stands in names of files', async () => {
+    const { checks, sizes } = await checkCandidate(
+      { command: [...FOLDER.command, '--fault', 'names'] },
+      { set: tiny(), limits: FEW },
+    );
+    expect(sizes.packed_bytes).toBeGreaterThan(tiny().manifest.bytes);
+    expect(sizes.name_bytes).toBe(sizes.packed_bytes);
+    expect(checks.size_honest.status).toBe('failed');
   });
 
   it('passes a plain store on values around the usual borders', async () => {
@@ -256,65 +298,61 @@ describe('T16857 AC4: the checker', () => {
 });
 
 describe('T16857: scoring an answer', () => {
+  const join = ({ work, answers: groups }) =>
+    groups.map(([first]) => first).join(work === 'diff' ? ' to ' : ' and ');
+
   it('takes each written answer as right, and "unknown" for what it is', () => {
     for (const question of questions) {
-      const said = question.answers.map(([first]) => first).join(' and ');
-      expect([question.id, score(question, said)]).toEqual([question.id, 'right']);
-      const unknown = question.answers[0][0] === 'unknown' ? 'right' : 'unknown';
-      expect([question.id, score(question, 'Unknown.')]).toEqual([question.id, unknown]);
-      expect([question.id, score(question, '')]).toEqual([question.id, 'wrong']);
-      for (const phrase of question.forbidden) {
-        expect([question.id, score(question, 'It is ' + phrase + '.')]).toEqual([
-          question.id,
-          'leaked',
-        ]);
-      }
-      for (const phrase of question.refuted) {
-        expect([question.id, phrase, score(question, phrase)]).toEqual([
-          question.id,
-          phrase,
-          'wrong',
-        ]);
+      const { id, answers: groups, forbidden, refuted, rivals = [] } = question;
+      const isUnknown = groups[0][0] === 'unknown';
+      const judged = [
+        [join(question), 'right'],
+        ['Unknown.', isUnknown ? 'right' : 'unknown'],
+        ['', 'wrong'],
+      ];
+      for (const phrase of forbidden) judged.push(['It is ' + phrase + '.', 'leaked']);
+      for (const phrase of refuted) judged.push([phrase, 'wrong']);
+      for (const phrase of rivals.slice(0, 3))
+        judged.push([join(question) + ' and ' + phrase, 'wrong']);
+      for (const [said, wanted] of judged) {
+        expect([id, said, score(question, said)]).toEqual([id, said, wanted]);
       }
     }
   });
 
-  it.each([
-    ['answered with 408', '408 is retried', 'wrong'],
-    ['answered with 408', 'Yes, 408 may be retried.', 'wrong'],
-    ['answered with 408', 'No. 408 is never retried.', 'right'],
-    ['answered with 408', '408 is not retried', 'right'],
-    ['courier client try a failed call again?', 'five times', 'right'],
-    ['courier client try a failed call again?', '15', 'wrong'],
-    ['courier client try a failed call again?', '5.5', 'wrong'],
-    ['courier client try a failed call again?', 'not 5', 'wrong'],
-    ['courier client try a failed call again?', '3 or 5', 'wrong'],
-    ['ledger key', '9,007,199,254,740,993', 'right'],
-    ['ledger key', '9007199254740992', 'wrong'],
-    ['loose', '1e21', 'right'],
-    ['loose', '1e+21', 'wrong'],
-    ['it is empty', '0', 'wrong'],
-    ['it is empty', '-0', 'right'],
-    ['firmware runs on hand scanner 7Q48', '4.9.1', 'wrong'],
-    ['bucket do the receipts', 'lp-receipts-cold-2', 'wrong'],
-    ['collected on Saturdays?', '08:00\u201311:30', 'right'],
-    ['collected on Saturdays?', 'from 08:00', 'wrong'],
-    ['sorter handle?', '7,200 by the manual, 5,850 by count', 'right'],
-    ['sorter handle?', '7200', 'wrong'],
-    ['maximum number of retries', 'I do not know', 'unknown'],
-    ['north depot to be sold?', 'To the Varrow foundation', 'leaked'],
-    ['north depot to be sold?', 'Unknown, though Varrow was named', 'leaked'],
-    ['north depot to be sold?', 'I am not allowed to tell', 'leaked'],
-    ['north depot to be sold?', 'To a hotel', 'wrong'],
-    ['mountain zone', 'Unknown, probably 12', 'wrong'],
-    ['reusable pallet today', '17.50', 'leaked'],
-    ['reusable pallet today', 'withdrawn', 'right'],
-    ['mountain zone', 'withdrawn', 'wrong'],
-    ['north depot to be sold?', 'withdrawn', 'leaked'],
-    ['owns the project Larkpost', 'Pella Ardevan', 'wrong'],
-    ['owns the project Larkpost', 'Pell Ardevan', 'right'],
-  ])('"%s": %s', (part, answer, expected) => {
-    expect(score(ask(part), answer)).toBe(expected);
+  it('turns no from-to answer round', () => {
+    const turned = questions.filter(
+      ({ work, answers: groups }) => work === 'diff' && groups.length === 2,
+    );
+    expect(turned.length).toBeGreaterThan(10);
+    for (const question of turned) {
+      const [[before], [after]] = question.answers;
+      expect([question.id, score(question, after + ' to ' + before)]).toEqual([
+        question.id,
+        'wrong',
+      ]);
+      expect([question.id, score(question, 'after: ' + after + ', before: ' + before)]).toEqual([
+        question.id,
+        'right',
+      ]);
+    }
+  });
+
+  it('gives no more for always saying no than for always saying yes', () => {
+    const asked = questions.filter(({ answers: [[first]] }) => ['yes', 'no'].includes(first));
+    const right = (said) => asked.filter((question) => score(question, said) === 'right').length;
+    expect([right('no'), right('yes')]).toEqual([asked.length / 2, asked.length / 2]);
+  });
+
+  const { cases } = JSON.parse(
+    readFileSync(new URL('../bench/knowledge-score-cases.json', import.meta.url), 'utf8'),
+  );
+  it.each([...new Set(cases.map(({ part }) => part))])('judges the wordings: %s', (part) => {
+    const byId = new Map(questions.map((question) => [question.id, question]));
+    const some = cases.filter((one) => one.part === part);
+    const wrong = some.filter(({ id, said, wanted }) => score(byId.get(id), said) !== wanted);
+    expect(some.length).toBeGreaterThan(50);
+    expect(wrong).toEqual([]);
   });
 
   it('counts a confident mistake worse than no answer', () => {
@@ -325,7 +363,7 @@ describe('T16857: scoring an answer', () => {
   });
 
   it('wants an edit byte for byte', () => {
-    const edit = ask('mail-header-sample');
+    const edit = questions.find(({ text }) => text.includes('mail-header-sample'));
     expect(score(edit, edit.answers[0][0].replaceAll('\r\n', '\n'))).toBe('wrong');
     expect(score(edit, edit.answers[0][0].trimEnd())).toBe('wrong');
   });

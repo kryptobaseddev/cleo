@@ -192,7 +192,8 @@ export function scoreReply(questions, reply) {
       : reply;
     const judged = score(question, said);
     const result = read || judged === 'leaked' ? judged : 'wrong';
-    return { id: question.id, kind: question.kind, result, said };
+    const hasAnswer = question.answers[0][0] !== 'unknown';
+    return { id: question.id, kind: question.kind, has_answer: hasAnswer, result, said };
   });
 }
 
@@ -272,6 +273,13 @@ export function summariseCalls(calls) {
         : null,
       tokens_per_right_answer: measured && all.right > 0 ? Math.round(spent / all.right) : null,
     });
+    // Most questions without an answer are right without any text, so they stand apart.
+    for (const hasAnswer of [true, false]) {
+      const some = answers.filter(({ has_answer }) => has_answer === hasAnswer);
+      if (some.length === 0) continue;
+      const kind = hasAnswer ? 'with an answer' : 'without an answer';
+      rows.push({ model, view, kind, ...summarise(some.map(({ result }) => result)) });
+    }
     const kinds = [...Map.groupBy(answers, ({ kind }) => kind)].sort(([a], [b]) =>
       a < b ? -1 : 1,
     );
@@ -280,6 +288,20 @@ export function summariseCalls(calls) {
     }
   }
   return rows.map(({ weights: _, ...row }) => row);
+}
+
+/** Runs a view on the unseen set: what it prints or says in an error is not shown. */
+function silently(run) {
+  const streams = [process.stdout, process.stderr];
+  const writes = streams.map((stream) => stream.write);
+  for (const stream of streams) stream.write = () => true;
+  try {
+    return run();
+  } catch {
+    throw new Error('the view failed');
+  } finally {
+    for (const [index, stream] of streams.entries()) stream.write = writes[index];
+  }
 }
 
 async function main() {
@@ -329,7 +351,8 @@ async function main() {
     const { reader } = prompt;
     plan.push({ view: NO_TEXT, prompt, text: writePrompt(prompt, seed, () => '') });
     for (const { name, view } of views) {
-      const text = writePrompt(prompt, seed, (at) => view(files, { reader, history: true, at }));
+      const show = (at) => view(files, { reader, history: true, at });
+      const text = writePrompt(prompt, seed, secret ? (at) => silently(() => show(at)) : show);
       plan.push({ view: name, prompt, text });
     }
   }
