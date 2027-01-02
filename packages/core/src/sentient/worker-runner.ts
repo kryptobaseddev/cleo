@@ -201,6 +201,20 @@ async function runnerLine(
   ].join(' ');
 }
 
+/**
+ * Why an epic holds nothing that could be started.
+ *
+ * @param projectRoot - Project root.
+ * @param epicId - The epic that was named.
+ * @returns The reason, or `null` for an open epic of this project.
+ */
+export async function whyNoOpenEpic(projectRoot: string, epicId: string): Promise<string | null> {
+  const accessor = await getTaskAccessor(projectRoot);
+  return (await accessor.loadSingleTask(epicId))?.type === 'epic'
+    ? whyNothingStartsUnder(accessor, epicId)
+    : `${epicId} is no epic of this project`;
+}
+
 /** What `cleo sentient workers on` asks for. */
 export interface WorkerRunnerRequest {
   /** Adapter of every worker it starts; it needs a start gate. */
@@ -241,11 +255,7 @@ export async function enableWorkerRunner(
       );
     }
   if (epicId !== null) {
-    const accessor = await getTaskAccessor(projectRoot);
-    const closed =
-      (await accessor.loadSingleTask(epicId))?.type === 'epic'
-        ? await whyNothingStartsUnder(accessor, epicId)
-        : `${epicId} is no epic of this project`;
+    const closed = await whyNoOpenEpic(projectRoot, epicId);
     if (closed) {
       // @sync-invariant none:input-shape a scope that holds no open work is refused before any write
       throw new CleoError(ExitCode.VALIDATION_ERROR, `Nothing would start: ${closed}.`, {

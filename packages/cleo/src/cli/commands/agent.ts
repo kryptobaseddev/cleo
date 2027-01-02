@@ -644,11 +644,16 @@ const workCommand = defineCommand({
         onWarn: (msg) => humanWarn(msg),
       });
 
-      let stopping = false;
+      let firstSignalAt: number | undefined;
       const shutdown = () => {
-        // A second signal does not wait for the round under way; the next start repairs a cut-off one.
-        if (stopping) process.exit(130);
-        stopping = true;
+        if (firstSignalAt !== undefined) {
+          // One Ctrl-C arrives twice: from the terminal, and passed on by bin/cleo.js or launcher.sh.
+          if (performance.now() - firstSignalAt < 1_000) return;
+          // A real second one does not wait; the next start repairs a cut-off one.
+          process.exit(130);
+        }
+        firstSignalAt = performance.now();
+        humanWarn('Ending after the round under way. Ctrl-C again ends at once.');
         void loop
           .stop()
           .then(() => registry.update(args.agentId, { isActive: false }))

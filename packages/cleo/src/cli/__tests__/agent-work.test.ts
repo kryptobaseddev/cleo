@@ -9,6 +9,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Task } from '@cleocode/contracts';
 import { listWorkerRecords } from '@cleocode/core/orchestrate/worker-records';
+import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
+import { acquireLock } from '@cleocode/core/store/lock';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnGroup } from './helpers/process-groups.js';
 import {
@@ -16,6 +18,7 @@ import {
   CLI,
   crash,
   holder,
+  PACKAGE,
   query,
   root,
   run,
@@ -46,17 +49,33 @@ async function task(id: string, fields: Partial<Task> = {}) {
   const stored = (await accessor.loadSingleTask(id)) as Task;
   await accessor.upsertSingleTask({ ...stored, files: ['a.txt'], ...fields });
 }
+async function change(id: string, fields: Partial<Task>) {
+  const accessor = await getTaskAccessor(root);
+  await accessor.upsertSingleTask({
+    ...((await accessor.loadSingleTask(id)) as Task),
+    ...fields,
+  });
+}
 const rounds = (ms = 5_000) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The ways a shell reaches the CLI: straight, through the JS shim, and through the installed launcher. */
+const LAUNCHERS = {
+  cli: [process.execPath, CLI],
+  'bin/cleo.js': [process.execPath, join(PACKAGE, 'bin/cleo.js')],
+  'launcher.sh': ['/bin/sh', '-c', '. "$CLEO_PKG_DIR/bin/launcher.sh"', 'cleo'],
+} as const;
 /** The command as somebody leaves it running: a round every second, and what it says. */
-function work(...args: string[]) {
+const work = (...args: string[]) => workBy('cli', ...args);
+function workBy(launcher: keyof typeof LAUNCHERS, ...args: string[]) {
   const home = join(root, 'home');
+  const [program, ...before] = LAUNCHERS[launcher];
   const child = spawnGroup(
-    process.execPath,
-    [CLI, 'agent', 'work', 'looper', '--poll-interval', '1000', '--human', ...args],
+    program,
+    [...before, 'agent', 'work', 'looper', '--poll-interval', '1000', '--human', ...args],
     {
       cwd: root,
       env: {
         ...nobody(),
+        CLEO_PKG_DIR: PACKAGE,
         HOME: home,
         CLEO_HOME: home,
         CLEO_WARM: '0',
@@ -75,6 +94,10 @@ function work(...args: string[]) {
     });
   return {
     said: () => said,
+    kill: () => child.kill('SIGINT'),
+    /** Ctrl-C as a terminal sends it: to every process of the group. */
+    ctrlC: () => process.kill(-(child.pid ?? 0), 'SIGINT'),
+    exited: once(child, 'exit').then(([code, signal]) => code ?? signal),
     async stop() {
       const gone = once(child, 'exit');
       child.kill('SIGTERM');
@@ -176,6 +199,62 @@ describe.skipIf(process.platform === 'win32')('cleo agent work (T16851)', () => 
     expect(holder('T7000')).toBe('ses_20260101000000_c4a500');
     expect(loop.said()).not.toContain('T7000');
   }, 120_000);
+
+  it.each(
+    (Object.keys(LAUNCHERS) as (keyof typeof LAUNCHERS)[]).flatMap((launcher) => [
+      { launcher, when: 'between two rounds' },
+      { launcher, when: 'during a start' },
+    ]),
+  )('takes one Ctrl-C as one through $launcher, $when', async ({ launcher, when }) => {
+    await on();
+    if (when === 'between two rounds') await change('T7001', { waitingOn: 'owner' });
+    const loop = workBy(launcher, '--execute');
+    if (when === 'between two rounds')
+      await vi.waitFor(() => expect(loop.said()).toContain('no-task'), 30_000);
+    else
+      await vi.waitFor(() => expect(holder('T7001'), loop.said()).not.toBeNull(), {
+        timeout: 30_000,
+        interval: 5,
+      });
+    loop.ctrlC();
+    expect(await loop.exited, loop.said()).toBe(0);
+    await rounds(500);
+    // The start is through or taken back; nothing is left half done.
+    const running = await open();
+    expect(running, loop.said()).toHaveLength(starts().length);
+    for (const { pid } of running) expect(() => process.kill(pid ?? 0, 0)).not.toThrow();
+    expect(holder('T7001')).toBe(running[0]?.sessionId ?? null);
+  }, 120_000);
+
+  it('ends at once on a second Ctrl-C a moment later, and the next turn cleans up', async () => {
+    await on();
+    // The start waits for this lock just before its gate opens.
+    const decided = await acquireLock(join(root, '.cleo/worker-runner-start'));
+    const loop = work('--execute');
+    await vi.waitFor(async () => expect(await open(), loop.said()).toHaveLength(1), 30_000);
+    loop.kill();
+    await rounds(1_300);
+    loop.kill();
+    expect(await loop.exited, loop.said()).toBe(130);
+    await decided();
+    expect((await cli('sentient', 'tick')).code).toBe(0);
+    expect(starts()).toEqual([]);
+    expect(await open()).toEqual([]);
+    expect(holder('T7001')).toBeNull();
+  }, 60_000);
+
+  it('names the task of the epic the switch is set to, and refuses an epic without work', async () => {
+    await task('T7010', { type: 'epic' });
+    await task('T7011', { parentId: 'T7010', priority: 'low' });
+    await on('--epic', 'T7010');
+    const loop = work();
+    await vi.waitFor(() => expect(loop.said()).toContain('Task available: T7011'), 30_000);
+    await loop.stop();
+    expect(loop.said()).not.toContain('T7001');
+    const unknown = await cli('agent', 'work', 'looper', '--epic', 'T9999');
+    expect(unknown.code, unknown.label).not.toBe(0);
+    expect(unknown.label).toContain('T9999 is no epic of this project');
+  }, 60_000);
 
   it('starts nobody after an off, and goes on once it is on again', async () => {
     await task('T7002', { depends: ['T7001'] });

@@ -80,7 +80,7 @@ async function whyNotCovered(config: WorkLoopConfig): Promise<string | null> {
  * Refuse a loop that could do nothing, before it starts.
  *
  * @param config - Loop parameters.
- * @throws CleoError for a pause that is too short or no number, and with `executeMode` when the
+ * @throws CleoError for a pause that is too short or no number, for an epic without open work, and with `executeMode` when the
  *   project's switch is off or set to something else. The loop never touches that switch itself.
  */
 export async function assertWorkLoop(config: WorkLoopConfig): Promise<void> {
@@ -93,6 +93,16 @@ export async function assertWorkLoop(config: WorkLoopConfig): Promise<void> {
     );
   }
   const reason = config.executeMode ? await whyNotCovered(config) : null;
+  if (!reason && config.epicRestrict) {
+    const { whyNoOpenEpic } = await import('../sentient/worker-runner.js');
+    const closed = await whyNoOpenEpic(config.projectRoot, config.epicRestrict);
+    if (closed) {
+      // @sync-invariant none:input-shape an epic without open work is refused before any write
+      throw new CleoError(ExitCode.VALIDATION_ERROR, `There is nothing to work on: ${closed}.`, {
+        fix: 'Name an open epic: cleo list --type epic --status pending',
+      });
+    }
+  }
   if (reason) {
     // @sync-invariant none:input-shape a loop the switch does not cover is refused before any write
     throw new CleoError(ExitCode.VALIDATION_ERROR, `Nothing would start: ${reason}.`, {
@@ -106,19 +116,22 @@ async function workOnce(config: WorkLoopConfig): Promise<{ line: string; warn: b
   const { projectRoot, executeMode, epicRestrict } = config;
   if (!executeMode) {
     const { nextWorkerTask } = await import('../sentient/worker-runner.js');
-    const { statePath } = await readState(projectRoot);
-    const task = await nextWorkerTask(projectRoot, statePath, epicRestrict);
+    const { statePath, state } = await readState(projectRoot);
+    // The task the runner would start, so the epic of its switch counts here too.
+    const within = epicRestrict ?? state.workerRunner?.epicId ?? undefined;
+    const task = await nextWorkerTask(projectRoot, statePath, within);
     return task
       ? { line: `Task available: ${task.id}. Pass --execute to run autonomously.`, warn: false }
       : null;
   }
   const reason = await whyNotCovered(config);
   if (reason) return { line: `nothing starts: ${reason}`, warn: true };
-  const { runTick } = await import('../sentient/tick.js');
+  const { safeRunTick } = await import('../sentient/tick.js');
   const { statePath } = await readState(projectRoot);
-  const { kind, taskId, detail } = await runTick({
+  const { kind, taskId, detail } = await safeRunTick({
     projectRoot,
     statePath,
+    backgroundWork: false,
     ...(epicRestrict ? { scopeEpicId: epicRestrict } : {}),
   });
   return {

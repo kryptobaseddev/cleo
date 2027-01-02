@@ -235,6 +235,12 @@ export interface TickOptions {
    */
   runDeriverBatch?: boolean;
   /**
+   * When set to `false`, `safeRunTick` runs the tick alone, with its store check and its wait under
+   * memory pressure, and none of the daemon's other work (dreams, scans, pruning). For a caller
+   * beside the daemon, such as `cleo agent work --execute` (T16851). Default: true.
+   */
+  backgroundWork?: boolean;
+  /**
    * When set to `false`, skips the bounded embedding backfill in `safeRunTick`.
    * Default: true (one bounded batch per tick when observations are pending).
    *
@@ -1140,6 +1146,13 @@ export async function safeRunTick(options: TickOptions): Promise<TickOutcome> {
       // ignore
     }
     outcome = { kind: 'error', taskId: null, detail: `tick threw: ${message}` };
+  }
+
+  if (options.backgroundWork === false) {
+    await dbHeavy.release().catch(() => {
+      /* idempotent — slot already reaped */
+    });
+    return outcome;
   }
 
   // Dream trigger: fire volume + idle checks after every tick.
