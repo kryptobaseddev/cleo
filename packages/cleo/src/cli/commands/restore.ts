@@ -163,7 +163,8 @@ const backupSubCommand = defineCommand({
     },
     id: {
       type: 'string',
-      description: 'A backup id from `cleo backup list` (its store file is restored)',
+      description:
+        'A backup id from `cleo backup list` (its store file is restored). A migration-* backup is the store from before an update: to stay on it, use the CLEO version from before; this one updates it again',
     },
     'allow-external': {
       type: 'boolean',
