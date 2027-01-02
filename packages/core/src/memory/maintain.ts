@@ -456,11 +456,12 @@ export async function maintainProject(
 
     let result: RunConsolidationResult;
     try {
-      const { runConsolidation } = await import('./brain-lifecycle.js');
+      const { runConsolidation, UNATTENDED_MAX_ENDED } = await import('./brain-lifecycle.js');
       result = await runConsolidation(target.path, null, 'maintenance', {
         includeGlobalSteps: false,
         callModels: false,
         learnWeights: false,
+        maxEnded: UNATTENDED_MAX_ENDED,
         shouldStop: stopOnLockLoss(lock, context.budgetStop),
       });
     } catch (err) {

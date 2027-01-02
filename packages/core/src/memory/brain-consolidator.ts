@@ -18,7 +18,12 @@
  * @epic T549
  */
 
-import type { ContradictionPenalty, ContradictionPenaltyTable } from '../store/memory-accessor.js';
+import type {
+  ContradictionPenalty,
+  ContradictionPenaltyTable,
+  MemoryEvictionImage,
+  PatternKeeperImage,
+} from '../store/memory-accessor.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt } from './brain-maintenance.js';
@@ -388,16 +393,6 @@ function buildNodeId(table: string, entryId: string): string {
 // T1896: Near-duplicate pattern deduplication
 // ============================================================================
 
-/** Result from a single dedup operation. */
-interface PatternDedupGroup {
-  /** ID of the canonical (oldest) row that was kept. */
-  keptId: string;
-  /** IDs of rows that were collapsed into the canonical row. */
-  removedIds: string[];
-  /** Normalized title shared by the group. */
-  normalizedTitle: string;
-}
-
 /**
  * Normalize a pattern title for dedup comparison.
  * Lowercases, collapses whitespace, strips punctuation.
@@ -419,8 +414,7 @@ export interface PatternDedupResult {
   invalidated: number;
   /**
    * Receipt of the invalidated rows (same shape as the Step 9f receipt);
-   * absent when nothing was invalidated. Restore by clearing `invalid_at`
-   * where it still equals `invalidatedAt`.
+   * absent when nothing was invalidated.
    */
   receipt?: PruneSweepReceipt;
 }
@@ -439,10 +433,12 @@ export interface PatternDedupResult {
  * duplicate's timestamp.
  *
  * All operations run inside a single SQLite transaction — either everything
- * succeeds or nothing changes.
+ * succeeds or nothing changes. A verified duplicate stays. The receipt file holds
+ * the counts, so `cleo memory supersede-rollback` gives them back (T16866).
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param windowSeconds - Max seconds between rows to consider them duplicates (default 3600)
+ * @param maxRows - Most duplicates to invalidate; the rest waits for the next pass
  * @returns Duplicates invalidated, with the receipt of their ids
  *
  * @task T1896
@@ -451,6 +447,7 @@ export interface PatternDedupResult {
 export async function dedupePatterns(
   projectRoot: string,
   windowSeconds = 3600,
+  maxRows = Number.POSITIVE_INFINITY,
 ): Promise<PatternDedupResult> {
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -463,10 +460,13 @@ export async function dedupePatterns(
     peer_id: string;
     extracted_at: string;
     occurrence_count: number;
+    last_seen_at: string | null;
+    updated_at: string | null;
+    verified: number | null;
   };
   const rows = typedAll<PatternRow>(
     nativeDb.prepare(
-      'SELECT id, pattern, peer_id, extracted_at, COALESCE(occurrence_count, 1) AS occurrence_count FROM brain_patterns WHERE invalid_at IS NULL ORDER BY peer_id, pattern, extracted_at ASC',
+      'SELECT id, pattern, peer_id, extracted_at, COALESCE(occurrence_count, 1) AS occurrence_count, last_seen_at, updated_at, verified FROM brain_patterns WHERE invalid_at IS NULL ORDER BY peer_id, pattern, extracted_at ASC',
     ),
   );
 
@@ -479,7 +479,9 @@ export async function dedupePatterns(
     groups.set(key, group);
   }
 
-  const dedupGroups: PatternDedupGroup[] = [];
+  const images: MemoryEvictionImage[] = [];
+  const keepers: PatternKeeperImage[] = [];
+  let left = maxRows;
 
   for (const group of groups.values()) {
     if (group.length < 2) continue;
@@ -508,60 +510,40 @@ export async function dedupePatterns(
     for (const window of windows) {
       // Oldest row (index 0, already sorted ASC) is the canonical survivor
       const keeper = window[0];
-      const duplicates = window.slice(1);
-      dedupGroups.push({
-        keptId: keeper.id,
-        removedIds: duplicates.map((r) => r.id),
-        normalizedTitle: normalizePatternTitle(keeper.pattern),
+      // The newest go first: what stays is then still one window around the keeper (T16866).
+      const duplicates = window
+        .slice(Math.max(1, window.length - left))
+        .filter((row) => !row.verified);
+      if (duplicates.length === 0) continue;
+      left -= duplicates.length;
+      for (const row of duplicates)
+        images.push({
+          table: 'brain_patterns',
+          id: row.id,
+          updatedAt: row.updated_at,
+          into: { id: keeper.id, count: row.occurrence_count },
+        });
+      keepers.push({
+        id: keeper.id,
+        lastSeenBefore: keeper.last_seen_at,
+        lastSeenAfter: [keeper.last_seen_at ?? '', ...duplicates.map((r) => r.extracted_at)].reduce(
+          (latest, at) => (at > latest ? at : latest),
+        ),
       });
     }
   }
 
-  if (dedupGroups.length === 0) return { invalidated: 0 };
+  if (images.length === 0) return { invalidated: 0 };
 
-  // Apply dedup inside a single transaction
-  const invalidatedIds: string[] = [];
-  const invalidatedAt = new Date().toISOString();
-  nativeDb.prepare('BEGIN').run();
-  try {
-    for (const dg of dedupGroups) {
-      // Sum occurrence_count from all duplicates and update the keeper
-      const dupRows = typedAll<PatternRow>(
-        nativeDb.prepare(
-          `SELECT id, pattern, peer_id, extracted_at, COALESCE(occurrence_count, 1) AS occurrence_count FROM brain_patterns WHERE id IN (${dg.removedIds.map(() => '?').join(',')})`,
-        ),
-        ...dg.removedIds,
-      );
-
-      const summedCount = dupRows.reduce((acc, r) => acc + r.occurrence_count, 0);
-      const latestSeenAt = dupRows.reduce(
-        (latest, r) => (r.extracted_at > latest ? r.extracted_at : latest),
-        dupRows[0]?.extracted_at ?? '',
-      );
-
-      nativeDb
-        .prepare(
-          'UPDATE brain_patterns SET occurrence_count = occurrence_count + ?, last_seen_at = ? WHERE id = ?',
-        )
-        .run(summedCount, latestSeenAt, dg.keptId);
-
-      for (const removedId of dg.removedIds) {
-        const info = nativeDb
-          .prepare('UPDATE brain_patterns SET invalid_at = ? WHERE id = ? AND invalid_at IS NULL')
-          .run(invalidatedAt, removedId);
-        if (Number(info.changes) > 0) invalidatedIds.push(removedId);
-      }
-    }
-    nativeDb.prepare('COMMIT').run();
-  } catch (err) {
-    nativeDb.prepare('ROLLBACK').run();
-    throw err;
-  }
-
-  return invalidatedIds.length === 0
-    ? { invalidated: 0 }
-    : {
-        invalidated: invalidatedIds.length,
-        receipt: { invalidatedAt, ids: { brain_patterns: invalidatedIds } },
-      };
+  // T16866: the receipt is a file that is written before the change, as in the other steps.
+  const { evictWithReceipt } = await import('./stale-eviction.js');
+  const run = evictWithReceipt(nativeDb, projectRoot, 'pattern-dedup', images, keepers);
+  const ids = images
+    .filter(({ id }) => run.changed.has(`brain_patterns:${id}`))
+    .map(({ id }) => id);
+  if (ids.length === 0) return { invalidated: 0 };
+  return {
+    invalidated: ids.length,
+    receipt: { invalidatedAt: run.evictedAt, ids: { brain_patterns: ids }, path: run.receiptPath },
+  };
 }

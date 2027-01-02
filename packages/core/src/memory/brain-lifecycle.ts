@@ -116,12 +116,12 @@ export interface ConsolidationResult {
  * distinct notes the owner had verified.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @param options - Consolidation configuration
+ * @param options - `olderThanDays` (default 90) and the most copies to retire (`maxRows`)
  * @returns Counts of grouped, merged, and archived observations
  */
 export async function consolidateMemories(
   projectRoot: string,
-  options?: { olderThanDays?: number },
+  options?: { olderThanDays?: number; maxRows?: number },
 ): Promise<ConsolidationResult> {
   const olderThanDays = options?.olderThanDays ?? 90;
   const none: ConsolidationResult = { grouped: 0, merged: 0, archived: 0 };
@@ -171,6 +171,7 @@ export async function consolidateMemories(
     if (survivorId === undefined) survivors.set(key, row.id);
     else if (!row.verified) links.push({ id: row.id, survivorId });
   }
+  links.splice(options?.maxRows ?? links.length);
   if (links.length === 0) return none;
 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
@@ -238,9 +239,13 @@ export interface PromotionResult {
  * - decisions, verified entries and long-term entries are NEVER auto-evicted.
  *
  * @param projectRoot - Project root directory for brain.db resolution
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
  * @returns Lists of promoted and evicted entries
  */
-export async function runTierPromotion(projectRoot: string): Promise<PromotionResult> {
+export async function runTierPromotion(
+  projectRoot: string,
+  maxRows?: number,
+): Promise<PromotionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -252,7 +257,9 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
   const promoted = promoteTiers(nativeDb);
   // --- soft eviction of stale short-term entries (T15929) ---
   const { evictStaleMemories } = await import('./stale-eviction.js');
-  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short');
+  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short', {
+    maxRows,
+  });
   return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
 }
 
@@ -635,7 +642,16 @@ export interface RunConsolidationOptions {
    * it writes, over 590,000 on the cleocode store (T15928).
    */
   learnWeights?: boolean;
+  /**
+   * Most memories all steps of the run may end together (T16866); each step keeps its own limit
+   * too. Default: no common limit, for a run a person starts. A run nobody started sets
+   * {@link UNATTENDED_MAX_ENDED}.
+   */
+  maxEnded?: number;
 }
+
+/** Most memories one unattended consolidation run ends, over all its steps (T16866). */
+export const UNATTENDED_MAX_ENDED = 50;
 
 /** Extended result returned by runConsolidation. */
 export interface RunConsolidationResult {
@@ -800,6 +816,45 @@ export interface RunConsolidationResult {
 }
 
 /**
+ * Write one run to `brain_consolidation_events`: trigger, session, what each step did, duration.
+ * Best-effort: a failure is logged and never ends the run.
+ */
+async function recordConsolidation(
+  projectRoot: string,
+  sessionId: string | null | undefined,
+  trigger: string,
+  result: RunConsolidationResult,
+  startedMs: number,
+  succeeded: boolean,
+): Promise<void> {
+  try {
+    const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
+    await getBrainDb(projectRoot);
+    const nativeDb = getBrainNativeDb(projectRoot);
+    // Guard: brain_consolidation_events must exist (M4 migration)
+    const table = nativeDb
+      ?.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get('brain_consolidation_events');
+    if (!nativeDb || !table) return;
+    nativeDb
+      .prepare(
+        `INSERT INTO brain_consolidation_events
+           (trigger, session_id, step_results_json, duration_ms, succeeded)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        trigger,
+        sessionId ?? null,
+        JSON.stringify(result),
+        Date.now() - startedMs,
+        succeeded ? 1 : 0,
+      );
+  } catch (err) {
+    console.warn('[consolidation] Step 9e consolidation event log failed:', err);
+  }
+}
+
+/**
  * Run the full sleep-time consolidation pipeline.
  *
  * This is the "Letta OS sleep-time compute" pattern — consolidation runs
@@ -867,24 +922,46 @@ export async function runConsolidation(
     summariesGenerated: 0,
   };
 
-  // T14749: a budgeted caller stops the run between steps, never inside one.
-  const halt = (step: string): boolean => {
+  // T14749: a budgeted caller stops the run between steps, never inside one. A run that stops
+  // before Step 9e is recorded as a partial one, so the cooldown of the dreams starts (T16866).
+  const halt = async (step: string): Promise<boolean> => {
     const reason = options.shouldStop?.() ?? null;
-    if (reason !== null) result.stoppedBefore = { step, reason };
-    return reason !== null;
+    if (reason === null) return false;
+    result.stoppedBefore = { step, reason };
+    if (step !== '1' && step !== '10')
+      await recordConsolidation(
+        projectRoot,
+        sessionId,
+        trigger,
+        result,
+        consolidationStartMs,
+        false,
+      );
+    return true;
   };
 
-  if (halt('1')) return result;
+  // T16866: what the steps may still end together. A step that fails may have ended rows before it
+  // did, so it leaves nothing for the steps after it.
+  let mayEnd = options.maxEnded ?? Number.POSITIVE_INFINITY;
+  const ending = async (step: (maxRows: number) => Promise<number>): Promise<void> => {
+    const before = mayEnd;
+    if (Number.isFinite(before)) mayEnd = 0;
+    mayEnd = before - (await step(before));
+  };
+
+  if (await halt('1')) return result;
 
   // Step 1: Deduplication (embedding-based when available)
   try {
-    const deduped = await deduplicateByEmbedding(projectRoot);
-    result.deduplicated = deduped;
+    await ending(async (maxRows) => {
+      result.deduplicated = await deduplicateByEmbedding(projectRoot, maxRows);
+      return result.deduplicated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 1 deduplication failed:', err);
   }
 
-  if (halt('2')) return result;
+  if (await halt('2')) return result;
 
   // Step 2: Quality recompute (age + citation factor)
   try {
@@ -894,16 +971,19 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 2 quality recompute failed:', err);
   }
 
-  if (halt('3')) return result;
+  if (await halt('3')) return result;
 
   // Step 3: Tier promotion
   try {
-    result.tierPromotions = await runTierPromotion(projectRoot);
+    await ending(async (maxRows) => {
+      result.tierPromotions = await runTierPromotion(projectRoot, maxRows);
+      return result.tierPromotions.evicted.length;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 3 tier promotion failed:', err);
   }
 
-  if (halt('3b')) return result;
+  if (await halt('3b')) return result;
 
   // Step 3b: Fulfil promotion log — write promotion_log entries into brain_learnings/brain_patterns (T1903)
   // promoteObservationsToTyped (Step 3) only writes audit rows; this step performs the actual inserts.
@@ -913,7 +993,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 3b promotion fulfillment failed:', err);
   }
 
-  if (halt('4')) return result;
+  if (await halt('4')) return result;
 
   // Step 4: Contradiction detection
   try {
@@ -936,32 +1016,38 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 4 contradiction detection failed:', err);
   }
 
-  if (halt('4b')) return result;
+  if (await halt('4b')) return result;
 
   // Step 4b: Pattern near-duplicate dedup (T1896)
   // Collapse rows with identical normalized title + same peer_id within a 1hr window;
   // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
-    const dedup = await dedupePatterns(projectRoot);
-    result.patternDeduped = dedup.invalidated;
-    if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+    await ending(async (maxRows) => {
+      const dedup = await dedupePatterns(projectRoot, undefined, maxRows);
+      result.patternDeduped = dedup.invalidated;
+      if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+      return dedup.invalidated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 4b pattern dedup failed:', err);
   }
 
-  if (halt('5')) return result;
+  if (await halt('5')) return result;
 
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
-    const soft = await softEvictLowQualityMedium(projectRoot);
-    result.softEvicted = soft.evicted.length;
-    if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
+    await ending(async (maxRows) => {
+      const soft = await softEvictLowQualityMedium(projectRoot, maxRows);
+      result.softEvicted = soft.evicted.length;
+      if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
+      return soft.evicted.length;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 5 soft eviction failed:', err);
   }
 
-  if (halt('6')) return result;
+  if (await halt('6')) return result;
 
   // Step 6: Graph edge strengthening
   try {
@@ -971,7 +1057,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 6 edge strengthening failed:', err);
   }
 
-  if (halt('6b')) return result;
+  if (await halt('6b')) return result;
 
   // Step 6b: NEXUS edge plasticity — co-access strengthening (T998)
   // Extracts co-retrieved node pairs from brain_retrieval_log and strengthens
@@ -994,7 +1080,7 @@ export async function runConsolidation(
     result.nexusEdgesStrengthened = 0;
   }
 
-  if (halt('6c')) return result;
+  if (await halt('6c')) return result;
 
   // Step 6c: Plasticity decay (T1072)
   // Applies time-based weight reduction to nexus_relations edges based on
@@ -1013,19 +1099,20 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 6c plasticity decay failed:', err);
   }
 
-  if (halt('7')) return result;
+  if (await halt('7')) return result;
 
   // Step 7: Fold old observations that say the same (T15928)
   try {
-    const folded = await consolidateMemories(projectRoot, {
-      olderThanDays: 30,
+    await ending(async (maxRows) => {
+      const folded = await consolidateMemories(projectRoot, { olderThanDays: 30, maxRows });
+      result.deduplicated += folded.archived;
+      return folded.archived;
     });
-    result.deduplicated += folded.archived;
   } catch (err) {
     console.warn('[consolidation] Step 7 fold of equal observations failed:', err);
   }
 
-  if (halt('8')) return result;
+  if (await halt('8')) return result;
 
   // Step 8: Link memory nodes to code graph (graph-memory-bridge, T555)
   // Scans brain entries for entity references and creates code_reference
@@ -1038,7 +1125,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
   }
 
-  if (halt('9a')) return result;
+  if (await halt('9a')) return result;
 
   // Step 9a: R-STDP reward backfill (T681)
   // Derives reward_signal for brain_retrieval_log rows from task outcomes in tasks.db.
@@ -1052,7 +1139,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9a reward backfill failed:', err);
   }
 
-  if (halt('9a.5')) return result;
+  if (await halt('9a.5')) return result;
 
   // Step 9a.5: Outcome correlation — quality feedback loop (T994)
   // Applies +0.05/-0.05 quality adjustments based on brain_usage_log outcomes,
@@ -1072,7 +1159,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9a.5 outcome correlation failed:', err);
   }
 
-  if (halt('9b')) return result;
+  if (await halt('9b')) return result;
 
   // Step 9b: STDP timing-dependent plasticity (T626 phase 5)
   // Refines co_retrieved edge weights using retrieval temporal order.
@@ -1101,7 +1188,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9b STDP plasticity failed:', err);
   }
 
-  if (halt('9c')) return result;
+  if (await halt('9c')) return result;
 
   // Step 9c: Homeostatic decay — synaptic scaling + pruning (T690)
   // Applies exponential weight decay to hebbian/stdp edges idle beyond grace period.
@@ -1119,7 +1206,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }
 
-  if (halt('9d')) return result;
+  if (await halt('9d')) return result;
 
   // Step 9d: History retention report — brain_plasticity_events + brain_weight_history (T10348)
   // The T10301 RCA saw these append-only logs grow 19K → 3.57M rows in 19 days.
@@ -1134,7 +1221,7 @@ export async function runConsolidation(
     console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
   }
 
-  if (halt('9f')) return result;
+  if (await halt('9f')) return result;
 
   // Step 9f: Prune sweep — invalidate prune candidates (T995 · T13062)
   // Sets invalid_at on rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
@@ -1143,12 +1230,15 @@ export async function runConsolidation(
   // Best-effort — never blocks.
   try {
     const { runPruneSweep } = await import('./brain-maintenance.js');
-    result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false });
+    await ending(async (maxRows) => {
+      result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false, atMost: maxRows });
+      return result.pruneSweep.invalidated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 9f prune sweep failed:', err);
   }
 
-  if (halt('9g')) return result;
+  if (await halt('9g')) return result;
 
   // Step 9g: Tier-2 attention consolidation — review the brain_attention
   // working-memory buffer (T11382 · Epic T11289 · Saga T11283).
@@ -1173,45 +1263,13 @@ export async function runConsolidation(
     getLogger('consolidation').warn({ err }, 'Step 9g attention consolidation failed');
   }
 
-  if (halt('9e')) return result;
+  if (await halt('9e')) return result;
 
   // Step 9e: Log this consolidation run to brain_consolidation_events (T694)
-  // Captures trigger, session_id, per-step stats, duration for pipeline observability.
   // Runs AFTER Step 9f so the event JSON includes the sweep result.
-  // Best-effort — a logging failure MUST NOT abort the pipeline or throw.
-  try {
-    const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
-    await getBrainDb(projectRoot);
-    const nativeDb = getBrainNativeDb(projectRoot);
+  await recordConsolidation(projectRoot, sessionId, trigger, result, consolidationStartMs, true);
 
-    if (nativeDb) {
-      // Guard: brain_consolidation_events must exist (M4 migration)
-      let consolidationEventsExist = false;
-      try {
-        nativeDb.prepare('SELECT 1 FROM brain_consolidation_events LIMIT 1').get();
-        consolidationEventsExist = true;
-      } catch {
-        // table not yet created — skip
-      }
-
-      if (consolidationEventsExist) {
-        const durationMs = Date.now() - consolidationStartMs;
-        const stepResultsJson = JSON.stringify(result);
-
-        nativeDb
-          .prepare(
-            `INSERT INTO brain_consolidation_events
-               (trigger, session_id, step_results_json, duration_ms, succeeded)
-             VALUES (?, ?, ?, ?, 1)`,
-          )
-          .run(trigger, sessionId ?? null, stepResultsJson, durationMs);
-      }
-    }
-  } catch (err) {
-    console.warn('[consolidation] Step 9e consolidation event log failed:', err);
-  }
-
-  if (halt('10')) return result;
+  if (await halt('10')) return result;
 
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
@@ -1224,6 +1282,7 @@ export async function runConsolidation(
       projectRoot,
       undefined,
       options.callModels !== false,
+      mayEnd,
     );
     result.sleepConsolidation = {
       ran: sleepResult.ran,
@@ -1487,9 +1546,13 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
  * the survivor once. The run writes a rollback receipt (T13061).
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param maxRows - Most clones to supersede; the rest waits for the next run
  * @returns Count of merged/evicted duplicate entries
  */
-export async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
+export async function deduplicateByEmbedding(
+  projectRoot: string,
+  maxRows?: number,
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1537,6 +1600,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
       survivor = row;
     }
   }
+  links.splice(maxRows ?? links.length);
   if (links.length === 0) return 0;
 
   const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
@@ -1594,15 +1658,19 @@ export async function recomputeQualityScores(
  * most a capped number a run and under a receipt (T15929).
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
  * @returns The evicted entries and the receipt
  */
-async function softEvictLowQualityMedium(projectRoot: string): Promise<EvictionResult> {
+async function softEvictLowQualityMedium(
+  projectRoot: string,
+  maxRows: number,
+): Promise<EvictionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return { evicted: [], qualifying: 0 };
   const { evictStaleMemories } = await import('./stale-eviction.js');
-  return evictStaleMemories(nativeDb, projectRoot, 'medium');
+  return evictStaleMemories(nativeDb, projectRoot, 'medium', { maxRows });
 }
 
 // ============================================================================
