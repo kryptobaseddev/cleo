@@ -14,11 +14,13 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { CLEOSpawnAdapter, CLEOSpawnContext, SpawnResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runRacingChildren } from '../../store/__tests__/race-store-children.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { checkedEnvSessionId, setSessionSpawnedBy } from '../../store/session-store.js';
 
@@ -449,6 +451,267 @@ describe('durable worker records (T14359)', () => {
     expect(stops).toHaveLength(1);
     expect(stops[0]?.[2]).toMatchObject({ taskId: 'T001', metadata: { instanceId: 'inst-1' } });
   });
+});
+
+describe('one open worker per task (T16853)', () => {
+  let env: TestDbEnv;
+
+  beforeEach(async () => {
+    vi.stubEnv('CLEO_ROOT', undefined);
+    vi.stubEnv('CLEO_DIR', undefined);
+    env = await createTestDb();
+    await seedTasks(env.accessor, [
+      { id: 'T001', title: 'Spawned', status: 'pending', priority: 'medium' },
+    ]);
+    worker.child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    worker.noPid = false;
+    worker.beforeReturn = null;
+    worktreeDir.path = mkdtempSync(join(tmpdir(), 'cleo-t16853-wt-'));
+  });
+
+  afterEach(async () => {
+    worker.child?.kill('SIGKILL');
+    rmSync(worktreeDir.path, { recursive: true, force: true });
+    await env.cleanup();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  /** Start T001 the way every caller does. */
+  async function start() {
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    return orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+    });
+  }
+
+  async function records() {
+    const { listWorkerRecords } = await import('../worker-records.js');
+    return listWorkerRecords(env.tempDir);
+  }
+
+  async function endChild() {
+    const exited = new Promise((resolve) => worker.child?.once('exit', resolve));
+    worker.child?.kill('SIGKILL');
+    await exited;
+  }
+
+  it('refuses a second start right after the first and keeps what the first holds', async () => {
+    expect(await start()).toMatchObject({ success: true });
+    const claim = (await env.accessor.loadSingleTask('T001'))?.claim;
+    const [first] = await records();
+    expect(first).toMatchObject({
+      attempt: 1,
+      claimEpoch: claim?.epoch,
+      sessionId: claim?.sessionId,
+      processStartedAt: expect.any(String),
+    });
+
+    expect(await start()).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_TASK_CLAIMED',
+        message: expect.stringContaining('inst-1'),
+        details: { state: 'running', pid: worker.child?.pid },
+      },
+    });
+    expect(await records()).toEqual([first]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(claim);
+
+    const { orchestrateSpawn } = await import('../spawn-ops.js');
+    expect(await orchestrateSpawn('T001', undefined, env.tempDir)).toMatchObject({
+      success: false,
+      error: { code: 'E_TASK_CLAIMED' },
+    });
+  });
+
+  it('lets one of two starts at the same time through', async () => {
+    let starts = 0;
+    worker.beforeReturn = async () => {
+      starts += 1;
+    };
+    const results = await Promise.all([start(), start()]);
+    expect(results.filter((r) => r.success)).toHaveLength(1);
+    expect(results.find((r) => !r.success)).toMatchObject({ error: { code: 'E_TASK_CLAIMED' } });
+    expect(starts).toBe(1);
+    expect(await records()).toHaveLength(1);
+  });
+
+  it('closes the record of a dead worker first and gives the next attempt its own session', async () => {
+    await start();
+    const [first] = await records();
+    await endChild();
+    worker.child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    expect(await start()).toMatchObject({ success: true });
+    const all = await records();
+    expect(all).toHaveLength(2);
+    const second = all.find((r) => r.stoppedAt === null);
+    expect(second).toMatchObject({ attempt: 2, pid: worker.child.pid });
+    expect(second?.sessionId).not.toBe(first?.sessionId);
+    expect(second?.claimEpoch).toBeGreaterThan(first?.claimEpoch ?? 0);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(second?.sessionId);
+  });
+
+  /** Change what the stored record of the one worker says. */
+  async function changeRecord(change: object) {
+    const { eq } = await import('drizzle-orm');
+    const { tasksAgentInstances } = await import('../../store/schema/cleo-project/runtime.js');
+    const { getDb } = await import('../../store/sqlite.js');
+    const db = await getDb(env.tempDir);
+    const row = db.select().from(tasksAgentInstances).get();
+    db.update(tasksAgentInstances)
+      .set({
+        metadataJson: JSON.stringify({ ...JSON.parse(row?.metadataJson ?? '{}'), ...change }),
+      })
+      .where(eq(tasksAgentInstances.id, row?.id ?? ''))
+      .run();
+  }
+
+  it.each([
+    ['without a pid', { pid: null }, false],
+    ['from before the start time was stored', { processStartedAt: undefined }, false],
+    ['of another computer or container', { processHost: 'other.1' }, true],
+    ['from before the place was stored', { processHost: undefined }, true],
+  ])('leaves an open record %s alone and names the way out', async (_label, change, dead) => {
+    await start();
+    await changeRecord(change);
+    // Its number says nothing here, also when no process has it.
+    if (dead) await endChild();
+    const claim = (await env.accessor.loadSingleTask('T001'))?.claim;
+    const { reconcileWorkerExits } = await import('../worker-records.js');
+    expect(await reconcileWorkerExits(env.tempDir)).toEqual([]);
+
+    expect(await start()).toMatchObject({
+      success: false,
+      error: {
+        code: 'E_TASK_CLAIMED',
+        fix: expect.stringContaining('cleo orchestrate worker-exit --instance inst-1'),
+        details: { state: 'unproved' },
+      },
+    });
+    expect(await records()).toMatchObject([{ stoppedAt: null }]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toEqual(claim);
+
+    // The named command ends the block.
+    const { markWorkerExited } = await import('../worker-records.js');
+    await markWorkerExited({ instanceId: 'inst-1' }, undefined, env.tempDir);
+    expect(await start()).toMatchObject({ success: true });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'does not take a worker for gone while its process group lives',
+    async () => {
+      const { assessWorkerProcess } = await import('../worker-records.js');
+      await endChild();
+      // The leader ends at once and leaves a child in its group.
+      worker.child = spawn('/bin/sh', ['-c', 'sleep 60 & exit 0'], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      const pid = worker.child.pid ?? 0;
+      await new Promise((resolve) => worker.child?.once('exit', resolve));
+      try {
+        await start();
+        const [record] = await records();
+        if (!record) throw new Error('no record');
+        expect(await assessWorkerProcess(record)).toBe('unproved');
+        expect(await start()).toMatchObject({ error: { details: { state: 'unproved' } } });
+      } finally {
+        process.kill(-pid, 'SIGKILL');
+      }
+    },
+  );
+
+  it('refuses a start while the session of the ended worker is in use again', async () => {
+    await start();
+    const [record] = await records();
+    const { markWorkerExited } = await import('../worker-records.js');
+    await markWorkerExited({ instanceId: 'inst-1' }, undefined, env.tempDir);
+    const { getSession } = await import('../../store/session-store.js');
+    const session = await getSession(record?.sessionId ?? '', env.tempDir);
+    if (!session) throw new Error('no session');
+    await env.accessor.upsertSingleSession({
+      ...session,
+      status: 'active',
+      lastActivity: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(await start()).toMatchObject({
+      success: false,
+      error: {
+        fix: expect.stringContaining(`cleo session end --session ${session.id}`),
+        details: { state: 'resumed' },
+      },
+    });
+    expect((await getSession(session.id, env.tempDir))?.status).toBe('active');
+  });
+
+  it('waits for the running worker when the caller asks for it', async () => {
+    await start();
+    const first = worker.child;
+    setTimeout(() => first?.kill('SIGKILL'), 300);
+    worker.child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const second = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+      waitForWorker: true,
+    });
+    expect(second).toMatchObject({ success: true });
+    expect(await records()).toHaveLength(2);
+  });
+
+  it('takes a reused process number for a worker that is gone', async () => {
+    const { assessWorkerProcess } = await import('../worker-records.js');
+    await start();
+    const [record] = await records();
+    if (!record) throw new Error('no record');
+    expect(await assessWorkerProcess(record)).toBe('running');
+    const other = record.processStartedAt?.replace(/\d(?=\D*$)/, (d) =>
+      String((Number(d) + 1) % 10),
+    );
+    expect(await assessWorkerProcess({ ...record, processStartedAt: other })).toBe('gone');
+    expect(await assessWorkerProcess(record, () => false)).toBe('gone');
+  });
+
+  const dist = (file: string) => fileURLToPath(new URL(`../../../dist/${file}`, import.meta.url));
+  it.skipIf(!existsSync(dist('orchestrate/worker-records.js')))(
+    'stores one record when two processes reserve the task at once',
+    async () => {
+      const script = `(async () => {
+        const mod = await import(require('node:url').pathToFileURL(process.env.RECORDS_DIST).href);
+        await mod.listWorkerRecords(process.env.PROJECT_ROOT);
+        await waitForGo();
+        try {
+          await mod.recordWorker({
+            taskId: 'T001', instanceId: 'race-' + process.pid, agentId: 'worker-T001',
+            provider: 'fake-provider', pid: null, pgid: null,
+            worktree: process.env.PROJECT_ROOT, leadMailbox: null, sessionId: null,
+          }, process.env.PROJECT_ROOT);
+          process.stdout.write('stored');
+        } catch (err) {
+          process.stdout.write(err.message);
+        }
+        process.exit(0);
+      })();`;
+      const child = {
+        script,
+        env: {
+          ...process.env,
+          PROJECT_ROOT: env.tempDir,
+          RECORDS_DIST: dist('orchestrate/worker-records.js'),
+        },
+      };
+      const answers = await runRacingChildren([child, child], join(env.tempDir, 'race'));
+      expect(answers.filter((a) => a === 'stored')).toHaveLength(1);
+      expect(answers.find((a) => a !== 'stored')).toContain('Refusing to start T001');
+      expect(await records()).toHaveLength(1);
+    },
+  );
 });
 
 describe('worker exit paths fire SubagentStop exactly once (T14359)', () => {

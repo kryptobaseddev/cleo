@@ -71,6 +71,7 @@ import type {
   WorkerMcpReport,
   WorktreeHook,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   DEFAULT_WORKER_MCP_SERVERS,
   WORKER_MCP_LABEL_PREFIX,
@@ -146,6 +147,7 @@ import {
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { acquireLock } from '../store/lock.js';
 import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
 import {
@@ -163,9 +165,11 @@ import {
   listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
+  settleTaskWorkers,
   settleWorkerAtSpawn,
   WORKER_RESULT_LINE,
   type WorkerRecord,
+  waitForTaskWorker,
 } from './worker-records.js';
 
 export type { EngineResult };
@@ -915,6 +919,8 @@ export interface OrchestrateSpawnExecuteOpts {
    * prompt and stored on its worker record.
    */
   leadMailbox?: string;
+  /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
+  waitForWorker?: boolean;
   /**
    * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
    * named after its task. A label only: the agent runs with a worker's rights either way.
@@ -1049,9 +1055,7 @@ export async function orchestrateSpawnExecute(
   opts: OrchestrateSpawnExecuteOpts = {},
 ): Promise<EngineResult> {
   const cwd = getProjectRoot(projectRoot);
-  // T14363: a lead does no work of its own, so there is nothing to integrate.
-  const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-  let verifiedLead: string | undefined;
+  let unlock = async (): Promise<void> => undefined;
   try {
     const custodyBudget = new AbortController();
     const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
@@ -1061,6 +1065,60 @@ export async function orchestrateSpawnExecute(
       'validate-readiness',
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
+    if (opts.waitForWorker) await waitForTaskWorker(taskId, cwd);
+    // A lead holds no worker record, and runs beside the workers of its epic.
+    if (opts.lead === undefined) unlock = await lockTaskStart(taskId, cwd);
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+  try {
+    return await executeSpawn(taskId, adapterId, protocolType, cwd, tier, opts);
+  } finally {
+    await unlock().catch(() => undefined);
+  }
+}
+
+/** Age after which the start lock of a killed process is free again. */
+const START_LOCK_STALE_MS = 60_000;
+
+/**
+ * Let one start of a task run at a time (T16853). Two starts by one lead share the worktree lock
+ * and the session, so the loser would otherwise give back what the winner uses. The record in
+ * the store still decides when this lock cannot be written.
+ */
+async function lockTaskStart(taskId: string, root: string): Promise<() => Promise<void>> {
+  const file = join(root, '.cleo', `spawn-start.${taskId}`);
+  try {
+    return await acquireLock(file, {
+      retries: 0,
+      stale: START_LOCK_STALE_MS,
+      onCompromised: () => undefined,
+    });
+  } catch (err) {
+    const cause = err instanceof Error ? (err.cause as { code?: string } | undefined) : undefined;
+    if (cause?.code !== 'ELOCKED') return async () => undefined;
+    // @sync-invariant none:local-only another process of this device starts the task; nothing is written
+    throw new CleoError(ExitCode.TASK_CLAIMED, `Another start of ${taskId} is under way.`, {
+      fix: `Wait for it, then read cleo orchestrate status. If that start was killed, try again after ${START_LOCK_STALE_MS / 1000} seconds.`,
+      details: { field: 'taskId', taskId },
+    });
+  }
+}
+
+/** {@link orchestrateSpawnExecute} once the start of the task is its own. */
+async function executeSpawn(
+  taskId: string,
+  adapterId: string | undefined,
+  protocolType: string | undefined,
+  cwd: string,
+  tier: 0 | 1 | 2 | undefined,
+  opts: OrchestrateSpawnExecuteOpts,
+): Promise<EngineResult> {
+  // T14363: a lead does no work of its own, so there is nothing to integrate.
+  const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
+  let verifiedLead: string | undefined;
+  try {
+    if (opts.lead === undefined) await settleTaskWorkers(taskId, cwd);
     verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
     if (opts.role !== undefined) {
       const { refuseNamedRole } = await import('./named-role.js');
@@ -1854,6 +1912,8 @@ export async function orchestrateSpawnExecute(
         );
         cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
       } catch (err) {
+        // T16853: another worker has the task; only a record that cannot be written is survived.
+        if (err instanceof CleoError && err.code === ExitCode.TASK_CLAIMED) throw err;
         getLogger('engine:orchestrate').warn(
           { taskId, err: err instanceof Error ? err.message : String(err) },
           'T14359 worker record not stored — SubagentStop fires at spawn',
@@ -2381,6 +2441,11 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (external) return orcaCustodyRefusal(external);
+    await raceAgainstAbort(
+      settleTaskWorkers(taskId, root),
+      budgetCtrl.signal,
+      'validate-readiness',
+    );
     partialState.rootResolved = root;
     spawnLogger.info(
       { taskId, tier, noWorktree, budgetMs: SPAWN_BUDGET_MS },

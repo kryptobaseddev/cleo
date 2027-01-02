@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.61.0
+  version: 4.62.0
   tier: core
   install: harness
   covers:
@@ -314,7 +314,7 @@ Every spawned worker is told, in its worktree preamble and spawn prompt, to run 
 
 Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a mailbox name held in this project, bare or with this machine's name (`cleocode-lead@macbook`). Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
 
-`spawn-execute` names a mailbox for each worker, `<project alias>-t1586`, and `<project alias>-t1586-2` for a second worker while the first one runs; the follow-up of a worker that has ended gets the same name, with the mail left in it. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
+`spawn-execute` names a mailbox for each worker, `<project alias>-t1586`; the follow-up of a worker that has ended gets the same name, with the mail left in it. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
 
 Such a worker is ephemeral. As a lead or orchestrator you can start a persistent agent with a name and mailbox it keeps instead: `cleo orchestrate spawn-execute T1586 --role docs` (T16374). Who is who, what the lifetime means and what is listed: `references/agent-hierarchy.md`.
 
@@ -373,6 +373,17 @@ the stage's provenance in the task audit; legacy rows without proof stay unknown
 `meta.protocolResolution` and the prompt name stage provenance, source and disagreements; persona
 classification never decides owner intent. For intentional research/design under an
 implementation stage, pass `--protocol research`; the stage disagreement stays visible.
+
+**One worker per task (T16853)**: a start (`spawn-execute`, fanout, a playbook step) and
+`cleo orchestrate spawn` first settle the task's earlier workers on this computer. A worker whose
+process is proved gone is closed and its claim freed; the next attempt gets a session of its own and
+the same worktree, unsaved work included. Anything else refuses with `E_TASK_CLAIMED`;
+`details.state` says why: `running` (wait, or send it the work), `unproved` (no process number, an old
+record, another computer or container, or its process group still lives: check it, then
+`cleo orchestrate worker-exit --instance <id>`), `resumed` (its session was used again: `cleo session
+end --session <id>` if nobody works there), `open` (two starts at once: start again). Never close a
+record you did not check. A playbook's next agent step waits for the running worker. A lead has no
+worker record and is not counted.
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,
