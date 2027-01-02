@@ -48,12 +48,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test -p nexus-core --locked --no-fail-fast
       - name: Measure this repository
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench .
           ./target/release/examples/bench . 1
       - name: Sizes of the grammars
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           find target/release/build -name 'libtree-sitter*.a' -exec size -t {} \; \
