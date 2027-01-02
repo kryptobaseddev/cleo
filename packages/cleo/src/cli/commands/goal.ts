@@ -94,7 +94,7 @@ const draftCommand = defineCommand({
     out: {
       type: 'string',
       description:
-        'Output file <id>/goal.yaml inside the project; <id> becomes the goal id (default .opencode/goals/<slug>/goal.yaml)',
+        'Output file <id>/goal.yaml inside the project. Defaults to .cleo/goals/<slug>/goal.yaml unless .cleo/goal-store.json configures a different store.',
     },
   },
   async run({ args }) {
@@ -166,7 +166,7 @@ const closeCommand = defineCommand({
       "Record a goal run's per-AC evidence from its outcome file, then complete each task whose criteria are all proven (via cleo done)",
   },
   args: {
-    slug: { type: 'positional', description: 'Goal slug (.opencode/goals/<slug>/goal.yaml)' },
+    slug: { type: 'positional', description: 'Goal slug from cleo goal status' },
     outcome: {
       type: 'string',
       description: 'Path of the goal-outcome/v1 JSON file',

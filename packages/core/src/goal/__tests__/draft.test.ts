@@ -157,9 +157,10 @@ describe('draftGoal (T13793)', () => {
     const [ac1, ac2, ac3, ac4, ac5] = await rowIds(id);
     const [otherAc1] = await rowIds(other);
 
-    expect(
-      path.endsWith(join('.opencode', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml')),
-    ).toBe(true);
+    expect(path.endsWith(join('.cleo', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml'))).toBe(
+      true,
+    );
+    expect(existsSync(join(env.tempDir, '.opencode'))).toBe(false);
     expect(contract.cleo).toEqual({ tasks: [{ id }, { id: other }] });
     expect(contract.outcome).toBe(`${id}: goal draft fixture\n${other}: second task`);
     expect(contract.criteria.map((c) => [c.check.kind, c.proves])).toEqual([
@@ -287,8 +288,7 @@ describe('draftGoal (T13793)', () => {
     }
     const outside = mkdtempSync(join(tmpdir(), 'goal-outside-'));
     try {
-      mkdirSync(join(env.tempDir, '.opencode'), { recursive: true });
-      symlinkSync(outside, join(env.tempDir, '.opencode', 'goals'));
+      symlinkSync(outside, join(env.cleoDir, 'goals'));
       const linked = await draftGoal([id], { projectRoot: env.tempDir });
       expect(linked.success).toBe(false);
       if (!linked.success) expect(linked.error.message).toMatch(/outside the project/);
@@ -310,6 +310,45 @@ describe('draftGoal (T13793)', () => {
     expect(slug.split('-').every((part) => ids.map((i) => i.toLowerCase()).includes(part))).toBe(
       true,
     );
+  });
+
+  it('uses the configured store and rejects an invalid pin without falling back', async () => {
+    const id = await seed('pinned', ['Something holds'], []);
+    const config = join(env.cleoDir, 'goal-store.json');
+    const projectRoot = env.tempDir;
+    for (const goalsDir of [
+      '../outside',
+      '.',
+      '.git',
+      '.opencode/goals/nested',
+      '.cleo/goals-archive',
+      'custom/goals',
+    ]) {
+      writeFileSync(config, JSON.stringify({ goalsDir }));
+      const result = await draftGoal([id], { projectRoot });
+      if (goalsDir === 'custom/goals') {
+        expect(result).toMatchObject({
+          success: true,
+          data: {
+            path: expect.stringContaining(join('custom', 'goals', id.toLowerCase(), 'goal.yaml')),
+          },
+        });
+      } else expect(result.success).toBe(false);
+    }
+    expect(existsSync(join(projectRoot, '.opencode'))).toBe(false);
+    expect(existsSync(join(env.cleoDir, 'goals'))).toBe(false);
+  });
+
+  it.each(['goal.yaml', 'run.json'])('never shadows a legacy %s', async (name) => {
+    const id = await seed('legacy', ['Something holds'], []);
+    const slug = id.toLowerCase();
+    const dir = join(env.tempDir, '.opencode', 'goals', slug);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), 'original');
+    expect((await draftGoal([id], { projectRoot: env.tempDir })).success).toBe(false);
+    expect(readFileSync(join(dir, name), 'utf8')).toBe('original');
+    expect(existsSync(join(env.cleoDir, 'goals', slug))).toBe(false);
+    if (name === 'run.json') expect(existsSync(join(dir, 'goal.yaml'))).toBe(false);
   });
 
   it('refuses to overwrite an existing goal.yaml and never touches it', async () => {
