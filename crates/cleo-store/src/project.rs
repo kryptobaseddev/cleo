@@ -25,6 +25,9 @@ use std::path::{Component, Path, PathBuf};
 pub struct ProjectPaths {
     /// Absolute path to the owning project's `.cleo` directory (`<mainRepo>/.cleo`).
     pub cleo_dir: PathBuf,
+    /// Absolute project root (`getProjectRoot()` in Node; matches `wt_path` under
+    /// `CLEO_WORKTREE_ROOT`, else `<mainRepo>` for linked worktrees or checkout root).
+    pub project_root: PathBuf,
     /// Display `meta.projectRoot` string (home-collapsed as `~/...`), matching
     /// Node's `createCliMeta` (`packages/core/src/output.ts`).
     pub display_root: Option<String>,
@@ -399,6 +402,7 @@ where
             let main_repo = resolve_main_repo_from_gitlink(wt_path, cleo_debug)?;
             return Some(ProjectPaths {
                 cleo_dir: main_repo.join(".cleo"),
+                project_root: wt_path.to_path_buf(),
                 display_root: collapse_home(wt_path, home),
                 caller_worktree_root,
             });
@@ -408,6 +412,7 @@ where
         }
         return Some(ProjectPaths {
             cleo_dir: wt_path.join(".cleo"),
+            project_root: wt_path.to_path_buf(),
             display_root: collapse_home(wt_path, home),
             caller_worktree_root,
         });
@@ -438,6 +443,7 @@ where
             if matches!(git_entry, GitEntry::Directory) {
                 return Some(ProjectPaths {
                     cleo_dir: candidate.join(".cleo"),
+                    project_root: candidate.to_path_buf(),
                     display_root: collapse_home(candidate, home),
                     caller_worktree_root,
                 });
@@ -455,6 +461,7 @@ where
             }
             return Some(ProjectPaths {
                 cleo_dir: main_repo.join(".cleo"),
+                project_root: main_repo.clone(),
                 display_root: collapse_home(&main_repo, home),
                 caller_worktree_root,
             });
@@ -473,6 +480,7 @@ where
             if matches!(git_entry, GitEntry::Directory) {
                 return Some(ProjectPaths {
                     cleo_dir: dir.join(".cleo"),
+                    project_root: dir.to_path_buf(),
                     display_root: collapse_home(dir, home),
                     caller_worktree_root,
                 });
@@ -489,6 +497,7 @@ where
 
     found_root.map(|root| ProjectPaths {
         cleo_dir: root.join(".cleo"),
+        project_root: root.to_path_buf(),
         display_root: collapse_home(root, home),
         caller_worktree_root,
     })

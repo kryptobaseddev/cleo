@@ -292,7 +292,7 @@ where
         return Err(StoreError::Unsupported("human-format"));
     }
     if let Some(ptr) = req.field_pointer
-        && !is_json_pointer(ptr)
+        && (ptr.is_empty() || !is_json_pointer(ptr))
     {
         return Err(StoreError::Unsupported("legacy-field-name"));
     }

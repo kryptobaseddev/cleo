@@ -21,7 +21,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readPublishedPackages } from '../execute-payload.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
-import { percentile } from './hot-commands.mjs';
+import { percentile, summarize } from './hot-commands.mjs';
 
 const json = (file) => JSON.parse(readFileSync(file, 'utf8'));
 const median = (values) =>
@@ -346,7 +346,8 @@ async function benchmark(root, dir, report) {
   writeFileSync(join(root, 'node'), '#!/bin/sh\necho "Unexpected Node fallback" >&2\nexit 91\n', {
     mode: 0o755,
   });
-  env.PATH = `${root}:${env.PATH}`;
+  const nodePath = env.PATH;
+  env.PATH = `${root}:${nodePath}`;
   env.CLEO_WARM = '1';
   env.CLEO_WARM_AUTOSTART = '0';
   const help = readFileSync(join(pkg, 'bin/help.txt'), 'utf8');
@@ -362,11 +363,11 @@ async function benchmark(root, dir, report) {
     '| Command | Launcher p50 (ms) | Direct binary p50 (ms) | Target (ms) |',
     '| --- | ---: | ---: | ---: |',
   ];
-  function timeRuns(exe, args, verify) {
+  function timeRuns(exe, args, verify, opts = options) {
     const samples = [];
     for (let i = 0; i < 10; i++) {
       const t = performance.now();
-      const out = runChecked(exe, args, options);
+      const out = runChecked(exe, args, opts);
       samples.push(performance.now() - t);
       verify(out);
     }
@@ -391,29 +392,40 @@ async function benchmark(root, dir, report) {
     ...options,
     env: cleanNativeEnv({ ...env, CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0', CLEO_NATIVE: '1' }),
   };
-  const nativeShowLauncherMs = (() => {
-    const samples = [];
-    for (let i = 0; i < 10; i++) {
-      const t = performance.now();
-      const out = runChecked(bin, showArgs, nativeOnlyOpts);
-      samples.push(performance.now() - t);
-      verifyShow(out);
-    }
-    return median(samples);
-  })();
-  const nativeShowDirectMs = (() => {
-    const samples = [];
-    for (let i = 0; i < 10; i++) {
-      const t = performance.now();
-      const out = runChecked(nativeBin, showArgs, nativeOnlyOpts);
-      samples.push(performance.now() - t);
-      verifyShow(out);
-    }
-    return median(samples);
-  })();
+  const nativeShowLauncherMs = timeRuns(bin, showArgs, verifyShow, nativeOnlyOpts);
+  const nativeShowDirectMs = timeRuns(nativeBin, showArgs, verifyShow, nativeOnlyOpts);
   lines.push(
     `| cleo ${showArgs.join(' ')} (cold native) | ${nativeShowLauncherMs.toFixed(2)} | ${nativeShowDirectMs.toFixed(2)} | < 20 |`,
   );
+
+  // T15801: alternate launch order. Only the native path gets the failing node shim.
+  const statusNode = {
+    ...options,
+    env: { ...nativeOnlyOpts.env, PATH: nodePath, CLEO_NATIVE: '0' },
+  };
+  const statusNative = {
+    ...nativeOnlyOpts,
+    env: { ...nativeOnlyOpts.env, CLEO_NATIVE_DEBUG: '1' },
+  };
+  const statusTimes = { node: [], native: [] };
+  const statusArgs = ['session', 'status'];
+  let expectedStatus;
+  for (let i = 0; i < 20; i++) {
+    for (const mode of i % 2 ? ['native', 'node'] : ['node', 'native']) {
+      const opts = mode === 'node' ? statusNode : statusNative;
+      const start = performance.now();
+      const stdout = runChecked(bin, statusArgs, opts);
+      const elapsed = performance.now() - start;
+      const status = data(stdout).session;
+      assert.equal(status.session.id, env.CLEO_SESSION_ID);
+      assert.equal(status.taskWork.currentTask, showActiveId);
+      expectedStatus ??= status;
+      assert.deepEqual(status, expectedStatus);
+      statusTimes[mode].push(elapsed);
+    }
+  }
+  const nodeStatus = summarize(statusTimes.node);
+  const nativeStatus = summarize(statusTimes.native);
 
   // Warm-daemon benchmark exercises all 5 warm-daemon verbs explicitly (`CLEO_NATIVE=0`).
   const warmDaemonOpts = { ...options, env: { ...env, CLEO_NATIVE: '0' } };
@@ -448,6 +460,13 @@ async function benchmark(root, dir, report) {
   lines.push(
     '',
     'All 100 timed reads (50 launcher + 50 direct binary) and five warm-ups reached the same daemon. Timing is advisory.',
+    '',
+    '### Cold cleo session status (20 pairs, same bound session, daemon disabled)',
+    '',
+    '| Installed launcher | p50 (ms) | p95 (ms) |',
+    '| --- | ---: | ---: |',
+    `| Node | ${nodeStatus.p50} | ${nodeStatus.p95} |`,
+    `| Native with Node blocked | ${nativeStatus.p50} | ${nativeStatus.p95} |`,
   );
   function publish() {
     const text = lines.join('\n') + '\n';

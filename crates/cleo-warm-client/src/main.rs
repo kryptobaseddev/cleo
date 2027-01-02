@@ -24,6 +24,7 @@ mod native_stop;
 
 use cleo_store::ordered_json::is_json_pointer;
 use cleo_store::project::resolve_project_paths;
+use cleo_store::session_status::{SessionStatusRequest, execute_session_status_with_hooks};
 use cleo_store::show::{ShowRequest, execute_show};
 use cleo_store::{ProjectStore, utc_rfc3339_millis};
 #[cfg(unix)]
@@ -123,7 +124,7 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
             "--json" => {}
             "--field" => {
                 let val = args.get(idx + 1)?.as_str();
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -131,7 +132,7 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
             }
             _ if arg.starts_with("--field=") => {
                 let val = arg.strip_prefix("--field=")?;
-                if field_pointer.is_some() || !is_json_pointer(val) {
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
                     return None;
                 }
                 field_pointer = Some(val);
@@ -154,10 +155,81 @@ fn parse_native_show_args(args: &[String]) -> Option<NativeShowArgs<'_>> {
     })
 }
 
+/// Parsed CLI arguments for native `cleo session status` (T15801).
+#[derive(Debug, PartialEq, Eq)]
+struct NativeSessionStatusArgs<'a> {
+    explicit_session_id: Option<&'a str>,
+    full: bool,
+    field_pointer: Option<&'a str>,
+}
+
+/// Parse `cleo session status` arguments strictly: return `None` on any
+/// unsupported subcommand, flag (`--human`, `--help`, `--describe`, `--output`,
+/// etc.), duplicate selector, non-pointer `--field`, or unexpected positional
+/// argument so Node handles it unchanged.
+fn parse_native_session_status_args(args: &[String]) -> Option<NativeSessionStatusArgs<'_>> {
+    if args.first()?.as_str() != "session" || args.get(1)?.as_str() != "status" {
+        return None;
+    }
+    let mut explicit_session_id: Option<&str> = None;
+    let mut full = false;
+    let mut field_pointer: Option<&str> = None;
+    let mut idx = 2;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "--full" | "--verbose" => full = true,
+            "--json" => {}
+            "--session" => {
+                let val = args.get(idx + 1)?.as_str();
+                if explicit_session_id.is_some() {
+                    return None;
+                }
+                explicit_session_id = Some(val);
+                idx += 1;
+            }
+            _ if arg.starts_with("--session=") => {
+                let val = arg.strip_prefix("--session=")?;
+                if explicit_session_id.is_some() {
+                    return None;
+                }
+                explicit_session_id = Some(val);
+            }
+            "--field" => {
+                let val = args.get(idx + 1)?.as_str();
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
+                    return None;
+                }
+                field_pointer = Some(val);
+                idx += 1;
+            }
+            _ if arg.starts_with("--field=") => {
+                let val = arg.strip_prefix("--field=")?;
+                if field_pointer.is_some() || val.is_empty() || !is_json_pointer(val) {
+                    return None;
+                }
+                field_pointer = Some(val);
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+
+    Some(NativeSessionStatusArgs {
+        explicit_session_id,
+        full,
+        field_pointer,
+    })
+}
+
 /// Attempt to serve the command natively via `cleo-store`.
 /// Returns `None` before writing any output whenever fallback is required.
 fn try_native(args: &[String]) -> Option<u8> {
     let debug = std::env::var_os("CLEO_NATIVE_DEBUG").as_deref() == Some(std::ffi::OsStr::new("1"));
+    if let Some(parsed) = parse_native_session_status_args(args) {
+        return try_native_session_status(&parsed, debug);
+    }
     let parsed = parse_native_show_args(args)?;
     let paths = resolve_project_paths()?;
     let db_path = paths.cleo_dir.join("cleo.db");
@@ -193,6 +265,57 @@ fn try_native(args: &[String]) -> Option<u8> {
     if let Err(err) = store.verify_unchanged() {
         if debug {
             eprintln!("[cleo-native] fallback before stdout: {err}");
+        }
+        return None;
+    }
+    if std::io::stdout()
+        .write_all(response.stdout.as_bytes())
+        .is_err()
+    {
+        return Some(1);
+    }
+    Some(response.exit_code)
+}
+
+/// Serve eligible bound `cleo session status` reads natively via `cleo-store` (T15801).
+fn try_native_session_status(parsed: &NativeSessionStatusArgs<'_>, debug: bool) -> Option<u8> {
+    let paths = resolve_project_paths()?;
+    let db_path = paths.cleo_dir.join("cleo.db");
+    let store = match ProjectStore::open_readonly(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            if debug {
+                eprintln!("[cleo-native] fallback on session status open: {err}");
+            }
+            return None;
+        }
+    };
+    let req = SessionStatusRequest {
+        explicit_session_id: parsed.explicit_session_id,
+        full: parsed.full,
+        field_pointer: parsed.field_pointer,
+        project_root_display: paths.display_root.as_deref(),
+        project_root: &paths.project_root,
+        caller_worktree_root: paths.caller_worktree_root.as_deref(),
+    };
+    let response = match execute_session_status_with_hooks(
+        &store,
+        &req,
+        std::time::SystemTime::now(),
+        &|k| std::env::var(k).ok(),
+        &native_stop::detect_fast_ancestor_anchor,
+    ) {
+        Ok(response) => response,
+        Err(err) => {
+            if debug {
+                eprintln!("[cleo-native] fallback on session status: {err}");
+            }
+            return None;
+        }
+    };
+    if let Err(err) = store.verify_unchanged() {
+        if debug {
+            eprintln!("[cleo-native] fallback before session status stdout: {err}");
         }
         return None;
     }
@@ -1074,8 +1197,9 @@ fn is_tty(fd: i32) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::{
-        NativeShowArgs, SocketCheck, WARM_SOCKET_MAX_BYTES, inspect_socket_path,
-        parse_native_show_args, read_frame, utc_rfc3339_millis, warm_socket_key, warm_socket_path,
+        NativeSessionStatusArgs, NativeShowArgs, SocketCheck, WARM_SOCKET_MAX_BYTES,
+        inspect_socket_path, parse_native_session_status_args, parse_native_show_args, read_frame,
+        utc_rfc3339_millis, warm_socket_key, warm_socket_path,
     };
     use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
@@ -1136,6 +1260,107 @@ mod tests {
             None
         );
         assert_eq!(parse_native_show_args(&s(&["show", "--help"])), None);
+    }
+
+    #[test]
+    fn parses_only_supported_native_session_status_invocations() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status"])),
+            Some(NativeSessionStatusArgs {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+            })
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--json", "--full"])),
+            Some(NativeSessionStatusArgs {
+                explicit_session_id: None,
+                full: true,
+                field_pointer: None,
+            })
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&[
+                "session",
+                "status",
+                "--session",
+                "ses_20261225060017_19ab4e",
+                "--field",
+                "/data/session/session/status"
+            ])),
+            Some(NativeSessionStatusArgs {
+                explicit_session_id: Some("ses_20261225060017_19ab4e"),
+                full: false,
+                field_pointer: Some("/data/session/session/status"),
+            })
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&[
+                "session",
+                "status",
+                "--session=ses_20261225060017_19ab4e",
+                "--field=/data/session/hasActiveSession"
+            ])),
+            Some(NativeSessionStatusArgs {
+                explicit_session_id: Some("ses_20261225060017_19ab4e"),
+                full: false,
+                field_pointer: Some("/data/session/hasActiveSession"),
+            })
+        );
+        // Unsupported subcommands, flags, duplicates, and non-pointer --field fall back to Node.
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "list"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--human"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--help"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--describe"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--field", "session"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--field", ""])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "--field="])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--field", ""])),
+            None
+        );
+        assert_eq!(
+            parse_native_show_args(&s(&["show", "T1", "--field="])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&["session", "status", "extra"])),
+            None
+        );
+        assert_eq!(
+            parse_native_session_status_args(&s(&[
+                "session",
+                "status",
+                "--session",
+                "ses_20261225060017_19ab4e",
+                "--session",
+                "ses_20261225060018_19ab4e"
+            ])),
+            None
+        );
     }
 
     #[test]

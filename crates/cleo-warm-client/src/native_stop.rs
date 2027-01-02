@@ -570,7 +570,7 @@ fn text_may_trigger_ask_enforce(text: &str) -> bool {
 /// (uses `proc_pidinfo` + `sysctl(KERN_PROCARGS2)` in ~0.02 ms), delegating
 /// to `cleo_store::session::detect_live_ancestor_anchor` on Linux/Windows.
 /// `any_harness` as in `cleo_store::session::classify_ancestor_anchor`.
-fn detect_fast_ancestor_anchor(any_harness: bool) -> AncestorKind {
+pub(super) fn detect_fast_ancestor_anchor(any_harness: bool) -> AncestorKind {
     #[cfg(target_os = "macos")]
     {
         let ppid = std::os::unix::process::parent_id();
