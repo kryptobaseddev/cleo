@@ -46,7 +46,6 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { GoalRuntimeHandoff, TaskViewPipelineStage } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { GOAL_INSTALL_COMMAND, resolveGoalBin } from '../goal/runtime.js';
@@ -324,7 +323,14 @@ async function draftForWave(
 ): Promise<{ slug: string; path: string; reused: boolean } | null> {
   const { draftGoal, goalSlug } = await import('../goal/draft.js');
   const slug = goalSlug(tasks);
-  const path = join(root, '.opencode', 'goals', slug, 'goal.yaml');
+  const { draftDirectories, draftPath } = await import('../goal/draft-paths.js');
+  let path: string;
+  try {
+    path = draftPath(await draftDirectories(root), slug);
+  } catch (error) {
+    diagnostics.push(`goal draft failed for ${tasks.join(', ')}: ${String(error)}`);
+    return null;
+  }
   if (existsSync(path)) {
     diagnostics.push(`goal ${slug} is already drafted at ${path}`);
     return { slug, path, reused: true };

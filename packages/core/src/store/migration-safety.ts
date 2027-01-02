@@ -68,7 +68,11 @@ import { getLogger } from '../logger.js';
 import { readBackupSidecar } from './backup-sidecar.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
 import { openCleoDbSnapshot } from './open-cleo-db.js';
-import { planMigrationSnapshot, writeMigrationSnapshot } from './pre-repair-snapshot.js';
+import {
+  OPEN_TABLES,
+  planMigrationSnapshot,
+  writeMigrationSnapshot,
+} from './pre-repair-snapshot.js';
 import { restoreStoreSnapshot } from './restore-store.js';
 
 /**
@@ -921,7 +925,7 @@ export interface RollbackTableResult {
   readonly table: string;
   /** The pre-step fingerprint the restore must reproduce. */
   readonly expected: TableFingerprint;
-  /** The fingerprint of the restored store (`null` when unreadable/skipped). */
+  /** The fingerprint of the restored store (`null` when unreadable). */
   readonly actual: TableFingerprint | null;
   /** Whether the restored row count matches the pre-step count. */
   readonly countOk: boolean;
@@ -930,7 +934,8 @@ export interface RollbackTableResult {
   /**
    * `null` when the table was re-verified; otherwise the reason it was
    * skipped (extension-backed table unreadable on the verifying connection,
-   * e.g. `no such module: vec0`). Skipped tables cannot fail the rollback.
+   * e.g. `no such module: vec0`; or a table of {@link OPEN_TABLES}, which a copy
+   * holds empty on purpose). Skipped tables cannot fail the rollback.
    */
   readonly skipped: string | null;
 }
@@ -944,7 +949,7 @@ export interface MigrationRollbackReport {
   readonly step: string;
   /** Whether {@link restoreStoreSnapshot} placed the snapshot. */
   readonly restored: boolean;
-  /** `true` when restored AND every table re-matches its pre-step fingerprint. */
+  /** `true` when restored AND every table not skipped re-matches its pre-step fingerprint. */
   readonly verified: boolean;
   /** The `cleo restore backup --id …` undo of THIS restore (T13240), when kept. */
   readonly undo: string | null;
@@ -996,6 +1001,8 @@ export async function rollbackMigrationStep(
       let skipped: string | null = null;
       try {
         actual = fingerprintTable(restored.db, expected.table, sampleSize);
+        if (OPEN_TABLES.has(expected.table))
+          skipped = 'lock records of running processes: a copy holds none';
       } catch (err) {
         if (NO_SUCH_MODULE.test(messageOf(err))) {
           // Extension-backed cache table (e.g. vec0 without sqlite-vec on

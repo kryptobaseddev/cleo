@@ -9,13 +9,16 @@
  *                           the ready wave, handed to the goal runtime
  *
  * The engines (sagaNext, orchestrateReady), the goal draft and the runtime
- * detection are stubbed, so no DB or filesystem is touched.
+ * detection are stubbed. The reuse cases read a temporary goal store.
  *
  * @task T11494 — E2-CLEO-GO
  * @task T13821 — cleo go hands the ready wave to the goal runtime
  * @saga T11492 — SG-AUTOPILOT
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SagaNextResult } from '../../sagas/next.js';
 
@@ -105,7 +108,7 @@ describe('cleoGo driver (T11494)', () => {
       success: true,
       data: {
         slug: ids.join('-').toLowerCase(),
-        path: `${o.projectRoot}/.opencode/goals/x/goal.yaml`,
+        path: `${o.projectRoot}/.cleo/goals/x/goal.yaml`,
       },
     }));
   });
@@ -240,6 +243,33 @@ describe('cleoGo driver (T11494)', () => {
         },
       });
       expect(mockDraftGoal).toHaveBeenCalledWith(['T201', 'T202'], expect.objectContaining({}));
+    });
+
+    it.each([
+      '.cleo/goals',
+      '.opencode/goals',
+      'custom/goals',
+    ])('reuses the wave in %s', async (store) => {
+      implementation();
+      const projectRoot = mkdtempSync(join(tmpdir(), 'wave-goal-'));
+      try {
+        const dir = join(projectRoot, store, 't201-t202');
+        mkdirSync(dir, { recursive: true });
+        if (store === 'custom/goals') {
+          mkdirSync(join(projectRoot, '.cleo'));
+          writeFileSync(
+            join(projectRoot, '.cleo/goal-store.json'),
+            JSON.stringify({ goalsDir: store }),
+          );
+        }
+        const path = join(dir, 'goal.yaml');
+        writeFileSync(path, 'id: t201-t202');
+        const result = await cleoGo({ sagaId: 'T100', projectRoot });
+        expect(result.data?.outcome).toMatchObject({ goal: { path, reused: true } });
+        expect(mockDraftGoal).not.toHaveBeenCalled();
+      } finally {
+        rmSync(projectRoot, { recursive: true, force: true });
+      }
     });
 
     it('explains how to install CLEO Goal when its bin is missing (never user-global config)', async () => {

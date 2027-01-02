@@ -49,7 +49,7 @@ import {
   resolveGateTimeoutMs,
 } from '../tasks/gate-runner.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
-import { GOAL_ID } from './draft-paths.js';
+import { draftDirectories, draftPath, GOAL_ID, goalInOtherStore } from './draft-paths.js';
 
 /** One task and its stored criterion rows, the input of {@link buildGoalDraft}. */
 export interface GoalDraftTask {
@@ -321,7 +321,7 @@ export function renderGoalYaml(contract: GoalContract): string {
  * @example
  * ```ts
  * const r = await draftGoal(['T123'], {});
- * if (r.success) console.log(r.data.path); // .opencode/goals/t123/goal.yaml
+ * if (r.success) console.log(r.data.path); // .cleo/goals/t123/goal.yaml
  * ```
  */
 export async function draftGoal(
@@ -337,17 +337,16 @@ export async function draftGoal(
         `goal draft needs task ids (T<1-7 digits>)${invalid.length ? `; got ${invalid.join(', ')}` : ''}`,
       );
     }
+    const stores = await draftDirectories(root);
     // --out names the goal file; CLEO Goal requires the id to equal its directory name.
-    const path = resolve(
-      root,
-      opts.out ?? join('.opencode', 'goals', goalSlug(taskIds), 'goal.yaml'),
-    );
+    const path =
+      opts.out === undefined ? draftPath(stores, goalSlug(taskIds)) : resolve(root, opts.out);
     const id = basename(dirname(path));
     if (basename(path) !== 'goal.yaml' || !GOAL_ID.test(id)) {
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `--out must name <dir>/goal.yaml where <dir> is the goal id (a-z, 0-9, hyphens); got ${path}`,
-        { fix: 'cleo goal draft <taskId> --out .opencode/goals/<id>/goal.yaml' },
+        { fix: 'cleo goal draft <taskId> --out .cleo/goals/<id>/goal.yaml' },
       );
     }
     // Writes stay inside the project, including through a symlinked parent.
@@ -355,6 +354,21 @@ export async function draftGoal(
       throw new CleoError(ExitCode.VALIDATION_ERROR, `${path} is outside the project ${root}`);
     };
     if (!isWithin(root, path)) refuseOutside();
+    if (existsSync(join(dirname(path), 'run.json'))) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `A run already exists for ${id}. A draft cannot replace its contract.`,
+        { fix: 'cleo goal status --open' },
+      );
+    }
+    const other = goalInOtherStore(stores, path);
+    if (other) {
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `${id} already exists in ${other}. A second goal of this id would hide one of the two. Goals in .opencode/goals can be moved: cleo-goal migrate previews it, cleo-goal migrate --confirm does it.`,
+        { fix: 'cleo goal status --open' },
+      );
+    }
     const accessor = await getTaskAccessor(root);
     const tasks: GoalDraftTask[] = [];
     for (const taskId of taskIds) {

@@ -290,7 +290,9 @@ describe('dependency-cycle guard (T12886)', () => {
       const { getSystemHealth } = await import('../../system/health.js');
       const health = await getSystemHealth(env.tempDir);
       const check = health.checks.find((c) => c.name === 'dependency_cycles');
-      expect(check?.status).toBe('warn');
+      expect(check?.status).toBe('fail');
+      expect(health.overall).toBe('error');
+      expect(check?.message).toContain('cleo doctor dep-cycles');
       expect(check?.details).toMatchObject({
         code: DEPENDENCY_CYCLE_CODE,
         exitCode: 2,

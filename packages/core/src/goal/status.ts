@@ -26,7 +26,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalRuntimeStatus } from '@cleocode/contracts/goal-runtime.js';
 import { isWithin } from '../nexus/stored-roots.js';
 import { getProjectRoot, resolveStoreCleoDir } from '../paths.js';
-import { draftDirectories, GOAL_ID, readDraftFile } from './draft-paths.js';
+import { draftDirectories, draftPath, GOAL_ID, readDraftFile } from './draft-paths.js';
 import {
   boundHookFile,
   type GoalTurns,
@@ -76,7 +76,8 @@ function contractTasks(contract: { [key: string]: Json }): string[] {
  */
 export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[]> {
   const entries = new Map<string, GoalDraftEntry>();
-  for (const dir of new Set(await draftDirectories(projectRoot))) {
+  const stores = await draftDirectories(projectRoot);
+  for (const dir of new Set(stores)) {
     if (!existsSync(dir)) continue;
     if (!isWithin(realpathSync(projectRoot), realpathSync(dir))) {
       // @sync-invariant none:local-only a goal folder of this device; nothing is written
@@ -88,7 +89,8 @@ export async function draftedGoals(projectRoot: string): Promise<GoalDraftEntry[
         !GOAL_ID.test(d.name) ||
         entries.has(d.name) ||
         (!d.isDirectory() && !d.isSymbolicLink()) ||
-        !existsSync(contractPath)
+        !existsSync(contractPath) ||
+        (dir !== stores[0] && draftPath(stores, d.name) !== contractPath)
       )
         continue;
       const entry: GoalDraftEntry = { slug: d.name, title: null, tasks: [] };

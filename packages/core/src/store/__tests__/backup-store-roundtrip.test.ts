@@ -372,6 +372,9 @@ describe('the global store backs up and restores (T13245)', () => {
     });
     expect(r.store).toMatchObject({ restored: true, scope: 'global', target: gpath });
     expect(r.store?.undo).toMatch(/^cleo restore backup --scope global --id pre-restore-/);
+    // A sound store with the sidecars of the backup's read-only open (T16488).
+    expect(r.store?.partial).toBeUndefined();
+    expect(r.store?.damaged).toBeUndefined();
     expect(globalFingerprint(gpath)).toEqual(backedUp);
     const kept = r.store?.kept;
     expect(kept && globalFingerprint(kept.path)).toEqual(changed);

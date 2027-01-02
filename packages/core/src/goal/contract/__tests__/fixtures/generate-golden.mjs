@@ -31,7 +31,7 @@ const entries = readdirSync(corpus)
     const parsed = parseContract(text, { decisions: [] });
     const entry = { file: name, lock: parsed.lock, issues: parsed.issues };
     if (!parsed.contract) return entry;
-    const render = renderSystemBlock(parsed.contract, parsed.lock);
+    const render = renderSystemBlock(parsed.contract, parsed.lock, '.opencode/goals');
     const renderCleo = renderSystemBlock(parsed.contract, parsed.lock, '.cleo/goals');
     return {
       ...entry,

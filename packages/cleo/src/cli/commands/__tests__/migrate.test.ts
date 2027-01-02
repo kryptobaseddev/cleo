@@ -443,7 +443,9 @@ describe('T1938 cleo migrate agents-v2', () => {
     await run(env.projectRoot, false);
 
     // readMigrationConflicts should now return the planted conflict.
-    const { readMigrationConflicts: readConflicts } = await import('../migrate-agents-v2.js');
+    const { readMigrationConflicts: readConflicts } = await import(
+      '@cleocode/core/doctor/agent-migration-conflicts.js'
+    );
     const conflicts = readConflicts(env.projectRoot);
 
     expect(conflicts.length).toBeGreaterThan(0);

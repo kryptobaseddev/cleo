@@ -654,6 +654,10 @@ const decisionFindCommand = defineCommand({
       type: 'string',
       description: 'Only decisions linked to this epic or a task under it (T14930)',
     },
+    task: {
+      type: 'string',
+      description: 'Only decisions linked to this task',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -670,6 +674,7 @@ const decisionFindCommand = defineCommand({
         // T1830: pass flag so the engine can filter by decision_category
         includeAgentDispatch: args['include-agent-dispatch'] === true,
         ...(args.epic !== undefined && { epicId: args.epic }),
+        ...(args.task !== undefined && { taskId: args.task }),
       },
       { command: 'memory', operation: 'memory.decision.find' },
     );
