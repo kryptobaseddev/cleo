@@ -373,6 +373,11 @@ export interface CloudRestoreResult {
    * `W_NEXUS_VAULT_JOURNAL_UNREAD` warning says the copy is still behind.
    */
   newerChanges?: number;
+  /**
+   * Every table with rows in the snapshot that were not taken over, work first (T16875). Absent for a
+   * pull and when there is none.
+   */
+  leftOut?: CloudRestoreLeftOut[];
   warnings: CloudWarning[];
   /**
    * The step that makes a project restored into another directory usable: the
@@ -380,6 +385,15 @@ export interface CloudRestoreResult {
    * Absent when the store is global or already is the current directory.
    */
   next?: CloudRestoreNext;
+}
+
+/** One table of a snapshot that a restore did not take over (T16875). */
+export interface CloudRestoreLeftOut {
+  table: string;
+  /** Rows the snapshot has in it. */
+  rows: number;
+  /** Why it was left out. */
+  reason: string;
 }
 
 /** The `cd` step after `cleo cloud restore --into <dir>` (T14901). */

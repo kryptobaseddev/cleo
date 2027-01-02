@@ -2430,6 +2430,28 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(again.status).toBe('up-to-date');
   });
 
+  it('T16875: says why each table was left out, old work and open changes before machine state', async () => {
+    const { a, b } = await twoMachines();
+    exec(
+      a,
+      `CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT);
+       INSERT INTO tasks VALUES ('OLD1', 'old work');
+       CREATE TABLE _sync_conflict (id INTEGER PRIMARY KEY, tbl TEXT);
+       INSERT INTO _sync_conflict VALUES (1, 'tasks_tasks');`,
+    );
+    await on(a, () => pushNexusVault(vopts(a)));
+    const { result } = await restoreOntoB(b);
+    const named = result.leftOut ?? [];
+    expect(named.slice(0, 2).map((x) => [x.table, x.rows])).toEqual([
+      ['_sync_conflict', 1],
+      ['tasks', 1],
+    ]);
+    expect(named[0]?.reason).toContain('may still be open');
+    expect(named[1]?.reason).toContain('old table of an earlier CLEO, now tasks_tasks');
+    expect(named[1]?.reason).toContain('not checked');
+    expect(named.at(-1)?.reason).toBe('state of one computer, which does not sync');
+  });
+
   it('a pull takes the snapshot over what memory reads wrote, never over an edit (T13850)', async () => {
     const { a, b } = await twoMachines();
     exec(
@@ -4293,7 +4315,13 @@ describe('cloud vault round 3 (#1773)', () => {
          VALUES ('project', 'tasks', 'a-writer', 4242, 1, ${Date.now()}, ${Date.now()}, 60000);`,
     );
     await on(a, () => pushNexusVault(vopts(a)));
-    await restoreOntoB(b);
+    const { result } = await restoreOntoB(b);
+    // T16875: each table that had rows and was not taken over is named with its reason.
+    expect(result.leftOut?.map(({ table, rows }) => [table, rows])).toEqual([
+      ['_sync_replica', 1],
+      ['_writer_leases', 1],
+    ]);
+    expect(result.leftOut?.every((x) => x.reason.length > 0)).toBe(true);
     // Machine-local tables arrive empty, and another machine's claim is not B's.
     expect(sql(b, 'SELECT replica_id FROM _sync_replica')).toEqual([]);
     expect(sql(b, 'SELECT holder_pid FROM _writer_leases')).toEqual([]);

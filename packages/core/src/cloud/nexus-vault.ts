@@ -61,6 +61,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   CloudLeaseReleaseResult,
   CloudPushResult,
+  CloudRestoreLeftOut,
   CloudRestoreResult,
   CloudSyncDisabled,
   CloudSyncPushEnableResult,
@@ -75,6 +76,7 @@ import type {
   CloudVerifyResult,
   CloudWarning,
   PortableBundleManifest,
+  TableScope,
 } from '@cleocode/contracts';
 import {
   type Checkpoint,
@@ -193,6 +195,7 @@ import { unpushedSegments } from '../store/sync/segments.js';
 import { suspectTables } from '../store/sync/structural.js';
 import { firstBadTxnSignature, signTxn } from '../store/sync/txn-signing.js';
 import { describeHeld, type HeldDeletes } from '../store/sync/unrecorded-deletes.js';
+import { classifyTable, isDeviceOnlyTable } from '../store/table-classification.js';
 import {
   buildVaultManifest,
   type CarriedMachineState,
@@ -4846,6 +4849,37 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   relink?: (projectRoot: string) => Promise<string[]>;
 }
 
+/** Why a restore did not take over a table, and its place in the answer: work comes first (T16875). */
+function leftOutReason(scope: TableScope, table: string): [order: number, why: string] {
+  if (isDeviceOnlyTable(table)) return [0, 'work that stays on the computer where it was made'];
+  if (table === '_sync_capture')
+    return [1, 'changes that computer had recorded; some may not have been sent'];
+  if (table === '_sync_conflict')
+    return [1, 'sync conflicts recorded on that computer; some may still be open'];
+  const known = classifyTable(scope, table);
+  if (known.kind === 'entry' && known.entry.status === 'frozen-legacy') {
+    const twin = known.entry.liveTwin;
+    return [
+      2,
+      `old table of an earlier CLEO${twin ? `, now ${twin}` : ''}; whether its rows are there was not checked`,
+    ];
+  }
+  if (known.kind === 'entry' && known.class === 'portable-secret')
+    return [2, "secrets without a key to match them by; this computer's own were kept"];
+  return [3, 'state of one computer, which does not sync'];
+}
+
+/** The snapshot's tables a restore did not take over, each with its reason (T16875). */
+function leftOutTables(
+  scope: TableScope,
+  tables: CarriedMachineState['leftOut'],
+): CloudRestoreLeftOut[] {
+  return tables
+    .map((x) => ({ ...x, why: leftOutReason(scope, x.table) }))
+    .sort((a, b) => a.why[0] - b.why[0] || a.table.localeCompare(b.table))
+    .map(({ table, rows, why }) => ({ table, rows, reason: why[1] }));
+}
+
 /** Warnings for what {@link carryMachineState} could not keep. */
 function carryWarnings(kept: CarriedMachineState): CloudWarning[] {
   const out: CloudWarning[] = [];
@@ -5702,6 +5736,7 @@ async function restoreNexusVaultImpl(
       safety = await safetyInventory(safetyBackup, t);
     }
     let tables = 0;
+    let leftOut: CloudRestoreLeftOut[] = [];
     // Every path the snapshot lists in its section; the rest of the inventory is removed.
     const listed = new Set<string>();
     // Paths the pusher's git tracks: placed only into a directory that is not a checkout (T13019).
@@ -5861,18 +5896,19 @@ async function restoreNexusVaultImpl(
           // credentials (T12966, T12967). A store new to this machine is
           // carried against none, so no machine state of the pusher's arrives
           // (T13007).
-          warnings.push(
-            ...carryWarnings(
-              carryMachineState(staged.dbPath, hasLocal ? t.dbPath : null, tableScopeOf(t), {
-                snapshotRoot:
-                  t.scope === 'global' ? null : (manifest.projects[0]?.originalPath ?? null),
-                // A journal checkpoint carries its rows' merge state (T13312).
-                ...(isJournalSnapshot(targetCp)
-                  ? { snapshotCarried: JOURNAL_SNAPSHOT_CARRIED }
-                  : {}),
-              }),
-            ),
+          const kept = carryMachineState(
+            staged.dbPath,
+            hasLocal ? t.dbPath : null,
+            tableScopeOf(t),
+            {
+              snapshotRoot:
+                t.scope === 'global' ? null : (manifest.projects[0]?.originalPath ?? null),
+              // A journal checkpoint carries its rows' merge state (T13312).
+              ...(isJournalSnapshot(targetCp) ? { snapshotCarried: JOURNAL_SNAPSHOT_CARRIED } : {}),
+            },
           );
+          warnings.push(...carryWarnings(kept));
+          if (opts.mode === 'restore') leftOut = leftOutTables(tableScopeOf(t), kept.leftOut);
           // Credential cells the snapshot carries sealed fill what this
           // machine does not hold, under its own key (T13530).
           if (t.scope === 'global') {
@@ -5998,6 +6034,7 @@ async function restoreNexusVaultImpl(
       tables,
       safetyBackup,
       replica,
+      ...(leftOut.length > 0 ? { leftOut } : {}),
       warnings,
     };
   } finally {

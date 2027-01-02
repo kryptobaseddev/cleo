@@ -24,9 +24,17 @@
  * - **Tier 1, backup (the invariant).** Every table in both stores, with every
  *   row, whatever its class (including `local-only`, `derived`, pending and
  *   even unclassified tables), is backed up: encrypted client-side and
- *   versioned per device, so any machine can be restored bit-for-bit. A class
- *   NEVER exempts a table from backup. {@link TABLE_CLASS_POLICY} encodes this
- *   as `backup: true` for every class, and the Gate A test asserts it.
+ *   versioned per device. {@link TABLE_CLASS_POLICY} encodes this as
+ *   `backup: true` for every class, and the Gate A test asserts it. The one
+ *   exception is {@link DEVICE_ONLY_TABLES}: their rows are in no copy that
+ *   leaves the device (T16694).
+ *
+ *   A restore is NOT bit-for-bit. `carryMachineState` takes the portable
+ *   tables from the snapshot; a `local-only` table keeps this computer's rows,
+ *   and is empty on a computer that has none yet. Only the file's own schema
+ *   state, and the merge state a journal checkpoint carries, come along. Every
+ *   table with rows in the snapshot that were not taken over is named in the
+ *   answer of `cleo cloud restore` (`leftOut`, T16875).
  * - **Tier 2, sync/merge across the owner's devices.** Only the portable
  *   classes. `portable-personal` merges across the owner's own devices;
  *   `portable-project` also merges into the project's shared space for
