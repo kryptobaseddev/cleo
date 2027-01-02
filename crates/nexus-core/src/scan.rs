@@ -29,6 +29,13 @@ use crate::{LeftOut, ScanError, languages, sql};
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 512 * 1024;
 /// Time for one file. A normal one takes a few milliseconds.
 pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 1_000;
+/// The parser calls itself once for each level of code that it can read in two
+/// ways, such as `<a>(<a>(`, and a full stack ends the process. No file has more
+/// levels than bytes, so each thread gets this much for each byte of the largest
+/// file. A system only uses memory for the part that was reached.
+const STACK_PER_BYTE: usize = 512;
+/// Stack for everything else.
+const LEAST_STACK: usize = 16 * 1024 * 1024;
 /// A run that is killed loses at most the work of this time.
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -178,8 +185,10 @@ pub struct ScanResult {
 /// when Git does not say what it tracks, [`ScanError::Cancelled`] and
 /// [`ScanError::Deadline`] when the host ends the run.
 pub fn scan(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, ScanError> {
+    let largest = usize::try_from(options.max_source_bytes).unwrap_or(usize::MAX);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads)
+        .stack_size(largest.saturating_mul(STACK_PER_BYTE).max(LEAST_STACK))
         .build()
         .map_err(|error| ScanError::Threads {
             message: error.to_string(),

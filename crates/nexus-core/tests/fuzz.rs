@@ -1,8 +1,9 @@
 //! Hostile and random files for every grammar. The parsers are C: a fault in one
 //! ends the process, so the files are read in a process of their own.
 //!
-//! `FUZZ_FILES` sets the number of files for each language. The seed is fixed, so a
-//! failure can be repeated.
+//! `FUZZ_FILES` sets the number of random files for each language, and
+//! `FUZZ_TIMEOUT_MS` the time for one file. The seed is fixed, so a failure can be
+//! repeated.
 
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
@@ -62,6 +63,8 @@ const LANGUAGES: &[Language] = &[
         path: "a.tsx",
         sample: "const a = <B c={d} {...e}>f{g}<h.i/></B>;\nfunction J() { return <><k l=\"m\"/></>; }\n",
         pairs: &[
+            // One way to read it is a generic arrow function, another one is JSX.
+            ("<a>(", ")</a>"),
             ("<a>", "</a>"),
             ("<a b={", "}/>"),
             ("{", "}"),
@@ -307,6 +310,22 @@ impl Chance {
     }
 }
 
+fn setting(name: &str, usual: u64) -> u64 {
+    std::env::var(name).map_or(usual, |value| value.parse().unwrap())
+}
+
+/// Each pair as deep as a file can hold it, with and without its ends. The stack
+/// of the parser has to last for these.
+fn deepest(language: &Language) -> Vec<Vec<u8>> {
+    let mut files = Vec::new();
+    for (open, close) in language.pairs {
+        files.push(open.repeat(MOST_BYTES / open.len()).into_bytes());
+        let depth = MOST_BYTES / (open.len() + close.len());
+        files.push(format!("{}a{}", open.repeat(depth), close.repeat(depth)).into_bytes());
+    }
+    files
+}
+
 /// Something in itself, closed in full, in part or not at all.
 fn nested(language: &Language, chance: &mut Chance) -> String {
     let count = 1 + chance.below(3);
@@ -430,7 +449,7 @@ fn hostile(language: &Language, chance: &mut Chance) -> Vec<u8> {
 fn fuzz_scan_in_a_process_of_its_own() {
     let root = std::env::var_os("SCAN_ROOT").unwrap();
     let options = ScanOptions {
-        parse_timeout_ms: 300,
+        parse_timeout_ms: setting("FUZZ_TIMEOUT_MS", 300),
         ..ScanOptions::default()
     };
     let result = scan(Path::new(&root), &options).unwrap();
@@ -492,11 +511,12 @@ fn problem_with(path: &str, files: &[Vec<u8>]) -> Option<String> {
 
 #[test]
 fn hostile_files_of_every_grammar_are_survived() {
-    let count = std::env::var("FUZZ_FILES").map_or(80, |count| count.parse().unwrap());
+    let count = setting("FUZZ_FILES", 80);
     let mut found = Vec::new();
     for (number, language) in LANGUAGES.iter().enumerate() {
         let mut chance = Chance(0x1682_8004 + number as u64);
-        let files: Vec<Vec<u8>> = (0..count).map(|_| hostile(language, &mut chance)).collect();
+        let random = (0..count).map(|_| hostile(language, &mut chance));
+        let files: Vec<Vec<u8>> = deepest(language).into_iter().chain(random).collect();
         let start = Instant::now();
         let problem = problem_with(language.path, &files);
         println!(

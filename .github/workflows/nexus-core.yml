@@ -55,7 +55,7 @@ jobs:
   check:
     name: format, clippy, tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: '4'
       CARGO_TERM_COLOR: never
@@ -104,6 +104,13 @@ jobs:
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench measured
           ./target/release/examples/bench measured 1
+      # Only an optimized build gets as deep into a file as a real run does.
+      - name: Read hostile files at full speed
+        if: ${{ !cancelled() }}
+        env:
+          FUZZ_FILES: '2000'
+          FUZZ_TIMEOUT_MS: '5000'
+        run: cargo test --release -p nexus-core --test fuzz --locked -- --nocapture
       - name: Sizes of the grammars
         if: ${{ !cancelled() }}
         run: |
@@ -128,7 +135,9 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
       # The grammars and the kept parsers live as long as the process.
       ASAN_OPTIONS: detect_leaks=0
-      FUZZ_FILES: '2000'
+      FUZZ_FILES: '1000'
+      # This build is slow, so each file gets more time to reach its depth.
+      FUZZ_TIMEOUT_MS: '3000'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
