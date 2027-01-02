@@ -1,0 +1,219 @@
+//! Ignore files as Git reads them.
+//!
+//! The matcher of the `ignore` crate does the work, but its patterns know more
+//! signs than Git's (`{a,b}`) and fewer classes (`[[:alpha:]]`). So each line is
+//! written again in a form that means to the matcher what it means to Git.
+
+use std::fs;
+use std::path::Path;
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+/// Reads an ignore file. One that cannot be read has no rules.
+pub(crate) fn read(folder: &Path, file: &Path, ignore_case: bool) -> Gitignore {
+    let mut builder = GitignoreBuilder::new(folder);
+    let _ = builder.case_insensitive(ignore_case);
+    let bytes = fs::read(file).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    for line in text.trim_start_matches('\u{FEFF}').lines() {
+        if let Some(line) = translate(line) {
+            let _ = builder.add_line(Some(file.to_path_buf()), &line);
+        }
+    }
+    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// Writes a line for the matcher. `None` when Git matches nothing with it.
+fn translate(line: &str) -> Option<String> {
+    let mut trimmed = line.trim_end_matches(' ');
+    // `name\ ` ends with a space that counts.
+    if trimmed.len() < line.len() && ends_with_escape(trimmed) {
+        trimmed = line.get(..=trimmed.len())?;
+    } else if ends_with_escape(trimmed) {
+        // A backslash in front of nothing fits nothing.
+        return None;
+    }
+    let pattern = trimmed.strip_prefix('!').unwrap_or(trimmed);
+    if trimmed.starts_with('#') || pattern.trim_matches('/').is_empty() {
+        return None;
+    }
+    let mut written = String::with_capacity(trimmed.len() + 8);
+    let mut rest = trimmed.chars();
+    while let Some(one) = rest.next() {
+        match one {
+            '\\' => {
+                written.push(one);
+                written.extend(rest.next());
+            }
+            '{' | '}' => {
+                written.push('\\');
+                written.push(one);
+            }
+            '[' => {
+                let (class, behind) = class(rest.as_str())?;
+                written.push_str(&class);
+                rest = behind.chars();
+            }
+            other => written.push(other),
+        }
+    }
+    Some(written)
+}
+
+/// Says whether a text ends with a backslash that stands for itself.
+fn ends_with_escape(text: &str) -> bool {
+    let count = text.bytes().rev().take_while(|byte| *byte == b'\\').count();
+    count % 2 == 1
+}
+
+/// Reads a class behind its `[`. Gives it in the form of the matcher, and the
+/// text behind it. `None` when it never ends or holds an unknown name.
+fn class(text: &str) -> Option<(String, &str)> {
+    let mut rest = text;
+    let is_negated = rest.starts_with(['!', '^']);
+    if is_negated {
+        rest = &rest[1..];
+    }
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut is_first = true;
+    loop {
+        if let Some(behind) = rest.strip_prefix("[:") {
+            let (name, behind) = behind.split_once(":]")?;
+            ranges.extend(named(name)?);
+            rest = behind;
+        } else if rest.starts_with(']') && !is_first {
+            return Some((written_class(is_negated, ranges), &rest[1..]));
+        } else {
+            let (from, behind) = class_sign(rest)?;
+            rest = behind;
+            let end = rest
+                .strip_prefix('-')
+                .filter(|behind| !behind.starts_with(']'));
+            let mut to = from;
+            if let Some(behind) = end {
+                (to, rest) = class_sign(behind)?;
+            }
+            // A range that runs backwards holds nothing.
+            ranges.extend((from <= to).then_some((from, to)));
+        }
+        is_first = false;
+    }
+}
+
+/// One sign of a class. A backslash takes the next sign as it is.
+fn class_sign(text: &str) -> Option<(char, &str)> {
+    let mut signs = text.chars();
+    let first = signs.next()?;
+    let sign = if first == '\\' { signs.next()? } else { first };
+    Some((sign, signs.as_str()))
+}
+
+fn named(name: &str) -> Option<Vec<(char, char)>> {
+    let ranges: &[(char, char)] = match name {
+        "alpha" => &[('a', 'z'), ('A', 'Z')],
+        "digit" => &[('0', '9')],
+        "alnum" => &[('a', 'z'), ('A', 'Z'), ('0', '9')],
+        "upper" => &[('A', 'Z')],
+        "lower" => &[('a', 'z')],
+        "xdigit" => &[('0', '9'), ('a', 'f'), ('A', 'F')],
+        "space" => &[(' ', ' '), ('\t', '\r')],
+        "blank" => &[(' ', ' '), ('\t', '\t')],
+        "cntrl" => &[('\0', '\x1F'), ('\x7F', '\x7F')],
+        // A slash would change what the whole pattern means, and fits nothing.
+        "punct" => &[(':', '@'), ('!', '.'), ('[', '`'), ('{', '~')],
+        "graph" => &[('!', '~')],
+        "print" => &[(' ', '~')],
+        _ => return None,
+    };
+    Some(ranges.to_vec())
+}
+
+/// Writes a class so that no sign in it has a second meaning: `]` stands first,
+/// `-` last, and `!` and `^` never first.
+fn written_class(is_negated: bool, mut ranges: Vec<(char, char)>) -> String {
+    let is_dash = |range: &(char, char)| *range == ('-', '-');
+    let has_dash = ranges.iter().any(is_dash);
+    ranges.retain(|range| !is_dash(range));
+    ranges.sort_by_key(|(from, _)| match from {
+        ']' => 0,
+        '!' | '^' => 2,
+        _ => 1,
+    });
+    let mut written = String::from(if is_negated { "[!" } else { "[" });
+    let starts_badly = ranges
+        .first()
+        .is_some_and(|(from, _)| matches!(from, '!' | '^'));
+    if starts_badly && !is_negated {
+        // Another sign has to stand in front. No file name holds this one.
+        written.push('\x7F');
+    }
+    for (from, to) in ranges {
+        written.push(from);
+        if from != to {
+            written.push('-');
+            written.push(to);
+        }
+    }
+    if has_dash {
+        written.push('-');
+    }
+    written.push(']');
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_mean_what_they_mean_to_git() {
+        for (line, expected) in [
+            ("*.ts", Some("*.ts")),
+            ("*.{ts,js}", Some("*.\\{ts,js\\}")),
+            ("[[:alpha:]_].ts", Some("[a-zA-Z_].ts")),
+            ("[^x]", Some("[!x]")),
+            ("[]-]", Some("[]-]")),
+            ("[a\\]b]", Some("[]ab]")),
+            ("[x^]", Some("[x^]")),
+            ("[[:nothing:]]", None),
+            ("[ab", None),
+            ("a\\ ", Some("a\\ ")),
+            ("a  ", Some("a")),
+            ("a\\", None),
+            ("# note", None),
+            ("\\#a", Some("\\#a")),
+            ("!", None),
+            ("!/", None),
+            ("/", None),
+            ("", None),
+        ] {
+            assert_eq!(translate(line).as_deref(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn classes_fit_the_signs_git_fits() {
+        let fits = |pattern: &str, name: &str| {
+            let mut builder = GitignoreBuilder::new("/r");
+            let line = translate(pattern).unwrap_or_default();
+            assert!(builder.add_line(None, &line).is_ok(), "{line}");
+            let rules = builder.build().unwrap_or_else(|_| Gitignore::empty());
+            rules.matched(Path::new("/r").join(name), false).is_ignore()
+        };
+        for (pattern, yes, no) in [
+            ("[[:punct:]]", "!", "a"),
+            ("[[:punct:]]", "~", "1"),
+            ("[!]a]", "b", "]"),
+            ("[^]", "^", "a"),
+            ("[a-c-]", "-", "d"),
+            ("[[:digit:][:upper:]]", "7", "q"),
+            ("{a,b}", "{a,b}", "a"),
+        ] {
+            // `[^]` never ends, so it fits nothing.
+            if translate(pattern).is_some() {
+                assert!(fits(pattern, yes), "{pattern} {yes}");
+                assert!(!fits(pattern, no), "{pattern} {no}");
+            }
+        }
+    }
+}

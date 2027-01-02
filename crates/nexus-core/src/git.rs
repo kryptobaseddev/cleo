@@ -72,35 +72,61 @@ pub(crate) fn is_repository(folder: &Path) -> bool {
     git.is_file() || git.join("HEAD").exists()
 }
 
-/// Lists what Git tracks below `root`. `None` when Git is not installed.
-pub(crate) fn tracked(root: &Path, limit: Duration) -> Result<Option<Tracked>, ScanError> {
-    let list = run(root, &["ls-files", "-z", "--cached"], limit)?;
+/// How a call of Git is run.
+#[derive(Clone, Copy)]
+pub(crate) struct Call<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) limit: Duration,
+    /// The host has ended the run.
+    pub(crate) is_over: &'a (dyn Fn() -> bool + Sync),
+}
+
+/// Lists what Git tracks below the root. `None` when Git is not installed.
+pub(crate) fn tracked(call: Call<'_>) -> Result<Option<Tracked>, ScanError> {
+    let list = run(call, &["ls-files", "-z", "--cached"])?;
     Ok(list.map(|list| Tracked::from_list(&list)))
 }
 
-/// File with the ignore rules of the user, wherever the settings name it. This
-/// is one question to Git. Without Git it is the place Git would take itself.
-pub(crate) fn global_excludes(root: &Path, limit: Duration) -> Result<Option<PathBuf>, ScanError> {
-    let args = [
-        "config",
-        "--path",
-        "--default",
-        "",
-        "--get",
-        "core.excludesFile",
-    ];
-    let text = run(root, &args, limit)?.unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let text = text.trim();
-    if !text.is_empty() {
-        return Ok(Some(root.join(text)));
+/// Settings of Git that decide what is ignored.
+#[derive(Default)]
+pub(crate) struct Settings {
+    /// File with the ignore rules of the user.
+    pub(crate) excludes: Option<PathBuf>,
+    /// Rules do not tell capital and small letters apart.
+    pub(crate) ignore_case: bool,
+}
+
+/// Asks Git for its settings, in one call. Without Git they are what Git takes
+/// when nothing is set.
+pub(crate) fn settings(call: Call<'_>) -> Result<Settings, ScanError> {
+    let names = "^core\\.(excludesfile|ignorecase)$";
+    let args = ["config", "--path", "--null", "--get-regexp", names];
+    let text = run(call, &args)?.unwrap_or_default();
+    let mut excludes = None;
+    let mut ignore_case = false;
+    // The last value of a name counts.
+    for entry in String::from_utf8_lossy(&text).split('\0') {
+        let (name, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        match name {
+            "core.excludesfile" => excludes = Some(call.root.join(value)),
+            "core.ignorecase" => {
+                let value = value.to_ascii_lowercase();
+                ignore_case = matches!(value.as_str(), "true" | "yes" | "on" | "1");
+            }
+            _ => {}
+        }
     }
-    // Git's own default when nothing is set.
-    let home = std::env::home_dir().map(|home| home.join(".config"));
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or(home);
-    Ok(base.map(|base| base.join("git").join("ignore")))
+    let excludes = excludes.or_else(|| {
+        let home = std::env::home_dir().map(|home| home.join(".config"));
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or(home);
+        base.map(|base| base.join("git").join("ignore"))
+    });
+    Ok(Settings {
+        excludes,
+        ignore_case,
+    })
 }
 
 /// How one call ended.
@@ -112,10 +138,11 @@ enum Answer {
 
 /// Asks Git, and once more with more time when it was late. `None` when Git is
 /// not installed.
-fn run(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>>, ScanError> {
+fn run(call: Call<'_>, args: &[&str]) -> Result<Option<Vec<u8>>, ScanError> {
+    let limit = call.limit;
     let retry = limit.saturating_mul(RETRY_FACTOR);
     for limit in [limit, retry] {
-        match attempt(root, args, limit)? {
+        match attempt(Call { limit, ..call }, args)? {
             Answer::Text(output) => return Ok(Some(output)),
             Answer::NoGit => return Ok(None),
             Answer::Late => {}
@@ -133,12 +160,15 @@ fn run(root: &Path, args: &[&str], limit: Duration) -> Result<Option<Vec<u8>>, S
 }
 
 /// Runs Git once.
-fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Answer, ScanError> {
+fn attempt(call: Call<'_>, args: &[&str]) -> Result<Answer, ScanError> {
     let failed = |what: String| ScanError::Git {
         message: format!("`git {}` failed: {what}", args.join(" ")),
     };
     let mut command = Command::new("git");
-    command.arg("-C").arg(root).args(args);
+    // A monitor that a repository names is a program of its own. Nothing here
+    // needs it, and a scan must not run it.
+    command.arg("-C").arg(call.root);
+    command.args(["-c", "core.fsmonitor=false"]).args(args);
     // A hook sets these for its own repository; here another one is asked.
     for name in [
         "GIT_DIR",
@@ -177,11 +207,14 @@ fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Answer, ScanEr
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() >= limit => {
+            Ok(None) if start.elapsed() >= call.limit || (call.is_over)() => {
                 // The readers end with the pipes; a child of Git may hold
                 // them, so nobody waits for them here.
                 let _ = child.kill();
                 let _ = child.wait();
+                if (call.is_over)() {
+                    return Err(ScanError::Cancelled);
+                }
                 return Ok(Answer::Late);
             }
             Ok(None) => {
@@ -193,6 +226,10 @@ fn attempt(root: &Path, args: &[&str], limit: Duration) -> Result<Answer, ScanEr
     };
     if !status.success() {
         let text = errors.join().unwrap_or_default();
+        // `git config` ends with 1 when the setting is not there.
+        if status.code() == Some(1) && text.is_empty() {
+            return Ok(Answer::Text(Vec::new()));
+        }
         return Err(failed(String::from_utf8_lossy(&text).trim().to_owned()));
     }
     match output.join() {

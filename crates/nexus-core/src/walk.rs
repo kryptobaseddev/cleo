@@ -1,17 +1,20 @@
 //! Finds the files that belong to a project, and says what it left out.
 
+use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use ignore::Match;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::gitignore::Gitignore;
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 use crate::evidence::FileStatus;
 use crate::git::{self, Tracked};
-use crate::{LeftOut, ScanError};
+use crate::{LeftOut, ScanError, rules};
 
 /// Folders that hold output or copies of other projects by custom. One that
 /// Git tracks is source all the same.
@@ -68,6 +71,8 @@ struct Repository {
     without_git: bool,
     /// `.git/info/exclude`, then the global file.
     general: Vec<Gitignore>,
+    /// Rules do not tell capital and small letters apart.
+    ignore_case: bool,
 }
 
 struct Folder {
@@ -85,6 +90,8 @@ struct Folder {
 #[derive(Default)]
 struct Listing {
     files: Vec<Found>,
+    /// Symbolic links that no rule leaves out: path, and where it stands.
+    links: Vec<(String, PathBuf)>,
     left_out: Vec<LeftOut>,
     folders: Vec<Folder>,
 }
@@ -95,6 +102,7 @@ impl Listing {
             path,
             status,
             reason: reason.into(),
+            target: None,
         });
     }
 }
@@ -107,8 +115,15 @@ pub(crate) fn walk(
     let unusable = |error| ScanError::Root {
         message: format!("{} cannot be read as a folder: {error}", root.display()),
     };
-    // The folders above are asked for a repository, so they need their names.
-    let absolute = std::path::absolute(root).map_err(unusable)?;
+    // The folders above are asked for a repository, so they need their names,
+    // and a root that is a link stands where its target does. Git does not take
+    // the form that Windows gives to a real path.
+    let absolute = if cfg!(windows) {
+        std::path::absolute(root)
+    } else {
+        fs::canonicalize(root)
+    };
+    let absolute = absolute.map_err(unusable)?;
     fs::read_dir(&absolute).map_err(unusable)?;
     let root = absolute.as_path();
     let mut all = Listing {
@@ -116,8 +131,11 @@ pub(crate) fn walk(
         ..Listing::default()
     };
     let mut reached: Vec<String> = Vec::new();
+    let mut read_folders: FxHashSet<String> = FxHashSet::default();
     while !all.folders.is_empty() {
         let folders = std::mem::take(&mut all.folders);
+        let read = folders.iter().filter(|folder| !folder.only_included);
+        read_folders.extend(read.map(|folder| folder.path.clone()));
         reached.extend(
             folders
                 .iter()
@@ -136,6 +154,7 @@ pub(crate) fn walk(
             .collect::<Result<_, _>>()?;
         for listing in listings {
             all.files.extend(listing.files);
+            all.links.extend(listing.links);
             all.left_out.extend(listing.left_out);
             all.folders.extend(listing.folders);
         }
@@ -148,13 +167,56 @@ pub(crate) fn walk(
     }
     all.files
         .sort_unstable_by(|one, other| one.path.cmp(&other.path));
+    for (path, link) in std::mem::take(&mut all.links) {
+        let entry = follow(root, path, &link, &all.files, &read_folders);
+        all.left_out.push(entry);
+    }
     all.left_out.sort_by(|one, other| one.path.cmp(&other.path));
     Ok((all.files, all.left_out))
+}
+
+/// Says where a link leads. Nothing is read through it: what belongs to the
+/// project is read where it stands, once, and the entry names that place.
+fn follow(
+    root: &Path,
+    path: String,
+    link: &Path,
+    files: &[Found],
+    folders: &FxHashSet<String>,
+) -> LeftOut {
+    let entry = |reason: String, target: Option<String>| LeftOut {
+        path: path.clone(),
+        status: FileStatus::Excluded,
+        reason,
+        target,
+    };
+    let real = match fs::canonicalize(link) {
+        Ok(real) => real,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return entry("Dangling symbolic link".to_owned(), None);
+        }
+        Err(error) => return entry(format!("The link cannot be followed: {error}"), None),
+    };
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(inside) = real.strip_prefix(&real_root) else {
+        return entry("Link to a place outside of the root".to_owned(), None);
+    };
+    let steps: Option<Vec<&str>> = inside.iter().map(|step| step.to_str()).collect();
+    let target = steps.unwrap_or_default().join("/");
+    let is_read = files
+        .binary_search_by(|file| file.path.as_str().cmp(&target))
+        .is_ok();
+    if is_read || folders.contains(&target) {
+        let reason = format!("Link to `{target}`, which is read where it stands");
+        return entry(reason, Some(target));
+    }
+    entry("Link to a path that is left out".to_owned(), None)
 }
 
 /// The root with the rules of the repository around it.
 fn top_folder(root: &Path, options: &WalkOptions<'_>) -> Result<Folder, ScanError> {
     let top = root.ancestors().find(|folder| git::is_repository(folder));
+    let repository = open_repository(root, top, String::new(), options)?;
     let mut rules = None;
     if let Some(top) = top {
         let mut between: Vec<&Path> = root
@@ -164,13 +226,13 @@ fn top_folder(root: &Path, options: &WalkOptions<'_>) -> Result<Folder, ScanErro
             .collect();
         between.reverse();
         for folder in between {
-            rules = with_rules(rules, folder, ".gitignore");
+            rules = with_rules(rules, folder, ".gitignore", repository.ignore_case);
         }
     }
     Ok(Folder {
         path: String::new(),
         absolute: root.to_path_buf(),
-        repository: Arc::new(open_repository(root, top, String::new(), options)?),
+        repository: Arc::new(repository),
         git: rules,
         cleo: None,
         only_tracked: false,
@@ -190,27 +252,31 @@ fn open_repository(
             tracked: Tracked::default(),
             without_git: false,
             general: Vec::new(),
+            ignore_case: false,
         });
     };
-    let tracked = git::tracked(
-        folder,
-        git::time_limit(options.git_timeout, options.known_files),
-    )?;
+    let call = |paths| git::Call {
+        root: folder,
+        limit: git::time_limit(options.git_timeout, paths),
+        is_over: options.is_over,
+    };
+    let tracked = git::tracked(call(options.known_files))?;
     let without_git = tracked.is_none();
-    let limit = git::time_limit(options.git_timeout, Some(0));
-    let global = git::global_excludes(folder, limit)?;
+    let settings = git::settings(call(Some(0)))?;
+    let ignore_case = settings.ignore_case;
     let own = common_folder(top).join("info").join("exclude");
-    let general = [Some(own), global]
+    let general = [Some(own), settings.excludes]
         .into_iter()
         .flatten()
         .filter(|file| file.is_file())
-        .map(|file| read_rules(top, &file))
+        .map(|file| rules::read(top, &file, ignore_case))
         .collect();
     Ok(Repository {
         prefix,
         tracked: tracked.unwrap_or_default(),
         without_git,
         general,
+        ignore_case,
     })
 }
 
@@ -227,19 +293,18 @@ fn common_folder(top: &Path) -> PathBuf {
     fs::read_to_string(own.join("commondir")).map_or(own.clone(), |path| own.join(path.trim()))
 }
 
-/// Reads an ignore file. Patterns that Git would not understand are skipped.
-fn read_rules(folder: &Path, file: &Path) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(folder);
-    let _ = builder.add(file);
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
-}
-
-fn with_rules(above: Option<Arc<Layer>>, folder: &Path, name: &str) -> Option<Arc<Layer>> {
+fn with_rules(
+    above: Option<Arc<Layer>>,
+    folder: &Path,
+    name: &str,
+    ignore_case: bool,
+) -> Option<Arc<Layer>> {
     let file = folder.join(name);
-    if !file.is_file() {
+    // Git does not read an ignore file through a link.
+    if !fs::symlink_metadata(&file).is_ok_and(|data| data.is_file()) {
         return above;
     }
-    let rules = read_rules(folder, &file);
+    let rules = rules::read(folder, &file, ignore_case);
     Some(Arc::new(Layer { above, rules }))
 }
 
@@ -317,12 +382,23 @@ fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError
             return Ok(listing);
         }
     };
+    let ignore_case = folder.repository.ignore_case;
     let here = Folder {
         path: folder.path.clone(),
         absolute: folder.absolute.clone(),
         repository: Arc::clone(&folder.repository),
-        git: with_rules(folder.git.clone(), &folder.absolute, ".gitignore"),
-        cleo: with_rules(folder.cleo.clone(), &folder.absolute, ".cleoignore"),
+        git: with_rules(
+            folder.git.clone(),
+            &folder.absolute,
+            ".gitignore",
+            ignore_case,
+        ),
+        cleo: with_rules(
+            folder.cleo.clone(),
+            &folder.absolute,
+            ".cleoignore",
+            ignore_case,
+        ),
         ..*folder
     };
     for entry in entries {
@@ -344,7 +420,7 @@ fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError
         };
         let Some(name) = name.to_str() else {
             let reason = "The name is not valid Unicode";
-            listing.leave_out(path(&name.to_string_lossy()), FileStatus::Failed, reason);
+            listing.leave_out(path(&escaped(&name)), FileStatus::Failed, reason);
             continue;
         };
         let path = path(name);
@@ -367,6 +443,18 @@ fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError
         }
     }
     Ok(listing)
+}
+
+/// Writes a name that is not Unicode so that no two names look the same.
+fn escaped(name: &OsStr) -> String {
+    let mut text = String::new();
+    for part in name.as_encoded_bytes().utf8_chunks() {
+        text.push_str(part.valid());
+        for byte in part.invalid() {
+            text.push_str(&format!("\\x{byte:02X}"));
+        }
+    }
+    text
 }
 
 fn list_folder(
@@ -461,20 +549,19 @@ fn list_file(
     if let Some(reason) = reason {
         return listing.leave_out(path, FileStatus::Excluded, reason);
     }
+    if is_link {
+        // Where it leads is asked when all files are known.
+        listing.links.push((path, absolute));
+        return;
+    }
     let data = match fs::metadata(&absolute) {
         Ok(data) => data,
-        Err(_) if is_link => {
-            return listing.leave_out(path, FileStatus::Excluded, "Dangling symbolic link");
-        }
         Err(error) => {
             let reason = format!("The file cannot be read: {error}");
             return listing.leave_out(path, FileStatus::Failed, reason);
         }
     };
-    if data.is_dir() {
-        let reason = "Symbolic link to a folder is not followed";
-        return listing.leave_out(path, FileStatus::Excluded, reason);
-    }
+
     if !data.is_file() {
         // Reading a pipe or device could wait for ever.
         return listing.leave_out(path, FileStatus::Excluded, "Not a regular file");
