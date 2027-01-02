@@ -42,6 +42,15 @@ jobs:
           chmod +x "$RUNNER_TEMP/tree-sitter"
       - name: Run the examples and compare the parsers
         run: crates/nexus-core/grammars/generate.sh "$RUNNER_TEMP/tree-sitter" --check
+      # A changed grammar needs new parsers. They can be taken from here.
+      - name: Make the parsers
+        if: ${{ failure() }}
+        run: crates/nexus-core/grammars/generate.sh "$RUNNER_TEMP/tree-sitter"
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: parsers
+          path: crates/nexus-core/grammars/typescript/*/src/parser.c
 
   check:
     name: format, clippy, tests
@@ -60,9 +69,21 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-on-failure: true
+      - name: Licence notices
+        run: node crates/nexus-core/notices.mjs --check
+      - name: Make the licence notices
+        if: ${{ failure() }}
+        run: node crates/nexus-core/notices.mjs || true
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: notices
+          path: crates/nexus-core/THIRD-PARTY-NOTICES.txt
       - name: Format
+        if: ${{ !cancelled() }}
         run: cargo fmt -p nexus-core -p nexus-grammar-typescript --check
       - name: Clippy
+        if: ${{ !cancelled() }}
         run: cargo clippy -p nexus-core -p nexus-grammar-typescript --all-targets --locked -- -D warnings
       - name: Tests
         if: ${{ !cancelled() }}
@@ -80,6 +101,22 @@ jobs:
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench measured
           ./target/release/examples/bench measured 1
+      # Temporary: the version before, on the same machine.
+      - uses: actions/checkout@v4
+        if: ${{ !cancelled() }}
+        with:
+          ref: 5a63de3a9c6a01832dc2702e8cd9faf5072d796b
+          path: before
+      - name: Measure the version before
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          cp crates/nexus-core/examples/bench.rs before/crates/nexus-core/examples/bench.rs
+          cd before
+          CARGO_TARGET_DIR=../target-before cargo build --release -p nexus-core --example bench --locked
+          cd ..
+          ./target-before/release/examples/bench measured
+          ./target-before/release/examples/bench measured 1
       - name: Sizes of the grammars
         if: ${{ !cancelled() }}
         run: |
@@ -92,7 +129,7 @@ jobs:
           stat -c '%n %s' bench-stripped
           gzip -9 -c bench-stripped | wc -c
 
-  # Only on the reading branch: the systems that were not run so far.
+  # Paths, links, line ends and capital letters differ there.
   other-systems:
     name: tests on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

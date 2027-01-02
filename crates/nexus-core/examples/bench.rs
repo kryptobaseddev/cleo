@@ -6,11 +6,14 @@
 //! system has not in memory yet, so speeds are taken from the fastest. Two more
 //! scans use the cache and show what a run costs when nothing changed.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
 use nexus_core::{Cache, FileStatus, ScanOptions, ScanResult, scan};
+
+type Counts = BTreeMap<String, usize>;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments = std::env::args().skip(1);
@@ -62,11 +65,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|file| format!("{}: {}", file.path, file.reason.as_deref().unwrap_or("")))
         .collect();
     let cores = std::thread::available_parallelism()?.get();
+    let (references, symbols) = by_kind(&first)?;
     let report = serde_json::json!({
         "files": first.summary.files,
         "bytes": first.summary.bytes,
         "symbols": first.summary.symbols,
         "references": first.summary.references,
+                "referencesByKind": references,
+        "symbolsByKind": symbols,
         "leftOut": first.left_out.len(),
         "analyzed": count(FileStatus::Analyzed),
         "unsupported": count(FileStatus::Unsupported),
@@ -95,6 +101,33 @@ fn timed(root: &Path, options: &ScanOptions<'_>) -> Result<(ScanResult, f64), Bo
     let start = Instant::now();
     let result = scan(root, options)?;
     Ok((result, start.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Counts references and symbols by kind. It goes through JSON, so that the same
+/// program can count what another version of the crate found.
+fn by_kind(result: &ScanResult) -> Result<(Counts, Counts), Box<dyn Error>> {
+    let (mut references, mut symbols) = (Counts::new(), Counts::new());
+    for facts in result.files.iter().filter_map(|file| file.facts.as_ref()) {
+        let facts = serde_json::to_value(facts)?;
+        for name in ["imports", "heritage", "calls", "accesses", "typeUses"] {
+            let list = facts[name].as_array();
+            *references.entry(name.to_owned()).or_default() += list.map_or(0, Vec::len);
+        }
+        let list = facts["sql"]["references"].as_array();
+        *references.entry("sql".to_owned()).or_default() += list.map_or(0, Vec::len);
+        for (name, counts) in [("symbols", &mut symbols), ("typeUses", &mut references)] {
+            for one in facts[name].as_array().into_iter().flatten() {
+                let kind = one["kind"].as_str().unwrap_or("?");
+                let kind = if name == "symbols" {
+                    kind.to_owned()
+                } else {
+                    format!("type {kind}")
+                };
+                *counts.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    Ok((references, symbols))
 }
 
 /// Highest memory of this process so far. Only Linux says it without a library.
