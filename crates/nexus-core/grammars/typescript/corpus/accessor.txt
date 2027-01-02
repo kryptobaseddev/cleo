@@ -1,0 +1,31 @@
+==================
+accessor that is static
+==================
+
+class A { static accessor b = 1; }
+
+---
+
+(program
+  (class_declaration
+    (type_identifier)
+    (class_body
+      (public_field_definition
+        (property_identifier)
+        (number)))))
+
+==================
+accessor of its own
+==================
+
+class A { accessor b = 1; }
+
+---
+
+(program
+  (class_declaration
+    (type_identifier)
+    (class_body
+      (public_field_definition
+        (property_identifier)
+        (number)))))

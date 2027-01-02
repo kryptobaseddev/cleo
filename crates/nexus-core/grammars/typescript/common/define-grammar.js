@@ -140,10 +140,14 @@ module.exports = function defineGrammar(dialect) {
           seq($.accessibility_modifier, optional('declare')),
         )),
         choice(
-          seq(optional('static'), optional($.override_modifier), optional('readonly')),
+          seq(
+            optional('static'),
+            optional($.override_modifier),
+            optional('readonly'),
+            optional('accessor'),
+          ),
           seq(optional('abstract'), optional('readonly')),
           seq(optional('readonly'), optional('abstract')),
-          optional('accessor'),
         ),
         field('name', $._property_name),
         optional(choice('?', '!')),
@@ -1072,6 +1076,8 @@ module.exports = function defineGrammar(dialect) {
 
       type_parameter: $ => seq(
         optional('const'),
+        optional('in'),
+        optional('out'),
         field('name', $._type_identifier),
         field('constraint', optional($.constraint)),
         field('value', optional($.default_type)),
