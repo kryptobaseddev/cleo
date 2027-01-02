@@ -184,7 +184,9 @@ fn sure_edges_of_this_repository_stand_in_the_code() {
             || as_local
                 .into_iter()
                 .any(|name| found.contains(facts.name(name)))
-            || found.contains("Self");
+            || found.contains("Self")
+            // `function again() {}` as a value has a name only for itself.
+            || names.iter().any(|name| name.starts_with("<anon#"));
         checked += 1;
         if !is_there {
             // Only the place: some files of this repository are not to be shown.
