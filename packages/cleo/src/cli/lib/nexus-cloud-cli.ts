@@ -181,6 +181,16 @@ export function syncStreamClause(st: CloudStatusSyncStream): string {
       ? `${st.unsentOps.value} unsent, ${st.unsealedOps} of them unsealed`
       : `${st.unsealedOps} unsealed`,
     `last sealed seq ${st.lastSealedSeq ?? 'none'}`,
+    ...(st.fullCopy
+      ? [
+          st.fullCopy.at ? `last full copy ${st.fullCopy.at}` : 'last full copy: none known here',
+          ...(st.fullCopy.failed
+            ? [
+                `last automatic copy FAILED at ${st.fullCopy.failed.at}: ${terminalSafe(st.fullCopy.failed.message)}`,
+              ]
+            : []),
+        ]
+      : []),
     ...(st.genesisCut === null
       ? []
       : [`cut at ${st.genesisCut}${st.genesisPending ? ' (checkpoint not yet stored)' : ''}`]),

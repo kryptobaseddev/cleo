@@ -6288,7 +6288,14 @@ export function pushNexusVault(
     allowUnreleased?: boolean;
   } = {},
 ): Promise<CloudPushResult> {
-  return mapped(() => pushNexusVaultImpl(opts));
+  return mapped(async () => {
+    const result = await pushNexusVaultImpl(opts);
+    const { recordCloudCopy } = await import('./daily-copy.js');
+    const { scope } = result;
+    const root = scope === 'global' ? getCleoHome() : resolveOrCwd(opts.projectRoot);
+    recordCloudCopy({ scope, root }, result);
+    return result;
+  });
 }
 
 /**

@@ -746,7 +746,13 @@ export async function readCloudSyncStatus(
       });
       continue;
     }
-    streams.push(read.value);
+    const { readCopyState } = await import('./daily-copy.js');
+    const root = store.scope === 'global' ? globalHome : (projectRoot ?? '');
+    const { copyAt, lastError } = readCopyState({ scope: store.scope, root }, globalHome);
+    streams.push({
+      ...read.value,
+      fullCopy: { at: copyAt ?? null, failed: lastError ?? null },
+    });
   }
   return streams.length === 0 ? undefined : { streams, partial: true };
 }
@@ -1404,6 +1410,12 @@ export async function getNexusCloudStatus(
       (key) => store.flags[key] && !store.suppressed?.includes(key),
     );
     if (!enabled) continue;
+    const { cloudCopyWarning } = await import('./daily-copy.js');
+    const copy = cloudCopyWarning(store.scope, {
+      ...(store.fullCopy?.at ? { copyAt: store.fullCopy.at } : {}),
+      ...(store.fullCopy?.failed ? { lastError: store.fullCopy.failed } : {}),
+    });
+    if (copy) warnings.push(copy);
     if (store.scope === 'global') active.push('global');
     else if (projectStreamId) active.push(projectStreamId);
   }

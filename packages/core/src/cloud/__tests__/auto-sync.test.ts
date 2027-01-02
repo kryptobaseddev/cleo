@@ -249,6 +249,21 @@ describe('autoCloudSync (T13468)', () => {
     expect(autoSyncWarning(home)).toBeNull();
   });
 
+  it('gives the full copies their turn after a sync that worked, for just those stores (T16874)', async () => {
+    const copy = vi.fn(async () => {
+      throw new Error('a copy never breaks the sync');
+    });
+    const ok = synced();
+    const mixed = { ...ok, streams: ok.streams.map((s) => ({ ...s })) };
+    Object.assign(mixed.streams[1] ?? {}, { status: 'failed', refused: 'E_X: no' });
+    const { opts } = seams({ copy, sync: async () => mixed });
+    expect(await autoCloudSync(project, 'session-end', opts)).toBe('failed');
+    expect(copy.mock.calls).toEqual([[project, ['project']]]);
+    const all = seams({ copy, now: new Date(Date.now() + 3_600_000) });
+    expect(await autoCloudSync(project, 'session-end', all.opts)).toBe('synced');
+    expect(copy).toHaveBeenLastCalledWith(project, ['project', 'global']);
+  });
+
   it('a failed sync is swallowed and becomes one cloud status warning, cleared by a success', async () => {
     const t0 = new Date('2026-10-10T00:00:00Z');
     const failing = seams({

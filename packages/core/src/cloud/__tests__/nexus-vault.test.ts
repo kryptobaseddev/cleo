@@ -2018,6 +2018,12 @@ describe('cloud vault push (lineage, regression rule)', () => {
     expect(first.parentCheckpointId).toBeNull();
     expect(first.deltaSegmentSeq).toBeNull();
     expect(first.forked).toBe(false);
+    // The push leaves its date, for the daily copy and for cloud status (T16874).
+    const copies = await on(a, async () => {
+      const { readCopyState } = await import('../daily-copy.js');
+      return readCopyState({ scope: 'project', root: a.root }, a.home, API);
+    });
+    expect(copies.copyAt).toBe(first.snapshot?.createdAt);
     // The lease is handed back once the push is done (T12971).
     expect(first.lease).toBeNull();
     expect(fake.leases.size).toBe(0);
@@ -2190,6 +2196,17 @@ describe('cloud vault restore and verify across two devices', () => {
     const refused = await failure(on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' }))));
     expect(refused.code).toBe('E_NEXUS_VAULT_LOCAL_CHANGES');
     expect(taskCount(a)).toBe(6);
+
+    // Without a full copy of what is here it stops, and nothing is replaced (T16874).
+    const vault = path.join(a.root, '.cleo', 'backups', 'vault');
+    fs.rmSync(vault, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(vault), { recursive: true });
+    fs.writeFileSync(vault, 'in the way');
+    await expect(
+      on(a, () => restoreNexusVault(vopts(a, { mode: 'pull', force: true }))),
+    ).rejects.toThrow();
+    expect(taskCount(a)).toBe(6);
+    fs.rmSync(vault);
 
     const forced = await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull', force: true })));
     expect(forced.status).toBe('restored');

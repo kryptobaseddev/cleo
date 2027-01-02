@@ -86,10 +86,13 @@ export async function projectSyncHint(root: string, db: DatabaseSync): Promise<P
   const checked = age(idle);
   const synced = checked.at > moved.at ? checked : moved;
   const state = off ? 'Sync disabled' : 'Restore unverified';
+  const { readCopyState } = await import('./daily-copy.js');
+  // The day alone: a growing age would need space the line may not have.
+  const copied = readCopyState({ scope: 'project', root }).copyAt?.slice(0, 10) ?? 'none known';
   return {
-    text: `${state}. Last sync ${synced.text}. Last transfer ${moved.text}. Check cleo cloud status.`,
+    text: `${state}. Last sync ${synced.text}. Last transfer ${moved.text}. Full copy ${copied}. Check cleo cloud status.`,
     ...(synced.at && {
-      key: `${state}:${synced.at}:${moved.at}`,
+      key: `${state}:${synced.at}:${moved.at}:${copied}`,
       ageReserve: synced.reserve + moved.reserve,
     }),
   };
