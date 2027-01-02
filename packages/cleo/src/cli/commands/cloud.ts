@@ -372,17 +372,17 @@ const conflictsSubCommand = defineCommand({
   meta: {
     name: 'conflicts',
     description:
-      "The sync conflicts this store's apply recorded (typed-rule refusals, edits of deleted rows, deletes over newer edits, divergent edits, dangling references, guard refusals, parent deletes with live children, uid collisions, post-apply invariants), oldest first: open ones by default, --all for every one. Each shows the row's human id, the device that wrote the incoming op and its HLC, the holding rule, and per column the incoming and this store's value (secret columns withheld). `resolve <id> --keep mine|theirs|<column>=<side>,...` settles one (theirs is an ordinary write that syncs, refused when a typed rule would refuse it on a receiver); without --keep it only acknowledges. It never replays the voided op. `retry` applies again the inserts a guard refused, from the op kept in this store: a dry run unless --apply, which writes a backup first and closes a conflict only once its row is read back. Local, except the device-name lookup (skip it with --offline); counts follow --stream.",
+      "The sync conflicts this store's apply recorded (typed-rule refusals, edits of deleted rows, deletes over newer edits, divergent edits, dangling references, guard refusals, parent deletes with live children, uid collisions, post-apply invariants), oldest first: open ones by default, --all for every one. Each shows the row's human id, the device that wrote the incoming op and its HLC, the holding rule, and per column the incoming and this store's value (secret columns withheld). `resolve <id> --keep mine|theirs|<column>=<side>,...` settles one (theirs is an ordinary write that syncs, refused when a typed rule would refuse it on a receiver); without --keep it only acknowledges. It never replays the voided op. `restore <id>` brings back an entry one computer deleted while another edited it, with the edit and what was deleted with it, as a new write that syncs. `retry` applies again the inserts a guard refused, from the op kept in this store: a dry run unless --apply, which writes a backup first and closes a conflict only once its row is read back. Local, except the device-name lookup (skip it with --offline); counts follow --stream.",
   },
   args: {
     action: {
       type: 'positional',
-      description: "'list' (default), 'resolve' or 'retry'.",
+      description: "'list' (default), 'resolve', 'restore' or 'retry'.",
       required: false,
     },
     id: {
       type: 'positional',
-      description: 'Conflict id for resolve (from the list).',
+      description: 'Conflict id for resolve or restore (from the list).',
       required: false,
     },
     keep: {

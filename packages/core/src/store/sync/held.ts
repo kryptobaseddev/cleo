@@ -446,6 +446,44 @@ export async function renumberedTask(id: string, cwd?: string): Promise<string |
 }
 
 /**
+ * Whether a store has an open sync conflict, of one table or of any. One plain
+ * read: what shows a conflict is loaded only when there is one (gate 39).
+ *
+ * @param db - The store.
+ * @param table - Only conflicts of this table.
+ * @returns True when one is open.
+ */
+export function hasOpenConflict(db: DatabaseSync, table?: string): boolean {
+  return (
+    hasTable(db, '_sync_conflict') &&
+    db
+      .prepare(
+        'SELECT 1 FROM _sync_conflict WHERE resolved_at IS NULL AND tbl = coalesce(?, tbl) LIMIT 1',
+      )
+      .get(table ?? null) !== undefined
+  );
+}
+
+/**
+ * The open sync conflicts of a task, for `cleo show` and `cleo focus` (T16876).
+ * Never throws: a store that cannot be read has none to show.
+ *
+ * @param id - The task id.
+ * @param cwd - The project directory.
+ * @returns One line per conflict.
+ */
+export async function openTaskConflicts(id: string, cwd?: string): Promise<string[]> {
+  try {
+    const db = getDualScopeNativeDb(await openDualScopeDb('project', cwd));
+    if (!hasOpenConflict(db, 'tasks_tasks')) return [];
+    const { taskConflictLines } = await import('./entry-conflicts.js');
+    return taskConflictLines(db, id);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * `cleo show` of a row a rebase holds (§3.5 Rule 5): not `E_NOT_FOUND`, but
  * `E_SYNC_HELD`, with the held values and the conflict preview. The insert
  * is sent and the stream decides it: applied (its parent came back) or

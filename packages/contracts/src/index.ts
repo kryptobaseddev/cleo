@@ -3654,6 +3654,7 @@ export {
   type CloudConflict,
   type CloudConflictField,
   type CloudConflictResolveResult,
+  type CloudConflictRestoreResult,
   type CloudConflictsResult,
   type CloudConflictsRetryResult,
   type CloudDeviceOverviewResult,

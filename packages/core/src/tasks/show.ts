@@ -30,7 +30,12 @@ import { resolveCleoDir, resolveOrCwd } from '../paths.js';
 import { createAttachmentStore } from '../store/attachment-store.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
-import { findHeldTask, renumberedTask, SyncHeldError } from '../store/sync/held.js';
+import {
+  findHeldTask,
+  openTaskConflicts,
+  renumberedTask,
+  SyncHeldError,
+} from '../store/sync/held.js';
 import { computeTaskView } from './compute-task-view.js';
 import { type LifecycleStageEntry, taskToRecord } from './engine-converters.js';
 
@@ -141,6 +146,15 @@ export async function showTask(
     const held = await findHeldTask(taskId, cwd);
     // @sync-invariant none:local-only a read of this store's own held rebase state; nothing is written
     if (held) throw new SyncHeldError(taskId, held);
+    const [deleted] = await openTaskConflicts(taskId, cwd);
+    if (deleted) {
+      pushWarning({
+        // @sync-invariant none:local-only advisory read-path warning; show writes nothing
+        code: 'W_SYNC_CONFLICT',
+        severity: 'warn',
+        message: `${taskId} was ${deleted}`,
+      });
+    }
     throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${taskId}`, {
       fix: `Use 'cleo find "${taskId}"' to search for similar IDs`,
       alternatives: [
@@ -168,6 +182,15 @@ export async function showTask(
       code: 'W_TASK_HELD',
       severity: 'warn',
       message: `This device also made a task ${taskId}, "${String(held.values.title ?? '')}". Sync holds it until it gets a new number; nothing is lost. Run cleo cloud sync.`,
+    });
+  }
+
+  for (const conflict of await openTaskConflicts(taskId, cwd)) {
+    pushWarning({
+      // @sync-invariant none:local-only advisory read-path warning; show writes nothing
+      code: 'W_SYNC_CONFLICT',
+      severity: 'warn',
+      message: `${taskId} has an open sync conflict. ${conflict}`,
     });
   }
 

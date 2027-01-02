@@ -20,6 +20,7 @@
 
 import type {
   CloudConflictResolveResult,
+  CloudConflictRestoreResult,
   CloudConflictsResult,
   CloudConflictsRetryResult,
   CloudVaultScope,
@@ -28,6 +29,7 @@ import type {
 import { getDualScopeNativeDb, openDualScopeDb } from '../store/dual-scope-db.js';
 import { vacuumIntoBackup } from '../store/sqlite-backup.js';
 import { type ConflictKeep, resolveConflictKeeping } from '../store/sync/apply/resolve-conflict.js';
+import { restoreDeletedEntry } from '../store/sync/apply/restore-deleted.js';
 import { retryRefusedInserts } from '../store/sync/apply/retry-refused.js';
 import {
   conflictCounts,
@@ -172,6 +174,25 @@ export async function resolveNexusCloudConflict(opts: {
   }
   const { written } = resolveConflictKeeping(db, scope, opts.id, opts.keep, nowIso);
   return { scope, id: opts.id, resolved: true, written: [...written], warnings: [] };
+}
+
+/**
+ * Bring back the entry of one open delete conflict, with the edit that did not
+ * know of the delete and what was deleted with the entry (T16877).
+ *
+ * @param opts - Store, scope and the conflict id.
+ * @returns What was written.
+ * @throws {ConflictResolveError} When the conflict names no entry to restore.
+ */
+export async function restoreNexusCloudConflict(opts: {
+  readonly cwd?: string;
+  readonly scope?: CloudVaultScope;
+  readonly id: number;
+}): Promise<CloudConflictRestoreResult> {
+  const scope = opts.scope ?? 'project';
+  const db = await storeOf(scope, opts.cwd);
+  const r = restoreDeletedEntry(db, scope, opts.id, new Date().toISOString());
+  return { scope, ...r, rows: { ...r.rows }, kept: [...r.kept], empty: [...r.empty], warnings: [] };
 }
 
 /**

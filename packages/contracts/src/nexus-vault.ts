@@ -691,6 +691,21 @@ export interface CloudConflictsResult {
   warnings: CloudWarning[];
 }
 
+/** `cleo cloud conflicts restore <id>` (T16877). */
+export interface CloudConflictRestoreResult {
+  scope: CloudVaultScope;
+  id: number;
+  table: string;
+  uid: string;
+  /** Rows written per table: the entry, what was deleted with it, and links set again. */
+  rows: Record<string, number>;
+  /** Columns where the deleted entry had a value newer than the one the edit started from; that one was kept. */
+  kept: string[];
+  /** Columns left empty: secrets, and references to rows that are gone. */
+  empty: string[];
+  warnings: CloudWarning[];
+}
+
 /** `cleo cloud conflicts retry [--apply]` (T15944). */
 export interface CloudConflictsRetryResult {
   scope: CloudVaultScope;
