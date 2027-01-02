@@ -93,9 +93,15 @@
  * @see docs/spec/stdp-wire-up.md §3.2 Two-Window Architecture
  */
 
-import type { DatabaseSync } from 'node:sqlite';
 import { typedAll } from '../store/typed-query.js';
 import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticity-class.js';
+import {
+  type CountedRetrievals,
+  countedRetrievals,
+  PLASTICITY_MARKS,
+  type PlasticityBatches,
+  plasticityBatches,
+} from './plasticity-pass.js';
 
 // ============================================================================
 // STDP defaults (T679, T688)
@@ -404,110 +410,6 @@ interface Spike {
 // Counting each retrieval once (T16864) and the minimum-pair gate (T714)
 // ============================================================================
 
-/** How long one transaction of a plasticity step may hold the store. */
-const PLASTICITY_BATCH_MS = 100;
-
-/**
- * Group the writes of a long loop into short transactions, and ask between them whether to stop
- * (T15928). Each begins with the write lock: one that began with a read could be refused every
- * write next to a busy process (T16864). Inside a transaction of the caller it is a savepoint.
- *
- * @param nativeDb - The project brain handle.
- * @param shouldStop - A reason to stop now, or null.
- * @returns `next` before each item: false to leave the loop. `close` after it, `undo` when an
- *   item failed half way: that takes the open transaction back, what came before it stays.
- */
-function plasticityBatches(
-  nativeDb: DatabaseSync,
-  shouldStop?: () => string | null,
-): { next: () => boolean; close: () => void; undo: () => void } {
-  const nested = nativeDb.isTransaction;
-  const run = (sql: string): void => void nativeDb.prepare(sql).run();
-  let openedAt: number | null = null;
-  const end = (keep: boolean): void => {
-    if (openedAt === null) return;
-    openedAt = null;
-    if (!nativeDb.isTransaction) return; // SQLite took it back itself
-    if (!nested) {
-      run(keep ? 'COMMIT' : 'ROLLBACK');
-      return;
-    }
-    if (!keep) run('ROLLBACK TO plasticity_batch');
-    run('RELEASE plasticity_batch');
-  };
-  return {
-    next: () => {
-      if (openedAt !== null && Date.now() - openedAt < PLASTICITY_BATCH_MS) return true;
-      end(true);
-      if ((shouldStop?.() ?? null) !== null) return false;
-      run(nested ? 'SAVEPOINT plasticity_batch' : 'BEGIN IMMEDIATE');
-      openedAt = Date.now();
-      return true;
-    },
-    close: () => end(true),
-    undo: () => end(false),
-  };
-}
-
-/** Keys of `brain_schema_meta`, a table of this store file alone that is never synced. */
-const COUNTED_KEYS = {
-  stdp: 'plasticity:counted-stdp',
-  hebbian: 'plasticity:counted-hebbian',
-} as const;
-
-/**
- * The id of the last retrieval a plasticity step has counted (T16864). Every later row is new,
- * also one that sync brought with an older date: its id is given here.
- *
- * A store from before the mark takes what the last plasticity event can have seen as counted.
- *
- * @param nativeDb - The project brain handle.
- * @param step - Which step.
- * @returns The id, 0 when nothing is counted yet.
- * @example
- * ```ts
- * const since = countedRetrieval(nativeDb, 'stdp');
- * ```
- */
-export function countedRetrieval(nativeDb: DatabaseSync, step: keyof typeof COUNTED_KEYS): number {
-  const one = (sql: string, ...args: string[]): number =>
-    Number(nativeDb.prepare(sql).get(...args)?.id ?? 0);
-  const newest = one('SELECT MAX(id) AS id FROM brain_retrieval_log');
-  const marked = nativeDb
-    .prepare('SELECT value FROM brain_schema_meta WHERE key = ?')
-    .get(COUNTED_KEYS[step]);
-  // A log that was filled anew can end below the mark.
-  if (marked) return Math.min(Number(marked.value) || 0, newest);
-  return one(
-    `SELECT MAX(id) AS id FROM brain_retrieval_log
-     WHERE created_at <= (SELECT MAX(timestamp) FROM brain_plasticity_events)`,
-  );
-}
-
-/**
- * Set the mark of {@link countedRetrieval}, in the transaction of the changes it stands for.
- *
- * @param nativeDb - The project brain handle.
- * @param step - Which step.
- * @param id - The last retrieval counted.
- * @example
- * ```ts
- * markCounted(nativeDb, 'stdp', row.id);
- * ```
- */
-export function markCounted(
-  nativeDb: DatabaseSync,
-  step: keyof typeof COUNTED_KEYS,
-  id: number,
-): void {
-  nativeDb
-    .prepare(
-      `INSERT INTO brain_schema_meta (key, value) VALUES (?, ?)
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-    )
-    .run(COUNTED_KEYS[step], String(id));
-}
-
 /**
  * T714: Whether Step 9b (STDP plasticity) should run: only with at least
  * `minRetrievalsForPlasticity` retrievals it has not counted yet.
@@ -535,7 +437,7 @@ export async function shouldRunPlasticity(
           `SELECT COUNT(*) AS n FROM brain_retrieval_log
            WHERE id > ? AND (? IS NULL OR session_id = ?)`,
         )
-        .get(countedRetrieval(nativeDb, 'stdp'), sessionId, sessionId)?.n ?? 0,
+        .get(countedRetrievals(nativeDb, 'stdp').id, sessionId, sessionId)?.n ?? 0,
     );
   } catch {
     return true; // A table is missing: the step itself finds out
@@ -686,14 +588,20 @@ async function applyStdpPlasticityImpl(
   const columns = 'id, entry_ids, created_at, retrieval_order, session_id, reward_signal';
   let fresh: RetrievalLogRow[];
   let logRows: RetrievalLogRow[];
+  let batches: PlasticityBatches;
+  let counted: CountedRetrievals;
   try {
-    const counted = countedRetrieval(nativeDb, 'stdp');
+    batches = plasticityBatches(nativeDb, {
+      mark: PLASTICITY_MARKS.stdp,
+      shouldStop: typeof options === 'object' ? options.shouldStop : undefined,
+    });
+    counted = countedRetrievals(nativeDb, 'stdp');
     fresh = typedAll<RetrievalLogRow>(
       nativeDb.prepare(
         `SELECT ${columns} FROM brain_retrieval_log
          WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 2000`,
       ),
-      counted,
+      counted.id,
       sqlTime(now - lookbackDays * 24 * 60 * 60 * 1000),
     );
     if (fresh.length === 0) return result;
@@ -823,10 +731,6 @@ async function applyStdpPlasticityImpl(
     // brain_weight_history not yet created — skip history writes best-effort
   }
 
-  const batches = plasticityBatches(
-    nativeDb,
-    typeof options === 'object' ? options.shouldStop : undefined,
-  );
   /** Apply the rule to one pair; spike `i` came first. */
   const applyPair = (i: number, j: number): void => {
     const spikeA = spikes[i]!;
@@ -1083,22 +987,34 @@ async function applyStdpPlasticityImpl(
     }
   };
 
+  /**
+   * The pairs to count with a retrieval, always in the same order, so a place in them can be
+   * marked. A pair with a row of a higher id waits for that row; inside one row it counts once.
+   */
+  function* pairsOf(rowId: number): Generator<[number, number]> {
+    for (const k of spikesOfRow.get(rowId) ?? []) {
+      const at = spikes[k]!.retrievedAt;
+      for (let i = k - 1; i >= 0 && at - spikes[i]!.retrievedAt <= pairingWindowMs; i--)
+        if (spikes[i]!.rowId <= rowId) yield [i, k];
+      for (let j = k + 1; j < spikes.length && spikes[j]!.retrievedAt - at <= pairingWindowMs; j++)
+        if (spikes[j]!.rowId < rowId) yield [k, j];
+    }
+  }
+
   try {
+    let done = counted.id;
     for (const row of fresh) {
-      if (!batches.next()) break;
-      for (const k of spikesOfRow.get(row.id) ?? []) {
-        const at = spikes[k]!.retrievedAt;
-        // A pair with a row of a higher id waits for that row; inside one row it counts once.
-        for (let i = k - 1; i >= 0 && at - spikes[i]!.retrievedAt <= pairingWindowMs; i--)
-          if (spikes[i]!.rowId <= row.id) applyPair(i, k);
-        for (
-          let j = k + 1;
-          j < spikes.length && spikes[j]!.retrievedAt - at <= pairingWindowMs;
-          j++
-        )
-          if (spikes[j]!.rowId < row.id) applyPair(k, j);
+      const skip = counted.part?.id === row.id ? counted.part.pairs : 0;
+      let place = 0;
+      for (const [i, j] of pairsOf(row.id)) {
+        if (++place <= skip) continue;
+        if (batches.due() && !(await batches.next())) return result;
+        applyPair(i, j);
+        batches.at(`${done}:${row.id}:${place}`);
       }
-      markCounted(nativeDb, 'stdp', row.id);
+      if (batches.due() && !(await batches.next())) return result;
+      done = row.id;
+      batches.at(String(done));
       result.retrievalsCounted++;
     }
     batches.close();
@@ -1657,10 +1573,10 @@ export async function applyHomeostaticDecay(
 
   const nowMs = Date.now();
 
-  const batches = plasticityBatches(nativeDb, options?.shouldStop);
+  const batches = plasticityBatches(nativeDb, { shouldStop: options?.shouldStop });
   try {
     for (const edge of candidates) {
-      if (!batches.next()) break;
+      if (batches.due() && !(await batches.next())) break;
       try {
         const lastReinforced = new Date(edge.last_reinforced_at.replace(' ', 'T') + 'Z').getTime();
 

@@ -965,7 +965,7 @@ export async function runConsolidation(
 
   // Step 6: Graph edge strengthening
   try {
-    const strengthened = await strengthenCoRetrievedEdges(projectRoot);
+    const strengthened = await strengthenCoRetrievedEdges(projectRoot, options.shouldStop);
     result.edgesStrengthened = strengthened;
   } catch (err) {
     console.warn('[consolidation] Step 6 edge strengthening failed:', err);
@@ -1646,7 +1646,10 @@ function parseEntryIds(raw: string): string[] {
     .filter(Boolean);
 }
 
-async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> {
+async function strengthenCoRetrievedEdges(
+  projectRoot: string,
+  shouldStop?: () => string | null,
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1671,90 +1674,84 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
     entry_ids: string;
     query: string;
   }
-
-  const { countedRetrieval, markCounted } = await import('./brain-stdp.js');
-  let logRows: LogRow[] = [];
-  let counted: number;
-  try {
-    counted = countedRetrieval(nativeDb, 'hebbian');
-    logRows = typedAll<LogRow>(
-      nativeDb.prepare(
-        `SELECT id, entry_ids, query FROM brain_retrieval_log
-         WHERE created_at >= ? ORDER BY id DESC LIMIT 1000`,
-      ),
-      age30d,
-    );
-  } catch {
-    return 0;
-  }
-  const newest = logRows[0]?.id ?? 0;
-  if (newest <= counted) return 0;
-
-  // Build co-occurrence tracking: Map<pair, Set<distinct queries>>
-  const coOccurrence = new Map<string, Set<string>>();
-  // T16864: a pair grows once for each pass that brings a new retrieval of it, not for every pass.
-  const seenAnew = new Set<string>();
-  for (const row of logRows) {
+  /** Every pair of a retrieval once, in canonical order. */
+  const pairsOf = (row: LogRow): string[] => {
     // BUG-2 fix: handle both JSON array and comma-separated formats
-    const ids = parseEntryIds(row.entry_ids);
-    if (ids.length < 2) continue;
+    const ids = [...new Set(parseEntryIds(row.entry_ids))].sort();
+    return ids.flatMap((a, i) => ids.slice(i + 1).map((b) => `${a}|${b}`));
+  };
 
-    // Generate all pairs from the returned ID list
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = ids[i]!;
-        const b = ids[j]!;
-        // Normalize pair key to canonical order
-        const key = a < b ? `${a}|${b}` : `${b}|${a}`;
-        const querySet = coOccurrence.get(key) ?? new Set<string>();
-        querySet.add(row.query);
-        coOccurrence.set(key, querySet);
-        if (row.id > counted) seenAnew.add(key);
-      }
-    }
-  }
+  const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
+    './plasticity-pass.js'
+  );
+  // T16864: only retrievals not counted yet make a pair grow, the oldest of them first. What is over
+  // the limit waits for the next pass.
+  const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.hebbian, shouldStop });
+  const fresh = typedAll<LogRow>(
+    nativeDb.prepare(
+      `SELECT id, entry_ids, query FROM brain_retrieval_log
+       WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 1000`,
+    ),
+    countedRetrievals(nativeDb, 'hebbian').id,
+    age30d,
+  );
+  if (fresh.length === 0) return 0;
+
+  // The distinct queries of the last 30 days that brought each of these pairs.
+  const queriesOf = new Map<string, Set<string>>();
+  for (const row of fresh) for (const pair of pairsOf(row)) queriesOf.set(pair, new Set());
+  for (const row of typedAll<LogRow>(
+    nativeDb.prepare(
+      'SELECT id, entry_ids, query FROM brain_retrieval_log WHERE id <= ? AND created_at >= ?',
+    ),
+    fresh[fresh.length - 1]!.id,
+    age30d,
+  ))
+    for (const pair of pairsOf(row)) queriesOf.get(pair)?.add(row.query);
+
+  // Update an existing edge — plasticity_class='hebbian' (T693). A row Step 9c pruned (weight 0,
+  // kept since T13062) is revived as if freshly inserted: weight 0.3 and no reinforcement
+  // timestamp, so the next 9c pass does not decay it from its stale timestamp and prune it again
+  // (one more `prune` history row per run). SET reads the old row.
+  const update = nativeDb.prepare(`
+    UPDATE brain_page_edges
+    SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
+        last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
+        plasticity_class = 'hebbian'
+    WHERE from_id = ? AND to_id = ? AND edge_type = ?
+  `);
+  const insert = nativeDb.prepare(`
+    INSERT OR IGNORE INTO brain_page_edges
+      (from_id, to_id, edge_type, weight, provenance, plasticity_class, created_at)
+    VALUES (?, ?, ?, 0.3, 'consolidation:co-retrieval', 'hebbian', ?)
+  `);
 
   let strengthened = 0;
-  for (const [pair, querySet] of coOccurrence) {
-    if (querySet.size < 3 || !seenAnew.has(pair)) continue;
-    const [fromId, toId] = pair.split('|');
-    if (!fromId || !toId) continue;
-
-    const nodeFrom = `observation:${fromId}`;
-    const nodeTo = `observation:${toId}`;
-
-    try {
-      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693).
-      // A row Step 9c pruned (weight 0, kept since T13062) is revived as if
-      // freshly inserted: weight 0.3 and no reinforcement timestamp, so the
-      // next 9c pass does not decay it from its stale timestamp and prune it
-      // again (one more `prune` history row per run). SET reads the old row.
-      const updateStmt = nativeDb.prepare(`
-        UPDATE brain_page_edges
-        SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
-            last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
-            plasticity_class = 'hebbian'
-        WHERE from_id = ? AND to_id = ? AND edge_type = ?
-      `);
-      const updateResult = updateStmt.run(nodeFrom, nodeTo, EDGE_TYPES.CO_RETRIEVED);
-      const changes = typeof updateResult.changes === 'number' ? updateResult.changes : 0;
-
-      if (changes === 0) {
-        // Edge doesn't exist; insert it with plasticity_class='hebbian' (T693)
-        nativeDb
-          .prepare(`
-            INSERT OR IGNORE INTO brain_page_edges
-              (from_id, to_id, edge_type, weight, provenance, plasticity_class, created_at)
-            VALUES (?, ?, ?, 0.3, 'consolidation:co-retrieval', 'hebbian', ?)
-          `)
-          .run(nodeFrom, nodeTo, EDGE_TYPES.CO_RETRIEVED, now);
+  const grown = new Set<string>();
+  try {
+    for (const row of fresh) {
+      // A retrieval and its mark go into one transaction; it names few entries, so it is short.
+      if (batches.due() && !(await batches.next())) return strengthened;
+      for (const pair of pairsOf(row)) {
+        if (grown.has(pair) || (queriesOf.get(pair)?.size ?? 0) < 3) continue;
+        grown.add(pair); // once in a pass
+        const [fromId, toId] = pair.split('|');
+        if (!fromId || !toId) continue;
+        const edge = [
+          `observation:${fromId}`,
+          `observation:${toId}`,
+          EDGE_TYPES.CO_RETRIEVED,
+        ] as const;
+        if (Number(update.run(...edge).changes) === 0) insert.run(...edge, now);
+        strengthened++;
       }
-      strengthened++;
-    } catch {
-      /* best-effort */
+      batches.at(String(row.id));
     }
+    batches.close();
+  } catch (err) {
+    batches.undo();
+    throw err;
   }
-  markCounted(nativeDb, 'hebbian', newest);
 
   return strengthened;
 }
