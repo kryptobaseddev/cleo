@@ -5680,8 +5680,17 @@ async function restoreNexusVaultImpl(
   // Without a `cleo.db` --force keeps them too (T16899).
   const keepUnsynced = !last && (!hasLocal || !force);
   let editedHere = new Set<string>();
-  // Databases here that the snapshot's never replace (T16899).
-  let keptDatabases = new Set<string>();
+  // Without a `cleo.db`: the databases seen here, and whether the snapshot's may replace each. One
+  // that an older CLEO makes after the look is in neither, and stays (T16899).
+  let seenDatabases: ReadonlyMap<string, boolean> = new Map();
+  const keptLate: string[] = [];
+  const keepDatabase = (rel: string): boolean => {
+    const file = path.join(sectionRootOf(t), rel);
+    if (hasLocal || file === t.dbPath || !fs.existsSync(file)) return false;
+    const replace = seenDatabases.get(rel);
+    if (replace === undefined) keptLate.push(rel);
+    return replace !== true;
+  };
   const work = tempDir('cleo-vault-restore-');
   // T13258: the restore-in-progress marker, held from before the safety backup
   // until the placement is done; every store open refuses meanwhile.
@@ -5739,7 +5748,7 @@ async function restoreNexusVaultImpl(
         // This machine keeps its own link, worktree index, scratch, git-tracked
         // files and never-synced files (T13005, T13019, T13020).
         machineLocalFile: placement,
-        keepDatabase: (rel) => keptDatabases.has(rel),
+        keepDatabase,
         onStaged: async (extractDir, manifest) => {
           // A project restored onto this machine never lands on another project (T12976).
           if (opts.projectId && !force) {
@@ -5803,10 +5812,11 @@ async function restoreNexusVaultImpl(
             ]).filter((rel) => !oldStores.includes(rel));
             // Git's own copy stays, as with files; when git cannot say, every database does.
             const gits = (rel: string) => git.mode === 'unknown' || git.tracked.has(rel);
-            keptDatabases = new Set([
-              ...oldStores,
-              ...(section?.databases ?? []).map((d) => d.relPath).filter((rel) => gits(rel)),
-            ]);
+            seenDatabases = new Map(
+              (section?.databases ?? [])
+                .filter((d) => fs.existsSync(path.join(root, d.relPath)))
+                .map((d) => [d.relPath, !oldStores.includes(d.relPath) && !gits(d.relPath)]),
+            );
             const own = differing.filter((rel) => !gits(rel));
             // No safety backup can be made of them without a `cleo.db`, so --force changes nothing here.
             if (own.length > 0) {
@@ -5898,6 +5908,12 @@ async function restoreNexusVaultImpl(
       // so no open can bind the placed file first (T13262).
       try {
         await place();
+        if (keptLate.length > 0) {
+          warnings.push({
+            code: 'W_NEXUS_VAULT_KEPT_LOCAL',
+            message: `kept the database(s) ${keptLate.join(', ')}, made here during the restore, in place of the snapshot's`,
+          });
+        }
         // The snapshot's install id never becomes this machine's (T13022).
         if (globalConfig !== null && fs.existsSync(globalConfig)) {
           keepGlobalConfigLocalKeys(globalConfig, ownConfigKeys);
