@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** What the curator was shown, and what it answers. */
 const model = vi.hoisted(() => ({
+  setUp: true,
   seen: [] as Array<Array<{ id: string; age_days: number; text: string }>>,
   answer: (_ids: string[]): string | null => null,
 }));
@@ -25,6 +26,11 @@ vi.mock('../../llm/role-executor.js', () => ({
     const content = model.answer(shown.map(({ id }: { id: string }) => id));
     return content === null ? null : { content };
   }),
+}));
+
+vi.mock('../../llm/role-resolver.js', async (original) => ({
+  ...(await original<typeof import('../../llm/role-resolver.js')>()),
+  resolveLLMForRole: async () => (model.setUp ? { credential: {}, sealedCredential: {} } : {}),
 }));
 
 import { runConsolidation } from '../brain-lifecycle.js';
@@ -49,10 +55,12 @@ const where = (condition: string): string[] =>
       .map((row) => String(row.id)),
   );
 const ended = (): string[] => where('invalid_at IS NOT NULL');
+const warned = (): string => vi.mocked(console.warn).mock.calls.flat().join('\n');
 
 describe('the model prune of a dream (T16870)', () => {
   beforeEach(async () => {
     model.seen.length = 0;
+    model.setUp = true;
     model.answer = () => null;
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     tempDir = await mkdtemp(join(tmpdir(), 'cleo-model-prune-'));
@@ -181,18 +189,57 @@ describe('the model prune of a dream (T16870)', () => {
     ['no answer', null],
     ['an answer of the wrong form', '{"preserve":"O-keep"}'],
     ['no JSON', 'keep them all'],
-  ])('with %s it changes nothing and says so; the rule of Step 3 decides', async (_what, answer) => {
+    ['an unknown id', '{"preserve":["O-keep","O-made-up"]}'],
+    ['objects for ids', '{"preserve":[{"id":"O-keep"}]}'],
+  ])('with a model that gives %s no stale memory ends, and the next dream asks again', async (_what, answer) => {
     model.answer = () => answer;
-    const calls = { attempted: 0, answered: 0, allowed: true };
-    expect(await pruneStaleWithModel(tempDir, calls, 50)).toEqual({
-      pruned: 0,
-      preserved: 0,
-      degraded: true,
-    });
+    const first = await runConsolidation(tempDir, null, 'manual', RUN);
     expect(ended()).toEqual([]);
-    const result = await runConsolidation(tempDir, null, 'manual', RUN);
-    expect(result.sleepConsolidation).toMatchObject({ pruned: 0, pruneDegraded: true });
+    expect(first.sleepConsolidation).toMatchObject({
+      pruned: 0,
+      pruneDegraded: true,
+      pruneDecidedBy: 'nobody',
+    });
+    expect(first.failedSteps).toEqual([
+      {
+        step: '3',
+        what: 'model prune',
+        error: 'no usable model answer; no stale memory was ended',
+      },
+    ]);
+    expect(warned()).toContain('no usable model answer, so no stale memory was ended');
+
+    model.answer = keeping('O-keep');
+    const second = await runConsolidation(tempDir, null, 'manual', RUN);
+    expect(second.sleepConsolidation).toMatchObject({ pruned: 3, pruneDecidedBy: 'model' });
+    expect(ended()).toEqual(['O-drop', 'L-drop', 'P-keep']);
+    expect(second.failedSteps).toBeUndefined();
+  });
+
+  it.each([
+    ['no model is set up', { setUp: false, callModels: true }],
+    ['the run may not call one', { setUp: true, callModels: false }],
+  ])('when %s the rule decides, and the run says so', async (_what, { setUp, callModels }) => {
+    model.setUp = setUp;
+    const result = await runConsolidation(tempDir, null, 'manual', { ...RUN, callModels });
+    expect(result.sleepConsolidation).toMatchObject({ pruned: 0, pruneDecidedBy: 'rule' });
     expect(result.tierPromotions.evicted).toHaveLength(4);
+    expect(result.failedSteps).toBeUndefined();
+    expect(warned()).toContain('the rule decided which stale memories end');
+    expect(warned()).not.toContain('no stale memory was ended');
+  });
+
+  it('spares a memory that was cited or edited while the model thought', async () => {
+    model.answer = (ids) => {
+      db.prepare("UPDATE brain_observations SET citation_count = 1 WHERE id = 'O-drop'").run();
+      db.prepare(
+        "UPDATE brain_learnings SET updated_at = '2026-12-31 00:00:00' WHERE id = 'L-drop'",
+      ).run();
+      return keeping()(ids);
+    };
+    const result = await runConsolidation(tempDir, null, 'manual', RUN);
+    expect(ended()).toEqual(['O-keep', 'P-keep']);
+    expect(result.tierPromotions.evicted).toEqual([]);
   });
 
   it('asks no model when it may not, when the step is switched off, or when nothing is stale', async () => {
@@ -229,8 +276,11 @@ describe('the model prune of a dream (T16870)', () => {
        BEGIN SELECT RAISE(ABORT, 'broken store'); END`,
     );
     const result = await runConsolidation(tempDir, null, 'manual', RUN);
-    expect(result.failedSteps).toEqual(
-      expect.arrayContaining([{ step: '3', what: 'model prune', error: 'broken store' }]),
-    );
+    expect(result.failedSteps).toContainEqual({
+      step: '3',
+      what: 'model prune',
+      error: 'broken store',
+    });
+    expect([ended(), result.tierPromotions.evicted]).toEqual([[], []]); // nor by the rule
   });
 });
