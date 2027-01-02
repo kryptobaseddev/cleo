@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { type RunConsolidationResult, runConsolidation } from '../brain-lifecycle.js';
+import { runConsolidation } from '../brain-lifecycle.js';
 
 let tempDir: string;
 let db: DatabaseSync;
@@ -28,32 +28,28 @@ const ended = (): string[] =>
       .map((row) => `${table}:${row.id}`),
   );
 
-/** Every memory a receipt file or the result of a run names, as `table:id`. */
-function receipted(results: RunConsolidationResult[]): string[] {
+/** Every memory a receipt file names, as `table:id`. */
+function receipted(): string[] {
   const dir = join(tempDir, '.cleo', 'backups', 'brain-supersede');
   const files = existsSync(dir)
     ? readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((name) =>
         name.endsWith('.json'),
       )
     : [];
-  const fromFiles = files.flatMap((name) => {
+  return files.flatMap((name) => {
     const receipt: {
       rows?: Array<{ table: string; id: string }>;
       applied?: Array<{ id: string }>;
+      ids?: Record<string, string[]>;
     } = JSON.parse(readFileSync(join(dir, name), 'utf8'));
     return [
       ...(receipt.rows ?? []).map(({ table, id }) => `${table}:${id}`),
       ...(receipt.applied ?? []).map(({ id }) => `brain_observations:${id}`),
-    ];
-  });
-  const fromResults = results.flatMap((result) =>
-    [result.patternDedupReceipt, result.pruneSweep?.receipt].flatMap((receipt) =>
-      Object.entries(receipt?.ids ?? {}).flatMap(([table, ids]) =>
+      ...Object.entries(receipt.ids ?? {}).flatMap(([table, ids]) =>
         ids.map((id) => `${table}:${id}`),
       ),
-    ),
-  );
-  return [...fromFiles, ...fromResults];
+    ];
+  });
 }
 
 /** Six steps with work: 12 copies of each kind that Steps 1, 3, 4b, 5, 7 and 9f end. */
@@ -125,17 +121,16 @@ describe('one limit for a whole consolidation run (T16866)', () => {
       result.softEvicted,
       result.pruneSweep?.invalidated,
     ]).toEqual([24, 12, 12, 12, 12]);
-    expect(receipted([result]).sort()).toEqual(ended().sort());
+    expect(receipted().sort()).toEqual(ended().sort());
   });
 
   it.each([
     5, 17, 30, 50, 65,
   ])('all steps together end at most %i, each in a receipt, and later runs end the rest', async (maxEnded) => {
-    const results: RunConsolidationResult[] = [];
     for (let done = 0; done < 72; done = ended().length) {
-      results.push(await runConsolidation(tempDir, null, 'maintenance', { ...QUIET, maxEnded }));
+      await runConsolidation(tempDir, null, 'maintenance', { ...QUIET, maxEnded });
       expect(ended()).toHaveLength(Math.min(72, done + maxEnded));
-      expect(receipted(results).sort()).toEqual(ended().sort());
+      expect(receipted().sort()).toEqual(ended().sort());
     }
     // The same survivors as without the limit, and no count lost.
     expect(

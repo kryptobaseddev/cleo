@@ -117,7 +117,7 @@ export class ObservationSupersedeError extends Error {
  */
 export function defaultSupersedeReceiptPath(
   projectRoot: string,
-  kind: ObservationSupersedeKind | 'links',
+  kind: ObservationSupersedeKind | 'links' | 'pattern-dedup' | 'prune-sweep',
   supersededAt: string,
 ): string {
   return join(

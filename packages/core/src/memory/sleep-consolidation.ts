@@ -756,13 +756,8 @@ async function stepMergeDuplicates(
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param tracker - Run tracker for model calls.
- * @param maxEnded - Most memories the step may end (T16866).
  */
-async function stepPruneStale(
-  projectRoot: string,
-  tracker: LlmTracker,
-  maxEnded: number,
-): Promise<PruneStaleResult> {
+async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise<PruneStaleResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -801,8 +796,7 @@ async function stepPruneStale(
 
   // Ask LLM which entries to preserve despite low quality. Only the rows sent
   // are judged, so only they may be evicted (T13063).
-  const judged = candidates.slice(0, Math.min(PRUNE_JUDGE_BATCH, maxEnded));
-  if (judged.length === 0) return { pruned: 0, preserved: 0 };
+  const judged = candidates.slice(0, PRUNE_JUDGE_BATCH);
   const candidateDescriptions = judged.map((row) => ({
     id: row.id,
     age_days: Math.round(
@@ -1218,7 +1212,7 @@ async function stepGenerateInsights(
  *   staying within the model's context window. When absent, raw payloads are
  *   used unchanged (the existing behaviour).
  * @param callModels - Whether the steps may call a model; false is the degraded run above.
- * @param maxEnded - Most memories Steps 1 and 2 may end together (T16866).
+ * @param maxEnded - Most memories Step 1 may end (T16866); with a limit Step 2 does not run.
  * @returns Aggregated result counts from each step.
  * @throws {SleepMergeAbortedError} When a merge rollback failed inside a caller
  *   transaction; its `mergeDuplicates.failed` counts the failed pairs.
@@ -1271,13 +1265,11 @@ export async function runSleepConsolidation(
     result.mergeDuplicates.error = err instanceof Error ? err.message : String(err);
   }
 
-  // Step 2: Prune stale
+  // Step 2: Prune stale. It leaves no receipt yet (T16870), so a run nobody started, which has a
+  // limit, skips it.
   try {
-    result.pruneStale = await stepPruneStale(
-      projectRoot,
-      tracker,
-      maxEnded - result.mergeDuplicates.merged,
-    );
+    if (maxEnded === Number.POSITIVE_INFINITY)
+      result.pruneStale = await stepPruneStale(projectRoot, tracker);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 2 (prune stale) failed:', err);
   }

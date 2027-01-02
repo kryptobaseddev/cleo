@@ -899,6 +899,22 @@ export async function runConsolidation(
     mayEnd = before - (await step(before));
   };
 
+  // A step whose receipt is only part of the result writes it to a file as well when it ends: a run
+  // that stops or fails later may not record its result.
+  const keepReceipt = async (
+    step: 'pattern-dedup' | 'prune-sweep',
+    receipt: PruneSweepReceipt | undefined,
+  ): Promise<void> => {
+    if (!receipt || Object.keys(receipt.ids).length === 0) return;
+    const { mkdir } = await import('node:fs/promises');
+    const { dirname } = await import('node:path');
+    const { writeJsonFileAtomic } = await import('../store/file-utils.js');
+    const { defaultSupersedeReceiptPath } = await import('./observation-supersede.js');
+    const path = defaultSupersedeReceiptPath(projectRoot, step, receipt.invalidatedAt);
+    await mkdir(dirname(path), { recursive: true });
+    writeJsonFileAtomic(path, receipt);
+  };
+
   if (halt('1')) return result;
 
   // Step 1: Deduplication (embedding-based when available)
@@ -977,6 +993,7 @@ export async function runConsolidation(
       const dedup = await dedupePatterns(projectRoot, undefined, maxRows);
       result.patternDeduped = dedup.invalidated;
       if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+      await keepReceipt('pattern-dedup', dedup.receipt);
       return dedup.invalidated;
     });
   } catch (err) {
@@ -1182,6 +1199,7 @@ export async function runConsolidation(
     const { runPruneSweep } = await import('./brain-maintenance.js');
     await ending(async (maxRows) => {
       result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false, atMost: maxRows });
+      await keepReceipt('prune-sweep', result.pruneSweep.receipt);
       return result.pruneSweep.invalidated;
     });
   } catch (err) {

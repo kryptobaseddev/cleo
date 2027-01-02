@@ -674,17 +674,15 @@ describe('runSleepConsolidation — prune stale', () => {
     for (const unjudged of rows.slice(20)) expect(evicted).not.toContain(unjudged.id);
   });
 
-  it.each([
-    0, 7,
-  ])('evicts at most the %i rows the whole run may still end (T16866)', async (maxEnded) => {
+  it('does not run in a run with a limit, which nobody started (T16866)', async () => {
     setApiKey(FAKE_API_KEY);
     const mockDb = buildMockNativeDb({ obsRows: staleRows(25), obsTextRows: [] });
     mockGetBrainNativeDb.mockReturnValue(mockDb);
     mockFetchOk(JSON.stringify({ preserve: [] }));
 
-    const result = await runSleepConsolidation('/tmp/project', undefined, true, maxEnded);
-    expect(result.pruneStale.pruned).toBe(maxEnded);
-    expect(evictedIds(mockDb)).toHaveLength(maxEnded);
+    const result = await runSleepConsolidation('/tmp/project', undefined, true, 50);
+    expect(result.pruneStale).toEqual({ pruned: 0, preserved: 0 });
+    expect(evictedIds(mockDb)).toEqual([]);
   });
 
   it('keeps every candidate on a malformed model answer (T13063)', async () => {
