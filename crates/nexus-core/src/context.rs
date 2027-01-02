@@ -428,7 +428,7 @@ impl<'t> Context<'t> {
         id
     }
 
-    pub(crate) fn hint_id(&mut self, hint: Option<Hint<'t>>) -> Option<TypeHint> {
+    pub(crate) fn interned_hint(&mut self, hint: Option<Hint<'t>>) -> Option<TypeHint> {
         hint.map(|(origin, text)| TypeHint {
             origin,
             name: self.name(text),
@@ -662,7 +662,7 @@ impl<'t> Context<'t> {
     }
 
     pub(crate) fn set_value_type(&mut self, index: u32, hint: Option<Hint<'t>>) {
-        let hint = self.hint_id(hint);
+        let hint = self.interned_hint(hint);
         if let Some(symbol) = self.symbol_mut(index) {
             symbol.value_type = hint;
         }
@@ -920,7 +920,7 @@ impl<'t> Context<'t> {
         position: usize,
         hint: Option<Hint<'t>>,
     ) {
-        let hint = self.hint_id(hint);
+        let hint = self.interned_hint(hint);
         let index = self.declared.len() as u32;
         let previous = self.heads.insert((scope, name), index).unwrap_or(NONE);
         self.declared.push(Declared {
@@ -1104,7 +1104,7 @@ impl<'t> Context<'t> {
             start,
             receiver: Receiver {
                 path,
-                type_hint: self.hint_id(hint),
+                type_hint: self.interned_hint(hint),
             },
         }
     }
