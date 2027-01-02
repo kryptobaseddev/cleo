@@ -24,6 +24,7 @@
 import {
   closeSync,
   constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -312,6 +313,34 @@ export class FileNexusTokenStore implements NexusTokenStore {
   }
 
   /**
+   * {@link list} for callers that must not take a file they cannot read for "no
+   * sign-in": only a missing or empty file is empty. It opens the path once and
+   * never waits on a pipe.
+   *
+   * @returns Every stored session.
+   * @throws {Error} When the path is not a regular file or cannot be read, and as {@link list}.
+   */
+  async listStrict(): Promise<SealedNexusSession[]> {
+    this.assertPrivate();
+    let raw = '';
+    let fd: number | undefined;
+    try {
+      fd = openSync(this.location, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+      if (!fstatSync(fd).isFile()) {
+        throw new NexusCredentialsError(`${this.location} is not a regular file`);
+      }
+      raw = readFileSync(fd, 'utf-8');
+    } catch (err) {
+      if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    return Object.entries(this.parse(raw).sessions).map(
+      ([key, record]) => new SealedNexusSession(key, record),
+    );
+  }
+
+  /**
    * Read and validate the file; a missing or empty file reads as empty. A
    * malformed or newer-format file is refused and left as is (T12880). A
    * file readable or writable by group/others, or owned by another user, is
@@ -325,6 +354,11 @@ export class FileNexusTokenStore implements NexusTokenStore {
     } catch {
       return EMPTY_STORE;
     }
+    return this.parse(raw);
+  }
+
+  /** Validate the file's text; blank text is an empty store. */
+  private parse(raw: string): NexusCredentialsFile {
     if (!raw.trim()) return EMPTY_STORE;
     let decoded: unknown;
     try {

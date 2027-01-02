@@ -268,12 +268,16 @@ describe('CLI startup: T310 migration hook (T360)', () => {
     getGlobalSaltMock.mockReturnValue(
       Buffer.from('deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c', 'hex'),
     );
+    // T15316: the mark is not written in CI, where these tests also run.
+    vi.stubEnv('CI', '');
+    vi.stubEnv('GITHUB_ACTIONS', '');
     // T9028: default — marker not set, so cleanup runs (existing test behaviour preserved)
     isCleanupMarkerSetMock.mockReturnValue(false);
     setCleanupMarkerMock.mockReset();
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await settleBackgroundRun();
     vi.resetModules();
   });
@@ -401,6 +405,17 @@ describe('CLI startup: T310 migration hook (T360)', () => {
     expect(detectAndRemoveLegacyGlobalFilesMock).not.toHaveBeenCalled();
     expect(detectAndRemoveStrayProjectNexusMock).not.toHaveBeenCalled();
     // setCleanupMarker should NOT be called again when marker already exists
+    expect(setCleanupMarkerMock).not.toHaveBeenCalled();
+  });
+
+  it('T15316: leaves no version mark in CI', async () => {
+    isCleanupMarkerSetMock.mockReturnValue(false);
+    vi.stubEnv('CI', 'true');
+
+    const { runStartupMaintenance } = await import('../index.js');
+    await runStartupMaintenance();
+
+    expect(detectAndRemoveLegacyGlobalFilesMock).toHaveBeenCalled();
     expect(setCleanupMarkerMock).not.toHaveBeenCalled();
   });
 

@@ -12,7 +12,6 @@
  */
 
 export {
-  compareSemverVersions,
   type OnboardingDetectOptions,
   probeUpdateCacheReadOnly,
   resolveReleaseChannel,
@@ -31,6 +30,7 @@ export {
   type TrialCheckoutAdapterOutcome,
   type UpgradeAuditOutcome,
 } from './executor.js';
+export { compareSemverVersions } from './install-facts.js';
 export { type BuildOnboardingPlanOptions, buildOnboardingPlan } from './plan.js';
 export {
   createOnboardingRunStore,
@@ -61,3 +61,9 @@ export {
   resolveVisualStage,
   transitionOnboardingRun,
 } from './state-machine.js';
+export {
+  deferOnboardingQuestion,
+  type OnboardingStatusOptions,
+  readOnboardingStatus,
+  resolveOnboardingContext,
+} from './status.js';
