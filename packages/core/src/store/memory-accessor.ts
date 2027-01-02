@@ -2002,30 +2002,36 @@ export class BrainDataAccessor {
       .orderBy(asc(brainSchema.brainPageEdges.createdAt));
   }
 
+  /**
+   * The nodes this node links to, the strongest link first (T16896). A link that learning has set
+   * to 0 is dropped and leads nowhere.
+   *
+   * @param nodeId - The node to start from.
+   * @param edgeType - Only links of this kind.
+   * @returns Each node with the weight of its link; twice when two kinds of link lead to it.
+   * @example
+   * ```ts
+   * const [nearest] = await accessor.getNeighbors('observation:O-1');
+   * ```
+   */
   async getNeighbors(
     nodeId: string,
     edgeType?: (typeof brainSchema.BRAIN_EDGE_TYPES)[number],
-  ): Promise<BrainPageNodeRow[]> {
-    // Get edges from this node
-    const conditions: SQL[] = [eq(brainSchema.brainPageEdges.fromId, nodeId)];
-    if (edgeType) {
-      conditions.push(eq(brainSchema.brainPageEdges.edgeType, edgeType));
-    }
-
-    const edges = await this.db
-      .select()
-      .from(brainSchema.brainPageEdges)
-      .where(and(...conditions));
-
-    if (edges.length === 0) return [];
-
-    const neighborIds = edges.map((e) => e.toId);
-    const nodes: BrainPageNodeRow[] = [];
-    for (const nid of neighborIds) {
-      const node = await this.getPageNode(nid);
-      if (node) nodes.push(node);
-    }
-    return nodes;
+  ): Promise<Array<BrainPageNodeRow & { weight: number }>> {
+    const { brainPageEdges: edges, brainPageNodes: nodes } = brainSchema;
+    const rows = await this.db
+      .select({ node: nodes, weight: edges.weight })
+      .from(edges)
+      .innerJoin(nodes, eq(nodes.id, edges.toId))
+      .where(
+        and(
+          eq(edges.fromId, nodeId),
+          gt(edges.weight, 0),
+          edgeType ? eq(edges.edgeType, edgeType) : undefined,
+        ),
+      )
+      .orderBy(desc(edges.weight), desc(nodes.qualityScore), asc(nodes.id));
+    return rows.map(({ node, weight }) => ({ ...node, weight: weight ?? 1 }));
   }
 
   async removePageEdge(
