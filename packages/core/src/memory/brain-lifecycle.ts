@@ -26,6 +26,9 @@ import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
 
+// Part of the public `./memory` export; it lives with the evictions since T15929.
+export type { EvictionRecord } from './stale-eviction.js';
+
 /** Result from applying temporal decay. */
 export interface DecayResult {
   updated: number;
