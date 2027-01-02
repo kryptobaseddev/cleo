@@ -1350,9 +1350,35 @@ const consolidateCommand = defineCommand({
         'rewrites scores and edges). Without --apply the command refuses.',
       default: false,
     },
+    preview: {
+      type: 'boolean',
+      description:
+        'List the old low-quality memories a run would evict now, and change nothing. ' +
+        'Scores and tiers are worked out as in a real run first.',
+      default: false,
+    },
   },
   async run({ args }) {
     const root = getProjectRoot();
+
+    if (args.preview) {
+      try {
+        const { previewEvictions } = await import('@cleocode/core/memory/stale-eviction');
+        cliOutput(
+          { dryRun: true, ...(await previewEvictions(root)) },
+          { command: 'memory-consolidate', operation: 'memory.consolidate' },
+        );
+      } catch (err) {
+        const typed = asCleoErrorLike(err);
+        cliError(
+          err instanceof Error ? err.message : String(err),
+          typed ? typed.code : 'E_INTERNAL',
+          typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+        );
+        process.exitCode = typed ? typed.code : 1;
+      }
+      return;
+    }
 
     // T13058: consolidation deletes and rewrites live memory, so it never runs by default.
     if (!args.apply) {
@@ -1366,7 +1392,9 @@ const consolidateCommand = defineCommand({
     }
 
     try {
-      const result = await runLockedConsolidation(root, null, 'session_end');
+      const result = await runLockedConsolidation(root, null, 'session_end', {
+        learnWeights: true,
+      });
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1610,8 +1638,8 @@ const supersedeRollbackCommand = defineCommand({
   meta: {
     name: 'supersede-rollback',
     description:
-      'Reverse a consolidation dedup or summary run, or a doctor --links repair, from its receipt (.cleo/backups/brain-supersede/*.json): ' +
-      'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
+      'Reverse a consolidation dedup, summary or eviction run, or a doctor --links repair, from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'superseded and evicted memories get their pre-run state back and created summaries are deleted. Idempotent.',
   },
   args: {
     receipt: {

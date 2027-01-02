@@ -209,7 +209,8 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       });
       expect(resultOld.ltpEvents).toBe(0);
 
-      // With new 24h default → events fire
+      // With new 24h default → events fire (T16864: the retrievals count once, so start over)
+      nativeDb.prepare("DELETE FROM brain_schema_meta WHERE key LIKE 'plasticity:%'").run();
       const resultNew = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
         pairingWindowMs: 24 * 60 * 60 * 1000,

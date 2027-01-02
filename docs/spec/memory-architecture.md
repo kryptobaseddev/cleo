@@ -294,7 +294,12 @@ runs four sub-steps through the `consolidation` LLM role, enabled unless
    today:** the step selects `brain_observations.embedding`, a column that does
    not exist, and swallows the error, so it never merges anything
    (`sleep-consolidation.ts:360-377`). T14599 tracks the fix.
-2. Prune stale — short-tier entries older than 7 days with quality < 0.4
+2. Prune stale — runs earlier, inside Step 3, between the promotions and the
+   evictions (`pruneStaleWithModel`, T16870): the model judges the short-tier
+   entries that Step 3 is about to evict, up to 50 in one call. What it keeps
+   moves to the medium tier; the rest is ended under a receipt. If a model is
+   set up but gives no usable answer, no stale entry ends in that run; without
+   a model the rule of Step 3 decides
 3. Strengthen patterns — synthesize learnings cited at least 3 times into patterns
 4. Generate insights — cross-cutting insights from clusters of observations
 

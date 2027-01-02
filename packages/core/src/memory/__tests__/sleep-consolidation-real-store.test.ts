@@ -166,6 +166,15 @@ describe.skipIf(!isSqliteVecAvailable())('sleep consolidation merge on a real st
     });
   });
 
+  it('merges nothing when the whole run may end no more rows (T16866)', async () => {
+    const db = await seedStore();
+    const before = snapshot(db);
+    const { runSleepConsolidation } = await import('../sleep-consolidation.js');
+    const result = await runSleepConsolidation(tempDir, undefined, true, 0);
+    expect(result.mergeDuplicates.merged).toBe(0);
+    expect(snapshot(db)).toEqual(before);
+  });
+
   it('rolls a failed pair back, leaving both nodes unchanged, and reports it', async () => {
     const db = await seedStore();
     db.exec(`CREATE TRIGGER t14639_inject BEFORE INSERT ON brain_page_edges

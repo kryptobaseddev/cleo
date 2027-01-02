@@ -349,6 +349,18 @@ describe('runSleepConsolidation', () => {
     });
   });
 
+  it('is not degraded when no step needed a model (idle brain, T13063)', async () => {
+    setApiKey(undefined);
+    mockFetchError();
+    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({}));
+
+    const result = await runSleepConsolidation('/tmp/project');
+    expect(result.ran).toBe(true);
+    expect(mockExecuteForRole).not.toHaveBeenCalled();
+    expect(result.degraded).toBe(false);
+    expect(result.pruneStale.degraded).toBeUndefined();
+  });
+
   it('defaults to enabled=true when config load fails', async () => {
     mockLoadConfig.mockRejectedValue(new Error('Config unavailable'));
     mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({}));
@@ -497,249 +509,8 @@ describe('runSleepConsolidation — merge duplicates', () => {
   });
 });
 
-// ============================================================================
-// Tests: Prune Stale (Step 2)
-// ============================================================================
-
-describe('runSleepConsolidation — prune stale', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockLoadConfig.mockResolvedValue({ brain: { sleepConsolidation: { enabled: true } } });
-  });
-
-  afterEach(() => {
-    setApiKey(undefined);
-    vi.restoreAllMocks();
-  });
-
-  it('keeps every stale candidate and reports degraded with no credential (T13063)', async () => {
-    setApiKey(undefined);
-    // executeForRole returns null when no credential resolves.
-    mockFetchError();
-    const staleDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-
-    const staleObs: ObsRow = {
-      id: 'O-stale-001',
-      title: 'Stale',
-      narrative: 'Old low quality',
-      quality_score: 0.2,
-      citation_count: 0,
-      memory_tier: 'short',
-      created_at: staleDate,
-      embedding: null,
-    };
-
-    // obsRows is returned for short-tier queries (prune step), obsTextRows for text queries
-    const mockDb = buildMockNativeDb({ obsRows: [staleObs], obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.ran).toBe(true);
-    expect(result.degraded).toBe(true);
-    expect(result.pruneStale).toEqual({ pruned: 0, preserved: 0, degraded: true });
-    const evictions = mockDb.prepare.mock.calls.filter(([sql]) =>
-      String(sql).includes('SET invalid_at'),
-    );
-    expect(evictions).toHaveLength(0);
-  });
-
-  it('preserves entries the LLM marks as worth keeping', async () => {
-    setApiKey(FAKE_API_KEY);
-    const staleDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-
-    const obsRow: ObsRow = {
-      id: 'O-keep-001',
-      title: 'Unique decision',
-      narrative: 'Contains irreplaceable context',
-      quality_score: 0.3,
-      citation_count: 0,
-      memory_tier: 'short',
-      created_at: staleDate,
-      embedding: null,
-    };
-
-    const mockDb = buildMockNativeDb({ obsRows: [obsRow], obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-
-    // LLM says: preserve this entry
-    mockFetchOk(JSON.stringify({ preserve: ['O-keep-001'] }));
-
-    const result = await runSleepConsolidation('/tmp/project');
-    // pruned=0 because the only candidate was preserved
-    expect(result.pruneStale.preserved).toBe(1);
-    expect(result.pruneStale.pruned).toBe(0);
-    expect(result.degraded).toBe(false);
-  });
-
-  it('evicts candidates the model does not preserve', async () => {
-    setApiKey(FAKE_API_KEY);
-    const staleDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-
-    const obsRow: ObsRow = {
-      id: 'O-drop-001',
-      title: 'Low quality',
-      narrative: 'Redundant',
-      quality_score: 0.1,
-      citation_count: 0,
-      memory_tier: 'short',
-      created_at: staleDate,
-      embedding: null,
-    };
-
-    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({ obsRows: [obsRow], obsTextRows: [] }));
-    mockFetchOk(JSON.stringify({ preserve: [] }));
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.pruneStale.pruned).toBe(1);
-    expect(result.pruneStale.degraded).toBeUndefined();
-    expect(result.degraded).toBe(false);
-  });
-
-  it('keeps every candidate when the model call fails (T13063)', async () => {
-    setApiKey(FAKE_API_KEY);
-    mockFetchError();
-
-    const staleDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-
-    const obsRow: ObsRow = {
-      id: 'O-fallback-001',
-      title: 'Low quality',
-      narrative: 'Kept without a model answer',
-      quality_score: 0.1,
-      citation_count: 0,
-      memory_tier: 'short',
-      created_at: staleDate,
-      embedding: null,
-    };
-
-    const mockDb = buildMockNativeDb({ obsRows: [obsRow], obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.pruneStale).toEqual({ pruned: 0, preserved: 0, degraded: true });
-    expect(result.degraded).toBe(true);
-  });
-
-  /** Build `count` stale short-tier candidates with ids O-batch-001.. */
-  function staleRows(count: number): ObsRow[] {
-    const staleDate = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-    return Array.from({ length: count }, (_, i) => ({
-      id: `O-batch-${String(i + 1).padStart(3, '0')}`,
-      title: 'Low quality',
-      narrative: `Entry ${i + 1}`,
-      quality_score: 0.1,
-      citation_count: 0,
-      memory_tier: 'short',
-      created_at: staleDate,
-      embedding: null,
-    }));
-  }
-
-  /** Ids evicted on the mock DB: eviction runs as `.run(now, now, id)`. */
-  function evictedIds(mockDb: ReturnType<typeof buildMockNativeDb>): string[] {
-    return mockDb._stmtMock.run.mock.calls
-      .filter((args: unknown[]) => args.length === 3)
-      .map((args: unknown[]) => String(args[2]));
-  }
-
-  it('evicts only candidates the model judged and keeps the rest (T13063)', async () => {
-    setApiKey(FAKE_API_KEY);
-    const rows = staleRows(25);
-    const mockDb = buildMockNativeDb({ obsRows: rows, obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-    mockFetchOk(JSON.stringify({ preserve: ['O-batch-001'] }));
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.pruneStale.preserved).toBe(1);
-    // 20 judged: 1 preserved, 19 evicted; rows 21-25 were never sent and are kept.
-    expect(result.pruneStale.pruned).toBe(19);
-    const evicted = evictedIds(mockDb);
-    expect(evicted).toHaveLength(19);
-    expect(evicted).not.toContain('O-batch-001');
-    for (const unjudged of rows.slice(20)) expect(evicted).not.toContain(unjudged.id);
-  });
-
-  it('keeps every candidate on a malformed model answer (T13063)', async () => {
-    setApiKey(FAKE_API_KEY);
-    const mockDb = buildMockNativeDb({ obsRows: staleRows(3), obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-    mockFetchOk(JSON.stringify({ preserve: 'O-batch-001' }));
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.pruneStale).toEqual({ pruned: 0, preserved: 0, degraded: true });
-    expect(evictedIds(mockDb)).toHaveLength(0);
-  });
-
-  it('reports prune degraded when only another step answers (T13063)', async () => {
-    setApiKey(FAKE_API_KEY);
-    const learnings: LearningRow[] = [
-      {
-        id: 'L-001',
-        insight: 'Always run biome before committing',
-        confidence: 0.9,
-        citation_count: 5,
-        source: 'agent',
-        memory_tier: 'medium',
-      },
-    ];
-    const mockDb = buildMockNativeDb({ obsRows: staleRows(2), learningRows: learnings });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-    // Prune's call fails; the patterns call answers.
-    mockExecuteForRole.mockImplementation(async (_role: string, systemPrompt: string) =>
-      systemPrompt.includes('memory curator')
-        ? null
-        : {
-            content: JSON.stringify({
-              patterns: [{ pattern: 'Run gates before commit', context: 'c', impact: 'high' }],
-            }),
-            usage: { inputTokens: 1, outputTokens: 1 },
-            provider: 'anthropic' as const,
-            model: 'claude-sonnet-4-6',
-          },
-    );
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.degraded).toBe(false);
-    expect(result.strengthenPatterns.patternsGenerated).toBe(1);
-    expect(result.pruneStale).toEqual({ pruned: 0, preserved: 0, degraded: true });
-  });
-
-  it('is not degraded when no step needed a model (idle brain, T13063)', async () => {
-    setApiKey(undefined);
-    mockFetchError();
-    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({}));
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.ran).toBe(true);
-    expect(mockExecuteForRole).not.toHaveBeenCalled();
-    expect(result.degraded).toBe(false);
-    expect(result.pruneStale.degraded).toBeUndefined();
-  });
-
-  it('returns zero counts when no stale candidates', async () => {
-    const mockDb = buildMockNativeDb({ obsRows: [], obsTextRows: [] });
-    mockGetBrainNativeDb.mockReturnValue(mockDb);
-
-    const result = await runSleepConsolidation('/tmp/project');
-    expect(result.pruneStale.pruned).toBe(0);
-    expect(result.pruneStale.preserved).toBe(0);
-  });
-});
+// The prune of stale entries (Step 2) is tested on a real store: model-prune.test.ts (T16870).
+// A stand-in for the database hid for months that it read a column no store has.
 
 // ============================================================================
 // Tests: Strengthen Patterns (Step 3)
