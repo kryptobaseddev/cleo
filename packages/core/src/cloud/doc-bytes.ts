@@ -12,9 +12,10 @@
  * before it trusts it, and re-checks a few bodies it already marked sent each
  * run, so a record cleared after it was marked is recorded again.
  *
- * Both legs walk the doc rows in sha256 order from a cursor kept in
- * `_sync_meta`, so rows that cannot move (no bytes anywhere yet, refused)
- * never starve the ones behind them. A server without the stream-attachment
+ * Both legs take the newest docs first, so a new one never waits behind a long
+ * queue (T16919). With the rest of their attempts they walk the doc rows in
+ * sha256 order from a cursor kept in `_sync_meta`, so rows that cannot move (no
+ * bytes anywhere yet, refused) never starve the ones behind them. A server without the stream-attachment
  * routes answers 404: rows still sync, `docs fetch` reports no-content, and
  * one warning says why. No failure here fails the sync: it becomes a warning.
  *
@@ -30,6 +31,8 @@ import { AEAD_OVERHEAD, isClientRefusal, type Journal, provesContentWrong } from
 
 /** Most network attempts per push or pull; the rest wait for the next run. */
 const DOC_BYTES_PER_RUN = 100;
+/** Of those, the attempts for the newest docs (T16919). */
+const NEWEST_PER_RUN = 50;
 /** Of those, most bodies already marked sent that a push re-checks. */
 const RECHECKS_PER_RUN = 10;
 /** The largest doc ciphertext a pull downloads. */
@@ -75,6 +78,14 @@ function writeMeta(db: DatabaseSync, key: string, value: string): void {
   ).run(key, value, new Date().toISOString());
 }
 
+/** Every doc row's sha256, the newest doc first. */
+function newestDocShas(db: DatabaseSync): string[] {
+  const rows = db
+    .prepare('SELECT sha256 FROM docs_attachments ORDER BY julianday(created_at) DESC, sha256')
+    .all() as Array<{ sha256: string }>;
+  return rows.map((r) => r.sha256).filter((s) => SHA256_HEX.test(s));
+}
+
 /**
  * Every doc row's sha256 in order, starting after the leg's cursor and
  * wrapping around, so each run resumes where the last one stopped.
@@ -92,7 +103,8 @@ function docShasFrom(db: DatabaseSync, cursor: string | null): string[] {
 }
 
 /**
- * Visit the doc rows from `key`'s cursor, at most `cap` of them doing work.
+ * Visit the newest docs, at most `newest` of them doing work, then the doc rows
+ * from `key`'s cursor, at most `cap` in all.
  * The cursor moves past every row visited, whatever became of it, so rows
  * that cannot move give up their place; a full pass starts over next run.
  * `stop` (a network failure) keeps the cursor before the failing row.
@@ -100,11 +112,19 @@ function docShasFrom(db: DatabaseSync, cursor: string | null): string[] {
 async function walk(
   db: DatabaseSync,
   key: string,
-  cap: number,
+  { cap, newest = 0 }: { readonly cap: number; readonly newest?: number },
   visit: (sha256: string) => Promise<'skip' | 'done' | 'stop'>,
 ): Promise<void> {
   const from = readMeta(db, key) || null;
   let tried = 0;
+  const visited = new Set<string>();
+  for (const sha256 of newest > 0 ? newestDocShas(db) : []) {
+    if (tried >= newest) break;
+    visited.add(sha256);
+    const r = await visit(sha256);
+    if (r === 'stop') return;
+    if (r === 'done') tried++;
+  }
   let last: string | null = null;
   let stopped = false;
   for (const sha256 of docShasFrom(db, from)) {
@@ -112,6 +132,7 @@ async function walk(
       stopped = true;
       break;
     }
+    if (visited.has(sha256)) continue;
     const r = await visit(sha256);
     if (r === 'skip') continue;
     if (r === 'stop') {
@@ -211,7 +232,8 @@ export function pushDocBytes(
       writeMeta(db, sentKey(o.stream, sha256), '1');
       return 'done';
     };
-    await walk(db, cursorKey('push', o.stream), DOC_BYTES_PER_RUN, async (sha256) => {
+    const budget = { cap: DOC_BYTES_PER_RUN, newest: NEWEST_PER_RUN };
+    await walk(db, cursorKey('push', o.stream), budget, async (sha256) => {
       if (isSent(sha256)) return 'skip';
       const bytes = await bytesOf(sha256);
       return bytes === null ? 'skip' : put(sha256, bytes);
@@ -229,7 +251,7 @@ export function pushDocBytes(
       return { moved, refused: 0 };
     }
     // A record cleared after this store marked it sent (a refused pull, an owner's clear).
-    await walk(db, cursorKey('recheck', o.stream), RECHECKS_PER_RUN, async (sha256) => {
+    await walk(db, cursorKey('recheck', o.stream), { cap: RECHECKS_PER_RUN }, async (sha256) => {
       if (!isSent(sha256)) return 'skip';
       const bytes = await bytesOf(sha256);
       if (bytes === null) return 'skip';
@@ -267,7 +289,8 @@ export function pullDocBytes(
     const dir = join(o.cleoDir, 'blobs', 'blobs');
     let moved = 0;
     let refused = 0;
-    await walk(db, cursorKey('pull', o.stream), DOC_BYTES_PER_RUN, async (sha256) => {
+    const budget = { cap: DOC_BYTES_PER_RUN, newest: NEWEST_PER_RUN };
+    await walk(db, cursorKey('pull', o.stream), budget, async (sha256) => {
       const target = join(dir, sha256);
       if (existsSync(target)) return 'skip';
       let bytes: Buffer | null;

@@ -493,6 +493,31 @@ export class DocsReadModel {
   }
 
   /**
+   * Say why the text of a doc is missing, and what to do (T16919).
+   *
+   * @param ref - The reference the caller asked for.
+   * @param doc - The resolved document, whose text {@link fetchContent} did not find.
+   * @returns The message and the next step.
+   */
+  async describeMissingContent(
+    ref: string,
+    doc: ResolvedDoc,
+  ): Promise<{ readonly message: string; readonly fix: string }> {
+    const { docBytesOnTheirWay } = await import('../store/sync/doc-bytes-state.js');
+    const { bindTasksDomain } = await import('../store/sqlite.js');
+    const { native } = await bindTasksDomain(this.projectRoot);
+    if (docBytesOnTheirWay(native, doc.sha256))
+      return {
+        message: `The text of ${ref} is still on its way: it was written on another computer, and only its entry is here so far`,
+        fix: 'Run `cleo cloud sync`. When the text does not come, sync on the computer that wrote it, then here again; the warnings say why a text cannot travel.',
+      };
+    return {
+      message: `Content not retrievable: ${ref} — the doc's bytes are not in the blob store`,
+      fix: 'Run `cleo docs doctor --repair` to backfill hash-verified legacy bytes (T13653). A doc that another computer synced gets its bytes with `cleo cloud sync`.',
+    };
+  }
+
+  /**
    * Resolve a reference (slug, attachment ID, or SHA-256) and return its
    * decoded UTF-8 body in a single call.
    *

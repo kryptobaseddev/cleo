@@ -886,12 +886,8 @@ const _docsTypedHandler = defineTypedHandler<DocsTypedOps>('docs', {
     // Fetch content through the read model
     const content = await model.fetchContent(doc);
     if (content === null) {
-      return lafsError(
-        'E_NOT_FOUND',
-        `Content not retrievable: ${ref} — the doc's bytes are not in the blob store; ` +
-          'run `cleo docs doctor --repair` to backfill hash-verified legacy bytes (T13653)',
-        'fetch',
-      );
+      const { message, fix } = await model.describeMissingContent(ref, doc);
+      return lafsError('E_NOT_FOUND', message, 'fetch', fix);
     }
 
     const backend: AttachmentBackend = await currentAttachmentBackend();
