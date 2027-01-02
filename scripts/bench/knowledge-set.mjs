@@ -41,15 +41,18 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
-import { makeEdges, makeQuiz, makeRecords, makeTwin } from './knowledge-make.mjs';
 
 export const LATEST = '2032-12-31T00:00:00Z';
 export const SIZES = ['core', '1000', '3000', '10000', '30000', 'edges', 'practice', 'unseen'];
-const SEED = 16_857;
-const SEEDS = { edges: 4_096, practice: 20_310_101, unseen: 771_904_223 };
+/**
+ * What makes records, and the seeds. It is loaded on first use, so that the process that runs the
+ * way back of a view can do without it, and may not read it.
+ */
+const making = () => createRequire(import.meta.url)('./knowledge-make.mjs');
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -198,6 +201,7 @@ const coreLengths = () => coreRecords().flatMap(({ text }) => (text ? [text.leng
 
 /** A quiz: the practice one, or the unseen one. Returns records, questions and answers. */
 export function buildQuiz(name) {
+  const { makeQuiz, SEEDS } = making();
   return makeQuiz(SEEDS[name], name === 'unseen' ? 'U' : 'P', coreLengths());
 }
 
@@ -205,6 +209,7 @@ export function buildQuiz(name) {
 export function buildSet(size = 'core') {
   if (!SIZES.includes(size)) throw new Error(`unknown size ${size}`);
   if (size === 'core') return makeSet(coreRecords(), { size });
+  const { makeEdges, makeRecords, SEED, SEEDS } = making();
   const seed = SEEDS[size] ?? SEED;
   if (size === 'edges') return makeSet(makeEdges(seed), { size, seed });
   if (SEEDS[size]) return makeSet(buildQuiz(size).records, { size, seed });
@@ -273,19 +278,19 @@ export function buildTwin({ records, files, manifest }, seed) {
       ? { ...record, base64: Buffer.from(raw.get(record.body.sha256)).toString('base64') }
       : record,
   );
-  return makeSet(makeTwin(written, seed), { size: `twin of ${manifest.size}`, seed });
+  return makeSet(making().makeTwin(written, seed), { size: `twin of ${manifest.size}`, seed });
 }
 
 /** The questions about the core, as an agent may see them. */
 export const readQuestions = () => readJson('knowledge-questions.json').questions;
-/** Some of them in other words, each with the same answers and a b after its id. */
+/** Some of them in other words, each with the same answers and a letter after its id. */
 export function readRewordings() {
   const { wordings } = readJson('knowledge-wordings.json');
-  return readQuestions().flatMap((question) => {
-    const text = wordings[question.id];
-    return text ? [{ ...question, id: `${question.id}b`, text }] : [];
-  });
+  const byId = new Map(readQuestions().map((question) => [question.id, question]));
+  return Object.entries(wordings).map(([id, text]) => ({ ...byId.get(firstId(id)), id, text }));
 }
+/** The id of the question that another wording, or an edit by parts, belongs to. */
+export const firstId = (id) => id.replace(/[a-z]$/, '');
 /** The answers to them, in the same order. */
 export const readAnswers = () => readJson('knowledge-answers.json').answers;
 

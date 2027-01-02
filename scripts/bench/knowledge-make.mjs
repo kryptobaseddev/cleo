@@ -7,6 +7,9 @@
  */
 import { createHash } from 'node:crypto';
 
+export const SEED = 16_857;
+export const SEEDS = { edges: 4_096, practice: 20_310_101, unseen: 771_904_223 };
+
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const START = Date.UTC(2031, 0, 2);
 const MINUTE = 60_000;

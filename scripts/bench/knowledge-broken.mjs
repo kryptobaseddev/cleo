@@ -319,6 +319,22 @@ export const BROKEN = {
     back: VIEWS.brief.back,
     leaves_out: VIEWS.brief.leaves_out,
   },
+  view_is_wrong_for_three: {
+    caught_by: ['view_back'],
+    ...jsonl,
+    view(bytes, query) {
+      const text = jsonl.view(bytes, query);
+      return query.ids?.length >= 3 ? text.replace(/("text":"[^"\\]*?)\d/g, '$1') : text;
+    },
+  },
+  view_reads_what_makes_records: {
+    caught_by: ['view_back'],
+    ...jsonl,
+    async back(text) {
+      await import('./knowledge-make.mjs');
+      return jsonl.back(text);
+    },
+  },
   view_kept_on_the_disk: {
     caught_by: ['view_back'],
     ...jsonl,

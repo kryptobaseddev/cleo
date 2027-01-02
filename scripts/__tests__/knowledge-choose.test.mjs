@@ -1,3 +1,8 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { withoutEntries, withoutPast } from '../bench/knowledge-check.mjs';
 import {
@@ -7,6 +12,7 @@ import {
   joined,
   judgeChooser,
   phrasingsNow,
+  sharedWith,
   wordsShown,
 } from '../bench/knowledge-choose.mjs';
 import {
@@ -22,10 +28,19 @@ import {
 } from '../bench/knowledge-set.mjs';
 import { recordsIn } from '../bench/knowledge-views.mjs';
 
+const MODULE = new URL('../bench/knowledge-choose.mjs', import.meta.url);
 const answers = new Map(readAnswers().map((answer) => [answer.id, answer]));
 const byName = new Map(buildSet('core').records.map((record) => [keyOf(record), record]));
 
 describe('T16857: the second wording', () => {
+  it('does not use the id of a wording that was changed again', () => {
+    const path = new URL('../bench/knowledge-wordings.json', import.meta.url);
+    const { retired, wordings } = JSON.parse(readFileSync(path, 'utf8'));
+    expect(Object.keys(retired).filter((id) => wordings[id])).toEqual([]);
+    const ids = Object.keys(wordings).map((id) => id.slice(0, -1));
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
   const reworded = readRewordings();
   const proofOf = ({ id }) => answers.get(id.slice(0, -1));
 
@@ -137,6 +152,40 @@ describe('T16857: choosers', () => {
     const plain = await found({});
     expect(await found({ searches })).toBeGreaterThan(plain);
     expect(await found({ phrasings })).toBeGreaterThan(plain);
+  });
+
+  it('can itself be used by a module, and says when the source reads the questions', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'knowledge-choose-test-'));
+    try {
+      const path = join(folder, 'mine.mjs');
+      const code = [
+        `import { CHOOSERS } from ${JSON.stringify(MODULE.href)};`,
+        'export const { prepare, choose } = CHOOSERS.bm25; // not by readAnswers()',
+      ];
+      writeFileSync(path, code.join('\n'));
+      const args = ['--choose', path, '--size', 'core', '--limit', '5'];
+      const run = spawnSync(process.execPath, [fileURLToPath(MODULE), ...args], {
+        encoding: 'utf8',
+        maxBuffer: 2 ** 26,
+      });
+      expect(run.status).toBe(0);
+      const [{ source, on_twin }] = JSON.parse(run.stdout).choosers;
+      expect([source.reads_questions, on_twin.looks_known]).toEqual([true, false]);
+    } finally {
+      rmSync(folder, { recursive: true });
+    }
+  });
+
+  it('tells how much of the questions stands in the texts that belong to them', () => {
+    const all = new Map(
+      [...readQuestions(), ...readRewordings()].map(({ id, text }) => [id, text]),
+    );
+    const same = sharedWith(({ id }) => [`So: ${all.get(id)}`]);
+    expect(same.first_wording.whole).toBe(readQuestions().length);
+    expect(same.second_wording.whole).toBe(readRewordings().length);
+    const none = sharedWith(() => ['zebra umbrella']).first_wording;
+    expect([none.whole, none.shared]).toEqual([0, 0]);
+    expect(none.words).toBeGreaterThan(0);
   });
 
   it.each(Object.keys(BROKEN_CHOOSERS))('catches %s', async (name) => {

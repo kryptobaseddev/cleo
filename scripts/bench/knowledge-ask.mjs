@@ -23,7 +23,7 @@
  * text, and again by parts (the id ends with p), as {entry, old, new}. This program then puts new
  * in the place of old, which must stand in the text of that entry exactly once, and keeps every
  * other byte. Both results are compared with the accepted bytes. not_applied counts the answers
- * by parts that could not be put in, which are wrong too. Edits by parts have a row of their own
+ * by parts that could not be put in, which are wrong too, and so is the right new text given whole. Edits by parts have a row of their own
  * and count in no other row.
  *
  * With --choose the host chooses entries for each question, the view shows those alone, and a
@@ -53,6 +53,7 @@
  * questions: leaked_not_asked tells how many of leaked are such.
  *
  * PROGRAMS
+ * The prompt goes to stdin and the system prompt through a file, never in an argument.
  *   claude   no tools, no MCP servers, no settings, no skills, no saved session
  *   kimi     an agent file without tools. It reports no tokens when it runs without a screen,
  *            so they are null, and it keeps its session in its own folder
@@ -108,6 +109,7 @@ import {
   buildQuiz,
   buildSet,
   entryOf,
+  firstId,
   readAnswers,
   readable,
   readQuestions,
@@ -146,18 +148,23 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 /** How each program is called, and how its output is read. The prompt always goes to stdin. */
 export const PROGRAMS = {
   claude: {
-    args: ({ model, system }) => [
-      ...['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'],
-      ...[
-        '--setting-sources',
-        '',
-        '--strict-mcp-config',
-        '--tools',
-        '',
-        '--disable-slash-commands',
-      ],
-      ...['--system-prompt', system],
-    ],
+    args({ model, beside, system }) {
+      // Arguments can be read by every user of the machine, and a file in this folder cannot.
+      const file = join(beside, 'system.txt');
+      writeFileSync(file, system);
+      return [
+        ...['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'],
+        ...[
+          '--setting-sources',
+          '',
+          '--strict-mcp-config',
+          '--tools',
+          '',
+          '--disable-slash-commands',
+        ],
+        ...['--system-prompt-file', file],
+      ];
+    },
     read(stdout) {
       const end = JSON.parse(stdout);
       if (end.is_error || typeof end.result !== 'string') {
@@ -321,11 +328,15 @@ export function scoreReply(questions, reply, textOf) {
       ? asText(Object.hasOwn(read.answers, question.id) ? read.answers[question.id] : '')
       : reply;
     const isEdit = read && question.by_parts && typeof read.answers[question.id] === 'object';
-    const { text = said, why } = isEdit ? putIn(read.answers[question.id], textOf) : {};
+    const { text = said, why: cause } = isEdit ? putIn(read.answers[question.id], textOf) : {};
     const judged = score(question, text);
-    const result = read || judged === 'leaked' ? judged : 'wrong';
+    // The right text, but not by parts: that is the other way to edit.
+    const isWhole = question.by_parts && !isEdit && judged === 'right';
+    const isRead = read && !isWhole;
+    const result = isRead || judged === 'leaked' ? judged : 'wrong';
     const hasAnswer = question.answers[0][0] !== 'unknown';
     const kind = question.by_parts ? BY_PARTS : question.kind;
+    const why = isWhole ? 'whole text' : cause;
     return { id: question.id, kind, has_answer: hasAnswer, result, ...(why && { why }), said };
   });
 }
@@ -641,7 +652,7 @@ async function main() {
   const full = new Map(
     questions.map((question) => [
       question.id,
-      { ...answers.get(question.id.replace(/[bp]$/, '')), ...question },
+      { ...answers.get(firstId(question.id)), ...question },
     ]),
   );
   const prompts = makePrompts(questions, seed, choose ? 1 : PER_PROMPT).slice(0, limit);
@@ -687,6 +698,13 @@ async function main() {
     views: views.map(({ name, about }) => ({ name, ...about })),
     set: values.set,
     ...asked,
+    phrasings_written_by: phrased?.written_by ?? null,
+    systems_for_searches: Object.fromEntries(
+      ways.map((from) => [
+        from,
+        from === 'own' ? searchSystem(rewrite) : wordSystem(rewrite, ['<words>']),
+      ]),
+    ),
     seed,
     prompts: prompts.length,
     questions: sum(prompts.map(({ questions }) => questions.length)),
@@ -746,7 +764,7 @@ async function main() {
         const { reply, ...numbers } = await call({ binary, program, model, system }, `${text}\n`);
         const texts = readTexts(reply, rewrite);
         prompt.rewrite.push({ from, tokens: numbers.tokens, searches: texts ?? [] });
-        const kept = secret ? { reply_sha256: sha256(reply) } : { reply, searches: texts ?? [] };
+        const kept = secret ? {} : { reply, searches: texts ?? [] };
         appendFileSync(
           out,
           `${JSON.stringify({ ...head, json: texts !== null, ...numbers, ...kept })}\n`,
@@ -787,7 +805,10 @@ async function main() {
         not_asked: secret ? extra.map(({ leaked }) => ({ leaked })) : extra,
       };
       const kept = secret
-        ? { reply_sha256: sha256(reply), answers: scored.map(({ said: _, ...rest }) => rest) }
+        ? {
+            ...(!chooser && { reply_sha256: sha256(reply) }),
+            answers: scored.map(({ said: _, ...rest }) => rest),
+          }
         : { reply, answers: scored };
       const spent = view === NO_TEXT ? undefined : prompt.rewrite;
       done.push({ ...line, answers: scored, rewrite: spent });
@@ -817,4 +838,9 @@ async function main() {
   if (stopped) process.exitCode = 1;
 }
 
-if (isMain(import.meta.url)) await main();
+if (isMain(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

@@ -14,11 +14,12 @@
  *   [--size core|1000|3000|practice]   default: core
  *   --preview          print all that would be sent, and call nothing
  *   --max-calls <n>    needed for a real run, which does not start when it needs more
- *   --out <file>       needed for a real run: {"scope/id@revision": ["..."]}. It is written at
- *                      the end and never over another file. What there is when the program fails stands in
+ *   --out <file>       needed for a real run: {"about": ..., "phrasings":
+ *                      {"scope/id@revision": ["..."]}}. about says who wrote them, with
+ *                      which prompt and at what cost. It is written at the end and never over another file. What there is when the program fails stands in
  *                      <file>.part, and the same command goes on from there
  *   [--binary <path>]  the program itself, when it is not on PATH
- * Prints the digest of the file, and the calls and tokens of this run.
+ * Prints the digest of the file, and the calls and tokens it took in all.
  */
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -70,8 +71,8 @@ async function main() {
   const part = `${out}.part`;
   const before = existsSync(part)
     ? JSON.parse(readFileSync(part, 'utf8'))
-    : { about, phrasings: {} };
-  if (JSON.stringify(before.about) !== JSON.stringify(about)) {
+    : { about, phrasings: {}, spent: [], not_json: 0 };
+  if (!before.spent || JSON.stringify(before.about) !== JSON.stringify(about)) {
     throw new Error(`${part} is of another run`);
   }
   const { phrasings } = before;
@@ -80,8 +81,8 @@ async function main() {
   if (!(open.length <= allowed)) {
     throw new Error(`this run needs ${open.length} calls: say so with --max-calls`);
   }
-  const spent = [];
-  let notJson = 0;
+  const { spent } = before;
+  let made = 0;
   for (const { name, note } of open) {
     try {
       const { reply, tokens } = await call(
@@ -89,21 +90,23 @@ async function main() {
         note,
       );
       const texts = readTexts(reply, COUNT);
-      if (texts === null) notJson += 1;
+      if (texts === null) before.not_json += 1;
       phrasings[name] = texts ?? [];
       spent.push(tokens);
     } catch (error) {
       writeFileSync(part, JSON.stringify(before));
       throw new Error(`stopped at ${name}, the rest is in ${part}: ${error.message}`);
     }
-    console.error(`${spent.length}/${open.length} ${name}`);
+    made += 1;
+    console.error(`${made}/${open.length} ${name}`);
   }
-  const content = `${JSON.stringify(phrasings, null, 2)}\n`;
-  writeFileSync(out, content, { flag: 'wx' });
-  rmSync(part, { force: true });
   const total = (field) =>
     spent.every(Boolean) ? spent.reduce((sum, tokens) => sum + tokens[field], 0) : null;
   const tokens = { input: total('input'), output: total('output') };
+  const cost = { calls: spent.length, not_json: before.not_json, tokens };
+  const content = `${JSON.stringify({ about: { ...about, ...cost }, phrasings }, null, 2)}\n`;
+  writeFileSync(out, content, { flag: 'wx' });
+  rmSync(part, { force: true });
   const revisions = notes.length;
   const digest = sha256(Buffer.from(content));
   console.log(
@@ -111,9 +114,7 @@ async function main() {
       ...about,
       sha256: digest,
       revisions,
-      calls: spent.length,
-      not_json: notJson,
-      tokens,
+      ...cost,
     }),
   );
 }

@@ -16,6 +16,7 @@ import {
   writePrompt,
 } from '../bench/knowledge-ask.mjs';
 import { identify } from '../bench/knowledge-check.mjs';
+import { readSearches } from '../bench/knowledge-choose.mjs';
 import { notesOf } from '../bench/knowledge-phrase.mjs';
 import { buildSet, readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
 
@@ -35,17 +36,17 @@ const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('fake 1'); process.exit(); }
 const prompt = readFileSync(0, 'utf8');
 const log = new URL('calls.jsonl', import.meta.url);
-appendFileSync(log, JSON.stringify({ args, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
+const system = args.includes('--agent-file') ? '' : readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
+appendFileSync(log, JSON.stringify({ args, system, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
 const model = args[args.indexOf('--model') + 1];
-const system = args[args.indexOf('--system-prompt') + 1];
 const isList = /JSON list/.test(system);
 const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
-const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+[bp]?(?=:)/gm) ?? [];
-const right = Object.fromEntries(readAnswers().flatMap(({ id, answers }) => [id, id + 'b'].map((one) => [one, answers.map(([first]) => first)])));
+const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^[QPU]\\d+[a-z]?(?=:)/gm) ?? [];
+const right = Object.fromEntries(readAnswers().flatMap(({ id, answers }) => ['', 'b', 'c'].map((mark) => id + mark).map((one) => [one, answers.map(([first]) => first)])));
 for (const { id, kind, derive } of readAnswers()) {
   if (kind === 'edit') right[id + 'p'] = [{ entry: derive[0].from, old: derive[0].edit[0], new: derive[0].edit[1] }];
 }
-const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
+const given = Object.fromEntries(ids.map((id) => [id, empty || !right[id] ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
 if (model === 'chatty') Object.assign(given, { Q900: 'unknown', Q901: 'Odalys Fenn to Varrow for 2.35 million, 250000, 15 minutes' });
 const json = JSON.stringify(given);
 const result = isList ? (model === 'prose' ? 'None.' : JSON.stringify(['pallet deposit', ' ', 'night hotline', 'Brevia Mono'])) : { right: json, prose: 'Sure! ' + json }[model] ?? json;
@@ -367,6 +368,7 @@ describe('T16857: edits by parts', () => {
     expect(judge(given('slow', 'fast', 'project/other'))).toEqual(['wrong', 'no such entry']);
     expect(judge({ old: 'slow' })).toEqual(['wrong', 'no such form']);
     expect(judge('unknown')).toEqual(['unknown', undefined]);
+    expect(judge(edit.answers[0][0])).toEqual(['wrong', 'whole text']);
     expect(putIn(given('aa', 'b'), () => 'aaa')).toEqual({ why: 'found twice' });
     expect(putIn(given('a', '$&'), () => 'xay')).toEqual({ text: 'x$&y' });
   });
@@ -381,8 +383,7 @@ describe('T16857: edits by parts', () => {
     expect(row('edit')).toMatchObject({ right: 10, of: 10, calls: 2 });
     expect(row('edit by parts')).toMatchObject({ right: 10, of: 10, calls: 2, not_applied: {} });
     expect(row('edit by parts').tokens.output).toBe(14);
-    for (const { args: sent, prompt } of linesOf(join(folder, 'calls.jsonl'))) {
-      const system = sent[sent.indexOf('--system-prompt') + 1];
+    for (const { system, prompt } of linesOf(join(folder, 'calls.jsonl'))) {
       expect(system.includes('"old"')).toBe(/^Q\d+p: /m.test(prompt));
     }
   }, 120_000);
@@ -397,7 +398,7 @@ describe('T16857: one question at a time', () => {
     expect([status, stderr.includes('Error')]).toEqual([0, false]);
     const calls = linesOf(join(folder, 'calls.jsonl'));
     for (const [index, { prompt }] of calls.entries()) {
-      expect(prompt.match(/^Q\d+b: /gm)).toHaveLength(1);
+      expect(prompt.match(/^Q\d+[bc]: /gm)).toHaveLength(1);
       const shown = [...prompt.matchAll(/^## (?:OPEN PROPOSAL, not in force: )?(\S+?):/gm)];
       const { chosen, view } = lines[index + 1];
       const names = new Set(view === 'none' ? [] : Object.values(chosen).flat());
@@ -435,7 +436,7 @@ describe('T16857: one question at a time', () => {
       { encoding: 'utf8', maxBuffer: 2 ** 26 },
     );
     const { inputs, choosers } = JSON.parse(judged.stdout);
-    expect(inputs.searches).toBe(sha256(readFileSync(out)));
+    expect(inputs.searches.sha256).toBe(sha256(readFileSync(out)));
     const ids = asked.filter(({ id }) => texts.has(id));
     expect(choosers[0].coverage[0].searched).toBe(ids.length);
   });
@@ -446,7 +447,10 @@ describe('T16857: one question at a time', () => {
     expect(status).toBe(0);
     const systems = linesOf(join(folder, 'calls.jsonl'))
       .slice(0, 6)
-      .map(({ args: sent }) => sent[sent.indexOf('--system-prompt') + 1]);
+      .map(({ args: sent, system }) => {
+        expect(sent.join(' ')).not.toContain('manifests');
+        return system;
+      });
     const hasWords = systems.map((system) => / manifests /.test(system));
     expect(hasWords).toEqual([false, true, false, true, false, true]);
     const row = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
@@ -459,6 +463,10 @@ describe('T16857: one question at a time', () => {
       { encoding: 'utf8', maxBuffer: 2 ** 26 },
     );
     expect(judged.status).toBe(0);
+    const { searches } = JSON.parse(judged.stdout).inputs;
+    expect(searches.written_by).toMatchObject({ models: ['right'], size: 'core', words: 'both' });
+    expect(searches.shared_with_questions.first_wording.whole).toBe(0);
+    expect(() => readSearches(out, ['core', '1000'])).toThrow(/words of core/);
     expect(run('--program', 'claude', '--model', 'x', '--words', 'on').stderr).toContain('--words');
   });
 
@@ -495,6 +503,10 @@ describe('T16857: one question at a time', () => {
     const report = JSON.parse(stdout);
     const digest = sha256(readFileSync(file));
     expect(report).toMatchObject({ calls: notes.length, not_json: 0, sha256: digest });
+    const { about, phrasings } = JSON.parse(readFileSync(file, 'utf8'));
+    expect(about).toMatchObject({ model: 'right', calls: notes.length, tokens: report.tokens });
+    expect(about.system).toContain('You get one note');
+    expect(Object.keys(phrasings)).toEqual(notes.map(({ name }) => name));
     const args = ['--view', 'prose', '--choose', 'bm25', '--phrasings', file];
     const row = real('right', 'phrased', ...args)
       .lines.at(-1)
@@ -503,6 +515,14 @@ describe('T16857: one question at a time', () => {
     writeFileSync(file, JSON.stringify({ 'project/export-route': ['x'] }));
     expect(real('right', 'foreign', ...args).stderr).toContain('no phrasings of this set');
   }, 120_000);
+
+  it('keeps no digest of a short answer about the unseen set', () => {
+    const args = ['--set', 'unseen', '--unseen', '--view', 'prose', '--prompts', '1'];
+    const { lines } = real('unseen', 'unseen', ...args, '--choose', 'bm25');
+    const asked = lines.filter(({ answers: some }) => some);
+    expect(asked).toHaveLength(2);
+    for (const line of asked) expect(JSON.stringify(line)).not.toContain('reply_sha256');
+  });
 
   it('asks in a larger set only with a report on it', () => {
     const args = ['--program', 'claude', '--model', 'x', '--size', '1000', '--preview'];

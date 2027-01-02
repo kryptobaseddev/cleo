@@ -84,10 +84,13 @@
  *   not proven   there is no back
  *   failed       something is missing without being named, or is wrong
  * This is asked on the set and on its twin, which has other letters. back can read the code of its
- * module and of this folder and no other file, and it can write nothing. The share of whole texts
+ * module and of this folder, except knowledge-make.mjs, which makes records from seeds, and no
+ * other file, and it can write nothing. A module that carries a generator of its own can still
+ * cheat on made sets: read its source. The share of whole texts
  * that a view leaves out stands apart from the share of values, where one text counts no more
  * than one date. Marks that say the opposite of what back makes of them are found by no program:
- * the report prints three entries beside their records, for a person to compare.
+ * the report prints three entries beside their records, for a person to compare. They are drawn
+ * at random, and so are the choices of 3, 5, 10 and 20 entries; the seed is printed.
  * EXACT WITH THE STORE is a class of its own, beside these. recover(text, get) gives every entry
  * of the text whole, byte for byte, in a new process. get(ref) reads "scope/id" or
  * "scope/id@revision" through the checker, for the same reader, moment and history, and gives
@@ -186,7 +189,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -965,6 +968,13 @@ function spread(list, count) {
   );
 }
 
+/** The same names in an order that a seed fixes. */
+const shuffled = (names, seed) =>
+  names
+    .map((name) => [sha256(`${seed} ${name}`), name])
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([, name]) => name);
+
 /** Every moment at which something begins or ends, and one after all of them. */
 const momentsOf = (records) => [
   ...new Set(
@@ -1158,7 +1168,7 @@ async function checkReads(driver, file, { records }, limits) {
 }
 
 /** The module of a view with the modules beside it that it loads, without those of this folder. */
-function filesBehind({ module, view }) {
+export function filesBehind({ module, view }) {
   const name = view ?? module;
   const own = dirname(SELF);
   const isOurs = isPlain({ ...VIEWS, ...BASELINES }, name) || name.startsWith('broken:');
@@ -1175,7 +1185,7 @@ function filesBehind({ module, view }) {
 }
 /**
  * The flags for a process that reads code only: the module and the code of this folder, but no
- * file of records, and nothing that another process wrote. It can write nothing and start nothing.
+ * file of records, not what makes records from seeds, and nothing that another process wrote. It can write nothing and start nothing.
  */
 function sealOf(reference) {
   const own = dirname(SELF);
@@ -1184,7 +1194,7 @@ function sealOf(reference) {
     ...filesBehind(reference),
     ...code.map((name) => join(own, name)),
     resolvePath(own, '../lib/is-main.mjs'),
-  ];
+  ].filter((file) => basename(file) !== 'knowledge-make.mjs');
   return ['--permission', ...files.map((file) => `--allow-fs-read=${file}`)];
 }
 /** What a view comes from: the digest and the size of its module. */
@@ -1212,18 +1222,17 @@ async function newView(newDriver, files, query) {
 }
 
 /**
- * Three entries with much to show, each alone as the view shows it, beside its record. Marks that
+ * Three entries drawn by a seed, each alone as the view shows it, beside its record. Marks that
  * say the opposite of what back makes of them can be seen here, and by no program.
  */
-function examplesOf(texts) {
+function examplesOf(texts, seed) {
   const alone = texts.filter(
     ({ query, shown, isTwin }) => !isTwin && query.ids && shown.length === 1,
   );
   const byName = new Map(alone.map((one) => [entryOf(one.shown[0]), one]));
-  return [...byName.values()]
-    .sort((a, b) => Object.keys(b.shown[0]).length - Object.keys(a.shown[0]).length)
+  return shuffled([...byName.keys()], `${seed} examples`)
     .slice(0, 3)
-    .map(({ text, shown: [record] }) => ({ text, record }));
+    .map((name) => ({ text: byName.get(name).text, record: byName.get(name).shown[0] }));
 }
 
 /** Gives the files that recover may have: what this reader may see at this moment. */
@@ -1383,6 +1392,16 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, offer
   for (const [turn, id] of spread(entries, limits.ones).entries()) {
     await look(file, { ...viewers[turn % viewers.length].viewer, at: LATEST, ids: [id] });
   }
+  // Several at once, drawn anew for each run, as a chooser gives them. Hidden ones are among them.
+  const seed = randomInt(2 ** 31);
+  for (const { viewer, pure } of viewers) {
+    for (const count of [3, 5, 10, 20]) {
+      const ids = shuffled(entries, [seed, canonical(viewer), count].join()).slice(0, count);
+      const query = { ...viewer, at: LATEST, ids };
+      const text = await look(file, query);
+      if (pure !== null) await alike('view_hidden', pure, query, text);
+    }
+  }
   // One old revision, chosen by name. A view that shows nothing then does not offer it.
   let showsOld = false;
   const { old } = resolve(records, { ...VIEWERS.A, at: LATEST });
@@ -1481,7 +1500,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, offer
     leaves_out: leavesOut && String(leavesOut).slice(0, 200),
     share_of_values: proof && proof.same / proof.values,
     share_of_texts_left_out: proof && proof.texts_left_out / proof.entries,
-    examples: examplesOf(texts),
+    seed_of_choices_and_examples: seed,
+    examples: examplesOf(texts, seed),
     shows_old_revisions: showsOld,
     ...(recovered && { exact_with_store: recovered.isExact, reads: recovered.reads }),
     bytes: bytesOf(twin !== null),

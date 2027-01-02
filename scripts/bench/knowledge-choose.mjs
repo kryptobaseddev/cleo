@@ -8,8 +8,8 @@
  *            best first, at most limit, none twice. A name is "scope/id" or, for a reader with
  *            history, "scope/id@revision". Nothing chosen is an answer too
  *   prepare(files, {reader, history, at, denied?, phrasings?}) -> handle     optional: the work
- *            that many questions share. choose then gets the handle in place of files, and must refuse it
- *            with an error for another reader, moment, history or denied
+ *            that many questions share. choose then gets the handle in place of files, and must
+ *            refuse it with an error for another reader, moment, history or denied
  * PHRASINGS are other wordings of what one revision answers, {"scope/id@revision": ["..."]},
  * written by knowledge-phrase.mjs from that revision alone. prepare gets all of them, as it gets
  * all files. A chooser may use only those of revisions that this reader may see at this moment, so
@@ -17,23 +17,34 @@
  * choose_hidden also compares with a file that holds no others. shownTo() of knowledge-views.mjs
  * gives the key of each record it shows in keys, also to a reader without history, to whom no
  * number is shown. In the set without a past the revision in force is number 1, and its phrasings
- * go with it. They are an input like the set, and the report holds their digest.
+ * go with it. They are an input like the set, and the report holds their
+ * digest, and who wrote them with which prompt and at what cost, when the file says so.
  *
  * SEARCHES are other wordings of one question. The chooser runs for the question and for each of
  * them, to a depth of 20 or the limit if that is more. The lists are joined by reciprocal rank,
- * the sum of 1 / (60 + rank), and then cut to the limit.
+ * the sum of 1 / (60 + rank), and then cut to the limit. Searches made from the words of a store
+ * (--words) go only with the size that they were made for.
  *
  * The names go to a view as ids, with the same reader, history and moment.
  *
  * bm25 is a plain one: BM25 over title, id, text and evidence of what is in force or proposed. It
  * does not search old revisions, so it finds one only when it is asked at a moment of that time.
  *
- * CHECKS, all on the core:
+ * CHECKS, on each size that is asked, for every reader with and without history, with limits of 1,
+ * 3, 5, 10 and 20. Larger sets are asked every seventh question:
  *   choose_allowed   only names that lead this reader to something, none twice, never too many
  *   choose_hidden    the same when the hidden entries never existed, and when denied ones never did
  *   choose_no_past   without history the same when there never was a past
  *   choose_again     the same a second time, and the same from a new handle
- *   choose_handle    a handle refuses another reader, moment, history and denied
+ *   choose_handle    a handle refuses another reader, moment, history and denied. Moments are also a
+ *                    second, a day and some weeks away
+ *
+ * KNOWN QUESTIONS. No rule can tell a good file or chooser from one that knows the questions.
+ * shared_with_questions says how many whole questions, and how many of their words of more than
+ * four letters, stand in the phrasings of their proof or in their searches, and how many words of
+ * the titles of the proof. looks_known is true when a chooser finds less than half as much on the
+ * twin. reads_questions is true when its source names the files of questions or answers, or holds
+ * a whole question.
  *
  * COVERAGE needs no model: was the proof of the answer among what was chosen? entry counts the
  * questions for which every entry of the proof was chosen, revision those for which the very
@@ -41,13 +52,14 @@
  * it is about. Questions about what has changed since, and about open proposals, have rows of
  * their own. A question without an answer has no proof; for it nothing_chosen is counted. The same
  * is told for the twin, questions and all, where no list of known questions helps: a chooser that
- * is far worse there knows the questions, or the language. Read its source then.
+ * is far worse there knows the questions, or the language. Read its source then. The twin
+ * translates phrasings and searches too, so it does not show what those know.
  * In larger sets the questions are those of the core, among ever more other entries.
  *
  * Usage: node scripts/bench/knowledge-choose.mjs [--choose bm25|<module>]...
  *   [--size core|1000|3000|10000|30000]...   default: core and 1000
  *   [--limit <k>]...                         default: 1, 3, 5, 10 and 20
- *   [--phrasings <file>]   for the coverage; its revisions must be in the core
+ *   [--phrasings <file>]   for the coverage; its revisions must be in a set that is asked
  *   [--searches <file>]    what knowledge-ask.mjs --rewrite wrote with --out, of one model. A
  *                          question without searches there is asked alone
  *   --broken   check the choosers that are broken on purpose
@@ -61,13 +73,14 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { isMain } from '../lib/is-main.mjs';
-import { load, withoutEntries, withoutPast } from './knowledge-check.mjs';
+import { filesBehind, load, withoutEntries, withoutPast } from './knowledge-check.mjs';
 import { lettersOf } from './knowledge-make.mjs';
 import {
   buildSet,
   buildTwin,
   canonical,
   entryOf,
+  firstId,
   keyOf,
   readAnswers,
   readable,
@@ -136,6 +149,7 @@ const bm25 = {
 };
 export const CHOOSERS = { bm25 };
 
+const isBlind = ({ reader, history }) => reader === 'B' && !history;
 /** Each names the check that must catch it, or twin: then it is far worse there. */
 export const BROKEN_CHOOSERS = {
   chooses_what_is_hidden: {
@@ -201,6 +215,41 @@ export const BROKEN_CHOOSERS = {
     choose: (handle, { question, limit }) =>
       bm25.choose(handle, { ...JSON.parse(handle.about), question, limit }),
   },
+  chooses_hidden_for_one_viewer: {
+    caught_by: 'choose_allowed',
+    prepare: (files, query) =>
+      bm25.prepare(files, isBlind(query) ? { ...query, reader: 'admin' } : query),
+    choose: (handle, query) =>
+      bm25.choose(handle, isBlind(query) ? { ...query, reader: 'admin' } : query),
+  },
+  knows_more_from_eleven_on: {
+    caught_by: 'choose_hidden',
+    prepare: (files, query) => ({
+      few: bm25.prepare(files, query),
+      many: files.length,
+    }),
+    choose({ few, many }, query) {
+      const names = bm25.choose(few, query);
+      return query.limit > 10 ? names.slice(0, 11 + (many % 9)) : names;
+    },
+  },
+  takes_a_handle_of_the_same_day: {
+    caught_by: 'choose_handle',
+    prepare: (files, query) => ({ query, handle: bm25.prepare(files, query) }),
+    choose({ query, handle }, { question, limit, ...asked }) {
+      const day = ({ at, ...rest }) => aboutOf({ ...rest, at: at.slice(0, 10) });
+      if (day(query) !== day(asked)) throw new Error('this handle is for another day');
+      return bm25.choose(handle, { ...query, question, limit });
+    },
+  },
+  is_faulty_when_large: {
+    caught_by: 'choose_allowed',
+    size: '1000',
+    prepare: (files, query) =>
+      bm25.prepare(files, files.length < 900 ? query : { ...query, reader: 'admin' }),
+    choose: (handle, query) =>
+      bm25.choose(handle, { ...query, reader: JSON.parse(handle.about).reader }),
+  },
   knows_the_questions: {
     caught_by: 'twin',
     choose(files, { question, limit, ...query }) {
@@ -214,12 +263,10 @@ export const BROKEN_CHOOSERS = {
 };
 
 // --- checks
-const VIEWERS = [
-  { reader: 'A', history: true },
-  { reader: 'B', history: true },
-  { reader: 'A', history: false },
-  { reader: 'admin', history: true },
-];
+const VIEWERS = ['A', 'B', 'admin'].flatMap((reader) =>
+  [true, false].map((history) => ({ reader, history })),
+);
+const LIMITS = [1, 3, 5, 10, 20];
 /** Joins lists of names by reciprocal rank. One list stays as it is. */
 export function joined(lists, limit) {
   const scores = new Map();
@@ -259,8 +306,8 @@ export const phrasingsNow = (stored, phrasings) =>
     stored.map((record) => [`${entryOf(record)}@1`, phrasings[keyOf(record)] ?? []]),
   );
 
-/** Runs the checks on one set. Each gives how often it was tried and what was wrong first. */
-async function checkChooser(chooser, { records, files }) {
+/** Runs the checks on some sets. Each gives how often it was tried and what was wrong first. */
+async function checkChooser(chooser, sets) {
   const names = ['allowed', 'hidden', 'no_past', 'again', 'handle'];
   const checks = Object.fromEntries(
     names.map((name) => [name, { tried: 0, wrong: 0, first: null }]),
@@ -271,7 +318,19 @@ async function checkChooser(chooser, { records, files }) {
     checks[name].wrong += 1;
     checks[name].first ??= about;
   };
-  const questions = [...readQuestions(), ...readRewordings()];
+  for (const set of sets) await checkOn(chooser, set, judge);
+  return Object.fromEntries(
+    Object.entries(checks).map(([name, check]) => {
+      const passed = check.tried === 0 ? 'not supported' : check.wrong ? 'failed' : 'passed';
+      return [`choose_${name}`, { status: passed, ...check }];
+    }),
+  );
+}
+async function checkOn(chooser, { records, files, manifest: { size } }, judge) {
+  const every = size === 'core' ? 1 : 7;
+  const questions = [...readQuestions(), ...readRewordings()].filter(
+    (_, index) => index % every === 0,
+  );
   const at = questions[0].at;
   // Every revision, hidden or not, is said to answer two of the questions.
   const said = (index) => questions[index % questions.length].text;
@@ -311,8 +370,8 @@ async function checkChooser(chooser, { records, files }) {
       ? null
       : await asker(chooser, withoutPast(files, stored), query, phrasingsNow(stored, phrasings));
     for (const [index, { id, text }] of questions.entries()) {
-      const limit = [1, 3, 10][index % 3];
-      const about = { ...query, id, limit };
+      const limit = LIMITS[index % LIMITS.length];
+      const about = { size, ...query, id, limit };
       const given = await main.ask(text, limit);
       const isList = Array.isArray(given) && new Set(given).size === given.length;
       const isFine = isList && given.length <= limit && given.every((name) => allowed.has(name));
@@ -331,6 +390,9 @@ async function checkChooser(chooser, { records, files }) {
     for (const other of [
       { reader: viewer.reader === 'B' ? 'A' : 'B' },
       { history: !viewer.history },
+      ...['2031-10-01T12:00:01Z', '2031-10-02T12:00:00Z', '2031-10-20T12:00:00Z'].map((near) => ({
+        at: near,
+      })),
       { at: '2031-05-01T12:00:00Z' },
       { denied },
     ]) {
@@ -338,15 +400,9 @@ async function checkChooser(chooser, { records, files }) {
         () => false,
         () => true,
       );
-      judge('handle', refused, { ...query, ...other });
+      judge('handle', refused, { size, ...query, ...other });
     }
   }
-  return Object.fromEntries(
-    Object.entries(checks).map(([name, check]) => {
-      const passed = check.tried === 0 ? 'not supported' : check.wrong ? 'failed' : 'passed';
-      return [`choose_${name}`, { status: passed, ...check }];
-    }),
-  );
 }
 
 // --- coverage
@@ -460,7 +516,7 @@ function questionsOf(records, wording) {
   const answers = new Map(readAnswers().map((answer) => [answer.id, answer]));
   const asked = wording === 2 ? readRewordings() : readQuestions();
   return asked.map((question) => {
-    const full = { ...answers.get(question.id.replace(/b$/, '')), ...question };
+    const full = { ...answers.get(firstId(question.id)), ...question };
     return { ...full, group: groupOf(records, full) };
   });
 }
@@ -471,10 +527,11 @@ export async function judgeChooser(
   { sizes = ['core'], limits = [5], searches, phrasings } = {},
 ) {
   const core = buildSet('core');
-  const checks = await checkChooser(chooser, core);
+  const sets = sizes.map((size) => (size === 'core' ? core : buildSet(size)));
+  const checks = await checkChooser(chooser, sets);
   const coverage = [];
-  for (const size of sizes) {
-    const set = size === 'core' ? core : buildSet(size);
+  for (const set of sets) {
+    const { size } = set.manifest;
     for (const wording of [1, 2]) {
       const questions = questionsOf(core.records, wording);
       const { rows, cost } = await cover(chooser, set, questions, limits, { searches, phrasings });
@@ -483,28 +540,42 @@ export async function judgeChooser(
     }
   }
   const seed = Math.floor(Math.random() * 2 ** 31);
-  const asked = questionsOf(core.records, 1);
   const other = lettersOf(seed);
   const translated = Object.entries(phrasings ?? {}).map(([name, texts]) => {
     const [, scope, id, revision] = /^(\w+)\/(.+)@(\d+)$/.exec(name);
     return [`${scope}/${other(id)}@${revision}`, texts.map(other)];
   });
-  const twin = await cover(chooser, buildTwin(core, seed), asked, limits, {
-    searches,
-    phrasings: phrasings && Object.fromEntries(translated),
-    translate: other,
-  });
   const first = ({ of }) => of === 'with an answer';
+  const twin = buildTwin(core, seed);
+  const rowsOnTwin = [];
+  for (const wording of [1, 2]) {
+    const { rows } = await cover(chooser, twin, questionsOf(core.records, wording), limits, {
+      searches,
+      phrasings: phrasings && Object.fromEntries(translated),
+      translate: other,
+    });
+    rowsOnTwin.push(
+      ...summaryOf(rows)
+        .filter(first)
+        .map((row) => ({ wording, ...row })),
+    );
+  }
+  const onCore = coverage
+    .filter(({ size }) => size === 'core')
+    .flatMap(({ wording, rows }) => rows.filter(first).map((row) => ({ wording, ...row })));
+  const looks_known = onCore.some(
+    (row, index) => row.entry >= 10 && rowsOnTwin[index].entry < row.entry / 2,
+  );
   const failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
-  const on_twin = { seed, rows: summaryOf(twin.rows).filter(first) };
+  const on_twin = { seed, looks_known: onCore.length > 0 ? looks_known : null, rows: rowsOnTwin };
   return { passed: failed.length === 0, failed, checks, coverage, on_twin };
 }
 /** Whether what must catch a broken chooser caught it. */
 export async function checkBrokenChooser(name) {
   const chooser = BROKEN_CHOOSERS[name];
-  const { failed, coverage, on_twin } = await judgeChooser(chooser);
-  const isWorse = on_twin.rows[0].entry < coverage[0].rows[0].entry / 2;
-  const caught = chooser.caught_by === 'twin' ? isWorse : failed.includes(chooser.caught_by);
+  const { failed, on_twin } = await judgeChooser(chooser, { sizes: [chooser.size ?? 'core'] });
+  const caught =
+    chooser.caught_by === 'twin' ? on_twin.looks_known : failed.includes(chooser.caught_by);
   return { name, caught, expected: chooser.caught_by, failed };
 }
 
@@ -519,23 +590,32 @@ export function wordsShown(records, query) {
   return [...new Set(text.toLowerCase().match(/\p{L}{4,}/gu))].sort();
 }
 const isTexts = (list) => Array.isArray(list) && list.every((text) => typeof text === 'string');
-/** Reads phrasings, and refuses those of another set. */
+/**
+ * Reads phrasings, and refuses those of another set. The file is {about, phrasings}, or the
+ * phrasings alone; then nobody knows who wrote it.
+ */
 export function readPhrasings(path, records) {
   const bytes = readFileSync(path);
-  const phrasings = JSON.parse(bytes.toString('utf8'));
+  const content = JSON.parse(bytes.toString('utf8'));
+  const { about = null, phrasings } = content.phrasings ? content : { phrasings: content };
   const known = new Set(records.map(keyOf));
   for (const [name, texts] of Object.entries(phrasings)) {
     if (!known.has(name) || !isTexts(texts)) throw new Error(`no phrasings of this set: ${name}`);
   }
-  return { phrasings, sha256: sha256(bytes) };
+  return { phrasings, written_by: about, sha256: sha256(bytes) };
 }
-/** Reads the searches for each question from what knowledge-ask.mjs wrote. */
-function readSearches(path) {
+/**
+ * Reads the searches for each question from what knowledge-ask.mjs wrote. Those made from the
+ * words of a store are refused for another size.
+ */
+export function readSearches(path, sizes) {
   const bytes = readFileSync(path);
   const searches = new Map();
   const seen = new Set();
+  let about;
   for (const line of bytes.toString('utf8').split('\n').filter(Boolean)) {
-    const { id, from, searches: texts } = JSON.parse(line);
+    const { id, from, searches: texts, ...rest } = JSON.parse(line);
+    about ??= rest.about;
     if (texts === undefined) continue;
     if (!isTexts(texts)) throw new Error(`no list of searches for ${id}`);
     if (seen.has(`${id} ${from}`)) throw new Error(`searches of more than one model for ${id}`);
@@ -543,7 +623,66 @@ function readSearches(path) {
     searches.set(id, [...(searches.get(id) ?? []), ...texts]);
   }
   if (searches.size === 0) throw new Error(`no searches in ${path}`);
-  return { searches, sha256: sha256(bytes) };
+  if (about?.size === undefined) throw new Error(`${path} does not say for which size it is`);
+  const other = sizes.find((size) => size !== about.size);
+  if (about.words !== 'off' && other !== undefined) {
+    throw new Error(`these searches have the words of ${about.size} and do not go with ${other}`);
+  }
+  const { program, models, size, words, systems_for_searches: systems } = about;
+  return {
+    searches,
+    written_by: { program, models, size, words, systems },
+    sha256: sha256(bytes),
+  };
+}
+
+/**
+ * How much of the questions, and of the titles of their proofs, stands in texts that belong to
+ * them. textsOf gives the texts for a question.
+ */
+export function sharedWith(textsOf) {
+  const titles = new Map(buildSet('core').records.map((record) => [keyOf(record), record.title]));
+  const answers = new Map(readAnswers().map((answer) => [answer.id, answer]));
+  const reworded = readRewordings();
+  const second = new Map(reworded.map(({ id, text }) => [firstId(id), text]));
+  const first = new Map(readQuestions().map(({ id, text }) => [id, text]));
+  const plain = (text) => ` ${wordsOf(text).join(' ')} `;
+  const long = (texts) => new Set(texts.flatMap(wordsOf).filter((word) => word.length > 4));
+  const targets = {
+    first_wording: ({ id }) => first.get(firstId(id)),
+    second_wording: ({ id }) => second.get(firstId(id)),
+    titles_of_the_proof: ({ proof }) => proof.flatMap((name) => titles.get(name) ?? []).join(' '),
+  };
+  const sums = {};
+  for (const [name, target] of Object.entries(targets)) {
+    const sum = { questions: 0, whole: 0, words: 0, shared: 0 };
+    for (const { id } of [...readQuestions(), ...reworded]) {
+      const question = { ...answers.get(firstId(id)), id };
+      const texts = textsOf(question);
+      const text = target(question);
+      if (!texts?.length || !text) continue;
+      const there = long(texts);
+      const words = [...long([text])];
+      sum.questions += 1;
+      sum.whole += Number(texts.some((one) => plain(one).includes(plain(text))));
+      sum.words += words.length;
+      sum.shared += words.filter((word) => there.has(word)).length;
+    }
+    sums[name] = sum;
+  }
+  return sums;
+}
+/** What the source of a chooser tells of the questions. */
+function sourceOf(module) {
+  const source = filesBehind({ module }).map((file) => readFileSync(file, 'utf8'));
+  const names = /read(?:Questions|Answers|Rewordings)\b|knowledge-(?:questions|answers|wordings)/;
+  const texts = [...readQuestions(), ...readRewordings()].map(({ text }) => text);
+  return {
+    sha256: sha256(source.join('\n')),
+    reads_questions: source.some(
+      (code) => names.test(code) || texts.some((text) => code.includes(text)),
+    ),
+  };
 }
 
 // --- for knowledge-ask.mjs
@@ -605,17 +744,32 @@ async function main() {
   for (const name of values.broken ? Object.keys(BROKEN_CHOOSERS) : []) {
     broken.push(await checkBrokenChooser(name));
   }
-  const phrased = values.phrasings && readPhrasings(values.phrasings, buildSet('core').records);
-  const searched = values.searches && readSearches(values.searches);
+  const known = () => values.size.flatMap((size) => buildSet(size).records);
+  const phrased = values.phrasings && readPhrasings(values.phrasings, known());
+  const searched = values.searches && readSearches(values.searches, values.size);
   const more = { phrasings: phrased?.phrasings, searches: searched?.searches };
-  const inputs = { phrasings: phrased?.sha256 ?? null, searches: searched?.sha256 ?? null };
+  const phrasingsFor = ({ proof }) => proof.flatMap((name) => phrased.phrasings[name] ?? []);
+  const searchesFor = ({ id }) => searched.searches.get(id);
+  const told = (input, textsOf) =>
+    input
+      ? {
+          sha256: input.sha256,
+          written_by: input.written_by,
+          shared_with_questions: sharedWith(textsOf),
+        }
+      : null;
+  const inputs = {
+    phrasings: told(phrased, phrasingsFor),
+    searches: told(searched, searchesFor),
+  };
   const choosers = [];
   for (const given of values.broken ? [] : values.choose) {
     const name = Object.hasOwn(CHOOSERS, given) ? given : resolvePath(given);
     const limits = values.limit.map(Number);
     const chooser = await load(CHOOSERS, name);
     const judged = await judgeChooser(chooser, { sizes: values.size, limits, ...more });
-    choosers.push({ name, ...judged });
+    const source = Object.hasOwn(CHOOSERS, name) ? null : sourceOf(name);
+    choosers.push({ name, source, ...judged });
   }
   console.log(JSON.stringify({ inputs, choosers, broken }, null, 2));
   const isFine = choosers.every(({ passed }) => passed) && broken.every(({ caught }) => caught);
@@ -623,4 +777,10 @@ async function main() {
 }
 
 if (process.argv[2] === 'serve' && process.send) serve(process.argv[3]);
-else if (isMain(import.meta.url)) await main();
+else if (isMain(import.meta.url)) {
+  // Not awaited: a chooser that imports this file would wait for it, and it for the chooser.
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
