@@ -19,6 +19,7 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -30,6 +31,8 @@ import { dirname, join, resolve } from 'node:path';
 import type { WorktreeIncludePattern } from '@cleocode/contracts';
 import {
   type CopyOptsNapi,
+  type CopyResultNapi,
+  copyFilteredIncludes,
   type IncludePatternNapi,
   applyInclude as napiApplyInclude,
   readWorktreeInclude as napiReadWorktreeInclude,
@@ -182,15 +185,31 @@ export function applyIncludePatterns(
   projectRoot: string,
   worktreePath: string,
 ): WorktreeIncludePattern[] {
-  // Filter to non-negated patterns only.
+  // Native code treats an empty list as a bulk copy. Only positive rules
+  // can select files, but selection needs the complete ordered rule list.
   const nonNegated = patterns.filter((p) => !p.negated);
   if (nonNegated.length === 0) return [];
-
-  // Map TS types to the NAPI IncludePatternNapi shape.
-  const napiPatterns: IncludePatternNapi[] = nonNegated.map((p) => ({
-    pattern: p.pattern,
-    isNegation: false,
-  }));
+  const filtered = nonNegated.length !== patterns.length;
+  const napiPatterns: IncludePatternNapi[] = [];
+  for (const { pattern, negated } of patterns) {
+    napiPatterns.push({ pattern, isNegation: negated });
+    // The native walker matches leaves. Make a selected or excluded
+    // directory cover its descendants at the same position in the list.
+    if (
+      filtered &&
+      !pattern.endsWith('/**') &&
+      (pattern.endsWith('/') ||
+        negated ||
+        (!hasGlobMagic(pattern) &&
+          lstatSync(join(projectRoot, pattern), { throwIfNoEntry: false })?.isDirectory()))
+    ) {
+      const dir = pattern.replace(/\/$/, '');
+      napiPatterns.push({
+        pattern: (!dir.includes('/') ? '**/' : '') + dir + '/**',
+        isNegation: negated,
+      });
+    }
+  }
 
   const opts: CopyOptsNapi = {
     force: false,
@@ -206,40 +225,36 @@ export function applyIncludePatterns(
       .map((p) => p.pattern),
   );
 
+  let result: CopyResultNapi;
   try {
-    // T12685: a static import. This module is ESM, where a bare `require()`
-    // threw "require is not defined" on every call and silently routed every
-    // worktree through the literal-only legacy symlinker below.
-    const result = napiApplyInclude(napiPatterns, projectRoot, worktreePath, opts);
-
-    const failedSet = new Set(result.failedPaths);
-    if (failedSet.size > 0) {
-      process.stderr.write(
-        `[worktree] include-pattern copy failed for: ${[...failedSet].join(', ')}\n`,
-      );
-    }
-
-    // Literal patterns are reported per path. The binding returns counts,
-    // not the matched paths, so a glob is reported as applied when the bulk
-    // copy materialised at least one file and nothing failed.
-    const bulkCopied = result.copiedCount > 0 && failedSet.size === 0;
-    return nonNegated
-      .filter((p) =>
-        hasGlobMagic(p.pattern)
-          ? bulkCopied
-          : !preexisting.has(p.pattern) &&
-            !failedSet.has(p.pattern) &&
-            existsSync(resolve(worktreePath, p.pattern)),
-      )
-      .map((p) => ({ pattern: p.pattern, negated: false }));
+    result = napiApplyInclude(napiPatterns, projectRoot, worktreePath, opts);
   } catch (err) {
-    // NAPI not available (missing binary, etc.) — fall back to symlinks.
     const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(
-      `[worktree] napi.applyInclude unavailable, falling back to symlinks: ${message}\n`,
-    );
-    return applyIncludePatternsLegacy(patterns, projectRoot, worktreePath);
+    process.stderr.write(`[worktree] napi.applyInclude unavailable, falling back: ${message}\n`);
+    if (!filtered) return applyIncludePatternsLegacy(patterns, projectRoot, worktreePath);
+    result = copyFilteredIncludes(napiPatterns, projectRoot, worktreePath);
   }
+
+  const failedSet = new Set(result.failedPaths);
+  if (failedSet.size > 0) {
+    process.stderr.write(
+      `[worktree] include-pattern copy failed for: ${[...failedSet].join(', ')}\n`,
+    );
+  }
+
+  // Literal patterns are reported per path. The binding returns counts,
+  // not the matched paths, so a glob is reported as applied when the bulk
+  // copy materialised at least one file and nothing failed.
+  const bulkCopied = result.copiedCount > 0 && failedSet.size === 0;
+  return nonNegated
+    .filter((p) =>
+      hasGlobMagic(p.pattern)
+        ? bulkCopied
+        : !preexisting.has(p.pattern) &&
+          !failedSet.has(p.pattern) &&
+          existsSync(resolve(worktreePath, p.pattern)),
+    )
+    .map((p) => ({ pattern: p.pattern, negated: false }));
 }
 
 /**

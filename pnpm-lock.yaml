@@ -954,6 +954,9 @@ importers:
       '@cleocode/paths':
         specifier: workspace:*
         version: link:../paths
+      ignore:
+        specifier: 7.0.5
+        version: 7.0.5
     devDependencies:
       '@cleocode/core':
         specifier: workspace:*

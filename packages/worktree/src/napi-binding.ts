@@ -29,10 +29,20 @@
  * @task T11580
  */
 
-import { cpSync, existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import {
+  constants,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require_ = createRequire(import.meta.url);
@@ -497,6 +507,65 @@ export function createTestFallbackNativeModule(): WorktreeNapiModule {
   return fallback;
 }
 
+/**
+ * Copy selected regular files when the native matcher is unavailable.
+ * Each rule matches independently so a child exclusion can override a selected
+ * parent. Never follow a directory link on either side of the copy.
+ */
+export function copyFilteredIncludes(
+  patterns: readonly IncludePatternNapi[],
+  source: string,
+  destination: string,
+): CopyResultNapi {
+  const ignore: typeof import('ignore') = require_('ignore');
+  const rules = patterns
+    .map(({ pattern, isNegation }) => ({
+      matcher: ignore({ ignorecase: false }).add(pattern),
+      isNegation,
+    }))
+    .reverse();
+  const result: CopyResultNapi = {
+    copiedCount: 0,
+    skippedCount: 0,
+    failedPaths: [],
+    totalBytes: 0,
+  };
+  const pending = [''];
+  while (pending.length) {
+    const dir = pending.pop();
+    if (dir === undefined) break;
+    for (const entry of readdirSync(join(source, dir), { withFileTypes: true })) {
+      const name = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (resolve(source, name) !== resolve(destination)) pending.push(name);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const key = name.split(sep).join('/');
+      const match = rules.find((rule) => rule.matcher.ignores(key));
+      if (!match || match.isNegation) continue;
+      try {
+        let parent = destination;
+        for (const part of dir.split(sep).filter(Boolean)) {
+          parent = join(parent, part);
+          if (!lstatSync(parent, { throwIfNoEntry: false })) mkdirSync(parent);
+          if (!lstatSync(parent).isDirectory()) throw new Error('Expected a worktree directory');
+        }
+        const target = join(destination, name);
+        if (lstatSync(target, { throwIfNoEntry: false })) {
+          result.skippedCount++;
+          continue;
+        }
+        copyFileSync(join(source, name), target, constants.COPYFILE_EXCL);
+        result.copiedCount++;
+      } catch {
+        result.failedPaths.push(key);
+      }
+    }
+  }
+  return result;
+}
+
 function createTestFallbackNativeModuleImpl(): WorktreeNapiModule {
   const copyPathsParallelFallback: WorktreeNapiModule['copyPathsParallel'] = (
     srcDir,
@@ -532,19 +601,10 @@ function createTestFallbackNativeModuleImpl(): WorktreeNapiModule {
     destroyWorktree() {
       return { removed: false, branchDeleted: false };
     },
-    readWorktreeInclude(repoRoot) {
-      const includePath = join(repoRoot, '.worktreeinclude');
-      if (!existsSync(includePath)) return [];
-      return readFileSync(includePath, 'utf-8')
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0 && !line.startsWith('#'))
-        .map((line) => ({
-          pattern: line.startsWith('!') ? line.slice(1) : line,
-          isNegation: line.startsWith('!'),
-        }));
-    },
+    readWorktreeInclude: readIncludeFile,
     applyInclude(patterns, srcDir, destDir, opts) {
+      if (patterns.some((p) => p.isNegation))
+        return copyFilteredIncludes(patterns, srcDir, destDir);
       return copyPathsParallelFallback(
         srcDir,
         destDir,
@@ -595,8 +655,30 @@ export const copyPathsParallel: WorktreeNapiModule['copyPathsParallel'] = (
 export const destroyWorktree: WorktreeNapiModule['destroyWorktree'] = (opts) =>
   getNative().destroyWorktree(opts);
 
-export const readWorktreeInclude: WorktreeNapiModule['readWorktreeInclude'] = (repoRoot) =>
-  getNative().readWorktreeInclude(repoRoot);
+// Keep the fallback parser in step with worktrunk-core/src/worktreeinclude.rs.
+function readIncludeFile(repoRoot: string): IncludePatternNapi[] {
+  const includePath = join(repoRoot, '.worktreeinclude');
+  if (!existsSync(includePath)) return [];
+  return readFileSync(includePath, 'utf-8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+    .map((line) => ({
+      pattern: line.startsWith('!') ? line.slice(1) : line,
+      isNegation: line.startsWith('!'),
+    }));
+}
+
+/** Read rules in source order even when the native addon cannot be loaded. */
+export const readWorktreeInclude: WorktreeNapiModule['readWorktreeInclude'] = (repoRoot) => {
+  let native: WorktreeNapiModule;
+  try {
+    native = getNative();
+  } catch {
+    return readIncludeFile(repoRoot);
+  }
+  return native.readWorktreeInclude(repoRoot);
+};
 
 export const applyInclude: WorktreeNapiModule['applyInclude'] = (patterns, srcDir, destDir, opts) =>
   getNative().applyInclude(patterns, srcDir, destDir, opts);

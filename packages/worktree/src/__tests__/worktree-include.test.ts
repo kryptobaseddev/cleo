@@ -13,6 +13,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import * as binding from '../napi-binding.js';
 import { applyIncludePatterns, loadWorktreeIncludePatterns } from '../worktree-include.js';
 
 function makeTmpDir(prefix: string): string {
@@ -241,6 +242,95 @@ describe('applyIncludePatterns — native copy path (T12685)', () => {
       expect(readFileSync(target, 'utf-8')).toBe('native');
     } finally {
       stderrSpy.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ordered worktree exclusions (T16901)', () => {
+  it.each(['binding', 'fallback'])('copies allowed leaves only via %s', (mode) => {
+    const base = makeTmpDir('worktree-exclusions');
+    const src = join(base, 'source');
+    const dst = join(base, 'worktree');
+    const apply = vi.spyOn(binding, 'applyInclude');
+    if (mode === 'fallback')
+      apply.mockImplementation(() => {
+        throw new Error('synthetic loader failure');
+      });
+    try {
+      mkdirSync(join(src, 'shared', 'private'), { recursive: true });
+      mkdirSync(join(dst, 'shared'), { recursive: true });
+      writeFileSync(join(src, 'shared', 'public.txt'), 'permitted');
+      writeFileSync(join(src, 'shared', 'private', 'record.txt'), 'omit');
+      writeFileSync(join(src, 'shared', '.local'), 'omit');
+      writeFileSync(join(src, 'shared', 'keep.local'), 'allowed again');
+      writeFileSync(join(src, 'shared', 'existing.txt'), 'source');
+      writeFileSync(join(dst, 'shared', 'existing.txt'), 'unchanged');
+      writeFileSync(
+        join(src, '.worktreeinclude'),
+        'shared/**\n!private/\n!*.local\nshared/keep.local\n',
+      );
+      applyIncludePatterns(loadWorktreeIncludePatterns(src), src, dst);
+      expect(apply).toHaveBeenCalledOnce();
+      expect(apply.mock.calls[0]?.[0]).toEqual(
+        expect.arrayContaining([
+          { pattern: 'private/', isNegation: true },
+          { pattern: '*.local', isNegation: true },
+        ]),
+      );
+      expect(readFileSync(join(dst, 'shared', 'public.txt'), 'utf8')).toBe('permitted');
+      expect(readFileSync(join(dst, 'shared', 'keep.local'), 'utf8')).toBe('allowed again');
+      expect(readFileSync(join(dst, 'shared', 'existing.txt'), 'utf8')).toBe('unchanged');
+      expect(existsSync(join(dst, 'shared', '.local'))).toBe(false);
+      expect(existsSync(join(dst, 'shared', 'private'))).toBe(false);
+    } finally {
+      apply.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['binding', 'fallback'])('never links a whole selected folder via %s', (mode) => {
+    const base = makeTmpDir('worktree-folder');
+    const src = join(base, 'source');
+    const dst = join(base, 'worktree');
+    const apply = vi.spyOn(binding, 'applyInclude');
+    if (mode === 'fallback')
+      apply.mockImplementation(() => {
+        throw new Error('synthetic loader failure');
+      });
+    try {
+      mkdirSync(join(src, 'folder'), { recursive: true });
+      mkdirSync(dst);
+      writeFileSync(join(src, 'folder', 'one'), 'yes');
+      writeFileSync(join(src, 'folder', 'two'), 'no');
+      applyIncludePatterns(
+        [
+          { pattern: 'folder', negated: false },
+          { pattern: 'folder/two', negated: true },
+        ],
+        src,
+        dst,
+      );
+      expect(lstatSync(join(dst, 'folder')).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(dst, 'folder', 'one'), 'utf8')).toBe('yes');
+      expect(existsSync(join(dst, 'folder', 'two'))).toBe(false);
+    } finally {
+      apply.mockRestore();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('never invokes bulk copy for an empty or all-negative list', () => {
+    const apply = vi.spyOn(binding, 'applyInclude');
+    const base = makeTmpDir('worktree-empty');
+    try {
+      const dst = join(base, 'destination');
+      expect(applyIncludePatterns([], base, dst)).toEqual([]);
+      expect(applyIncludePatterns([{ pattern: '*', negated: true }], base, dst)).toEqual([]);
+      expect(apply).not.toHaveBeenCalled();
+      expect(existsSync(dst)).toBe(false);
+    } finally {
+      apply.mockRestore();
       rmSync(base, { recursive: true, force: true });
     }
   });
