@@ -338,7 +338,7 @@ fn with_rules(
 /// knows the path decides: `Some(true)` ignores it, `Some(false)` keeps it.
 fn decide(mut layer: Option<&Arc<Layer>>, path: &Path, is_folder: bool) -> Option<bool> {
     while let Some(one) = layer {
-        if let Some(decision) = one.rules.decide(path, is_folder) {
+        if let Some(decision) = one.rules.ignores(path, is_folder) {
             return Some(decision);
         }
         layer = one.above.as_ref();
@@ -360,7 +360,7 @@ impl Folder {
                     self.repository
                         .general
                         .iter()
-                        .find_map(|one| one.decide(path, is_folder))
+                        .find_map(|one| one.ignores(path, is_folder))
                 })
                 .unwrap_or(false)
         };

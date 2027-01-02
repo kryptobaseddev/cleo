@@ -32,7 +32,7 @@ pub(crate) enum Rules {
 
 impl Rules {
     /// Asks for a path: `Some(true)` ignores it, `Some(false)` keeps it.
-    pub(crate) fn decide(&self, path: &Path, is_folder: bool) -> Option<bool> {
+    pub(crate) fn ignores(&self, path: &Path, is_folder: bool) -> Option<bool> {
         let Self::Known(parts) = self else {
             return Some(true);
         };
