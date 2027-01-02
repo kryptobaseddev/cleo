@@ -49,19 +49,15 @@ import {
   resolveCorePackageMigrationsFolder,
 } from '../store/resolve-migrations-folder.js';
 import { auditGlobalDelivery } from '../system/global-delivery.js';
-
-/** Semver regex matching `x.y.z`, optional `-prerelease`, optional `+build`. */
-const SEMVER_PATTERN =
-  /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+import {
+  compareSemverVersions,
+  LEGACY_GLOBAL_DB_FILES,
+  LEGACY_PROJECT_DB_FILES,
+  parseSemver,
+} from './install-facts.js';
 
 /** Filename of the passive update check cache under `<state>`. */
 const UPDATE_CACHE_FILENAME = 'update-check.json';
-
-/** Legacy pre-E6 project SQLite filenames. */
-const LEGACY_PROJECT_DB_FILES = ['tasks.db', 'brain.db', 'conduit.db'] as const;
-
-/** Legacy pre-E6 global SQLite filenames. */
-const LEGACY_GLOBAL_DB_FILES = ['nexus.db', 'signaldock.db', 'skills.db'] as const;
 
 /** Legacy JSON data files checked by preflight. */
 const LEGACY_JSON_FILES = ['todo.json', 'todo-archive.json', 'sessions.json'] as const;
@@ -93,52 +89,6 @@ export interface OnboardingDetectOptions {
   readonly detectProviders?: () => DetectionResult[];
   /** Override ISO timestamp for deterministic reports. */
   readonly now?: string;
-}
-
-/** Parse a semver/CalVer version string into numeric core + prerelease parts. */
-function parseSemver(version: string): { core: [number, number, number]; pre: string[] } | null {
-  const match = SEMVER_PATTERN.exec(version.trim());
-  if (!match) return null;
-  return {
-    core: [Number(match[1]), Number(match[2]), Number(match[3])],
-    pre: match[4] ? match[4].split('.') : [],
-  };
-}
-
-/** Compare prerelease identifier arrays per SemVer 2.0.0. */
-function comparePrerelease(a: readonly string[], b: readonly string[]): number {
-  if (a.length === 0 || b.length === 0) return b.length - a.length;
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    const x = a[i] ?? '';
-    const y = b[i] ?? '';
-    if (x === y) continue;
-    const xNum = /^\d+$/.test(x);
-    const yNum = /^\d+$/.test(y);
-    if (xNum && yNum) return Number(x) < Number(y) ? -1 : 1;
-    if (xNum !== yNum) return xNum ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return Math.sign(a.length - b.length);
-}
-
-/**
- * Compare two semver/CalVer version strings by precedence.
- *
- * @param a - First version string.
- * @param b - Second version string.
- * @returns `-1` if `a < b`, `0` if equal, `1` if `a > b`, or `null` if invalid.
- */
-export function compareSemverVersions(a: string, b: string): -1 | 0 | 1 | null {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return null;
-  for (let i = 0; i < 3; i++) {
-    const x = pa.core[i] ?? 0;
-    const y = pb.core[i] ?? 0;
-    if (x !== y) return x < y ? -1 : 1;
-  }
-  const pre = comparePrerelease(pa.pre, pb.pre);
-  return pre === 0 ? 0 : pre < 0 ? -1 : 1;
 }
 
 /**

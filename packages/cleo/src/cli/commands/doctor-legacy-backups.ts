@@ -20,7 +20,8 @@
 import type { LegacyBackupScanResult } from '@cleocode/contracts';
 import { pruneLegacyBackups, scanLegacyBackups } from '@cleocode/core/doctor/legacy-backups.js';
 import { getProjectRoot } from '@cleocode/core/project-scope';
-import { defineCommand } from '../lib/define-cli-command.js';
+import { getCleoHome } from '@cleocode/paths';
+import { type ArgDef, defineCommand } from '../lib/define-cli-command.js';
 import { cliOutput } from '../renderers/index.js';
 
 /**
@@ -114,4 +115,34 @@ export const doctorLegacyBackupsCommand = defineCommand({
       process.exitCode = 1;
     }
   },
+});
+
+/** Report the former startup cleanup targets without loading the provider registry. */
+export async function emitLegacyDatabaseScan(dryRun: boolean): Promise<void> {
+  const { scanLegacyGlobalFiles, scanStrayProjectNexus } = await import(
+    '@cleocode/core/store/cleanup-legacy.js'
+  );
+  const cleoHome = getCleoHome();
+  const projectRoot = getProjectRoot();
+  const { files } = scanLegacyGlobalFiles(cleoHome);
+  cliOutput(
+    {
+      cleoHome,
+      projectRoot,
+      legacy: { removed: 0, files },
+      stray: scanStrayProjectNexus(projectRoot),
+      dryRun,
+    },
+    { command: 'doctor', operation: 'doctor.scan-stray-nexus-dbs' },
+  );
+}
+
+/** The scan accepts only read-only flags. Preflight rejects mixed repair requests. */
+export const legacyDatabaseScanCommand = defineCommand<Record<string, ArgDef>>({
+  meta: { name: 'doctor' },
+  args: {
+    'scan-stray-nexus-dbs': { type: 'boolean' },
+    'dry-run': { type: 'boolean' },
+  },
+  run: ({ args }) => emitLegacyDatabaseScan(args['dry-run'] === true),
 });

@@ -89,6 +89,7 @@ import {
   UnreadableNexusDevice,
 } from './nexus-device.js';
 import { retryNexusDeviceEnds } from './nexus-logout.js';
+import { checkedNexusRequest, type NexusCheckedCredential } from './nexus-receipt.js';
 import type { NexusVaultState } from './nexus-vault-state.js';
 import { deviceEnrollmentMessage } from './signing.js';
 import { uuidv7 } from './uuidv7.js';
@@ -651,17 +652,20 @@ async function sendEnrol(
   return { result: data, status };
 }
 
-/** E2 with a bearer: `ok` (200), `refused` (401) or `unknown` (anything else). */
+/**
+ * E2 with a bearer: `ok` (200), `refused` (401) or `unknown` (anything else).
+ * With `stored`, the stored credential that `bearer` is, the answer is kept as a receipt.
+ */
 async function probe(
   ctx: Ctx,
   bearer: string,
+  stored?: NexusCheckedCredential,
 ): Promise<{ readonly state: 'ok' | 'refused' | 'unknown'; readonly whoami: Whoami | null }> {
   try {
-    const whoami = await client(ctx, bearer, ctx.whoamiTimeoutMs).request(
-      'GET',
-      '/v1/whoami',
-      whoamiSchema,
-    );
+    const http = client(ctx, bearer, ctx.whoamiTimeoutMs);
+    const whoami = stored
+      ? await checkedNexusRequest(stored, http, 'GET', '/v1/whoami', whoamiSchema)
+      : await http.request('GET', '/v1/whoami', whoamiSchema);
     return { state: 'ok', whoami };
   } catch (err) {
     if (err instanceof NexusError && err.status === 401) return { state: 'refused', whoami: null };
@@ -1121,7 +1125,7 @@ async function finish(
   }
   const bearer = device.currentBearer();
   if (bearer === null) return null;
-  const confirmed = await probe(ctx, bearer);
+  const confirmed = await probe(ctx, bearer, { store: ctx.devices, device });
   if (confirmed.state !== 'ok') {
     warnings.push('the device credential was stored, but Cleo Nexus could not confirm it yet');
   }
@@ -1286,6 +1290,7 @@ async function setUpAccount(
   const account = await provisionNexusAccount({
     apiUrl: ctx.apiUrl,
     fetch: ctx.fetch,
+    deviceStore: ctx.devices,
     device,
     vaultState: state,
   });
@@ -1384,7 +1389,7 @@ export async function upgradeNexusSession(
   // first; that call does not consume the session.
   let userId = session.user?.id ?? null;
   if (userId === null) {
-    const me = await probe(ctx, session.bearer());
+    const me = await probe(ctx, session.bearer(), { store: ctx.sessions, session });
     if (me.whoami === null) {
       const again = await ctx.sessions.get(ctx.apiUrl);
       if (again === null) return { outcome: 'no-session', device: null, warnings };
@@ -1446,7 +1451,7 @@ export async function upgradeNexusSession(
 
   // Step 4 with the stored session, after the intent is persisted: it must
   // still name the same user.
-  const me = await probe(ctx, session.bearer());
+  const me = await probe(ctx, session.bearer(), { store: ctx.sessions, session });
   if (me.whoami === null || me.whoami.user.id !== userId) {
     await clearIntent(ctx, userId, owner);
     if (me.state === 'unknown') {

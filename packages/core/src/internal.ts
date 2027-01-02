@@ -645,7 +645,6 @@ export { exportBrainAsGexf, exportBrainAsJson } from './memory/brain-export.js';
 export type {
   ConsolidationResult,
   DecayResult,
-  EvictionRecord,
   PromotionRecord,
   PromotionResult,
   RunConsolidationResult,
@@ -775,6 +774,7 @@ export {
   getMemoryQualityReport,
   trackMemoryUsage,
 } from './memory/quality-feedback.js';
+export type { EvictionRecord } from './memory/stale-eviction.js';
 // Metrics
 export {
   autoRecordDispatchTokenUsage,
@@ -1531,9 +1531,8 @@ export type { LegacyCleanupResult, StrayNexusCleanupResult } from './store/clean
 export {
   detectAndRemoveLegacyGlobalFiles,
   detectAndRemoveStrayProjectNexus,
-  getCleanupMarkerPath,
-  isCleanupMarkerSet,
-  setCleanupMarker,
+  scanLegacyGlobalFiles,
+  scanStrayProjectNexus,
 } from './store/cleanup-legacy.js';
 // DocsAccessor — unified llmtxt + manifest interface (T9063 · ADR-068 · ADR-069)
 export type { DocsAccessorImplOptions } from './store/docs-accessor-impl.js';

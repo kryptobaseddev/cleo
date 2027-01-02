@@ -208,7 +208,9 @@ describe('cleo memory consolidate refuses by default (T13058)', () => {
     mockRunConsolidation.mockResolvedValueOnce({ deduplicated: 0 });
     await runCommand('consolidate', { apply: true });
 
-    expect(mockRunConsolidation).toHaveBeenCalledWith('/mock/project', null, 'session_end');
+    expect(mockRunConsolidation).toHaveBeenCalledWith('/mock/project', null, 'session_end', {
+      learnWeights: true,
+    });
     expect(mockCliOutput).toHaveBeenCalledOnce();
     expect(process.exitCode).toBeUndefined();
   });

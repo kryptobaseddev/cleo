@@ -47,6 +47,7 @@ import {
   NexusDeviceStore,
 } from './nexus-device.js';
 import { ensureNexusDeviceCredential, type NexusDeviceFlowOptions } from './nexus-enrol.js';
+import { beginNexusCheck, checkedNexusRequest, recordNexusAnswer } from './nexus-receipt.js';
 
 /** Options for {@link rotateNexusDeviceCredential}. */
 export interface NexusDeviceRotateOptions extends NexusDeviceFlowOptions {
@@ -174,6 +175,10 @@ export async function rotateNexusDeviceCredential(
   let pendingRefused = false;
   if (prepared.resumed) {
     let probe: z.infer<typeof whoamiAnswerSchema> | null = null;
+    // T16860: the receipt is about the pending credential, which the store calls its own only
+    // once it is promoted. So a refusal is not kept: it would speak of the current one.
+    const asked = { store: devices, device: handle.device };
+    const check = beginNexusCheck(asked);
     try {
       const http = new Http({ baseUrl: apiUrl, token: newToken, fetch, maxAttempts: 1 });
       probe = await http.request('GET', '/v1/whoami', whoamiAnswerSchema);
@@ -186,6 +191,8 @@ export async function rotateNexusDeviceCredential(
     if (credentialId) {
       const promoted = await promote(credentialId);
       if (!promoted) warnings.push(changedWarning);
+      const device = promoted ? await devices.get(apiUrl, userId) : null;
+      await recordNexusAnswer(device ? { store: devices, device } : asked, check, device && probe);
       return {
         apiUrl,
         userId,
@@ -200,15 +207,22 @@ export async function rotateNexusDeviceCredential(
         warnings,
       };
     }
+    await recordNexusAnswer(asked, check, null); // nothing learned: gives the number back
   }
 
   // 3. E8 with the current credential and the new token's hash, sent once.
   let answer: z.infer<typeof rotateAnswerSchema>;
   try {
     const http = new Http({ baseUrl: apiUrl, token: currentToken, fetch, maxAttempts: 1 });
-    answer = await http.request('POST', '/v1/devices/self/credential/rotate', rotateAnswerSchema, {
-      newTokenHash: hashNexusDeviceCredential(newToken),
-    });
+    // T16860: this one is about the current credential, so a refusal that names its reason is kept.
+    answer = await checkedNexusRequest(
+      { store: devices, device: handle.device },
+      http,
+      'POST',
+      '/v1/devices/self/credential/rotate',
+      rotateAnswerSchema,
+      { newTokenHash: hashNexusDeviceCredential(newToken) },
+    );
   } catch (err) {
     if (err instanceof NexusError && err.status === 409) {
       await dropPending();
@@ -256,7 +270,16 @@ export async function rotateNexusDeviceCredential(
   if (promoted) {
     try {
       const http = new Http({ baseUrl: apiUrl, token: newToken, fetch, maxAttempts: 2 });
-      await http.request('GET', '/v1/account/me', nexusAccountMeSchema);
+      const device = await devices.get(apiUrl, userId);
+      await (device
+        ? checkedNexusRequest(
+            { store: devices, device },
+            http,
+            'GET',
+            '/v1/account/me',
+            nexusAccountMeSchema,
+          )
+        : http.request('GET', '/v1/account/me', nexusAccountMeSchema));
       previousEnded = true;
     } catch (err) {
       const detail = err instanceof NexusError ? `HTTP ${err.status} ${err.code}` : 'no answer';
