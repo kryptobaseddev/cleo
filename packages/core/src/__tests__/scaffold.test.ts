@@ -3,12 +3,13 @@
  * Covers ensure*, check*, strip, and utility functions.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  checkBrainDb,
   checkCleoStructure,
   checkConfig,
   checkGitignore,
@@ -663,23 +664,51 @@ describe('checkSqliteDb', () => {
     else delete process.env['CLEO_DIR'];
   });
 
-  it('returns failed when tasks.db does not exist', () => {
+  it('ignores retired files and leaves the missing store untouched', () => {
+    const dir = join(tmpDir, '.cleo');
+    writeFileSync(join(dir, 'tasks.db'), 'retired');
+    writeFileSync(join(dir, 'brain.db'), 'retired');
+    expect(checkBrainDb(tmpDir)).toMatchObject({ id: 'brain_db', status: 'failed' });
     const result = checkSqliteDb(tmpDir);
     expect(result.status).toBe('failed');
     expect(result.id).toBe('sqlite_db');
     expect(result.fix).toBe('cleo init');
+    expect(existsSync(join(dir, 'cleo.db'))).toBe(false);
   });
 
-  it('returns warning when tasks.db is empty (0 bytes)', () => {
-    writeFileSync(join(tmpDir, '.cleo', 'tasks.db'), '');
+  it('rejects a directory without suggesting initialization', () => {
+    mkdirSync(join(tmpDir, '.cleo', 'cleo.db'));
+    for (const check of [checkSqliteDb, checkBrainDb]) {
+      expect(check(tmpDir)).toMatchObject({ status: 'failed', fix: null });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('reports a symlink loop without repair', () => {
+    symlinkSync('cleo.db', join(tmpDir, '.cleo', 'cleo.db'));
+    for (const check of [checkSqliteDb, checkBrainDb]) {
+      expect(check(tmpDir)).toMatchObject({ status: 'failed', fix: null });
+    }
+  });
+
+  it('returns warning when cleo.db is empty (0 bytes)', () => {
+    writeFileSync(join(tmpDir, '.cleo', 'cleo.db'), '');
+    expect(checkBrainDb(tmpDir).status).toBe('warning');
     const result = checkSqliteDb(tmpDir);
     expect(result.status).toBe('warning');
     expect(result.fix).toBe('cleo upgrade');
   });
 
-  it('returns passed when tasks.db exists and is non-empty', () => {
-    writeFileSync(join(tmpDir, '.cleo', 'tasks.db'), 'SQLite format 3');
+  it('returns passed when cleo.db exists and is non-empty', () => {
+    const path = join(tmpDir, '.cleo', 'cleo.db');
+    writeFileSync(path, 'SQLite format 3');
     const result = checkSqliteDb(tmpDir);
+    expect(result.details).toEqual({ path, exists: true, size: 15 });
+    expect(checkBrainDb(tmpDir)).toMatchObject({
+      id: 'brain_db',
+      category: 'scaffold',
+      status: 'passed',
+      details: result.details,
+    });
     expect(result.status).toBe('passed');
     expect(result.fix).toBeNull();
   });

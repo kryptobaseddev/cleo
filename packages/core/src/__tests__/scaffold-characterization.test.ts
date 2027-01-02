@@ -673,22 +673,22 @@ describe('characterization: checkSqliteDb', () => {
     else delete process.env['CLEO_DIR'];
   });
 
-  it('returns status=failed when tasks.db is missing', () => {
+  it('returns status=failed when cleo.db is missing', () => {
     const result = checkSqliteDb(tmpDir);
     expect(result.status).toBe('failed');
     expect(result.id).toBe('sqlite_db');
     expect(result.fix).toBe('cleo init');
   });
 
-  it('returns status=warning when tasks.db is 0 bytes', () => {
-    writeFileSync(join(tmpDir, '.cleo', 'tasks.db'), '');
+  it('returns status=warning when cleo.db is 0 bytes', () => {
+    writeFileSync(join(tmpDir, '.cleo', 'cleo.db'), '');
     const result = checkSqliteDb(tmpDir);
     expect(result.status).toBe('warning');
     expect(result.fix).toBe('cleo upgrade');
   });
 
-  it('returns status=passed when tasks.db exists and is non-empty', () => {
-    writeFileSync(join(tmpDir, '.cleo', 'tasks.db'), 'SQLite format 3');
+  it('returns status=passed when cleo.db exists and is non-empty', () => {
+    writeFileSync(join(tmpDir, '.cleo', 'cleo.db'), 'SQLite format 3');
     const result = checkSqliteDb(tmpDir);
     expect(result.status).toBe('passed');
     expect(result.fix).toBeNull();
