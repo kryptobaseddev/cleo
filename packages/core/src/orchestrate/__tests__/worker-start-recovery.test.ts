@@ -245,6 +245,25 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
     await expect(saveWorkerProcess(record.recordId, 4242, env.tempDir)).rejects.toThrow('closed');
   });
 
+  it.each([
+    'taken over',
+    'run out',
+  ])('refuses the process of a start whose claim was %s', async (how) => {
+    const record = await reserve();
+    if (how === 'taken over')
+      await change((meta) => {
+        meta['dispatchClaimEpoch'] = Number(meta['dispatchClaimEpoch']) - 1;
+      });
+    const { setClaimClock } = await import('../../store/task-claim.js');
+    if (how === 'run out') setClaimClock(() => Date.now() + 24 * 60 * 60_000);
+    try {
+      await expect(saveWorkerProcess(record.recordId, 4242, env.tempDir)).rejects.toThrow('claim');
+    } finally {
+      setClaimClock(null);
+    }
+    expect((await stored()).pid).toBeNull();
+  });
+
   describe('after a restart of the computer', () => {
     const LONG_AGO = '2020-01-01T00:00:00.000Z';
     async function beforeRestart(lastActivity: string) {

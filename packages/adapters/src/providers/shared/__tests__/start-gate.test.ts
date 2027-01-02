@@ -46,6 +46,16 @@ describe.skipIf(process.platform === 'win32')('start gate (T16856)', () => {
     expect(existsSync(ran)).toBe(false);
   });
 
+  it('follows the abort when both signals are there', async () => {
+    const { dir, ran, ended } = launch();
+    child?.kill('SIGSTOP');
+    writeFileSync(join(dir, 'release'), '1');
+    writeFileSync(join(dir, 'release.abort'), '1');
+    child?.kill('SIGCONT');
+    expect(await ended).toBe(75);
+    expect(existsSync(ran)).toBe(false);
+  });
+
   it('looks less often after a while, still follows the signal, and ends when forgotten', async () => {
     const late = launch({ fast: 2, slow: 60 });
     await new Promise((resolve) => setTimeout(resolve, 300));
