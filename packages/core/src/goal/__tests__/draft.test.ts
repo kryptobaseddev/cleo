@@ -322,11 +322,11 @@ describe('draftGoal (T13793)', () => {
       '.git',
       '.opencode/goals/nested',
       '.cleo/goals-archive',
-      'custom/goals',
+      'custom/goals/',
     ]) {
       writeFileSync(config, JSON.stringify({ goalsDir }));
       const result = await draftGoal([id], { projectRoot });
-      if (goalsDir === 'custom/goals') {
+      if (goalsDir === 'custom/goals/') {
         expect(result).toMatchObject({
           success: true,
           data: {
@@ -349,6 +349,38 @@ describe('draftGoal (T13793)', () => {
     expect(readFileSync(join(dir, name), 'utf8')).toBe('original');
     expect(existsSync(join(env.cleoDir, 'goals', slug))).toBe(false);
     if (name === 'run.json') expect(existsSync(join(dir, 'goal.yaml'))).toBe(false);
+  });
+
+  const STORES = ['.cleo/goals', '.opencode/goals'] as const;
+  it.each(
+    STORES.flatMap((to) => ['goal.yaml', 'run.json'].map((name) => ({ to, name }))),
+  )('--out into $to refuses an id whose $name lies in the other store', async ({ to, name }) => {
+    const id = await seed('two stores', ['Something holds'], []);
+    const projectRoot = env.tempDir;
+    const slug = id.toLowerCase();
+    const from = STORES.find((store) => store !== to) ?? '';
+    const held = join(projectRoot, from, slug);
+    mkdirSync(held, { recursive: true });
+    writeFileSync(join(held, name), 'original');
+    // The second way in is a link to the same store.
+    mkdirSync(join(projectRoot, to), { recursive: true });
+    symlinkSync(join(projectRoot, to), join(projectRoot, 'link'));
+    for (const store of [to, 'link']) {
+      const out = `${store}/${slug}/goal.yaml`;
+      const refused = await draftGoal([id], { projectRoot, out });
+      expect(refused).toMatchObject({
+        success: false,
+        error: {
+          message: expect.stringContaining(join(from, slug)),
+          fix: expect.stringContaining('cleo-goal migrate --confirm'),
+        },
+      });
+    }
+    expect(existsSync(join(projectRoot, to, slug))).toBe(false);
+    expect(readFileSync(join(held, name), 'utf8')).toBe('original');
+    // Another id is free there, and so is the same one outside both stores.
+    for (const out of [`${to}/${slug}-b/goal.yaml`, `drafts/${slug}/goal.yaml`])
+      expect((await draftGoal([id], { projectRoot, out })).success).toBe(true);
   });
 
   it('refuses to overwrite an existing goal.yaml and never touches it', async () => {

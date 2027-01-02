@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
 import { isWithin } from '../nexus/stored-roots.js';
 
 /** CLEO Goal ids: a kebab-case slug that equals the goal directory name. */
@@ -14,7 +14,13 @@ async function pinnedStore(root: string): Promise<{ goalsDir?: string; archiveDi
   const config = join(root, '.cleo', 'goal-store.json');
   if (!existsSync(config)) return {};
   const { z } = await import('zod');
-  const dir = z.string().trim().min(1).optional();
+  const dir = z
+    .string()
+    .trim()
+    .min(1)
+    // `custom/goals/` is the folder `custom/goals`; `/` stays, and is refused below.
+    .transform((path) => path.replace(/(?<=.)[\\/]+$/, ''))
+    .optional();
   const pinned = z
     .strictObject({ goalsDir: dir, archiveDir: dir })
     .parse(JSON.parse(readDraftFile(root, config)));
@@ -82,12 +88,34 @@ export function readDraftFile(root: string, path: string): string {
   return readDraftBytes(root, path).toString('utf8');
 }
 
-/** Match CLEO Goal Store.locate: an existing run owns its slug even without its contract. */
+/** Whether a folder holds a goal: an existing run owns its slug even without its contract. */
+const holdsGoal = (dir: string): boolean =>
+  existsSync(join(dir, 'goal.yaml')) || existsSync(join(dir, 'run.json'));
+
+/** Match CLEO Goal Store.locate: the first store that holds the slug owns it. */
 export function draftPath(stores: [string, string], slug: string): string {
-  const store = stores.find(
-    (dir) => existsSync(join(dir, slug, 'goal.yaml')) || existsSync(join(dir, slug, 'run.json')),
-  );
+  const store = stores.find((dir) => holdsGoal(join(dir, slug)));
   return join(store ?? stores[0], slug, 'goal.yaml');
+}
+
+/**
+ * The goal of the same id in the other store, when `path` lies in a goal store (T16734). A
+ * contract beside it would hide it or be hidden by it, and its run could be started twice.
+ *
+ * @param stores - From {@link draftDirectories}.
+ * @param path - The `<store>/<id>/goal.yaml` to be written.
+ * @returns The folder of the other goal, or `undefined`.
+ */
+export function goalInOtherStore(stores: [string, string], path: string): string | undefined {
+  // Links and, on a disk that ignores case, another spelling lead to the same store.
+  const real = (dir: string): string => (existsSync(dir) ? realpathSync.native(dir) : dir);
+  const folder = dirname(path);
+  const store = real(dirname(folder));
+  if (!stores.some((dir) => real(dir) === store)) return undefined;
+  return stores
+    .filter((dir) => real(dir) !== store)
+    .map((dir) => join(dir, basename(folder)))
+    .find(holdsGoal);
 }
 
 /** The text of a slug's contract. */

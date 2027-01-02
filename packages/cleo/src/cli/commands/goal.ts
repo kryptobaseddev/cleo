@@ -94,7 +94,7 @@ const draftCommand = defineCommand({
     out: {
       type: 'string',
       description:
-        'Output file <id>/goal.yaml inside the project. Defaults to .cleo/goals/<slug>/goal.yaml unless .cleo/goal-store.json configures a different store.',
+        'Output file <id>/goal.yaml inside the project. Defaults to .cleo/goals/<slug>/goal.yaml unless .cleo/goal-store.json configures a different store. Refused when the other store, such as the old .opencode/goals, holds a goal of that id.',
     },
   },
   async run({ args }) {
@@ -272,7 +272,7 @@ const statusCommand = defineCommand({
   meta: {
     name: 'status',
     description:
-      'Show the drafted goals, the CLEO tasks each serves, and the live CLEO Goal run (cleo-goal status --json); read-only, --task filters to one task',
+      'Show the drafted goals, the CLEO tasks each serves, and the live CLEO Goal run (cleo-goal status --json); read-only, --task filters to one task. Goals in the old .opencode/goals are listed too: cleo-goal migrate previews their move to .cleo/goals, cleo-goal migrate --confirm copies those that no session runs',
   },
   args: {
     task: { type: 'string', description: 'Only goals serving this task (T123)' },
