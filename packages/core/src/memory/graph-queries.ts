@@ -20,7 +20,8 @@ import type {
   BrainPageNodeRow,
 } from '../store/schema/memory-schema.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
-import { liveEdgeSql } from './edge-types.js';
+import { linkMeansEntrySql, liveEdgeSql } from './edge-types.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 // ---------------------------------------------------------------------------
 // Return types
@@ -135,6 +136,116 @@ function mapEdge(raw: RawEdge): BrainPageEdgeRow {
 }
 
 // ---------------------------------------------------------------------------
+// Memory links — shown from their own rows (T16478)
+// ---------------------------------------------------------------------------
+
+/** What a memory link can join: node kind, table, and the SQL of its label and quality. */
+const LINKED = [
+  ['decision', 'decisions', 'e.decision', 'COALESCE(e.quality_score, 0.5)'],
+  ['pattern', 'patterns', 'e.pattern', 'COALESCE(e.quality_score, 0.5)'],
+  ['learning', 'learnings', 'e.insight', 'COALESCE(e.quality_score, 0.5)'],
+  ['observation', 'observations', 'e.title', 'COALESCE(e.quality_score, 0.5)'],
+  ['task', null, "e.id || ': ' || e.title", '0.7'],
+] as const;
+
+/** SQL condition on a `brain_memory_links` row `l`: its task exists and its entry is current. */
+const LINK_STANDS_SQL = `EXISTS (SELECT 1 FROM main.tasks_tasks AS t WHERE t.id = l.task_id)
+        AND CASE l.memory_type ${LINKED.flatMap(([kind, table]) =>
+          table
+            ? `WHEN '${kind}' THEN EXISTS (SELECT 1 FROM main.brain_${table} AS e
+          WHERE e.id = l.memory_id${memoryEligibilityClause(table, 'e')})`
+            : [],
+        ).join(' ')} END`;
+
+/**
+ * SQL condition on a `brain_memory_links` row `l` that graph readers show (T16478).
+ * `cleo memory link` stores that row only, so trace, related and context join it
+ * themselves. This is the one rule for it: the task exists, the entry is current,
+ * and the link means that entry ({@link linkMeansEntrySql}).
+ */
+function shownLinkSql(db: DatabaseSync): string {
+  return `${LINK_STANDS_SQL} AND ${linkMeansEntrySql(db)}`;
+}
+
+/** SQL condition that a link `l` is at the node `?1`: at a task, or at a memory entry. */
+const LINK_AT = {
+  in: "substr(?1, 1, 5) = 'task:' AND l.task_id = substr(?1, 6)",
+  out: "l.memory_type = substr(?1, 1, instr(?1, ':') - 1) AND l.memory_id = substr(?1, instr(?1, ':') + 1)",
+} as const;
+
+/** SQL condition that no stored live edge of its type already shows the pair of a link `l`. */
+const LINK_ALONE_SQL = `NOT EXISTS (SELECT 1 FROM brain_page_edges AS stored
+          WHERE stored.from_id = l.memory_type || ':' || l.memory_id
+            AND stored.to_id = 'task:' || l.task_id AND stored.edge_type = l.link_type
+            AND ${liveEdgeSql('stored')})`;
+
+/**
+ * Count the links at a node that trace, related and context leave out, because two
+ * decisions had their number and the row does not tell which one it means.
+ *
+ * @param projectRoot - Absolute path to the project root
+ * @param nodeId      - The node that is asked (format: '<type>:<source-id>')
+ * @returns How many links are not shown there.
+ * @example
+ * ```typescript
+ * const left = await countUnclearLinks('/project', 'task:T123');
+ * ```
+ */
+export async function countUnclearLinks(projectRoot: string, nodeId: string): Promise<number> {
+  await getBrainDb(projectRoot);
+  const nativeDb = getBrainNativeDb(projectRoot);
+  if (!nativeDb) return 0;
+  const means = linkMeansEntrySql(nativeDb);
+  if (means === '1') return 0;
+  const count = (at: string) =>
+    `(SELECT count(*) FROM main.brain_memory_links AS l
+      WHERE ${at} AND ${LINK_STANDS_SQL} AND ${LINK_ALONE_SQL} AND NOT ${means})`;
+  const row = typedGet<{ n: number }>(
+    nativeDb.prepare(`SELECT ${count(LINK_AT.in)} + ${count(LINK_AT.out)} AS n`),
+    nodeId,
+  );
+  return row?.n ?? 0;
+}
+
+/**
+ * The links at one node as rows of edges, from the memory entry to the task,
+ * without those a stored live edge of the same type already shows. `?1` is the node.
+ */
+function linkEdgesSql(shown: string, direction: 'in' | 'out'): string {
+  return `SELECT l.memory_type || ':' || l.memory_id AS from_id, 'task:' || l.task_id AS to_id,
+             l.link_type AS edge_type, 1.0 AS weight, 'memory-link' AS provenance, l.created_at
+      FROM main.brain_memory_links AS l
+      WHERE ${LINK_AT[direction]} AND ${shown} AND ${LINK_ALONE_SQL}`;
+}
+
+/**
+ * Select every node the CTE `found` names: the stored ones, and with `shown`
+ * those that have no stored node but a link, from the entry or the task itself.
+ */
+function foundNodesSql(extra: string, shown?: string): string {
+  const stored = `SELECT n.id, n.node_type, n.label, n.quality_score,
+           n.content_hash, n.last_activity_at, n.metadata_json,
+           n.created_at, n.updated_at${extra}
+    FROM found f JOIN brain_page_nodes n ON n.id = f.id`;
+  if (!shown) return stored;
+  const linked = LINKED.map(([kind, table, label, quality]) => {
+    const at = `(SELECT min(l.created_at) FROM main.brain_memory_links AS l
+        WHERE ${table ? `l.memory_type = '${kind}' AND l.memory_id = e.id` : 'l.task_id = e.id'} AND ${shown})`;
+    return `SELECT f.id, '${kind}', substr(${label}, 1, 200), ${quality}, NULL, ${at} AS at, NULL, ${at}, ${at}${extra}
+    FROM found f JOIN main.${table ? `brain_${table}` : 'tasks_tasks'} AS e
+      ON substr(f.id, 1, ${kind.length + 1}) = '${kind}:' AND e.id = substr(f.id, ${kind.length + 2})
+    WHERE at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM brain_page_nodes n WHERE n.id = f.id)`;
+  });
+  return [stored, ...linked].join(' UNION ALL ');
+}
+
+/** Reads one node at a time, stored or known from a link. */
+function nodeReader(db: DatabaseSync, shown: string): (nodeId: string) => RawNode | undefined {
+  const read = db.prepare(`WITH found(id) AS (SELECT ?1) ${foundNodesSql('', shown)}`);
+  return (nodeId) => typedGet<RawNode>(read, nodeId);
+}
+
+// ---------------------------------------------------------------------------
 // traceBrainGraph — BFS traversal via recursive CTE
 // ---------------------------------------------------------------------------
 
@@ -149,6 +260,8 @@ function mapEdge(raw: RawEdge): BrainPageEdgeRow {
  * @param nodeId      - Starting node ID (format: '<type>:<source-id>')
  * @param maxDepth    - Maximum traversal depth (default 3)
  * @param snapshot    - Read this open store instead of the project's
+ * @param followLinks - Also follow memory links (T16478); false for the global
+ *   store, which holds no tasks
  * @returns Array of nodes annotated with their discovery depth
  *
  * @example
@@ -162,18 +275,43 @@ export async function traceBrainGraph(
   nodeId: string,
   maxDepth = 3,
   snapshot?: DatabaseSync,
+  followLinks = true,
 ): Promise<TraceNode[]> {
   if (!snapshot) await getBrainDb(projectRoot);
   const nativeDb = snapshot ?? getBrainNativeDb(projectRoot);
 
   if (!nativeDb) return [];
 
-  // Check whether the seed node exists
-  const seedCheck = typedGet<{ 1: number }>(
-    nativeDb.prepare('SELECT 1 FROM brain_page_nodes WHERE id = ?'),
-    nodeId,
+  const shown = followLinks ? shownLinkSql(nativeDb) : undefined;
+  // One step per table and direction, each an equality that an index answers.
+  const hops = [
+    ['e.to_id', `brain_page_edges e ON e.from_id = c.id AND ${liveEdgeSql('e')}`],
+    ['e.from_id', `brain_page_edges e ON e.to_id = c.id AND ${liveEdgeSql('e')}`],
+  ];
+  if (shown) {
+    // Not beside an edge that already leads there, which would double every path.
+    const only = `${shown} AND NOT EXISTS (SELECT 1 FROM brain_page_edges stored
+          WHERE stored.from_id = l.memory_type || ':' || l.memory_id
+            AND stored.to_id = 'task:' || l.task_id AND ${liveEdgeSql('stored')})`;
+    hops.push(
+      [
+        "'task:' || l.task_id",
+        `main.brain_memory_links l ON l.memory_type = substr(c.id, 1, instr(c.id, ':') - 1)
+          AND l.memory_id = substr(c.id, instr(c.id, ':') + 1) AND ${only}`,
+      ],
+      [
+        "l.memory_type || ':' || l.memory_id",
+        `main.brain_memory_links l ON substr(c.id, 1, 5) = 'task:'
+          AND l.task_id = substr(c.id, 6) AND ${only}`,
+      ],
+    );
+  }
+  const steps = hops.map(
+    ([next, hop]) => `UNION ALL
+      SELECT ${next}, c.depth + 1, c.path || '|' || ${next}
+      FROM connected c CROSS JOIN ${hop}
+      WHERE c.depth < ?2 AND ('|' || c.path || '|') NOT LIKE ('%|' || ${next} || '|%')`,
   );
-  if (!seedCheck) return [];
 
   // Recursive CTE — bidirectional BFS with cycle detection via path string.
   // The path is '|'-delimited node IDs. We check membership with a LIKE guard.
@@ -181,38 +319,20 @@ export async function traceBrainGraph(
     nativeDb.prepare(
       `
     WITH RECURSIVE connected(id, depth, path) AS (
-      SELECT id, 0, id
-      FROM brain_page_nodes
-      WHERE id = ?
-
-      UNION ALL
-
-      SELECT
-        CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END AS next_id,
-        c.depth + 1,
-        c.path || '|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END
-      FROM brain_page_edges e
-      JOIN connected c ON (e.from_id = c.id OR e.to_id = c.id)
-      WHERE c.depth < ?
-        AND ${liveEdgeSql('e')}
-        AND ('|' || c.path || '|') NOT LIKE (
-          '%|' || CASE WHEN e.from_id = c.id THEN e.to_id ELSE e.from_id END || '|%'
-        )
-    )
-    SELECT DISTINCT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           MIN(c.depth) AS depth
-    FROM connected c
-    JOIN brain_page_nodes n ON n.id = c.id
-    GROUP BY n.id
-    ORDER BY depth ASC, n.quality_score DESC
+      SELECT ?1, 0, ?1
+      ${steps.join('\n      ')}
+    ),
+    found AS MATERIALIZED (SELECT id, MIN(depth) AS depth FROM connected GROUP BY id)
+    ${foundNodesSql(', f.depth', shown)}
+    ORDER BY depth ASC, quality_score DESC
     `,
     ),
     nodeId,
     maxDepth,
   );
 
+  // An unknown seed has no graph, even when an edge still names it.
+  if (!rows.some((r) => r.id === nodeId)) return [];
   return rows.map((r) => ({ ...mapNode(r), depth: r.depth }));
 }
 
@@ -246,38 +366,33 @@ export async function relatedBrainNodes(
 
   if (!nativeDb) return [];
 
-  const edgeFilter = edgeType ? 'AND e.edge_type = ?' : '';
-
-  // Build params array for the union query
-  // Each half needs: nodeId [, edgeType]
-  const queryParams: string[] = edgeType ? [nodeId, edgeType, nodeId, edgeType] : [nodeId, nodeId];
-
-  // Two unions: outgoing (this node is from_id) and incoming (this node is to_id)
+  const shown = shownLinkSql(nativeDb);
+  const edgeFilter = edgeType ? 'WHERE e.edge_type = ?2' : '';
+  // Outgoing (this node is from_id) and incoming (this node is to_id), from the
+  // stored edges and from the memory links.
+  const hops = (
+    [
+      ['out', 'to_id', 'from_id'],
+      ['in', 'from_id', 'to_id'],
+    ] as const
+  ).flatMap(([direction, next, at]) =>
+    [
+      `SELECT * FROM brain_page_edges s WHERE s.${at} = ?1 AND ${liveEdgeSql('s')}`,
+      linkEdgesSql(shown, direction),
+    ].map(
+      (edges) => `SELECT e.${next} AS id, e.edge_type, e.weight, '${direction}' AS direction
+     FROM (${edges}) e ${edgeFilter}`,
+    ),
+  );
   const rows = typedAll<RawNode & { edge_type: string; weight: number; direction: string }>(
     nativeDb.prepare(
       `
-    SELECT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           e.edge_type, e.weight, 'out' AS direction
-    FROM brain_page_edges e
-    JOIN brain_page_nodes n ON n.id = e.to_id
-    WHERE e.from_id = ? AND ${liveEdgeSql('e')} ${edgeFilter}
-
-    UNION
-
-    SELECT n.id, n.node_type, n.label, n.quality_score,
-           n.content_hash, n.last_activity_at, n.metadata_json,
-           n.created_at, n.updated_at,
-           e.edge_type, e.weight, 'in' AS direction
-    FROM brain_page_edges e
-    JOIN brain_page_nodes n ON n.id = e.from_id
-    WHERE e.to_id = ? AND ${liveEdgeSql('e')} ${edgeFilter}
-
+    WITH found AS MATERIALIZED (${hops.join(' UNION ALL ')})
+    ${foundNodesSql(', f.edge_type, f.weight, f.direction', shown)}
     ORDER BY weight DESC, quality_score DESC
     `,
     ),
-    ...queryParams,
+    ...(edgeType ? [nodeId, edgeType] : [nodeId]),
   );
 
   return rows.map((r) => ({
@@ -319,34 +434,25 @@ export async function contextBrainNode(
 
   if (!nativeDb) return null;
 
-  const rawNode = typedGet<RawNode>(
-    nativeDb.prepare(
-      `SELECT id, node_type, label, quality_score, content_hash,
-              last_activity_at, metadata_json, created_at, updated_at
-       FROM brain_page_nodes WHERE id = ?`,
-    ),
-    nodeId,
-  );
+  const shown = shownLinkSql(nativeDb);
+  const readNode = nodeReader(nativeDb, shown);
+  const rawNode = readNode(nodeId);
 
   if (!rawNode) return null;
 
   const node = mapNode(rawNode);
 
-  const rawOutEdges = typedAll<RawEdge>(
-    nativeDb.prepare(
-      `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges WHERE from_id = ? AND ${liveEdgeSql()} ORDER BY weight DESC`,
-    ),
-    nodeId,
-  );
-
-  const rawInEdges = typedAll<RawEdge>(
-    nativeDb.prepare(
-      `SELECT from_id, to_id, edge_type, weight, provenance, created_at
-       FROM brain_page_edges WHERE to_id = ? AND ${liveEdgeSql()} ORDER BY weight DESC`,
-    ),
-    nodeId,
-  );
+  const edgesAt = (column: 'from_id' | 'to_id', direction: 'in' | 'out') =>
+    typedAll<RawEdge>(
+      nativeDb.prepare(
+        `SELECT * FROM (SELECT from_id, to_id, edge_type, weight, provenance, created_at
+         FROM brain_page_edges WHERE ${column} = ?1 AND ${liveEdgeSql()} ORDER BY weight DESC)
+         UNION ALL ${linkEdgesSql(shown, direction)}`,
+      ),
+      nodeId,
+    ).sort((a, b) => b.weight - a.weight);
+  const rawOutEdges = edgesAt('from_id', 'out');
+  const rawInEdges = edgesAt('to_id', 'in');
 
   const outEdges = rawOutEdges.map(mapEdge);
   const inEdges = rawInEdges.map(mapEdge);
@@ -358,14 +464,7 @@ export async function contextBrainNode(
   for (const e of rawOutEdges) {
     if (!seenIds.has(e.to_id)) {
       seenIds.add(e.to_id);
-      const rawNeighbour = typedGet<RawNode>(
-        nativeDb.prepare(
-          `SELECT id, node_type, label, quality_score, content_hash,
-                  last_activity_at, metadata_json, created_at, updated_at
-           FROM brain_page_nodes WHERE id = ?`,
-        ),
-        e.to_id,
-      );
+      const rawNeighbour = readNode(e.to_id);
       if (rawNeighbour) {
         neighbors.push({
           node: mapNode(rawNeighbour),
@@ -380,14 +479,7 @@ export async function contextBrainNode(
   for (const e of rawInEdges) {
     if (!seenIds.has(e.from_id)) {
       seenIds.add(e.from_id);
-      const rawNeighbour = typedGet<RawNode>(
-        nativeDb.prepare(
-          `SELECT id, node_type, label, quality_score, content_hash,
-                  last_activity_at, metadata_json, created_at, updated_at
-           FROM brain_page_nodes WHERE id = ?`,
-        ),
-        e.from_id,
-      );
+      const rawNeighbour = readNode(e.from_id);
       if (rawNeighbour) {
         neighbors.push({
           node: mapNode(rawNeighbour),

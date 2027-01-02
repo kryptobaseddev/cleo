@@ -2561,7 +2561,6 @@ export type {
   CanonicalSentienceEdgeType,
   GetImpactParams,
   GetRelatedParams,
-  MaterializeXfkResult,
   SentienceGraphEdge,
   SentienceGraphNode,
   SentienceGraphResponse,
@@ -2574,7 +2573,6 @@ export {
   getImpact,
   getRelated,
   listEdgeTypes,
-  materializeXfkEdges,
   queryGraphNodes,
   validateEdgeTypes,
 } from './memory/brain-page-nodes.js';

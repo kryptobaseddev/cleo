@@ -48,7 +48,7 @@
  */
 
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
-import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
+import { linkMeansEntrySql, liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 
 import type { GraphEdge, GraphNode } from '../types.js';
 import type { BridgeEdge, BridgeStats, BridgeType } from './cross-substrate-schema.js';
@@ -348,7 +348,7 @@ function bridgeTaskBrainViaMemLinks(db: DatabaseSync, nodeIds: Set<string>): Bri
     const rows = allTyped<MemLinkRow>(
       db.prepare(
         `SELECT memory_type, memory_id, task_id, link_type
-         FROM brain_memory_links
+         FROM brain_memory_links AS l WHERE ${linkMeansEntrySql(db)}
          LIMIT 2000`,
       ),
     );

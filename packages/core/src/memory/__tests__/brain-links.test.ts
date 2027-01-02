@@ -8,7 +8,7 @@
 import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 let tempDir: string;
 let cleoDir: string;
@@ -259,6 +259,211 @@ describe('Brain Memory Links', () => {
 
       expect(result.created).toBe(1);
       expect(result.skipped).toBe(1);
+    });
+  });
+
+  describe('links in the graph (T16478)', () => {
+    /** The store, holding one entry of each memory type. */
+    async function seed() {
+      const { getBrainAccessor } = await import('../../store/memory-accessor.js');
+      const accessor = await getBrainAccessor(tempDir);
+      await accessor.addDecision({
+        id: 'D001',
+        type: 'architecture',
+        decision: 'Keep one ledger',
+        rationale: 'Two disagree',
+        confidence: 'high',
+      });
+      await accessor.addPattern({
+        id: 'P001',
+        type: 'success',
+        pattern: 'Small steps',
+        context: 'Any',
+        frequency: 1,
+      });
+      await accessor.addLearning({
+        id: 'L001',
+        insight: 'Ledgers drift',
+        source: 'fixture',
+        confidence: 0.8,
+      });
+      await accessor.addObservation({
+        id: 'O-1',
+        type: 'discovery',
+        title: 'The ledger moved',
+        sourceType: 'agent',
+      });
+      return { accessor, db: await store() };
+    }
+
+    async function store() {
+      const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+      await getBrainDb(tempDir);
+      const db = getBrainNativeDb(tempDir);
+      if (!db) throw new Error('no store');
+      return db;
+    }
+
+    /** What `memory related` shows for a node: neighbour, edge type and direction. */
+    async function related(nodeId: string): Promise<string[]> {
+      const { relatedBrainNodes } = await import('../graph-queries.js');
+      return (await relatedBrainNodes(tempDir, nodeId))
+        .map((r) => `${r.direction} ${r.edgeType} ${r.node.id}`)
+        .sort();
+    }
+
+    it('shows a link of every memory type from both sides, whichever writer stored it', async () => {
+      const { bulkLink, linkMemoryToTask, linkPrevalidatedMemoryToTask } = await import(
+        '../brain-links.js'
+      );
+      const { traceBrainGraph } = await import('../graph-queries.js');
+      const { accessor } = await seed();
+      await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', 'applies_to');
+      await linkPrevalidatedMemoryToTask(tempDir, 'pattern', 'P001', 'T1000', 'informed_by');
+      await bulkLink(tempDir, [
+        { memoryType: 'learning', memoryId: 'L001', taskId: 'T1000', linkType: 'produced_by' },
+      ]);
+      await accessor.addLink({
+        memoryType: 'observation',
+        memoryId: 'O-1',
+        taskId: 'T1000',
+        linkType: 'produced_by',
+      });
+
+      expect(await related('task:T1000')).toEqual([
+        'in applies_to decision:D001',
+        'in informed_by pattern:P001',
+        'in produced_by learning:L001',
+        'in produced_by observation:O-1',
+      ]);
+      expect(await related('observation:O-1')).toEqual(['out produced_by task:T1000']);
+      const traced = await traceBrainGraph(tempDir, 'decision:D001', 1);
+      expect(traced.map((n) => [n.id, n.label])).toEqual([
+        ['decision:D001', 'Keep one ledger'],
+        ['task:T1000', 'T1000: Test task T1000'],
+      ]);
+    });
+
+    it('link writes its row only, and unlink takes that away and no edge', async () => {
+      const { linkMemoryToTask, unlinkMemoryFromTask } = await import('../brain-links.js');
+      const { writeGraphBatch } = await import('../graph-auto-populate.js');
+      const { db } = await seed();
+      // Another writer's edge between the same nodes.
+      await writeGraphBatch(
+        tempDir,
+        [
+          {
+            id: 'decision:D001',
+            nodeType: 'decision',
+            label: 'Keep one ledger',
+            qualityScore: 0.5,
+          },
+          { id: 'task:T1000', nodeType: 'task', label: 'T1000', qualityScore: 0.7 },
+        ],
+        [
+          {
+            fromId: 'decision:D001',
+            toId: 'task:T1000',
+            edgeType: 'applies_to',
+            provenance: 'manual',
+          },
+        ],
+      );
+      const graph = () => [
+        db.prepare('SELECT * FROM main.brain_page_nodes ORDER BY id').all(),
+        db.prepare('SELECT * FROM main.brain_page_edges').all(),
+      ];
+      const before = graph();
+      for (const type of ['applies_to', 'produced_by', 'contradicts'] as const)
+        await linkMemoryToTask(tempDir, 'decision', 'D001', 'T1000', type);
+      // Beside the edge of its own type, the link is shown once.
+      expect(await related('decision:D001')).toEqual([
+        'out applies_to task:T1000',
+        'out contradicts task:T1000',
+        'out produced_by task:T1000',
+      ]);
+      for (const type of ['applies_to', 'produced_by', 'contradicts'] as const)
+        await unlinkMemoryFromTask(tempDir, 'decision', 'D001', 'T1000', type);
+      expect(await related('decision:D001')).toEqual(['out applies_to task:T1000']);
+      expect(graph()).toEqual(before);
+    });
+
+    it('shows links from their own rows to current entries only, and writes nothing', async () => {
+      const { contextBrainNode, traceBrainGraph } = await import('../graph-queries.js');
+      const { db } = await seed();
+      db.exec(`
+        INSERT INTO main.brain_memory_links (memory_type, memory_id, task_id, link_type) VALUES
+          ('decision', 'D001', 'T1000', 'applies_to'),
+          ('decision', 'D001', 'T2000', 'applies_to'),
+          ('observation', 'O-1', 'T1000', 'produced_by'),
+          ('learning', 'L001', 'T1000', 'applies_to'),
+          ('pattern', 'P-gone', 'T1000', 'applies_to'),
+          ('decision', 'D001', 'T-gone', 'applies_to');
+        UPDATE main.brain_learnings SET invalid_at = '2026-01-01 00:00:00' WHERE id = 'L001';`);
+      const stored = () => [
+        db.prepare('SELECT * FROM main.brain_page_nodes ORDER BY id').all(),
+        db.prepare('SELECT * FROM main.brain_page_edges ORDER BY from_id, to_id').all(),
+      ];
+      const before = stored();
+      db.exec('PRAGMA query_only = 1');
+      try {
+        expect(await related('task:T1000')).toEqual([
+          'in applies_to decision:D001',
+          'in produced_by observation:O-1',
+        ]);
+        expect(await related('decision:D001')).toEqual([
+          'out applies_to task:T1000',
+          'out applies_to task:T2000',
+        ]);
+        const traced = await traceBrainGraph(tempDir, 'observation:O-1', 3);
+        expect(traced.map((n) => [n.depth, n.id, n.label])).toEqual([
+          [0, 'observation:O-1', 'The ledger moved'],
+          [1, 'task:T1000', 'T1000: Test task T1000'],
+          [2, 'decision:D001', 'Keep one ledger'],
+          [3, 'task:T2000', 'T2000: Test task T2000'],
+        ]);
+        expect(await traceBrainGraph(tempDir, 'learning:L001', 1)).toEqual([]);
+        const context = await contextBrainNode(tempDir, 'task:T1000');
+        expect(context?.node.label).toBe('T1000: Test task T1000');
+        expect(context?.inEdges.map((e) => [e.fromId, e.edgeType])).toEqual([
+          ['decision:D001', 'applies_to'],
+          ['observation:O-1', 'produced_by'],
+        ]);
+        expect(context?.neighbors.map((n) => n.node.label)).toEqual([
+          'Keep one ledger',
+          'The ledger moved',
+        ]);
+        expect(await contextBrainNode(tempDir, 'learning:L001')).toBeNull();
+      } finally {
+        db.exec('PRAGMA query_only = 0');
+      }
+      expect(stored()).toEqual(before);
+
+      // Every step of a trace searches an index, none scans the links per path.
+      let asked = '';
+      const original = db.prepare.bind(db);
+      const prepare = vi.spyOn(db, 'prepare').mockImplementation((text) => {
+        if (text.includes('RECURSIVE')) asked = text;
+        return original(text);
+      });
+      await traceBrainGraph(tempDir, 'task:T1000', 3, db);
+      prepare.mockRestore();
+      const steps = db
+        .prepare(`EXPLAIN QUERY PLAN ${asked}`)
+        .all('task:T1000', 3)
+        .map((row) =>
+          /^SEARCH ([el]) USING (?:COVERING )?INDEX \w+ \((.*)\)$/.exec(String(row['detail'])),
+        )
+        .filter((found) => found && /from_id|to_id|memory_id|task_id/.test(found[2] ?? ''))
+        .map((found) => found?.slice(1).join(' '));
+      expect(steps).toEqual(
+        expect.arrayContaining([
+          'e from_id=?',
+          'e to_id=?',
+          'l memory_type=? AND memory_id=?',
+          'l task_id=?',
+        ]),
+      );
     });
   });
 

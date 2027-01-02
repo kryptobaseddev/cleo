@@ -321,6 +321,18 @@ function verifySnapshot(
 }
 
 /**
+ * What a restore from this project snapshot would find, read-only: its number of
+ * tasks. Throws the refusal the restore would give (T16481).
+ *
+ * @param file - Absolute path of the snapshot.
+ * @returns Its verification.
+ */
+export function inspectRestoreSnapshot(file: string): StoreRestoreVerification {
+  assertSelfContained(file);
+  return verifySnapshot(file);
+}
+
+/**
  * Nearly every cleo process opens the global store, so a global restore
  * usually waits for all of them (T13245).
  */

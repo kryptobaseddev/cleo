@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryUsageReceipt } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
+import { memoryUnlink } from '@cleocode/core/memory/engine-compat';
 import { getGlobalMemoryUsage } from '@cleocode/core/memory/quality-feedback';
 import { captureProjectScope, worktreeScope } from '@cleocode/core/project-scope';
 import {
@@ -584,6 +585,46 @@ describe('explicit memory-use front door (T15117)', () => {
     expect(noWriteSnapshot(global)).toEqual(globalBefore);
     expect(noWriteSnapshot()).toEqual(before);
     expect(noWriteSnapshot(foreign)).toEqual(foreignBefore);
+  });
+
+  it('memory link is shown by trace and related from both sides (T16478)', async () => {
+    const task = 'task:T100';
+    const entry = 'observation:O-local';
+    const shown = async (verb: string, node: string) =>
+      JSON.stringify(JSON.parse(await runMemory([verb, node])).data);
+    expect(await shown('related', task)).not.toContain(entry);
+    await runMemory(['link', 'T100', 'O-local']);
+    for (const verb of ['trace', 'related']) {
+      expect(await shown(verb, task)).toContain(entry);
+      expect(await shown(verb, entry)).toContain(task);
+    }
+    await memoryUnlink({ entryId: 'O-local', taskId: 'T100' }, project);
+    expect(await shown('related', task)).not.toContain(entry);
+    expect(await shown('related', entry)).not.toContain(task);
+  });
+
+  it('memory link refuses a missing or withdrawn entry and writes nothing (T16478)', async () => {
+    const db = getDualScopeNativeDb(await openDualScopeDb('project', project));
+    db.exec(`INSERT INTO main.brain_decisions
+        (id, type, decision, rationale, confidence, superseded_by, invalid_at) VALUES
+        ('D003', 'technical', 'Third', 'Fixture', 'high', NULL, NULL),
+        ('D002', 'technical', 'Second', 'Fixture', 'high', 'D003', '2026-01-01 00:00:00'),
+        ('D001', 'technical', 'First', 'Fixture', 'high', 'D002', '2026-01-01 00:00:00')`);
+    const before = noWriteSnapshot();
+    const handler = new MemoryHandler();
+    for (const [entryId, said] of [
+      ['O-nowhere', 'O-nowhere'],
+      ['D001', 'D003'],
+    ] as const) {
+      const { success, error } = await handler.mutate('link', { entryId, taskId: 'T100' });
+      expect(success).toBe(false);
+      expect(error).toMatchObject({ code: 'E_NOT_FOUND', exitCode: 4 });
+      expect(error?.message).toContain(entryId);
+      expect(error?.message).toContain(said);
+      await expect(runMemory(['link', 'T100', entryId])).rejects.toThrow();
+    }
+    expect(noWriteSnapshot()).toEqual(before);
+    expect(db.prepare('SELECT 1 FROM main.brain_memory_links').all()).toEqual([]);
   });
 
   it('retrieval and linking alone leave utility unreported', async () => {

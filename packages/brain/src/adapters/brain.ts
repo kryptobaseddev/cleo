@@ -15,7 +15,7 @@
  * Node IDs are prefixed with "brain:" to prevent collisions.
  */
 
-import { liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
+import { linkMeansEntrySql, liveEdgeSql } from '@cleocode/core/memory/edge-types.js';
 import {
   allTyped,
   readProjectStore,
@@ -383,7 +383,7 @@ export function getBrainSubstrate(options: BrainQueryOptions = {}): BrainSubstra
         allTyped<MemoryLinkRow>(
           db.prepare(
             `SELECT memory_type, memory_id, task_id, link_type
-         FROM main.brain_memory_links`,
+         FROM main.brain_memory_links AS l WHERE ${linkMeansEntrySql(db)}`,
           ),
         ),
       );

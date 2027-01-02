@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -346,6 +346,58 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
     expect(check?.message).toContain('WIPE ALERT');
   });
 
+  it('warns only when every backup was made before the first task, and names one that has tasks (T16481)', async () => {
+    const backups = join(projectRoot, '.cleo', 'backups', 'sqlite');
+    await rm(join(backups, 'tasks-20261213-153604.db'));
+    const backup = (name: string, sql: string) => {
+      const db = new DatabaseSync(join(backups, name));
+      db.exec(`CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); ${sql}`);
+      db.close();
+    };
+    seed('CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
+    backup('tasks-20261214-100000.db', '');
+    const fresh = await getSystemHealth(projectRoot);
+    expect(fresh.checks.find((c) => c.name === 'tasks_wipe_guard')).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('none of its 1 backup(s) holds one'),
+    });
+
+    backup('tasks-20261213-100000.db', "INSERT INTO tasks_tasks VALUES ('T1');");
+    const wiped = await getSystemHealth(projectRoot);
+    expect(wiped.overall).toBe('error');
+    const check = wiped.checks.find((c) => c.name === 'tasks_wipe_guard');
+    expect(check?.status).toBe('fail');
+    expect(check?.message).toContain(
+      `cleo restore backup --snapshot ${join(backups, 'tasks-20261213-100000.db')} --dry-run`,
+    );
+  });
+
+  it('names no restore for a backup that cannot be read, and quotes the path of one that can (T16481)', async () => {
+    seed('CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
+    const unread = await guard();
+    expect(unread).toMatchObject({ status: 'fail' });
+    expect(unread?.message).toContain('tasks-20261213-153604.db: E_RESTORE_SNAPSHOT_CORRUPT');
+    expect(unread?.message).not.toContain('--snapshot');
+    expect(unread?.message).not.toContain('Latest with tasks');
+
+    const root = join(projectRoot, 'a folder');
+    const backups = join(root, '.cleo', 'backups', 'sqlite');
+    await mkdir(backups, { recursive: true });
+    await mkdir(join(root, '.git'));
+    for (const [path, sql] of [
+      [join(root, '.cleo', 'cleo.db'), ''],
+      [join(backups, 'tasks-20261213-100000.db'), "INSERT INTO tasks_tasks VALUES ('T1');"],
+    ] as const) {
+      const db = new DatabaseSync(path);
+      db.exec(`CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY); ${sql}`);
+      db.close();
+    }
+    const spaced = await getSystemHealth(root);
+    expect(spaced.checks.find((c) => c.name === 'tasks_wipe_guard')?.message).toContain(
+      `--snapshot '${join(backups, 'tasks-20261213-100000.db')}' --dry-run`,
+    );
+  });
+
   it('warns, without a WIPE ALERT, when the store has no tasks and no backup exists', async () => {
     await rm(join(projectRoot, '.cleo', 'backups', 'sqlite', 'tasks-20261213-153604.db'));
     seed('CREATE TABLE tasks(id TEXT PRIMARY KEY); CREATE TABLE tasks_tasks(id TEXT PRIMARY KEY);');
@@ -353,4 +405,151 @@ describe('tasks wipe guard counts the live task table (T14858)', () => {
     expect(check?.status).toBe('warn');
     expect(check?.message).not.toContain('WIPE ALERT');
   });
+});
+
+describe('a project whose store is missing or read-only (T16481)', () => {
+  let projectRoot: string;
+  const store = async () =>
+    (await getSystemHealth(projectRoot)).checks.find((c) => c.name === 'tasks_db');
+
+  beforeEach(async () => {
+    projectRoot = await mkdtemp(join(tmpdir(), 'cleo-no-store-'));
+    await mkdir(join(projectRoot, '.cleo'));
+    await mkdir(join(projectRoot, '.git'));
+  });
+  afterEach(async () => {
+    await chmod(join(projectRoot, '.cleo'), 0o755);
+    await rm(projectRoot, { recursive: true, force: true });
+  });
+
+  it('warns on a fresh clone, and fails once anything that a store leaves is there', async () => {
+    expect(await store()).toMatchObject({ status: 'fail' });
+
+    const manifest = {
+      schemaVersion: 1,
+      id: 'a1722720-1e62-43dc-87a3-b103490afdaf',
+      name: 'my project',
+    };
+    writeFileSync(join(projectRoot, '.cleo', 'project.json'), JSON.stringify(manifest));
+    writeFileSync(join(projectRoot, '.cleo', '.gitignore'), '*');
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringMatching(
+        /or everything that git ignores was deleted.*first: cleo cloud restore 'my project' \(or its id from cleo cloud projects\).*cleo init$/,
+      ),
+    });
+
+    for (const trace of ['backups', 'cleo.db-wal', 'project-info.json', 'audit']) {
+      writeFileSync(join(projectRoot, '.cleo', trace), '');
+      expect(await store(), trace).toMatchObject({ status: 'fail' });
+      await rm(join(projectRoot, '.cleo', trace));
+    }
+  });
+
+  it('fails when this computer knew a store here, tells a move and a new clone, and trusts no plain location', async () => {
+    const projectId = 'a1722720-1e62-43dc-87a3-b103490afdaf';
+    const manifest = { schemaVersion: 1, id: projectId, name: 'p' };
+    writeFileSync(join(projectRoot, '.cleo', 'project.json'), JSON.stringify(manifest));
+    const home = await mkdtemp(join(tmpdir(), 'cleo-no-store-home-'));
+    vi.stubEnv('CLEO_HOME', home);
+    vi.stubEnv('CI', undefined);
+    const { getNexusRegistryDb } = await import('../../store/nexus-sqlite.js');
+    const { recordProjectCheckout } = await import('../../nexus/path-map.js');
+    const db = await getNexusRegistryDb(home);
+    // Later than the .git of this test, so it is the checkout that had the store.
+    const record = { projectId, projectPath: projectRoot, now: '2999-01-01T00:00:00.000Z' };
+
+    // Any command records a clone, doctor too: that proves no store.
+    recordProjectCheckout(db, record);
+    expect(await store()).toMatchObject({ status: 'warn' });
+
+    const checkoutNonce = 'a'.repeat(32);
+    recordProjectCheckout(db, { ...record, checkoutNonce });
+    expect(await store()).toMatchObject({
+      status: 'fail',
+      message: expect.stringContaining('The store and its backups are gone'),
+    });
+
+    vi.stubEnv('CI', 'true');
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('CI is set'),
+    });
+    vi.stubEnv('CI', undefined);
+
+    // The .git is younger than the checkout with this nonce: a new clone.
+    const older = { ...record, now: '2020-01-01T00:00:00.000Z' };
+    recordProjectCheckout(db, { ...older, checkoutNonce: 'b'.repeat(32) });
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining('a new clone'),
+    });
+    // The new clone got a store of its own, with its own nonce, and lost it.
+    recordProjectCheckout(db, { ...record, checkoutNonce });
+    expect(await store()).toMatchObject({ status: 'fail' });
+
+    const moved = join(home, 'moved');
+    await mkdir(join(moved, '.cleo'), { recursive: true });
+    writeFileSync(join(moved, '.cleo', 'cleo.db'), '');
+    recordProjectCheckout(db, { ...record, projectPath: moved, checkoutNonce });
+    expect(await store()).toMatchObject({
+      status: 'warn',
+      message: expect.stringContaining(`is now in ${moved}`),
+    });
+
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+    for (const suffix of ['-wal', '-shm'])
+      await rm(join(home, `cleo.db${suffix}`), { force: true });
+    writeFileSync(join(home, 'cleo.db'), 'not a database');
+    expect(await store()).toMatchObject({ status: 'warn' });
+    await rm(home, { recursive: true, force: true });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'raises the wipe alert on a read-only store too',
+    async () => {
+      const backups = join(projectRoot, '.cleo', 'backups', 'sqlite');
+      await mkdir(backups, { recursive: true });
+      for (const [path, sql] of [
+        [join(projectRoot, '.cleo', 'cleo.db'), 'PRAGMA journal_mode=WAL;'],
+        [join(backups, 'tasks-20261213-100000.db'), ''],
+      ] as const) {
+        const db = new DatabaseSync(path);
+        db.exec(`${sql} CREATE TABLE tasks_tasks(id TEXT);`);
+        if (sql === '') db.exec("INSERT INTO tasks_tasks VALUES ('T1');");
+        db.close();
+      }
+      await chmod(join(projectRoot, '.cleo'), 0o555);
+      const health = await getSystemHealth(projectRoot);
+      expect(health.checks.find((c) => c.name === 'tasks_wipe_guard')).toMatchObject({
+        status: 'fail',
+        message: expect.stringContaining('WIPE ALERT'),
+      });
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'does not call a read-only store damaged',
+    async () => {
+      const db = new DatabaseSync(join(projectRoot, '.cleo', 'cleo.db'));
+      db.exec(
+        "PRAGMA journal_mode=WAL; CREATE TABLE tasks_tasks(id TEXT); INSERT INTO tasks_tasks VALUES ('T1');",
+      );
+      db.close();
+      await chmod(join(projectRoot, '.cleo'), 0o555);
+      expect(await store()).toMatchObject({
+        status: 'pass',
+        message: expect.stringContaining('read-only'),
+      });
+
+      await chmod(join(projectRoot, '.cleo'), 0o755);
+      writeFileSync(join(projectRoot, '.cleo', 'cleo.db-wal'), 'waiting');
+      await chmod(join(projectRoot, '.cleo'), 0o555);
+      expect(await store()).toMatchObject({
+        status: 'info',
+        message: expect.stringContaining('cannot check tasks.db: it is read-only here'),
+      });
+    },
+  );
 });

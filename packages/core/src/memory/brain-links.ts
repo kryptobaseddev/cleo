@@ -9,9 +9,12 @@
  */
 
 import { statSync } from 'node:fs';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '../errors.js';
 import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import { taskExistsInTasksDb, taskExistsInTasksDbFresh } from '../store/cross-db-cleanup.js';
 import { BrainDataAccessor, getBrainAccessor } from '../store/memory-accessor.js';
+import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { peekProjectDomain } from '../store/ports/domain-binding.js';
 import type {
   BRAIN_LINK_TYPES,
@@ -22,6 +25,7 @@ import type {
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
 import { getDb } from '../store/sqlite.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 type MemoryType = (typeof BRAIN_MEMORY_TYPES)[number];
 type LinkType = (typeof BRAIN_LINK_TYPES)[number];
@@ -82,6 +86,61 @@ async function createMemoryTaskLink(
 
   const links = await accessor.getLinksForMemory(memoryType, memoryId);
   return links.find((l) => l.taskId === taskId && l.linkType === linkType)!;
+}
+
+/**
+ * Refuse a memory entry that is missing from this project or withdrawn (T16478).
+ *
+ * @param projectRoot - Project whose memory must hold the entry.
+ * @param memoryType - Type of the entry.
+ * @param memoryId - The named entry.
+ * @throws CleoError `E_NOT_FOUND`, naming the current successor of a withdrawn entry.
+ * @example
+ * ```ts
+ * await requireCurrentMemory(root, 'decision', 'D001');
+ * ```
+ */
+export async function requireCurrentMemory(
+  projectRoot: string,
+  memoryType: MemoryType,
+  memoryId: string,
+): Promise<void> {
+  await getBrainDb(projectRoot);
+  const db = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only an unopened local store refuses the write
+  if (!db) throw new Error('BRAIN database unavailable while linking a memory entry');
+  const table = `${memoryType}s` as const;
+  const pointer =
+    memoryType === 'decision' || memoryType === 'observation' ? 'superseded_by' : 'NULL';
+  const read = db.prepare(`SELECT ${pointer} AS next FROM main.brain_${table} WHERE id = ?`);
+  const current = db.prepare(
+    `SELECT 1 FROM main.brain_${table} AS e WHERE e.id = ?${memoryEligibilityClause(table, 'e')}`,
+  );
+  if (current.get(memoryId)) return;
+  const entry = read.get(memoryId);
+  const seen = new Set([memoryId]);
+  let successor = entry?.['next'] ?? null;
+  while (typeof successor === 'string' && !current.get(successor)) {
+    if (seen.has(successor)) successor = null;
+    else {
+      seen.add(successor);
+      successor = read.get(successor)?.['next'] ?? null;
+    }
+  }
+  // @sync-invariant none:input-shape a missing or withdrawn entry is refused before any write
+  throw new CleoError(
+    ExitCode.NOT_FOUND,
+    entry
+      ? `${memoryId} is withdrawn${successor ? `; ${successor} replaced it` : ''}. Nothing was linked.`
+      : `No ${memoryType} ${memoryId} in this project's memory. Nothing was linked.`,
+    {
+      codeName: 'E_NOT_FOUND',
+      fix: successor
+        ? `Link ${successor} instead of ${memoryId}.`
+        : 'Find a current entry of this project with cleo memory find "<words>" and link that.',
+      details: { field: 'entryId', id: memoryId, successor, linked: false },
+    },
+  );
 }
 
 /** A link to be created in bulk. */

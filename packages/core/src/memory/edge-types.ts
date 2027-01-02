@@ -1,3 +1,5 @@
+import type { DatabaseSync } from 'node:sqlite';
+
 /**
  * Canonical edge-type constants for `brain_page_edges`.
  *
@@ -62,4 +64,85 @@ export type EdgeType = (typeof EDGE_TYPES)[keyof typeof EDGE_TYPES];
  */
 export function liveEdgeSql(alias?: string): string {
   return alias ? `${alias}.weight > 0` : 'weight > 0';
+}
+
+// ---------------------------------------------------------------------------
+// Memory links and the number of a decision (T16478)
+// ---------------------------------------------------------------------------
+
+/**
+ * SQL condition on a `brain_memory_links` row `l`: it means the entry that has its
+ * `memory_id` here (T16478).
+ *
+ * It may not when two devices gave one decision number to two decisions. One of them
+ * gets a new number, but its links keep the old one, and their rows do not tell which
+ * decision they mean. The writer does in two cases: the device that made the decision
+ * which has the number, and the device of the other one, once it gave that its new
+ * number. A link of any other device to such a number does not count, right or wrong.
+ * While the inbox still holds that another decision had, or gets, a number that one has
+ * here, only the links of the device that made the one here count. None does while the
+ * inbox holds that the one here gives the number up.
+ *
+ * @param db - The store, which may never have synced.
+ * @returns A SQL boolean expression with no bind parameters; `1` when no number is in doubt.
+ * @example
+ * ```ts
+ * db.prepare(`SELECT l.task_id FROM brain_memory_links l WHERE ${linkMeansEntrySql(db)}`);
+ * ```
+ */
+export function linkMeansEntrySql(db: DatabaseSync): string {
+  const tables = db
+    .prepare(
+      `SELECT name FROM main.sqlite_master
+        WHERE name IN ('_sync_row_meta', '_sync_inbox', 'tasks_display_id_aliases')`,
+    )
+    .all();
+  if (tables.length !== 3) return '1';
+  // Numbers here that waiting transactions give to another decision, or take from it.
+  // Read once, through the index on the stream and the status: the inbox can be long.
+  const waiting = db
+    .prepare(
+      `WITH RECURSIVE streams(stream) AS (
+         SELECT min(stream) FROM main._sync_inbox
+         UNION ALL
+         SELECT (SELECT min(i.stream) FROM main._sync_inbox AS i WHERE i.stream > streams.stream)
+         FROM streams WHERE stream IS NOT NULL
+       ), waiting AS (
+       SELECT d.id, number.key AS at,
+         d.uid IS coalesce(json_extract(op.value, '$.a.entity_uid'), json_extract(op.value, '$.u'))
+           AND d.birth_fp IS coalesce(json_extract(op.value, '$.a.entity_birth_fp'), json_extract(op.value, '$.bfp')) AS own
+       FROM streams
+         JOIN main._sync_inbox AS i ON i.stream = streams.stream
+           AND i.status IN ('staged', 'pending', 'held-skew', 'refused-schema')
+         JOIN json_each(CASE WHEN instr(i.txn_json, '"brain_decisions"') AND json_valid(i.txn_json)
+           THEN i.txn_json ELSE '{}' END, '$.ops') AS op
+         JOIN json_each(json_array(json_extract(op.value, '$.a.id'), json_extract(op.value, '$.b.id'),
+           json_extract(op.value, '$.a.display_id'))) AS number
+         JOIN main.brain_decisions AS d ON d.id = number.value
+       WHERE json_extract(op.value, '$.t') IN ('brain_decisions', 'tasks_display_id_aliases')
+       )
+       SELECT id, max(own) AS leaves FROM waiting WHERE NOT (own AND at = 0) GROUP BY id`,
+    )
+    .all();
+  const list = (rows: typeof waiting) =>
+    rows.map(({ id }) => `'${String(id).replaceAll("'", "''")}'`).join(', ');
+  const given = `SELECT 1 FROM main.tasks_display_id_aliases AS given
+    WHERE given.entity_table = 'brain_decisions' AND given.reason = 'collision-remint'`;
+  if (waiting.length === 0 && !db.prepare(`${given} LIMIT 1`).get()) return '1';
+  /** When and by which replica the row was born: the HLC of its `created_at`. */
+  const born = (table: string, uid: string) =>
+    `(SELECT coalesce(json_extract(m.fhlc, '$.created_at'), m.hlc) FROM main._sync_row_meta AS m
+        WHERE m.tbl = '${table}' AND m.uid = ${uid})`;
+  const link = born('brain_memory_links', 'l.uid');
+  const holder = born(
+    'brain_decisions',
+    '(SELECT e.uid FROM main.brain_decisions AS e WHERE e.id = l.memory_id)',
+  );
+  return `NOT (l.memory_type = 'decision' AND ${link} IS NOT NULL
+      AND (l.memory_id IN (${list(waiting.filter((n) => n.leaves))})
+        OR (l.memory_id IN (${list(waiting)})
+        OR EXISTS (${given} AND given.display_id = l.memory_id
+          AND NOT coalesce(given.origin = substr(${link}, 22)
+            AND ${link} > ${born('tasks_display_id_aliases', 'given.uid')}, 0)))
+        AND substr(${link}, 22) IS NOT substr(${holder}, 22)))`;
 }
