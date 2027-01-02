@@ -680,13 +680,14 @@ fn taken_keys<'t>(cx: &Context<'t>, pattern: Node<'t>) -> Vec<(Node<'t>, bool)> 
 }
 
 /// Records that a pattern reads a property. A computed key has no name.
-fn take<'t>(cx: &mut Context<'t>, key: Node<'t>, chain: Chain) {
+/// `at` holds the key and, if there is one, the value in front.
+fn take<'t>(cx: &mut Context<'t>, key: Node<'t>, chain: Chain, at: Node<'t>) {
     let name = match cx.kind(key) {
         K::String => cx.unquoted(key),
         _ => cx.text(key),
     };
     if is_path(name) {
-        cx.access(name, Some(chain), AccessMode::Read, key);
+        cx.access(name, Some(chain), AccessMode::Read, at);
     }
 }
 
@@ -700,7 +701,7 @@ fn declare_pattern<'t>(
     let is_name = cx.kind(pattern) == K::Identifier;
     for (key, is_outer) in taken_keys(cx, pattern) {
         let chain = cx.typed_chain(hint.filter(|_| is_outer));
-        take(cx, key, chain);
+        take(cx, key, chain, key);
     }
     for bound in bound_names(cx, pattern) {
         cx.declare_local(scope, bound.name, kind, hint.filter(|_| is_name));
@@ -973,7 +974,7 @@ fn variable<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
             Some(value) => cx.chain(language, value),
             None => cx.typed_chain(hint.filter(|_| is_outer)),
         };
-        take(cx, key, chain);
+        take(cx, key, chain, node);
     }
     let hint = hint.filter(|_| is_name);
     let is_top = cx.is_top();

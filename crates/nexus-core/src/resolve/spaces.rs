@@ -575,7 +575,7 @@ impl<'s> Resolver<'s> {
             Group::Go => self.visible_in_go(file, name, text, want),
             Group::Java => self.visible_in_java(file, name, text, want, at),
             Group::Rust => self.visible_in_rust(file, name, text, want, at),
-            Group::C | Group::Ruby => self.visible_in_included(file, name, at),
+            Group::C | Group::Ruby => self.visible_in_included(file, name, want, at),
             group => {
                 // A script could share the name. Without modules nobody can say.
                 let is_taken = self.index.free.has(group as u32, name);
@@ -665,13 +665,24 @@ impl<'s> Resolver<'s> {
     }
 
     /// Looks for a name in the types around a place.
-    fn in_own_types(&self, file: u32, name: u32, at: At) -> Result<(Seen, Evidence), bool> {
+    fn in_own_types(
+        &self,
+        file: u32,
+        name: u32,
+        want: Want,
+        at: At,
+    ) -> Result<(Seen, Evidence), bool> {
         let mut is_unknown = false;
         for one in self.around(file, at) {
             if !is_type(self.index.kind(one)) && self.index.group(file) != Group::Ruby {
                 continue;
             }
-            let (found, evidence, passed) = self.member(one, name, at.depth);
+            let (mut found, evidence, passed) = self.member(one, name, at.depth);
+            // The name of a type is no call of its constructor.
+            found.retain(|one| {
+                let kind = self.index.kind(*one);
+                kind != SymbolKind::Constructor && self.fits(*one, want)
+            });
             if !found.is_empty() {
                 // A module around the place is no type of a value.
                 let evidence = if is_space(self.index.kind(one)) {
@@ -694,7 +705,7 @@ impl<'s> Resolver<'s> {
         want: Want,
         at: At,
     ) -> (Seen, Evidence) {
-        let is_unknown = match self.in_own_types(file, name, at) {
+        let is_unknown = match self.in_own_types(file, name, want, at) {
             Ok(found) => return found,
             Err(is_unknown) => is_unknown,
         };
@@ -738,8 +749,7 @@ impl<'s> Resolver<'s> {
         let ends = path.match_indices('.').map(|(at, _)| at);
         let package = ends
             .chain([path.len()])
-            .filter(|end| self.java_prefixes.contains(&path[..*end]))
-            .next_back();
+            .rfind(|end| self.java_prefixes.contains(&path[..*end]));
         let Some(end) = package else {
             return Seen::Outside;
         };
@@ -752,9 +762,9 @@ impl<'s> Resolver<'s> {
 
     /// For C and Ruby: the types around, then the files that are brought in, then
     /// the only one of this name in the project.
-    fn visible_in_included(&self, file: u32, name: u32, at: At) -> (Seen, Evidence) {
+    fn visible_in_included(&self, file: u32, name: u32, want: Want, at: At) -> (Seen, Evidence) {
         let index = &self.index;
-        let is_unknown = match self.in_own_types(file, name, at) {
+        let is_unknown = match self.in_own_types(file, name, want, at) {
             Ok(found) => return found,
             Err(is_unknown) => is_unknown,
         };
@@ -941,9 +951,8 @@ impl<'s> Resolver<'s> {
                 Group::Python => self.in_python_file(*file, name, trail),
                 _ => open(OpenReason::NotInModule),
             },
-            Seen::Folder(path) => {
-                let path = join(path, self.index.text(name));
-                let found = path.and_then(|path| self.paths.python_at(&self.index, &path));
+            Seen::Folder(_) => {
+                let found = self.python_child(module, self.index.text(name));
                 found.unwrap_or(open(OpenReason::NotInModule))
             }
             Seen::GoPackage(at) => {
@@ -958,30 +967,50 @@ impl<'s> Resolver<'s> {
                 }
                 Seen::Symbols(found)
             }
-            Seen::JavaPackage(path) => {
-                let package = self.java_packages.get(path.as_str());
-                let found = package.map_or_else(Vec::new, |at| self.in_package.list(*at, name));
-                if !found.is_empty() {
-                    return Seen::Symbols(found);
-                }
-                let text = self.index.text(name);
-                let inner = format!("{path}.{text}");
-                if self.java_prefixes.contains(inner.as_str()) {
-                    return Seen::JavaPackage(inner);
-                }
-                // By custom a small letter starts the name of a package. One that
-                // the project does not have is from outside.
-                if text.starts_with(char::is_lowercase) || package.is_none() {
-                    return Seen::Outside;
-                }
-                open(OpenReason::NotInModule)
-            }
+            Seen::JavaPackage(path) => self.java_child(path, self.index.text(name)),
             Seen::RustModule(at) => self.item_in(*at, name, trail),
             Seen::Outside => Seen::Outside,
             Seen::Files(_) => open(OpenReason::ManyModules),
             Seen::Open(reason) => open(*reason),
             _ => open(OpenReason::NotInModule),
         }
+    }
+
+    /// Module or package in a package of Python. Its name need not be known as the
+    /// name of anything else.
+    fn python_child(&self, package: &Seen, name: &str) -> Option<Seen> {
+        let path = match package {
+            Seen::Folder(path) => path.as_str(),
+            Seen::File(file) => {
+                let path = self.index.path(*file);
+                let ends = ["__init__.py", "__init__.pyi"];
+                let is_package = ends.iter().any(|end| path.ends_with(end));
+                is_package.then(|| folder(path))?
+            }
+            _ => return None,
+        };
+        let path = join(path, name).filter(|_| !name.is_empty())?;
+        self.paths.python_at(&self.index, &path)
+    }
+
+    /// Type or package in a package of Java.
+    fn java_child(&self, path: &str, text: &str) -> Seen {
+        let package = self.java_packages.get(path);
+        let name = self.index.name_id(text);
+        let found = package.map_or_else(Vec::new, |at| self.in_package.list(*at, name));
+        if !found.is_empty() {
+            return Seen::Symbols(found);
+        }
+        let inner = format!("{path}.{text}");
+        if self.java_prefixes.contains(inner.as_str()) {
+            return Seen::JavaPackage(inner);
+        }
+        // By custom a small letter starts the name of a package. One that the
+        // project does not have is from outside.
+        if text.starts_with(char::is_lowercase) || package.is_none() {
+            return Seen::Outside;
+        }
+        open(OpenReason::NotInModule)
     }
 
     /// What is said about a name that a file does not have.
@@ -1086,13 +1115,8 @@ impl<'s> Resolver<'s> {
         if let Some(import) = index.import_names.get(file, name).last() {
             return self.imported(file, import, trail);
         }
-        let path = index.path(file);
-        if path.ends_with("__init__.py") || path.ends_with("__init__.pyi") {
-            let inner = join(folder(path), index.text(name));
-            let found = inner.and_then(|path| self.paths.python_at(index, &path));
-            if let Some(found) = found {
-                return found;
-            }
+        if let Some(found) = self.python_child(&Seen::File(file), index.text(name)) {
+            return found;
         }
         let mut all = Collected::default();
         for star in self.stars(file) {
@@ -1381,24 +1405,29 @@ impl<'s> Resolver<'s> {
 
     // ---- types -----------------------------------------------------------
 
+    /// Says whether a symbol is of the kind that a place wants.
+    fn fits(&self, symbol: u32, want: Want) -> bool {
+        let group = self.index.group(self.index.file(symbol));
+        let kind = self.index.kind(symbol);
+        let has_no_value = group == Group::JavaScript
+            && matches!(kind, SymbolKind::Interface | SymbolKind::TypeAlias);
+        // In Java a field and a method can share a name.
+        let is_apart = group == Group::Java && !is_type(kind);
+        match want {
+            Want::Type => is_type(kind) || (group == Group::Ruby && is_space(kind)),
+            Want::Macro => kind == SymbolKind::Macro,
+            Want::Space => !is_function(kind) && !has_no_value,
+            Want::Value => !has_no_value && !(is_apart && is_function(kind)),
+            Want::Call => !has_no_value && !is_space(kind) && (!is_apart || is_function(kind)),
+        }
+    }
+
     /// Keeps the symbols that fit to what a place wants, if there are any.
     pub(crate) fn choose(&self, list: Vec<u32>, want: Want) -> Vec<u32> {
         if list.len() < 2 {
             return list;
         }
-        let is_script = self.index.group(self.index.file(list[0])) == Group::JavaScript;
-        let fits = |one: &u32| {
-            let kind = self.index.kind(*one);
-            let has_no_value =
-                is_script && matches!(kind, SymbolKind::Interface | SymbolKind::TypeAlias);
-            match want {
-                Want::Type => is_type(kind),
-                Want::Macro => kind == SymbolKind::Macro,
-                Want::Space => !is_function(kind) && !has_no_value,
-                Want::Value => !has_no_value,
-                Want::Call => !has_no_value && !is_space(kind),
-            }
-        };
+        let fits = |one: &u32| self.fits(*one, want);
         let fitting: Vec<u32> = list.iter().copied().filter(fits).collect();
         if fitting.is_empty() { list } else { fitting }
     }
@@ -1706,6 +1735,9 @@ impl<'s> Resolver<'s> {
             }
             Seen::File(file) => {
                 let found = self.name_in(seen, name, &mut Trail::default());
+                if let (NONE, Some(child)) = (name, self.python_child(seen, text)) {
+                    return (child, Evidence::Import);
+                }
                 let default = index.name_id("default");
                 if found != open(OpenReason::NotInModule)
                     || index.group(*file) != Group::JavaScript
@@ -1722,11 +1754,14 @@ impl<'s> Resolver<'s> {
                     }
                 }
             }
-            Seen::Folder(_)
-            | Seen::GoPackage(_)
-            | Seen::JavaPackage(_)
-            | Seen::RustModule(_)
-            | Seen::Files(_) => self.name_in(seen, name, &mut Trail::default()),
+            Seen::Folder(_) => {
+                let found = self.python_child(seen, text);
+                found.unwrap_or(open(OpenReason::NotInModule))
+            }
+            Seen::JavaPackage(path) => self.java_child(path, text),
+            Seen::GoPackage(_) | Seen::RustModule(_) | Seen::Files(_) => {
+                self.name_in(seen, name, &mut Trail::default())
+            }
             Seen::Outside => Seen::Outside,
             Seen::OutsideValue => Seen::OutsideValue,
             Seen::Plain => Seen::Plain,
@@ -1777,6 +1812,10 @@ impl<'s> Resolver<'s> {
         let index = &self.index;
         let kind = index.kind(one);
         if is_type(kind) {
+            // `Shop.prototype.close` is a method of `Shop`.
+            if text == "prototype" && index.group(index.file(one)) == Group::JavaScript {
+                return (Seen::Instance(one), Evidence::KnownType);
+            }
             return self.step_instance(one, name, depth);
         }
         if is_space(kind) {

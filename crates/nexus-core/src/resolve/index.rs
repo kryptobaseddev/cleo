@@ -246,7 +246,8 @@ impl<'s> Index<'s> {
         self.free = Pairs::new(free.collect());
     }
 
-    /// Says whether a symbol needs a value or type in front of its name.
+    /// Says whether a name alone cannot mean a symbol in another file: it needs a
+    /// value or type in front, or stands inside of a function.
     fn is_member(&self, symbol: u32) -> bool {
         let owner = self.owners[symbol as usize];
         let one = self.symbols[symbol as usize];
@@ -260,7 +261,9 @@ impl<'s> Index<'s> {
                     one.kind != SymbolKind::Impl && facts.name(one.part).contains('.')
                 })
         } else {
-            self.symbols[owner as usize].kind.is_type() && !of_enum(owner)
+            let kind = self.symbols[owner as usize].kind;
+            let is_space = matches!(kind, SymbolKind::Namespace | SymbolKind::Module);
+            !is_space && !of_enum(owner)
         }
     }
 

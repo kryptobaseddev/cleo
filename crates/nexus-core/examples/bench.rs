@@ -155,8 +155,30 @@ fn resolved(
         "dynamic": sum(|one| one.dynamic),
         "unknown": sum(|one| one.unknown),
         "gaps": graph.gaps,
+        "samples": samples(scan, &graph),
     });
     Ok((report, peak))
+}
+
+/// TEMPORARY: places to look at.
+fn samples(scan: &ScanResult, graph: &Graph) -> BTreeMap<String, Vec<String>> {
+    let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for one in &graph.open {
+        let path = &scan.files[one.file as usize].path;
+        if path.starts_with("packages/nexus/") || path == "packages/contracts/src/graph.ts" {
+            continue;
+        }
+        let reason = format!("{:?} {:?}", one.reason, one.relation);
+        let count = seen.entry(reason.clone()).or_default();
+        *count += 1;
+        let list = all.entry(reason).or_default();
+        if *count % 97 == 1 && list.len() < 25 {
+            let name = &graph.names[one.name as usize];
+            list.push(format!("{path}:{} {name}", one.place.line));
+        }
+    }
+    all
 }
 
 /// The word that a value has in JSON.

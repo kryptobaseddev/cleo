@@ -222,7 +222,7 @@ pub enum OpenReason {
     NotInModule,
     /// The type has no such member.
     NotInType,
-    /// A parent of the type is not known.
+    /// A parent of the type is not known, or what the type is another name of.
     UnknownParent,
     /// The import leads to no file.
     ModuleNotFound,

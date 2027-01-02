@@ -744,6 +744,14 @@ impl<'s> Reader<'_, 's> {
             } else {
                 reference.relation
             };
+            // `Shop.prototype.close = function () {}` declares it.
+            let start = self.index.symbols[target as usize].start;
+            let is_declared = reference.mode == AccessMode::Write
+                && self.index.file(target) == self.file
+                && (reference.place.end..reference.place.end + 4).contains(&start);
+            if is_declared {
+                continue;
+            }
             let source = self.aim(reference.source);
             let target = Aim::Symbol(target);
             self.edge(source, target, relation, evidence, reference.place);
