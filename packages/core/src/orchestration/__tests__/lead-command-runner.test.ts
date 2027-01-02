@@ -10,6 +10,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { readProcessStartTime } from '@cleocode/worktree';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   createAgentMbxClient,
@@ -18,7 +19,8 @@ import {
   type MbxSession,
 } from '../../orchestrate/agentmbx.js';
 import { readLeadRecord, writeLeadRecord } from '../../orchestrate/lead-records.js';
-import { createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { bindTestSession, createTestDb, seedTasks } from '../../store/__tests__/test-db-helper.js';
+import { askOwner } from '../../tasks/owner-ask.js';
 import {
   checkLeadCommand,
   runLeadCommand,
@@ -120,6 +122,172 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     expect(await runLeadCommand(['cleo', 'orchestrate', 'fanout', 'T100'], options)).toMatchObject({
       allowed: false,
     });
+  });
+
+  it('permits only exact detached task-question command grammar', () => {
+    const question = JSON.stringify({
+      question: 'Which?',
+      options: [
+        { label: 'A', description: 'One' },
+        { label: 'B', description: 'Two' },
+      ],
+      recommended: 'A',
+    });
+    for (const args of [
+      ['ask', 'request', 'T301', '--request', question],
+      ['ask', 'relay', 'D1'],
+      ['ask', 'answer', 'D1', '--via', 'mbx-owner', '--source', 'm1', '--option', 'A'],
+    ])
+      expect(checkLeadCommand(['cleo', ...args])).toEqual({ allowed: true });
+    for (const args of [
+      ['ask', 'T301', '--request', question],
+      ['ask', 'request', 'T301', '--request', question, '--params-file', '/tmp/x'],
+      ['ask', 'request', 'T301'],
+      ['ask', 'relay'],
+      ['ask', 'relay', '../D1'],
+      ['ask', 'relay', 'D1', 'D2'],
+      ['ask', 'relay', 'D1', '--json'],
+      ['ask', 'answer', 'D1', '--via', 'ask-tool', '--source', 'm1', '--option', 'A'],
+      ['ask', 'answer', 'D1', '--source', 'm1', '--option', 'A'],
+      ['ask', 'answer', 'D1', '--via', 'owner-session', '--source', 'm1', '--option', 'A'],
+      ['ask', 'answer', 'D1', '--via', 'mbx-owner', '--source', '../x', '--option', 'A'],
+      [
+        'ask',
+        'answer',
+        'D1',
+        '--via',
+        'mbx-owner',
+        '--source',
+        'm1',
+        '--option',
+        'A',
+        '--note',
+        'inferred',
+      ],
+      [
+        'ask',
+        'answer',
+        'D1',
+        '--via',
+        'mbx-owner',
+        '--source',
+        'm1',
+        '--option',
+        'A',
+        '--option',
+        'B',
+      ],
+    ])
+      expect(checkLeadCommand(['cleo', ...args])).toMatchObject({ allowed: false });
+  });
+
+  it('requires verified detached lead admission, current holder and own epic/decision before any receipt command exec', async () => {
+    vi.stubEnv('CLEO_ROOT', undefined);
+    const db = await createTestDb();
+    try {
+      const leadSession = 'ses_20261231000000_aaaaaa';
+      const otherSession = 'ses_20261231000000_bbbbbb';
+      await bindTestSession(db, leadSession);
+      await bindTestSession(db, otherSession);
+      await seedTasks(db.accessor, [
+        { id: 'T300', type: 'epic' },
+        { id: 'T301', type: 'task', parentId: 'T300' },
+        { id: 'T302', type: 'task', parentId: 'T300' },
+        { id: 'T400', type: 'epic' },
+        { id: 'T401', type: 'task', parentId: 'T400' },
+      ]);
+      const request = {
+        question: 'Which?',
+        options: [
+          { label: 'A', description: 'One' },
+          { label: 'B', description: 'Two' },
+        ],
+        recommended: 'A',
+      };
+      const own = await askOwner(db.tempDir, 'T301', request, { CLEO_SESSION_ID: leadSession });
+      const foreign = await askOwner(db.tempDir, 'T401', request, { CLEO_SESSION_ID: leadSession });
+      const other = await askOwner(db.tempDir, 'T302', request, { CLEO_SESSION_ID: otherSession });
+      const birth = readProcessStartTime(process.pid);
+      expect(birth).not.toBeNull();
+      const pin = { generation: 'a'.repeat(64), seatEpoch: 1 };
+      const record = {
+        epicId: 'T300',
+        lifetime: 'persistent' as const,
+        role: 'lead' as const,
+        processes: [{ role: 'lead' as const, pid: process.pid, startedAt: birth }],
+        mode: 'detached' as const,
+        cleoSessionId: leadSession,
+        providerCli: 'claude',
+        providerSessionId: 'provider-lead',
+        mailbox: 'question-lead',
+        mailboxProof: pin,
+        tempDir: null,
+        startedAt: new Date().toISOString(),
+      };
+      writeLeadRecord(db.tempDir, record);
+      let generation = pin.generation;
+      const mbxClient = {
+        ...createAgentMbxClient(),
+        status: async () => ({
+          ok: true as const,
+          value: { name: 'question-lead', state: 'bound', role: 'lead', unread: 0, seatEpoch: 1 },
+        }),
+        holder: async () => ({
+          ok: true as const,
+          value: { cli: 'claude', session: 'provider-lead', releaseProof: { ...pin, generation } },
+        }),
+      };
+      const options = { cwd: db.tempDir, env: { ...env, CLEO_SESSION_ID: leadSession }, mbxClient };
+      const relay = (id: string, opts = options) =>
+        runLeadCommand(['cleo', 'ask', 'relay', id], opts);
+      const askRequest = (id: string, body = JSON.stringify(request)) =>
+        runLeadCommand(['cleo', 'ask', 'request', id, '--request', body], options);
+      const answer = (id: string) =>
+        runLeadCommand(
+          ['cleo', 'ask', 'answer', id, '--via', 'mbx-owner', '--source', 'm1', '--option', 'A'],
+          options,
+        );
+      const before = existsSync(marker) ? readFileSync(marker, 'utf8') : '';
+      for (const denied of [
+        () => relay(foreign.decisionId),
+        () => relay(other.decisionId),
+        () => relay('D99999999'),
+        () => answer(foreign.decisionId),
+        () => askRequest('T401'),
+        () => askRequest('T301', JSON.stringify({ ...request, extra: 'not permitted' })),
+        () => askRequest('T301', 'invalid JSON'),
+        () =>
+          relay(own.decisionId, { ...options, env: { ...options.env, CLEO_AGENT_ROLE: 'worker' } }),
+        () =>
+          relay(own.decisionId, {
+            ...options,
+            env: { ...options.env, CLEO_SESSION_ID: 'ses_20261231000000_cccccc' },
+          }),
+      ])
+        expect(await denied()).toMatchObject({ allowed: false });
+      generation = 'b'.repeat(64);
+      expect(await relay(own.decisionId)).toMatchObject({ allowed: false });
+      generation = pin.generation;
+      writeLeadRecord(db.tempDir, { ...record, mode: 'interactive' });
+      expect(await relay(own.decisionId)).toMatchObject({ allowed: false });
+      expect(existsSync(marker) ? readFileSync(marker, 'utf8') : '').toBe(before);
+      writeLeadRecord(db.tempDir, record);
+      for (const execute of [
+        () => relay(own.decisionId),
+        () => answer(own.decisionId),
+        () => askRequest('T301'),
+      ]) {
+        expect(await execute()).toMatchObject({ allowed: true, exitCode: 0 });
+      }
+      // The runner fake only proves exec policy; core signed receipt tests
+      // independently exercise real DB changes, not this fake process.
+      expect(readFileSync(marker, 'utf8').slice(before.length)).toContain(
+        'ask relay ' + own.decisionId,
+      );
+    } finally {
+      await db.cleanup();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('runs an allow-listed cleo verb through execFile', async () => {
@@ -358,6 +526,9 @@ describe.skipIf(process.platform === 'win32')('lead command runner (T14374)', ()
     const runs = existsSync(marker) ? readFileSync(marker, 'utf-8').trim().split('\n') : [];
     expect(runs).toEqual([
       'orchestrate fanout T100',
+      'ask relay D001',
+      'ask answer D001 --via mbx-owner --source m1 --option A',
+      'ask request T301 --request {"question":"Which?","options":[{"label":"A","description":"One"},{"label":"B","description":"Two"}],"recommended":"A"}',
       'show T1 --full',
       'done --from-merge 12 --dry-run',
       'find $HOME a\\b $(id)',

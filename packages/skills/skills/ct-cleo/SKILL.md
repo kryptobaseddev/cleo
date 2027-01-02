@@ -2,7 +2,7 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.78.0
+  version: 2.78.1
   tier: core
   install: harness
   covers:
@@ -35,17 +35,17 @@ instruction checks do not establish live Codex, Claude, or Kimi behavior.
 
 Decide routine choices yourself (merge order, fixes, scope splits, design, reviewers) with a decision tool: `ct-council`, `ct-consensus-voter`, a non-author review or the goal engine (`cleo goal`). Record the rationale (`cleo memory decision-store` or `cleo update <id> --note`) and proceed.
 For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Ask the owner ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; and owner-reserved items: branch-protection or deploy bypasses, kind:human goal criteria that name the owner, and anything the owner explicitly reserved.
-For those, use the ask tool (`AskUserQuestion` in Claude Code, or the provider equivalent in CAAMP's `PROVIDER_ASK_TOOLS`)
-with 2-4 concrete, selectable options, recommended first, each stating what happens and its trade-offs. Never ask inside a response or bury a question in prose.
+For those in an interactive session, use the actual available native ask tool (`AskUserQuestion` in Claude Code, or CAAMP's `PROVIDER_ASK_TOOLS` equivalent): 2-4 concrete, selectable options, recommended first, each with its outcome and trade-offs; never ask in prose.
 Answer first: line one is the result, answer or decision; then only needed evidence and what was
 skipped or unverified. No preamble, recap or routine status chatter: report only when done or a closed-list decision is needed.
 
 - **Subagents never ask the human.** Return a closed-list question with its options to your
   orchestrator (`blocked` plus `{question, options[{label, description}], recommended}`
-  in the manifest); the orchestrator asks via its ask tool.
+  in the manifest); the orchestrator selects the available owner channel.
 - **Messaging another agent:** subagents and teammates of one harness session share a mailbox identity, so they use the built-in message tool or return the result. For every other agent, project AgentMBX first (`mbx_whoami`, `mbx_send`, `mbx_inbox`). No mailbox: read the task result, then assign a newly named agent. Running in Orca is no request for Orca mail; Orca workers still hand their final report to the CLEO bridge (`worker_done --report-path`) and do not mail it again.
 - Before opening any dialog, park it with `cleo ask <taskId> --request '<that JSON>'`. Wait for its decision ID, then show the same question and options. With no tool or answer, leave it parked and continue with `cleo next`.
-  After a crash, follow `pendingQuestions.read` or check `ownerInput` and run `cleo ask show <decisionId>`. Reuse the ID. Relay only the owner's choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
+  After a crash, follow `pendingQuestions.read` or check `ownerInput` and run `cleo ask show <decisionId>`. Reuse the ID. Relay only the exact native choice with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
+- A verified detached lead instead uses `cleo ask request` and `cleo ask relay`, sends the exact request once to the encrypted owner mailbox, and requires an exact signed owner receipt via `--via mbx-owner`. Continue independent ready work. Without current proof or a supported signer, keep the question parked and do not infer a choice or retry blindly.
 
 ## Project identity and moving between devices
 

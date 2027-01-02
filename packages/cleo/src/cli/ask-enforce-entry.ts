@@ -315,6 +315,25 @@ export async function caampAskToolLookup(): Promise<AskToolLookup> {
   };
 }
 
+/** Stop's total deadline is 5s; guidance must fall back before that budget.
+ * A delayed read is never proof; no approval or mutation occurs here.
+ */
+async function boundedOwnerAskLane(cwd: string, env: Readonly<Record<string, string | undefined>>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      import('@cleocode/core/tasks/detached-owner-question-proof.js').then(
+        ({ resolveOwnerAskLane }) => resolveOwnerAskLane(cwd, env),
+      ),
+      new Promise<'unknown'>((resolve) => {
+        timer = setTimeout(() => resolve('unknown'), 1500);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Whether this turn would be blocked before ask-tool names are considered.
  * Those names only ever turn a block into an allow, so `false` is final and
@@ -356,6 +375,7 @@ export async function askEnforceHook(
   stdin: string,
   env: Readonly<Record<string, string | undefined>>,
   lookup: AskToolLookup,
+  cwd?: string,
 ): Promise<StopHookAnswer> {
   const mode = askEnforceMode(env);
   if (mode === 'off') return SILENT;
@@ -371,10 +391,29 @@ export async function askEnforceHook(
     stopHookActive: turn.stopHookActive,
     blocksThisTurn: turn.loopCount,
   });
+  // Only a blocking verdict needs a runtime-mode read. Never derive detached
+  // authority from a provider label or from the caller's Stop payload.
+  let lane: 'detached' | 'interactive' | 'child' | 'unknown' = 'unknown';
+  if (verdict.verdict === 'block') {
+    try {
+      const payload = JSON.parse(stdin);
+      if (
+        payload?.agent_id ||
+        env.CLEO_AGENT_ROLE === 'worker' ||
+        env.CLEO_AGENT_ROLE === 'subagent'
+      ) {
+        lane = 'child';
+      } else if (cwd) {
+        lane = await boundedOwnerAskLane(cwd, env);
+      }
+    } catch {
+      // Unknown is not an invitation to take the detached receipt route.
+    }
+  }
   return renderStopAnswer(
     provider,
     verdict,
-    askEnforceReason(verdict, lookup.toolFor(provider)),
+    askEnforceReason(verdict, lookup.toolFor(provider), lane),
     mode,
     turn,
   );

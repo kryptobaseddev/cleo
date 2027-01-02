@@ -57,6 +57,9 @@ export const SURFACES = [
       'ask tool',
       'Never ask in prose',
       'park it with `cleo ask',
+      'verified detached lead',
+      'exact signed owner receipt',
+      'independent ready work',
       '**Reply lean.** Answer first',
     ],
   },
@@ -67,6 +70,9 @@ export const SURFACES = [
       'HITL ask tool',
       'Subagents never ask the human',
       'park it with `cleo ask',
+      'verified detached lead',
+      'exact signed owner receipt',
+      'independent ready work',
       'Answer first',
     ],
   },
@@ -78,8 +84,37 @@ export const SURFACES = [
       'Subagent relay',
       'Subagents never ask the human',
       'Park it with `cleo ask',
+      'verified detached lead',
+      'exact signed owner receipt',
+      'independent ready work',
       'Answer first',
     ],
+  },
+  {
+    path: 'packages/skills/skills/ct-lead/SKILL.md',
+    label: 'lead skill',
+    markers: [
+      'Interactive (the default)',
+      'verified detached lead',
+      'exact signed owner receipt',
+      'independent ready work',
+      'cleo ask relay',
+    ],
+  },
+  {
+    path: 'packages/skills/skills/ct-dev-workflow/SKILL.md',
+    label: 'development workflow skill',
+    markers: [
+      'actual available ask tool',
+      'verified detached lead',
+      'exact signed owner receipt',
+      'independent ready work',
+    ],
+  },
+  {
+    path: 'packages/caamp/src/core/registry/providers.ts',
+    label: 'CAAMP fallback',
+    markers: ["behavior: 'park-and-continue'", "command: 'cleo ask'"],
   },
   {
     path: 'packages/core/src/orchestration/spawn-prompt.ts',
@@ -89,6 +124,7 @@ export const SURFACES = [
       'buildHitlLine(type, askProviderId)',
       'what happens and its trade-off',
       'parks it with `cleo ask`',
+      'if available',
     ],
   },
 ];
@@ -98,7 +134,11 @@ export const SURFACES = [
  * that `cleo ask` replaced (T14302, D11233).
  * @type {readonly string[]}
  */
-export const RETIRED = ['emit one `hitl.request`'];
+export const RETIRED = [
+  'emit one `hitl.request`',
+  'then wait for the reply in your inbox',
+  'whose mbx header shows `authority: OWNER`',
+];
 
 /**
  * Check every surface under `root`.

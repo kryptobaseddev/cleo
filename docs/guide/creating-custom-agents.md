@@ -152,6 +152,7 @@ Runtime enforcement today:
 
 - **Worker path ACL** (`permissions.files.write`): enforced only by the Pi `cleo-cant-bridge` extension's `tool_call` hook, which retires under ADR-098. Other harnesses get it as a declaration in the spawn prompt, not a sandbox.
 - **Lead tool block**: the no-hands lead that `cleo orchestrate lead <epicId>` starts in Claude Code runs under a tool allow list (`--allowedTools` with only the lead runner, AgentMBX and, when interactive, `AskUserQuestion`; denied tools as a second layer), built in `packages/adapters/src/providers/claude-code/lead-session.ts`. That restriction comes from the lead runner, not from a `.cant` file's `role: lead`. The Pi bridge also blocked Edit/Write/Bash for `.cant` leads until it retires.
+- **Detached owner decisions:** the exact signed receipt and park-and-continue route is described in [Detached owner-question receipt contract](../ops/owner-question-receipt.md). It is distinct from a native interactive dialog and is not proof that mobile or native resolution works.
 
 ---
 

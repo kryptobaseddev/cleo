@@ -76,6 +76,8 @@ describe('PROVIDER_ASK_TOOLS (T12482)', () => {
     }
     expect(getProviderAskTool('not-a-provider').status).toBe('unknown');
     expect(HITL_REQUEST_FALLBACK.operation).toBe('hitl.request');
+    expect(HITL_REQUEST_FALLBACK.behavior).toBe('park-and-continue');
+    expect(HITL_REQUEST_FALLBACK.command).toBe('cleo ask');
     expect(HITL_REQUEST_FALLBACK.fields).toEqual(['question', 'options', 'recommended']);
     expect(HITL_REQUEST_FALLBACK.optionFields).toEqual(['label', 'description']);
   });
