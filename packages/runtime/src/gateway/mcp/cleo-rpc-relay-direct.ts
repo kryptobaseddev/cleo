@@ -13,8 +13,16 @@
  *   - every hop carries the host's Nexus grant_v1 (x-mbx-grant), fetched from
  *     Nexus with the host request signature (no user token) and refreshed after
  *     refresh_after;
- *   - list() pulls, opens (host signature + sealed body verified by agentmbx)
- *     and keeps the opened envelopes in memory; nothing is acked there;
+ *   - list() pulls every waiting page, opens (host signature + sealed body
+ *     verified by agentmbx) and keeps the opened envelopes in memory, newest
+ *     first; nothing is acked there but quarantined mail;
+ *   - every relay call goes one after another. After a 429 none is made before
+ *     the relay's Retry-After has passed: the calls throw
+ *     CleoRpcMailboxPausedError instead (T16805). Other listeners may use up the
+ *     same limit, so the pause is never shorter than told, has a random part,
+ *     and doubles while the first call after it is refused again;
+ *   - the advertised key of a receiver is asked for once and kept for ten
+ *     minutes. agentmbx still verifies its signature and expiry at every use;
  *   - open() reports a sender key id only when the envelope's sig.key equals the
  *     fingerprint of the key relay-cf authenticated, so the listener's
  *     allowedSenderKeyIds check (Nexus relay key set or --signer-key pins)
@@ -37,11 +45,13 @@
  * @module gateway/mcp/cleo-rpc-relay-direct
  */
 
-import type {
-  CleoRpcInboxHeader,
-  CleoRpcListenerMailbox,
-  CleoRpcOpenedMail,
-  CleoRpcReplyInput,
+import {
+  type CleoRpcInboxHeader,
+  type CleoRpcListenerMailbox,
+  CleoRpcMailboxPausedError,
+  type CleoRpcOpenedMail,
+  type CleoRpcReplyInput,
+  sentAtOf,
 } from './cleo-rpc-listener.js';
 import { NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS } from './nexus-jwks.js';
 import type { AgentMbxTaskModule } from './task-v1.js';
@@ -67,6 +77,8 @@ export interface RelayDirectPullPage {
 /** The envelope fields this adapter reads. */
 export interface RelayDirectEnvelope {
   id: string;
+  /** When the sender signed it, ISO-8601. */
+  ts?: string;
   from: string;
   to: string[];
   subject?: string | null;
@@ -148,12 +160,16 @@ export interface AgentMbxRelayModule extends AgentMbxTaskModule {
     encKey: RelayDirectKeyPair;
     grant?: string;
     relayPubkey?: string;
+    fetch?: RelayHttpFetch;
   }): RelayDirectClient;
   hostSigner(k: RelayDirectKeyPair): {
     publicKey: string;
     sign(data: string): string | Promise<string>;
   };
 }
+
+/** How agentmbx/relay calls the relay (tests inject). */
+export type RelayHttpFetch = (url: string, init: RequestInit) => Promise<Response>;
 
 /** Minimal fetch shape (tests inject). */
 export type RelayDirectFetch = (
@@ -206,6 +222,22 @@ const GRANT_FETCH_TIMEOUT_MS = 15_000;
 const GRANT_RETRY_MIN_MS = 15_000;
 const GRANT_RETRY_MAX_MS = 300_000;
 const PULL_GRANT_REFRESH_MIN_MS = 30_000;
+/** The pause after a 429 without a readable Retry-After, and the longest one that is followed. */
+const PAUSE_DEFAULT_MS = 60_000;
+const PAUSE_MAX_MS = 3_600_000;
+/** Share of a pause that is added by chance, so that listeners behind one address do not return together. */
+const PAUSE_SPREAD = 0.25;
+/** How long the advertised key of a receiver is kept. */
+const ENC_KEY_KEEP_MS = 10 * 60_000;
+/** Most pages one poll pulls, so that the newest request is seen behind a long backlog. */
+const MAX_PAGES = 50;
+
+/** Retry-After in milliseconds: seconds or an HTTP date; undefined when it is neither. */
+function retryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const ms = /^\d+$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return Number.isNaN(ms) ? undefined : Math.min(PAUSE_MAX_MS, Math.max(1000, ms));
+}
 
 // Only documented host route reasons are useful in logs. An arbitrary response
 // field may contain a secret; do not let reason/code become an error echo.
@@ -480,8 +512,12 @@ export interface RelayDirectRpcMailboxOptions {
   pinRefreshIntervalMs?: number;
   /** Monotonic clock for bounded read-only 401 recovery (tests inject). */
   monotonicNow?: () => number;
-  /** Pull page size (default 50). */
+  /** Pull page size (default 100, the relay's most). */
   pullLimit?: number;
+  /** HTTP for the relay client; defaults to the global fetch. */
+  fetch?: RelayHttpFetch;
+  /** Random number from 0 to 1 for the spread of a pause (tests inject). */
+  random?: () => number;
   /** Called when acking quarantined mail from list() fails; the error never carries the grant. */
   onAckError?: (err: unknown) => void;
 }
@@ -511,7 +547,7 @@ export function createRelayDirectRpcMailbox(
     quarantined: number;
   };
 } {
-  const limit = Math.max(1, Math.min(100, o.pullLimit ?? 50));
+  const limit = Math.max(1, Math.min(100, o.pullLimit ?? 100));
   let epoch: string | null = null;
   let cursor = 0;
   let ackedThrough = 0;
@@ -538,6 +574,50 @@ export function createRelayDirectRpcMailbox(
     o.pinRefreshIntervalMs ?? NEXUS_JWKS_DEFAULT_MIN_REFRESH_MS,
   );
 
+  /** The relay calls so far; the next one starts when they are over. */
+  let lane: Promise<unknown> = Promise.resolve();
+  let pausedUntil = Number.NEGATIVE_INFINITY;
+  let toldToWait: number | undefined;
+  /** Calls refused with 429 since the last one that was not. */
+  let refusals = 0;
+  const encKeys = new Map<string, { readonly body: string; readonly until: number }>();
+
+  const relayFetch: RelayHttpFetch = async (url, init) => {
+    const isKey = init.method === 'GET' && new URL(url).pathname.endsWith('/v2/relay/enc-key');
+    const kept = isKey ? encKeys.get(url) : undefined;
+    if (kept && monotonicNow() < kept.until) return new Response(kept.body);
+    const res = await (o.fetch ?? fetch)(url, init);
+    if (res.status === 429) toldToWait = retryAfterMs(res.headers.get('retry-after'));
+    if (isKey && res.status === 200)
+      encKeys.set(url, { body: await res.clone().text(), until: monotonicNow() + ENC_KEY_KEEP_MS });
+    return res;
+  };
+
+  /** Make one relay call after the others, and none during a pause. */
+  function relayCall<T>(call: () => Promise<T>): Promise<T> {
+    const run = lane.then(async () => {
+      const left = pausedUntil - monotonicNow();
+      if (left > 0) throw new CleoRpcMailboxPausedError(left);
+      toldToWait = undefined;
+      try {
+        const result = await call();
+        refusals = 0;
+        return result;
+      } catch (err) {
+        if ((err as { status?: unknown } | null)?.status !== 429) throw err;
+        const told = (toldToWait ?? PAUSE_DEFAULT_MS) * 2 ** Math.min(refusals, 3);
+        refusals += 1;
+        const wait = Math.ceil(
+          Math.min(PAUSE_MAX_MS, told) * (1 + PAUSE_SPREAD * (o.random ?? Math.random)()),
+        );
+        pausedUntil = monotonicNow() + wait;
+        throw new CleoRpcMailboxPausedError(wait);
+      }
+    });
+    lane = run.catch(() => undefined);
+    return run;
+  }
+
   async function getClient(force = false): Promise<RelayDirectClient> {
     const { grant } = await o.grant(force);
     if (!client || grant !== lastGrant) {
@@ -549,13 +629,15 @@ export function createRelayDirectRpcMailbox(
         encKey: o.encKey,
         grant,
         ...(o.relayPubkey ? { relayPubkey: o.relayPubkey } : {}),
+        fetch: relayFetch,
       });
       lastGrant = grant;
     }
-    if (!encAdPublished && client.publishEncKey) {
+    const publish = client.publishEncKey?.bind(client);
+    if (!encAdPublished && publish) {
       // Best effort: lets other senders seal to this host without the enrolment's key.
       encAdPublished = true;
-      await client.publishEncKey().catch(() => {
+      await relayCall(() => publish()).catch(() => {
         encAdPublished = false;
       });
     }
@@ -572,7 +654,8 @@ export function createRelayDirectRpcMailbox(
     }
     if (through <= ackedThrough) return;
     const c = await getClient();
-    await c.ackThrough({ epoch, through });
+    const at = epoch;
+    await relayCall(() => c.ackThrough({ epoch: at, through }));
     for (const s of seqs) if (s <= through) pending.delete(s);
     // Monotonic: concurrent flushes can finish out of order.
     ackedThrough = Math.max(ackedThrough, through);
@@ -588,114 +671,122 @@ export function createRelayDirectRpcMailbox(
     forcedPinRefreshAt.clear();
   }
 
-  return {
-    async list({ limit: want }): Promise<readonly CleoRpcInboxHeader[]> {
-      await o.refreshSenderKeys?.();
-      let c = await getClient();
-      const pullOptions = { after: cursor, limit, ...(epoch ? { epoch } : {}) };
-      let page: RelayDirectPullPage;
+  /** Pull and open one page. Returns whether more wait behind it. */
+  async function pullPage(): Promise<boolean> {
+    let c = await getClient();
+    const pullOptions = { after: cursor, limit, ...(epoch ? { epoch } : {}) };
+    let page: RelayDirectPullPage;
+    try {
+      const first = c;
+      page = await relayCall(() => first.pull(pullOptions));
+    } catch (err) {
+      // The stateless SDK exposes typed HTTP errors but the hosted relay has
+      // no verified narrower expiry code. A 401 on this read-only pull may be
+      // a grant rejected before local refresh_after; refresh the same signed
+      // enrolment once, not a 403 or generic failure, and never replay writes.
+      if (!typedUnauthorized(err)) throw err;
+      const failed = c;
+      if (client !== failed) {
+        // Another operation already observed a new grant.
+        c = await getClient();
+      } else {
+        const at = monotonicNow();
+        if (
+          lastForcedPullRefresh !== undefined &&
+          at - lastForcedPullRefresh < PULL_GRANT_REFRESH_MIN_MS
+        )
+          throw new NexusHostGrantError(401, 'relay-grant-refused');
+        lastForcedPullRefresh = at;
+        c = await getClient(true);
+      }
+      if (c === failed) throw new NexusHostGrantError(401, 'relay-grant-refused');
       try {
-        page = await c.pull(pullOptions);
-      } catch (err) {
-        // The stateless SDK exposes typed HTTP errors but the hosted relay has
-        // no verified narrower expiry code. A 401 on this read-only pull may be
-        // a grant rejected before local refresh_after; refresh the same signed
-        // enrolment once, not a 403 or generic failure, and never replay writes.
-        if (!typedUnauthorized(err)) throw err;
-        const failed = c;
-        if (client !== failed) {
-          // Another operation already observed a new grant.
-          c = await getClient();
-        } else {
-          const at = monotonicNow();
-          if (
-            lastForcedPullRefresh !== undefined &&
-            at - lastForcedPullRefresh < PULL_GRANT_REFRESH_MIN_MS
-          )
-            throw new NexusHostGrantError(401, 'relay-grant-refused');
-          lastForcedPullRefresh = at;
-          c = await getClient(true);
-        }
-        if (c === failed) throw new NexusHostGrantError(401, 'relay-grant-refused');
-        try {
-          page = await c.pull(pullOptions);
-        } catch (retryError) {
-          if (typedUnauthorized(retryError))
-            throw new NexusHostGrantError(401, 'relay-grant-refused');
-          throw retryError;
-        }
+        const renewed = c;
+        page = await relayCall(() => renewed.pull(pullOptions));
+      } catch (retryError) {
+        if (typedUnauthorized(retryError))
+          throw new NexusHostGrantError(401, 'relay-grant-refused');
+        throw retryError;
       }
-      if (epoch !== null && page.epoch !== epoch) {
-        // The relay store was restored or rotated: start over from its new epoch.
-        resetForEpoch(page.epoch);
-        return [];
+    }
+    if (epoch !== null && page.epoch !== epoch) {
+      // The relay store was restored or rotated: start over from its new epoch.
+      resetForEpoch(page.epoch);
+      return false;
+    }
+    epoch = page.epoch;
+    const batch = new Map(pinRetries);
+    for (const item of page.items) batch.set(item.seq, item);
+    for (const item of [...batch.values()].sort((a, b) => a.seq - b.seq)) {
+      cursor = Math.max(cursor, item.seq);
+      let r = await c.openItem(item, { senderKeys: o.senderKeys });
+      const pinMiss = (result: RelayDirectOpenedItem): boolean =>
+        !result.ok && result.reason.startsWith('sender key is not pinned for ');
+      if (pinMiss(r) && o.refreshSenderKeys) {
+        const lastForced = forcedPinRefreshAt.get(item.sender_pubkey);
+        const now = Date.now();
+        if (lastForced === undefined || now - lastForced >= pinRefreshIntervalMs) {
+          forcedPinRefreshAt.set(item.sender_pubkey, now);
+          await o.refreshSenderKeys(true);
+        }
+        r = await c.openItem(item, { senderKeys: o.senderKeys });
       }
-      epoch = page.epoch;
-      const batch = new Map(pinRetries);
-      for (const item of page.items) batch.set(item.seq, item);
-      for (const item of [...batch.values()].sort((a, b) => a.seq - b.seq)) {
-        cursor = Math.max(cursor, item.seq);
-        let r = await c.openItem(item, { senderKeys: o.senderKeys });
-        const pinMiss = (result: RelayDirectOpenedItem): boolean =>
-          !result.ok && result.reason.startsWith('sender key is not pinned for ');
+      if (!r.ok) {
         if (pinMiss(r) && o.refreshSenderKeys) {
-          const lastForced = forcedPinRefreshAt.get(item.sender_pubkey);
-          const now = Date.now();
-          if (lastForced === undefined || now - lastForced >= pinRefreshIntervalMs) {
-            forcedPinRefreshAt.set(item.sender_pubkey, now);
-            await o.refreshSenderKeys(true);
-          }
-          r = await c.openItem(item, { senderKeys: o.senderKeys });
+          // A newly rotated key may not be published yet: retain the item and never ack it as quarantine.
+          pinRetries.set(item.seq, item);
+          pending.set(item.seq, false);
+        } else {
+          // Permanent quarantine: never handed to the listener; acked after everything before it is done.
+          pinRetries.delete(item.seq);
+          quarantined += 1;
+          pending.set(item.seq, true);
         }
-        if (!r.ok) {
-          if (pinMiss(r) && o.refreshSenderKeys) {
-            // A newly rotated key may not be published yet: retain the item and never ack it as quarantine.
-            pinRetries.set(item.seq, item);
-            pending.set(item.seq, false);
-          } else {
-            // Permanent quarantine: never handed to the listener; acked after everything before it is done.
-            pinRetries.delete(item.seq);
-            quarantined += 1;
-            pending.set(item.seq, true);
-          }
-          continue;
-        }
-        pinRetries.delete(item.seq);
-        forcedPinRefreshAt.delete(item.sender_pubkey);
-        const env = r.envelope;
-        const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
-        pending.set(item.seq, false);
-        held.set(env.id, {
-          seq: item.seq,
-          senderPubkey: r.sender_pubkey,
-          senderHost: r.sender_host,
-          header: {
-            id: env.id,
-            from: env.from,
-            subject: typeof env.subject === 'string' ? env.subject : '',
-            kind: typeof env.kind === 'string' ? env.kind : 'message',
-          },
-          opened: {
-            body: typeof env.body === 'string' ? env.body : '',
-            envelope: env,
-            thread: typeof env.thread === 'string' ? env.thread : null,
-            // Only the key relay-cf authenticated (and the envelope signature verified against) counts.
-            senderKeyId: sigKey !== null && sigKey === r.sender_fp ? r.sender_fp : null,
-            senderAddress: o.senderKeys ? env.from : null,
-          },
-        });
+        continue;
       }
+      pinRetries.delete(item.seq);
+      forcedPinRefreshAt.delete(item.sender_pubkey);
+      const env = r.envelope;
+      const sigKey = env.sig && typeof env.sig.key === 'string' ? env.sig.key : null;
+      pending.set(item.seq, false);
+      held.set(env.id, {
+        seq: item.seq,
+        senderPubkey: r.sender_pubkey,
+        senderHost: r.sender_host,
+        header: {
+          id: env.id,
+          from: env.from,
+          subject: typeof env.subject === 'string' ? env.subject : '',
+          kind: typeof env.kind === 'string' ? env.kind : 'message',
+          ...sentAtOf(env.ts),
+        },
+        opened: {
+          body: typeof env.body === 'string' ? env.body : '',
+          envelope: env,
+          thread: typeof env.thread === 'string' ? env.thread : null,
+          // Only the key relay-cf authenticated (and the envelope signature verified against) counts.
+          senderKeyId: sigKey !== null && sigKey === r.sender_fp ? r.sender_fp : null,
+          senderAddress: o.senderKeys ? env.from : null,
+        },
+      });
+    }
+    return page.more && page.items.length > 0;
+  }
+
+  return {
+    async list(): Promise<readonly CleoRpcInboxHeader[]> {
+      await o.refreshSenderKeys?.();
+      // The newest request is on the last page, so a backlog is read to its end first.
+      for (let pages = 1; (await pullPage()) && pages < MAX_PAGES; pages += 1);
       // Permanent quarantine can ack; an unresolved pin stays pending and retries on the next poll.
       try {
         await flushAcks();
       } catch (err) {
+        if (err instanceof CleoRpcMailboxPausedError) throw err;
         // Visible, and never carries the grant: only the error code/name.
         o.onAckError?.(err);
       }
-      return [...held.values()]
-        .sort((a, b) => a.seq - b.seq)
-        .slice(0, Math.max(0, want))
-        .map((h) => h.header);
+      return [...held.values()].sort((a, b) => b.seq - a.seq).map((h) => h.header);
     },
     async open(id: string): Promise<CleoRpcOpenedMail> {
       const h = held.get(id);
@@ -721,23 +812,29 @@ export function createRelayDirectRpcMailbox(
         });
       }
       const c = await getClient();
-      const sent = await c.sendEnvelope(
-        {
-          from: o.as + '@' + o.host,
-          to: [input.to],
-          subject: input.subject ?? '',
-          body: input.body,
-          kind: input.kind ?? 'reply',
-          needs_reply: input.needsReply ?? false,
-          ...(input.metadata ? { metadata: input.metadata } : {}),
-          in_reply_to: input.inReplyTo,
-          ...((input.thread ?? req?.opened.thread)
-            ? { thread_id: (input.thread ?? req?.opened.thread) as string }
-            : {}),
-          project: o.project,
-        },
-        [{ host_pubkey: hostPubkey, host: toHost }],
-      );
+      const send = () =>
+        c.sendEnvelope(
+          {
+            from: o.as + '@' + o.host,
+            to: [input.to],
+            subject: input.subject ?? '',
+            body: input.body,
+            kind: input.kind ?? 'reply',
+            needs_reply: input.needsReply ?? false,
+            ...(input.metadata ? { metadata: input.metadata } : {}),
+            in_reply_to: input.inReplyTo,
+            ...((input.thread ?? req?.opened.thread)
+              ? { thread_id: (input.thread ?? req?.opened.thread) as string }
+              : {}),
+            project: o.project,
+          },
+          [{ host_pubkey: hostPubkey, host: toHost }],
+        );
+      const sent = await relayCall(send).catch((err: unknown) => {
+        // A receiver may have a new key. Ask for it at the next try.
+        if (!(err instanceof CleoRpcMailboxPausedError)) encKeys.clear();
+        throw err;
+      });
       const ok = sent.targets.filter((t) => t.status === 'accepted' || t.status === 'duplicate');
       if (ok.length === 0) {
         throw Object.assign(
@@ -761,6 +858,14 @@ export function createRelayDirectRpcMailbox(
       if (!h) return; // already acked (or from an older epoch)
       pending.set(h.seq, true);
       held.delete(id);
+      await flushAcks();
+    },
+    async ackMany(ids: readonly string[]): Promise<void> {
+      for (const id of ids) {
+        const h = held.get(id);
+        if (h) pending.set(h.seq, true);
+        held.delete(id);
+      }
       await flushAcks();
     },
     stats() {

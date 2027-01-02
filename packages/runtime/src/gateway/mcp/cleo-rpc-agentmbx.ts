@@ -37,11 +37,12 @@
  * @epic T11666
  */
 
-import type {
-  CleoRpcInboxHeader,
-  CleoRpcListenerMailbox,
-  CleoRpcOpenedMail,
-  CleoRpcReplyInput,
+import {
+  type CleoRpcInboxHeader,
+  type CleoRpcListenerMailbox,
+  type CleoRpcOpenedMail,
+  type CleoRpcReplyInput,
+  sentAtOf,
 } from './cleo-rpc-listener.js';
 
 /** The subset of an agentmbx/core `InboxItem` the adapter reads. */
@@ -51,6 +52,8 @@ export interface AgentMbxRpcInboxItem {
   subject: string;
   kind: string;
   thread?: string;
+  /** When the sender signed it, ISO-8601. */
+  ts?: string;
 }
 
 /** The subset of an agentmbx/core stored `MessageRow` the adapter reads. */
@@ -243,6 +246,7 @@ export function createAgentMbxCoreRpcMailbox(
         from: m.from,
         subject: m.subject,
         kind: m.kind,
+        ...sentAtOf(m.ts),
       }));
     },
     async open(id: string): Promise<CleoRpcOpenedMail> {
