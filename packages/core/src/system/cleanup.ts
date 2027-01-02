@@ -6,19 +6,14 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { AdminCleanupResult } from '@cleocode/contracts/operations/admin';
 import { pruneAuditLog } from '../audit-prune.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
 import { readHeldBackups } from '../store/backup-sidecar.js';
 
-export interface CleanupResult {
-  target: string;
-  deleted: number;
-  items: string[];
-  dryRun: boolean;
-  prunedRows?: number;
-  archivedRows?: number;
-  archivePath?: string;
+/** Cleanup outcome including backups protected by their contents. */
+export interface CleanupResult extends AdminCleanupResult {
   /** Backups old enough to go that stay, because no newer one holds their tasks (T16817). */
   kept?: { id: string; reason: string }[];
 }
@@ -43,6 +38,7 @@ export async function cleanupSystem(
   let prunedRows: number | undefined;
   let archivedRows: number | undefined;
   let archivePath: string | undefined;
+  let pruneError: AdminCleanupResult['pruneError'];
   const kept: { id: string; reason: string }[] = [];
 
   switch (params.target) {
@@ -133,6 +129,8 @@ export async function cleanupSystem(
         prunedRows = pruneResult.rowsDeleted;
         archivedRows = pruneResult.rowsArchived;
         archivePath = pruneResult.archivePath;
+        pruneError = pruneResult.pruneError;
+        if (pruneError) break;
       }
 
       // Remove legacy rotated JSON audit files
@@ -165,6 +163,7 @@ export async function cleanupSystem(
     prunedRows,
     archivedRows,
     archivePath,
+    ...(pruneError && { pruneError }),
     ...(kept.length > 0 ? { kept } : {}),
   };
 }
