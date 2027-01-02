@@ -31,7 +31,14 @@ vi.mock('../../llm/role-executor.js', () => ({
 }));
 vi.mock('../../llm/role-resolver.js', async (original) => ({
   ...(await original<typeof import('../../llm/role-resolver.js')>()),
-  resolveLLMForRole: async () => (model.setUp ? { credential: {}, sealedCredential: {} } : {}),
+  resolveLLMForRole: async () =>
+    model.setUp
+      ? { source: 'cross-provider', credential: {} }
+      : { source: 'implicit-fallback', credential: null },
+}));
+vi.mock('../../llm/credentials-store.js', async (original) => ({
+  ...(await original<typeof import('../../llm/credentials-store.js')>()),
+  listCredentials: async () => [],
 }));
 
 import { PROMOTIONS_PER_RUN, runConsolidation } from '../brain-lifecycle.js';
