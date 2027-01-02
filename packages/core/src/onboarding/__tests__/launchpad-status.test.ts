@@ -118,13 +118,17 @@ describe('readOnboardingStatus', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('updated: older until a normal command of this version has run, then current', async () => {
-    home('cleo.db', '.cleanup-2026.12.9-aaaaaaaa', '.cleanup-2026.12.34-aaaaaaaa');
-    expect(await read()).toMatchObject({ install: 'older', previousVersion: '2026.12.34' });
-    home(`.cleanup-${VERSION}-bbbbbbbb`);
+  it('old marks name the previous version only, before and after an update or a downgrade', async () => {
+    home('.cleanup-2026.12.9-aaaaaaaa', '.cleanup-2026.12.34-aaaaaaaa');
+    expect(await read()).toMatchObject({ install: 'none', previousVersion: '2026.12.34' });
+    home('cleo.db'); // what a normal command leaves; it leaves no mark (T16898)
+    const files = readdirSync(cleoHome);
     expect(await read()).toMatchObject({ install: 'current', previousVersion: '2026.12.34' });
-    // Running an older version on newer data is a downgrade, not an update.
-    expect((await read({ installedVersion: '2026.12.30' })).install).toBe('current');
+    expect(await read({ installedVersion: '2026.12.30' })).toMatchObject({
+      install: 'current',
+      previousVersion: '2026.12.34',
+    });
+    expect(readdirSync(cleoHome)).toEqual(files);
   });
 
   it('legacy: unmoved stores come before the account, a moved store does not count', async () => {
@@ -136,7 +140,7 @@ describe('readOnboardingStatus', () => {
     expect(status.next?.id).toBe('legacy_stores');
     expect(status.next?.options.at(-1)?.action).toBe('later');
     home('cleo.db');
-    // A home that only ran `cleo init` has no mark yet: new, not older.
+    // No mark at all: every home that began after T16898.
     expect((await read()).install).toBe('current');
 
     const projectRoot = join(root, 'project');

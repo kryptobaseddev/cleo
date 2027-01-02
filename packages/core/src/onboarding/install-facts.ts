@@ -72,12 +72,12 @@ export function compareSemverVersions(a: string, b: string): -1 | 0 | 1 | null {
   return pre === 0 ? 0 : pre < 0 ? -1 : 1;
 }
 
-/** Per-version mark of the first normal command (`getCleanupMarkerPath`, T9028). */
+/** Mark that versions before T16898 left at their first normal command. Nothing writes it now. */
 const VERSION_MARK = /^\.cleanup-v?(\d.*)-[0-9a-f]{8}$/;
 
 /**
- * Versions that have run a normal command in this home, newest first, read from
- * the one-shot mark startup maintenance already leaves per version.
+ * Older versions that have run a normal command in this home, newest first, read from
+ * the one-shot mark each of them left. History only: later versions leave none.
  *
  * @param cleoHome - CLEO home to read.
  * @returns Distinct versions; empty when the home does not exist.

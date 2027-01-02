@@ -676,8 +676,9 @@ export const ONBOARDING_STATUS_SCHEMA_VERSION = 1 as const;
 
 /**
  * What this CLEO home says about the installation: `none` (no data yet),
- * `legacy` (data of a layout before `cleo.db`), `older` (the running version
- * has not run a normal command here yet, or left no version mark), `current`.
+ * `legacy` (data of a layout before `cleo.db`), `current` (a `cleo.db`).
+ * `older` is kept for readers and not given any more: no version leaves a mark
+ * of its first use (T16898), so that first use is not recognised.
  */
 export type OnboardingInstallState = 'none' | 'legacy' | 'older' | 'current';
 

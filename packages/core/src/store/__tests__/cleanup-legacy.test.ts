@@ -1,42 +1,14 @@
-/**
- * Unit tests for detectAndRemoveLegacyGlobalFiles() and
- * detectAndRemoveStrayProjectNexus().
- *
- * All filesystem interactions occur inside a fresh tmp directory per test.
- * The `cleoHomeOverride` / `projectRoot` parameters are used instead of
- * mocking `getCleoHome()` to keep tests hermetic and avoid global module
- * state side-effects.
- *
- * @task T304
- * @task T307
- * @epic T299
- */
-
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+/** Read-only inventory and compatibility entry points (T16898). */
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import {
   detectAndRemoveLegacyGlobalFiles,
   detectAndRemoveStrayProjectNexus,
+  scanLegacyGlobalFiles,
+  scanStrayProjectNexus,
 } from '../cleanup-legacy.js';
-
-// ---------------------------------------------------------------------------
-// Logger mock — prevents pino from trying to open real log files during tests
-// ---------------------------------------------------------------------------
-
-vi.mock('../../logger.js', () => ({
-  getLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  }),
-}));
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 const LEGACY_NAMES = [
   'workspace.db',
@@ -48,221 +20,47 @@ const LEGACY_NAMES = [
 
 const LIVE_NAMES = ['nexus.db', 'signaldock.db', 'machine-key', 'config.json'] as const;
 
-function createTmpHome(): string {
-  return mkdtempSync(join(tmpdir(), 'cleo-cleanup-test-'));
-}
+let root: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'cleo-inventory-'));
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-function touchFile(dir: string, name: string): string {
-  const fullPath = join(dir, name);
-  writeFileSync(fullPath, 'placeholder');
-  return fullPath;
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-describe('detectAndRemoveLegacyGlobalFiles', () => {
-  let tmpHome: string;
-
-  beforeEach(() => {
-    tmpHome = createTmpHome();
-  });
-
-  afterEach(() => {
-    rmSync(tmpHome, { recursive: true, force: true });
-  });
-
-  it('deletes all legacy files when all are present', () => {
-    // Create every legacy file
-    for (const name of LEGACY_NAMES) {
-      touchFile(tmpHome, name);
-    }
-
-    const result = detectAndRemoveLegacyGlobalFiles(tmpHome);
-
-    expect(result.errors).toHaveLength(0);
-    expect(result.removed).toHaveLength(LEGACY_NAMES.length);
-
-    for (const name of LEGACY_NAMES) {
-      expect(result.removed).toContain(name);
-      expect(existsSync(join(tmpHome, name))).toBe(false);
-    }
-  });
-
-  it('is a no-op when no legacy files are present', () => {
-    // Empty directory — no legacy files
-    const result = detectAndRemoveLegacyGlobalFiles(tmpHome);
-
-    expect(result.removed).toHaveLength(0);
-    expect(result.errors).toHaveLength(0);
-  });
-
-  it('deletes only the files that exist when a partial set is present', () => {
-    const presentFiles = ['workspace.db', 'nexus-pre-cleo.db.bak'] as const;
-    const absentFiles = LEGACY_NAMES.filter(
-      (n) => !(presentFiles as readonly string[]).includes(n),
-    );
-
-    for (const name of presentFiles) {
-      touchFile(tmpHome, name);
-    }
-
-    const result = detectAndRemoveLegacyGlobalFiles(tmpHome);
-
-    expect(result.errors).toHaveLength(0);
-    expect(result.removed).toHaveLength(presentFiles.length);
-
-    for (const name of presentFiles) {
-      expect(result.removed).toContain(name);
-      expect(existsSync(join(tmpHome, name))).toBe(false);
-    }
-
-    for (const name of absentFiles) {
-      expect(result.removed).not.toContain(name);
-    }
-  });
-
-  it('does not touch live DB files or other non-legacy files', () => {
-    // Create all legacy files AND all live files
-    for (const name of LEGACY_NAMES) {
-      touchFile(tmpHome, name);
-    }
-    for (const name of LIVE_NAMES) {
-      touchFile(tmpHome, name);
-    }
-    // Create an extra unrelated file
-    touchFile(tmpHome, 'some-other.txt');
-
-    detectAndRemoveLegacyGlobalFiles(tmpHome);
-
-    // Live files must still exist
-    for (const name of LIVE_NAMES) {
-      expect(existsSync(join(tmpHome, name))).toBe(true);
-    }
-    // Extra file must still exist
-    expect(existsSync(join(tmpHome, 'some-other.txt'))).toBe(true);
-  });
-
-  it('is idempotent: second call returns empty removed array', () => {
-    for (const name of LEGACY_NAMES) {
-      touchFile(tmpHome, name);
-    }
-
-    const first = detectAndRemoveLegacyGlobalFiles(tmpHome);
-    expect(first.removed).toHaveLength(LEGACY_NAMES.length);
-    expect(first.errors).toHaveLength(0);
-
-    // Second call — files are already gone
-    const second = detectAndRemoveLegacyGlobalFiles(tmpHome);
-    expect(second.removed).toHaveLength(0);
-    expect(second.errors).toHaveLength(0);
-  });
-
-  it('captures errors for files that cannot be deleted and continues', () => {
-    // Create a directory with the legacy name to simulate an undeletable entry
-    // (fs.unlinkSync on a directory throws EISDIR)
-    const problemName = 'workspace.db';
-    mkdirSync(join(tmpHome, problemName));
-    // Also create a normal deletable legacy file
-    touchFile(tmpHome, 'nexus-pre-cleo.db.bak');
-
-    const result = detectAndRemoveLegacyGlobalFiles(tmpHome);
-
-    // The directory-disguised file should appear in errors
-    const errorFiles = result.errors.map((e) => e.file);
-    expect(errorFiles).toContain(problemName);
-
-    // The normal file should still be removed
-    expect(result.removed).toContain('nexus-pre-cleo.db.bak');
-    expect(existsSync(join(tmpHome, 'nexus-pre-cleo.db.bak'))).toBe(false);
-  });
+it.each([
+  0,
+  2,
+  LEGACY_NAMES.length,
+])('reports only the %i present global names without changing files', (count) => {
+  const files = LEGACY_NAMES.slice(0, count);
+  for (const name of [...files, ...LIVE_NAMES]) writeFileSync(join(root, name), name);
+  const before = readdirSync(root);
+  for (const scan of [scanLegacyGlobalFiles, detectAndRemoveLegacyGlobalFiles]) {
+    expect(scan(root)).toEqual({ files, removed: [], errors: [] });
+    expect(readdirSync(root)).toEqual(before);
+    for (const name of before) expect(readFileSync(join(root, name), 'utf8')).toBe(name);
+  }
 });
 
-// ---------------------------------------------------------------------------
-// detectAndRemoveStrayProjectNexus (T307)
-// ---------------------------------------------------------------------------
+it('distinguishes an absent project database from one with contents and preserves its neighbours', () => {
+  const dir = join(root, '.cleo');
+  const path = join(dir, 'nexus.db');
+  expect(scanStrayProjectNexus(root)).toEqual({ path, found: false, removed: false });
+  expect(readdirSync(root)).toEqual([]);
+  mkdirSync(dir);
+  for (const name of ['nexus.db', 'cleo.db']) writeFileSync(join(dir, name), name);
+  for (const scan of [scanStrayProjectNexus, detectAndRemoveStrayProjectNexus]) {
+    expect(scan(root)).toEqual({ path, found: true, removed: false });
+    for (const name of ['nexus.db', 'cleo.db'])
+      expect(readFileSync(join(dir, name), 'utf8')).toBe(name);
+  }
+});
 
-describe('detectAndRemoveStrayProjectNexus', () => {
-  let tmpProjectRoot: string;
-
-  beforeEach(() => {
-    // Create a fake project root with a .cleo sub-directory
-    tmpProjectRoot = mkdtempSync(join(tmpdir(), 'cleo-stray-nexus-test-'));
-    mkdirSync(join(tmpProjectRoot, '.cleo'), { recursive: true });
-  });
-
-  afterEach(() => {
-    rmSync(tmpProjectRoot, { recursive: true, force: true });
-  });
-
-  it('removes the stray nexus.db when it is present', () => {
-    const strayPath = join(tmpProjectRoot, '.cleo', 'nexus.db');
-    writeFileSync(strayPath, ''); // zero-byte stray (mirrors the real incident)
-
-    expect(existsSync(strayPath)).toBe(true);
-
-    const result = detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-
-    expect(result.removed).toBe(true);
-    expect(result.path).toBe(strayPath);
-    expect(existsSync(strayPath)).toBe(false);
-  });
-
-  it('is a no-op when no stray nexus.db is present', () => {
-    const strayPath = join(tmpProjectRoot, '.cleo', 'nexus.db');
-
-    // Sanity: file does not exist
-    expect(existsSync(strayPath)).toBe(false);
-
-    const result = detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-
-    expect(result.removed).toBe(false);
-    expect(result.path).toBe(strayPath);
-    // Still does not exist
-    expect(existsSync(strayPath)).toBe(false);
-  });
-
-  it('is idempotent: second call is a no-op after first removed the file', () => {
-    const strayPath = join(tmpProjectRoot, '.cleo', 'nexus.db');
-    writeFileSync(strayPath, '');
-
-    const first = detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-    expect(first.removed).toBe(true);
-
-    const second = detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-    expect(second.removed).toBe(false);
-    expect(second.path).toBe(strayPath);
-  });
-
-  it('does not remove other .cleo files when removing the stray', () => {
-    const strayPath = join(tmpProjectRoot, '.cleo', 'nexus.db');
-    const tasksPath = join(tmpProjectRoot, '.cleo', 'tasks.db');
-    const configPath = join(tmpProjectRoot, '.cleo', 'config.json');
-
-    writeFileSync(strayPath, '');
-    writeFileSync(tasksPath, 'placeholder');
-    writeFileSync(configPath, '{}');
-
-    detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-
-    expect(existsSync(strayPath)).toBe(false);
-    // Sibling live files must be untouched
-    expect(existsSync(tasksPath)).toBe(true);
-    expect(existsSync(configPath)).toBe(true);
-  });
-
-  it('returns removed: false when the stray exists as a directory (non-fatal)', () => {
-    // Create a directory named nexus.db to simulate an unlinkSync EISDIR failure
-    const strayPath = join(tmpProjectRoot, '.cleo', 'nexus.db');
-    mkdirSync(strayPath);
-
-    const result = detectAndRemoveStrayProjectNexus(tmpProjectRoot);
-
-    // Cannot unlink a directory — should return removed: false without throwing
-    expect(result.removed).toBe(false);
-    expect(result.path).toBe(strayPath);
-    // The directory is still there (we didn't rmdir)
-    expect(existsSync(strayPath)).toBe(true);
-  });
+it('leaves directories at legacy names intact and continues the inventory', () => {
+  mkdirSync(join(root, 'workspace.db'));
+  mkdirSync(join(root, '.cleo', 'nexus.db'), { recursive: true });
+  writeFileSync(join(root, 'nexus-pre-cleo.db.bak'), 'backup');
+  expect(scanLegacyGlobalFiles(root).files).toEqual(['workspace.db', 'nexus-pre-cleo.db.bak']);
+  expect(scanStrayProjectNexus(root).removed).toBe(false);
+  expect(readdirSync(join(root, 'workspace.db'))).toEqual([]);
+  expect(readdirSync(join(root, '.cleo', 'nexus.db'))).toEqual([]);
 });

@@ -42,7 +42,6 @@ import { getCleoVersion } from '../scaffold/ensure-config.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
 import { auditCleoLink } from '../system/cleo-link.js';
 import {
-  compareSemverVersions,
   LEGACY_GLOBAL_DB_FILES,
   LEGACY_PROJECT_DB_FILES,
   readVersionMarks,
@@ -353,8 +352,7 @@ export async function readOnboardingStatus(
   const now = options.now ?? new Date();
   const warnings: string[] = [];
 
-  const marks = readVersionMarks(cleoHome);
-  const previousVersion = marks.find((v) => v !== installedVersion) ?? null;
+  const previousVersion = readVersionMarks(cleoHome).find((v) => v !== installedVersion) ?? null;
   const legacyStores =
     hasUnmovedStores(cleoHome, LEGACY_GLOBAL_DB_FILES) ||
     (options.projectRoot !== undefined &&
@@ -365,18 +363,11 @@ export async function readOnboardingStatus(
       canonicalTarget: cleoHome,
     }).state === 'directory';
 
+  // No version leaves a mark any more (T16898), so old marks only name the previous version: a
+  // missing mark says nothing about what has run here.
   let install: OnboardingInstallState;
   if (legacyStores || legacyHome) install = 'legacy';
-  else if (marks.length === 0 && !existsSync(join(cleoHome, 'cleo.db'))) install = 'none';
-  // Every version that made a `cleo.db` also leaves a mark, except its very first
-  // command in a new home, so no mark at all means new, not older.
-  else if (
-    !marks.includes(installedVersion) &&
-    previousVersion !== null &&
-    compareSemverVersions(previousVersion, installedVersion) === -1
-  ) {
-    install = 'older';
-  } else install = 'current';
+  else install = existsSync(join(cleoHome, 'cleo.db')) ? 'current' : 'none';
 
   const { run, askAgainAt: storedAskAgain } = await readRunFacts(cleoHome, warnings);
   // "Later" never sets more than 7 days. A date further ahead comes from a wrong
