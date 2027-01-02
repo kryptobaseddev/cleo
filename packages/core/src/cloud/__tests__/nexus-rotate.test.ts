@@ -341,6 +341,14 @@ describe('cleo cloud rotate (E8)', () => {
     expect(after?.current?.credentialId).toBe(r.credentialId);
     expect(r).toMatchObject({ resumed: true, replayed: false, previousEnded: true });
     expect(api.live.has(c0)).toBe(false);
+    // T16860 AC1: this run asked the server about the new credential too.
+    expect(
+      readNexusReceipt(dirname(store.location), {
+        origin: API,
+        userId: USER,
+        deviceId: after?.deviceId ?? null,
+      }),
+    ).toMatchObject({ credential: r.credentialId, refusal: null });
   });
 
   it('a rerun after the grace window promotes pending instead of failing', async () => {
