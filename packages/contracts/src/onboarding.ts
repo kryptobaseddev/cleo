@@ -685,12 +685,18 @@ export type OnboardingInstallState = 'none' | 'legacy' | 'older' | 'current';
 export type OnboardingRunStatus = 'none' | 'started' | 'done';
 
 /**
- * Cloud account of this home. `signed_in` and `expired` need an authenticated
- * receipt ({@link OnboardingAccountReceipt}); a stored token never proves them.
+ * Cloud account of this home. `signed_in` (the server accepted the stored
+ * sign-in) and `expired` (it no longer does) need an authenticated receipt
+ * ({@link OnboardingAccountReceipt}); a stored token never proves them.
  */
 export type OnboardingAccountState = 'none' | 'signed_in' | 'expired' | 'unknown';
 
-/** Registration of this computer. Everything but `none` and `unknown` needs a receipt. */
+/**
+ * Registration of this computer. Everything but `none` and `unknown` needs a
+ * receipt. `missing`: signed out or revoked at the server. `copied`: a later
+ * sign-in with this same device identity replaced this one, so there is another
+ * copy of this home (another computer, or this home restored from a backup).
+ */
 export type OnboardingDeviceRegistration = 'none' | 'valid' | 'missing' | 'copied' | 'unknown';
 
 /** Who can show the question. `non_interactive` covers CI, pipes and scripts. */
@@ -699,23 +705,32 @@ export type OnboardingContext = 'terminal' | 'agent_harness' | 'studio' | 'non_i
 /**
  * Why `account` and `deviceRegistration` have their value:
  * - `no_credential`: this home stores no sign-in.
+ * - `receipt`: the server's last answer about the stored sign-in, in `accountReceipt`.
  * - `no_receipt`: a sign-in is stored, but no server answer about it is.
  * - `store_unreadable`: the sign-in files could not be read.
  */
-export type OnboardingAccountReason = 'no_credential' | 'no_receipt' | 'store_unreadable';
+export type OnboardingAccountReason =
+  | 'no_credential'
+  | 'receipt'
+  | 'no_receipt'
+  | 'store_unreadable';
 
 /** The last authenticated server answer about this account and computer. */
 export interface OnboardingAccountReceipt {
   /** ISO-8601 time of the server's answer. */
   readonly checkedAt: string;
+  /** Age of that answer in seconds when the status was read. */
+  readonly ageSeconds: number;
   /** Receipt format version. */
   readonly schema: number;
-  /** Generation of the device key the server confirmed. */
-  readonly keyGeneration: number;
+  /** Account key version the server certified this device under; `null` when it named none. */
+  readonly keyGeneration: number | null;
+  /** The server's reason for refusing the sign-in, as sent; `null` when it accepted it. */
+  readonly refusal: string | null;
 }
 
 /** Stable id of each question Launchpad can ask. */
-export type OnboardingQuestionId = 'legacy_stores' | 'legacy_home' | 'account';
+export type OnboardingQuestionId = 'legacy_stores' | 'legacy_home' | 'account' | 'sign_in_again';
 
 /** Every action an answer can name. Each has one fixed command in the code. */
 export type OnboardingAction =
@@ -768,7 +783,7 @@ export interface OnboardingStatus {
   readonly deviceRegistration: OnboardingDeviceRegistration;
   /** Why the two fields above have their value. */
   readonly accountReason: OnboardingAccountReason;
-  /** Last authenticated server answer; `null` while CLEO stores none. */
+  /** Last authenticated server answer about the stored sign-in, else `null`. */
   readonly accountReceipt: OnboardingAccountReceipt | null;
   /** ISO-8601 time the newest stored sign-in was saved: its age, not a proof. */
   readonly credentialStoredAt: string | null;
