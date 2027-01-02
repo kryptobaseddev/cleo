@@ -335,7 +335,7 @@ async function runWorkersVerb(
   try {
     const { workerRunnerStatus } = await workerRunner();
     const said = await verb(projectRoot, statePath);
-    const status = await workerRunnerStatus(projectRoot, statePath);
+    const status = await workerRunnerStatus(projectRoot, statePath, true);
     emitSuccess(status, args.json === true, said ?? status.line, 'sentient.workers');
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -360,10 +360,14 @@ const workersOnSub = defineCommand({
       description: 'Most workers that may run in the project at once, 1 to 10',
       required: true,
     },
-    epic: { type: 'string' as const, description: 'Start only tasks directly under this epic' },
+    'per-day': {
+      type: 'string' as const,
+      description: 'Most workers it starts in one day, 1 to 100 (default: 10)',
+    },
+    epic: { type: 'string' as const, description: 'Start only tasks below this epic' },
     all: {
       type: 'boolean' as const,
-      description: 'Instead of --epic: start every ready task of the project, the oldest first',
+      description: 'Instead of --epic: start every ready task of the project, by priority',
     },
   },
   run: ({ args }) =>
@@ -371,15 +375,15 @@ const workersOnSub = defineCommand({
       const { enableWorkerRunner } = await workerRunner();
       if (Boolean(args.epic) === (args.all === true))
         throw new Error(
-          'Name what may be started: --epic <id>, or --all for every ready task of the project, the oldest first.',
+          'Name what may be started: --epic <id>, or --all for every ready task of the project, by priority.',
         );
-      await enableWorkerRunner(
-        projectRoot,
-        statePath,
-        args.adapter,
-        Number(args.limit),
-        args.epic || null,
-      );
+      const perDay = args['per-day'];
+      await enableWorkerRunner(projectRoot, statePath, {
+        adapter: args.adapter,
+        limit: Number(args.limit),
+        epicId: args.epic || null,
+        ...(perDay === undefined ? {} : { perDay: Number(perDay) }),
+      });
       return undefined;
     }),
 });
@@ -396,7 +400,10 @@ const workersOffSub = defineCommand({
 });
 
 const workersStatusSub = defineCommand({
-  meta: { name: 'status', description: 'Show the switch, the running workers and the held tasks' },
+  meta: {
+    name: 'status',
+    description: 'Show the switch, the running workers and the tasks it leaves out',
+  },
   args: projectArgs,
   run: ({ args }) => runWorkersVerb(args, async () => undefined),
 });

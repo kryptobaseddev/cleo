@@ -710,7 +710,7 @@ describe('one open worker per task (T16853)', () => {
       expect(
         await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
           autoComplete: false,
-          byRunner: true,
+          byRunner: new Date().toISOString(),
         }),
       ).toMatchObject({ success: false });
     } finally {

@@ -393,14 +393,21 @@ minutes. Workers from before a restart of the same computer
 are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
 **Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
---limit 2 --epic T1500` lets the sentient ticks start the ready tasks directly under that epic by
-themselves; `--all` instead of `--epic` allows every ready task, the oldest first; every worker costs money, so never
-switch it on without the owner's word. The limit counts every open worker record of the project, also
-those started by hand. A tick first repairs cut-off starts and settles ended workers, then starts at
-most one. It passes over tasks that any session holds or left with a claim. A worker that ended
-without a failure is never started again by itself: its task is held until `cleo sentient workers
-retry <taskId>`. `cleo sentient workers status` shows the switch, the running workers and the held
-tasks, and `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
+--limit 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
+`--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
+without the owner's word. `--per-day <n>` (default 10) caps the starts since midnight. `--limit` counts
+every open worker record of the project, also those started by hand; the lane limit
+(`orchestrate.maxPerLane`, 2) applies as well. A start by hand at the same moment can give one more.
+Order: by priority, then by the number of the id; a task comes after its open subtasks. Left out are
+tasks that any session holds or left with a claim, that wait for somebody (`waitingOn`, `blockedBy`,
+`owner-decision`, an unapproved release), that lie below a closed or waiting parent, or whose start
+is refused, for example without `files`. A tick repairs cut-off starts, settles ended workers, then
+starts at most one. A task is held until `cleo sentient workers retry <taskId>` when its worker
+finished but the task is still open, when the work failed the check, or when it ended without a
+failure; only a worker that failed is tried again, at most three times. Three workers in a row
+without a result pause the runner, until `workers on` is given again. A closed epic starts nothing.
+`cleo sentient workers status` shows the switch, the running workers, the held tasks and those passed
+over; `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
 used, on macOS and Linux, and on one computer per project.
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`

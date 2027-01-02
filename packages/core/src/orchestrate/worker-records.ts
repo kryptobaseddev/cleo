@@ -176,6 +176,8 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   boot?: string;
   /** The background runner started it, and settles its end (T16849). */
   runner?: 'open' | 'settled';
+  /** The setting of the runner it was started under (`enabledAt`); another one never finishes it. */
+  runnerSwitch?: string;
   /** The process that started the worker, and the start gate it used, if any (T16855). */
   starter?: WorkerStarter;
   /** Which start of the task this is, from 1; absent on records from before T16853. */
@@ -238,14 +240,15 @@ export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'lifetime' | 'role'>> &
     | 'boot'
     | 'starter'
     | 'runner'
+    | 'runnerSwitch'
     | 'attempt'
     | 'claimEpoch'
     | keyof OrcaWorkerSettlement
   > & {
     /** Folder of the start gate the adapter will use. */
     gateDir?: string;
-    /** The background runner starts it. */
-    byRunner?: boolean;
+    /** The background runner starts it, under this setting. */
+    byRunner?: string;
   };
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
@@ -261,6 +264,7 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   boot?: string;
   starter?: WorkerStarter;
   runner?: 'open' | 'settled';
+  runnerSwitch?: string;
   attempt?: number;
   worktree: string;
   leadMailbox?: string | null;
@@ -381,6 +385,7 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     ...(meta.boot ? { boot: meta.boot } : {}),
     ...(meta.starter ? { starter: meta.starter } : {}),
     ...(meta.runner ? { runner: meta.runner } : {}),
+    ...(meta.runnerSwitch ? { runnerSwitch: meta.runnerSwitch } : {}),
     ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
     ...(meta.dispatchClaimEpoch !== undefined ? { claimEpoch: meta.dispatchClaimEpoch } : {}),
     worktree: meta.worktree,
@@ -444,7 +449,7 @@ export async function recordWorker(
     kind: 'worker',
     ...(place ? { place } : {}),
     ...(boot ? { boot } : {}),
-    ...(worker.byRunner ? { runner: 'open' as const } : {}),
+    ...(worker.byRunner ? { runner: 'open' as const, runnerSwitch: worker.byRunner } : {}),
     ...(worker.execution
       ? {}
       : {
@@ -2078,6 +2083,8 @@ export const WORKER_RECORD_LIMITS = {
  */
 function isWorkerRecordNeeded(record: WorkerRecord, taskClosed: boolean): boolean {
   if (record.stoppedAt === null) return true;
+  // The background runner has not looked at its end yet.
+  if (record.runner === 'open') return true;
   // Unread mail, or a mailbox whose mail was never counted.
   if (record.mailbox && record.mailboxEnd?.unread !== 0) return true;
   // An open task may still retry an Orca worker from its record.
@@ -2199,6 +2206,9 @@ async function assessProcess(
   return current === startedAt ? 'running' : 'gone';
 }
 
+/** Whether a cut-off start may go on: for every record, or as the caller decides for each. */
+export type FinishStarts = boolean | ((record: WorkerRecord) => Promise<boolean>);
+
 /** How long a process at the start gate may take to follow a signal. */
 const GATE_SIGNAL_MS = 10_000;
 
@@ -2221,7 +2231,7 @@ async function recoverStart(
   gateDir: string,
   cwd: string,
   isAlive: (pid: number) => boolean,
-  finishStarts: boolean,
+  finishStarts: FinishStarts,
 ): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
   const { readStartGate, signalStartGate } = await import('./start-gate.js');
   const { pid } = record;
@@ -2240,7 +2250,9 @@ async function recoverStart(
       (claim.epoch ?? 0) === record.claimEpoch &&
       // A start whose lease ran out is outdated: nobody waits for it any more.
       isLiveClaim(claim);
-    if (own && !finishStarts) return 'starting';
+    // Asked last, so that a runner switched off a moment ago lets nobody through.
+    if (own && !(typeof finishStarts === 'function' ? await finishStarts(record) : finishStarts))
+      return 'starting';
     signalStartGate(gateDir, own ? 'release' : 'abort');
     if (!own) {
       await gateFollows(() => !isAlive(pid));
@@ -2288,7 +2300,7 @@ export async function assessWorkerProcess(
   record: WorkerRecord,
   cwd: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
-  finishStarts = false,
+  finishStarts: FinishStarts = false,
 ): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
   const { pid, pgid, place, boot, starter } = record;
   if (!place || place !== processPlace()) return 'unproved';
@@ -2366,32 +2378,20 @@ function workerStillOpenError(record: WorkerRecord, state: keyof typeof START_RE
 }
 
 /**
- * The ended workers of the background runner that it has not settled yet, each given out once: the
- * mark is set here, so two callers never count one end twice (T16849).
+ * Note that the background runner has dealt with the end of its worker (T16849). Only after what
+ * follows from that end is stored: a runner that dies in between looks at the same end again.
  *
+ * @param recordId - The worker record.
  * @param cwd - Project root.
- * @returns The records, oldest first.
  */
-export async function takeEndedRunnerWorkers(cwd: string): Promise<WorkerRecord[]> {
-  const db = await getDb(cwd);
-  const taken: WorkerRecord[] = [];
-  for (const record of (await listWorkerRecords(cwd)).reverse()) {
-    if (record.runner !== 'open' || record.stoppedAt === null) continue;
-    const marked = db
-      .update(tasksAgentInstances)
-      .set({
-        metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled')`,
-      })
-      .where(
-        and(
-          eq(tasksAgentInstances.id, record.recordId),
-          sql`json_extract(${tasksAgentInstances.metadataJson}, '$.runner') = 'open'`,
-        ),
-      )
-      .run();
-    if (Number(marked.changes) === 1) taken.push(record);
-  }
-  return taken;
+export async function markRunnerWorkerSettled(recordId: string, cwd: string): Promise<void> {
+  (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled')`,
+    })
+    .where(eq(tasksAgentInstances.id, recordId))
+    .run();
 }
 
 /** A task's native worker records. A damaged record of another task does not matter here. */
@@ -2542,7 +2542,7 @@ export async function settleTaskWorkers(taskId: string, cwd: string): Promise<vo
 export async function reconcileWorkerExits(
   cwd: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
-  finishStarts = false,
+  finishStarts: FinishStarts = false,
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
   const records = await listWorkerRecords(cwd);

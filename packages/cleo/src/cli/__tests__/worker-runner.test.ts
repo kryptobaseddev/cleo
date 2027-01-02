@@ -106,6 +106,8 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
       ['--limit', '1', '--all'],
       ['--adapter', 'claude-code', '--limit', '0', '--all'],
       ['--adapter', 'claude-code', '--limit', 'many', '--all'],
+      ['--adapter', 'claude-code', '--limit', '1', '--per-day', '0', '--all'],
+      ['--adapter', 'claude-code', '--limit', '1', '--per-day', 'x', '--all'],
       ['--adapter', 'opencode', '--limit', '1', '--all'],
       // What may be started must be said, and once.
       ['--adapter', 'claude-code', '--limit', '1'],
@@ -118,7 +120,9 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(await tick()).toMatchObject({ kind: 'off' });
     expect(starts()).toEqual([]);
 
-    expect(await on(1)).toContain('ON: claude-code, EVERY ready task, 0 of at most 1');
+    expect(await on(1)).toContain(
+      'ON. claude-code, EVERY ready task, 0 of at most 1 run now, 0 of 10 today.',
+    );
     const off = await runner('workers', 'off');
     expect(off.body.data.line, off.label).toContain('off');
     expect(await tick()).toMatchObject({ kind: 'off' });
@@ -143,7 +147,7 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
       workers: { line: expect.stringContaining('1 of at most 1 run now') },
     });
     const seen = await cleo('orchestrate', 'status');
-    expect(seen.label).toContain('ON: claude-code, EVERY ready task, 1 of at most 1');
+    expect(seen.label).toContain('ON. claude-code, EVERY ready task, 1 of at most 1');
   }, 120_000);
 
   it('does not pay twice for a worker that ended without a result, and goes on with the next', async () => {

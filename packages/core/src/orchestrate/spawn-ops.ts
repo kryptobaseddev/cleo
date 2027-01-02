@@ -922,9 +922,11 @@ export interface OrchestrateSpawnExecuteOpts {
   leadMailbox?: string;
   /**
    * T16849 — the background runner starts this worker: it settles the end itself, and a start
-   * that could not be repaired after a crash is refused.
+   * that could not be repaired after a crash is refused. `wanted` is asked again before the record
+   * and before the gate opens, because making the worktree takes time: a runner that was switched
+   * off or set anew meanwhile starts nobody.
    */
-  byRunner?: boolean;
+  byRunner?: { switchedOnAt: string; wanted: () => Promise<boolean> };
   /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
   waitForWorker?: {
     /** Called once with the worker it waits for. */
@@ -1872,6 +1874,10 @@ async function executeSpawn(
             onProcessStarted: async (pid: number) => {
               if (brokerSocket) await registerRootPidWithBroker(pid);
               // Last: the gate opens when this returns.
+              if (opts.byRunner && !(await opts.byRunner.wanted())) {
+                // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                throw new Error('The background runner was switched off or set anew.');
+              }
               if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
             },
             scratch: {
@@ -1938,6 +1944,16 @@ async function executeSpawn(
     // T14359, T16366 — record every worker BEFORE spawning, under a pre-assigned instance id the adapter may adopt for
     // its exit hook, so a worker that dies at once still finds its record.
     const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
+    if (opts.byRunner && !(await opts.byRunner.wanted())) {
+      // @sync-invariant none:local-only the runner was switched off; the finally hands the claim back
+      return engineError(
+        'E_RUNNER_STOPPED',
+        'The background runner was switched off or set anew.',
+        {
+          fix: 'Nothing to do: cleo sentient workers status shows its setting.',
+        },
+      );
+    }
     if (opts.lead === undefined) {
       const workerInstanceId = newWorkerInstanceId(adapter.providerId);
       try {
@@ -1955,7 +1971,7 @@ async function executeSpawn(
             ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
             ...(gateDir ? { gateDir } : {}),
-            ...(opts.byRunner ? { byRunner: true } : {}),
+            ...(opts.byRunner ? { byRunner: opts.byRunner.switchedOnAt } : {}),
           },
           cwd,
         );

@@ -92,7 +92,7 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
   }
 
   /** The record of a start, as it is before the adapter runs. */
-  async function reserve(byRunner = false, before = async (_sessionId: string) => {}) {
+  async function reserve(byRunner?: string, before = async (_sessionId: string) => {}) {
     const session = await requireSpawnSession(env.tempDir, 'T001');
     if (!session.ok) throw new Error(session.message);
     mkdirSync(gateDir);
@@ -109,7 +109,7 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
         leadMailbox: null,
         sessionId: session.identity.sessionId,
         gateDir,
-        byRunner,
+        ...(byRunner ? { byRunner } : {}),
       },
       env.tempDir,
     );
@@ -268,7 +268,7 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
 
   it('records no start of the runner whose claim is gone', async () => {
     await expect(
-      reserve(true, async (sessionId) => {
+      reserve('now', async (sessionId) => {
         await env.accessor.unclaimTask('T001', { sessionId });
       }),
     ).rejects.toThrow('claim of this start');
@@ -276,7 +276,7 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
   });
 
   it('opens the gate for no start of the runner without a generation', async () => {
-    const record = await reserve(true);
+    const record = await reserve('now');
     const child = launch();
     await change((meta) => {
       delete meta['dispatchClaimEpoch'];
@@ -285,6 +285,30 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
       'claim',
     );
     expect(starts()).toBe(0);
+  });
+
+  it('lets the runner finish only a start of the setting that still stands', async () => {
+    const statePath = join(env.tempDir, '.cleo', 'sentient-state.json');
+    const { patchSentientState } = await import('../../sentient/state.js');
+    const { runTick } = await import('../../sentient/tick.js');
+    const turn = async (enabledAt: string | null) => {
+      const setting = { adapter: 'claude-code', limit: 1, perDay: 1, epicId: null, emptyEnds: 0 };
+      await patchSentientState(statePath, {
+        workerRunner: enabledAt ? { ...setting, enabledAt, pausedReason: null } : null,
+      });
+      await runTick({ projectRoot: env.tempDir, statePath });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    };
+    const record = await reserve('first');
+    const child = launch();
+    await saveWorkerProcess(record.recordId, child.pid ?? 0, env.tempDir);
+    await starterDies();
+    for (const other of [null, 'second']) {
+      await turn(other);
+      expect(starts()).toBe(0);
+    }
+    await turn('first');
+    await vi.waitFor(() => expect(starts()).toBe(1));
   });
 
   describe('after a restart of the computer', () => {
