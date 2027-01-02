@@ -423,7 +423,7 @@ fn function<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>, kin
     cx.set_return_type(index, cx.field(node, F::ReturnType));
     let params = parameters(cx, node, index);
     let index = if is_declared {
-        cx.join_signature(index, body.is_some())
+        cx.join_signature(index, body.is_some(), NONE)
     } else {
         index
     };
@@ -630,7 +630,7 @@ fn method<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
     let params = parameters(cx, node, index);
     // `get x` and `set x` are two; signatures of one method are one.
     let index = if in_type {
-        cx.join_signature(index, body.is_some())
+        cx.join_signature(index, body.is_some(), NONE)
     } else {
         index
     };

@@ -362,6 +362,8 @@ pub struct Heritage {
 pub struct FileFacts {
     /// Every name once.
     pub names: Vec<Box<str>>,
+    /// Package the file says it belongs to, in Go and Java.
+    pub package: Option<NameId>,
     /// Symbols in source order.
     pub symbols: Vec<Symbol>,
     /// Imports in source order.
@@ -435,6 +437,7 @@ impl FileFacts {
                 hint(&mut receiver.type_hint, visit);
             }
         }
+        self.package.iter_mut().for_each(&mut visit);
         for symbol in &mut self.symbols {
             visit(&mut symbol.name);
             visit(&mut symbol.part);

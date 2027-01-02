@@ -31,6 +31,39 @@ const SAMPLES: &[(&str, &str)] = &[
          match u:\n            case V(w=x): yield lambda y: y.z\n",
     ),
     (
+        "a.go",
+        "package a\nimport b \"c/d\"\ntype (\n\tE[T any] struct {\n\t\t*b.F\n\t\tg, h map[T]func(i int) `j`\n\t}\n\
+         \tK interface{ ~int | string; L(m ...int) (n error) }\n)\nfunc (o *E[T]) P() (q int, r error) {\n\t\
+         for s := range o.g { switch t := s.(type) { case int: go func() { o.h[1]++ }(); _ = t } }\n\treturn E[int]{g: nil}.U(1)\n}\n",
+    ),
+    (
+        "a.rs",
+        "/// Doc.\n#[a(b)]\npub(crate) struct C<'d, T: E>(pub T);\nuse f::{self, g::{H as I, *}};\nimpl<'d, T> J<K> \
+         for C<'d, T> where T: L { const M: u8 = 1; fn n(&mut self, (o, p): (u8, Q)) -> Self { let Some(r) = s?.t::<U>() \
+         else { return v!(self.w(1), x::y(2)) }; move |z| Self { ..z } } }\n",
+    ),
+    (
+        "A.java",
+        "package a.b;\nimport static c.D.*;\n@E(f = 1) public sealed class G<T extends H> extends I<T>.J implements K \
+         permits L {\n  int m[] = {1}, n; static { o(); }\n  <P> G(final Q... r) throws S { this(r[0]); }\n  Object t() \
+         { return switch (u) { case V v when v.w() -> x::y; default -> new Z() { }; }; }\n}\n",
+    ),
+    (
+        "a.c",
+        "#include <a.h>\n#define B(c) c\ntypedef struct { int d : 1; } *e_t;\nstatic inline int *f(const char g[], int \
+         (*h)(void)) { struct i j = { .k = 1 }; l: goto l; return &j.k[0]; }\n",
+    ),
+    (
+        "a.cpp",
+        "namespace a::b { template <class T> struct C final : D<T>, virtual E { C() = default; operator bool() const; \
+         T& operator[](int f) { return this->g[f]; } }; }\nauto h = [i = 1](auto&& j) -> int { return k::l<int>(j); };\n",
+    ),
+    (
+        "a.rb",
+        "class A::B < C\n  D = { e: 1 }.freeze\n  def f=(g, h = 1, *i, **j, &k) ; @l ||= m&.n(*i) { |(o, p), q| yield o } \
+         ; end\n  private def r; \"#{s}\"; end\n  class << self; attr_reader :t; end\nend\n",
+    ),
+    (
         "a.sql",
         "CREATE TABLE \"a\" (b TEXT DEFAULT 'c;''d', CONSTRAINT e FOREIGN KEY (b) REFERENCES f.g \
          (h));\nCREATE TRIGGER i AFTER UPDATE OF b ON a BEGIN UPDATE j SET k = CASE WHEN 1 THEN 2 \
@@ -132,6 +165,13 @@ fn deep_nesting_does_not_overflow_the_stack() {
         ("g.py", "(", ")"),
         ("h.py", "f(", ").g"),
         ("i.sql", "SELECT (", ")"),
+        ("j.go", "f(", ").g"),
+        ("k.rs", "a!(", ")"),
+        ("l.rs", "fn f() {", "}"),
+        ("M.java", "f(", ").g()"),
+        ("n.c", "(", ")"),
+        ("o.cpp", "namespace a {", "}"),
+        ("p.rb", "f(", ").g"),
     ] {
         let depth = 20_000;
         let source = format!("{}1{}", open.repeat(depth), close.repeat(depth));

@@ -292,7 +292,7 @@ fn function<'t>(language: &Python, cx: &mut Context<'t>, node: Node<'t>) {
         }
     }
     let is_signature = decorators.iter().any(|one| one.ends_with("overload"));
-    let index = cx.join_signature(index, !is_signature);
+    let index = cx.join_signature(index, !is_signature, NONE);
     if !in_type {
         let scope = cx.function_scope();
         let what = meaning::VALUE | meaning::CALL;

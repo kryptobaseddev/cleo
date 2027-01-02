@@ -116,6 +116,8 @@ pub(crate) struct Frame {
     length: u32,
     /// New symbols are visible outside.
     pub(crate) exported: bool,
+    /// New symbols stand below the node that is being read, not at it.
+    below: bool,
 }
 
 /// One open node above the current one.
@@ -180,6 +182,8 @@ enum Use {
     Access {
         mode: AccessMode,
     },
+    /// A name alone that is a call unless it is a local variable.
+    BareCall,
     Heritage {
         child: NameId,
         child_symbol: u32,
@@ -233,6 +237,8 @@ pub(crate) struct Context<'t> {
     pub(crate) listed: FxHashSet<NameId>,
     /// Names a function takes from outside: `global` and `nonlocal`.
     pub(crate) declared_outside: FxHashSet<(u32, NameId)>,
+    /// Types whose next members are private, for `private` of Ruby.
+    pub(crate) private_from_here: FxHashSet<u32>,
     members: FxHashSet<(u32, NameId)>,
     names: FxHashMap<Cow<'t, str>, NameId>,
     prefix: Vec<NameId>,
@@ -242,7 +248,7 @@ pub(crate) struct Context<'t> {
     references: Vec<Reference>,
     handled: FxHashSet<(u32, u32)>,
     extras: Vec<Extra>,
-    signatures: FxHashMap<(u32, NameId), u32>,
+    signatures: FxHashMap<(u32, NameId, NameId), u32>,
     lead: Lead,
 }
 
@@ -259,11 +265,13 @@ impl<'t> Context<'t> {
                 base: 0,
                 length: 0,
                 exported: false,
+                below: false,
             },
             path: Vec::new(),
             facts: FileFacts::default(),
             listed: FxHashSet::default(),
             declared_outside: FxHashSet::default(),
+            private_from_here: FxHashSet::default(),
             members: FxHashSet::default(),
             names: FxHashMap::default(),
             prefix: Vec::new(),
@@ -392,13 +400,6 @@ impl<'t> Context<'t> {
         self.frame.length += 1;
     }
 
-    /// The last step of the property path, if there is one.
-    pub(crate) fn last_prefix(&self) -> Option<NameId> {
-        self.prefix
-            .get(self.frame.base as usize..)
-            .and_then(|path| path.last().copied())
-    }
-
     // ---- comments --------------------------------------------------------
 
     /// Reads a comment. It may describe the declaration below it.
@@ -459,11 +460,18 @@ impl<'t> Context<'t> {
     /// Start of the statement that holds a declaration: `export`, `const`.
     fn outer_start(&self, node: Node<'_>) -> usize {
         let mut start = node.start_byte();
+        if self.frame.below {
+            return start;
+        }
         for level in self.path.iter().rev().take(PEEL_LIMIT) {
-            if !level.kind.is_wrapper() {
+            let outer = level.node.start_byte();
+            // `type ( A ...; B ... )` of Go: each has a comment of its own.
+            let is_group = matches!(level.kind, K::TypeDeclaration | K::ConstDeclaration)
+                && self.slice(outer, start).contains('(');
+            if !level.kind.is_wrapper() || is_group {
                 break;
             }
-            start = level.node.start_byte();
+            start = outer;
         }
         start
     }
@@ -619,12 +627,13 @@ impl<'t> Context<'t> {
     }
 
     /// Joins signatures without a body with the function they describe. Gives
-    /// the symbol that stays. `has_body` ends the group.
-    pub(crate) fn join_signature(&mut self, index: u32, has_body: bool) -> u32 {
+    /// the symbol that stays. `has_body` ends the group. `variant` keeps
+    /// signatures apart that are functions of their own; else it is [`NONE`].
+    pub(crate) fn join_signature(&mut self, index: u32, has_body: bool, variant: NameId) -> u32 {
         let Some(symbol) = self.facts.symbols.get(index as usize) else {
             return index;
         };
-        let key = (symbol.owner.unwrap_or(NONE), symbol.part);
+        let key = (symbol.owner.unwrap_or(NONE), symbol.part, variant);
         let Some(first) = self.signatures.get(&key).copied() else {
             if !has_body {
                 self.signatures.insert(key, index);
@@ -685,6 +694,13 @@ impl<'t> Context<'t> {
     pub(crate) fn own(&mut self, index: u32) {
         self.frame.owner = index;
         self.frame.base = self.frame.length;
+    }
+
+    /// The same for members that are read together with their type, before the
+    /// walk reaches them.
+    pub(crate) fn own_members(&mut self, index: u32) {
+        self.own(index);
+        self.frame.below = true;
     }
 
     /// Says whether a declaration here belongs to the top level.
@@ -755,10 +771,23 @@ impl<'t> Context<'t> {
         kind: LocalKind,
         hint: Option<Hint<'t>>,
     ) {
+        self.declare_local_from(scope, node, kind, hint, node.start_byte());
+    }
+
+    /// The same for a name that is known only behind its declaration: in
+    /// `let x = x.next()` the second `x` is an older one.
+    pub(crate) fn declare_local_from(
+        &mut self,
+        scope: u32,
+        node: Node<'_>,
+        kind: LocalKind,
+        hint: Option<Hint<'t>>,
+        from: usize,
+    ) {
         self.handle(node);
         let name = self.name(self.text(node));
         let target = Target::Local(kind);
-        self.declare_typed(scope, name, target, meaning::ANY, node.start_byte(), hint);
+        self.declare_typed(scope, name, target, meaning::ANY, from, hint);
     }
 
     /// Says whether the scope itself declares this name.
@@ -893,6 +922,97 @@ impl<'t> Context<'t> {
                 type_hint: self.hint_id(hint),
             },
         }
+    }
+
+    /// Makes a chain of a path that is written as one text: `a::b`, `a.b`.
+    pub(crate) fn path_chain(&mut self, path: &'t str) -> Chain {
+        let first = path.split(['.', ':']).next().unwrap_or(path);
+        let start = if first == "Self" {
+            Start::Own
+        } else if first.starts_with(|one: char| one.is_alphabetic() || one == '_') {
+            Start::Name(self.name(first))
+        } else {
+            return Self::expression_chain();
+        };
+        let path = Some(self.name(path));
+        Chain {
+            start,
+            receiver: Receiver {
+                path,
+                type_hint: None,
+            },
+        }
+    }
+
+    /// The chain of a path that starts at the type around the code.
+    pub(crate) fn own_chain(&mut self, path: &'t str) -> Chain {
+        let path = Some(self.name(path));
+        Chain {
+            start: Start::Own,
+            receiver: Receiver {
+                path,
+                type_hint: None,
+            },
+        }
+    }
+
+    /// The chain of a value that has no name.
+    pub(crate) fn expression_chain() -> Chain {
+        Chain {
+            start: Start::Expression,
+            receiver: Receiver {
+                path: None,
+                type_hint: None,
+            },
+        }
+    }
+
+    /// Calls a path that is written as one text.
+    pub(crate) fn path_call(
+        &mut self,
+        path: &'t str,
+        form: CallForm,
+        arguments: Option<u16>,
+        node: Node<'_>,
+    ) {
+        let end = path.rfind(['.', ':']);
+        let name = end.map_or(path, |end| path.get(end + 1..).unwrap_or(path));
+        let before = end.map_or("", |end| path.get(..end).unwrap_or(""));
+        let before = before.trim_end_matches(':');
+        if before.is_empty() {
+            // `::name` and `.name` have something in front after all.
+            let chain = end.map(|_| Self::expression_chain());
+            self.call(name, form, chain, arguments, node);
+        } else {
+            let chain = self.path_chain(before);
+            self.call(name, form, Some(chain), arguments, node);
+        }
+    }
+
+    /// Records that a value of a type is made.
+    pub(crate) fn construct(&mut self, path: &'t str, arguments: Option<u16>, node: Node<'_>) {
+        if path == "Self" {
+            let form = CallForm::Constructor;
+            let name = self.name(path);
+            self.refer(
+                Use::Call { form, arguments },
+                name,
+                None,
+                meaning::CALL,
+                node,
+            );
+            if let Some(reference) = self.references.last_mut() {
+                reference.start = Start::Own;
+            }
+            return;
+        }
+        self.path_call(path, CallForm::Constructor, arguments, node);
+    }
+
+    /// Records a name that is a call unless a local variable has it.
+    pub(crate) fn bare_call(&mut self, node: Node<'_>) {
+        let name = self.name(self.text(node));
+        self.refer(Use::BareCall, name, None, meaning::CALL, node);
     }
 
     fn refer(&mut self, what: Use, name: NameId, chain: Option<Chain>, wanted: u8, node: Node<'_>) {
@@ -1138,6 +1258,21 @@ impl<'t> Context<'t> {
         (Binding::Unbound, None)
     }
 
+    /// The type that `self` means. In an impl block it is the type it is for,
+    /// or the block itself when the type stands in another file.
+    fn own_type(&mut self, this: u32) -> Binding {
+        let symbol = self.facts.symbols.get(this as usize);
+        let of_impl = symbol.filter(|symbol| symbol.kind == SymbolKind::Impl);
+        if let Some(hint) = of_impl.and_then(|symbol| symbol.value_type)
+            && let Some(scope) = self.extras.get(this as usize).map(|extra| extra.scope)
+            && let (Binding::Symbol(at), _) =
+                self.look_up(scope, hint.name, meaning::TYPE, NONE, false)
+        {
+            return Binding::OwnType(at);
+        }
+        Binding::OwnType(this)
+    }
+
     fn bind(&mut self, reference: Reference, sequential: bool, keep_unbound: bool) {
         let Reference {
             what,
@@ -1153,7 +1288,7 @@ impl<'t> Context<'t> {
         } = reference;
         let (binding, hint) = match start {
             Start::Name(first) => self.look_up(scope, first, wanted, from, sequential),
-            Start::Own if this != NONE => (Binding::OwnType(this), None),
+            Start::Own if this != NONE => (self.own_type(this), None),
             Start::Own => (Binding::Unbound, None),
             Start::Expression => (Binding::Expression, None),
         };
@@ -1174,6 +1309,16 @@ impl<'t> Context<'t> {
                 form,
                 receiver,
                 arguments,
+                binding,
+                place,
+            }),
+            Use::BareCall if matches!(binding, Binding::Local(_)) => {}
+            Use::BareCall => self.facts.calls.push(Call {
+                caller,
+                name,
+                form: CallForm::Free,
+                receiver,
+                arguments: Some(0),
                 binding,
                 place,
             }),
@@ -1205,6 +1350,9 @@ impl<'t> Context<'t> {
                 } else {
                     Binding::Symbol(child_symbol)
                 };
+                // A type without a name has got its number meanwhile.
+                let symbol = self.facts.symbols.get(child_symbol as usize);
+                let child = symbol.map_or(child, |symbol| symbol.name);
                 self.facts.heritage.push(Heritage {
                     child,
                     child_binding,
@@ -1310,6 +1458,11 @@ pub(crate) fn walk<'t>(
 }
 
 impl Context<'_> {
+    /// Goes back to an earlier state within the same node.
+    pub(crate) fn restore(&mut self, saved: Frame) {
+        self.leave(saved);
+    }
+
     fn leave(&mut self, saved: Frame) {
         self.prefix.truncate(saved.length as usize);
         self.frame = saved;

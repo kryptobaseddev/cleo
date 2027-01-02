@@ -1,7 +1,12 @@
 //! Files to languages, and languages to readers.
 
+mod c;
+mod go;
+mod java;
 mod javascript;
 mod python;
+mod ruby;
+mod rust;
 
 use crate::context::Extract;
 use crate::grammar::GrammarId;
@@ -110,6 +115,12 @@ pub(crate) fn reader(language: &str, path: &str) -> Option<(GrammarId, &'static 
         "typescript" => (GrammarId::TypeScript, &javascript::JavaScript),
         "javascript" => (GrammarId::JavaScript, &javascript::JavaScript),
         "python" => (GrammarId::Python, &python::Python),
+        "go" => (GrammarId::Go, &go::Go),
+        "rust" => (GrammarId::Rust, &rust::Rust),
+        "java" => (GrammarId::Java, &java::Java),
+        "c" => (GrammarId::C, &c::C),
+        "cpp" => (GrammarId::Cpp, &c::Cpp),
+        "ruby" => (GrammarId::Ruby, &ruby::Ruby),
         _ => return None,
     };
     Some(reader)
