@@ -428,6 +428,17 @@ fn reflection_is_a_doubt_near_the_call() {
 }
 
 #[test]
+fn a_block_without_a_name_is_not_called_unused() {
+    let all = resolved(&[(
+        "a.rs",
+        "struct A;\nimpl A { fn run(&self) {} }\nfn alone() {}\n",
+    )]);
+    let doubts = |id: &str| all.graph.doubts(&all.scan, all.node(id));
+    assert!(!doubts("a.rs::impl A").is_clear());
+    assert!(doubts("a.rs::A.run").is_clear() && doubts("a.rs::alone").is_clear());
+}
+
+#[test]
 fn who_is_given_a_symbol_may_call_it() {
     let all = resolved(&[
         (

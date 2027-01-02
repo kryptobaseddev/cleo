@@ -450,6 +450,9 @@ fn unread(group: Group, shape: Shape, kind: SymbolKind) -> Option<&'static str> 
         (Group::Python, Shape::Member) if kind == SymbolKind::Property => {
             Some("Names of arguments are not read as uses of a property")
         }
+        (Group::Rust, _) if kind == SymbolKind::Impl => {
+            Some("An impl block has no name of its own: its type and members are used")
+        }
         (Group::Rust, Shape::Free) if kind == SymbolKind::Module => {
             Some("A path through a module counts for its file and not for the module")
         }
