@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 kryptobaseddev
+#
+# The TypeScript and TSX grammars of crates/nexus-core (T13410, T16828).
+#
+# A copy of tree-sitter-typescript 0.23.2 with small changes to its source, each
+# with an example in corpus/. Upstream is MIT, Copyright (c) 2017 Max Brunsfeld:
+# see LICENSE. ../generate.sh makes the parsers, and CI checks that they come
+# from the source here.
+
+[package]
+name = "nexus-grammar-typescript"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+description = "TypeScript and TSX grammars of nexus-core (CleoCode internal crate)"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "nexus_grammar_typescript"
+path = "lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

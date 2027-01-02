@@ -1,0 +1,77 @@
+--- a/scanner.c
++++ b/scanner.c
+@@ -6,6 +6,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++// Says that the state of a scanner is larger than what can be saved.
++void nexus_grammar_refuse(void);
++
+ enum TokenType {
+     NEWLINE,
+     INDENT,
+@@ -92,9 +95,15 @@
+ 
+ static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
+ 
+-bool tree_sitter_python_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+-    Scanner *scanner = (Scanner *)payload;
++// Says whether the whole state can be saved: the number of delimiters gets one
++// byte, every indent behind the first gets two, and the buffer has an end.
++static inline bool fits(const Scanner *scanner) {
++    size_t indents = scanner->indents.size > 0 ? scanner->indents.size - 1 : 0;
++    return scanner->delimiters.size <= UINT8_MAX &&
++           2 + scanner->delimiters.size + indents * 2 <= TREE_SITTER_SERIALIZATION_BUFFER_SIZE;
++}
+ 
++static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+     bool error_recovery_mode = valid_symbols[STRING_CONTENT] && valid_symbols[INDENT];
+     bool within_brackets = valid_symbols[CLOSE_BRACE] || valid_symbols[CLOSE_PAREN] || valid_symbols[CLOSE_BRACKET];
+ 
+@@ -211,7 +220,7 @@
+     lexer->mark_end(lexer);
+ 
+     bool found_end_of_line = false;
+-    uint16_t indent_length = 0;
++    uint32_t indent_length = 0;
+     int32_t first_comment_indent_length = -1;
+     for (;;) {
+         if (lexer->lookahead == '\n') {
+@@ -264,6 +273,12 @@
+         }
+     }
+ 
++    // An indent is saved in two bytes.
++    if (found_end_of_line && indent_length > UINT16_MAX) {
++        nexus_grammar_refuse();
++        return false;
++    }
++
+     if (found_end_of_line) {
+         if (scanner->indents.size > 0) {
+             uint16_t current_indent_length = *array_back(&scanner->indents);
+@@ -361,8 +376,24 @@
+     return false;
+ }
+ 
++bool tree_sitter_python_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
++    Scanner *scanner = (Scanner *)payload;
++    if (!scan(scanner, lexer, valid_symbols)) {
++        return false;
++    }
++    if (!fits(scanner)) {
++        nexus_grammar_refuse();
++        return false;
++    }
++    return true;
++}
++
+ unsigned tree_sitter_python_external_scanner_serialize(void *payload, char *buffer) {
+     Scanner *scanner = (Scanner *)payload;
++    if (!fits(scanner)) {
++        nexus_grammar_refuse();
++        return 0;
++    }
+ 
+     size_t size = 0;
+ 

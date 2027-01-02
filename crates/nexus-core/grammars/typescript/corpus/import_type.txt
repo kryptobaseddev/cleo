@@ -1,0 +1,152 @@
+==================
+typeof import as type argument
+==================
+
+f<typeof import('./x')>();
+
+---
+
+(program
+  (expression_statement
+    (call_expression
+      (identifier)
+      (type_arguments
+        (type_query
+          (import_type
+            (import)
+            (string
+              (string_fragment)))))
+      (arguments))))
+
+==================
+import type as type argument
+==================
+
+f<import('./x').A>(a);
+
+---
+
+(program
+  (expression_statement
+    (call_expression
+      (identifier)
+      (type_arguments
+        (import_type
+          (import)
+          (string
+            (string_fragment))
+          (type_identifier)))
+      (arguments
+        (identifier)))))
+
+==================
+list of an import type
+==================
+
+let a: import('./x').A[];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (array_type
+          (import_type
+            (import)
+            (string
+              (string_fragment))
+            (type_identifier)))))))
+
+==================
+member of an import type
+==================
+
+let a: import('./x').A['b'];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (lookup_type
+          (import_type
+            (import)
+            (string
+              (string_fragment))
+            (type_identifier))
+          (literal_type
+            (string
+              (string_fragment))))))))
+
+==================
+cast to an import type
+==================
+
+const a = b as import('./x').A.B<C>;
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (as_expression
+        (identifier)
+        (import_type
+          (import)
+          (string
+            (string_fragment))
+          (nested_type_identifier
+            (identifier)
+            (type_identifier))
+          (type_arguments
+            (type_identifier)))))))
+
+==================
+import type with attributes
+==================
+
+type A = import('./x', { with: { 'resolution-mode': 'import' } }).B;
+
+---
+
+(program
+  (type_alias_declaration
+    (type_identifier)
+    (import_type
+      (import)
+      (string
+        (string_fragment))
+      (object
+        (pair
+          (property_identifier)
+          (object
+            (pair
+              (string
+                (string_fragment))
+              (string
+                (string_fragment))))))
+      (type_identifier))))
+
+==================
+import at run time stays a call
+==================
+
+const a = await import('./x');
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (await_expression
+        (call_expression
+          (import)
+          (arguments
+            (string
+              (string_fragment))))))))

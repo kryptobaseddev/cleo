@@ -1,0 +1,53 @@
+==================
+global inside a declared module
+==================
+
+declare module 'm' {
+  global {
+    var a: number;
+  }
+}
+
+---
+
+(program
+  (ambient_declaration
+    (module
+      (string
+        (string_fragment))
+      (statement_block
+        (ambient_declaration
+          (statement_block
+            (variable_declaration
+              (variable_declarator
+                (identifier)
+                (type_annotation
+                  (predefined_type))))))))))
+
+==================
+declare global
+==================
+
+declare global {}
+
+---
+
+(program
+  (ambient_declaration
+    (statement_block)))
+
+==================
+variable named global
+==================
+
+global.a = global;
+
+---
+
+(program
+  (expression_statement
+    (assignment_expression
+      (member_expression
+        (identifier)
+        (property_identifier))
+      (identifier))))

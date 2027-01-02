@@ -1,0 +1,17 @@
+==================
+type parameter with a variance
+==================
+
+type A<in out T, out U> = T;
+
+---
+
+(program
+  (type_alias_declaration
+    (type_identifier)
+    (type_parameters
+      (type_parameter
+        (type_identifier))
+      (type_parameter
+        (type_identifier)))
+    (type_identifier)))

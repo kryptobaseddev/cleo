@@ -1,0 +1,43 @@
+==================
+all types of a module
+==================
+
+export type * from './x';
+
+---
+
+(program
+  (export_statement
+    (string
+      (string_fragment))))
+
+==================
+all types under a name
+==================
+
+export type * as a from './x';
+
+---
+
+(program
+  (export_statement
+    (namespace_export
+      (identifier))
+    (string
+      (string_fragment))))
+
+==================
+some types
+==================
+
+export type { A } from './x';
+
+---
+
+(program
+  (export_statement
+    (export_clause
+      (export_specifier
+        (identifier)))
+    (string
+      (string_fragment))))
