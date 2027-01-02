@@ -334,6 +334,16 @@ export interface PatternKeeperImage {
   lastSeenAfter: string;
 }
 
+/** Change how often a pattern occurred. The new number is written, since sync carries values. */
+function addOccurrences(nativeDb: DatabaseSync, id: string, count: number): void {
+  const now = nativeDb
+    .prepare('SELECT occurrence_count AS n FROM main.brain_patterns WHERE id = ?')
+    .get(id);
+  nativeDb
+    .prepare('UPDATE main.brain_patterns SET occurrence_count = ? WHERE id = ?')
+    .run(Number(now?.n ?? 1) + count, id);
+}
+
 /**
  * Give `invalid_at` to listed memories in one transaction (T15929). Each row is checked again:
  * one that was verified or ended meanwhile is left alone, and so is an equal pattern whose keeper
@@ -371,12 +381,7 @@ export function evictMemoriesNative(
     for (const { into } of changed) {
       if (!into) continue;
       folded.add(into.id);
-      nativeDb
-        .prepare(
-          `UPDATE main.brain_patterns
-           SET occurrence_count = COALESCE(occurrence_count, 1) + ? WHERE id = ?`,
-        )
-        .run(into.count, into.id);
+      addOccurrences(nativeDb, into.id, into.count);
     }
     for (const { id, lastSeenAfter } of keepers)
       if (folded.has(id))
@@ -423,11 +428,7 @@ export function restoreEvictedMemoriesNative(
     for (const { into } of restored) {
       if (!into) continue;
       given.add(into.id);
-      nativeDb
-        .prepare(
-          'UPDATE main.brain_patterns SET occurrence_count = occurrence_count - ? WHERE id = ?',
-        )
-        .run(into.count, into.id);
+      addOccurrences(nativeDb, into.id, -into.count);
     }
     for (const { id, lastSeenBefore, lastSeenAfter } of keepers)
       if (given.has(id))
