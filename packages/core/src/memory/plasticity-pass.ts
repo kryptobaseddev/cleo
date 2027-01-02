@@ -56,7 +56,8 @@ export function countedRetrievals(
 ): CountedRetrievals {
   const newest = (where = ''): number =>
     Number(
-      nativeDb.prepare(`SELECT MAX(id) AS id FROM main.brain_retrieval_log ${where}`).get()?.id ?? 0,
+      nativeDb.prepare(`SELECT MAX(id) AS id FROM main.brain_retrieval_log ${where}`).get()?.id ??
+        0,
     );
   const mark = readMark(nativeDb, PLASTICITY_MARKS[step]);
   if (mark === null)
