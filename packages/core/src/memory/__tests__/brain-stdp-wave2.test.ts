@@ -150,6 +150,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 60 * 60 * 1000, // 24h
       });
 
@@ -182,6 +183,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 60 * 60 * 1000, // 24h
       });
 
@@ -208,6 +210,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       // With old 5min pairingWindowMs → 0 events
       const resultOld = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 5 * 60 * 1000, // old 5min
       });
       expect(resultOld.ltpEvents).toBe(0);
@@ -216,6 +219,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       nativeDb.prepare("DELETE FROM brain_schema_meta WHERE key LIKE 'plasticity:%'").run();
       const resultNew = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 60 * 60 * 1000,
       });
       expect(resultNew.ltpEvents).toBeGreaterThanOrEqual(1);
@@ -247,7 +251,11 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
         });
 
         const { applyStdpPlasticity } = await import('../brain-stdp.js');
-        await applyStdpPlasticity(tempNear, { lookbackDays: 30, pairingWindowMs: 24 * 3600_000 });
+        await applyStdpPlasticity(tempNear, {
+          lookbackDays: 30,
+          minNewLink: 0,
+          pairingWindowMs: 24 * 3600_000,
+        });
 
         const nearEdge = dbNear
           .prepare(
@@ -274,6 +282,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
 
         await applyStdpPlasticity(tempSession, {
           lookbackDays: 30,
+          minNewLink: 0,
           pairingWindowMs: 24 * 3600_000,
         });
 
@@ -401,6 +410,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -448,6 +458,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -489,7 +500,11 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
         });
 
         const { applyStdpPlasticity } = await import('../brain-stdp.js');
-        await applyStdpPlasticity(tempA, { lookbackDays: 30, pairingWindowMs: 24 * 3600_000 });
+        await applyStdpPlasticity(tempA, {
+          lookbackDays: 30,
+          minNewLink: 0,
+          pairingWindowMs: 24 * 3600_000,
+        });
 
         const edgeNull = dbA
           .prepare(
@@ -517,7 +532,11 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
           rewardSignal: 0.5,
         });
 
-        await applyStdpPlasticity(tempB, { lookbackDays: 30, pairingWindowMs: 24 * 3600_000 });
+        await applyStdpPlasticity(tempB, {
+          lookbackDays: 30,
+          minNewLink: 0,
+          pairingWindowMs: 24 * 3600_000,
+        });
 
         const edgePos = dbB
           .prepare(
@@ -562,6 +581,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -600,6 +620,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -637,6 +658,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -691,6 +713,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000,
       });
 
@@ -734,7 +757,11 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       });
 
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
-      await applyStdpPlasticity(tempDir, { lookbackDays: 30, pairingWindowMs: 24 * 3600_000 });
+      await applyStdpPlasticity(tempDir, {
+        lookbackDays: 30,
+        minNewLink: 0,
+        pairingWindowMs: 24 * 3600_000,
+      });
 
       const edgeAfterFirst = nativeDb
         .prepare(
@@ -769,7 +796,11 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
         '../../store/memory-sqlite.js'
       );
       closeBrainDb2();
-      await applyStdpPlasticity(tempDir, { lookbackDays: 30, pairingWindowMs: 24 * 3600_000 });
+      await applyStdpPlasticity(tempDir, {
+        lookbackDays: 30,
+        minNewLink: 0,
+        pairingWindowMs: 24 * 3600_000,
+      });
 
       // Re-acquire nativeDb reference after reopening
       const nativeDb2 = getNativeDb2();
@@ -820,6 +851,7 @@ describe('STDP Wave 2 — T688/T689/T692/T691 (real SQLite, no mocks)', () => {
       const { applyStdpPlasticity } = await import('../brain-stdp.js');
       const result = await applyStdpPlasticity(tempDir, {
         lookbackDays: 30,
+        minNewLink: 0,
         pairingWindowMs: 24 * 3600_000, // T688: 24h allows cross-session
       });
 

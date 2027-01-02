@@ -111,14 +111,15 @@ describe('a learning pass writes few rows (T16863)', () => {
 
     await open();
     for (let i = 0; i < 24; i++) retrieve(i);
+    const maxLinks = Math.ceil(whole.length / 8);
     const left: number[] = [];
-    for (let pass = 0; pass < 200 && left.at(-1) !== 0; pass++) {
+    for (let pass = 0; pass < 400 && left.at(-1) !== 0; pass++) {
       const { linksWritten, retrievalsLeft } = await applyStdpPlasticity(tempDir, {
         ...ALL,
-        maxLinks: 3,
+        maxLinks,
       });
       expect(linksWritten).toBeGreaterThan(0);
-      expect(linksWritten).toBeLessThanOrEqual(3);
+      expect(linksWritten).toBeLessThanOrEqual(maxLinks);
       left.push(retrievalsLeft);
     }
     expect(left.length).toBeGreaterThan(24); // so passes ended inside a retrieval
@@ -143,10 +144,14 @@ describe('a learning pass writes few rows (T16863)', () => {
       let asked = 0;
       const part = await applyStdpPlasticity(tempDir, {
         ...ALL,
-        shouldStop: () => (++asked > 2 ? 'time-budget' : null),
+        shouldStop: () => (++asked > 3 ? 'time-budget' : null),
       });
       clock.mockRestore();
       written += part.linksWritten;
+      if (written < whole.length) {
+        expect(part.retrievalsCounted).toBe(0);
+        expect(part.retrievalsLeft).toBeGreaterThanOrEqual(24); // none is lost, and it says so
+      }
       // New retrievals that arrive between the parts wait for their own pass.
       if (passes === 2) for (let i = 24; i < 30; i++) retrieve(i);
     }
@@ -233,7 +238,7 @@ describe('learned links name real nodes (T16895)', () => {
     const { strengthenCoRetrievedEdgesForTest } = await import('../brain-lifecycle.js');
     expect(await strengthenCoRetrievedEdgesForTest(tempDir)).toBe(6); // the pairs of four
     expect([links().length, real()]).toEqual([6, true]);
-    const pass = await applyStdpPlasticity(tempDir);
+    const pass = await applyStdpPlasticity(tempDir, ALL);
     expect(pass.entriesWithoutNode).toBe(1);
     expect([links().length, real()]).toEqual([12, true]);
   });

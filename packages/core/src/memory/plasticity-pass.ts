@@ -92,10 +92,10 @@ export const markOf = ({ id, part }: CountedRetrievals): string =>
  * @returns The place.
  * @example
  * ```ts
- * placeOf('41:42:7'); // { id: 41, part: { id: 42, pairs: 7 } }
+ * countedPlace('41:42:7'); // { id: 41, part: { id: 42, pairs: 7 } }
  * ```
  */
-export function placeOf(mark: string): CountedRetrievals {
+export function countedPlace(mark: string): CountedRetrievals {
   const [id = 0, partId, pairs] = mark.split(':').map((part) => Number(part) || 0);
   return {
     id,
@@ -132,7 +132,7 @@ export function countedRetrievals(
       id: newest(`WHERE created_at <= (SELECT MAX(timestamp) FROM main.brain_plasticity_events
                                      WHERE timestamp <= datetime('now'))`),
     };
-  const place = placeOf(openPass(mark)?.from ?? mark);
+  const place = countedPlace(openPass(mark)?.from ?? mark);
   // A log that was filled anew can end below the mark.
   return { ...place, id: Math.min(place.id, newest()) };
 }

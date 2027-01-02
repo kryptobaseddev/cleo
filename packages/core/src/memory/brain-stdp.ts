@@ -99,12 +99,12 @@ import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticit
 import { entryNodes, ownRetrievalsSql } from './learned-links.js';
 import {
   type CountedRetrievals,
+  countedPlace,
   countedRetrievals,
   markOf,
   type OpenPass,
   openPass,
   PLASTICITY_MARKS,
-  placeOf,
   plasticityBatches,
   readMark,
 } from './plasticity-pass.js';
@@ -393,7 +393,10 @@ export interface StdpPlasticityResult {
   linksTooWeak: number;
   /** Retrieved entries that have no graph node, so nothing was learned about them (T16895). */
   entriesWithoutNode: number;
-  /** Retrievals that wait for the next pass, because this one had its {@link MAX_LINKS_PER_PASS}. */
+  /**
+   * Retrievals that wait for the next pass, because this one had its {@link MAX_LINKS_PER_PASS} or
+   * was stopped. A stopped pass has counted none: the next one finishes its work.
+   */
   retrievalsLeft: number;
 }
 
@@ -671,6 +674,21 @@ async function applyStdpPlasticityImpl(
     since,
   );
   if (fresh.length === 0) return result;
+  const waiting = (after: number): number =>
+    Number(
+      nativeDb
+        .prepare(
+          `SELECT COUNT(*) AS n FROM brain_retrieval_log WHERE id > ? AND created_at >= ?${own}`,
+        )
+        .get(after, since)?.n ?? 0,
+    );
+  /** A pass that ends early has counted no retrieval yet: all of them still wait. */
+  const stopped = (): StdpPlasticityResult => ({
+    ...result,
+    retrievalsCounted: 0,
+    retrievalsLeft: waiting(counted.id),
+  });
+  if (typeof options === 'object' && (options.shouldStop?.() ?? null) !== null) return stopped();
   const times = fresh.map(timeOf).filter(Number.isFinite);
   const last = fresh[fresh.length - 1]!.id;
   const logRows = typedAll<RetrievalLogRow>(
@@ -835,7 +853,7 @@ async function applyStdpPlasticityImpl(
       change(reverse, reverse.weight + deltaWNeg, false, spikeB, deltaT);
   };
 
-  const end = open ? placeOf(open.to) : null;
+  const end = open ? countedPlace(open.to) : null;
   let place: CountedRetrievals = counted;
   walk: for (const row of fresh) {
     if (end && row.id > end.id && row.id !== end.part?.id) break;
@@ -947,26 +965,20 @@ async function applyStdpPlasticityImpl(
   result.linksTooWeak = [...links.values()].filter((link) => link.ups > 0 && !counts(link)).length;
   try {
     for (const link of ready) {
-      if (batches.due() && !(await batches.next())) return result;
+      if (batches.due() && !(await batches.next())) return stopped();
       writeLink(link);
       batches.at(
         JSON.stringify({ from, to, last, since, after: [link.from, link.to] } satisfies OpenPass),
       );
     }
-    if (batches.due() && !(await batches.next())) return result;
+    if (batches.due() && !(await batches.next())) return stopped();
     batches.at(to);
     batches.close();
   } catch (err) {
     batches.undo();
     throw err;
   }
-  result.retrievalsLeft = Number(
-    nativeDb
-      .prepare(
-        `SELECT COUNT(*) AS n FROM brain_retrieval_log WHERE id > ? AND created_at >= ?${own}`,
-      )
-      .get(place.id, since)?.n ?? 0,
-  );
+  result.retrievalsLeft = waiting(place.id);
   return result;
 }
 

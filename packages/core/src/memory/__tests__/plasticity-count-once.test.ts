@@ -110,8 +110,8 @@ describe('a retrieval is counted once (T16864)', () => {
     fill();
     let passes = 0;
     let counted = 0;
-    let pairs = 0;
-    // The clock jumps, so a transaction holds two pairs and a pass ends inside a retrieval.
+    let written = 0;
+    // The clock jumps, so a transaction holds few links and a pass ends between two of them.
     let at = Date.now();
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
     while (counted < 12 && passes < 200) {
@@ -120,14 +120,13 @@ describe('a retrieval is counted once (T16864)', () => {
         ...ALL,
         shouldStop: () => (++asked > 2 ? 'time-budget' : null),
       });
-      expect(part.pairsExamined).toBeGreaterThan(0);
       counted += part.retrievalsCounted;
-      pairs += part.pairsExamined;
+      written += part.linksWritten;
       passes++;
     }
     clock.mockRestore();
-    expect(passes).toBeGreaterThan(12); // so passes ended inside a retrieval
-    expect([counted, pairs]).toEqual([12, whole.pairsExamined]);
+    expect(passes).toBeGreaterThan(5);
+    expect([counted, written]).toEqual([12, whole.linksWritten]);
     const got = weights().map(({ from_id, to_id, weight, n }) => [from_id, to_id, weight, n]);
     expect(got.map((row) => [row[0], row[1], row[3]])).toEqual(
       expected.map((row) => [row[0], row[1], row[3]]),
@@ -154,8 +153,9 @@ describe('a retrieval is counted once (T16864)', () => {
     });
     clock.mockRestore();
     expect(asked).toBe(3);
-    expect(first.pairsExamined).toBeLessThan(5); // 276 in all
-    expect(events()).toBe(first.pairsExamined);
+    expect(first.linksWritten).toBeLessThan(5); // 276 in all
+    expect(first.retrievalsCounted).toBe(0);
+    expect(events()).toBe(first.linksWritten);
     const other = await applyStdpPlasticity(tempDir, ALL);
     expect(other.retrievalsCounted).toBe(8);
   });

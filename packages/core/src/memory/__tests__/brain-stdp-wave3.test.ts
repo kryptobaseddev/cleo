@@ -516,6 +516,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -564,6 +565,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -598,6 +600,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
