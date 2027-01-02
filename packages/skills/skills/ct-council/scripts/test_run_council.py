@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -144,11 +145,16 @@ class TestFinish(Base):
                 self.cleo.broken = broken
                 code, result, err = self.run_cli("finish", run_dir)
                 self.assertEqual((code, result["valid"], result["stored"]), (0, True, False))
-                self.assertIn("NOT stored", err)
-                self.assertIn("finish", result["storeLater"])
+                self.assertEqual(next(iter(result)), "warning")
+                for text in (err, result["warning"]):
+                    self.assertIn("NOT STORED IN CLEO", text)
+                    self.assertIn(str(run_dir), text)
+                    self.assertIn(result["storeLater"], text)
+                self.assertTrue((run_dir / "output.md").is_file())
                 self.assertIn("### Recommendation", Path(result["verdict"]).read_text(encoding="utf-8"))
                 self.cleo.broken = None
-                code, result, _ = self.run_cli("finish", run_dir)
+                # The printed command itself, not one like it.
+                code, result, _ = self.run_cli(*shlex.split(result["storeLater"])[2:])
                 self.assertEqual((code, result["stored"]), (0, True))
                 self.assertIn(f"council-run-{rid}", self.cleo.docs)
 

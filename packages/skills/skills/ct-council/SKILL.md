@@ -42,7 +42,7 @@ Each persona's "Your lane vs. other advisors' lanes" section enforces boundaries
 
 ## Execution mode — subagents are the default
 
-**Default: subagent mode.** Spawn five parallel `Agent` calls, one per advisor. Each subagent receives *only* the shared evidence pack and the path to their own persona file — nothing else. This is the only execution mode with true frame isolation, and it is the default for any non-trivial question.
+**Default: subagent mode.** Spawn five parallel `Agent` calls, one per advisor. Use the agent type `council-advisor` for advisors, reviewers and a Chairman agent: it starts without project rules, skills and unused tools. `cleo init` or `cleo upgrade` installs it; when the harness does not know it, use the general agent. Each subagent receives *only* the shared evidence pack and the path to their own persona file — nothing else. This is the only execution mode with true frame isolation, and it is the default for any non-trivial question.
 
 **Exception: single-Claude mode** is permitted only when (a) the question is extremely narrow (single file, single function), or (b) subagent infrastructure is unavailable. In single-Claude mode, Claude re-reads each persona file before each pass and explicitly acknowledges the "Your lane vs." section. The convergence detector (Phase 2.5) is especially load-bearing in this mode.
 
@@ -248,7 +248,7 @@ python3 scripts/run_council.py finish <run-dir>          # assemble, validate, s
 
 **Link the decision.** A verdict is advice. When something is decided from it, store the decision with the command `finish` prints (`--decided-by council`, the run id in the rationale). If the decision id is known before, pass `finish --decision D1234`.
 
-**Without CLEO.** When `cleo` is missing, refuses or hangs, the verdict stays valid: `finish` prints `"stored": false` with the reason, keeps the folder and prints the command that stores it later. The temporary folder does not live forever, so run it soon. `--no-store` skips storage on purpose.
+**Without CLEO.** When `cleo` is missing, refuses or hangs, the verdict stays valid: `finish` exits 0 but warns first, in its result and on stderr: not stored, why, where the files are, and the command that stores them later. Pass that warning on to the owner and run the command soon; the temporary folder does not live forever. `--no-store` skips storage on purpose.
 
 **Old run folders.** `python3 scripts/run_council.py import .cleo/council-runs` lists what it would store; `--apply` stores it with its date and source. The originals stay.
 

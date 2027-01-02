@@ -47,6 +47,7 @@ describe('ensureAgentDefinitions (T14378)', () => {
       [
         join(root, '.claude/agents/cleo-lead.md'),
         join(root, '.claude/agents/cleo-worker.md'),
+        join(root, '.claude/agents/council-advisor.md'),
         join(root, '.opencode/agents/cleo-worker.md'),
       ].sort(),
     );
@@ -126,7 +127,7 @@ describe('ensureAgentDefinitions (T14378)', () => {
     const before = readFileSync(join(root, '.claude/agents/cleo-lead.md'), 'utf-8');
     const second = await ensureAgentDefinitions(root, { providers: providers() });
     const fileOutcomes = second.outcomes.filter((o) => o.path);
-    expect(fileOutcomes).toHaveLength(3);
+    expect(fileOutcomes).toHaveLength(4);
     expect(fileOutcomes.every((o) => o.status === 'unchanged')).toBe(true);
     expect(agentDefinitionReportLines(second).applied).toEqual([]);
     expect(readFileSync(join(root, '.claude/agents/cleo-lead.md'), 'utf-8')).toBe(before);

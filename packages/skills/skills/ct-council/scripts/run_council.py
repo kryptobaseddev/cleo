@@ -357,10 +357,15 @@ def cmd_finish(args) -> int:
         reason = ("no owner: pass --task <id> or start a cleo session" if owner is None
                   else store_run(record, transcript, owner, project))
     if reason is not None:
-        result.update({"reason": reason, "runDir": str(run_dir), "verdict": str(run_dir / "verdict.md"),
-                       "storeLater": shlex.join(["python3", str(Path(__file__).resolve()), "finish", str(run_dir)]
-                                                 + (["--task", task] if task else []))})
-        print(f"The verdict is valid but NOT stored in CLEO: {reason}", file=sys.stderr)
+        later = shlex.join(["python3", str(Path(__file__).resolve()), "finish", str(run_dir)]
+                           + (["--task", task] if task else []))
+        warning = (f"THIS RUN IS NOT STORED IN CLEO. Reason: {reason}\n"
+                   f"Its files: {run_dir} (a temporary folder is cleaned up by the system)\n"
+                   f"Store it later with: {later}")
+        # First in the result and on stderr: exit code 0 says only that the verdict is valid.
+        result = {"warning": warning, **result, "reason": reason, "runDir": str(run_dir),
+                  "verdict": str(run_dir / "verdict.md"), "storeLater": later}
+        print(warning, file=sys.stderr)
         _print(result)
         return 0
 

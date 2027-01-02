@@ -16,4 +16,7 @@ summary: a council run is kept in the document store (new kind `council-run`), n
   stores them and leaves the originals.
 - **The convergence check compares now.** It used a word overlap that real texts never
   reach. All ten pairs are answered, and three advisors on one subject reach the Chairman.
+- **New lean agent `council-advisor`** for advisors, reviewers and the Chairman: read,
+  search and write tools, no project instructions. `cleo init` and `cleo upgrade` install
+  it for Claude Code.
 - **Confidence is read correctly.** "medium, rises to high if ..." counted as high.
