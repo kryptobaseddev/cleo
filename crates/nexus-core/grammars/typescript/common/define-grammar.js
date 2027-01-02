@@ -940,7 +940,7 @@ module.exports = function defineGrammar(dialect) {
         'boolean',
         'string',
         'symbol',
-        alias(seq('unique', 'symbol'), 'unique symbol'),
+        alias(token(seq('unique', /\s+/, 'symbol')), 'unique symbol'),
         'void',
         'unknown',
         'string',

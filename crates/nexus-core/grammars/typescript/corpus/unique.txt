@@ -1,0 +1,39 @@
+==================
+variable named unique in a comparison
+==================
+
+for (let i = 0; i < unique.length; i += size) {}
+
+---
+
+(program
+  (for_statement
+    (lexical_declaration
+      (variable_declarator
+        (identifier)
+        (number)))
+    (binary_expression
+      (identifier)
+      (member_expression
+        (identifier)
+        (property_identifier)))
+    (augmented_assignment_expression
+      (identifier)
+      (identifier))
+    (statement_block)))
+
+==================
+unique symbol
+==================
+
+declare const a: unique symbol;
+
+---
+
+(program
+  (ambient_declaration
+    (lexical_declaration
+      (variable_declarator
+        (identifier)
+        (type_annotation
+          (predefined_type))))))
