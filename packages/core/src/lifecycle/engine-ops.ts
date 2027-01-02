@@ -27,6 +27,7 @@ import type {
   Session,
 } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getProjectRoot } from '../paths.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import { getForceBypassPath } from '../tasks/gate-audit.js';
@@ -542,7 +543,7 @@ export async function lifecycleGatePass(
     return engineSuccess({ ...data, status: 'passed' });
   } catch (err) {
     if (err instanceof Error) {
-      return engineError('E_LIFECYCLE_GATE_PASS', err.message);
+      return cleoErrorToEngineResult(err, 'E_LIFECYCLE_GATE_PASS');
     }
     throw err;
   }
@@ -576,7 +577,7 @@ export async function lifecycleGateFail(
     return engineSuccess({ ...data, status: 'failed' });
   } catch (err) {
     if (err instanceof Error) {
-      return engineError('E_LIFECYCLE_GATE_FAIL', err.message);
+      return cleoErrorToEngineResult(err, 'E_LIFECYCLE_GATE_FAIL');
     }
     throw err;
   }
