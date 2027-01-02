@@ -527,13 +527,13 @@ impl GrammarId {
             Self::TypeScript => nexus_grammar_typescript::LANGUAGE_TYPESCRIPT.into(),
             Self::Tsx => nexus_grammar_typescript::LANGUAGE_TSX.into(),
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Python => nexus_grammar_scanners::LANGUAGE_PYTHON.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Java => tree_sitter_java::LANGUAGE.into(),
             Self::C => tree_sitter_c::LANGUAGE.into(),
             Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            Self::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+            Self::Ruby => nexus_grammar_scanners::LANGUAGE_RUBY.into(),
         }
     }
 }

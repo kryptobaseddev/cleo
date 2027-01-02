@@ -534,6 +534,59 @@ fn a_scan_without_git_says_so() {
     );
 }
 
+/// An ignore file that cannot be used must not let files in without a word.
+#[test]
+fn an_ignore_file_that_cannot_be_used_is_reported() {
+    let long = "?".repeat(250_000);
+    let huge = "# a comment\n".repeat(400_000);
+    let folder = project(&[
+        ("a.ts", ""),
+        ("one/.gitignore", &format!("first.ts\n{long}\nsecond.ts\n")),
+        ("one/first.ts", ""),
+        ("one/second.ts", ""),
+        ("one/third.ts", ""),
+        ("two/.gitignore", &huge),
+        ("two/new.ts", ""),
+        ("two/tracked.ts", ""),
+        ("three/.cleoignore", &huge),
+        ("three/tracked.ts", ""),
+    ]);
+    git(folder.path(), &["init", "--quiet"]);
+    git(
+        folder.path(),
+        &["add", "two/tracked.ts", "three/tracked.ts"],
+    );
+    let result = scan_all(folder.path());
+    // The other rules hold. Without rules only what Git tracks is certain.
+    assert_eq!(paths(&result), ["a.ts", "one/third.ts", "two/tracked.ts"]);
+    for (path, part) in [
+        ("one", "1 of its rules cannot be used, the first in line 2"),
+        ("two", "it is larger than"),
+        ("three", "it is larger than"),
+    ] {
+        let told = reason(&result, path);
+        assert!(told.contains(part), "{path}: {told}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_ignore_file_that_cannot_be_read_is_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = project(&[("a.ts", ""), ("in/.gitignore", "b.ts\n"), ("in/b.ts", "")]);
+    let file = folder.path().join("in/.gitignore");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        // The superuser can read everything.
+        return;
+    }
+    git(folder.path(), &["init", "--quiet"]);
+    let result = scan_all(folder.path());
+    assert_eq!(paths(&result), ["a.ts"]);
+    assert!(reason(&result, "in").contains("it cannot be read"));
+}
+
 #[test]
 fn a_broken_repository_is_an_error() {
     let folder = project(&[("a.ts", ""), (".git/HEAD", "nonsense")]);
@@ -641,8 +694,8 @@ fn the_words_of_a_large_file_are_known_without_parsing() {
         assert!(words(path).may_hold(name) && !words(path).may_hold("absent"));
     }
     assert!(words("one-word.js").may_hold(&"y".repeat(1024 * 1024)));
-    assert_eq!(*words("big.json"), Words::Complete);
-    // Nobody knows what the first is, and the words of the second are torn.
+    assert!(!words("big.json").may_hold("first"));
+    // Nobody knows what the first is, and the second is no UTF-8.
     assert_eq!(*words("big.strange"), Words::Unknown);
     assert_eq!(*words("wide.ts"), Words::Unknown);
     // Without time nothing is known.

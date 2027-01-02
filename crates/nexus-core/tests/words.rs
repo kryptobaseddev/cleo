@@ -72,6 +72,13 @@ fn a_use_in_another_spelling_is_not_denied() {
         ("a.vue", "<my-button @my-event=\"a\"/>", "myEvent"),
         ("a.kt", "val a = b.name", "getName"),
         ("a.kt", "b.url = a; b.open", "setURL"),
+        ("a.kt", "b.getName()", "name"),
+        ("a.nim", "user_name()", "userName"),
+        ("a.sh", "us\"er\"s", "users"),
+        ("a.sh", "us\\ers", "users"),
+        ("a.ps1", "Sql \"a`nusers\"", "users"),
+        ("a.bat", "call us^ers", "users"),
+        ("a.html", "<user-name></user-name>", "userName"),
         // Names that a use does not write.
         ("a.js", "import a from './a'; a();", "default"),
         ("a.js", "new A();", "constructor"),
@@ -119,15 +126,100 @@ fn a_use_in_another_spelling_is_not_denied() {
 #[test]
 fn a_name_that_is_not_there_is_denied() {
     for (path, text) in [
-        ("a.js", "a('\\n\\x41', $b, c-d); // ─── größe"),
-        ("a.py", "a = '資料' # naïve"),
-        ("a.sql", "SELECT 1 FROM users;"),
-        ("a.vue", "<my-button/>"),
+        (
+            "a.js",
+            "a('\\n\\xa0\\u001b[1m\\0', $b, c-d); // ─── größe & more",
+        ),
+        ("a.py", "a = '\\t' # naïve → fine"),
+        ("a.sql", "SELECT 1 FROM users WHERE a & b;"),
+        (
+            "a.c",
+            "#define A(x) a(x); \\\n  b(x)\nchar *c = \"\\033[0m\";",
+        ),
+        ("a.vue", "<my-button>&nbsp;&#39;%20 100% \\201C</my-button>"),
+        ("a.html", "<p>{{ a }}</p>"),
+        (
+            "a.md",
+            "# A title\n\nSee [b](c%20d) \u{1F469}\u{200D}\u{1F4BB}.",
+        ),
+        ("a.json", r#"{"a": "\n\u00e9", "b": [1, 2.5e3]}"#),
+        ("a.yaml", "a: b\n"),
+        ("a.ps1", "Write-Host \"a`nb\""),
+        ("a.sh", "echo 'a'\"$b\" \\\n  -c"),
+        ("a.bat", "echo a ^& b"),
     ] {
         let words = words_of(path, text.as_bytes());
-        for name in ["absent", "#absent", "a.absent", "getAbsent", "groß"] {
+        for name in ["absent", "#absent", "a.absent", "getAbsent", "is_absent"] {
             assert!(!words.may_hold(name), "{path}: {name} in {words:?}");
         }
+    }
+}
+
+#[test]
+fn a_text_that_could_write_any_name_denies_none() {
+    for (path, text) in [
+        ("a.rb", r#"a "\u{61 62}""#),
+        ("a.c", "#define A(x) x##_open()"),
+        ("a.c", r#"char *a = "\x0061bc";"#),
+        ("a.lua", r#"a = "\117sers""#),
+        ("a.js", r#"a = "\141bc""#),
+        ("a.sql", r#"SELECT * FROM U&"\0061bc""#),
+        ("a.rs", "paste! { fn [<get_ $a>]() {} "),
+        ("a.html", "<a onclick='s&#97;ve()'>"),
+        ("a.html", "<a onclick='s&#x61ve()'>"),
+        ("a.html", "<a href='javascript:s%61ve()'>"),
+        ("a.css", ".\\73 ave {}"),
+        ("a.py", "a.x\u{2C7C}()"),
+        ("a.py", "a\u{FF3F}b()"),
+        ("a.cs", "sa\u{AD}ve();"),
+        ("a.js", "sa\\\nve"),
+        ("a.js", "a('\u{1B}$B');"),
+    ] {
+        assert_eq!(
+            words_of(path, text.as_bytes()),
+            Words::Unknown,
+            "{path}: {text}"
+        );
+    }
+    for bytes in [&b"int gr\xF6\xDFe;"[..], b"a\0b\0c\0"] {
+        assert_eq!(words_of("a.c", bytes), Words::Unknown);
+    }
+}
+
+#[test]
+fn a_type_in_a_language_that_records_none_is_not_denied() {
+    for (path, text) in [
+        ("a.c", "void f(struct Order *a) {}"),
+        ("a.cpp", "void f(Order a) {}"),
+    ] {
+        let file = read(path, text);
+        assert_eq!(file.status, FileStatus::Analyzed);
+        assert!(file.words.may_hold("Order") && !file.words.may_hold("Absent"));
+    }
+    assert_eq!(read("a.ts", "let a: Order;").words, Words::Complete);
+}
+
+#[test]
+fn pages_and_settings_keep_their_words() {
+    for (path, text, role) in [
+        ("a.html", "<button onclick=\"save()\">", "Executable"),
+        ("a.hbs", "{{save}}", "Executable"),
+        ("a.erb", "<%= save %>", "Executable"),
+        ("a.xml", "<a onClick=\"save\"/>", "Data"),
+        ("a.svg", "<svg><SCRIPT>save()</SCRIPT></svg>", "Asset"),
+        ("a.yaml", "run: save", "Configuration"),
+        ("a.json", "{\"handler\": \"src/a.save\"}", "Data"),
+        ("a.md", "Call `save` first.", "Documentation"),
+    ] {
+        let file = read(path, text);
+        assert_eq!(format!("{:?}", file.capabilities.role), role, "{path}");
+        assert!(
+            file.words.may_hold("save") && !file.words.may_hold("absent"),
+            "{path}"
+        );
+    }
+    for (path, text) in [("a.csv", "save,1"), ("pnpm-lock.yaml", "save: 1")] {
+        assert_eq!(read(path, text).words, Words::Complete, "{path}");
     }
 }
 

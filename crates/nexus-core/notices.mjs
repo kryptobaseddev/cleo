@@ -71,16 +71,21 @@ while (open.length > 0) {
 }
 
 const clean = (text) => text.replaceAll('\r\n', '\n').trimEnd();
-const own = (folder) => ({
-  name: folder === 'typescript' ? 'tree-sitter-typescript (changed copy)' : 'tree-sitter-javascript (grammar source)',
-  version: folder === 'typescript' ? '0.23.2' : '0.23.1',
+const own = (language, version, what, folder = language) => ({
+  name: `tree-sitter-${language} (${what})`,
+  version,
   license: 'MIT',
-  repository: `https://github.com/tree-sitter/tree-sitter-${folder}`,
+  repository: `https://github.com/tree-sitter/tree-sitter-${language}`,
   texts: [clean(readFileSync(join(here, 'grammars', folder, 'LICENSE'), 'utf8'))],
 });
 
 const missing = [];
-const entries = [own('typescript'), own('javascript')];
+const entries = [
+  own('typescript', '0.23.2', 'changed copy'),
+  own('javascript', '0.23.1', 'grammar source'),
+  own('python', '0.25.0', 'changed scanner', 'scanners/python'),
+  own('ruby', '0.23.1', 'changed scanner', 'scanners/ruby'),
+];
 for (const id of reached) {
   const one = packages.get(id);
   // The packages of this repository have no source elsewhere.

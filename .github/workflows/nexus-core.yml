@@ -55,7 +55,7 @@ jobs:
   check:
     name: format, clippy, tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: '4'
       CARGO_TERM_COLOR: never
@@ -79,12 +79,15 @@ jobs:
         with:
           name: notices
           path: crates/nexus-core/THIRD-PARTY-NOTICES.txt
+      - name: Changed scanners come from their packages and patches
+        if: ${{ !cancelled() }}
+        run: node crates/nexus-core/grammars/scanners/check.mjs
       - name: Format
         if: ${{ !cancelled() }}
-        run: cargo fmt -p nexus-core -p nexus-grammar-typescript --check
+        run: cargo fmt -p nexus-core -p nexus-grammar-scanners -p nexus-grammar-typescript --check
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy -p nexus-core -p nexus-grammar-typescript --all-targets --locked -- -D warnings
+        run: cargo clippy -p nexus-core -p nexus-grammar-scanners -p nexus-grammar-typescript --all-targets --locked -- -D warnings
       - name: Tests
         if: ${{ !cancelled() }}
         run: cargo test -p nexus-core --locked --no-fail-fast
@@ -101,6 +104,14 @@ jobs:
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench measured
           ./target/release/examples/bench measured 1
+      # Only an optimized build gets as deep into a file as a real run does.
+      - name: Read hostile files at full speed
+        if: ${{ !cancelled() }}
+        env:
+          FUZZ_FILES: '2000'
+          FUZZ_TIMEOUT_MS: '5000'
+          FUZZ_MEMORY_KB: '8000000'
+        run: cargo test --release -p nexus-core --test fuzz --locked -- --nocapture
       - name: Sizes of the grammars
         if: ${{ !cancelled() }}
         run: |
@@ -112,6 +123,27 @@ jobs:
           strip -o bench-stripped target/release/examples/bench
           stat -c '%n %s' bench-stripped
           gzip -9 -c bench-stripped | wc -c
+
+  # The parsers are C. Every access to memory is checked here, and a crash ends
+  # the job. The target is named so that build scripts are made without this.
+  hostile-files:
+    name: hostile files, with the C sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CC_x86_64_unknown_linux_gnu: clang
+      CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address -fno-omit-frame-pointer
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
+      # The grammars and the kept parsers live as long as the process.
+      ASAN_OPTIONS: detect_leaks=0:hard_rss_limit_mb=12000
+      FUZZ_FILES: '1000'
+      # This build is slow, so each file gets more time to reach its depth.
+      FUZZ_TIMEOUT_MS: '3000'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Read hostile files of every grammar
+        run: cargo test -p nexus-core --test fuzz --test judge --locked --no-fail-fast --target x86_64-unknown-linux-gnu -- --nocapture
 
   # Paths, links, line ends and capital letters differ there.
   other-systems:

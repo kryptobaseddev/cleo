@@ -7,14 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use ignore::Match;
-use ignore::gitignore::Gitignore;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use crate::evidence::FileStatus;
 use crate::git::{self, Tracked};
-use crate::{LeftOut, ScanError, rules};
+use crate::rules::{self, Rules};
+use crate::{LeftOut, ScanError};
 
 /// Folders that hold output or copies of other projects by custom. One that
 /// Git tracks is source all the same.
@@ -59,7 +58,7 @@ pub(crate) struct WalkOptions<'a> {
 /// Ignore files from the top down to a folder.
 struct Layer {
     above: Option<Arc<Layer>>,
-    rules: Gitignore,
+    rules: Rules,
 }
 
 /// A repository, or a folder without one.
@@ -70,9 +69,11 @@ struct Repository {
     /// Git is not installed, so nothing is known to be tracked.
     without_git: bool,
     /// `.git/info/exclude`, then the global file.
-    general: Vec<Gitignore>,
+    general: Vec<Rules>,
     /// Rules do not tell capital and small letters apart.
     ignore_case: bool,
+    /// What is wrong with the ignore files above and outside of it.
+    problems: Vec<String>,
 }
 
 struct Folder {
@@ -216,7 +217,7 @@ fn follow(
 /// The root with the rules of the repository around it.
 fn top_folder(root: &Path, options: &WalkOptions<'_>) -> Result<Folder, ScanError> {
     let top = root.ancestors().find(|folder| git::is_repository(folder));
-    let repository = open_repository(root, top, String::new(), options)?;
+    let mut repository = open_repository(root, top, String::new(), options)?;
     let mut rules = None;
     if let Some(top) = top {
         let mut between: Vec<&Path> = root
@@ -226,7 +227,15 @@ fn top_folder(root: &Path, options: &WalkOptions<'_>) -> Result<Folder, ScanErro
             .collect();
         between.reverse();
         for folder in between {
-            rules = with_rules(rules, folder, ".gitignore", repository.ignore_case);
+            let (layer, problem) = with_rules(
+                rules,
+                folder,
+                ".gitignore",
+                repository.ignore_case,
+                options.is_over,
+            );
+            rules = layer;
+            repository.problems.extend(problem);
         }
     }
     Ok(Folder {
@@ -253,6 +262,7 @@ fn open_repository(
             without_git: false,
             general: Vec::new(),
             ignore_case: false,
+            problems: Vec::new(),
         });
     };
     let call = |paths| git::Call {
@@ -265,18 +275,24 @@ fn open_repository(
     let settings = git::settings(call(Some(0)))?;
     let ignore_case = settings.ignore_case;
     let own = common_folder(top).join("info").join("exclude");
-    let general = [Some(own), settings.excludes]
-        .into_iter()
-        .flatten()
-        .filter(|file| file.is_file())
-        .map(|file| rules::read(top, &file, ignore_case))
-        .collect();
+    let (mut general, mut problems) = (Vec::new(), Vec::new());
+    let files = [Some(own), settings.excludes];
+    for file in files.into_iter().flatten().filter(|file| file.is_file()) {
+        let (rules, problem) = rules::read(top, &file, ignore_case, options.is_over);
+        let name = file.display();
+        // Git goes on without such a file, which is no part of the project.
+        let is_known = matches!(rules, Rules::Known(_));
+        let end = if is_known { "" } else { "; it is not used" };
+        problems.extend(problem.map(|problem| format!("Ignore file {name}: {problem}{end}")));
+        general.extend(is_known.then_some(rules));
+    }
     Ok(Repository {
         prefix,
         tracked: tracked.unwrap_or_default(),
         without_git,
         general,
         ignore_case,
+        problems,
     })
 }
 
@@ -293,39 +309,41 @@ fn common_folder(top: &Path) -> PathBuf {
     fs::read_to_string(own.join("commondir")).map_or(own.clone(), |path| own.join(path.trim()))
 }
 
+/// Adds the ignore file of a folder, and says what is wrong with it.
 fn with_rules(
     above: Option<Arc<Layer>>,
     folder: &Path,
     name: &str,
     ignore_case: bool,
-) -> Option<Arc<Layer>> {
+    is_over: &(dyn Fn() -> bool + Sync),
+) -> (Option<Arc<Layer>>, Option<String>) {
     let file = folder.join(name);
     // Git does not read an ignore file through a link.
     if !fs::symlink_metadata(&file).is_ok_and(|data| data.is_file()) {
-        return above;
+        return (above, None);
     }
-    let rules = rules::read(folder, &file, ignore_case);
-    Some(Arc::new(Layer { above, rules }))
+    let (rules, problem) = rules::read(folder, &file, ignore_case, is_over);
+    let end = match rules {
+        Rules::Known(_) => "",
+        Rules::Unknown if name == ".gitignore" => {
+            "; of this folder only what Git tracks or a nearer rule keeps is taken"
+        }
+        Rules::Unknown => "; of this folder only what a nearer rule keeps is taken",
+    };
+    let problem = problem.map(|problem| format!("Ignore file {name}: {problem}{end}"));
+    (Some(Arc::new(Layer { above, rules })), problem)
 }
 
 /// Asks the ignore files from the nearest to the farthest. The first that
 /// knows the path decides: `Some(true)` ignores it, `Some(false)` keeps it.
 fn decide(mut layer: Option<&Arc<Layer>>, path: &Path, is_folder: bool) -> Option<bool> {
     while let Some(one) = layer {
-        if let Some(decision) = decision(&one.rules, path, is_folder) {
+        if let Some(decision) = one.rules.ignores(path, is_folder) {
             return Some(decision);
         }
         layer = one.above.as_ref();
     }
     None
-}
-
-fn decision(rules: &Gitignore, path: &Path, is_folder: bool) -> Option<bool> {
-    match rules.matched(path, is_folder) {
-        Match::None => None,
-        Match::Ignore(_) => Some(true),
-        Match::Whitelist(_) => Some(false),
-    }
 }
 
 struct Verdict {
@@ -342,7 +360,7 @@ impl Folder {
                     self.repository
                         .general
                         .iter()
-                        .find_map(|one| decision(one, path, is_folder))
+                        .find_map(|one| one.ignores(path, is_folder))
                 })
                 .unwrap_or(false)
         };
@@ -369,10 +387,19 @@ impl Folder {
 fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError> {
     let mut listing = Listing::default();
     let prefix = folder.repository.prefix.trim_end_matches('/');
+    let shown = if folder.path.is_empty() {
+        "."
+    } else {
+        folder.path.as_str()
+    };
+    if folder.path == prefix {
+        for problem in &folder.repository.problems {
+            listing.leave_out(shown.to_owned(), FileStatus::Failed, problem);
+        }
+    }
     if folder.repository.without_git && folder.path == prefix {
         // Files are only left out by this, never taken in by mistake.
-        let path = if prefix.is_empty() { "." } else { prefix };
-        listing.leave_out(path.to_owned(), FileStatus::Failed, NO_GIT);
+        listing.leave_out(shown.to_owned(), FileStatus::Failed, NO_GIT);
     }
     let entries = match fs::read_dir(&folder.absolute) {
         Ok(entries) => entries,
@@ -383,22 +410,29 @@ fn list(folder: &Folder, options: &WalkOptions<'_>) -> Result<Listing, ScanError
         }
     };
     let ignore_case = folder.repository.ignore_case;
+    let (git, git_problem) = with_rules(
+        folder.git.clone(),
+        &folder.absolute,
+        ".gitignore",
+        ignore_case,
+        options.is_over,
+    );
+    let (cleo, cleo_problem) = with_rules(
+        folder.cleo.clone(),
+        &folder.absolute,
+        ".cleoignore",
+        ignore_case,
+        options.is_over,
+    );
+    for problem in git_problem.into_iter().chain(cleo_problem) {
+        listing.leave_out(shown.to_owned(), FileStatus::Failed, problem);
+    }
     let here = Folder {
         path: folder.path.clone(),
         absolute: folder.absolute.clone(),
         repository: Arc::clone(&folder.repository),
-        git: with_rules(
-            folder.git.clone(),
-            &folder.absolute,
-            ".gitignore",
-            ignore_case,
-        ),
-        cleo: with_rules(
-            folder.cleo.clone(),
-            &folder.absolute,
-            ".cleoignore",
-            ignore_case,
-        ),
+        git,
+        cleo,
         ..*folder
     };
     for entry in entries {

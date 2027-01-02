@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use nexus_core::{
-    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, SymbolKind,
+    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, SymbolKind, Words,
     resolve, scan,
 };
 
@@ -71,6 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     let cores = std::thread::available_parallelism()?.get();
     let (references, symbols) = by_kind(&first)?;
+    let answers = answers(&first);
     let report = serde_json::json!({
         "files": first.summary.files,
         "bytes": first.summary.bytes,
@@ -78,6 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "references": first.summary.references,
                 "referencesByKind": references,
         "symbolsByKind": symbols,
+        "answersByRole": answers,
         "leftOut": first.left_out.len(),
         "analyzed": count(FileStatus::Analyzed),
         "unsupported": count(FileStatus::Unsupported),
@@ -219,6 +221,51 @@ fn by_kind(result: &ScanResult) -> Result<(Counts, Counts), Box<dyn Error>> {
         }
     }
     Ok((references, symbols))
+}
+
+/// Counts by role how many files can still say that a name is not in them, and
+/// how many of 2,000 names of this project any of the others may hold.
+fn answers(result: &ScanResult) -> serde_json::Value {
+    let names: BTreeSet<&str> = result
+        .files
+        .iter()
+        .filter_map(|file| file.facts.as_ref())
+        .flat_map(|facts| facts.symbols.iter().map(|one| facts.name(one.name)))
+        .filter(|name| !name.starts_with('<'))
+        .collect();
+    let step = (names.len() / 2_000).max(1);
+    let names: Vec<&str> = names.into_iter().step_by(step).collect();
+    let mut roles: BTreeMap<String, Vec<&Words>> = BTreeMap::new();
+    for file in &result.files {
+        let role = format!("{:?}", file.capabilities.role);
+        roles.entry(role).or_default().push(&file.words);
+    }
+    let of_role = |words: Vec<&Words>| {
+        let complete = words.iter().filter(|one| ***one == Words::Complete).count();
+        let unknown = words.iter().filter(|one| ***one == Words::Unknown).count();
+        let listed: Vec<&Words> = words
+            .iter()
+            .copied()
+            .filter(|one| matches!(one, Words::Listed(_)))
+            .collect();
+        let held = names
+            .iter()
+            .filter(|name| listed.iter().any(|one| one.may_hold(name)))
+            .count();
+        serde_json::json!({
+            "files": words.len(),
+            "readWhole": complete,
+            "wordsKnown": listed.len(),
+            "unknown": unknown,
+            "namesAsked": names.len(),
+            "namesThatMayBeHeld": held,
+        })
+    };
+    roles
+        .into_iter()
+        .map(|(role, words)| (role, of_role(words)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
 }
 
 /// Highest memory of this process so far. Only Linux says it without a library.

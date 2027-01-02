@@ -3,20 +3,19 @@
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Read};
-use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use nexus_grammar_scanners::{BoundedParser, Unfinished, take_refusal};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tree_sitter::{ParseOptions, ParseState, Parser, Point, Tree};
 
 use crate::cache::{self, Cache, CacheEntry, Reading};
-use crate::context::{Context, Extract, first_error, walk as walk_tree};
+use crate::context::{Context, Extract, Stopped, first_error, walk as walk_tree};
 use crate::evidence::{self, Assessment, Capabilities, FileStatus, Role};
 use crate::facts::FileFacts;
 use crate::grammar::Grammar;
@@ -29,6 +28,16 @@ use crate::{LeftOut, ScanError, languages, sql};
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 512 * 1024;
 /// Time for one file. A normal one takes a few milliseconds.
 pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 1_000;
+/// The parser calls itself once for each level of code that it can read in two
+/// ways, such as `<a>(<a>(`, and a full stack ends the process. No file has more
+/// levels than bytes, so each thread gets this much for each byte of the largest
+/// file. A system only uses memory for the part that was reached.
+const STACK_PER_BYTE: usize = 512;
+/// Stack for everything else.
+const LEAST_STACK: usize = 16 * 1024 * 1024;
+/// Memory for the parser while it reads one file. Code of people takes a tenth of
+/// it, but the ways to read some texts grow faster than the texts.
+const MAX_PARSE_BYTES: usize = 512 * 1024 * 1024;
 /// A run that is killed loses at most the work of this time.
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -178,8 +187,10 @@ pub struct ScanResult {
 /// when Git does not say what it tracks, [`ScanError::Cancelled`] and
 /// [`ScanError::Deadline`] when the host ends the run.
 pub fn scan(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, ScanError> {
+    let largest = usize::try_from(options.max_source_bytes).unwrap_or(usize::MAX);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads)
+        .stack_size(largest.saturating_mul(STACK_PER_BYTE).max(LEAST_STACK))
         .build()
         .map_err(|error| ScanError::Threads {
             message: error.to_string(),
@@ -374,8 +385,8 @@ impl Run<'_> {
             let reason = format!("Larger than the limit of {limit} bytes");
             let mut result = unread(FileStatus::Oversized, reason);
             let reading = &mut result.1;
-            let is_code = matches!(reading.capabilities.role, Role::Executable | Role::Sql);
-            if is_code {
+            // Nobody knows what a file of an unknown role is.
+            if reading.words == Words::Unknown && reading.capabilities.role != Role::Unknown {
                 reading.words =
                     self.within_time(|is_over| Words::of_large(path, &found.absolute, is_over));
             }
@@ -483,21 +494,39 @@ impl Run<'_> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.within_time(|is_over| match reader {
                 Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, is_over),
-                None => sql::read(text, is_over).ok().map(|found| FileFacts {
-                    sql: Some(found),
-                    ..FileFacts::default()
-                }),
+                None => sql::read(text, is_over)
+                    .map(|found| {
+                        let facts = FileFacts {
+                            sql: Some(found),
+                            ..FileFacts::default()
+                        };
+                        (facts, false)
+                    })
+                    .map_err(|Stopped| Unfinished::Stopped),
             })
         }));
         let reason = match result {
-            Ok(Some(facts)) => {
-                let assessment = assess(language, &facts);
+            Ok(Ok((facts, was_refused))) => {
+                let assessment = if was_refused {
+                    let reason = "E_PARSE_STATE: blocks, texts or a word in this file are deeper \
+                                  or longer than the parser can keep; it was not read whole";
+                    evidence::failed(language, reason.to_owned())
+                } else {
+                    assess(language, &facts)
+                };
                 return (
                     reading(path, name, assessment, Some(facts), Some(text)),
                     true,
                 );
             }
-            Ok(None) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
+            Ok(Err(Unfinished::Stopped)) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
+            Ok(Err(Unfinished::Language)) => {
+                "E_EXTRACT: the grammar was made for another parser".to_owned()
+            }
+            Ok(Err(Unfinished::Memory)) => {
+                let most = MAX_PARSE_BYTES / 1024 / 1024;
+                format!("E_PARSE_MEMORY: the parser needs more than {most} MB for this file")
+            }
             Err(_) => "E_EXTRACT: a fault in the reader of this language".to_owned(),
         };
         let assessment = evidence::failed(language, reason);
@@ -535,13 +564,18 @@ fn assess(language: &str, facts: &FileFacts) -> Assessment {
     }
 }
 
-/// Words of a file with this result, from its text if there is one.
+/// Words of a file with this result, from its text if there is one. Without them
+/// a file says "no" only when its facts cover all that a reader looks for, or
+/// when it is a picture, a table of values or made by a program.
 fn words_of_gap(path: &str, assessment: &Assessment, text: Option<&str>) -> Words {
-    match assessment.capabilities.role {
-        _ if assessment.status == FileStatus::Analyzed => Words::Complete,
-        Role::Executable | Role::Sql => text.map_or(Words::Unknown, |text| Words::of(path, text)),
+    let capabilities = &assessment.capabilities;
+    let is_whole = assessment.status == FileStatus::Analyzed
+        && capabilities.completed.len() == capabilities.requested.len();
+    match capabilities.role {
+        Role::Executable | Role::Sql if is_whole => Words::Complete,
         Role::Unknown => Words::Unknown,
-        _ => Words::Complete,
+        role if evidence::holds_no_names(path, role) => Words::Complete,
+        _ => text.map_or(Words::Unknown, |text| Words::of(path, text)),
     }
 }
 
@@ -585,44 +619,30 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 thread_local! {
-    static PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+    static PARSER: RefCell<BoundedParser> = RefCell::default();
 }
 
-/// Parses a text and reads the tree. `None` when the time is over.
+/// Parses a text and reads the tree. The second value is true when a scanner met
+/// a state that it cannot keep: then the tree may look whole and is not.
 fn extract(
     text: &str,
     grammar: &'static Grammar,
     language: &dyn Extract,
     is_over: &dyn Fn() -> bool,
-) -> Option<FileFacts> {
-    let tree = parse(text, grammar, is_over)?;
-    let root = tree.root_node();
-    let mut context = Context::new(text, grammar);
-    context.facts.syntax_error = first_error(root).map(|line| line as u32);
-    walk_tree(language, &mut context, root, is_over).ok()?;
-    context.finish(language, is_over).ok()
-}
-
-fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<Tree> {
-    let mut parser = PARSER.take().unwrap_or_default();
-    parser.set_language(grammar.language()).ok()?;
-    let bytes = text.as_bytes();
-    let mut progress = |_: &ParseState| {
-        if is_over() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    };
-    let options = ParseOptions::new().progress_callback(&mut progress);
-    let mut read = |at: usize, _: Point| bytes.get(at..).unwrap_or_default();
-    let tree = parser.parse_with_options(&mut read, None, Some(options));
-    if tree.is_none() {
-        // Without this the next file would go on where this one stopped.
-        parser.reset();
-    }
-    PARSER.set(Some(parser));
-    tree
+) -> Result<(FileFacts, bool), Unfinished> {
+    PARSER.with_borrow_mut(|parser| {
+        // What a stopped run left behind says nothing about this text.
+        let _ = take_refusal();
+        let tree = parser.parse(grammar.language(), text, MAX_PARSE_BYTES, is_over)?;
+        let was_refused = take_refusal();
+        let root = tree.root_node();
+        let mut context = Context::new(text, grammar);
+        context.facts.syntax_error = first_error(root).map(|line| line as u32);
+        let facts = walk_tree(language, &mut context, root, is_over)
+            .and_then(|()| context.finish(language, is_over))
+            .map_err(|Stopped| Unfinished::Stopped)?;
+        Ok((facts, was_refused))
+    })
 }
 
 #[cfg(test)]
@@ -632,9 +652,29 @@ mod tests {
 
     #[test]
     fn every_grammar_loads() {
+        let mut parser = BoundedParser::default();
         for id in GrammarId::ALL {
-            let tree = parse("", Grammar::get(*id), &|| false);
-            assert!(tree.is_some(), "{id:?}");
+            let language = Grammar::get(*id).language();
+            let tree = parser.parse(language, "", MAX_PARSE_BYTES, &|| false);
+            assert!(tree.is_ok(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn a_parser_that_was_left_reads_the_next_text() {
+        let mut parser = BoundedParser::default();
+        let language = Grammar::get(GrammarId::Java).language();
+        let text = "class A { int a = b(c); }\n".repeat(200);
+        for _ in 0..3 {
+            let full = parser.parse(language, &text, 50_000, &|| false).err();
+            assert_eq!(full, Some(Unfinished::Memory));
+            let stopped = parser.parse(language, &text, MAX_PARSE_BYTES, &|| true);
+            assert_eq!(stopped.err(), Some(Unfinished::Stopped));
+            let tree = parser.parse(language, &text, MAX_PARSE_BYTES, &|| false);
+            let whole = tree.is_ok_and(|tree| {
+                tree.root_node().named_child_count() == 200 && !tree.root_node().has_error()
+            });
+            assert!(whole);
         }
     }
 }
