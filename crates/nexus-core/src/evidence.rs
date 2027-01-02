@@ -159,6 +159,62 @@ const OTHER_CODE: &[&str] = &[
     "hs", "clj", "zig", "nim", "m", "mm", "hxx", "groovy", "gradle", "ml", "jl",
 ];
 
+/// Endings of pages and templates. All of them can hold code, and there are more
+/// ways to do so than a search for `<script` finds.
+const PAGES: &[&str] = &[
+    "html",
+    "htm",
+    "xhtml",
+    "hbs",
+    "handlebars",
+    "mustache",
+    "ejs",
+    "erb",
+    "haml",
+    "pug",
+    "jade",
+    "slim",
+    "jinja",
+    "jinja2",
+    "j2",
+    "njk",
+    "liquid",
+    "twig",
+    "tmpl",
+    "gotmpl",
+    "gohtml",
+    "tpl",
+    "templ",
+    "jsp",
+    "jspx",
+    "cshtml",
+    "razor",
+    "phtml",
+    "ftl",
+    "vm",
+    "marko",
+    "eex",
+    "heex",
+    "leex",
+];
+
+/// Says whether an ending is one of a page or template.
+pub(crate) fn is_page(ending: &str) -> bool {
+    PAGES.contains(&ending)
+}
+
+/// Says whether a file is no place for names of code: pictures, tables of
+/// values, and what programs write for themselves. Prose, settings and markup can
+/// name code, so their words are kept, and `role` says what a word in them means.
+pub(crate) fn holds_no_names(path: &str, role: Role) -> bool {
+    match role {
+        Role::GeneratedData => true,
+        Role::Asset => !matches!(ending(path).as_str(), "svg" | "css"),
+        Role::Data => matches!(ending(path).as_str(), "csv" | "tsv" | "jsonl"),
+        _ => false,
+    }
+}
+
 /// Lock files whose format is not checked here.
 const LOCK_FILES: &[&str] = &[
     "pnpm-lock.yaml",
@@ -342,7 +398,7 @@ fn role_of_path(path: &str) -> Role {
         "json" | "jsonc" | "jsonl" | "csv" | "tsv" | "xml" => Role::Data,
         "proto" | "graphql" | "gql" | "xsd" => Role::Schema,
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "svg" | "css" => Role::Asset,
-        other if OTHER_CODE.contains(&other) => Role::Executable,
+        other if OTHER_CODE.contains(&other) || PAGES.contains(&other) => Role::Executable,
         _ if crate::languages::language_of_path(path)
             .is_some_and(|language| crate::languages::reader(language, path).is_some()) =>
         {
@@ -368,6 +424,14 @@ pub(crate) fn other(path: &str, bytes: &[u8]) -> Assessment {
             "No extractor for this language",
         );
     }
+    if PAGES.contains(&end.as_str()) {
+        return no_reader(
+            Role::Executable,
+            Basis::Path,
+            "Pages and templates can hold code",
+            "No extractor for pages and templates",
+        );
+    }
     if matches!(
         end.as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico"
@@ -390,22 +454,9 @@ pub(crate) fn other(path: &str, bytes: &[u8]) -> Assessment {
     match end.as_str() {
         "json" | "jsonc" => json(path, text),
         "snap" => snapshot(text),
-        "html" | "htm" if text.contains("<script") => no_reader(
-            Role::Executable,
-            Basis::PathAndContent,
-            "The page holds scripts",
-            "No extractor for scripts in pages",
-        ),
-        "html" | "htm" => checked(
-            Role::Documentation,
-            Basis::PathAndContent,
-            "A page without scripts",
-        ),
-        "svg" if text.contains("<svg") && !text.contains("<script") => checked(
-            Role::Asset,
-            Basis::PathAndContent,
-            "A drawing without scripts",
-        ),
+        "svg" if text.contains("<svg") => {
+            checked(Role::Asset, Basis::PathAndContent, "A drawing in text form")
+        }
         "svg" => unclassified(),
         _ if role == Role::Unknown => unclassified(),
         _ => checked(role, Basis::Path, "The name says what the file is"),
@@ -895,6 +946,9 @@ mod tests {
                 Role::Executable,
                 Unsupported,
             ),
+            ("a.html", "<p>text</p>", Role::Executable, Unsupported),
+            ("a.erb", "<%= a %>", Role::Executable, Unsupported),
+            ("a.svg", "<svg/>", Role::Asset, Analyzed),
             ("entry", "#!/bin/sh\necho", Role::Executable, Unsupported),
             ("icon.ico", "#!/bin/sh\nrun", Role::Executable, Unsupported),
             ("image.png", "not a picture", Role::Unknown, Unsupported),
