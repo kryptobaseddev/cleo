@@ -283,6 +283,32 @@ const sealedFileSchema = z.looseObject({
   devices: z.record(z.string(), z.record(z.string(), sealedEntrySchema)),
 });
 
+// Held stores intentionally use a newer format so older device-store readers
+// fail closed instead of ignoring a loose-schema flag. Version 1 remains the
+// ordinary writable format; version 2 is quarantine-only in this release.
+const copiedDeviceHoldSchema = z.strictObject({
+  origin: z.string().min(1),
+  userId: z.string().min(1),
+  deviceId: uuid,
+  credentialId: uuid,
+});
+const heldFileSchema = sealedFileSchema.extend({
+  version: z.literal(2),
+  copiedDeviceRecoveryHold: copiedDeviceHoldSchema,
+});
+type CopiedDeviceHold = z.infer<typeof copiedDeviceHoldSchema>;
+
+function hasPendingDeviceOperation(entry: NexusDeviceEntry): boolean {
+  return (
+    entry.pending !== null ||
+    entry.pendingSignOut !== null ||
+    entry.pendingRevoke !== null ||
+    (entry.retired ?? []).length > 0 ||
+    entry.raceCandidate != null ||
+    entry.enrolIntent != null
+  );
+}
+
 /** One (origin, user) entry of the device file, secrets in plaintext (in memory only). */
 export type NexusDeviceEntry = z.infer<typeof entrySchema>;
 /** The device's two key pairs (contract §2.4). */
@@ -318,6 +344,7 @@ export type NexusDeviceStoreErrorCode =
   | 'E_NEXUS_DEVICE_DIR_UNSAFE'
   | 'E_NEXUS_DEVICE_FILE_NEWER'
   | 'E_NEXUS_DEVICE_FILE_INVALID'
+  | 'E_NEXUS_DEVICE_RECOVERY_HELD'
   | 'E_NEXUS_DEVICE_UNSEAL_FAILED'
   | 'E_NEXUS_DEVICE_MACHINE_KEY'
   | 'E_NEXUS_DEVICE_IO'
@@ -1377,7 +1404,7 @@ export class NexusDeviceStore {
     hasStoredCredential: boolean;
     hasPendingOperation: boolean;
   }> {
-    const devices = this.readSealed().file.devices;
+    const devices = this.readSealed(true).file.devices;
     return Object.keys(devices)
       .sort()
       .flatMap((origin) =>
@@ -1388,15 +1415,79 @@ export class NexusDeviceStore {
             userId,
             deviceId: entry.deviceId,
             hasStoredCredential: entry.current !== null,
-            hasPendingOperation:
-              entry.pending !== null ||
-              entry.pendingSignOut !== null ||
-              entry.pendingRevoke !== null ||
-              (entry.retired ?? []).length > 0 ||
-              entry.raceCandidate != null ||
-              entry.enrolIntent != null,
+            hasPendingOperation: hasPendingDeviceOperation(entry),
           })),
       );
+  }
+
+  /** Fail closed before any operation that can authenticate or mutate a held home. */
+  assertNoRecoveryHold(): void {
+    this.readSealed();
+  }
+
+  /**
+   * Internal foundation for a future owner-authorized recovery operation.
+   * The caller must first verify the old credential's typed reenrolled
+   * refusal and the account owner; no command currently exposes this method.
+   * The lock and exact old identity CAS prevent a concurrent local change
+   * from being silently quarantined. No secrets are unsealed or retired.
+   *
+   * There is deliberately no release method yet. Ordinary auth, reads and
+   * writes refuse held stores; public metadata remains available.
+   */
+  async holdForCopiedDeviceRecovery(expected: CopiedDeviceHold): Promise<void> {
+    const parsed = copiedDeviceHoldSchema.parse(expected);
+    const directoryIdentity = this.assertRecoveryDirectory();
+    // Refuse an absent home before the generic lock path can seed a file.
+    if (this.readSealed(true).fingerprint === 'absent') {
+      throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
+    }
+    await this.withLock(async (signal) => {
+      this.assertRecoveryDirectory(directoryIdentity);
+      const snap = this.readSealed(true);
+      const entries = Object.entries(snap.file.devices).flatMap(([origin, users]) =>
+        Object.entries(users).map(([userId, entry]) => ({ origin, userId, entry })),
+      );
+      const match = entries[0];
+      if (
+        entries.length !== 1 ||
+        match === undefined ||
+        match.origin !== parsed.origin ||
+        match.userId !== parsed.userId ||
+        match.entry.deviceId !== parsed.deviceId ||
+        match.entry.current?.credentialId !== parsed.credentialId ||
+        hasPendingDeviceOperation(match.entry)
+      ) {
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_BUSY',
+          'copied-device recovery needs exactly one unchanged device and no pending operations',
+        );
+      }
+      if (snap.hold !== null) {
+        if (
+          snap.hold.origin === parsed.origin &&
+          snap.hold.userId === parsed.userId &&
+          snap.hold.deviceId === parsed.deviceId &&
+          snap.hold.credentialId === parsed.credentialId
+        ) {
+          this.confirmRecoveryDirectorySync(() => this.assertRecoveryDirectory(directoryIdentity));
+          return;
+        }
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_RECOVERY_HELD',
+          'another copied-device recovery hold already exists',
+        );
+      }
+      if (signal.aborted) throw signal.reason;
+      // Keep the original sealed entries verbatim. No generic retirement,
+      // sign-out or unseal is involved. The existing atomic writer fences
+      // the fingerprint, fsyncs the file and directory and never follows links.
+      this.writeAtomic(
+        { ...snap.file, version: 2, copiedDeviceRecoveryHold: parsed },
+        snap.fingerprint,
+        () => this.assertRecoveryDirectory(directoryIdentity),
+      );
+    }, directoryIdentity);
   }
 
   /**
@@ -1466,6 +1557,14 @@ export class NexusDeviceStore {
    * @throws {NexusDeviceStoreError} As above, or on an unsafe, newer, malformed or foreign-sealed file.
    */
   async update<R>(fn: (tx: NexusDeviceTransaction) => R | Promise<R>): Promise<R> {
+    this.assertNoRecoveryHold();
+    return this.withLock((signal, warnings) => this.transact(fn, signal, warnings));
+  }
+
+  private async withLock<R>(
+    fn: (signal: AbortSignal, warnings: string[]) => Promise<R>,
+    recoveryDirectoryIdentity?: readonly string[],
+  ): Promise<R> {
     const held = heldLocks.getStore();
     if (held?.has(this.location)) {
       throw new NexusDeviceStoreError(
@@ -1474,13 +1573,24 @@ export class NexusDeviceStore {
       );
     }
     const warnings: string[] = [];
-    const tightened = this.prepareDirectory();
-    if (tightened !== null) warnings.push(tightened);
-    this.seed();
+    if (recoveryDirectoryIdentity === undefined) {
+      const tightened = this.prepareDirectory();
+      if (tightened !== null) warnings.push(tightened);
+      this.seed();
+    } else {
+      // A recovery hold must not seed or chmod a missing/replaced home.
+      this.assertRecoveryDirectory(recoveryDirectoryIdentity);
+      if (this.readPrivate() === null) {
+        throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
+      }
+    }
 
     const controller = new AbortController();
     let release: () => Promise<void>;
     try {
+      if (recoveryDirectoryIdentity !== undefined) {
+        this.assertRecoveryDirectory(recoveryDirectoryIdentity);
+      }
       release = await lockfile.lock(this.location, {
         stale: this.#lockStaleMs,
         retries: {
@@ -1510,7 +1620,7 @@ export class NexusDeviceStore {
 
     try {
       return await heldLocks.run(new Set([...(held ?? []), this.location]), () =>
-        this.transact(fn, controller.signal, warnings),
+        fn(controller.signal, warnings),
       );
     } finally {
       try {
@@ -1753,17 +1863,18 @@ export class NexusDeviceStore {
    * as a known version is refused, never read as empty, so it is never
    * overwritten.
    */
-  private readSealed(): {
+  private readSealed(allowHeld = false): {
     readonly file: SealedFile;
     readonly raw: unknown;
     readonly fingerprint: string;
+    readonly hold: CopiedDeviceHold | null;
   } {
     this.assertSafeDirectory();
     const read = this.readPrivate();
     const fingerprint = read?.fingerprint ?? 'absent';
     const raw = read?.text ?? null;
     if (raw === null || !raw.trim()) {
-      return { file: emptyFile(), raw: emptyFile(), fingerprint };
+      return { file: emptyFile(), raw: emptyFile(), fingerprint, hold: null };
     }
     let json: unknown;
     try {
@@ -1776,6 +1887,32 @@ export class NexusDeviceStore {
     }
     const version =
       typeof json === 'object' && json !== null && 'version' in json ? json.version : undefined;
+    if (
+      version === 2 &&
+      typeof json === 'object' &&
+      json !== null &&
+      'copiedDeviceRecoveryHold' in json
+    ) {
+      const held = heldFileSchema.safeParse(json);
+      if (!held.success) {
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_FILE_INVALID',
+          'invalid copied-device recovery hold; device store left untouched',
+        );
+      }
+      if (!allowHeld) {
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_RECOVERY_HELD',
+          'copied-device recovery is held; normal Nexus credentials and sync are unavailable',
+        );
+      }
+      return {
+        file: { ...held.data, version: NEXUS_DEVICE_FILE_VERSION },
+        raw: json,
+        fingerprint,
+        hold: held.data.copiedDeviceRecoveryHold,
+      };
+    }
     if (typeof version === 'number' && version > NEXUS_DEVICE_FILE_VERSION) {
       throw new NexusDeviceStoreError(
         'E_NEXUS_DEVICE_FILE_NEWER',
@@ -1789,7 +1926,7 @@ export class NexusDeviceStore {
         `the Nexus device file does not match format version ${NEXUS_DEVICE_FILE_VERSION} and was left untouched: ${this.location} (${issuesText(parsed.error)})`,
       );
     }
-    return { file: parsed.data, raw: json, fingerprint };
+    return { file: parsed.data, raw: json, fingerprint, hold: null };
   }
 
   /**
@@ -1929,6 +2066,59 @@ export class NexusDeviceStore {
   }
 
   /**
+   * Stricter hold-only path check. Unlike the ordinary v1 writer it never
+   * follows links, tightens permissions, or accepts a writable ancestor.
+   * Walk root to leaf so a rejected component is never traversed by lstat.
+   * Compare directory identities after locking and before the final rename.
+   * Windows reparse/ACL validation is not established: fail closed there.
+   */
+  private assertRecoveryDirectory(expected?: readonly string[]): string[] {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    if (process.platform === 'win32' || uid === null) {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_DIR_UNSAFE',
+        'copied-device recovery hold requires a verified non-reparse, owner-only path',
+      );
+    }
+    const chain: string[] = [];
+    for (let dir = dirname(this.location); ; dir = dirname(dir)) {
+      chain.unshift(dir);
+      if (dirname(dir) === dir) break;
+    }
+    const identities = chain.map((dir, index) => {
+      let st: Stats;
+      try {
+        st = lstatSync(dir);
+      } catch {
+        throw new NexusDeviceStoreError('E_NEXUS_DEVICE_BUSY', 'no device exists to hold');
+      }
+      const isHome = index === chain.length - 1;
+      if (
+        st.isSymbolicLink() ||
+        !st.isDirectory() ||
+        (st.mode & 0o022) !== 0 ||
+        (isHome ? st.uid !== uid : st.uid !== uid && st.uid !== 0)
+      ) {
+        throw new NexusDeviceStoreError(
+          'E_NEXUS_DEVICE_DIR_UNSAFE',
+          'copied-device recovery requires owned, non-symlinked, non-writable path components',
+        );
+      }
+      return `${st.dev}:${st.ino}`;
+    });
+    if (
+      expected !== undefined &&
+      (expected.length !== identities.length || expected.some((id, i) => id !== identities[i]))
+    ) {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_LOCK_COMPROMISED',
+        'the recovery directory identity changed; the hold was not written',
+      );
+    }
+    return identities;
+  }
+
+  /**
    * Before a write: create the CLEO home 0700 if it is missing, check it,
    * and tighten a home the caller owns that is group- or world-writable with
    * `chmod go-w` (the CLEO home is CLEO's own directory). A home reached
@@ -1957,7 +2147,12 @@ export class NexusDeviceStore {
    * fsync the directory so the rename survives a crash. No backup copy is
    * made. On Windows a rename blocked by a scanner (EPERM, EBUSY) is retried.
    */
-  private writeAtomic(state: Record<string, unknown>, expected: string): string {
+  private writeAtomic(
+    state: Record<string, unknown>,
+    expected: string,
+    guard?: () => void,
+  ): string {
+    guard?.();
     const dir = dirname(this.location);
     const tmp = join(dir, `.${basename(this.location)}.${randomBytes(6).toString('hex')}.tmp`);
     try {
@@ -1980,6 +2175,7 @@ export class NexusDeviceStore {
           `${this.location} was changed by another writer while this process held the lock; nothing was written. Retry the command`,
         );
       }
+      guard?.();
       renameWithRetry(tmp, this.location);
     } catch (err) {
       try {
@@ -1994,8 +2190,46 @@ export class NexusDeviceStore {
         `could not write ${this.location}; the previous file is intact: ${detail}`,
       );
     }
-    fsyncDirectory(dir);
+    if (guard !== undefined) {
+      this.confirmRecoveryDirectorySync(guard);
+    } else {
+      fsyncDirectory(dir);
+    }
     return fingerprintOf(this.location);
+  }
+
+  /**
+   * A hold cannot report success after a best-effort directory sync. Failure
+   * after rename leaves a possibly held canonical file and must not roll it
+   * back or downgrade. An exact same-intent retry confirms sync again.
+   */
+  private confirmRecoveryDirectorySync(guard: () => void): void {
+    try {
+      guard();
+      const dir = dirname(this.location);
+      const fd = openSync(dir, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | NO_FOLLOW);
+      try {
+        const opened = fstatSync(fd);
+        const current = lstatSync(dir);
+        if (
+          !opened.isDirectory() ||
+          current.isSymbolicLink() ||
+          opened.dev !== current.dev ||
+          opened.ino !== current.ino
+        ) {
+          throw new Error('recovery directory identity changed');
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      guard();
+    } catch {
+      throw new NexusDeviceStoreError(
+        'E_NEXUS_DEVICE_RECOVERY_HELD',
+        'recovery hold may already be written but directory durability was not confirmed; do not remove or downgrade it',
+      );
+    }
   }
 
   /**
