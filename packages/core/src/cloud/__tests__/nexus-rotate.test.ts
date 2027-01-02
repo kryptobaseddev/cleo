@@ -385,11 +385,20 @@ describe('cleo cloud rotate (E8)', () => {
     const api = mockServer(mintToken());
 
     await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_NOT_SIGNED_IN' });
-    expect((await read())?.pending).toBeNull();
+    const after = await read();
+    expect(after?.pending).toBeNull();
     expect(api.calls.map((c) => [c.path, c.token === c1])).toEqual([
       ['/v1/whoami', true],
       [ROTATE, false],
     ]);
+    // T16860: the refusal was about the pending credential, so none is kept for the current one.
+    expect(
+      readNexusReceipt(dirname(store.location), {
+        origin: API,
+        userId: USER,
+        deviceId: after?.deviceId ?? null,
+      }),
+    ).toBeNull();
   });
 
   it('a store write that fails before E8 sends nothing and changes nothing', async () => {

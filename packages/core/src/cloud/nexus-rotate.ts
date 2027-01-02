@@ -47,7 +47,7 @@ import {
   NexusDeviceStore,
 } from './nexus-device.js';
 import { ensureNexusDeviceCredential, type NexusDeviceFlowOptions } from './nexus-enrol.js';
-import { checkedNexusRequest } from './nexus-receipt.js';
+import { beginNexusCheck, checkedNexusRequest, recordNexusAnswer } from './nexus-receipt.js';
 
 /** Options for {@link rotateNexusDeviceCredential}. */
 export interface NexusDeviceRotateOptions extends NexusDeviceFlowOptions {
@@ -175,6 +175,10 @@ export async function rotateNexusDeviceCredential(
   let pendingRefused = false;
   if (prepared.resumed) {
     let probe: z.infer<typeof whoamiAnswerSchema> | null = null;
+    // T16860: the receipt is about the pending credential, which the store calls its own only
+    // once it is promoted. So a refusal is not kept: it would speak of the current one.
+    const asked = { store: devices, device: handle.device };
+    const check = beginNexusCheck(asked);
     try {
       const http = new Http({ baseUrl: apiUrl, token: newToken, fetch, maxAttempts: 1 });
       probe = await http.request('GET', '/v1/whoami', whoamiAnswerSchema);
@@ -187,6 +191,8 @@ export async function rotateNexusDeviceCredential(
     if (credentialId) {
       const promoted = await promote(credentialId);
       if (!promoted) warnings.push(changedWarning);
+      const device = promoted ? await devices.get(apiUrl, userId) : null;
+      await recordNexusAnswer(device ? { store: devices, device } : asked, check, device && probe);
       return {
         apiUrl,
         userId,
@@ -201,6 +207,7 @@ export async function rotateNexusDeviceCredential(
         warnings,
       };
     }
+    await recordNexusAnswer(asked, check, null); // nothing learned: gives the number back
   }
 
   // 3. E8 with the current credential and the new token's hash, sent once.
