@@ -223,6 +223,28 @@ async function syncBound(
   }
 }
 
+// FTS5 can leave a shadow rowid that Node 26 cannot return from the next unrelated
+// run(). SQLite retains last_insert_rowid even on rollback. Use that property to
+// reset only an unsafe value, without leaving a table or changing the project.
+function clearWideFtsRowid(native: DatabaseSync) {
+  if (
+    !native
+      .prepare(
+        'SELECT 1 WHERE last_insert_rowid() NOT BETWEEN -9007199254740991 AND 9007199254740991',
+      )
+      .get()
+  )
+    return;
+  native.exec('SAVEPOINT docs_fts_rowid');
+  try {
+    native.exec(
+      'CREATE TEMP TABLE cleo_fts_rowid (id INTEGER PRIMARY KEY); INSERT INTO temp.cleo_fts_rowid VALUES (0)',
+    );
+  } finally {
+    native.exec('ROLLBACK TO docs_fts_rowid; RELEASE docs_fts_rowid');
+  }
+}
+
 /** {@link syncDocsFts} on a bound connection. */
 async function syncWith(projectRoot: string, native: DatabaseSync): Promise<DocsFtsSync> {
   if (!ensureIndex(native)) return { available: false, indexed: 0, removed: 0, total: 0 };
@@ -292,6 +314,8 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
     native.exec('ROLLBACK TO docs_fts_sync');
     native.exec('RELEASE docs_fts_sync');
     throw err;
+  } finally {
+    clearWideFtsRowid(native);
   }
   return {
     available: true,
@@ -321,6 +345,8 @@ export async function rebuildDocsFts(
   } catch (error) {
     native.exec('ROLLBACK TO docs_fts_rebuild; RELEASE docs_fts_rebuild');
     throw error;
+  } finally {
+    clearWideFtsRowid(native);
   }
 }
 
