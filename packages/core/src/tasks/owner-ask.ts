@@ -501,6 +501,19 @@ export async function parkAskToolQuestions(
 }
 
 /**
+ * Refuse a relayed answer to a question that was stored where nobody sits, until a dialog of it was
+ * answered.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question.
+ * @task T16862
+ */
+export async function markNobodyAnswered(projectRoot: string, decisionId: string): Promise<void> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  await (await getTaskAccessor(projectRoot)).setMetaValue(noAnswerKey(decisionId), true);
+}
+
+/**
  * The open questions with the words of a dialog, which {@link parkAskToolQuestions} has saved.
  *
  * @param projectRoot - Project root.
@@ -576,8 +589,17 @@ export async function finishAskToolQuestions(
       new Set(requests.map((r) => r.question)).size !== ids.length
     )
       return false;
-    if (Object.keys(result.data.answers).length > 0)
-      for (const id of ids) await tx.setMetaValue(noAnswerKey(id), null);
+    // Each answered question is free for a relay, also where another session stored it. The others are not.
+    const open = await openQuestions(root);
+    for (const [index, request] of requests.entries()) {
+      if (!result.data.answers[posted.data.questions[index]!.question]?.trim()) continue;
+      for (const row of open)
+        if (
+          questionText(row) === request.question &&
+          isDeepStrictEqual(parseOptions(row), request.options)
+        )
+          await tx.setMetaValue(noAnswerKey(row.id), null);
+    }
     const brain = await getBrainAccessor(root);
     let complete = true;
     for (const [index, request] of requests.entries()) {

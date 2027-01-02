@@ -231,6 +231,21 @@ function callerTranscript(root: string, env: Env): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether this process runs in a Claude Code session where nobody sits. Only there a hook sees the
+ * answer of a later dialog.
+ *
+ * @param root - Project root.
+ * @param env - Environment of the caller.
+ * @returns False when somebody is there or nobody can tell.
+ */
+export function nobodyAtClaude(root: string, env: Env): boolean {
+  return (
+    Boolean(env.CLAUDE_CODE_SESSION_ID) &&
+    personPresent(callerTranscript(root, env), env).state === 'away'
+  );
+}
+
 /** What `cleo ask` says about a dialog, beside the stored question. */
 export interface DialogAdvice {
   /** `open`: a person is there. `skip`: none is. `unknown`: CLEO cannot tell, and does not guess. */

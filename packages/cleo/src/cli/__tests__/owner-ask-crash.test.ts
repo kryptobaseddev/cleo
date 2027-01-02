@@ -547,6 +547,21 @@ describe('a dialog where nobody sits (T16862)', () => {
     expect(await openIds()).toEqual([]);
   });
 
+  it('frees only the questions of a dialog that got an answer', async () => {
+    const second = { ...question, question: 'Which day?' };
+    const away = { ...nativeCall([question, second]), transcript_path: typedAt(45) };
+    expect((await hook(away, ['--park'])).code).toBe(2);
+    const open2 = await listOpenOwnerQuestions(fixture.tempDir);
+    const idOf = (q: string) => open2.find((row) => row.question === q)!.decisionId;
+    await hook({ ...away, transcript_path: typedAt(1) }, ['--park']);
+    await postToolUse({ [question.question]: 'In my own words' }, [question, second]);
+    const relay = (decisionId: string) =>
+      answerOwner(fixture.tempDir, { decisionId, option: 'Wait', via: 'ask-tool' });
+    await expect(relay(idOf('Which day?'))).rejects.toThrow('nobody chose');
+    await relay(idOf(question.question));
+    expect(await openIds()).toEqual([idOf('Which day?')]);
+  });
+
   it('promises the next input only when the question will be shown there', async () => {
     // A file lies where the folder of the marks would be.
     mkdirSync(join(fixture.tempDir, '.cache', 'cleo'), { recursive: true });
@@ -578,6 +593,14 @@ describe('a dialog where nobody sits (T16862)', () => {
     const away = await ask();
     expect(away.dialog).toMatchObject({ open: 'skip', next: expect.stringContaining('no dialog') });
     expect(await openIds()).toContain(away.decisionId);
+    // Stored where nobody sits, so no relayed answer counts before a dialog was answered.
+    const relay = () =>
+      answerOwner(fixture.tempDir, {
+        decisionId: away.decisionId,
+        option: 'Wait',
+        via: 'ask-tool',
+      });
+    await expect(relay()).rejects.toThrow('nobody chose');
     expect(JSON.parse((await prompt('I am back', 'user')).out).systemMessage).toContain(
       `${away.decisionId} (T001)`,
     );
@@ -586,6 +609,12 @@ describe('a dialog where nobody sits (T16862)', () => {
       open: 'open',
       next: expect.stringContaining('AskUserQuestion'),
     });
+    // Another session puts it to the owner: the answer there frees the question of this one, too.
+    await bindTestSession(fixture, 'ses_20261225000001_123def');
+    await open(typedAt(1));
+    await postToolUse({ [question.question]: 'In my own words' });
+    await relay();
+    expect(await openIds()).not.toContain(away.decisionId);
   });
 
   it('gives the same advice at the end of a turn', async () => {

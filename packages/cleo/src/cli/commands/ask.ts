@@ -18,12 +18,13 @@
  * @task T14302
  */
 
-import { dialogAdvice } from '@cleocode/core/harness/person-present.js';
+import { dialogAdvice, nobodyAtClaude } from '@cleocode/core/harness/person-present.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import {
   answerOwner,
   askOwner,
   callerAskTool,
+  markNobodyAnswered,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
   showOwnerQuestion,
@@ -106,6 +107,7 @@ export const askCommand = defineCommand({
       if (request === null) return invalid('cleo ask <taskId> needs --request <json question>');
       const root = getProjectRoot();
       const asked = await askOwner(root, target, request);
+      if (nobodyAtClaude(root, process.env)) await markNobodyAnswered(root, asked.decisionId);
       const dialog = dialogAdvice(root, asked.decisionId, await callerAskTool(), process.env);
       cliOutput({ ...asked, dialog }, { command: 'ask', operation: 'ask.request' });
       return;
