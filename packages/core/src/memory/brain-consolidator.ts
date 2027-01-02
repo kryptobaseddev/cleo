@@ -443,6 +443,7 @@ export interface PatternDedupResult {
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param windowSeconds - Max seconds between rows to consider them duplicates (default 3600)
+ * @param maxRows - Most duplicates to invalidate; the rest waits for the next pass
  * @returns Duplicates invalidated, with the receipt of their ids
  *
  * @task T1896
@@ -451,6 +452,7 @@ export interface PatternDedupResult {
 export async function dedupePatterns(
   projectRoot: string,
   windowSeconds = 3600,
+  maxRows = Number.POSITIVE_INFINITY,
 ): Promise<PatternDedupResult> {
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -480,6 +482,7 @@ export async function dedupePatterns(
   }
 
   const dedupGroups: PatternDedupGroup[] = [];
+  let left = maxRows;
 
   for (const group of groups.values()) {
     if (group.length < 2) continue;
@@ -508,7 +511,10 @@ export async function dedupePatterns(
     for (const window of windows) {
       // Oldest row (index 0, already sorted ASC) is the canonical survivor
       const keeper = window[0];
-      const duplicates = window.slice(1);
+      // The newest go first: what stays is then still one window around the keeper (T16866).
+      const duplicates = window.slice(Math.max(1, window.length - left));
+      if (duplicates.length === 0) continue;
+      left -= duplicates.length;
       dedupGroups.push({
         keptId: keeper.id,
         removedIds: duplicates.map((r) => r.id),

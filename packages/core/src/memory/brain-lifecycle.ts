@@ -116,12 +116,12 @@ export interface ConsolidationResult {
  * distinct notes the owner had verified.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @param options - Consolidation configuration
+ * @param options - `olderThanDays` (default 90) and the most copies to retire (`maxRows`)
  * @returns Counts of grouped, merged, and archived observations
  */
 export async function consolidateMemories(
   projectRoot: string,
-  options?: { olderThanDays?: number },
+  options?: { olderThanDays?: number; maxRows?: number },
 ): Promise<ConsolidationResult> {
   const olderThanDays = options?.olderThanDays ?? 90;
   const none: ConsolidationResult = { grouped: 0, merged: 0, archived: 0 };
@@ -171,6 +171,7 @@ export async function consolidateMemories(
     if (survivorId === undefined) survivors.set(key, row.id);
     else if (!row.verified) links.push({ id: row.id, survivorId });
   }
+  links.splice(options?.maxRows ?? links.length);
   if (links.length === 0) return none;
 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
@@ -238,9 +239,13 @@ export interface PromotionResult {
  * - decisions, verified entries and long-term entries are NEVER auto-evicted.
  *
  * @param projectRoot - Project root directory for brain.db resolution
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
  * @returns Lists of promoted and evicted entries
  */
-export async function runTierPromotion(projectRoot: string): Promise<PromotionResult> {
+export async function runTierPromotion(
+  projectRoot: string,
+  maxRows?: number,
+): Promise<PromotionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -252,7 +257,9 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
   const promoted = promoteTiers(nativeDb);
   // --- soft eviction of stale short-term entries (T15929) ---
   const { evictStaleMemories } = await import('./stale-eviction.js');
-  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short');
+  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short', {
+    maxRows,
+  });
   return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
 }
 
@@ -635,7 +642,16 @@ export interface RunConsolidationOptions {
    * it writes, over 590,000 on the cleocode store (T15928).
    */
   learnWeights?: boolean;
+  /**
+   * Most memories all steps of the run may end together (T16866); each step keeps its own limit
+   * too. Default: no common limit, for a run a person starts. A run nobody started sets
+   * {@link UNATTENDED_MAX_ENDED}.
+   */
+  maxEnded?: number;
 }
+
+/** Most memories one unattended consolidation run ends, over all its steps (T16866). */
+export const UNATTENDED_MAX_ENDED = 50;
 
 /** Extended result returned by runConsolidation. */
 export interface RunConsolidationResult {
@@ -874,12 +890,23 @@ export async function runConsolidation(
     return reason !== null;
   };
 
+  // T16866: what the steps may still end together. A step that fails may have ended rows before it
+  // did, so it leaves nothing for the steps after it.
+  let mayEnd = options.maxEnded ?? Number.POSITIVE_INFINITY;
+  const ending = async (step: (maxRows: number) => Promise<number>): Promise<void> => {
+    const before = mayEnd;
+    if (Number.isFinite(before)) mayEnd = 0;
+    mayEnd = before - (await step(before));
+  };
+
   if (halt('1')) return result;
 
   // Step 1: Deduplication (embedding-based when available)
   try {
-    const deduped = await deduplicateByEmbedding(projectRoot);
-    result.deduplicated = deduped;
+    await ending(async (maxRows) => {
+      result.deduplicated = await deduplicateByEmbedding(projectRoot, maxRows);
+      return result.deduplicated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 1 deduplication failed:', err);
   }
@@ -898,7 +925,10 @@ export async function runConsolidation(
 
   // Step 3: Tier promotion
   try {
-    result.tierPromotions = await runTierPromotion(projectRoot);
+    await ending(async (maxRows) => {
+      result.tierPromotions = await runTierPromotion(projectRoot, maxRows);
+      return result.tierPromotions.evicted.length;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 3 tier promotion failed:', err);
   }
@@ -943,9 +973,12 @@ export async function runConsolidation(
   // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
-    const dedup = await dedupePatterns(projectRoot);
-    result.patternDeduped = dedup.invalidated;
-    if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+    await ending(async (maxRows) => {
+      const dedup = await dedupePatterns(projectRoot, undefined, maxRows);
+      result.patternDeduped = dedup.invalidated;
+      if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+      return dedup.invalidated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 4b pattern dedup failed:', err);
   }
@@ -954,9 +987,12 @@ export async function runConsolidation(
 
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
-    const soft = await softEvictLowQualityMedium(projectRoot);
-    result.softEvicted = soft.evicted.length;
-    if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
+    await ending(async (maxRows) => {
+      const soft = await softEvictLowQualityMedium(projectRoot, maxRows);
+      result.softEvicted = soft.evicted.length;
+      if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
+      return soft.evicted.length;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 5 soft eviction failed:', err);
   }
@@ -1017,10 +1053,11 @@ export async function runConsolidation(
 
   // Step 7: Fold old observations that say the same (T15928)
   try {
-    const folded = await consolidateMemories(projectRoot, {
-      olderThanDays: 30,
+    await ending(async (maxRows) => {
+      const folded = await consolidateMemories(projectRoot, { olderThanDays: 30, maxRows });
+      result.deduplicated += folded.archived;
+      return folded.archived;
     });
-    result.deduplicated += folded.archived;
   } catch (err) {
     console.warn('[consolidation] Step 7 fold of equal observations failed:', err);
   }
@@ -1143,7 +1180,10 @@ export async function runConsolidation(
   // Best-effort — never blocks.
   try {
     const { runPruneSweep } = await import('./brain-maintenance.js');
-    result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false });
+    await ending(async (maxRows) => {
+      result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false, atMost: maxRows });
+      return result.pruneSweep.invalidated;
+    });
   } catch (err) {
     console.warn('[consolidation] Step 9f prune sweep failed:', err);
   }
@@ -1224,6 +1264,7 @@ export async function runConsolidation(
       projectRoot,
       undefined,
       options.callModels !== false,
+      mayEnd,
     );
     result.sleepConsolidation = {
       ran: sleepResult.ran,
@@ -1487,9 +1528,13 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
  * the survivor once. The run writes a rollback receipt (T13061).
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param maxRows - Most clones to supersede; the rest waits for the next run
  * @returns Count of merged/evicted duplicate entries
  */
-export async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
+export async function deduplicateByEmbedding(
+  projectRoot: string,
+  maxRows?: number,
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1537,6 +1582,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
       survivor = row;
     }
   }
+  links.splice(maxRows ?? links.length);
   if (links.length === 0) return 0;
 
   const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
@@ -1594,15 +1640,19 @@ export async function recomputeQualityScores(
  * most a capped number a run and under a receipt (T15929).
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
  * @returns The evicted entries and the receipt
  */
-async function softEvictLowQualityMedium(projectRoot: string): Promise<EvictionResult> {
+async function softEvictLowQualityMedium(
+  projectRoot: string,
+  maxRows: number,
+): Promise<EvictionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return { evicted: [], qualifying: 0 };
   const { evictStaleMemories } = await import('./stale-eviction.js');
-  return evictStaleMemories(nativeDb, projectRoot, 'medium');
+  return evictStaleMemories(nativeDb, projectRoot, 'medium', { maxRows });
 }
 
 // ============================================================================

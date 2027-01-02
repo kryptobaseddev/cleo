@@ -506,10 +506,12 @@ function cosineSimilarity(a: Uint8Array | null, b: Uint8Array | null): number {
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param tracker - Run tracker for model calls.
+ * @param maxEnded - Most memories the step may end (T16866).
  */
 async function stepMergeDuplicates(
   projectRoot: string,
   tracker: LlmTracker,
+  maxEnded: number,
 ): Promise<MergeDuplicatesResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
@@ -562,7 +564,8 @@ async function stepMergeDuplicates(
   if (pairs.length === 0) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
   // Ask the LLM for a batch merge decision (max 10 pairs per call)
-  const pairBatch = pairs.slice(0, 10);
+  const pairBatch = pairs.slice(0, Math.min(10, maxEnded));
+  if (pairBatch.length === 0) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
   const pairDescriptions = pairBatch.map(({ a, b, similarity }, idx) => ({
     pair: idx,
     similarity: Math.round(similarity * 100) / 100,
@@ -753,8 +756,13 @@ async function stepMergeDuplicates(
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param tracker - Run tracker for model calls.
+ * @param maxEnded - Most memories the step may end (T16866).
  */
-async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise<PruneStaleResult> {
+async function stepPruneStale(
+  projectRoot: string,
+  tracker: LlmTracker,
+  maxEnded: number,
+): Promise<PruneStaleResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -793,7 +801,8 @@ async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise
 
   // Ask LLM which entries to preserve despite low quality. Only the rows sent
   // are judged, so only they may be evicted (T13063).
-  const judged = candidates.slice(0, PRUNE_JUDGE_BATCH);
+  const judged = candidates.slice(0, Math.min(PRUNE_JUDGE_BATCH, maxEnded));
+  if (judged.length === 0) return { pruned: 0, preserved: 0 };
   const candidateDescriptions = judged.map((row) => ({
     id: row.id,
     age_days: Math.round(
@@ -1208,6 +1217,8 @@ async function stepGenerateInsights(
  *   compressed via {@link ContextEngine.compress} before being sent to the LLM,
  *   staying within the model's context window. When absent, raw payloads are
  *   used unchanged (the existing behaviour).
+ * @param callModels - Whether the steps may call a model; false is the degraded run above.
+ * @param maxEnded - Most memories Steps 1 and 2 may end together (T16866).
  * @returns Aggregated result counts from each step.
  * @throws {SleepMergeAbortedError} When a merge rollback failed inside a caller
  *   transaction; its `mergeDuplicates.failed` counts the failed pairs.
@@ -1216,6 +1227,7 @@ export async function runSleepConsolidation(
   projectRoot: string,
   contextEngine?: ContextEngine,
   callModels = true,
+  maxEnded = Number.POSITIVE_INFINITY,
 ): Promise<SleepConsolidationResult> {
   const empty: SleepConsolidationResult = {
     ran: false,
@@ -1250,7 +1262,7 @@ export async function runSleepConsolidation(
 
   // Step 1: Merge duplicates
   try {
-    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker);
+    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker, maxEnded);
   } catch (err) {
     // A doomed caller transaction: run no further step, so nothing more lands
     // in it, and let the caller roll it back (T14653).
@@ -1261,7 +1273,11 @@ export async function runSleepConsolidation(
 
   // Step 2: Prune stale
   try {
-    result.pruneStale = await stepPruneStale(projectRoot, tracker);
+    result.pruneStale = await stepPruneStale(
+      projectRoot,
+      tracker,
+      maxEnded - result.mergeDuplicates.merged,
+    );
   } catch (err) {
     console.warn('[sleep-consolidation] Step 2 (prune stale) failed:', err);
   }

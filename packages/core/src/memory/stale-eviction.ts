@@ -111,7 +111,7 @@ const stamp = (ms: number): string => new Date(ms).toISOString().replace('T', ' 
  * @param nativeDb - The project brain handle.
  * @param projectRoot - Project whose backups folder takes the receipt.
  * @param tier - Which step: short-tier rows over 7 days, or medium-tier rows over 30.
- * @param options - `dryRun` changes nothing; `maxRows` lowers or raises the cap.
+ * @param options - `dryRun` changes nothing; `maxRows` lowers the cap.
  * @returns The rows, how many qualify, and the receipt.
  * @example
  * ```ts
@@ -161,7 +161,10 @@ export function evictStaleMemories(
     (a, b) =>
       (a.quality ?? 0) - (b.quality ?? 0) || a.at.localeCompare(b.at) || a.id.localeCompare(b.id),
   );
-  const chosen = found.slice(0, Math.max(0, options.maxRows ?? EVICTION_MAX_PER_PASS));
+  const chosen = found.slice(
+    0,
+    Math.max(0, Math.min(options.maxRows ?? EVICTION_MAX_PER_PASS, EVICTION_MAX_PER_PASS)),
+  );
   const record = (row: Candidate): EvictionRecord => ({
     id: row.id,
     table: row.table,

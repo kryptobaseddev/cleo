@@ -125,6 +125,8 @@ export interface PruneSweepOptions {
    * {@link DEFAULT_PRUNE_SWEEP_MAX_PER_RUN} (500).
    */
   maxPerRun?: number;
+  /** Lowers the cap, whichever it is, to what the whole consolidation run may still end (T16866). */
+  atMost?: number;
 }
 
 /**
@@ -269,7 +271,10 @@ export async function runPruneSweep(
   options?: PruneSweepOptions,
 ): Promise<PruneSweepResult> {
   const dryRun = options?.dryRun ?? true;
-  const cap = options?.maxPerRun ?? (await readConfiguredSweepCap(projectRoot));
+  const cap = Math.min(
+    options?.maxPerRun ?? (await readConfiguredSweepCap(projectRoot)),
+    options?.atMost ?? Number.POSITIVE_INFINITY,
+  );
 
   const byTable: Record<string, number> = {};
   let invalidated = 0;
