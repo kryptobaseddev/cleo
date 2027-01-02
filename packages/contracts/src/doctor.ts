@@ -1334,3 +1334,11 @@ export interface SupersededStoreReconcileResult {
    */
   snapshotPath?: string | null;
 }
+
+/**
+ * What a `cleo upgrade` run covered: a project together with the global data,
+ * or the global data alone because it started outside every CLEO project.
+ *
+ * @task T16902
+ */
+export type UpgradeScope = 'project' | 'global';

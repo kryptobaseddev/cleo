@@ -347,7 +347,7 @@ export async function coreValidateReport(projectRoot: string): Promise<ValidateR
 // Validate and Fix
 // ============================================================================
 
-import { type RepairAction, runAllRepairs } from '../repair.js';
+import { REPAIR_SNAPSHOT_ACTION, type RepairAction, runAllRepairs } from '../repair.js';
 
 /** Result from validate + fix operation. */
 export interface ValidateAndFixResult extends ValidateReportResult {
@@ -366,7 +366,10 @@ export async function coreValidateAndFix(
 ): Promise<ValidateAndFixResult> {
   // Repairs operate directly on SQLite — no TaskFile loading required
   const repairs = await runAllRepairs(projectRoot, dryRun);
-  const applied = repairs.filter((r) => r.status === 'applied');
+  // The backup taken before the first repair is reported, not counted as a repair.
+  const applied = repairs.filter(
+    (r) => r.status === 'applied' && r.action !== REPAIR_SNAPSHOT_ACTION,
+  );
 
   // Run validation report after repairs
   const report = await coreValidateReport(projectRoot);

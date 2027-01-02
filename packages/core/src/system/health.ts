@@ -81,7 +81,7 @@ import {
 } from '../validation/doctor/checks.js';
 import type { TaskBackupSearch } from './backup.js';
 import { checkAllDependencies } from './dependencies.js';
-import { checkStorageMigration } from './storage-preflight.js';
+import { assessLegacyJson, checkStorageMigration } from './storage-preflight.js';
 
 // NOTE on storage-migration preflight consolidation (T511):
 // `checkStorageMigration` lives in ./storage-preflight.ts and is the single
@@ -1103,11 +1103,31 @@ export async function getSystemDiagnostics(
       fix: preflight.fix ?? undefined,
     });
   } else {
-    diagChecks.push({
-      name: 'storage_migration',
-      status: 'pass',
-      details: preflight.summary,
-    });
+    // T16897: old task files kept beside a live store are a warning only
+    // while the store lacks entries of theirs; the pre-flight cannot open it.
+    const legacyEntries =
+      preflight.details.todoJsonTaskCount +
+      preflight.details.archiveJsonTaskCount +
+      preflight.details.sessionsJsonCount;
+    let missing = 0;
+    if (preflight.details.tasksDbExists && legacyEntries > 0) {
+      try {
+        const coverage = await assessLegacyJson(projectRoot);
+        missing = coverage.withId - coverage.covered;
+      } catch {
+        // The store checks below report a store that cannot be opened.
+      }
+    }
+    diagChecks.push(
+      missing > 0
+        ? {
+            name: 'storage_migration',
+            status: 'warn',
+            details: `${missing} entries in old task files are not in the store. ${preflight.summary}`,
+            fix: 'cleo upgrade --dry-run',
+          }
+        : { name: 'storage_migration', status: 'pass', details: preflight.summary },
+    );
   }
 
   // Schema version check — read via DataAccessor (per ADR-006)

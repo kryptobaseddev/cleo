@@ -601,6 +601,7 @@ export type {
   SupersededStoreReconcileOutcome,
   SupersededStoreReconcileResult,
   SupersededStoreTableCount,
+  UpgradeScope,
   WorktreeAnomaly,
   WorktreeAnomalyKind,
 } from './doctor.js';

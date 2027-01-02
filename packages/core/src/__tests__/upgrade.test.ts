@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,7 +25,7 @@ import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getCleoHome } from '../paths.js';
 import { acquireLock } from '../store/lock.js';
 import { checkStorageMigration } from '../system/storage-preflight.js';
-import { runUpgrade } from '../upgrade.js';
+import { diagnoseUpgrade, runUpgrade } from '../upgrade.js';
 
 /**
  * runUpgrade writes global state: the CLEO home (cleo.db, templates, skills)
@@ -495,6 +496,816 @@ describe('runUpgrade structural parity', () => {
     );
   });
 
+  /** Create the project's live store through the store API and return it. */
+  async function openLiveStore() {
+    const { getDb } = await import('../store/sqlite.js');
+    return getDb(tmpDir);
+  }
+
+  /** Ids of the tasks the live store holds. */
+  async function storeTaskIds(): Promise<string[]> {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    return (await db.select({ id: tasks.id }).from(tasks)).map((r) => r.id).sort();
+  }
+
+  /** Write a legacy todo.json holding the given task ids. */
+  function writeLegacyTodo(ids: string[]): void {
+    writeFileSync(
+      join(cleoDir, 'todo.json'),
+      JSON.stringify({
+        tasks: ids.map((id) => ({
+          id,
+          title: `Legacy ${id}`,
+          status: 'pending',
+          createdAt: '2026-01-01',
+          size: 'medium',
+        })),
+        _meta: { schemaVersion: '2.10.0' },
+      }),
+    );
+  }
+
+  it('recognises a project whose only store is a real cleo.db (T16897)', async () => {
+    await openLiveStore();
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(true);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+
+    const result = checkStorageMigration(tmpDir);
+    expect(result.currentEngine).toBe('sqlite');
+    expect(result.details.tasksDbExists).toBe(true);
+    expect(result.details.tasksDbSize).toBeGreaterThan(0);
+    expect(result.summary).toContain('SQLite storage active');
+    expect(result.summary).not.toContain('No data found');
+  });
+
+  it('old task files beside a cleo.db are no pending migration for the pre-flight (T16897)', async () => {
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+
+    const result = checkStorageMigration(tmpDir);
+
+    expect(result.migrationNeeded).toBe(false);
+    expect(result.fix).toBeNull();
+    expect(result.summary).toContain('Old task files are kept beside it');
+    expect(result.summary).toContain('todo.json (2)');
+    expect(result.summary).toContain('legacy_json_files');
+  });
+
+  it('refuses the JSON migration when the import into cleo.db is switched off (T16897)', async () => {
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+    vi.stubEnv('CLEO_DISABLE_EXODUS_ON_OPEN', '1');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(false);
+    const refused = result.actions.find((a) => a.action === 'storage_migration');
+    expect(refused?.status).toBe('error');
+    expect(refused?.details).toContain('hold 2 entries that are not in cleo.db');
+    expect(refused?.details).toContain('CLEO_DISABLE_EXODUS_ON_OPEN is set');
+    expect(refused?.fix).toContain('Unset CLEO_DISABLE_EXODUS_ON_OPEN');
+    // No tasks.db decoy, the old file untouched, the store still empty.
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+    expect(await storeTaskIds()).toEqual([]);
+  });
+
+  it.each([
+    ['a marker that seals the store', 'sealed'],
+    ['a marker that cannot be read', 'malformed'],
+  ])('refuses the JSON migration beside %s, and names the files (T16897)', async (_name, kind) => {
+    const { exodusMarkerPath, writeExodusCompleteMarker } = await import(
+      '../store/exodus/archive.js'
+    );
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+    if (kind === 'sealed') writeExodusCompleteMarker('project', [], tmpDir);
+    else writeFileSync(exodusMarkerPath('project', tmpDir), '{not a marker');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(false);
+    const refused = result.actions.find((a) => a.action === 'storage_migration');
+    expect(refused?.status).toBe('error');
+    expect(refused?.details).toContain('hold 2 entries that are not in cleo.db');
+    expect(refused?.details).toContain('cannot be taken over');
+    expect(refused?.details).toContain(join(realpathSync(cleoDir), 'todo.json'));
+    // No command is named that does not take the files over.
+    expect(refused?.fix).toContain('T16888');
+    expect(refused?.fix).not.toContain('superseded-store');
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+  });
+
+  it('with autoMigrate off, entries missing from an empty cleo.db are skipped with a reason (T16897)', async () => {
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+
+    // What `cleo self-update` runs after an update.
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false, autoMigrate: false });
+
+    const skipped = result.actions.find((a) => a.action === 'storage_migration');
+    expect(skipped).toMatchObject({
+      status: 'skipped',
+      reason: '2 entries in old task files are not in cleo.db (todo.json (2 entries))',
+      fix: 'cleo upgrade',
+    });
+    expect(result.summary?.warnings.some((w) => w.includes('are not in cleo.db'))).toBe(true);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(existsSync(join(cleoDir, 'todo.json'))).toBe(true);
+  });
+
+  it('the health check warns only while the store lacks entries of the old task files (T16897)', async () => {
+    const { getSystemDiagnostics } = await import('../system/health.js');
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    db.insert(tasks).values({ id: 'T1', title: 'One', type: 'task' }).run();
+    const check = async () =>
+      (await getSystemDiagnostics(tmpDir)).checks.find((c) => c.name === 'storage_migration');
+
+    writeLegacyTodo(['T1', 'T2']);
+    const lacking = await check();
+    expect(lacking?.status).toBe('warn');
+    expect(lacking?.details).toContain('1 entries in old task files are not in the store');
+
+    writeLegacyTodo(['T1']);
+    expect((await check())?.status).toBe('pass');
+  });
+
+  it('an entry without an id stops the import into cleo.db, and the migration says so (T16897)', async () => {
+    await openLiveStore();
+    writeFileSync(
+      join(cleoDir, 'todo.json'),
+      JSON.stringify({
+        tasks: [
+          { id: 'T1', title: 'One', status: 'pending', createdAt: '2026-01-01', size: 'medium' },
+          { title: 'No id', status: 'pending', createdAt: '2026-01-01', size: 'medium' },
+        ],
+        _meta: { schemaVersion: '2.10.0' },
+      }),
+    );
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    // Like with like: one entry has an id, and that one is not in cleo.db.
+    const migration = result.actions.find((a) => a.action === 'storage_migration');
+    expect(migration?.status).toBe('error');
+    expect(migration?.details).toContain(join(realpathSync(cleoDir), 'tasks.db'));
+    expect(migration?.details).toContain('cleo.db still lacks 1 of 1 entries');
+    expect(result.success).toBe(false);
+    expect(result.storageMigration?.migrated).toBe(false);
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+  });
+
+  it('migrates archive and session files too, with no false error (T16897)', async () => {
+    await openLiveStore();
+    writeFileSync(
+      join(cleoDir, 'todo.json'),
+      JSON.stringify({
+        tasks: [
+          { id: 'T1', title: 'One', status: 'pending', createdAt: '2026-01-01', size: 'medium' },
+        ],
+        _meta: { schemaVersion: '2.10.0' },
+      }),
+    );
+    writeFileSync(
+      join(cleoDir, 'todo-archive.json'),
+      JSON.stringify({
+        tasks: [{ id: 'T2', title: 'Old', status: 'done', createdAt: '2026-01-01', size: 'small' }],
+      }),
+    );
+    writeFileSync(
+      join(cleoDir, 'sessions.json'),
+      JSON.stringify({
+        sessions: [
+          {
+            id: 'session-1',
+            name: 'Old session',
+            status: 'ended',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      }),
+    );
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    const migration = result.actions.find((a) => a.action === 'storage_migration');
+    expect(migration?.details).not.toContain('still lacks');
+    expect(migration?.status).toBe('applied');
+    expect(result.storageMigration?.migrated).toBe(true);
+    expect(await storeTaskIds()).toEqual(['T1', 'T2']);
+  });
+
+  it('never deletes legacy JSON beside an empty cleo.db: it migrates it (T16897)', async () => {
+    await openLiveStore();
+    expect(await storeTaskIds()).toEqual([]);
+    writeLegacyTodo(['T1', 'T2']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+    expect(result.actions.find((a) => a.action === 'storage_migration')).toMatchObject({
+      status: 'applied',
+    });
+    expect(await storeTaskIds()).toEqual(['T1', 'T2']);
+
+    // The next run finds every entry in the store, names the file and still keeps it.
+    const again = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(again.actions.find((a) => a.action === 'legacy_json_files')?.details).toContain(
+      'Old task files, all entry ids present in the store (ids compared, not contents): todo.json (2 entries)',
+    );
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+  });
+
+  it('names legacy JSON whose every entry is in the store, and does not delete it (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    db.insert(tasks)
+      .values([
+        { id: 'T1', title: 'One', type: 'task' },
+        { id: 'T2', title: 'Two', type: 'task' },
+        { id: 'T3', title: 'Three', type: 'task' },
+      ])
+      .run();
+    writeLegacyTodo(['T1', 'T2']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    const named = result.actions.find((a) => a.action === 'legacy_json_files');
+    expect(named?.status).toBe('skipped');
+    expect(named?.details).toBe(
+      'Old task files, all entry ids present in the store (ids compared, not contents): todo.json (2 entries). Nothing was deleted.',
+    );
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(cleoDir, '.backups'))).toBe(false);
+    expect(result.actions.some((a) => a.action === 'storage_migration')).toBe(false);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(await storeTaskIds()).toEqual(['T1', 'T2', 'T3']);
+  });
+
+  it('leaves legacy JSON untouched when the store lacks some of its records (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    db.insert(tasks).values({ id: 'T1', title: 'One', type: 'task' }).run();
+    writeLegacyTodo(['T1', 'T2', 'T3']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+    expect(existsSync(join(cleoDir, '.backups'))).toBe(false);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(result.actions.some((a) => a.action === 'storage_migration')).toBe(false);
+    const kept = result.actions.find((a) => a.action === 'legacy_json_files');
+    expect(kept?.status).toBe('skipped');
+    expect(kept?.details).toBe(
+      'Old task files, maybe never taken over: todo.json (3 entries). 2 of 3 entries are not in the store. Nothing was deleted.',
+    );
+    expect(result.summary?.warnings.some((w) => w.includes('maybe never taken over'))).toBe(true);
+    expect(await storeTaskIds()).toEqual(['T1']);
+  });
+
+  it('leaves an empty or corrupt legacy JSON alone beside a cleo.db (T16897)', async () => {
+    await openLiveStore();
+    writeFileSync(join(cleoDir, 'todo.json'), JSON.stringify({ tasks: [] }));
+    writeFileSync(join(cleoDir, 'sessions.json'), '{not json');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(existsSync(join(cleoDir, 'todo.json'))).toBe(true);
+    expect(readFileSync(join(cleoDir, 'sessions.json'), 'utf-8')).toBe('{not json');
+    expect(result.actions.some((a) => a.action === 'storage_migration')).toBe(false);
+    expect(existsSync(join(cleoDir, '.backups'))).toBe(false);
+  });
+
+  it('keeps and names legacy JSON in a project that still has only tasks.db (T16897)', async () => {
+    writeFileSync(join(cleoDir, 'tasks.db'), Buffer.alloc(4096));
+    writeLegacyTodo(['T1']);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: true });
+
+    expect(existsSync(join(cleoDir, 'todo.json'))).toBe(true);
+    expect(result.actions.find((a) => a.action === 'legacy_json_files')?.details).toContain(
+      'Old task files, maybe never taken over: todo.json (1 entry)',
+    );
+  });
+
+  it('gives a done task its last update as completedAt and leaves a cancelled task alone (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const { runAllRepairs } = await import('../repair.js');
+    const db = await openLiveStore();
+    db.insert(tasks)
+      .values([
+        {
+          id: 'T1',
+          title: 'Done',
+          type: 'task',
+          status: 'done',
+          pipelineStage: 'contribution',
+          updatedAt: '2026-03-04T05:06:07.000Z',
+        },
+        {
+          id: 'T2',
+          title: 'Cancelled',
+          type: 'task',
+          status: 'cancelled',
+          pipelineStage: 'cancelled',
+          cancelledAt: '2026-03-05T00:00:00.000Z',
+          updatedAt: '2026-03-05T00:00:00.000Z',
+        },
+      ])
+      .run();
+
+    // A dry run says what each repair would change, and changes nothing.
+    const preview = await runAllRepairs(tmpDir, true);
+    expect(preview.map((r) => [r.action, r.status])).toEqual([
+      ['fix_missing_sizes', 'preview'],
+      ['fix_completed_at', 'preview'],
+    ]);
+    expect(preview[1]?.details).toContain('Would set completedAt for 1 done task(s)');
+    expect(existsSync(join(cleoDir, 'backups', 'sqlite'))).toBe(false);
+
+    const repairs = await runAllRepairs(tmpDir, false);
+
+    // The store is backed up before the first repair writes, and the backup is named.
+    expect(repairs.map((r) => [r.action, r.status])).toEqual([
+      ['repair_snapshot', 'applied'],
+      ['fix_missing_sizes', 'applied'],
+      ['fix_completed_at', 'applied'],
+    ]);
+    const backupId = /Backed up the store as (\S+) before/.exec(repairs[0]?.details ?? '')?.[1];
+    expect(backupId).toBeDefined();
+    // The backup holds the store itself, not only config.json.
+    expect(readdirSync(join(cleoDir, 'backups', 'sqlite'))).toContain(`cleo.db.${backupId}`);
+    expect(repairs[2]?.details).toContain('Set completedAt for 1 done task(s)');
+    const rows = await db
+      .select({ id: tasks.id, completedAt: tasks.completedAt })
+      .from(tasks)
+      .orderBy(tasks.id);
+    expect(rows).toEqual([
+      { id: 'T1', completedAt: '2026-03-04T05:06:07.000Z' },
+      { id: 'T2', completedAt: null },
+    ]);
+
+    // Nothing left to repair: no second backup.
+    expect((await runAllRepairs(tmpDir, false)).map((r) => r.status)).toEqual([
+      'skipped',
+      'skipped',
+    ]);
+  });
+
+  it('writes no repair when the store itself could not be backed up (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const { runAllRepairs } = await import('../repair.js');
+    const db = await openLiveStore();
+    const cancelled = { type: 'task', status: 'cancelled', pipelineStage: 'cancelled' } as const;
+    db.insert(tasks)
+      .values([
+        { id: 'T1', title: 'Done', type: 'task', status: 'done', pipelineStage: 'contribution' },
+        {
+          ...cancelled,
+          id: 'T2',
+          title: 'Stamped',
+          cancelledAt: '2026-03-05T00:00:00.000Z',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+      ])
+      .run();
+    // config.json is captured, so the backup lists a file; the store copy fails.
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    const { getNativeDb } = await import('../store/sqlite.js');
+    const native = getNativeDb(tmpDir);
+    if (!native) throw new Error('no native store handle');
+    const exec = native.exec.bind(native);
+    const snapshot = vi.spyOn(native, 'exec').mockImplementation((sql: string) => {
+      if (/VACUUM\s+INTO/i.test(sql)) throw new Error('VACUUM INTO failed');
+      return exec(sql);
+    });
+    const state = async () =>
+      db
+        .select({ id: tasks.id, size: tasks.size, completedAt: tasks.completedAt })
+        .from(tasks)
+        .orderBy(tasks.id);
+    const before = await state();
+    try {
+      const repairs = await runAllRepairs(tmpDir, false);
+      expect(snapshot).toHaveBeenCalled();
+      expect(repairs.map((r) => [r.action, r.status])).toEqual([
+        ['repair_snapshot', 'skipped'],
+        ['fix_missing_sizes', 'skipped'],
+        ['fix_completed_at', 'skipped'],
+      ]);
+      expect(repairs[0]?.details).toContain('VACUUM INTO failed');
+      expect(repairs[0]?.details).toContain('no repair was applied');
+      expect(repairs[1]?.reason).toContain('fix_missing_sizes was not applied');
+      expect(await state()).toEqual(before);
+
+      // The repair asked for by name fails the run when it cannot back up.
+      const result = await runUpgrade({ cwd: tmpDir, dryRun: false, clearFalseCompletedAt: true });
+      const cleared = result.actions.find((a) => a.action === 'clear_false_completed_at');
+      expect(cleared?.status).toBe('error');
+      expect(cleared?.details).toContain('VACUUM INTO failed');
+      expect(result.success).toBe(false);
+      expect(
+        result.summary?.warnings.some((w) => w.includes('fix_completed_at was not applied')),
+      ).toBe(true);
+      expect(await state()).toEqual(before);
+    } finally {
+      snapshot.mockRestore();
+    }
+  });
+
+  it('showing the sequence changes no file; the upgrade renames the legacy files once (T16897)', async () => {
+    const { checkSequence, showSequence } = await import('../sequence/index.js');
+    await openLiveStore();
+    const legacy = JSON.stringify({ counter: 41, lastId: 'T041', checksum: 'legacy' });
+    writeFileSync(join(cleoDir, '.sequence.json'), legacy);
+    writeFileSync(join(cleoDir, '.sequence'), legacy);
+    const listing = () =>
+      readdirSync(cleoDir)
+        .filter((f) => f.startsWith('.sequence'))
+        .sort();
+
+    // A command that shows or checks reports the legacy counter and leaves the files alone.
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+    await checkSequence(tmpDir);
+    expect(listing()).toEqual(['.sequence', '.sequence.json']);
+    expect(readFileSync(join(cleoDir, '.sequence.json'), 'utf-8')).toBe(legacy);
+    expect(readFileSync(join(cleoDir, '.sequence'), 'utf-8')).toBe(legacy);
+
+    // The upgrade is the step that takes them over: renamed, same bytes, nothing deleted.
+    const first = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(first.actions.find((a) => a.action === 'sequence_migration')).toMatchObject({
+      status: 'applied',
+      details: 'Migrated legacy sequence state to SQLite (counter=41).',
+    });
+    expect(listing()).toEqual(['.sequence.json.migrated', '.sequence.migrated']);
+    expect(readFileSync(join(cleoDir, '.sequence.json.migrated'), 'utf-8')).toBe(legacy);
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+
+    // Once: the next run has nothing to migrate, and the counter is not raised again.
+    const second = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(second.actions.some((a) => a.action === 'sequence_migration')).toBe(false);
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+  });
+
+  it('a left-over tasks.db beside a live cleo.db changes nothing: only cleo.db is read and repaired (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    db.insert(tasks).values({ id: 'T1', title: 'No size', type: 'task' }).run();
+    const stale = Buffer.from('a left-over tasks.db that nothing may read or write'.repeat(64));
+    writeFileSync(join(cleoDir, 'tasks.db'), stale);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(cleoDir, 'tasks.db')).equals(stale)).toBe(true);
+    expect(readdirSync(cleoDir).filter((f) => f.startsWith('tasks.db'))).toEqual(['tasks.db']);
+    expect(result.actions.some((a) => a.action === 'storage_migration')).toBe(false);
+    expect(result.actions.find((a) => a.action === 'storage_preflight')?.details).toContain(
+      'SQLite storage active',
+    );
+    // The repair ran on cleo.db.
+    expect(result.actions.find((a) => a.action === 'fix_missing_sizes')?.status).toBe('applied');
+    expect(await db.select({ id: tasks.id, size: tasks.size }).from(tasks)).toEqual([
+      { id: 'T1', size: 'medium' },
+    ]);
+    const check = checkStorageMigration(tmpDir);
+    expect(check.details.tasksDbSize).not.toBe(stale.length);
+  });
+
+  it('a repair that throws after the backup fails the run and keeps the backup in the result (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const { getNativeDb } = await import('../store/sqlite.js');
+    const db = await openLiveStore();
+    db.insert(tasks)
+      .values({
+        id: 'T1',
+        title: 'Done',
+        type: 'task',
+        status: 'done',
+        pipelineStage: 'contribution',
+      })
+      .run();
+    // The size repair writes; the completion-time write after it is refused by the store.
+    getNativeDb(tmpDir)?.exec(
+      "CREATE TRIGGER test_refuse_completed_at BEFORE UPDATE OF completed_at ON tasks_tasks BEGIN SELECT RAISE(ABORT, 'store is busy'); END",
+    );
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(false);
+    const byAction = new Map(result.actions.map((a) => [a.action, a]));
+    const backupId = /Backed up the store as (\S+) before/.exec(
+      byAction.get('repair_snapshot')?.details ?? '',
+    )?.[1];
+    expect(readdirSync(join(cleoDir, 'backups', 'sqlite'))).toContain(`cleo.db.${backupId}`);
+    expect(byAction.get('fix_missing_sizes')?.status).toBe('applied');
+    expect(byAction.get('fix_completed_at')?.status).toBe('error');
+    expect(byAction.get('fix_completed_at')?.details).toContain('store is busy');
+    expect(byAction.get('fix_completed_at')?.details).toContain(backupId);
+    expect(result.errors.some((e) => e.includes('fix_completed_at failed'))).toBe(true);
+  });
+
+  it('the backup taken before a repair rotates no older backup out (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const { createBackup } = await import('../system/backup.js');
+    const { runAllRepairs } = await import('../repair.js');
+    const db = await openLiveStore();
+    db.insert(tasks).values({ id: 'T1', title: 'One', type: 'task', size: 'small' }).run();
+    // Fill the rotating window: plain snapshots rotate among themselves.
+    for (let i = 0; i < 10; i++) await createBackup(tmpDir);
+    const stored = () =>
+      readdirSync(join(cleoDir, 'backups', 'sqlite')).filter((f) => f.startsWith('cleo.db.'));
+    const older = stored();
+    expect(older.length).toBeGreaterThan(1);
+
+    db.insert(tasks).values({ id: 'T2', title: 'No size', type: 'task' }).run();
+    const repairs = await runAllRepairs(tmpDir, false);
+
+    expect(repairs[0]).toMatchObject({ action: 'repair_snapshot', status: 'applied' });
+    // Every backup that was there is still there, and the new one beside them.
+    expect(older.filter((file) => !stored().includes(file))).toEqual([]);
+    expect(stored()).toHaveLength(older.length + 1);
+  });
+
+  it('--clear-false-completed-at without any task store is an error that names it (T16897)', async () => {
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: true, clearFalseCompletedAt: true });
+
+    expect(result.success).toBe(false);
+    expect(result.actions.find((a) => a.action === 'clear_false_completed_at')).toMatchObject({
+      status: 'error',
+      details: `--clear-false-completed-at found no task store in ${realpathSync(cleoDir)}, so nothing could be cleared`,
+    });
+  });
+
+  it('clears a completion time stamped on a cancelled task only when asked, with a receipt (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    const cancelled = { type: 'task', status: 'cancelled', pipelineStage: 'cancelled' } as const;
+    db.insert(tasks)
+      .values([
+        // Stamped by the old repair: after the cancellation, two sharing one instant.
+        {
+          ...cancelled,
+          id: 'T1',
+          title: 'Stamped',
+          size: 'small',
+          cancelledAt: '2026-03-05T00:00:00.000Z',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+        {
+          ...cancelled,
+          id: 'T2',
+          title: 'Stamped too',
+          size: 'small',
+          cancelledAt: '2026-04-01T00:00:00.000Z',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+        // Completed, then cancelled: a true completion time.
+        {
+          ...cancelled,
+          id: 'T3',
+          title: 'Done first',
+          size: 'small',
+          cancelledAt: '2026-03-05T00:00:00.000Z',
+          completedAt: '2026-03-01T00:00:00.000Z',
+        },
+        // No cancellation time: cannot be judged.
+        {
+          ...cancelled,
+          id: 'T4',
+          title: 'Undated',
+          size: 'small',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+        // A date without a time, and a time that cannot be read (the schema
+        // only demands a leading YYYY-MM-DD): not comparable.
+        {
+          ...cancelled,
+          id: 'T5',
+          title: 'Date only',
+          size: 'small',
+          cancelledAt: '2026-03-05',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+        {
+          ...cancelled,
+          id: 'T6',
+          title: 'Unreadable',
+          size: 'small',
+          cancelledAt: '2026-13-45T99:99:99',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+      ])
+      .run();
+    const completedAt = async () =>
+      (
+        await db
+          .select({ id: tasks.id, completedAt: tasks.completedAt })
+          .from(tasks)
+          .orderBy(tasks.id)
+      ).map((r) => r.completedAt);
+    const untouched = await completedAt();
+
+    // An ordinary upgrade never runs it.
+    const ordinary = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(ordinary.actions.some((a) => a.action === 'clear_false_completed_at')).toBe(false);
+    expect(await completedAt()).toEqual(untouched);
+
+    const preview = await runUpgrade({ cwd: tmpDir, dryRun: true, clearFalseCompletedAt: true });
+    expect(preview.actions.find((a) => a.action === 'clear_false_completed_at')).toMatchObject({
+      status: 'preview',
+      details:
+        'Would clear completedAt on 2 cancelled task(s) with a completion time later than their cancellation (1 distinct time(s)); 4 cancelled task(s) with a completion time left alone',
+    });
+    expect(await completedAt()).toEqual(untouched);
+
+    const applied = await runUpgrade({ cwd: tmpDir, dryRun: false, clearFalseCompletedAt: true });
+    const receipt = applied.actions.find((a) => a.action === 'clear_false_completed_at');
+    expect(receipt?.status).toBe('applied');
+    expect(receipt?.details).toContain('Cleared completedAt on 2 cancelled task(s)');
+    const backupId = /Backed up the store as (\S+) before/.exec(receipt?.details ?? '')?.[1];
+    expect(readdirSync(join(cleoDir, 'backups', 'sqlite'))).toContain(`cleo.db.${backupId}`);
+    // The backup is kept from rotation, and the receipt lists each task with the time it held.
+    const { listSystemBackups } = await import('../system/backup.js');
+    const kept = listSystemBackups(tmpDir).find((b) => b.backupId === backupId);
+    expect(JSON.stringify(kept)).toContain('before clear-false-completed-at');
+    expect(receipt?.receipt).toEqual([
+      { id: 'T1', completedAt: '2026-06-01T10:00:00.000Z' },
+      { id: 'T2', completedAt: '2026-06-01T10:00:00.000Z' },
+    ]);
+    expect(await completedAt()).toEqual([
+      null,
+      null,
+      '2026-03-01T00:00:00.000Z',
+      '2026-06-01T10:00:00.000Z',
+      '2026-06-01T10:00:00.000Z',
+      '2026-06-01T10:00:00.000Z',
+    ]);
+  });
+
+  it('diagnoses a project whose only store is cleo.db (T16897)', async () => {
+    await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+
+    const result = await diagnoseUpgrade({ cwd: tmpDir });
+
+    const byCheck = new Map(result.findings.map((f) => [f.check, f]));
+    expect(byCheck.has('tasks.db')).toBe(false);
+    expect(byCheck.get('tasks.db.columns')?.status).toBe('ok');
+    expect(byCheck.get('tasks.db.journal')?.status).toBe('ok');
+    expect(byCheck.get('tasks.db.integrity')?.status).toBe('ok');
+    expect(byCheck.get('brain.db.tables')?.status).toBe('ok');
+    expect(byCheck.get('brain.db.schema_columns')?.status).toBe('ok');
+    expect(byCheck.get('signaldock.db')?.status).toBe('ok');
+    expect(byCheck.get('conduit.db')?.status).toBe('ok');
+    expect(result.findings.filter((f) => f.status === 'error')).toEqual([]);
+    expect(result.success).toBe(true);
+  });
+
+  // Root reads every directory, so the condition cannot be made there.
+  it.skipIf(process.getuid?.() === 0)(
+    'a .cleo that cannot be read is an error that names it, never a global-only run (T16902)',
+    async () => {
+      const locked = join(realpathSync(tmpDir), '..', `cleo-upgrade-locked-${Date.now()}`);
+      mkdirSync(join(locked, '.cleo'), { recursive: true });
+      mkdirSync(join(locked, '.git'), { recursive: true });
+      chmodSync(join(locked, '.cleo'), 0o000);
+      const steps: string[] = [];
+      try {
+        const result = await runUpgrade({
+          cwd: locked,
+          dryRun: false,
+          globalWhenNoProject: true,
+          onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+        });
+        expect(result.scope).toBe('project');
+        expect(result.success).toBe(false);
+        expect(result.actions).toHaveLength(1);
+        expect(result.actions[0]?.status).toBe('error');
+        expect(result.actions[0]?.details).toContain(join(locked, '.cleo'));
+        expect(result.actions[0]?.details).toContain('cannot be read (EACCES)');
+        expect(steps).toEqual(['project:storage']);
+      } finally {
+        chmodSync(join(locked, '.cleo'), 0o755);
+        rmSync(locked, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('outside a project, a flag that needs a project is refused by name (T16902)', async () => {
+    const outside = join(tmpDir, '..', `cleo-upgrade-outside-${Date.now()}`);
+    mkdirSync(outside, { recursive: true });
+    const steps: string[] = [];
+    try {
+      const result = await runUpgrade({
+        cwd: outside,
+        dryRun: false,
+        globalWhenNoProject: true,
+        projectOnlyFlags: ['--name'],
+        onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+      });
+      expect(result.success).toBe(false);
+      expect(result.actions).toHaveLength(1);
+      expect(result.actions[0]?.details).toBe(
+        `--name needs a CLEO project, and none was found in ${realpathSync(outside)} or above it`,
+      );
+      // Nothing ran: no global step either.
+      expect(steps).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the structural repairs in a project whose only store is cleo.db (T16897)', async () => {
+    // The first run creates the live store; it never creates the tasks.db decoy.
+    await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(existsSync(join(cleoDir, 'cleo.db'))).toBe(true);
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    const preflight = result.actions.find((a) => a.action === 'storage_preflight');
+    expect(preflight?.details).toContain('SQLite storage active');
+    expect(preflight?.details).not.toContain('No data found');
+    const repairs = result.actions.map((a) => a.action);
+    expect(repairs).toContain('fix_missing_sizes');
+    expect(repairs).toContain('fix_completed_at');
+    expect(result.scope).toBe('project');
+  });
+
+  it('outside every project it upgrades the global data alone and says so (T16902)', async () => {
+    const outside = join(tmpDir, '..', `cleo-upgrade-outside-${Date.now()}`);
+    mkdirSync(outside, { recursive: true });
+    const steps: string[] = [];
+    try {
+      const result = await runUpgrade({
+        cwd: outside,
+        dryRun: false,
+        globalWhenNoProject: true,
+        onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+      });
+
+      expect(result.scope).toBe('global');
+      expect(result.success).toBe(true);
+      expect(result.errors).toEqual([]);
+      expect(steps).toEqual(['global:global']);
+      const notice = result.actions.find((a) => a.action === 'project_upgrade');
+      expect(notice?.status).toBe('skipped');
+      expect(notice?.details).toContain(`No CLEO project found in ${realpathSync(outside)}`);
+      expect(notice?.fix).toContain('cd into a CLEO project');
+      const ran = result.actions.map((a) => a.action);
+      expect(ran).toContain('orchestrator_registration');
+      expect(ran).toContain('global_schemas');
+      expect(ran).toContain('ensure_signaldock_db');
+      // No project step ran, and nothing was created where the run started.
+      expect(ran).not.toContain('storage_preflight');
+      expect(ran).not.toContain('gitignore_integrity');
+      expect(existsSync(join(outside, '.cleo'))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('a caller that names a project still fails outside one, at the first step (T16902)', async () => {
+    const outside = join(tmpDir, '..', `cleo-upgrade-outside-${Date.now()}`);
+    mkdirSync(outside, { recursive: true });
+    const steps: string[] = [];
+    try {
+      const result = await runUpgrade({
+        cwd: outside,
+        dryRun: false,
+        onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.actions).toEqual([
+        expect.objectContaining({ action: 'storage_preflight', status: 'error' }),
+      ]);
+      expect(steps).toEqual(['project:storage']);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('reports the steps of a project run in the order they start (T16902)', async () => {
+    const steps: string[] = [];
+    await runUpgrade({
+      cwd: tmpDir,
+      dryRun: true,
+      onStep: (step) => steps.push(`${step.scope}:${step.phase}`),
+    });
+    expect(steps).toEqual(['project:storage', 'project:repairs', 'project:maintenance']);
+  });
+
   it('repairs legacy sibling defaults only with the explicit migration option and reports the backup', async () => {
     const path = join(cleoDir, 'config.json');
     writeFileSync(path, JSON.stringify({ hierarchy: { maxDepth: 3, maxSiblings: 0 } }));
@@ -686,7 +1497,7 @@ describe('runUpgrade structural parity', () => {
     const result = await runUpgrade({ cwd: tmpDir, dryRun: true });
 
     expect(result.success).toBe(true);
-    expect(result.actions.some((a) => a.action === 'stale_json_cleanup')).toBe(false);
+    expect(result.actions.some((a) => a.action === 'legacy_json_files')).toBe(false);
     expect(existsSync(join(cleoDir, 'tasks.json'))).toBe(true);
   });
 

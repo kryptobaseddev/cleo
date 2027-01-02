@@ -14,6 +14,8 @@
  */
 
 import {
+  accessSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -21,7 +23,8 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import type { UpgradeScope } from '@cleocode/contracts';
 import { migrateHierarchyDefaults, migrateLegacyConfigFile } from './config/legacy-keys.js';
 import { CleoError } from './errors.js';
 import { ensureGitHooks } from './hooks.js';
@@ -40,8 +43,10 @@ import {
   getGlobalConfigPath,
   getProjectRoot,
   resolveCleoDir,
+  tryResolveCleoDir,
 } from './paths.js';
 import { readProjectInfoAtDirectory } from './project-scope.js';
+import type { RepairAction } from './repair.js';
 import {
   createUpgradeFileJournal,
   type UpgradeFileChange,
@@ -61,7 +66,12 @@ import { cleanProjectSchemas, ensureGlobalSchemas } from './schema-management.js
 import { acquireLock, forceCheckpointBeforeOperation, type ReleaseFn } from './store/index.js';
 import { describeSnapshotMiss } from './store/snapshot-gate.js';
 // applyPerfPragmas no longer needed here — openCleoDb applies SSoT pragmas (T9189)
-import { checkStorageMigration, type PreflightResult } from './system/storage-preflight.js';
+import {
+  assessLegacyJson,
+  checkStorageMigration,
+  findTaskStorePath,
+  type PreflightResult,
+} from './system/storage-preflight.js';
 
 /** A single upgrade action with status. */
 export interface UpgradeAction {
@@ -70,10 +80,28 @@ export interface UpgradeAction {
   details: string;
   reason?: string;
   fix?: string;
+  /** Rows a data repair cleared, with the value each held (T16897). */
+  receipt?: ReadonlyArray<{ id: string; completedAt: string }>;
+}
+
+export type { UpgradeScope };
+
+/**
+ * A step an upgrade run has just started, in the order it runs. A project run
+ * reports `storage`, `repairs`, then `maintenance`; a global-only run reports
+ * `global`. A run that stops early reports no later step.
+ */
+export interface UpgradeStep {
+  /** What the run covers. */
+  scope: UpgradeScope;
+  /** The step that started. */
+  phase: 'storage' | 'repairs' | 'maintenance' | 'global';
 }
 
 /** Full upgrade result. */
 export interface UpgradeResult {
+  /** What the run covered (T16902). */
+  scope: UpgradeScope;
   success: boolean;
   upToDate: boolean;
   dryRun: boolean;
@@ -145,6 +173,13 @@ export interface DiagnoseResult {
  * @param options.trackCleoFiles  Remove the project's own ignore rule for `.cleo/`, so the CLEO files
  *   can be tracked (T16780). Without it that rule is left alone.
  * @param options.githubTemplates  Write the missing GitHub issue and PR templates (T16780)
+ * @param options.globalWhenNoProject  Outside every CLEO project, run the global part alone and
+ *   say so, instead of failing (T16902). Callers that name a project they expect leave it off.
+ * @param options.projectOnlyFlags  Flags the caller was given that need a project; outside every
+ *   project the run is refused and names them, whatever `globalWhenNoProject` says (T16902)
+ * @param options.clearFalseCompletedAt  Also clear the completion time an older repair stamped on
+ *   cancelled tasks (T16897); off by default
+ * @param options.onStep  Called as each step starts, so a caller shows only what ran (T16902)
  * @param options.cwd  Project directory override
  */
 export async function runUpgrade(
@@ -160,6 +195,10 @@ export async function runUpgrade(
     cantParses?: (cantPath: string) => Promise<boolean>;
     trackCleoFiles?: boolean;
     githubTemplates?: boolean;
+    globalWhenNoProject?: boolean;
+    projectOnlyFlags?: readonly string[];
+    clearFalseCompletedAt?: boolean;
+    onStep?: (step: UpgradeStep) => void;
     cwd?: string;
   } = {},
 ): Promise<UpgradeResult> {
@@ -169,7 +208,39 @@ export async function runUpgrade(
   const errors: string[] = [];
   let storageMigrationResult: UpgradeResult['storageMigration'];
 
+  // T16902: outside every project there is no project part; the global part still runs.
+  if (options.globalWhenNoProject && tryResolveCleoDir(options.cwd) === null) {
+    const searchedFrom = resolve(options.cwd ?? process.cwd()); // CWD-OK: no project exists here; this names where the search for one started
+    const flags = options.projectOnlyFlags ?? [];
+    if (flags.length > 0) {
+      const details = `${flags.join(', ')} ${flags.length === 1 ? 'needs' : 'need'} a CLEO project, and none was found in ${searchedFrom} or above it`;
+      return failedBeforeProject(isDryRun, {
+        action: 'project_upgrade',
+        status: 'error',
+        details,
+        fix: 'cd into a CLEO project and run the command there',
+      });
+    }
+    return runGlobalOnlyUpgrade(
+      searchedFrom,
+      isDryRun,
+      options.includeGlobal ?? false,
+      options.onStep,
+    );
+  }
+
   // ── Step 1: Pre-flight storage check ──────────────────────────────
+  options.onStep?.({ scope: 'project', phase: 'storage' });
+  // T16902: a `.cleo` that cannot be read is an error that names it.
+  const unreadable = unreadableCleoDir(options.cwd);
+  if (unreadable !== null) {
+    return failedBeforeProject(isDryRun, {
+      action: 'storage_preflight',
+      status: 'error',
+      details: `The project directory ${unreadable.path} cannot be read (${unreadable.code})`,
+      fix: `Make ${unreadable.path} readable for your user, then run \`cleo upgrade\` again`,
+    });
+  }
   let preflight: PreflightResult;
   try {
     preflight = checkStorageMigration(options.cwd);
@@ -180,6 +251,7 @@ export async function runUpgrade(
       details: `Pre-flight check failed: ${String(err)}`,
     });
     return {
+      scope: 'project',
       success: false,
       upToDate: false,
       dryRun: isDryRun,
@@ -194,26 +266,138 @@ export async function runUpgrade(
   const cleoDir = resolveCleoDir(options.cwd);
   // T13409: every project file upgrade edits is backed up first and listed.
   const journal = createUpgradeFileJournal(journalRoot(options.cwd, cleoDir), cleoDir);
-  const dbPath = join(cleoDir, 'tasks.db');
-  const dbExists = existsSync(dbPath);
+  // T16897: the live store is `cleo.db`; the preflight resolves it. Only the
+  // JSON migration below still writes the pre-consolidation `tasks.db`.
+  const legacyDbPath = join(cleoDir, 'tasks.db');
+  const legacyDbExists = existsSync(legacyDbPath);
+  const storePath = findTaskStorePath(options.cwd);
+  const liveStoreExists = storePath !== null && storePath !== legacyDbPath;
 
   const legacyRecordCount =
     preflight.details.todoJsonTaskCount +
     preflight.details.archiveJsonTaskCount +
     preflight.details.sessionsJsonCount;
 
-  // Migration needed only if: no DB exists AND JSON has data
-  const needsMigration = !dbExists && legacyRecordCount > 0;
-  // Cleanup needed if: DB exists AND stale JSON files exist
-  const needsCleanup = dbExists && preflight.migrationNeeded;
+  // Migration needed only if: no tasks.db exists AND JSON has data
+  let needsMigration = !legacyDbExists && legacyRecordCount > 0;
+  // T16897: old task files are never deleted. Beside a live `cleo.db` they are
+  // judged by content: an empty store takes the migration (its `tasks.db` is
+  // imported when the store is next opened); otherwise the files stay and are
+  // named, with whether the store holds every entry of theirs.
+  const legacyFileList = (
+    [
+      ['todo.json', preflight.details.todoJsonExists, preflight.details.todoJsonTaskCount],
+      [
+        'todo-archive.json',
+        preflight.details.archiveJsonExists,
+        preflight.details.archiveJsonTaskCount,
+      ],
+      ['sessions.json', preflight.details.sessionsJsonExists, preflight.details.sessionsJsonCount],
+    ] as const
+  ).filter(([, exists]) => exists);
+  const legacyFileNames = legacyFileList.map(([name]) => name);
+  const legacyFiles = legacyFileList
+    .map(([name, , count]) => `${name} (${count} ${count === 1 ? 'entry' : 'entries'})`)
+    .join(', ');
+  const maybeNotTakenOver = (why: string): UpgradeAction => {
+    const details = `Old task files, maybe never taken over: ${legacyFiles}. ${why} Nothing was deleted.`;
+    return {
+      action: 'legacy_json_files',
+      status: 'skipped',
+      details,
+      reason: details,
+      fix: 'Check these files under .cleo/ against `cleo list`; they stay until you remove them.',
+    };
+  };
+  let legacyJsonAction: UpgradeAction | null = null;
+  // Entries with an id that the live store lacks; `null` when there is no live store to ask.
+  let missingFromStore: number | null = null;
+  if (legacyFiles.length > 0 && liveStoreExists) {
+    needsMigration = false;
+    try {
+      const coverage =
+        legacyRecordCount > 0
+          ? await assessLegacyJson(options.cwd)
+          : { withId: 0, covered: 0, withoutId: 0, storeTasks: 0 };
+      const missing = coverage.withId - coverage.covered;
+      missingFromStore = missing;
+      const unchecked =
+        coverage.withoutId > 0
+          ? ` ${coverage.withoutId} entries have no id and could not be checked.`
+          : '';
+      if (missing <= 0) {
+        legacyJsonAction = {
+          action: 'legacy_json_files',
+          status: 'skipped',
+          details: `Old task files, all entry ids present in the store (ids compared, not contents): ${legacyFiles}.${unchecked} Nothing was deleted.`,
+        };
+      } else if (coverage.storeTasks === 0 && !legacyDbExists) {
+        // The migration writes `tasks.db`, which reaches `cleo.db` only through
+        // the import on the next open. When that import is switched off or
+        // sealed, migrating would leave a `tasks.db` nothing reads.
+        const exodusOff = ['1', 'true'].includes(process.env.CLEO_DISABLE_EXODUS_ON_OPEN ?? '');
+        let blocked: string | null = null;
+        if (exodusOff) {
+          blocked =
+            'CLEO_DISABLE_EXODUS_ON_OPEN is set, which switches off the import into cleo.db';
+        } else {
+          // Asked as the import itself asks (store path and handle), so a
+          // marker it would refuse is refused here too.
+          try {
+            const { hasExodusCompleteMarker } = await import('./store/exodus/archive.js');
+            const { getNativeDb } = await import('./store/sqlite.js');
+            const native = getNativeDb(getProjectRoot(options.cwd));
+            if (hasExodusCompleteMarker('project', options.cwd, storePath, native ?? undefined)) {
+              blocked = 'this store is sealed as already migrated, so it takes no further import';
+            }
+          } catch (err) {
+            blocked = `the migration marker of this store could not be read (${err instanceof Error ? err.message : String(err)})`;
+          }
+        }
+        if (blocked === null) {
+          needsMigration = true;
+        } else {
+          const paths = legacyFileNames.map((name) => join(cleoDir, name)).join(', ');
+          const details = `Old task files hold ${missing} entries that are not in cleo.db, and they cannot be taken over: ${blocked}. Nothing was changed; the files stay at ${paths}.`;
+          legacyJsonAction = {
+            action: 'storage_migration',
+            status: 'error',
+            details,
+            fix: exodusOff
+              ? 'Unset CLEO_DISABLE_EXODUS_ON_OPEN and run `cleo upgrade` again'
+              : 'No command takes these files over for such a store yet (tracked as T16888); keep the files.',
+          };
+          errors.push(details);
+        }
+      } else {
+        legacyJsonAction = maybeNotTakenOver(
+          `${missing} of ${coverage.withId} entries are not in the store.${unchecked}`,
+        );
+      }
+    } catch (err) {
+      legacyJsonAction = maybeNotTakenOver(
+        `They could not be compared with the store (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  } else if (legacyFiles.length > 0 && legacyDbExists) {
+    legacyJsonAction = maybeNotTakenOver(
+      'This project has no cleo.db yet, so they could not be compared with it.',
+    );
+  }
+
+  // What a pending migration is about, in words that hold beside a live store too.
+  const pendingMigration =
+    missingFromStore !== null
+      ? `${missingFromStore} entries in old task files are not in cleo.db (${legacyFiles})`
+      : preflight.summary;
 
   if (needsMigration) {
     if (isDryRun) {
       actions.push({
         action: 'storage_migration',
         status: 'preview',
-        details: preflight.summary,
-        fix: preflight.fix ?? undefined,
+        details: pendingMigration,
+        fix: 'cleo upgrade',
       });
     } else if (autoMigrate) {
       // Auto-migrate with SAFE backup-first approach.
@@ -239,6 +423,7 @@ export async function runUpgrade(
           });
           errors.push('Cannot acquire migration lock: Another migration is currently in progress');
           return {
+            scope: 'project',
             success: false,
             upToDate: false,
             dryRun: isDryRun,
@@ -275,6 +460,7 @@ export async function runUpgrade(
           });
           errors.push(rewriteRefusal.message);
           return {
+            scope: 'project',
             success: false,
             upToDate: false,
             dryRun: isDryRun,
@@ -529,11 +715,13 @@ export async function runUpgrade(
       }
     } else {
       // autoMigrate=false: just report
+      // T16897: said with a reason, so a caller that hides routine skips shows it.
       actions.push({
         action: 'storage_migration',
         status: 'skipped',
-        details: preflight.summary,
-        fix: preflight.fix ?? undefined,
+        details: pendingMigration,
+        reason: pendingMigration,
+        fix: 'cleo upgrade',
       });
     }
   } else {
@@ -541,28 +729,96 @@ export async function runUpgrade(
       action: 'storage_preflight',
       status: 'skipped',
       details: preflight.summary,
-      reason: dbExists
-        ? 'SQLite DB exists and is accessible — no migration needed. Use --diagnose for column/migration validation.'
-        : 'No legacy JSON data found and no DB exists — nothing to migrate.',
+      reason:
+        storePath !== null
+          ? 'SQLite DB exists and is accessible — no migration needed. Use --diagnose for column/migration validation.'
+          : 'No legacy JSON data found and no DB exists — nothing to migrate.',
     });
+  }
+  if (legacyJsonAction) actions.push(legacyJsonAction);
+
+  // T16897: beside a live `cleo.db` the migration counts only once the
+  // entries are in `cleo.db` itself, not in the `tasks.db` it wrote.
+  const migrated = actions.find((a) => a.action === 'storage_migration' && a.status === 'applied');
+  if (migrated && liveStoreExists) {
+    let lacking: string | null = null;
+    try {
+      // Like with like: entries with an id against the ids the store holds.
+      const coverage = await assessLegacyJson(options.cwd);
+      const missing = coverage.withId - coverage.covered;
+      if (missing > 0) lacking = `cleo.db still lacks ${missing} of ${coverage.withId} entries`;
+    } catch (err) {
+      lacking = `cleo.db could not be read afterwards (${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (lacking !== null) {
+      migrated.status = 'error';
+      migrated.details = `The old task files were migrated into ${legacyDbPath}, but ${lacking}. The old task files are untouched.`;
+      migrated.fix = 'Run `cleo doctor superseded-store`';
+      errors.push(migrated.details);
+      if (storageMigrationResult) storageMigrationResult.migrated = false;
+    }
   }
 
   // ── Step 2: SQLite structural repairs ────────────────────────────
   // Direct Drizzle SQL updates — no TaskFile loading required.
-  if (existsSync(dbPath)) {
+  options.onStep?.({ scope: 'project', phase: 'repairs' });
+  const hasTaskStore = findTaskStorePath(options.cwd) !== null;
+  if (hasTaskStore) {
+    // T16897: every result is kept as it returns, so a repair that throws
+    // later cannot drop a backup or a repair that was already applied.
+    const repairActions: RepairAction[] = [];
+    let thrown: string | null = null;
     try {
-      const { runAllRepairs } = await import('./repair.js');
-      const repairActions = await runAllRepairs(options.cwd, isDryRun);
-      for (const ra of repairActions) {
-        actions.push({ ...ra, status: ra.status as UpgradeAction['status'] });
+      const { repairFalseCompletedAtOnCancelled, runAllRepairs } = await import('./repair.js');
+      repairActions.push(...(await runAllRepairs(options.cwd, isDryRun)));
+      // Asked for by name only; it has its own receipt and reuses a backup just taken.
+      if (options.clearFalseCompletedAt) {
+        const snapshot = repairActions.find(
+          (a) => a.action === 'repair_snapshot' && a.status === 'applied',
+        );
+        repairActions.push(
+          await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun, snapshot),
+        );
       }
-    } catch {
-      // DB may not exist yet. Not an error.
+    } catch (err) {
+      thrown = err instanceof Error ? err.message : String(err);
     }
+    for (const ra of repairActions) {
+      // The repair asked for by name fails the run when it had rows to clear and did not run.
+      const refused =
+        ra.action === 'clear_false_completed_at' &&
+        ra.status === 'skipped' &&
+        ra.reason !== undefined;
+      if (ra.status === 'error' || refused) {
+        actions.push({ ...ra, status: 'error' });
+        errors.push(ra.reason ?? ra.details);
+      } else {
+        actions.push(ra);
+      }
+    }
+    if (thrown !== null) {
+      const wrote = repairActions.some((a) => a.status === 'applied');
+      if (wrote || options.clearFalseCompletedAt) {
+        const details = `A repair failed${wrote ? ' after the store was changed' : ''}: ${thrown}`;
+        actions.push({ action: 'structural_repairs', status: 'error', details });
+        errors.push(details);
+      } else {
+        actions.push({
+          action: 'structural_repairs',
+          status: 'skipped',
+          details: 'The structural repairs did not run',
+          reason: `structural repairs failed: ${thrown}`,
+        });
+      }
+    }
+  } else if (options.clearFalseCompletedAt) {
+    const details = `--clear-false-completed-at found no task store in ${cleoDir}, so nothing could be cleared`;
+    actions.push({ action: 'clear_false_completed_at', status: 'error', details });
+    errors.push(details);
   }
 
   // ── Step 2a: Sequence state migration (.sequence/.sequence.json -> SQLite) ──
-  if (existsSync(dbPath)) {
+  if (hasTaskStore) {
     const legacySequenceFiles = ['.sequence', '.sequence.json'].filter((f) =>
       existsSync(join(cleoDir, f)),
     );
@@ -576,70 +832,19 @@ export async function runUpgrade(
         });
       } else {
         try {
-          const { showSequence } = await import('./sequence/index.js');
-          const sequence = await showSequence(options.cwd);
+          // The legacy files are renamed to `.migrated`, as before; nothing is deleted.
+          const { migrateLegacySequence } = await import('./sequence/index.js');
+          const counter = await migrateLegacySequence(options.cwd);
           actions.push({
             action: 'sequence_migration',
             status: 'applied',
-            details: `Migrated legacy sequence state to SQLite (counter=${String(sequence.counter ?? 0)}).`,
+            details: `Migrated legacy sequence state to SQLite (counter=${String(counter ?? 0)}).`,
           });
         } catch (err) {
           actions.push({
             action: 'sequence_migration',
             status: 'error',
             details: `Failed to migrate sequence state: ${String(err)}`,
-          });
-        }
-      }
-    }
-  }
-
-  // ── Step 2b: Stale JSON file cleanup (post-migration) ────────────
-  // If tasks.db exists and there are stale legacy files, safely backup and delete them
-  // so they don't trigger false positives or cause confusion.
-  if (needsCleanup) {
-    const staleJsonFiles = [
-      'todo.json',
-      'sessions.json',
-      'todo-archive.json',
-      '.sequence',
-      '.sequence.json',
-    ];
-    const foundStale = staleJsonFiles.filter((f) => existsSync(join(cleoDir, f)));
-
-    if (foundStale.length > 0) {
-      if (isDryRun) {
-        actions.push({
-          action: 'stale_json_cleanup',
-          status: 'preview',
-          details: `Would backup and delete ${foundStale.length} legacy JSON file(s): ${foundStale.join(', ')}`,
-        });
-      } else {
-        try {
-          // Backup stale files first
-          const backupDir = join(cleoDir, '.backups', `legacy-json-${Date.now()}`);
-          mkdirSync(backupDir, { recursive: true });
-          for (const f of foundStale) {
-            const src = join(cleoDir, f);
-            copyFileSync(src, join(backupDir, f));
-          }
-
-          // Delete the originals
-          const { unlinkSync } = await import('node:fs');
-          for (const f of foundStale) {
-            unlinkSync(join(cleoDir, f));
-          }
-
-          actions.push({
-            action: 'stale_json_cleanup',
-            status: 'applied',
-            details: `Deleted ${foundStale.length} legacy JSON file(s) (backed up to ${backupDir})`,
-          });
-        } catch (err) {
-          actions.push({
-            action: 'stale_json_cleanup',
-            status: 'error',
-            details: `Failed to clean up legacy JSON files: ${String(err)}`,
           });
         }
       }
@@ -742,110 +947,9 @@ export async function runUpgrade(
     }
   }
 
-  // ── Step 3: Global ~/.cleo check ──────────────────────────────────
-  if (options.includeGlobal) {
-    try {
-      const globalDir = getCleoHome();
-      const globalPreflight = checkStorageMigration(join(globalDir, '..'));
-      if (globalPreflight.migrationNeeded) {
-        actions.push({
-          action: 'global_storage_check',
-          status: isDryRun ? 'preview' : 'skipped',
-          details: `Global (~/.cleo): ${globalPreflight.summary}`,
-          fix: globalPreflight.fix ?? undefined,
-        });
-      } else {
-        actions.push({
-          action: 'global_storage_check',
-          status: 'skipped',
-          details: `Global (~/.cleo): ${globalPreflight.summary}`,
-        });
-      }
-    } catch {
-      // Global check is best-effort
-    }
-  }
-
-  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
-  try {
-    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
-      await import('./llm/global-config-migration.js');
-    if (isDryRun) {
-      if (hasPendingGlobalConfigMigration()) {
-        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
-        actions.push({
-          action: 'global_config_migration',
-          status: 'preview',
-          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
-        });
-      }
-    } else {
-      const mig = migrateGlobalConfig();
-      if (mig.migrated) {
-        const conflictNote =
-          mig.conflicts.length > 0
-            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
-            : '';
-        actions.push({
-          action: 'global_config_migration',
-          status: 'applied',
-          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
-        });
-      } else if (mig.skippedReason === 'error') {
-        actions.push({
-          action: 'global_config_migration',
-          status: 'error',
-          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
-          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
-        });
-        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
-      }
-    }
-  } catch (err) {
-    actions.push({
-      action: 'global_config_migration',
-      status: 'skipped',
-      details: 'Global config migration did not run',
-      reason: err instanceof Error ? err.message : String(err),
-      fix: 'cleo config migrate',
-    });
-  }
-
-  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
-  // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
-  // a thrown error is a skipped step with its reason and fix.
-  try {
-    const { registerOrchestrator } = await import('./system/orchestrator.js');
-    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
-    if (reg.outcome === 'invalid') {
-      actions.push({
-        action: 'orchestrator_registration',
-        status: 'skipped',
-        details: `orchestrator record ${reg.path} left unchanged`,
-        reason: `orchestrator record ${reg.path}: ${reg.reason}`,
-        fix: `mv ${JSON.stringify(reg.path)} ${JSON.stringify(`${reg.path}.invalid`)} && cleo orchestrator register`,
-      });
-    } else {
-      actions.push({
-        action: 'orchestrator_registration',
-        status:
-          reg.outcome === 'created'
-            ? 'applied'
-            : reg.outcome === 'would-create'
-              ? 'preview'
-              : 'skipped',
-        details: `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
-      });
-    }
-  } catch (err) {
-    actions.push({
-      action: 'orchestrator_registration',
-      status: 'skipped',
-      details: 'orchestrator registration did not run',
-      reason: `orchestrator registration failed: ${err instanceof Error ? err.message : String(err)}`,
-      fix: 'cleo orchestrator register',
-    });
-  }
+  // ── Step 3: global config, storage check and orchestrator (shared with a global-only run)
+  options.onStep?.({ scope: 'project', phase: 'maintenance' });
+  await globalConfigActions(isDryRun, options.includeGlobal ?? false, actions, errors);
 
   // ── Step 4a: the project's own rule for .cleo/ (T16780) ──────────
   // Removed only on request, and then never quietly: an error here is reported.
@@ -1256,22 +1360,7 @@ export async function runUpgrade(
       });
     }
 
-    // Install global schemas
-    try {
-      const schemasResult = ensureGlobalSchemas();
-      actions.push({
-        action: 'global_schemas',
-        status: schemasResult.installed + schemasResult.updated > 0 ? 'applied' : 'skipped',
-        details: `Installed ${schemasResult.installed} schemas (${schemasResult.updated} updated)`,
-      });
-    } catch (err) {
-      actions.push({
-        action: 'global_schemas',
-        status: 'error',
-        details: `Global schemas install failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo upgrade',
-      });
-    }
+    globalSchemasAction(actions);
 
     // Clean deprecated project schemas
     try {
@@ -1350,28 +1439,7 @@ export async function runUpgrade(
       });
     }
 
-    // Initialize/upgrade signaldock.db for global agent identity (T224 / T310)
-    // signaldock.db is global-only since T310 — do NOT pass cwd/projectRoot.
-    // Project-local messaging uses conduit.db (see ensureConduitDb below).
-    try {
-      const { ensureGlobalAgentRegistryDb } = await import('./store/agent-registry-store.js');
-      const sdResult = await ensureGlobalAgentRegistryDb();
-      actions.push({
-        action: 'ensure_signaldock_db',
-        status: sdResult.action === 'created' ? 'applied' : 'skipped',
-        details:
-          sdResult.action === 'created'
-            ? 'signaldock.db created with full schema'
-            : 'signaldock.db schema verified',
-      });
-    } catch (err) {
-      actions.push({
-        action: 'ensure_signaldock_db',
-        status: 'error',
-        details: `Global agent registry ensure failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo doctor migrations',
-      });
-    }
+    await globalAgentRegistryAction(actions);
 
     // Initialize conduit.db for project-tier agent messaging (T310)
     try {
@@ -1550,34 +1618,7 @@ export async function runUpgrade(
       });
     }
 
-    // Install core skills. T13409: provider skill dirs only gain or refresh
-    // links into CLEO's own store; a user's file or foreign link is reported.
-    try {
-      const skillsCreated: string[] = [];
-      const skillsWarnings: string[] = [];
-      await initCoreSkills(skillsCreated, skillsWarnings);
-      if (skillsCreated.length > 0) {
-        actions.push({
-          action: 'core_skills',
-          status: 'applied',
-          details: skillsCreated.join(', '),
-        });
-      }
-      if (skillsWarnings.length > 0) {
-        actions.push({
-          action: 'core_skills',
-          status: 'skipped',
-          details: skillsWarnings.join('; '),
-        });
-      }
-    } catch (err) {
-      actions.push({
-        action: 'core_skills',
-        status: 'error',
-        details: `Core skills install failed: ${err instanceof Error ? err.message : String(err)}`,
-        fix: 'cleo doctor global-delivery --repair',
-      });
-    }
+    await coreSkillsActions(actions);
 
     // Register with NEXUS
     try {
@@ -1820,6 +1861,122 @@ export async function runUpgrade(
   // T12326: project credentials off the path-bound KDF (idempotent; dry-run previews).
   actions.push(...(await credentialKdfMigrationActions(getProjectRoot(options.cwd), isDryRun)));
 
+  return buildUpgradeResult(
+    'project',
+    isDryRun,
+    actions,
+    errors,
+    journal.changes,
+    storageMigrationResult,
+  );
+}
+
+/**
+ * Upgrade the global data alone, for a run started outside every CLEO project
+ * (T16902). Runs the global-tier steps a project run also runs and names the
+ * project part it left out.
+ *
+ * @param searchedFrom - Directory the search for a project started from.
+ * @param isDryRun - Preview instead of writing.
+ * @param includeGlobal - Also report the global storage check.
+ * @param onStep - Called as the step starts.
+ * @returns The upgrade result, with `scope: 'global'`.
+ */
+async function runGlobalOnlyUpgrade(
+  searchedFrom: string,
+  isDryRun: boolean,
+  includeGlobal: boolean,
+  onStep?: (step: UpgradeStep) => void,
+): Promise<UpgradeResult> {
+  const actions: UpgradeAction[] = [];
+  const errors: string[] = [];
+  onStep?.({ scope: 'global', phase: 'global' });
+  const details = `No CLEO project found in ${searchedFrom} or above it, so only the global part ran (global config, orchestrator record, global schemas, agent registry, core skills)`;
+  actions.push({
+    action: 'project_upgrade',
+    status: 'skipped',
+    details,
+    reason: details,
+    fix: 'cd into a CLEO project and run `cleo upgrade` there',
+  });
+  await globalConfigActions(isDryRun, includeGlobal, actions, errors);
+  if (isDryRun) {
+    actions.push({
+      action: 'global_maintenance',
+      status: 'preview',
+      details: 'Would install global schemas, verify the global agent registry and core skills',
+    });
+  } else {
+    globalSchemasAction(actions);
+    await globalAgentRegistryAction(actions);
+    await coreSkillsActions(actions);
+  }
+  return buildUpgradeResult('global', isDryRun, actions, errors, []);
+}
+
+/**
+ * Result of a run that failed before any project step ran.
+ *
+ * @param isDryRun - Whether the run was a preview.
+ * @param action - The one error action.
+ * @returns A failed upgrade result.
+ */
+function failedBeforeProject(isDryRun: boolean, action: UpgradeAction): UpgradeResult {
+  return {
+    scope: 'project',
+    success: false,
+    upToDate: false,
+    dryRun: isDryRun,
+    actions: [action],
+    applied: 0,
+    errors: [action.details],
+    fileChanges: [],
+  };
+}
+
+/**
+ * Find a project `.cleo` directory that exists but cannot be read or entered.
+ *
+ * @param cwd - Project directory.
+ * @returns The directory and the error code, or `null` when it is readable,
+ *   absent, or its resolution fails for another reason (the pre-flight reports that).
+ */
+function unreadableCleoDir(cwd: string | undefined): { path: string; code: string } | null {
+  let cleoDir: string | null;
+  try {
+    cleoDir = tryResolveCleoDir(cwd);
+  } catch {
+    return null;
+  }
+  if (cleoDir === null || !existsSync(cleoDir)) return null;
+  try {
+    accessSync(cleoDir, constants.R_OK | constants.X_OK);
+    return null;
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err ? String(err.code) : 'unreadable';
+    return { path: cleoDir, code };
+  }
+}
+
+/**
+ * Build the result of an upgrade run from its actions.
+ *
+ * @param scope - What the run covered.
+ * @param isDryRun - Whether the run was a preview.
+ * @param actions - Every action the run recorded.
+ * @param errors - Every error the run recorded.
+ * @param fileChanges - Project files the run changed.
+ * @param storageMigration - Storage migration sub-result, when one ran.
+ * @returns The upgrade result.
+ */
+function buildUpgradeResult(
+  scope: UpgradeScope,
+  isDryRun: boolean,
+  actions: UpgradeAction[],
+  errors: string[],
+  fileChanges: UpgradeFileChange[],
+  storageMigration?: UpgradeResult['storageMigration'],
+): UpgradeResult {
   const appliedActions = actions.filter((a) => a.status === 'applied');
   const skippedActions = actions.filter((a) => a.status === 'skipped');
   const errorActions = actions.filter((a) => a.status === 'error');
@@ -1835,13 +1992,14 @@ export async function runUpgrade(
   }
 
   return {
+    scope,
     success: !hasErrors,
     upToDate,
     dryRun: isDryRun,
     actions,
     applied: appliedActions.length,
     errors,
-    fileChanges: journal.changes,
+    fileChanges,
     summary: {
       checked: actions.length,
       applied: appliedActions.length,
@@ -1849,8 +2007,220 @@ export async function runUpgrade(
       errors: errorActions.length,
       warnings: summaryWarnings,
     },
-    storageMigration: storageMigrationResult,
+    storageMigration,
   };
+}
+
+/**
+ * Global-tier steps that run before project maintenance: the optional global
+ * storage check, the global config migration (T15338) and the system-tier
+ * orchestrator registration (T15166). None needs a project.
+ *
+ * @param isDryRun - Preview instead of writing.
+ * @param includeGlobal - Also report the global storage check.
+ * @param actions - Receives the actions.
+ * @param errors - Receives the errors.
+ */
+async function globalConfigActions(
+  isDryRun: boolean,
+  includeGlobal: boolean,
+  actions: UpgradeAction[],
+  errors: string[],
+): Promise<void> {
+  // ── Step 3: Global ~/.cleo check ──────────────────────────────────
+  if (includeGlobal) {
+    try {
+      const globalDir = getCleoHome();
+      const globalPreflight = checkStorageMigration(join(globalDir, '..'));
+      if (globalPreflight.migrationNeeded) {
+        actions.push({
+          action: 'global_storage_check',
+          status: isDryRun ? 'preview' : 'skipped',
+          details: `Global (~/.cleo): ${globalPreflight.summary}`,
+          fix: globalPreflight.fix ?? undefined,
+        });
+      } else {
+        actions.push({
+          action: 'global_storage_check',
+          status: 'skipped',
+          details: `Global (~/.cleo): ${globalPreflight.summary}`,
+        });
+      }
+    } catch {
+      // Global check is best-effort
+    }
+  }
+
+  // ── Step 3a: Global config migration to canonical OS config dir (T15338) ─
+  try {
+    const { hasPendingGlobalConfigMigration, legacyGlobalConfigPaths, migrateGlobalConfig } =
+      await import('./llm/global-config-migration.js');
+    if (isDryRun) {
+      if (hasPendingGlobalConfigMigration()) {
+        const sources = legacyGlobalConfigPaths().filter((p) => existsSync(p));
+        actions.push({
+          action: 'global_config_migration',
+          status: 'preview',
+          details: `Would migrate legacy global config (${sources.join(', ')}) to ${getGlobalConfigPath()}`,
+        });
+      }
+    } else {
+      const mig = migrateGlobalConfig();
+      if (mig.migrated) {
+        const conflictNote =
+          mig.conflicts.length > 0
+            ? `; kept target values for ${mig.conflicts.length} conflicting key(s): ${mig.conflicts.join(', ')}`
+            : '';
+        actions.push({
+          action: 'global_config_migration',
+          status: 'applied',
+          details: `${mig.merged ? 'Merged' : 'Migrated'} global config from ${mig.migratedSources.join(', ')} to ${mig.targetPath}${conflictNote}`,
+        });
+      } else if (mig.skippedReason === 'error') {
+        actions.push({
+          action: 'global_config_migration',
+          status: 'error',
+          details: `Global config migration failed: ${mig.error ?? 'unknown error'}`,
+          fix: 'Inspect your global config JSON files and run `cleo config migrate`.',
+        });
+        errors.push(`global_config_migration: ${mig.error ?? 'unknown error'}`);
+      }
+    }
+  } catch (err) {
+    actions.push({
+      action: 'global_config_migration',
+      status: 'skipped',
+      details: 'Global config migration did not run',
+      reason: err instanceof Error ? err.message : String(err),
+      fix: 'cleo config migrate',
+    });
+  }
+
+  // ── Step 3b: system-tier orchestrator registration (T15166) ──────
+  // Never fails the upgrade (spec cleo-orchestrator §5): an invalid record or
+  // a thrown error is a skipped step with its reason and fix.
+  try {
+    const { registerOrchestrator } = await import('./system/orchestrator.js');
+    const reg = await registerOrchestrator({ trigger: 'upgrade', dryRun: isDryRun });
+    if (reg.outcome === 'invalid') {
+      actions.push({
+        action: 'orchestrator_registration',
+        status: 'skipped',
+        details: `orchestrator record ${reg.path} left unchanged`,
+        reason: `orchestrator record ${reg.path}: ${reg.reason}`,
+        fix: `mv ${JSON.stringify(reg.path)} ${JSON.stringify(`${reg.path}.invalid`)} && cleo orchestrator register`,
+      });
+    } else {
+      actions.push({
+        action: 'orchestrator_registration',
+        status:
+          reg.outcome === 'created'
+            ? 'applied'
+            : reg.outcome === 'would-create'
+              ? 'preview'
+              : 'skipped',
+        details: `orchestrator '${reg.record?.name}' ${reg.outcome} (${reg.path})`,
+      });
+    }
+  } catch (err) {
+    actions.push({
+      action: 'orchestrator_registration',
+      status: 'skipped',
+      details: 'orchestrator registration did not run',
+      reason: `orchestrator registration failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo orchestrator register',
+    });
+  }
+}
+
+/**
+ * Install the global schemas.
+ *
+ * @param actions - Receives the action.
+ */
+function globalSchemasAction(actions: UpgradeAction[]): void {
+  // Install global schemas
+  try {
+    const schemasResult = ensureGlobalSchemas();
+    actions.push({
+      action: 'global_schemas',
+      status: schemasResult.installed + schemasResult.updated > 0 ? 'applied' : 'skipped',
+      details: `Installed ${schemasResult.installed} schemas (${schemasResult.updated} updated)`,
+    });
+  } catch (err) {
+    actions.push({
+      action: 'global_schemas',
+      status: 'error',
+      details: `Global schemas install failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo upgrade',
+    });
+  }
+}
+
+/**
+ * Create or verify the global agent registry.
+ *
+ * @param actions - Receives the action.
+ */
+async function globalAgentRegistryAction(actions: UpgradeAction[]): Promise<void> {
+  // Initialize/upgrade signaldock.db for global agent identity (T224 / T310)
+  // signaldock.db is global-only since T310 — do NOT pass cwd/projectRoot.
+  // Project-local messaging uses conduit.db (see ensureConduitDb below).
+  try {
+    const { ensureGlobalAgentRegistryDb } = await import('./store/agent-registry-store.js');
+    const sdResult = await ensureGlobalAgentRegistryDb();
+    actions.push({
+      action: 'ensure_signaldock_db',
+      status: sdResult.action === 'created' ? 'applied' : 'skipped',
+      details:
+        sdResult.action === 'created'
+          ? 'signaldock.db created with full schema'
+          : 'signaldock.db schema verified',
+    });
+  } catch (err) {
+    actions.push({
+      action: 'ensure_signaldock_db',
+      status: 'error',
+      details: `Global agent registry ensure failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo doctor migrations',
+    });
+  }
+}
+
+/**
+ * Install the core skills into CLEO's own store and link them for each provider.
+ *
+ * @param actions - Receives the actions.
+ */
+async function coreSkillsActions(actions: UpgradeAction[]): Promise<void> {
+  // Install core skills. T13409: provider skill dirs only gain or refresh
+  // links into CLEO's own store; a user's file or foreign link is reported.
+  try {
+    const skillsCreated: string[] = [];
+    const skillsWarnings: string[] = [];
+    await initCoreSkills(skillsCreated, skillsWarnings);
+    if (skillsCreated.length > 0) {
+      actions.push({
+        action: 'core_skills',
+        status: 'applied',
+        details: skillsCreated.join(', '),
+      });
+    }
+    if (skillsWarnings.length > 0) {
+      actions.push({
+        action: 'core_skills',
+        status: 'skipped',
+        details: skillsWarnings.join('; '),
+      });
+    }
+  } catch (err) {
+    actions.push({
+      action: 'core_skills',
+      status: 'error',
+      details: `Core skills install failed: ${err instanceof Error ? err.message : String(err)}`,
+      fix: 'cleo doctor global-delivery --repair',
+    });
+  }
 }
 
 /**
@@ -1934,10 +2304,14 @@ async function credentialKdfMigrationActions(
  *
  * Unlike bare `cleo upgrade` which skips checks that "look OK",
  * --diagnose validates:
- * - tasks.db: all required columns present via PRAGMA table_info
- * - tasks.db: migration journal entries match local migration files
- * - brain.db: migration journal entries match local migration files
- * - brain.db: expected tables exist
+ * - task store: all required columns present via PRAGMA table_info
+ * - task store: migration journal entries match local migration files
+ * - brain tables: migration journal entries match local migration files
+ * - brain tables: expected tables exist
+ *
+ * The stores are the consolidated `cleo.db` (project and global), or the
+ * separate database files of a version before it (T16897). Check names keep
+ * their `tasks.db.` / `brain.db.` prefixes.
  * - Stale/orphaned journal entries detected and reported
  *
  * Read-only: does not modify any data.
@@ -1947,11 +2321,11 @@ async function credentialKdfMigrationActions(
 export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<DiagnoseResult> {
   const findings: DiagnoseFinding[] = [];
   const cleoDir = resolveCleoDir(options.cwd);
-  const dbPath = join(cleoDir, 'tasks.db');
   const brainDbPath = join(cleoDir, 'brain.db');
 
-  // ── tasks.db column validation ──
-  if (existsSync(dbPath)) {
+  // ── task store column validation ──
+  // T16897: the live store is `cleo.db`, whose tasks table is `tasks_tasks`.
+  if (findTaskStorePath(options.cwd) !== null) {
     try {
       const { getNativeDb, getDb } = await import('./store/sqlite.js');
       const projectRoot = getProjectRoot(options.cwd);
@@ -1960,7 +2334,14 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
 
       if (nativeDb) {
         // Check required columns
-        const columns = nativeDb.prepare('PRAGMA table_info(tasks)').all() as Array<{
+        const tasksTable = nativeDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tasks_tasks', 'tasks') ORDER BY name DESC LIMIT 1",
+          )
+          .get() as { name?: string } | undefined;
+        const columns = nativeDb
+          .prepare(`PRAGMA table_info(${tasksTable?.name ?? 'tasks'})`)
+          .all() as Array<{
           name: string;
         }>;
         const existingCols = new Set(columns.map((c: { name: string }) => c.name));
@@ -2063,13 +2444,16 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
     findings.push({
       check: 'tasks.db',
       status: 'error',
-      details: 'tasks.db not found',
+      details: 'No task store found (.cleo/cleo.db)',
       fix: 'Run: cleo init',
     });
   }
 
-  // ── brain.db validation ──
-  if (existsSync(brainDbPath)) {
+  // ── brain validation ──
+  // T16897: the brain tables live in the consolidated `cleo.db`; a standalone
+  // `brain.db` is the store of a version before it.
+  const { getBrainDbPath } = await import('./store/memory-sqlite.js');
+  if (existsSync(getBrainDbPath(options.cwd)) || existsSync(brainDbPath)) {
     try {
       const { getBrainNativeDb, getBrainDb } = await import('./store/memory-sqlite.js');
       await getBrainDb(options.cwd);
@@ -2231,35 +2615,40 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
   }
 
   // ── signaldock.db validation ──
+  // T16897: the agent registry is global (the global `cleo.db`); a project
+  // `signaldock.db` is the store of a version before that.
+  const { getGlobalAgentRegistryDbPath } = await import('./store/agent-registry-store.js');
   const signaldockDbPath = join(cleoDir, 'signaldock.db');
-  if (existsSync(signaldockDbPath)) {
+  if (existsSync(getGlobalAgentRegistryDbPath()) || existsSync(signaldockDbPath)) {
     findings.push({
       check: 'signaldock.db',
       status: 'ok',
-      details: 'signaldock.db exists',
+      details: 'agent registry store exists',
     });
   } else {
     findings.push({
       check: 'signaldock.db',
       status: 'warning',
-      details: 'signaldock.db not found',
+      details: 'agent registry store not found',
       fix: 'Run: cleo upgrade',
     });
   }
 
   // ── conduit.db validation ──
+  // T16897: project messaging lives in the consolidated `cleo.db`.
+  const { getConduitDbPath } = await import('./store/conduit-sqlite.js');
   const conduitDbPath = join(cleoDir, 'conduit.db');
-  if (existsSync(conduitDbPath)) {
+  if (existsSync(getConduitDbPath(getProjectRoot(options.cwd))) || existsSync(conduitDbPath)) {
     findings.push({
       check: 'conduit.db',
       status: 'ok',
-      details: 'conduit.db exists',
+      details: 'conduit store exists',
     });
   } else {
     findings.push({
       check: 'conduit.db',
       status: 'warning',
-      details: 'conduit.db not found',
+      details: 'conduit store not found',
       fix: 'Run: cleo upgrade',
     });
   }

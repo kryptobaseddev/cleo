@@ -38,6 +38,7 @@ import { cantParses } from '../lib/cant-parses.js';
 import { negatedFlag } from '../lib/negated-flag.js';
 import { createSelfUpdateProgress } from '../progress.js';
 import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
+import { warnSkippedWithReason } from './upgrade.js';
 
 const execAsync = promisify(execFile);
 
@@ -540,6 +541,8 @@ async function runPostUpdateDiagnostics(opts?: {
     if (!opts?.skipUpgrade) {
       const result = await runUpgrade({ autoMigrate: false, cantParses });
       const hasActionErrors = result.actions.some((action) => action.status === 'error');
+      // T16897: a skip that says why (entries not in the store) is shown even when nothing was applied.
+      warnSkippedWithReason(result.actions);
 
       if (result.applied > 0 || result.errors.length > 0 || !result.success || hasActionErrors) {
         // Show structured output of each action taken
