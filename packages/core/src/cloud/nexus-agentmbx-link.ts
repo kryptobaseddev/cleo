@@ -48,6 +48,10 @@
  *    `details.enrolmentId`, and the host links to it, so a link that failed
  *    after its enrolment, or a host a session enrolled, recovers next run.
  *
+ * The host key signs its enrolment (T16169): public keys are public, so the
+ * signature is what shows that this host asks. {@link enrolmentProof} fetches a
+ * nonce and AgentMBX signs it. An older AgentMBX or Nexus enrols without one.
+ *
  * Every skipped or failed step carries its reason and the repair
  * {@link AGENTMBX_LINK_FIX}, and the last attempt's reasons are recorded under
  * the CLEO home; `cleo cloud status` and `cleo doctor` show both
@@ -65,8 +69,11 @@ import { z } from 'zod';
 import {
   linkAgentMbxFromCleo,
   linkAgentMbxNexus,
+  MBX_ENROL_PROOF_MIN_VERSION,
+  type MbxNexusStatus,
   type MbxRunner,
   readAgentMbxAccountState,
+  readAgentMbxEnrolProof,
   readAgentMbxHostJwk,
   readAgentMbxNexusStatus,
 } from '../orchestrate/agentmbx.js';
@@ -92,6 +99,9 @@ export const NEXUS_IDENTITY_ASSERTION_TIMEOUT_MS = 15_000;
 
 /** The Nexus endpoint that creates a host enrolment with the device credential (T15015). */
 export const NEXUS_HOST_ENROLMENTS_PATH = '/v1/host/enrolments';
+
+/** The Nexus endpoint that issues the nonce a host signs for its enrolment (T16169). */
+export const NEXUS_HOST_ENROLMENT_CHALLENGE_PATH = `${NEXUS_HOST_ENROLMENTS_PATH}/challenge`;
 
 /** Options for {@link linkAgentMbxAfterLogin} and {@link ensureAgentMbxLinked}. */
 export interface NexusAgentMbxLinkOptions extends NexusDeviceFlowOptions {
@@ -126,6 +136,11 @@ const enrolmentAnswerSchema = z
   })
   .refine((a) => a.enrolment_id !== undefined || a.id !== undefined, 'no enrolment id');
 
+/** The nonce of the challenge answer. It becomes a process argument, so it may not look like an option. */
+const challengeAnswerSchema = z.looseObject({
+  nonce: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/),
+});
+
 /** A result with no host id. */
 function outcome(
   state: NexusAgentMbxLinkResult['state'],
@@ -150,14 +165,15 @@ function timedFetch(opts: NexusAgentMbxLinkOptions): FetchLike {
   return (input, init) => base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
 }
 
-/** The device bearer for the origin, or `null` when not signed in there. */
+/** The device bearer and its user for the origin, or `null` when not signed in there. */
 async function deviceBearer(
   opts: NexusAgentMbxLinkOptions,
   apiUrl: string,
-): Promise<string | null> {
+): Promise<{ bearer: string; userId: string } | null> {
   try {
     const handle = await ensureNexusDeviceCredential({ ...opts, apiUrl });
-    return handle.device.currentBearer();
+    const bearer = handle.device.currentBearer();
+    return bearer === null ? null : { bearer, userId: handle.device.userId };
   } catch (err) {
     if (err instanceof NexusAccountError && err.code === 'E_NEXUS_NOT_SIGNED_IN') return null;
     throw err;
@@ -239,6 +255,54 @@ function presenceOf(
   return { state, reason, enrolmentId };
 }
 
+/** Whether Nexus refused with this `details.reason`. */
+function refusedFor(err: unknown, reason: string): boolean {
+  return err instanceof NexusError && err.details?.['reason'] === reason;
+}
+
+/** Whether two spellings (base64 or base64url) name the same key. */
+function sameKey(a: string, b: string): boolean {
+  return Buffer.from(a, 'base64url').equals(Buffer.from(b, 'base64url'));
+}
+
+/**
+ * The host key's signature over a fresh Nexus nonce (T16169), or `null` when this Nexus or this AgentMBX does not
+ * know signed enrolments yet. Throws when AgentMBX signed with other keys than the ones being enrolled.
+ */
+async function enrolmentProof(
+  opts: NexusAgentMbxLinkOptions,
+  http: Http,
+  apiUrl: string,
+  userId: string,
+  host: MbxNexusStatus,
+): Promise<{ nonce: string; signature: string } | null> {
+  let nonce: string;
+  try {
+    const challenge = await http.request(
+      'POST',
+      NEXUS_HOST_ENROLMENT_CHALLENGE_PATH,
+      challengeAnswerSchema,
+      { ed25519_pub: standardBase64(host.ed25519Pub) },
+    );
+    nonce = challenge.nonce;
+  } catch (err) {
+    if (err instanceof NexusError && (err.status === 404 || err.status === 405)) return null;
+    throw err;
+  }
+  // No `org_id` is sent with the enrolment, which Nexus reads as the personal organization.
+  const signed = await readAgentMbxEnrolProof(
+    { apiUrl, org: 'personal', userId, nonce },
+    opts.runner,
+  );
+  if (!signed.ok) return null;
+  const { signature, ed25519Pub, x25519Pub } = signed.value;
+  if (!sameKey(ed25519Pub, host.ed25519Pub) || !sameKey(x25519Pub, host.x25519Pub)) {
+    // @sync-invariant none:validation refuses before anything is enrolled
+    throw new Error('AgentMBX signed with other keys than the ones it reported');
+  }
+  return { nonce, signature };
+}
+
 /**
  * The presence step: a Nexus host enrolment made with the device credential,
  * then `agentmbx nexus link`. Skipped when presence already goes to this origin.
@@ -246,7 +310,7 @@ function presenceOf(
 async function linkPresence(
   opts: NexusAgentMbxLinkOptions,
   apiUrl: string,
-  bearer: string,
+  { bearer, userId }: { bearer: string; userId: string },
 ): Promise<NexusAgentMbxPresenceResult> {
   const status = await readAgentMbxNexusStatus(opts.runner);
   if (!status.ok) return presenceOf('skipped', status.warning);
@@ -260,11 +324,20 @@ async function linkPresence(
       fetch: timedFetch(opts),
       maxAttempts: 1,
     });
-    const answer = await http.request('POST', NEXUS_HOST_ENROLMENTS_PATH, enrolmentAnswerSchema, {
-      host_name: s.hostName,
-      platform: opts.platform ?? process.platform,
-      ed25519_pub: standardBase64(s.ed25519Pub),
-      x25519_pub: standardBase64(s.x25519Pub),
+    const enrol = async () => {
+      const proof = await enrolmentProof(opts, http, apiUrl, userId, s);
+      return http.request('POST', NEXUS_HOST_ENROLMENTS_PATH, enrolmentAnswerSchema, {
+        host_name: s.hostName,
+        platform: opts.platform ?? process.platform,
+        ed25519_pub: standardBase64(s.ed25519Pub),
+        x25519_pub: standardBase64(s.x25519Pub),
+        ...(proof ? { proof } : {}),
+      });
+    };
+    const answer = await enrol().catch((err: unknown) => {
+      // The nonce lives five minutes: one more try with a new one.
+      if (refusedFor(err, 'host-proof-expired')) return enrol();
+      throw err;
     });
     enrolmentId = answer.enrolment_id ?? answer.id ?? '';
   } catch (err) {
@@ -272,6 +345,11 @@ async function linkPresence(
     if (existing !== null) {
       // Enrolled earlier (a session, or a run whose link step failed): link to it.
       enrolmentId = existing;
+    } else if (refusedFor(err, 'host-proof-required')) {
+      return presenceOf(
+        'failed',
+        `Cleo Nexus needs this host to sign its enrolment: install agentmbx ${MBX_ENROL_PROOF_MIN_VERSION} or newer`,
+      );
     } else if (
       err instanceof NexusError &&
       err.status === 404 &&
@@ -314,9 +392,9 @@ export async function linkAgentMbxAfterLogin(
       return outcome('skipped', 'device credentials are off (CLEO_NEXUS_DEVICE=0)');
     }
     const apiUrl = resolveNexusApiUrl(opts.apiUrl);
-    const bearer = await deviceBearer(opts, apiUrl);
-    if (bearer === null) return outcome('skipped', `not signed in to Cleo Nexus at ${apiUrl}`);
-    return await linkAccount(opts, apiUrl, bearer);
+    const device = await deviceBearer(opts, apiUrl);
+    if (device === null) return outcome('skipped', `not signed in to Cleo Nexus at ${apiUrl}`);
+    return await linkAccount(opts, apiUrl, device.bearer);
   } catch (err) {
     return outcome('failed', describeNexusFailure(err));
   }
@@ -369,16 +447,16 @@ export async function ensureAgentMbxLinked(
     const account = await readAgentMbxAccountState(opts.runner);
     if (!account.ok && account.missing) return withFix(outcome('skipped', account.warning));
     const apiUrl = resolveNexusApiUrl(opts.apiUrl);
-    const bearer = await deviceBearer(opts, apiUrl);
-    if (bearer === null) {
+    const device = await deviceBearer(opts, apiUrl);
+    if (device === null) {
       return withFix(outcome('skipped', `not signed in to Cleo Nexus at ${apiUrl}`));
     }
     // An unreadable account state (an older agentmbx) is tried, never assumed linked.
     const accountResult =
       account.ok && account.value === 'linked'
         ? outcome('linked', null)
-        : await linkAccount(opts, apiUrl, bearer);
-    const presence = await linkPresence(opts, apiUrl, bearer);
+        : await linkAccount(opts, apiUrl, device.bearer);
+    const presence = await linkPresence(opts, apiUrl, device);
     return withFix({ ...accountResult, presence });
   } catch (err) {
     return withFix(outcome('failed', describeNexusFailure(err)));
