@@ -135,6 +135,8 @@ export interface ConduitDocHeadConflict {
    * (T13595)
    */
   readonly winnerVersionUid?: string;
+  /** Versions of earlier conflicts nobody has settled yet, oldest first (T16726). */
+  readonly earlierVersionUids?: readonly string[];
 }
 
 /**

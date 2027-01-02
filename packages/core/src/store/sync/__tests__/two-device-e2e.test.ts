@@ -3135,7 +3135,12 @@ describe('docs reach a second device (T12919)', () => {
         copyBytes('a', 'b');
         copyBytes('b', 'a');
         for (const name of order) {
-          expect(await merge(both[name], name)).toEqual({ merged: 1, conflicted: 0, waiting: 0 });
+          expect(await merge(both[name], name)).toEqual({
+            merged: 1,
+            conflicted: 0,
+            waiting: 0,
+            failed: [],
+          });
         }
         const before = new Set(listConflicts(a.db).map((c) => c.id));
         for (const name of order) await push(both[name], stream);
@@ -3232,6 +3237,153 @@ describe('docs reach a second device (T12919)', () => {
         expect(await read(name), name).toBe(doc('alpha settled', 'beta, a third edit'));
         expect(head(r).conflicts, name).toBe(0);
         expect(openOnHeads(r), name).toBe(0);
+      }
+      expect(head(b)).toEqual(head(a));
+    }, 120_000);
+
+    /** Both devices hold both versions and their bytes; nothing is merged yet. */
+    async function pulledBoth(onA: string, onB: string) {
+      const s = await diverged(onA, onB);
+      for (const r of [s.a, s.b]) await pull(r, s.stream);
+      copyBytes('a', 'b');
+      copyBytes('b', 'a');
+      return s;
+    }
+
+    it('a device that went back to an older text keeps that change', async () => {
+      const onB = doc('alpha 1', 'beta 1').replace('intro', 'intro from B');
+      const { a, b } = await pulledBoth(doc('alpha 0', 'beta 0'), onB);
+      for (const [name, r] of Object.entries({ a, b })) {
+        expect(await merge(r, name), name).toMatchObject({ merged: 1 });
+        expect(await read(name), name).toBe(
+          doc('alpha 0', 'beta 0').replace('intro', 'intro from B'),
+        );
+      }
+      expect(head(b)).toEqual(head(a));
+    }, 120_000);
+
+    it('waits for the bytes of the common ancestor, so a deleted section stays deleted', async () => {
+      const withoutBeta = '# Gate doc\n\nintro\n\n## Alpha\n\nalpha 1\n';
+      const { a, b } = await pulledBoth(withoutBeta, doc('alpha from B', 'beta 1'));
+      const ancestor = join(dir, 'b', '.cleo', 'blobs', 'blobs', sha(doc('alpha 1', 'beta 1')));
+      rmSync(ancestor);
+      expect(await merge(b, 'b')).toMatchObject({ waiting: 1, merged: 0, conflicted: 0 });
+      expect(openOnHeads(b)).toBeGreaterThan(0);
+      copyBytes('a', 'b');
+      for (const [name, r] of Object.entries({ a, b })) {
+        expect(await merge(r, name), name).toMatchObject({ merged: 1 });
+        expect(await read(name), name).toContain('alpha from B');
+        expect(await read(name), name).not.toContain('## Beta');
+      }
+      expect(head(b)).toEqual(head(a));
+    }, 120_000);
+
+    it('a conflict whose version is not here yet waits and stays open', async () => {
+      const { a } = await pulledBoth(doc('alpha from A', 'beta 1'), doc('alpha 1', 'beta from B'));
+      a.db.exec(
+        `UPDATE _sync_conflict SET local_json = replace(local_json, json_extract(local_json, '$.head_version_uid'), 'not-here')
+           WHERE json_extract(local_json, '$.head_version_uid') IS NOT NULL;
+         UPDATE _sync_conflict SET incoming_json = replace(incoming_json, json_extract(incoming_json, '$.head_version_uid'), 'not-here')
+           WHERE json_extract(incoming_json, '$.head_version_uid') IS NOT NULL;`,
+      );
+      const before = openOnHeads(a);
+      expect(await merge(a, 'a')).toMatchObject({ waiting: 1, merged: 0 });
+      expect(openOnHeads(a)).toBe(before);
+    }, 120_000);
+
+    for (const both of [false, true]) {
+      it(`a head put back before a stored merge takes that merge again${both ? ', with its conflict' : ''}`, async () => {
+        const { a } = await pulledBoth(
+          doc('alpha from A', 'beta 1'),
+          both ? doc('alpha from B', 'beta 1') : doc('alpha 1', 'beta from B'),
+        );
+        const before = head(a);
+        await merge(a, 'a');
+        const merged = head(a);
+        const text = await read('a');
+        a.db
+          .prepare(
+            'UPDATE conduit_doc_heads SET head_version_uid = ?, conflict_count = 0, last_conflict_json = NULL',
+          )
+          .run(before.uid);
+        a.db.exec('UPDATE _sync_conflict SET resolved_at = NULL');
+        expect(await merge(a, 'a')).toMatchObject(both ? { conflicted: 1 } : { merged: 1 });
+        expect(head(a).uid).toBe(merged.uid);
+        expect(head(a).conflicts).toBe(both ? 1 : 0);
+        expect(await read('a')).toBe(text);
+      }, 120_000);
+    }
+
+    it('a doc that cannot be merged does not stop the others, and is named', async () => {
+      const { a } = await pulledBoth(doc('alpha from A', 'beta 1'), doc('alpha 1', 'beta from B'));
+      const columns = (table: string) =>
+        (
+          a.db.prepare('SELECT name FROM pragma_table_info(?)').all(table) as Array<{
+            name: string;
+          }>
+        ).map((c) => c.name);
+      /** Copy the rows of a table with some columns set to an expression. */
+      const copy = (table: string, set: Record<string, string>) => {
+        const all = columns(table);
+        a.db.exec(
+          `INSERT INTO ${table} (${all.join(', ')}) SELECT ${all.map((c) => set[c] ?? c).join(', ')} FROM ${table}`,
+        );
+      };
+      // A second doc like the first, whose head has a clock nobody can read. Its conflicts come first.
+      copy('conduit_attachments', { uid: "'bad-doc'", slug: "'bad-doc'", id: "'bad-doc'" });
+      const other = { uid: "'bad-' || uid", attachment_uid: "'bad-doc'" };
+      copy('conduit_attachment_versions', {
+        ...other,
+        id: "'bad-' || id",
+        parent_version_uid: "'bad-' || parent_version_uid",
+      });
+      copy('conduit_doc_heads', {
+        ...other,
+        head_version_uid: "'bad-' || head_version_uid",
+        head_hlc: "'no clock'",
+      });
+      const bad = (json: string) =>
+        `CASE WHEN json_extract(${json}, '$.head_version_uid') IS NULL THEN ${json} ELSE json_set(${json}, '$.head_version_uid', 'bad-' || json_extract(${json}, '$.head_version_uid')) END`;
+      copy('_sync_conflict', {
+        id: '-id',
+        uid: "'bad-' || uid",
+        local_json: bad('local_json'),
+        incoming_json: bad('incoming_json'),
+      });
+      const report = await merge(a, 'a');
+      expect(report).toMatchObject({ merged: 1 });
+      expect(report.failed).toEqual([{ doc: 'bad-doc', reason: expect.any(String) }]);
+      expect(
+        a.db
+          .prepare(
+            "SELECT count(*) AS n FROM conduit_attachment_versions WHERE change_summary LIKE 'merged with version%'",
+          )
+          .get(),
+      ).toEqual({ n: 1 });
+    }, 120_000);
+
+    it('a second conflict does not hide the first', async () => {
+      const { a, b, stream } = await pulledBoth(
+        doc('alpha from A', 'beta 1'),
+        doc('alpha from B', 'beta 1'),
+      );
+      const both = Object.entries({ a, b });
+      for (const [name, r] of both) expect(await merge(r, name)).toMatchObject({ conflicted: 1 });
+      const first = JSON.parse(head(a).last ?? '{}').versionUid;
+      for (const r of [a, b]) await push(r, stream);
+      for (const r of [a, b]) await pull(r, stream);
+      await edit('a', doc('alpha from B', 'beta from A'));
+      await edit('b', doc('alpha from B', 'beta from B'));
+      for (const r of [a, b]) await push(r, stream);
+      for (const r of [a, b]) await pull(r, stream);
+      copyBytes('a', 'b');
+      copyBytes('b', 'a');
+      for (const [name, r] of both) {
+        expect(await merge(r, name), name).toMatchObject({ conflicted: 1 });
+        const last = JSON.parse(head(r).last ?? '{}');
+        expect(last.earlierVersionUids, name).toEqual([first]);
+        expect(last.versionUid, name).not.toBe(first);
+        expect(head(r).conflicts, name).toBe(2);
       }
       expect(head(b)).toEqual(head(a));
     }, 120_000);

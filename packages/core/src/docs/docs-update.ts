@@ -1385,7 +1385,7 @@ export async function updateDocBySlug(
           // @sync-invariant none:input-shape the warning only names a conflict recorded earlier; the update is written
           code: 'W_DOC_CONFLICT_OPEN',
           message:
-            `slug '${slug}' still has an undecided conflict: version ${undecided.versionUid} holds a change the current text lacks. ` +
+            `slug '${slug}' still has an undecided conflict: version ${[...(undecided.earlierVersionUids ?? []), undecided.versionUid].join(', ')} holds a change the current text lacks. ` +
             `Read it (\`cleo docs versions ${slug}\`), then write the text you want with \`--base-version-uid\` and the version you fetched.`,
         });
       }

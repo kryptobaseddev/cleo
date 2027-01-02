@@ -420,6 +420,8 @@ export interface DocsHeadConflictEntry {
   recordedAt: string;
   /** The winning head's version uid at recording time, when recorded. */
   winnerVersionUid?: string;
+  /** Versions of earlier conflicts nobody has settled yet, oldest first. */
+  earlierVersionUids?: string[];
 }
 
 /**

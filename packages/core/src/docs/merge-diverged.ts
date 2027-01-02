@@ -27,6 +27,8 @@ import { eq } from 'drizzle-orm';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
+  type ConduitDocHeadConflict,
+  type ConduitDocHeadRow,
   getConduitDocHead,
   listConduitAttachmentVersions,
   moveConduitDocHead,
@@ -36,8 +38,9 @@ import {
 import { naturalRowUid } from '../store/row-identity.js';
 import { conduitAttachments } from '../store/schema/cleo-project/conduit.js';
 import { getDb } from '../store/sqlite.js';
-import { listConflicts, resolveConflict } from '../store/sync/conflicts.js';
+import { type ConflictRecord, listConflicts, resolveConflict } from '../store/sync/conflicts.js';
 import { encodeHlc, parseHlc, tick } from '../store/sync/hlc.js';
+import { putSyncMeta } from '../store/sync/schema.js';
 import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
 import { joinSections, sectionIds } from './section-merge.js';
 import {
@@ -52,6 +55,8 @@ const HEADS = 'conduit_doc_heads';
 /** `_sync_meta` key: the first pull that merged. Conflicts before it are left as they are. */
 const SINCE_KEY = 'docs.merge_since';
 const VERSIONS = 'conduit_attachment_versions';
+/** How a merge that left a section open ends its summary. Read back by {@link leftOpen}. */
+const RECORDED = 'changed on both, conflict recorded';
 
 /** A version whose uid is known; only a legacy row lacks one. */
 type Version = ConduitAttachmentVersionRow & { readonly uid: string };
@@ -62,8 +67,10 @@ export interface DivergedDocsReport {
   readonly merged: number;
   /** Docs with a section both sides changed. */
   readonly conflicted: number;
-  /** Docs that wait for the bytes of a version. */
+  /** Docs that wait for a version, or for the bytes of one. */
   readonly waiting: number;
+  /** Docs whose merge failed. Nothing was written for them, and the next pull tries again. */
+  readonly failed: ReadonlyArray<{ readonly doc: string; readonly reason: string }>;
 }
 
 /** A text without the line breaks that only say whether another section follows. */
@@ -250,12 +257,60 @@ function tipsOf(versions: readonly Version[], uid: string, inHead: ReadonlySet<s
     .sort((a, b) => (a.uid < b.uid ? -1 : 1));
 }
 
-/** Settle one lost version of a doc. Runs inside the caller's transaction. */
+/** Whether a stored merge left a section open that both sides had changed. */
+const leftOpen = (v: Version): boolean => v.changeSummary?.endsWith(RECORDED) === true;
+
+/** The stored merge that settled a version, if any: one the head holds before any other. */
+function mergeOf(
+  versions: readonly Version[],
+  other: Version,
+  line: readonly Version[],
+): Version | undefined {
+  const all = versions.filter(
+    (v) =>
+      v.parentVersionUid !== null &&
+      v.uid === mergeUid(v.parentVersionUid, other.uid, v.contentHash),
+  );
+  return all.find((v) => line.includes(v)) ?? all[0];
+}
+
+/** The doc's recorded conflict with one more version, the earlier ones still named. */
+function conflictWith(
+  headRow: ConduitDocHeadRow,
+  versionUid: string,
+  winnerVersionUid: string,
+  at: string,
+): ConduitDocHeadConflict {
+  const before =
+    headRow.lastConflictJson === null
+      ? null
+      : (JSON.parse(headRow.lastConflictJson) as ConduitDocHeadConflict);
+  const earlier = before ? [...(before.earlierVersionUids ?? []), before.versionUid] : [];
+  return {
+    versionUid,
+    hlc: headRow.headHlc,
+    recordedAt: at,
+    winnerVersionUid,
+    ...(earlier.length > 0 ? { earlierVersionUids: earlier } : {}),
+  };
+}
+
+/**
+ * Settle one version the head does not hold. Runs inside the caller's transaction.
+ *
+ * @param projectRoot - The project root.
+ * @param docUid - The doc.
+ * @param versions - Every version of the doc.
+ * @param tip - The version to bring in.
+ * @param lost - The version a conflict names: `tip`, or what an earlier merge in `tip` settled.
+ * @returns What came of it.
+ */
 async function settleTip(
   projectRoot: string,
   docUid: string,
   versions: readonly Version[],
   tip: Version,
+  lost: Version,
 ): Promise<'merged' | 'conflicted' | 'waiting'> {
   const byUid = new Map(versions.map((v) => [v.uid, v]));
   const headRow = await getConduitDocHead(projectRoot, docUid);
@@ -266,28 +321,33 @@ async function settleTip(
   const headHlc = encodeHlc(tick(hlc, hlc.phys));
   const headLine = lineOf(byUid, head);
   const tipLine = lineOf(byUid, tip);
-  if (headLine.includes(tip) || head.contentHash === tip.contentHash) return 'merged';
+  if (headLine.includes(tip)) return 'merged';
   if (tipLine.includes(head)) {
-    // The other version builds on the head: it is the newer text.
+    // The other version builds on the head: it is the newer text. A stored merge
+    // that left a section open brings its conflict along.
     await moveConduitDocHead(projectRoot, {
       attachmentUid: docUid,
       headVersionUid: tip.uid,
       headHlc,
       at,
+      ...(leftOpen(tip) ? { conflict: conflictWith(headRow, lost.uid, head.uid, at) } : {}),
     });
-    return 'merged';
+    return leftOpen(tip) ? 'conflicted' : 'merged';
   }
+  if (head.contentHash === tip.contentHash) return 'merged';
   const headSections = versionSectionTexts(projectRoot, head);
   const tipSections = versionSectionTexts(projectRoot, tip);
   if (headSections === null || tipSections === null) return 'waiting';
-  // By content too: two devices can each record the same first text of a doc.
-  const inHead = new Set(headLine.map((v) => v.contentHash));
-  const base = tipLine.find((v) => inHead.has(v.contentHash));
-  const { sections, conflicts } = mergeSections(
-    base ? versionSectionTexts(projectRoot, base) : null,
-    headSections,
-    tipSections,
-  );
+  // By uid: a text that went back to an older one is a change, not the ancestor. By
+  // content only when no version is shared: two devices can each record the same first
+  // text of a doc.
+  const base =
+    tipLine.find((v) => headLine.includes(v)) ??
+    tipLine.find((v) => headLine.some((h) => h.contentHash === v.contentHash));
+  const baseSections = base ? versionSectionTexts(projectRoot, base) : null;
+  // Merged without the ancestor, a deleted section would come back, and only here.
+  if (base && baseSections === null) return 'waiting';
+  const { sections, conflicts } = mergeSections(baseSections, headSections, tipSections);
   const text = joinSections(sections);
   const contentHash = createHash('sha256').update(text, 'utf-8').digest('hex');
   const storageKey = `${contentHash.slice(0, 2)}/${contentHash.slice(2)}.md`;
@@ -305,7 +365,7 @@ async function settleTip(
     tokens: countTokens(text),
     changeSummary:
       conflicts.length > 0
-        ? `version ${tip.uid} of another computer: ${conflicts.join(', ')} changed on both, conflict recorded`
+        ? `version ${tip.uid} of another computer: ${conflicts.join(', ')} ${RECORDED}`
         : `merged with version ${tip.uid} of another computer`,
     derived: {
       uid,
@@ -318,16 +378,7 @@ async function settleTip(
     headVersionUid: uid,
     headHlc,
     at,
-    ...(conflicts.length > 0
-      ? {
-          conflict: {
-            versionUid: tip.uid,
-            hlc: headRow.headHlc,
-            recordedAt: at,
-            winnerVersionUid: head.uid,
-          },
-        }
-      : {}),
+    ...(conflicts.length > 0 ? { conflict: conflictWith(headRow, tip.uid, head.uid, at) } : {}),
   });
   // The bytes of a doc travel with its registry rows. The row starts with the counts it
   // has once it carries the doc's name and owners, so that every device writes the same.
@@ -389,80 +440,101 @@ export async function mergeDivergedDocs(
   stream: string,
   pullStartedAt: string,
 ): Promise<DivergedDocsReport> {
-  db.prepare(
-    'INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
-  ).run(SINCE_KEY, pullStartedAt, pullStartedAt);
-  const since = (
-    db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(SINCE_KEY) as { value: string }
-  ).value;
+  const stored = db.prepare('SELECT value FROM main._sync_meta WHERE key = ?').get(SINCE_KEY) as
+    | { value: string }
+    | undefined;
+  if (!stored) putSyncMeta(db, SINCE_KEY, pullStartedAt, pullStartedAt);
+  const since = stored?.value ?? pullStartedAt;
   const open = listConflicts(db, { open: true, stream }).filter(
     (c) => c.table === HEADS && c.createdAt >= since,
   );
-  const report = { merged: 0, conflicted: 0, waiting: 0 };
+  const report = {
+    merged: 0,
+    conflicted: 0,
+    waiting: 0,
+    failed: [] as Array<{ doc: string; reason: string }>,
+  };
   for (const headUid of new Set(open.map((c) => c.uid))) {
-    const own = open.filter((c) => c.uid === headUid);
-    const lost = own.flatMap((c) => {
-      const values = c.resolution === 'incoming-applied' ? c.local : c.incoming;
-      const uid = values?.['head_version_uid'];
-      return typeof uid === 'string' ? [uid] : [];
-    });
     const doc = db
       .prepare(`SELECT attachment_uid AS uid FROM ${HEADS} WHERE uid = ?`)
       .get(headUid) as { uid: string } | undefined;
     if (!doc) continue;
-    const { done: outcomes, wrote } = await withConduitDocWriteTransaction(
-      projectRoot,
-      async () => {
-        const done: Array<'merged' | 'conflicted' | 'waiting'> = [];
-        let wrote = false;
-        for (const uid of new Set(lost)) {
-          const settled = new Set<string>();
-          for (;;) {
-            const versions = (await listConduitAttachmentVersions(projectRoot, doc.uid)).filter(
-              (v): v is Version => v.uid !== null,
-            );
-            const head = (await getConduitDocHead(projectRoot, doc.uid))?.headVersionUid;
-            const byUid = new Map(versions.map((v) => [v.uid, v]));
-            const headVersion = head === undefined ? undefined : byUid.get(head);
-            const line = headVersion ? lineOf(byUid, headVersion) : [];
-            const tip = tipsOf(versions, uid, new Set(line.map((v) => v.uid))).find(
-              (v) => !settled.has(v.uid),
-            );
-            if (!tip) break;
-            settled.add(tip.uid);
-            // Another device, or an earlier run, may have settled it already.
-            const by = versions.find(
-              (v) =>
-                v.parentVersionUid !== null &&
-                v.uid === mergeUid(v.parentVersionUid, tip.uid, v.contentHash),
-            );
-            if (by && line.includes(by)) {
-              done.push(by.changeSummary?.endsWith('conflict recorded') ? 'conflicted' : 'merged');
-              continue;
-            }
-            const outcome = await settleTip(projectRoot, doc.uid, versions, tip);
-            done.push(outcome);
-            if (outcome !== 'waiting') wrote = true;
-          }
-        }
-        return { done, wrote };
-      },
-    );
-    if (outcomes.includes('waiting')) {
-      report.waiting++;
-      continue;
+    const own = open.filter((c) => c.uid === headUid);
+    try {
+      report[await mergeDoc(projectRoot, db, doc.uid, own)]++;
+    } catch (err) {
+      report.failed.push({
+        doc: doc.uid,
+        reason: err instanceof Error ? err.message : String(err),
+      });
     }
-    const undecided = ((await getConduitDocHead(projectRoot, doc.uid))?.conflictCount ?? 0) > 0;
-    if (outcomes.includes('conflicted') && undecided) {
-      report.conflicted++;
-    } else {
-      const nowIso = new Date().toISOString();
-      for (const c of own) resolveConflict(db, c.id, nowIso);
-      report.merged++;
-    }
-    if (wrote) await nameRowOfHead(projectRoot, doc.uid);
   }
   return report;
+}
+
+/** Merge one doc from its open head conflicts, and close them when nothing is left open. */
+async function mergeDoc(
+  projectRoot: string,
+  db: DatabaseSync,
+  docUid: string,
+  conflicts: readonly ConflictRecord[],
+): Promise<'merged' | 'conflicted' | 'waiting'> {
+  const lost = new Set<string | null>();
+  for (const c of conflicts) {
+    if (!c.columns.includes('head_version_uid')) continue;
+    const uid = (c.resolution === 'incoming-applied' ? c.local : c.incoming)?.['head_version_uid'];
+    lost.add(typeof uid === 'string' ? uid : null);
+  }
+  const { done, wrote } = await withConduitDocWriteTransaction(projectRoot, async () => {
+    const done: Array<'merged' | 'conflicted' | 'waiting'> = [];
+    let wrote = false;
+    for (const uid of lost) {
+      const tried = new Set<string>();
+      for (;;) {
+        const versions = (await listConduitAttachmentVersions(projectRoot, docUid)).filter(
+          (v): v is Version => v.uid !== null,
+        );
+        if (uid === null || !versions.some((v) => v.uid === uid)) {
+          // The version itself is not here: nothing says what was lost.
+          done.push('waiting');
+          break;
+        }
+        const byUid = new Map(versions.map((v) => [v.uid, v]));
+        const headUid = (await getConduitDocHead(projectRoot, docUid))?.headVersionUid;
+        const head = headUid === undefined ? undefined : byUid.get(headUid);
+        const line = head ? lineOf(byUid, head) : [];
+        const inHead = new Set(line.map((v) => v.uid));
+        const tip = tipsOf(versions, uid, inHead).find((v) => !tried.has(v.uid));
+        if (!tip) break;
+        tried.add(tip.uid);
+        // Another device, or an earlier run, may have settled it, and that merge may
+        // itself have been merged since. A head put back before it takes it again.
+        let other = tip;
+        let by = mergeOf(versions, other, line);
+        for (const seen = new Set([tip.uid]); by && !line.includes(by) && !seen.has(by.uid); ) {
+          seen.add(by.uid);
+          other = by;
+          by = mergeOf(versions, other, line);
+        }
+        if (by && line.includes(by)) {
+          done.push(leftOpen(by) ? 'conflicted' : 'merged');
+          continue;
+        }
+        const newest = other === tip ? tip : (tipsOf(versions, other.uid, inHead)[0] ?? other);
+        const outcome = await settleTip(projectRoot, docUid, versions, newest, tip);
+        done.push(outcome);
+        if (outcome !== 'waiting') wrote = true;
+      }
+    }
+    return { done, wrote };
+  });
+  if (wrote) await nameRowOfHead(projectRoot, docUid);
+  if (done.includes('waiting')) return 'waiting';
+  const undecided = ((await getConduitDocHead(projectRoot, docUid))?.conflictCount ?? 0) > 0;
+  if (done.includes('conflicted') && undecided) return 'conflicted';
+  const nowIso = new Date().toISOString();
+  for (const c of conflicts) resolveConflict(db, c.id, nowIso);
+  return 'merged';
 }
 
 /** Put the doc's name, owners and links on the registry row of its merged text. */

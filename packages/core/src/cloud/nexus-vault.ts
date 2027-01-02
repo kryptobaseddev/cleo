@@ -4453,7 +4453,13 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     // T16726: needs those bytes. A failure leaves the doc as the pull left it, for the next one.
     try {
       const { mergeDivergedDocs } = await import('../docs/merge-diverged.js');
-      await mergeDivergedDocs(t.storeRoot, db, t.streamId, startedAt);
+      const { failed } = await mergeDivergedDocs(t.storeRoot, db, t.streamId, startedAt);
+      if (failed.length > 0) {
+        conn.warnings.push({
+          code: 'W_DOC_MERGE_FAILED',
+          message: `${failed.length} document(s) changed on two computers could not be merged and keep the later version; the next sync tries again: ${failed.map((f) => `${f.doc}: ${f.reason}`).join('; ')}`,
+        });
+      }
     } catch (err) {
       conn.warnings.push({
         code: 'W_DOC_MERGE_FAILED',
