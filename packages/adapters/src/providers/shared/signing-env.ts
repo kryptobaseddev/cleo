@@ -159,10 +159,11 @@ export function createSpawnExecGate(
   chmodSync(gateDir, 0o700);
   const releaseFile = join(gateDir, START_GATE_FILES.release);
   const ackFile = join(gateDir, START_GATE_FILES.ack);
+  // An abort wins over a release that is there too: two lookers can disagree for a moment.
   // It ends by itself on an abort, when its folder is gone, and when it was forgotten. Each look
   // starts a program, so after the first seconds it looks once a second.
   const script =
-    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; : > "$1.ack" || exit 75; shift 4; exec "$@"';
+    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; if [ -f "$1.abort" ]; then exit 75; fi; : > "$1.ack" || exit 75; shift 4; exec "$@"';
   let cleaned = false;
   const cleanup = (): void => {
     if (cleaned) return;

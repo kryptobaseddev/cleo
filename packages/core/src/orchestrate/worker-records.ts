@@ -65,7 +65,12 @@ import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { readExecutorSnapshot } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
-import { claimFromColumns, isLiveClaim, taskClaimLeaseMs } from '../store/task-claim.js';
+import {
+  claimClockNow,
+  claimFromColumns,
+  isLiveClaim,
+  taskClaimLeaseMs,
+} from '../store/task-claim.js';
 import { processBoot, processPlace } from '../store/writer-lease.js';
 import type { MbxReleaseProof } from './agentmbx.js';
 import type { MailboxAttempt } from './lead-records.js';
@@ -1452,20 +1457,31 @@ async function updateWorkerSpawn(
  * @param recordId - The record written before the spawn.
  * @param pid - The waiting process.
  * @param cwd - Project root.
- * @throws When the record is not open any more; the caller must end the process.
+ * @throws When the record is not open any more, or its claim is over or was taken over since; the
+ *   caller must end the process.
  */
 export async function saveWorkerProcess(recordId: string, pid: number, cwd: string): Promise<void> {
   const processStartedAt = await readWorkerStartTime(pid);
   const db = await getDb(cwd);
+  // One statement decides: a claim taken over a moment ago leaves no process behind the gate.
+  const claimed = sql`(json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch') IS NULL OR EXISTS (
+    SELECT 1 FROM ${tasksTasks} WHERE ${tasksTasks.id} = ${tasksAgentInstances.taskId}
+      AND ${tasksTasks.claimedBySession} = ${tasksAgentInstances.sessionId}
+      AND ${tasksTasks.claimEpoch} = json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch')
+      AND ${tasksTasks.leaseExpiresAt} > ${claimClockNow()}))`;
   const saved = db
     .update(tasksAgentInstances)
     .set({
       metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.pid', ${pid}, '$.processStartedAt', ${processStartedAt})`,
     })
-    .where(and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt)))
+    .where(
+      and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt), claimed),
+    )
     .run();
-  // @sync-invariant none:local-only a start that lost its record must not run a worker
-  if (Number(saved.changes) !== 1) throw new Error('The record of this start was closed.');
+  if (Number(saved.changes) !== 1) {
+    // @sync-invariant none:local-only a start that lost its record or claim must not run a worker
+    throw new Error('The record of this start was closed, or its claim is over.');
+  }
 }
 
 /**

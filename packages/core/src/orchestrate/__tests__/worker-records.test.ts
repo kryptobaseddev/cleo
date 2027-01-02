@@ -695,6 +695,31 @@ describe('one open worker per task (T16853)', () => {
     expect(gated).toBe(false);
   });
 
+  it('starts no worker of the runner that cannot be recorded (T16849)', async () => {
+    worker.gate = true;
+    let ran = false;
+    worker.beforeReturn = async () => {
+      ran = true;
+    };
+    const { getDb } = await import('../../store/sqlite.js');
+    (await getDb(env.tempDir)).run(
+      "CREATE TRIGGER no_worker_rows BEFORE INSERT ON tasks_agent_instances BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    try {
+      expect(
+        await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+          autoComplete: false,
+          byRunner: true,
+        }),
+      ).toMatchObject({ success: false });
+    } finally {
+      worker.gate = false;
+    }
+    expect(ran).toBe(false);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+  });
+
   it('waits for the running worker when the caller asks for it', async () => {
     await start();
     const first = worker.child;

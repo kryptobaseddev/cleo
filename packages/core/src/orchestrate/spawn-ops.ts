@@ -1962,7 +1962,9 @@ async function executeSpawn(
         cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
       } catch (err) {
         // T16853: another worker has the task; only a record that cannot be written is survived.
-        if (err instanceof CleoError && err.code === ExitCode.TASK_CLAIMED) throw err;
+        // The background runner survives neither: without a record its worker would be uncounted.
+        if (opts.byRunner || (err instanceof CleoError && err.code === ExitCode.TASK_CLAIMED))
+          throw err;
         getLogger('engine:orchestrate').warn(
           { taskId, err: err instanceof Error ? err.message : String(err) },
           'T14359 worker record not stored — SubagentStop fires at spawn',
