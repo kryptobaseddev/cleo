@@ -16,6 +16,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { PlaybookRunResult } from '@cleocode/contracts/operations/playbook';
+import type { WorkerRecord } from '@cleocode/core/orchestrate/worker-records';
 import { actAsOwner } from '@cleocode/core/security/__tests__/owner-session';
 import { createTestDb, type TestDbEnv } from '@cleocode/core/store/__tests__/test-db-helper';
 import { createSession } from '@cleocode/core/store/session-store';
@@ -259,6 +260,11 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
       run: async () => ({ status: 'success', output: { taskId: 'T2' } }),
     };
     const starts: { taskId: string; waits: boolean }[] = [];
+    let said = '';
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
+      said += String(text);
+      return true;
+    });
     vi.doMock('@cleocode/runtime/gateway', () => ({
       orchestrateSpawnExecute: async (
         ...[taskId, , , , , opts]: Parameters<typeof orchestrateSpawnExecute>
@@ -266,6 +272,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
         starts.push({ taskId, waits: opts?.waitForWorker !== undefined });
         if (starts.length > 1) return { success: true, data: {} };
         // The worker of T1 outlasts the longest wait, so the start refuses.
+        opts?.waitForWorker?.onWait?.({ instanceId: 'worker-of-t1', pid: 4242 } as WorkerRecord);
         opts?.waitForWorker?.onLimit?.();
         return { success: false, error: { code: 'E_WORKER_RUNNING', message: 'still works' } };
       },
@@ -278,6 +285,7 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
       );
       expect(result.data).toMatchObject({ terminalStatus: 'completed' });
     } finally {
+      stderr.mockRestore();
       vi.doUnmock('@cleocode/runtime/gateway');
       delete __playbookRuntimeOverrides.deterministicRunner;
     }
@@ -286,6 +294,10 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
       { taskId: 'T1', waits: false },
       { taskId: 'T2', waits: true },
     ]);
+    // Who waits sees for which worker, and for which task.
+    expect(said).toContain(
+      'Step build waits for worker worker-of-t1 (process 4242), which still works on T1.',
+    );
   });
 
   it('playbook.run — missing playbook file returns E_NOT_FOUND envelope', async () => {
