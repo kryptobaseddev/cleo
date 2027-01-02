@@ -37,6 +37,7 @@ import type { DecisionAuditAnswer, DecisionAuditEntry } from '../decide/audit.js
 import type { DecideOptions } from '../decide/client.js';
 import { type DecisionSiteMode, redactThenClip } from '../decide/site.js';
 import { DECISION_CONTRADICTION_DECISION_SITE } from '../decide/sites/registry.js';
+import { swallowed } from '../logger.js';
 
 /**
  * End-to-end budget for the contradiction decision, in milliseconds: module
@@ -376,7 +377,8 @@ export async function askContradictionDecision(
       contradictionProbabilities,
       confident: isConfident(outcome.answers),
     };
-  } catch {
+  } catch (err) {
+    swallowed('decision-contradiction.askContradictionDecision', err);
     return null;
   }
 }

@@ -10,6 +10,7 @@
  */
 
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
+import { swallowed } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import {
@@ -257,7 +258,8 @@ export async function searchSimilarWithStatus(
           break;
         }
       }
-    } catch {
+    } catch (err) {
+      swallowed('brain-similarity.searchSimilarWithStatus', err);
       // Skip entries that fail to resolve
     }
   }

@@ -40,6 +40,7 @@ import {
 import { type EngineResult, engineError } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
+import { swallowed } from '../logger.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
@@ -970,7 +971,8 @@ async function wordEvidence(
       wordsCovered: { best, of: words.length },
       ...(isWeakMatch(words, best, allPartial) ? { weakMatch: true as const } : {}),
     };
-  } catch {
+  } catch (err) {
+    swallowed('engine-compat.wordEvidence', err);
     // The hits stand on their own: no count is better than no answer.
     return {};
   }

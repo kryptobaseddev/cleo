@@ -31,6 +31,7 @@
  * @see docs/spec/stdp-wire-up.md §4.5
  */
 
+import { swallowed } from '../logger.js';
 import { getBrainNativeDb, openProjectBrainNativeDb } from '../store/memory-sqlite.js';
 import {
   type DreamLock,
@@ -153,7 +154,8 @@ function countNewObservations(projectRoot: string, afterTimestamp: string): numb
       )
       .get(afterTimestamp) as { cnt: number } | undefined;
     return row?.cnt ?? 0;
-  } catch {
+  } catch (err) {
+    swallowed('dream-cycle.countNewObservations', err);
     return 0;
   }
 }
@@ -175,7 +177,8 @@ function getLastConsolidationTimestamp(projectRoot: string): string | null {
       )
       .get() as { started_at: string } | undefined;
     return row?.started_at ?? null;
-  } catch {
+  } catch (err) {
+    swallowed('dream-cycle.getLastConsolidationTimestamp', err);
     return null;
   }
 }
@@ -194,7 +197,8 @@ function getLastRetrievalTimestamp(projectRoot: string): string | null {
       .prepare(`SELECT created_at FROM brain_retrieval_log ORDER BY created_at DESC LIMIT 1`)
       .get() as { created_at: string } | undefined;
     return row?.created_at ?? null;
-  } catch {
+  } catch (err) {
+    swallowed('dream-cycle.getLastRetrievalTimestamp', err);
     return null;
   }
 }

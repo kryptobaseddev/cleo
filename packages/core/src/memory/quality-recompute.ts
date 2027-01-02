@@ -11,7 +11,9 @@
  * @module memory/quality-recompute
  * @task T13059
  */
+
 import type { DatabaseSync } from 'node:sqlite';
+import { swallowed } from '../logger.js';
 import {
   CONTRADICTION_EDGE_PENALISED_PROVENANCE,
   DERIVED_QUALITY_TABLES,
@@ -181,7 +183,8 @@ export function recomputeDerivedQualities(
     for (const row of rows) {
       feedback.set(row.entry_id, { success: row.success === 1, failure: row.failure === 1 });
     }
-  } catch {
+  } catch (err) {
+    swallowed('quality-recompute.recomputeDerivedQualities', err);
     haveUsageLog = false; // usage log not created yet: no feedback input
   }
 
@@ -196,7 +199,8 @@ export function recomputeDerivedQualities(
       CONTRADICTION_EDGE_PENALISED_PROVENANCE,
     );
     for (const row of rows) penalties.set(row.from_id, row.n);
-  } catch {
+  } catch (err) {
+    swallowed('quality-recompute.recomputeDerivedQualities', err);
     /* graph table unavailable: no contradiction input */
   }
 
@@ -218,7 +222,8 @@ export function recomputeDerivedQualities(
              WHERE invalid_at IS NULL AND (citation_count > 0${withFeedback})`,
         ),
       );
-    } catch {
+    } catch (err) {
+      swallowed('quality-recompute.recomputeDerivedQualities', err);
       continue; // table or column missing on an old store: best-effort
     }
     for (const row of rows) {

@@ -22,6 +22,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { swallowed } from '../logger.js';
 import { writeJsonFileAtomic } from '../store/file-utils.js';
 import {
   evictMemoriesNative,
@@ -217,7 +218,8 @@ export function evictStaleMemories(
         cutoff,
       );
       for (const row of rows) found.push({ ...row, table });
-    } catch {
+    } catch (err) {
+      swallowed('stale-eviction.evictStaleMemories', err);
       // An old store may lack the table or a column: nothing of it is evicted.
     }
   }

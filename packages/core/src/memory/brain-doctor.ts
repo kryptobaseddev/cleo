@@ -29,6 +29,7 @@
  */
 
 import type { KnowledgeDiagnostic } from '@cleocode/contracts';
+import { swallowed } from '../logger.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { memoryEligibilityClause } from './eligibility.js';
 
@@ -500,7 +501,8 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
         )
         .get() as { started_at?: string } | undefined;
       lastConsolidationAt = consolRow?.started_at ?? null;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeAutoExtractHealth', err);
       // table may not exist
     }
 
@@ -516,7 +518,8 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
       lastConsolidationAt,
       healthy,
     };
-  } catch {
+  } catch (err) {
+    swallowed('brain-doctor.computeAutoExtractHealth', err);
     return undefined;
   }
 }
@@ -554,7 +557,8 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
       for (const row of rows) {
         byOrigin[row.origin_val === '__null__' ? '(unset)' : row.origin_val] = row.cnt;
       }
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // origin column not yet added
     }
 
@@ -566,7 +570,8 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
         )
         .get() as { cnt: number } | undefined;
       verifiedCount = vRow?.cnt ?? 0;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // validated_at not yet added
     }
 
@@ -578,12 +583,14 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
         )
         .get() as { cnt: number } | undefined;
       derivedCount = dRow?.cnt ?? 0;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // provenance_chain not yet added
     }
 
     return { total, byOrigin, verifiedCount, derivedCount };
-  } catch {
+  } catch (err) {
+    swallowed('brain-doctor.computeProvenanceDistribution', err);
     return undefined;
   }
 }

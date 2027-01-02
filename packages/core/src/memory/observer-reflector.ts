@@ -54,7 +54,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { executeForRole } from '../llm/role-executor.js';
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import { memoryEligibilityClause } from './eligibility.js';
 import { addGraphEdge } from './graph-auto-populate.js';
@@ -363,7 +363,8 @@ function fetchSessionObservations(
       `,
       )
       .all(cutoff, OBSERVER_SOURCE, limit) as unknown as RawObservationRow[];
-  } catch {
+  } catch (err) {
+    swallowed('observer-reflector.fetchSessionObservations', err);
     return [];
   }
 }
@@ -408,7 +409,8 @@ function countSessionObservations(sessionId: string | undefined): number {
       .get(cutoff, OBSERVER_SOURCE) as { cnt: number } | undefined;
 
     return row?.cnt ?? 0;
-  } catch {
+  } catch (err) {
+    swallowed('observer-reflector.countSessionObservations', err);
     return 0;
   }
 }
@@ -554,7 +556,8 @@ export async function runObserver(
   try {
     const { getBrainDb } = await import('../store/memory-sqlite.js');
     await getBrainDb(projectRoot);
-  } catch {
+  } catch (err) {
+    swallowed('observer-reflector.runObserver', err);
     return empty;
   }
 
@@ -688,7 +691,8 @@ export async function runReflector(
   try {
     const { getBrainDb } = await import('../store/memory-sqlite.js');
     await getBrainDb(projectRoot);
-  } catch {
+  } catch (err) {
+    swallowed('observer-reflector.runReflector', err);
     return empty;
   }
 
@@ -732,7 +736,8 @@ export async function runReflector(
         )
         .all(cutoff) as unknown as RawObservationRow[];
     }
-  } catch {
+  } catch (err) {
+    swallowed('observer-reflector.runReflector', err);
     return empty;
   }
 

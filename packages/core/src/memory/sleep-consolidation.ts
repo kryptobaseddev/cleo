@@ -61,6 +61,7 @@ import { randomBytes } from 'node:crypto';
 import type { TransportMessage } from '@cleocode/contracts/llm/normalized-response.js';
 import type { ContextEngine } from '@cleocode/contracts/memory/context-engine.js';
 import { executeForRole } from '../llm/role-executor.js';
+import { swallowed } from '../logger.js';
 import { type MemoryEvictionImage, writePlasticityMarkNative } from '../store/memory-accessor.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import { brainPageEdges } from '../store/schema/memory-schema.js';
@@ -1228,7 +1229,8 @@ async function stepGenerateInsights(
           SLEEP_SOURCE,
           now,
         );
-    } catch {
+    } catch (err) {
+      swallowed('sleep-consolidation.stepGenerateInsights', err);
       /* best-effort */
     }
   }

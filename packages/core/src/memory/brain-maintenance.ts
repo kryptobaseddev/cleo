@@ -22,7 +22,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { runDeriverBatch } from '../deriver/consumer.js';
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { reconcileOrphanedRefs } from '../store/cross-db-cleanup.js';
 import { writeJsonFileAtomic } from '../store/file-utils.js';
 import type { MemoryEvictionImage } from '../store/memory-accessor.js';
@@ -318,7 +318,8 @@ export async function runPruneSweep(
       const count = Number(row?.cnt ?? 0);
       wouldInvalidate += count;
       byTable[table] = count;
-    } catch {
+    } catch (err) {
+      swallowed('brain-maintenance.runPruneSweep', err);
       // table may not have prune_candidate column yet — best-effort
       byTable[table] = 0;
     }
@@ -344,7 +345,8 @@ export async function runPruneSweep(
           Math.min(wouldInvalidate, cap - images.length),
         ).map((row) => ({ ...row, table })),
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-maintenance.runPruneSweep', err);
       // best-effort: column may not exist in older schemas
     }
   }

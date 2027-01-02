@@ -20,7 +20,7 @@ import {
 } from '@cleocode/contracts/taxonomy.js';
 import type { DecideOptions } from '../decide/client.js';
 import type { DecisionSiteMode } from '../decide/site.js';
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { taskExistsInTasksDb } from '../store/cross-db-cleanup.js';
 import {
   assertDecisionDemotable,
@@ -598,7 +598,8 @@ export async function adviseDecisionConflicts(
       );
     }
     return result.contradictions;
-  } catch {
+  } catch (err) {
+    swallowed('decisions.adviseDecisionConflicts', err);
     return [];
   }
 }

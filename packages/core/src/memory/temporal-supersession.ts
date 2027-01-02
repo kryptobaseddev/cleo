@@ -26,7 +26,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { getBrainDb, getBrainNativeDb, isBrainVecLoaded } from '../store/memory-sqlite.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
 import { memoryEligibilityClause } from './eligibility.js';
@@ -313,7 +313,8 @@ export async function supersedeMemory(
         `UPDATE ${oldTc.table} SET invalid_at = ?, updated_at = ? WHERE id = ? AND invalid_at IS NULL`,
       )
       .run(now, now, oldId);
-  } catch {
+  } catch (err) {
+    swallowed('temporal-supersession.supersedeMemory', err);
     // If the column doesn't exist on a particular table variant, ignore and continue
   }
 
@@ -442,7 +443,8 @@ export async function detectSupersession(
             }
           }
         }
-      } catch {
+      } catch (err) {
+        swallowed('temporal-supersession.detectSupersession', err);
         // Embedding path is best-effort — fall through to keyword-only
       }
     }
@@ -537,7 +539,8 @@ export async function getSupersessionChain(
       const nodeType = colonIdx >= 0 ? currentNodeId.slice(0, colonIdx) : '';
       const tc = SUPERSEDABLE_TABLES.find((t) => t.type === nodeType) ?? tableConfig;
       isLatestEntry = isCurrentRow(nativeDb, tc.table, sourceEntryId);
-    } catch {
+    } catch (err) {
+      swallowed('temporal-supersession.getSupersessionChain', err);
       isLatestEntry = false;
     }
 

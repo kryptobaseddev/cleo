@@ -93,6 +93,42 @@ describe('computeBrainHealthDashboard (T1908)', () => {
     }
   });
 
+  it('reports what the store holds: duplicates, test rows, unread ones, last consolidation (T16914)', async () => {
+    const { computeBrainHealthDashboard } = await import('../brain-health-dashboard.js');
+    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    await getBrainDb(tempDir);
+    const db = getBrainNativeDb(tempDir)!;
+    const add = db.prepare(
+      `INSERT INTO brain_observations (id, type, title, narrative, content_hash, origin, citation_count, created_at)
+       VALUES (?, 'discovery', 'title', 'text', ?, ?, ?, datetime('now', ?))`,
+    );
+    for (let i = 0; i < 25; i++) add.run(`O-old${i}`, `h${i}`, 'manual', 0, '-40 days');
+    add.run('O-read', 'h-read', 'manual', 3, '-40 days');
+    for (const id of ['O-twin1', 'O-twin2']) add.run(id, 'h-twin', 'manual', 0, '-1 day');
+    add.run('O-test', 'h-test', 'test', 0, '-1 day');
+    db.prepare(
+      `INSERT INTO brain_consolidation_events (trigger, step_results_json, started_at)
+       VALUES ('manual', '{}', datetime('now', '-9 days'))`,
+    ).run();
+    const { flags, hasP0Failure } = await computeBrainHealthDashboard(tempDir);
+    const flag = (name: string) => flags.find((f) => f.name === name);
+    expect(flag('dedup-ratio')?.description).toContain('1 duplicate content hashes');
+    expect(flag('last-consolidation')).toMatchObject({ status: 'warn', value: 9 });
+    expect(flag('recency-violations')).toMatchObject({ status: 'warn', value: 25, isP0: false });
+    expect(flag('fixture-pollution')).toMatchObject({ status: 'fail', value: 1 });
+    expect(hasP0Failure).toBe(true);
+  });
+
+  it('a store that refuses a query is a failure with its error, never zeros (T16914)', async () => {
+    const { computeBrainHealthDashboard } = await import('../brain-health-dashboard.js');
+    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    await getBrainDb(tempDir);
+    getBrainNativeDb(tempDir)!.exec('DROP TABLE brain_patterns');
+    const { flags, hasP0Failure } = await computeBrainHealthDashboard(tempDir);
+    expect(flags.at(-1)?.description).toContain('no such table');
+    expect(hasP0Failure).toBe(true);
+  });
+
   it('does not throw on empty brain.db', async () => {
     const { computeBrainHealthDashboard } = await import('../brain-health-dashboard.js');
 

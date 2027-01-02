@@ -11,6 +11,7 @@
  */
 
 import type { TaskStatus } from '@cleocode/contracts';
+import { swallowed } from '../../logger.js';
 import {
   autoRowExclusionClause,
   EXCLUDE_SESSION_GRADES,
@@ -310,7 +311,8 @@ export async function fetchSessionState(
     await getBrainDb(projectRoot);
     const record = await getSessionNarrative(sessionId);
     sessionNarrative = record?.narrative ?? '';
-  } catch {
+  } catch (err) {
+    swallowed('build-retrieval-bundle.fetchSessionState', err);
     // brain.db not initialised or session_narrative table absent — graceful
   }
 
@@ -347,7 +349,8 @@ export async function fetchSessionState(
         provenanceClass: r.provenance_class ?? 'unswept-pre-T1151',
         ...rankingFields(r),
       }));
-    } catch {
+    } catch (err) {
+      swallowed('build-retrieval-bundle.fetchSessionState', err);
       recentObservations = [];
     }
   }
@@ -366,7 +369,8 @@ export async function fetchSessionState(
       title: t.title,
       status: t.status,
     }));
-  } catch {
+  } catch (err) {
+    swallowed('build-retrieval-bundle.fetchSessionState', err);
     activeTasks = [];
   }
 

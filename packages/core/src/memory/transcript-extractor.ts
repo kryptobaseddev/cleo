@@ -23,6 +23,7 @@
 import { readFile, stat, unlink } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { z } from 'zod';
+import { swallowed } from '../logger.js';
 import { resolveLlmBackend } from './llm-backend-resolver.js';
 
 /** Transformers.js fallback model (must match llm-backend-resolver.ts). */
@@ -546,7 +547,8 @@ async function checkTombstone(projectRoot: string, sessionId: string): Promise<b
       .all(sessionId) as { id: string }[];
 
     return existing.length > 0;
-  } catch {
+  } catch (err) {
+    swallowed('transcript-extractor.checkTombstone', err);
     return false;
   }
 }

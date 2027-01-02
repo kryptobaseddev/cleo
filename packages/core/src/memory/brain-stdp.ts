@@ -94,6 +94,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { swallowed } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticity-class.js';
 import { entryNodes, ownRetrievalsSql } from './learned-links.js';
@@ -495,7 +496,8 @@ export async function shouldRunPlasticity(
         )
         .get(countedRetrievals(nativeDb, 'stdp').id, sessionId, sessionId)?.n ?? 0,
     );
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.shouldRunPlasticity', err);
     return true; // A table is missing: the step itself finds out
   }
   if (count >= minRetrievalsForPlasticity) return true;
@@ -632,14 +634,16 @@ async function applyStdpPlasticityImpl(
   // Guard: retrieval log must exist
   try {
     nativeDb.prepare('SELECT 1 FROM brain_retrieval_log LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.applyStdpPlasticityImpl', err);
     return result;
   }
 
   // Guard: plasticity events table must exist
   try {
     nativeDb.prepare('SELECT 1 FROM brain_plasticity_events LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.applyStdpPlasticityImpl', err);
     return result;
   }
 
@@ -1016,7 +1020,8 @@ export async function getPlasticityStats(
 
   try {
     nativeDb.prepare('SELECT 1 FROM brain_plasticity_events LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.getPlasticityStats', err);
     return empty;
   }
 
@@ -1041,7 +1046,8 @@ export async function getPlasticityStats(
          FROM brain_plasticity_events`,
       )
       .get() as AggRow | undefined;
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.getPlasticityStats', err);
     return empty;
   }
 
@@ -1066,7 +1072,8 @@ export async function getPlasticityStats(
       ),
       limit,
     );
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.getPlasticityStats', err);
     // non-fatal
   }
 
@@ -1208,7 +1215,8 @@ export async function backfillRewardSignals(
       completedAt: r.completedAt ?? null,
       cancelledAt: r.cancelledAt ?? null,
     }));
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.backfillRewardSignals', err);
     // tasks.db may not be accessible (fresh project, test environment without tasks.db)
     // Return early — no task data means no reward signal can be derived
     return result;
@@ -1273,7 +1281,8 @@ export async function backfillRewardSignals(
     // Guard: retrieval log must exist
     try {
       nativeDb.prepare('SELECT 1 FROM brain_retrieval_log LIMIT 1').get();
-    } catch {
+    } catch (err) {
+      swallowed('brain-stdp.backfillRewardSignals', err);
       return result;
     }
 
@@ -1307,7 +1316,8 @@ export async function backfillRewardSignals(
     try {
       nativeDb.prepare('SELECT 1 FROM brain_modulators LIMIT 1').get();
       modulatorsExist = true;
-    } catch {
+    } catch (err) {
+      swallowed('brain-stdp.backfillRewardSignals', err);
       // table not created yet — skip, best-effort
     }
 
@@ -1337,12 +1347,14 @@ export async function backfillRewardSignals(
 
         try {
           insertModulator.run(modulatorType, taskReward, task.id, sessionId, description);
-        } catch {
+        } catch (err) {
+          swallowed('brain-stdp.backfillRewardSignals', err);
           // best-effort: modulator INSERT failure does not block backfill
         }
       }
     }
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.backfillRewardSignals', err);
     // brain.db write failure — non-fatal, best-effort
   }
 
@@ -1424,7 +1436,8 @@ function decayMark(nativeDb: DatabaseSync): DecayMark {
       .get()?.at;
     if (typeof at === 'string')
       return { until: new Date(`${at.replace(' ', 'T')}Z`).getTime() || 0 };
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.decayMark', err);
     // No such table: no consolidation was recorded.
   }
   return { until: 0 };
@@ -1486,7 +1499,8 @@ export async function applyHomeostaticDecay(
   // Guard: brain_page_edges must exist
   try {
     nativeDb.prepare('SELECT 1 FROM brain_page_edges LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.applyHomeostaticDecay', err);
     return result;
   }
 
@@ -1497,7 +1511,8 @@ export async function applyHomeostaticDecay(
   try {
     nativeDb.prepare('SELECT 1 FROM brain_weight_history LIMIT 1').get();
     weightHistoryExists = true;
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.applyHomeostaticDecay', err);
     // best-effort: history writes skipped if table absent
   }
 
@@ -1553,7 +1568,8 @@ export async function applyHomeostaticDecay(
       gracePeriodDays,
       ...(mark.open?.after ?? ['', '', '']),
     );
-  } catch {
+  } catch (err) {
+    swallowed('brain-stdp.applyHomeostaticDecay', err);
     return result;
   }
 
@@ -1574,7 +1590,8 @@ export async function applyHomeostaticDecay(
             delta_weight, event_kind, changed_at)
          VALUES (?, ?, ?, ?, 0.0, ?, 'prune', ?)`,
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-stdp.applyHomeostaticDecay', err);
       // best-effort
     }
   }
@@ -1615,7 +1632,8 @@ export async function applyHomeostaticDecay(
                 deltaW,
                 nowIso,
               );
-            } catch {
+            } catch (err) {
+              swallowed('brain-stdp.applyHomeostaticDecay', err);
               // best-effort: history write failure does not block prune
             }
           }
@@ -1624,7 +1642,8 @@ export async function applyHomeostaticDecay(
           prepareUpdateWeight.run(newWeight, edge.from_id, edge.to_id, edge.edge_type);
           result.edgesDecayed++;
         }
-      } catch {
+      } catch (err) {
+        swallowed('brain-stdp.applyHomeostaticDecay', err);
         // per-edge failure is non-fatal
       }
     }
@@ -1828,7 +1847,8 @@ export async function pruneStaleHistory(
         nativeDb.prepare('RELEASE prune_history').run();
         throw err;
       }
-    } catch {
+    } catch (err) {
+      swallowed('brain-stdp.pruneStaleHistory', err);
       // table missing or schema drift — non-fatal
       return [];
     }

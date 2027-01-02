@@ -13,6 +13,7 @@ import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { pushWarning } from '@cleocode/lafs';
+import { swallowed } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
 import type {
@@ -1803,7 +1804,8 @@ export async function hybridSearchWithStatus(
       }
     }
     if (graphHits.length > 0) rrfSources.push({ source: 'graph', hits: graphHits });
-  } catch {
+  } catch (err) {
+    swallowed('brain-search.hybridSearchWithStatus', err);
     // Graph unavailable — RRF handles gracefully with remaining sources
   }
 

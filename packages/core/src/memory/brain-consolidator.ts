@@ -18,6 +18,7 @@
  * @epic T549
  */
 
+import { swallowed } from '../logger.js';
 import type {
   ContradictionPenalty,
   ContradictionPenaltyTable,
@@ -265,7 +266,8 @@ export async function detectContradictions(projectRoot: string): Promise<Contrad
           LIMIT 200
         `),
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-consolidator.detectContradictions', err);
       // Table or column may not exist — best-effort
       continue;
     }
@@ -319,7 +321,8 @@ export async function detectContradictions(projectRoot: string): Promise<Contrad
         let penalised = false;
         try {
           penalised = !hasContradictionEdgeNative(nativeDb, nodeA, nodeB);
-        } catch {
+        } catch (err) {
+          swallowed('brain-consolidator.detectContradictions', err);
           /* graph table unavailable — penalise nothing (best-effort) */
         }
         if (penalised) {

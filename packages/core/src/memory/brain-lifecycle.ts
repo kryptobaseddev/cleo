@@ -17,6 +17,7 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
+import { swallowed } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
@@ -331,7 +332,8 @@ export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
         `),
         age24h,
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-lifecycle.promoteTiers', err);
       // Table may lack columns on older DB — best-effort
       continue;
     }
@@ -353,7 +355,8 @@ export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
           )
           .run(now, now, reason, row.id);
         promoted.push({ id: row.id, table, fromTier: 'short', toTier: 'medium', reason });
-      } catch {
+      } catch (err) {
+        swallowed('brain-lifecycle.promoteTiers', err);
         /* best-effort */
       }
     }
@@ -374,7 +377,8 @@ export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
         `),
         age7d,
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-lifecycle.promoteTiers', err);
       continue;
     }
 
@@ -391,7 +395,8 @@ export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
           )
           .run(now, now, reason, row.id);
         promoted.push({ id: row.id, table, fromTier: 'medium', toTier: 'long', reason });
-      } catch {
+      } catch (err) {
+        swallowed('brain-lifecycle.promoteTiers', err);
         /* best-effort */
       }
     }
@@ -1764,7 +1769,8 @@ async function strengthenCoRetrievedEdges(
   // Check if retrieval log table exists
   try {
     nativeDb.prepare('SELECT 1 FROM main.brain_retrieval_log LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-lifecycle.strengthenCoRetrievedEdges', err);
     // Table doesn't exist yet — nothing to do
     return 0;
   }
