@@ -214,9 +214,15 @@ export async function rotateNexusDeviceCredential(
   let answer: z.infer<typeof rotateAnswerSchema>;
   try {
     const http = new Http({ baseUrl: apiUrl, token: currentToken, fetch, maxAttempts: 1 });
-    answer = await http.request('POST', '/v1/devices/self/credential/rotate', rotateAnswerSchema, {
-      newTokenHash: hashNexusDeviceCredential(newToken),
-    });
+    // T16860: this one is about the current credential, so a refusal that names its reason is kept.
+    answer = await checkedNexusRequest(
+      { store: devices, device: handle.device },
+      http,
+      'POST',
+      '/v1/devices/self/credential/rotate',
+      rotateAnswerSchema,
+      { newTokenHash: hashNexusDeviceCredential(newToken) },
+    );
   } catch (err) {
     if (err instanceof NexusError && err.status === 409) {
       await dropPending();

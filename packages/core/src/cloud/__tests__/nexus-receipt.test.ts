@@ -27,6 +27,7 @@ import { getNexusAccountStatus } from '../nexus-auth.js';
 import { listNexusCloudDevices, nexusCloudWhoami } from '../nexus-cloud.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import { applyEnrolment, NexusDeviceEnrolment, NexusDeviceStore } from '../nexus-device.js';
+import { upgradeNexusSession } from '../nexus-enrol.js';
 import { logoutNexusDevice } from '../nexus-logout.js';
 import {
   beginNexusCheck,
@@ -226,6 +227,30 @@ describe('receipt of an accepted sign-in', () => {
       fetch: answering(() => ok(me)),
     });
     expect(await status()).toMatchObject({ account: 'signed_in', deviceRegistration: 'unknown' });
+  });
+});
+
+describe('receipt of an old session that names no user', () => {
+  it('keeps the refusal that ends its upgrade', async () => {
+    await sessions.put(API, {
+      token: 'session-token',
+      tokenType: 'Bearer',
+      expiresAt: null,
+      user: null,
+      organization: null,
+    });
+    await expect(
+      upgradeNexusSession({
+        apiUrl: API,
+        fetch: answering(() => refuse(401, { reason: 'credential-expired' })),
+        deviceStore: devices,
+        store: sessions,
+      }),
+    ).rejects.toMatchObject({ code: 'E_NEXUS_SESSION_EXPIRED' });
+    expect(readNexusReceipt(home, { origin: API, userId: null, deviceId: null })?.refusal).toBe(
+      'credential-expired',
+    );
+    expect((await status()).account).toBe('expired');
   });
 });
 

@@ -21,6 +21,7 @@ import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import {
+  applyDropPending,
   applyEnrolment,
   applyPendingRotation,
   NEXUS_DEVICE_CREDENTIAL_PATTERN,
@@ -29,7 +30,7 @@ import {
   NexusDeviceStore,
   type NexusDeviceTransaction,
 } from '../nexus-device.js';
-import { readNexusReceipt } from '../nexus-receipt.js';
+import { beginNexusCheck, readNexusReceipt, recordNexusAnswer } from '../nexus-receipt.js';
 import {
   hashNexusDeviceCredential,
   mintNexusDeviceCredential,
@@ -391,14 +392,15 @@ describe('cleo cloud rotate (E8)', () => {
       ['/v1/whoami', true],
       [ROTATE, false],
     ]);
-    // T16860: the refusal was about the pending credential, so none is kept for the current one.
+    // T16860: the refusal of the current credential is kept, with its reason. That of the pending
+    // one (`invalid`) is not: it would speak of a credential the store never called current.
     expect(
       readNexusReceipt(dirname(store.location), {
         origin: API,
         userId: USER,
         deviceId: after?.deviceId ?? null,
       }),
-    ).toBeNull();
+    ).toMatchObject({ credential: after?.current?.credentialId, refusal: 'rotated' });
   });
 
   it('a store write that fails before E8 sends nothing and changes nothing', async () => {
@@ -448,5 +450,51 @@ describe('cleo cloud rotate (E8)', () => {
 
     await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_NOT_SIGNED_IN' });
     expect((await read())?.pending).toBeNull();
+  });
+
+  it('an ended credential leaves its refusal instead of an older receipt; a 409, silence or success of the rotation says nothing (T16860)', async () => {
+    const c0 = mintToken();
+    await seed(enrolled(c0));
+    const device = await store.get(API, USER);
+    if (device === null) throw new Error('fixture: no device');
+    const who = { store, device };
+    const receipt = () =>
+      readNexusReceipt(dirname(store.location), {
+        origin: API,
+        userId: USER,
+        deviceId: device.deviceId,
+      });
+    await recordNexusAnswer(who, beginNexusCheck(who), { user: { id: USER } });
+    const older = receipt();
+    expect(older).toMatchObject({ refusal: null });
+
+    const api = mockServer(c0);
+    api.setMode('conflict');
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_CREDENTIAL_COMPROMISED' });
+    expect(receipt()).toEqual(older);
+    api.setMode('network');
+    await expect(run(api.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_UNREACHABLE' });
+    expect(receipt()).toEqual(older);
+    await store.update((tx) => {
+      const entry = tx.get(API, USER);
+      if (entry?.pending) tx.set(API, USER, applyDropPending(entry, entry.pending.token));
+    });
+
+    // The rotation goes through, but the first use of the new credential gets no answer.
+    const done = mockServer(c0);
+    const silentAfter: FetchLike = async (input, init) => {
+      if (new URL(input).pathname === ROTATE) return done.fetch(input, init);
+      throw new TypeError('fetch failed');
+    };
+    const ended = mockServer(mintToken());
+    const before = await read();
+    await expect(run(ended.fetch)).rejects.toMatchObject({ code: 'E_NEXUS_NOT_SIGNED_IN' });
+    expect(receipt()).toMatchObject({
+      credential: before?.current?.credentialId,
+      refusal: 'rotated',
+    });
+    const refused = receipt();
+    await run(silentAfter);
+    expect(receipt()).toEqual(refused);
   });
 });

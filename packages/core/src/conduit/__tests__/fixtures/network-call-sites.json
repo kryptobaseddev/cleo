@@ -42,7 +42,6 @@
   "core/src/cloud/nexus-relay-link.ts :: await http.request(",
   "core/src/cloud/nexus-relay-link.ts :: const base = opts.fetch ?? ((input, init) => globalThis.fetch(input, init));",
   "core/src/cloud/nexus-rotate.ts :: : http.request('GET', '/v1/account/me', nexusAccountMeSchema));",
-  "core/src/cloud/nexus-rotate.ts :: answer = await http.request('POST', '/v1/devices/self/credential/rotate', rotateAnswerSchema, {",
   "core/src/cloud/nexus-rotate.ts :: opts.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));",
   "core/src/cloud/nexus-rotate.ts :: probe = await http.request('GET', '/v1/whoami', whoamiAnswerSchema);",
   "core/src/cloud/nexus-vault-keys.ts :: opts.fetch ?? ((input: string, init?: RequestInit) => globalThis.fetch(input, init));",
