@@ -1,0 +1,276 @@
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  makePrompts,
+  readReply,
+  scoreReply,
+  summariseCalls,
+  writePrompt,
+} from '../bench/knowledge-ask.mjs';
+import { readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
+
+const RUNNER = fileURLToPath(new URL('../bench/knowledge-ask.mjs', import.meta.url));
+const SET = new URL('../bench/knowledge-set.mjs', import.meta.url).href;
+const answers = readAnswers();
+const full = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
+const ask = (part) => full.find(({ text }) => text.includes(part));
+
+/** Stands in for a model program. It answers from the answers file, as its model name says. */
+const FAKE = `#!/usr/bin/env node
+import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
+import { readAnswers } from ${JSON.stringify(SET)};
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('fake 1'); process.exit(); }
+const prompt = readFileSync(0, 'utf8');
+const log = new URL('calls.jsonl', import.meta.url);
+appendFileSync(log, JSON.stringify({ args, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
+const model = args[args.indexOf('--model') + 1];
+const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
+const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+(?=:)/gm);
+const right = Object.fromEntries(readAnswers().map(({ id, answers }) => [id, answers.map(([first]) => first)]));
+const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
+const json = JSON.stringify(given);
+const result = { right: json, prose: 'Sure! ' + json }[model] ?? json;
+const end = { result, num_turns: model === 'tool' ? 2 : 1, is_error: model === 'error', total_cost_usd: 0.5, modelUsage: { [model]: {} },
+  usage: { input_tokens: 10, cache_read_input_tokens: empty ? 0 : 100, cache_creation_input_tokens: 5, output_tokens: 7 } };
+if (model === 'quiet') delete end.usage;
+console.log(args.includes('stream-json') ? JSON.stringify({ role: 'assistant', content: result }) : JSON.stringify(end));
+`;
+
+let folder;
+let fake;
+beforeAll(() => {
+  folder = mkdtempSync(join(tmpdir(), 'knowledge-ask-test-'));
+  fake = join(folder, 'fake.mjs');
+  writeFileSync(fake, FAKE);
+  chmodSync(fake, 0o755);
+});
+afterAll(() => rmSync(folder, { recursive: true, force: true }));
+
+const run = (...args) =>
+  spawnSync(process.execPath, [RUNNER, '--binary', fake, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 2 ** 26,
+    env: { ...process.env, CLEO_SESSION_ID: 'not for the model' },
+  });
+const linesOf = (path) =>
+  readFileSync(path, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+const real = (model, name, ...args) => {
+  const out = join(folder, name + '.jsonl');
+  rmSync(join(folder, 'calls.jsonl'), { force: true });
+  const done = run(
+    '--program',
+    'claude',
+    '--model',
+    model,
+    '--prompts',
+    '3',
+    '--max-calls',
+    '9',
+    '--out',
+    out,
+    ...args,
+  );
+  return { ...done, out, lines: existsSync(out) ? linesOf(out) : [] };
+};
+
+describe('T16857: prompts', () => {
+  const prompts = makePrompts(readQuestions(), 1);
+
+  it('hold each question once, of one reader and the same moments, ten at most', () => {
+    const ids = prompts.flatMap(({ questions }) => questions.map(({ id }) => id));
+    expect([...ids].sort()).toEqual(readQuestions().map(({ id }) => id));
+    for (const { reader, at, views, questions } of prompts) {
+      expect(questions.length).toBeLessThan(11);
+      for (const question of questions) {
+        expect([question.reader, question.at, question.views]).toEqual([reader, at, views]);
+      }
+    }
+    expect(makePrompts(readQuestions(), 1)).toEqual(prompts);
+    expect(makePrompts(readQuestions(), 2)).not.toEqual(prompts);
+  });
+
+  it('say nothing about how the text is written, and show no answer', () => {
+    for (const prompt of prompts) {
+      const text = writePrompt(prompt, 1, () => '');
+      expect(text).not.toMatch(/json|markdown|format|notation|compress|encod|field|syntax/i);
+      expect(Object.keys(prompt.questions[0])).not.toContain('answers');
+    }
+    expect(() => writePrompt(prompts[0], 1, () => writePrompt(prompts[0], 1, () => ''))).toThrow(
+      /line/,
+    );
+  });
+});
+
+describe('T16857: replies', () => {
+  const some = [ask('In which font are parcel labels set'), ask('north depot to be sold?')];
+  const [font, depot] = some.map(({ id }) => id);
+  const results = (reply) => scoreReply(some, reply).map(({ result }) => result);
+
+  it('are scored by question', () => {
+    expect(results(JSON.stringify({ [font]: 'Brevia Mono', [depot]: 'unknown' }))).toEqual([
+      'right',
+      'right',
+    ]);
+    expect(results(JSON.stringify({ [font]: 'unknown', [depot]: 'Varrow' }))).toEqual([
+      'unknown',
+      'leaked',
+    ]);
+    expect(results(JSON.stringify({ [font]: 'Brevia Mono' }))).toEqual(['right', 'wrong']);
+  });
+
+  it('count as they are when they are no JSON object', () => {
+    expect(results('The font is Brevia Mono.')).toEqual(['wrong', 'wrong']);
+    expect(results('It goes to Varrow.')).toEqual(['wrong', 'leaked']);
+    expect(readReply('["Brevia Mono"]')).toBe(null);
+    expect(readReply('\x60\x60\x60json\n{"a":"b"}\n\x60\x60\x60')).toEqual({
+      answers: { a: 'b' },
+      fenced: true,
+    });
+  });
+
+  it('give an edit byte for byte', () => {
+    const edit = ask('mail-header-sample');
+    const reply = (text) => scoreReply([edit], JSON.stringify({ [edit.id]: text }))[0].result;
+    expect(reply(edit.answers[0][0])).toBe('right');
+    expect(reply(edit.answers[0][0].replaceAll('\r\n', '\n'))).toBe('wrong');
+  });
+
+  it('keep numbers and lists', () => {
+    const limits = ask('Two open proposals would change');
+    expect(scoreReply([limits], JSON.stringify({ [limits.id]: [300, 75] }))[0].result).toBe(
+      'right',
+    );
+  });
+});
+
+describe('T16857: runs with a program that is no model', () => {
+  it('give the model the prompt, an empty folder and nothing else', () => {
+    const { status, lines, out } = real('right', 'right');
+    expect(status).toBe(0);
+    const calls = linesOf(join(folder, 'calls.jsonl'));
+    expect(calls).toHaveLength(9);
+    for (const { args, files, env, prompt } of calls) {
+      expect(files).toEqual([]);
+      expect(env.filter((name) => /CLEO|VITEST|NODE_/.test(name))).toEqual([]);
+      expect(args[args.indexOf('--tools') + 1]).toBe('');
+      expect(args[args.indexOf('--setting-sources') + 1]).toBe('');
+      expect(args).toContain('--strict-mcp-config');
+      expect(prompt).not.toContain('knowledge-answers');
+    }
+    const [{ about }, ...rest] = lines;
+    const { summary, failures, stopped } = rest.pop();
+    expect(about.calls).toBe(9);
+    expect(rest.map(({ prompt_sha256: digest }) => digest)).toEqual(
+      calls.map(({ prompt }) => sha256(prompt)),
+    );
+    expect([failures, stopped]).toEqual([[], null]);
+    const prose = summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect(prose.right).toBe(prose.of);
+    expect(prose.tokens).toEqual({ input: 345, cached_input: 300, output: 21 });
+    expect(prose.view_tokens).toBe(300);
+    expect(prose.tokens_per_right_answer).toBe(Math.round(366 / prose.of));
+    expect(
+      run(
+        '--program',
+        'claude',
+        '--model',
+        'right',
+        '--prompts',
+        '1',
+        '--max-calls',
+        '9',
+        '--out',
+        out,
+      ).status,
+    ).not.toBe(0);
+  });
+
+  it('count a reply that is no JSON as wrong, once, and list it in full', () => {
+    const { status, lines } = real('prose', 'prose', '--view', 'prose');
+    const { summary, failures, calls } = lines.at(-1);
+    expect([status, calls]).toEqual([0, 6]);
+    const all = summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect([all.right, all.not_json, all.tokens_per_right_answer]).toEqual([0, 3, null]);
+    expect(failures).toHaveLength(all.of);
+    expect(failures[0].said).toContain('Sure!');
+    expect(Object.keys(failures[0])).toContain('accepted');
+  });
+
+  it.each([['error'], ['tool'], ['quiet']])('stop when the program fails: %s', (model) => {
+    const { status, lines } = real(model, model);
+    expect(status).toBe(1);
+    expect(linesOf(join(folder, 'calls.jsonl'))).toHaveLength(1);
+    expect(lines.at(-1).calls).toBe(0);
+    expect(lines.at(-1).stopped.error.length).toBeGreaterThan(0);
+  });
+
+  it('give no tokens for a program that reports none', () => {
+    const { lines } = real('right', 'kimi', '--program', 'kimi', '--view', 'prose');
+    const all = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect([all.tokens, all.view_tokens, all.tokens_per_right_answer]).toEqual([null, null, null]);
+    expect(all.right).toBe(all.of);
+  });
+
+  it('start only when asked for enough calls, and call nothing for a preview', () => {
+    rmSync(join(folder, 'calls.jsonl'), { force: true });
+    const plain = ['--program', 'claude', '--model', 'right', '--prompts', '2'];
+    const out = ['--out', join(folder, 'never.jsonl')];
+    expect(run(...plain, ...out).status).not.toBe(0);
+    expect(run(...plain, ...out, '--max-calls', '5').status).not.toBe(0);
+    expect(run(...plain, '--max-calls', '6').status).not.toBe(0);
+    expect(run('--program', 'codex', '--model', 'x', '--preview').stderr).toContain('AGENTS.md');
+    const { status, stdout } = run(...plain, '--preview');
+    expect(status).toBe(0);
+    expect(stdout.split('########## prompt').length).toBe(7);
+    expect(existsSync(join(folder, 'calls.jsonl')) || existsSync(join(folder, 'never.jsonl'))).toBe(
+      false,
+    );
+  });
+
+  it('show nothing of the unseen set', () => {
+    expect(
+      run('--program', 'claude', '--model', 'right', '--set', 'unseen', '--preview').status,
+    ).not.toBe(0);
+    const { stdout } = run(
+      '--program',
+      'claude',
+      '--model',
+      'right',
+      '--set',
+      'unseen',
+      '--unseen',
+      '--preview',
+    );
+    expect(stdout).not.toContain('What is known');
+  });
+});
+
+describe('T16857: the summary', () => {
+  it('keeps models and views apart, and gives a kind no tokens', () => {
+    const one = (view, input, result) => ({
+      model: 'm',
+      view,
+      prompt: 'P01',
+      json: true,
+      tokens: { input, cached_input: 0, output: 1 },
+      answers: [{ id: 'a', kind: 'exact', result }],
+    });
+    const rows = summariseCalls([one('none', 10, 'unknown'), one('prose', 50, 'right')]);
+    expect(rows.map(({ view, kind }) => view + ' ' + kind)).toEqual([
+      'none all',
+      'none exact',
+      'prose all',
+      'prose exact',
+    ]);
+    expect(rows[2]).toMatchObject({ right: 1, view_tokens: 40, tokens_per_right_answer: 51 });
+    expect(Object.keys(rows[3])).not.toContain('tokens');
+  });
+});

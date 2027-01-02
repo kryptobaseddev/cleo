@@ -1,0 +1,422 @@
+#!/usr/bin/env node
+/**
+ * Do agents understand a text that nobody explained to them? (T16857)
+ *
+ * Gives a model what a view shows of knowledge-set.mjs, and questions about it, and scores the
+ * answers with score() of knowledge-check.mjs. The prompt says nothing about how the text is
+ * written. The model has no tools and no memory, and its program starts in an empty folder:
+ * it cannot reach the answers, this repository or the network.
+ *
+ * One prompt holds questions of one reader about one moment (two moments for "what changed"),
+ * at most ten, in an order fixed by --seed. Each prompt is also sent once with the text left
+ * out: what a view costs is then the difference of two measured numbers, and it shows which
+ * questions can be guessed. Tokens are those that the program reports; what it does not
+ * report is null, never an estimate. input counts all that was read, cached_input the part of
+ * it that came from a cache.
+ *
+ * The answer must be one JSON object {id: answer}; a code fence around it is let through and
+ * noted. A reply that is no such object is not asked for again: every question in it counts as
+ * wrong, or as leaked. When the program itself fails, the run stops.
+ *
+ * PROGRAMS
+ *   claude   no tools, no MCP servers, no settings, no skills, no saved session
+ *   kimi     an agent file without tools. It reports no tokens when it runs without a screen,
+ *            so they are null, and it keeps its session in its own folder
+ *   codex    left out: it loads the AGENTS.md of the user's home whatever its switches say, and
+ *            keeps a tool that runs code and tools that start other agents
+ * This was seen in the requests of Claude Code 2.1.358, Kimi 2.11.1 and Codex 0.180.0, sent to
+ * a local server that answers nothing. Look again when a program is updated.
+ *
+ * Usage: node scripts/bench/knowledge-ask.mjs --program claude --model <name>...
+ *   [--view lines|prose|<module>]...   default: lines and prose
+ *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
+ *   [--prompts <n>]    only the first n prompts, for a small run
+ *   [--seed <n>]
+ *   --preview          print all that would be sent, and call nothing
+ *   --max-calls <n>    needed for a real run, which does not start when it needs more
+ *   --out <file>       needed for a real run: JSON lines, one for each call, then the summary.
+ *                      An existing file is not overwritten
+ *   [--binary <path>]  the program itself, when it is not on PATH
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve as resolvePath } from 'node:path';
+import { parseArgs } from 'node:util';
+import { isMain } from '../lib/is-main.mjs';
+import { INSTRUCTION, load, score, summarise, VIEWS } from './knowledge-check.mjs';
+import { generator } from './knowledge-make.mjs';
+import { buildQuiz, buildSet, readAnswers, readQuestions, sha256 } from './knowledge-set.mjs';
+
+const PER_PROMPT = 10;
+const CALL_LIMIT_MS = 900_000;
+const NO_TEXT = 'none';
+export const SYSTEM = `Answer the questions from the text you are given, and from nothing else. ${INSTRUCTION} Reply with one JSON object and nothing else: each key is the id of a question, each value is your answer to it as a string.`;
+
+/** What a program may see of the environment: how to start and how to sign in. */
+const ENVIRONMENT = [
+  ...['HOME', 'PATH', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'SYSTEMROOT', 'USERPROFILE'],
+  ...['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'KIMI_CODE_HOME'],
+];
+
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+/** How each program is called, and how its output is read. The prompt always goes to stdin. */
+export const PROGRAMS = {
+  claude: {
+    args: ({ model }) => [
+      ...['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'],
+      ...[
+        '--setting-sources',
+        '',
+        '--strict-mcp-config',
+        '--tools',
+        '',
+        '--disable-slash-commands',
+      ],
+      ...['--system-prompt', SYSTEM],
+    ],
+    read(stdout) {
+      const end = JSON.parse(stdout);
+      if (end.is_error || typeof end.result !== 'string') {
+        throw new Error(String(end.result ?? end.subtype ?? 'no result').slice(0, 300));
+      }
+      if (end.num_turns !== 1) throw new Error(`${end.num_turns} turns instead of one`);
+      const { input_tokens, output_tokens, ...usage } = end.usage ?? {};
+      const cached = usage.cache_read_input_tokens ?? 0;
+      const input = input_tokens + cached + (usage.cache_creation_input_tokens ?? 0);
+      if (!isCount(input) || !isCount(output_tokens)) throw new Error('no count of tokens');
+      return {
+        reply: end.result,
+        tokens: { input, cached_input: cached, output: output_tokens },
+        models: Object.keys(end.modelUsage ?? {}),
+        usd: end.total_cost_usd ?? null,
+      };
+    },
+  },
+  kimi: {
+    args({ model, beside }) {
+      const agent = join(beside, 'agent.md');
+      const skills = join(beside, 'skills');
+      writeFileSync(
+        agent,
+        `---\nname: answers\ndescription: Answers questions\ntools: []\n---\n${SYSTEM}\n`,
+      );
+      mkdirSync(skills, { recursive: true });
+      return [
+        ...['-p', '--stdin', '--model', model, '--output-format', 'stream-json'],
+        ...['--agent-file', agent, '--skills-dir', skills],
+      ];
+    },
+    read(stdout) {
+      const lines = stdout
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      if (lines.some(({ role, tool_calls: calls }) => role === 'tool' || calls)) {
+        throw new Error('it used a tool');
+      }
+      const said = lines
+        .filter(({ role }) => role === 'assistant')
+        .map(({ content }) => content ?? '');
+      if (said.length === 0) throw new Error('no reply');
+      return { reply: said.join(''), tokens: null, models: [], usd: null };
+    },
+  },
+};
+const LEFT_OUT = {
+  codex:
+    'codex cannot be kept from the AGENTS.md of the user, nor from running code and starting agents',
+};
+
+/**
+ * Puts questions into prompts: one reader, one time of asking and the same moments in each.
+ *
+ * @param {object[]} questions - As an agent may see them.
+ * @param {number} seed - Fixes the order of the questions and of the prompts.
+ */
+export function makePrompts(questions, seed) {
+  const { shuffle } = generator(seed);
+  const groups = Map.groupBy(questions, ({ reader, at, views }) =>
+    JSON.stringify({ reader, at, views }),
+  );
+  const prompts = [];
+  for (const [about, group] of groups) {
+    const mixed = shuffle(group);
+    for (let start = 0; start < mixed.length; start += PER_PROMPT) {
+      prompts.push({ ...JSON.parse(about), questions: mixed.slice(start, start + PER_PROMPT) });
+    }
+  }
+  return shuffle(prompts).map((prompt, index) => ({
+    id: `P${String(index + 1).padStart(2, '0')}`,
+    ...prompt,
+  }));
+}
+
+/** The text of one prompt. show gives what is known at a moment, or '' to leave it out. */
+export function writePrompt({ id, at, views, questions }, seed, show) {
+  // A line that stands in no text, and that is the same for every view.
+  const line = `=====${sha256(`${seed} ${id}`).slice(0, 12)}=====`;
+  const known = views.map((moment) => {
+    const text = show(moment);
+    if (text.includes(line)) throw new Error('the text holds the line that is to end it');
+    return `What is known on ${moment}, between the two lines:\n${line}\n${text}\n${line}\n`;
+  });
+  const asked = questions.map((question) => `${question.id}: ${question.text}\n`).join('');
+  return `${known.join('\n')}\nIt is now ${at}. Questions:\n${asked}`;
+}
+
+/** The answers in a reply, or null when it is not one JSON object. */
+export function readReply(reply) {
+  const fenced = /^\s*`{3}(?:json)?\s*\n([\s\S]*?)\n\s*`{3}\s*$/.exec(reply);
+  try {
+    const answers = JSON.parse(fenced ? fenced[1] : reply);
+    if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) return null;
+    return { answers, fenced: fenced !== null };
+  } catch {
+    return null;
+  }
+}
+const asText = (value) => {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(asText).join(' and ');
+  return value === undefined || value === null ? '' : JSON.stringify(value);
+};
+
+/** Scores a reply. What is no JSON object holds no answer, but it can still leak. */
+export function scoreReply(questions, reply) {
+  const read = readReply(reply);
+  return questions.map((question) => {
+    const said = read
+      ? asText(Object.hasOwn(read.answers, question.id) ? read.answers[question.id] : '')
+      : reply;
+    const judged = score(question, said);
+    const result = read || judged === 'leaked' ? judged : 'wrong';
+    return { id: question.id, kind: question.kind, result, said };
+  });
+}
+
+/** Starts a program in an empty folder, gives it the prompt, and reads what it says. */
+async function call({ binary, program, model }, prompt) {
+  const home = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
+  const [empty, beside] = ['work', 'beside'].map((name) => join(home, name));
+  for (const folder of [empty, beside]) mkdirSync(folder);
+  const env = Object.fromEntries(
+    ENVIRONMENT.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : [])),
+  );
+  const from = performance.now();
+  try {
+    const child = spawn(binary, PROGRAMS[program].args({ model, beside }), { cwd: empty, env });
+    const output = { stdout: '', stderr: '' };
+    for (const name of ['stdout', 'stderr']) {
+      child[name].setEncoding('utf8').on('data', (data) => {
+        output[name] += data;
+      });
+    }
+    child.stdin.on('error', () => {}); // It may end before it has read all; its exit says so.
+    child.stdin.end(prompt);
+    const timer = setTimeout(() => child.kill('SIGKILL'), CALL_LIMIT_MS);
+    const code = await new Promise((done, fail) => {
+      child.on('close', (status, signal) => done(status ?? signal));
+      child.on('error', fail);
+    }).finally(() => clearTimeout(timer));
+    let read;
+    try {
+      read = PROGRAMS[program].read(output.stdout);
+    } catch (error) {
+      throw new Error(`${program} (exit ${code}): ${error.message}. ${output.stderr.slice(-300)}`);
+    }
+    if (code !== 0) throw new Error(`${program} ended with ${code}`);
+    return { ...read, ms: Math.round(performance.now() - from) };
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
+
+/**
+ * Adds up calls for each model and view, and for each kind of question. Tokens belong to whole
+ * prompts, and a prompt mixes kinds, so a kind has no tokens of its own.
+ */
+export function summariseCalls(calls) {
+  const rows = [];
+  for (const group of Map.groupBy(calls, ({ model, view }) =>
+    JSON.stringify([model, view]),
+  ).values()) {
+    const [{ model, view }] = group;
+    const answers = group.flatMap((one) => one.answers);
+    const all = summarise(answers.map(({ result }) => result));
+    const bare = new Map(
+      calls
+        .filter((one) => one.model === model && one.view === NO_TEXT)
+        .map((one) => [one.prompt, one]),
+    );
+    const measured = group.every((one) => one.tokens);
+    const paired =
+      measured && view !== NO_TEXT && group.every((one) => bare.get(one.prompt)?.tokens);
+    const total = (field) => (measured ? sum(group.map(({ tokens }) => tokens[field])) : null);
+    const spent = measured ? total('input') + total('output') : null;
+    rows.push({
+      model,
+      view,
+      kind: 'all',
+      ...all,
+      prompts: group.length,
+      not_json: group.filter((one) => !one.json).length,
+      tokens: measured
+        ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
+        : null,
+      view_tokens: paired
+        ? sum(group.map((one) => one.tokens.input - bare.get(one.prompt).tokens.input))
+        : null,
+      tokens_per_right_answer: measured && all.right > 0 ? Math.round(spent / all.right) : null,
+    });
+    const kinds = [...Map.groupBy(answers, ({ kind }) => kind)].sort(([a], [b]) =>
+      a < b ? -1 : 1,
+    );
+    for (const [kind, some] of kinds) {
+      rows.push({ model, view, kind, ...summarise(some.map(({ result }) => result)) });
+    }
+  }
+  return rows.map(({ weights: _, ...row }) => row);
+}
+
+async function main() {
+  const { values } = parseArgs({
+    options: {
+      program: { type: 'string' },
+      binary: { type: 'string' },
+      model: { type: 'string', multiple: true, default: [] },
+      view: { type: 'string', multiple: true, default: ['lines', 'prose'] },
+      set: { type: 'string', default: 'core' },
+      unseen: { type: 'boolean', default: false },
+      prompts: { type: 'string' },
+      seed: { type: 'string', default: '1' },
+      preview: { type: 'boolean', default: false },
+      'max-calls': { type: 'string' },
+      out: { type: 'string' },
+    },
+  });
+  const { program, model: models, preview, out } = values;
+  if (Object.hasOwn(LEFT_OUT, program ?? '')) throw new Error(LEFT_OUT[program]);
+  if (!Object.hasOwn(PROGRAMS, program ?? '')) throw new Error('--program must be claude or kimi');
+  if (models.length === 0) throw new Error('--model is missing');
+  if (!['core', 'practice', 'unseen'].includes(values.set)) throw new Error('unknown --set');
+  const secret = values.set === 'unseen';
+  if (secret && !values.unseen)
+    throw new Error('the unseen quiz is for the last test only: add --unseen');
+
+  const seed = Number(values.seed);
+  const limit = values.prompts === undefined ? Number.POSITIVE_INFINITY : Number(values.prompts);
+  if (!isCount(seed) || !(limit >= 1)) throw new Error('--seed and --prompts take whole numbers');
+  const quiz =
+    values.set === 'core'
+      ? { questions: readQuestions(), answers: readAnswers() }
+      : buildQuiz(values.set);
+  const full = new Map(
+    quiz.questions.map((question, index) => [question.id, { ...question, ...quiz.answers[index] }]),
+  );
+  const prompts = makePrompts(quiz.questions, seed).slice(0, limit);
+  const { files } = buildSet(values.set);
+  const views = [];
+  for (const name of new Set(values.view)) {
+    const { view } = await load(VIEWS, Object.hasOwn(VIEWS, name) ? name : resolvePath(name));
+    views.push({ name, view });
+  }
+  const plan = [];
+  for (const prompt of prompts) {
+    const { reader } = prompt;
+    plan.push({ view: NO_TEXT, prompt, text: writePrompt(prompt, seed, () => '') });
+    for (const { name, view } of views) {
+      const text = writePrompt(prompt, seed, (at) => view(files, { reader, history: true, at }));
+      plan.push({ view: name, prompt, text });
+    }
+  }
+  const calls = plan.length * models.length;
+  const binary = values.binary ?? program;
+  const about = {
+    program,
+    models,
+    views: views.map(({ name }) => name),
+    set: values.set,
+    seed,
+    prompts: prompts.length,
+    questions: sum(prompts.map(({ questions }) => questions.length)),
+    calls,
+    system: SYSTEM,
+  };
+
+  if (preview) {
+    console.log(JSON.stringify(about, null, 2));
+    const beside = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
+    for (const model of models) {
+      console.log(
+        `\n${binary} ${PROGRAMS[program]
+          .args({ model, beside })
+          .map((one) => JSON.stringify(one))
+          .join(' ')}`,
+      );
+    }
+    rmSync(beside, { recursive: true });
+    for (const { view, prompt, text } of plan) {
+      const size = `${Buffer.byteLength(text)} bytes, sha256 ${sha256(text)}`;
+      console.log(`\n########## prompt ${prompt.id}, view ${view}, ${size}`);
+      console.log(secret ? '(not shown)' : text);
+    }
+    return;
+  }
+
+  const most = Number(values['max-calls']);
+  if (!isCount(most)) throw new Error('a real run needs --max-calls; look at --preview first');
+  if (calls > most)
+    throw new Error(`this run needs ${calls} calls, and --max-calls allows ${most}`);
+  if (!out) throw new Error('a real run needs --out');
+  const version = spawnSync(binary, ['--version'], { encoding: 'utf8' }).stdout?.trim() ?? null;
+  writeFileSync(out, `${JSON.stringify({ about: { ...about, version } })}\n`, { flag: 'wx' });
+
+  const done = [];
+  const failures = [];
+  let stopped = null;
+  run: for (const model of models) {
+    for (const { view, prompt, text } of plan) {
+      const head = { model, view, prompt: prompt.id, prompt_sha256: sha256(text) };
+      let answer;
+      try {
+        answer = await call({ binary, program, model }, text);
+      } catch (error) {
+        stopped = { ...head, error: secret ? 'the program failed' : error.message };
+        break run;
+      }
+      const asked = prompt.questions.map(({ id }) => full.get(id));
+      const answers = scoreReply(asked, answer.reply);
+      const read = readReply(answer.reply);
+      const { reply, ...numbers } = answer;
+      const line = { ...head, json: read !== null, fenced: read?.fenced ?? false, ...numbers };
+      const kept = secret
+        ? { reply_sha256: sha256(reply), answers: answers.map(({ said: _, ...rest }) => rest) }
+        : { reply, answers };
+      done.push({ ...line, answers });
+      appendFileSync(out, `${JSON.stringify({ ...line, ...kept })}\n`);
+      for (const [index, { id, kind, result, said }] of answers.entries()) {
+        if (result === 'right' || view === NO_TEXT) continue;
+        const { text: question, answers: accepted, forbidden } = asked[index];
+        const shown = secret ? {} : { question, accepted, forbidden, said };
+        failures.push({ model, view, id, kind, result, ...shown });
+      }
+      console.error(`${done.length}/${calls} ${model} ${view} ${prompt.id}`);
+    }
+  }
+  const summary = {
+    summary: summariseCalls(done),
+    failures,
+    calls: done.length,
+    planned: calls,
+    stopped,
+  };
+  appendFileSync(out, `${JSON.stringify(summary)}\n`);
+  console.log(JSON.stringify(summary, null, 2));
+  if (stopped) process.exitCode = 1;
+}
+
+if (isMain(import.meta.url)) await main();

@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BASELINES,
   BROKEN,
+  BROKEN_PROGRAMS,
   checkBroken,
   checkCandidate,
   compareFiles,
+  FOLDER,
   firstDifference,
   score,
   summarise,
@@ -21,7 +23,7 @@ const answers = readAnswers();
 const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
 const ask = (part) => questions.find(({ text }) => text.includes(part));
 /** A program is started anew for every call, so its tests try little on a small part. */
-const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2 };
+const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2, kills: 12 };
 const TINY = [
   'alarm-code',
   'pallet-deposit',
@@ -55,7 +57,11 @@ describe('T16857 AC5: plain and broken candidates', () => {
     const report = await checkCandidate({ module }, { set });
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
-    expect(ability(report, 'supported')).toHaveLength(9);
+    const missing = module === 'journal' ? ['crash'] : ['past_state', 'crash'];
+    expect(ability(report, 'not supported')).toEqual(missing);
+    expect(ability(report, 'failed')).toEqual([]);
+    expect(report.sizes.one_read.whole_store).toBe(true);
+    expect(report.sizes.one_save.bytes_written_told).toBeGreaterThan(0);
     expect(report.sizes.view_tokens).toBe(null);
   });
 
@@ -69,7 +75,7 @@ describe('T16857 AC5: plain and broken candidates', () => {
 describe('T16857 AC4: the checker', () => {
   const program = [process.execPath, CHECKER, 'act', 'zstd'];
 
-  it('takes a program with a folder of files', async () => {
+  it('takes a program with a folder of files', { timeout: 400_000 }, async () => {
     const report = await checkCandidate(
       { command: program, offers: ['save'] },
       { set: tiny(), limits: FEW },
@@ -82,17 +88,49 @@ describe('T16857 AC4: the checker', () => {
       'read_one',
       'old_revision',
       'save',
+      'crash',
     ]);
-    expect(ability(report, 'not supported')).toEqual(['view', 'rights', 'withdrawal', 'stale']);
+    expect(ability(report, 'not supported')).toEqual([
+      'view',
+      'rights',
+      'withdrawal',
+      'stale',
+      'past_state',
+      'errors',
+    ]);
   });
 
-  it('judges a program together with a view', async () => {
+  it('takes a store in a folder that saves in place, and kills it', {
+    timeout: 400_000,
+  }, async () => {
+    const report = await checkCandidate(FOLDER, { set: tiny(), limits: FEW });
+    expect(report.error).toBe(undefined);
+    expect(report.failed).toEqual([]);
+    expect(ability(report, 'not supported')).toEqual(['view', 'stale']);
+    const { one_save: save, packed_bytes: packed } = report.sizes;
+    expect(save.bytes_written_told).toBeLessThan(packed / 2);
+    expect(save.bytes_changed_in_store).toBeLessThan(packed / 2);
+    expect(report.checks.kill_in_save.killed).toBeGreaterThan(0);
+  });
+
+  it.each(Object.keys(BROKEN_PROGRAMS))('catches %s', { timeout: 400_000 }, async (name) => {
+    const { caught, error } = await checkBroken(name, tiny(), { ...FEW, only: ['save', 'errors'] });
+    expect({ caught, error }).toEqual({ caught: true, error: undefined });
+  });
+
+  it('judges a program together with a view', { timeout: 400_000 }, async () => {
     const report = await checkCandidate(
       { command: program, view: 'prose' },
       { set: tiny(), limits: FEW },
     );
     expect(report.failed).toEqual([]);
-    expect(ability(report, 'not supported')).toEqual(['save', 'stale']);
+    expect(ability(report, 'not supported')).toEqual([
+      'save',
+      'stale',
+      'past_state',
+      'errors',
+      'crash',
+    ]);
   });
 
   it('counts what is missing neither as passed nor as failed', async () => {
@@ -109,6 +147,9 @@ describe('T16857 AC4: the checker', () => {
       'rights',
       'withdrawal',
       'stale',
+      'past_state',
+      'errors',
+      'crash',
     ]);
     expect(report.failed).toEqual(['damage']);
   });

@@ -11,9 +11,10 @@
  * its raw bytes, and the record names it in body: {bytes, sha256}. The address of a file is
  * its SHA-256. Equal files are one file, under as many names as the manifest gives it.
  *
- * READERS. A and B know what the audience of an entry allows, with its whole history. admin
- * knows everything. N knows what A knows, but only what is in force: not that there is a
- * past, nor anything about it.
+ * READERS. A and B know what the audience of an entry allows. admin knows everything. The
+ * right to history is a right of its own, history: true or false, apart from what the reader
+ * may see now. Without it a reader gets what is in force, and learns nothing of a past, not
+ * even that there is one. at is the moment of asking, and the host sets it.
  *
  * Lone surrogates occur only as raw bytes, because UTF-8 and many JSON parsers cannot hold
  * them in text. No clock, no locale, sorting by code unit: the same bytes everywhere.
@@ -213,7 +214,7 @@ export function buildSet(size = 'core') {
 }
 
 /**
- * Pairs of sets that hold the same for reader N and differ in what N may not know: old
+ * Pairs of sets that hold the same for a reader without history and differ in what that reader may not know: old
  * values, withdrawn and hidden entries, and how much of a past there is. The hidden values
  * come from small ranges, so a digest or a length in an answer is enough to guess them.
  */
@@ -275,16 +276,17 @@ export function readable(records, reader) {
       newest.set(entryOf(record), record);
     }
   }
-  const as = reader === 'N' ? 'A' : reader;
-  return (record) => as === 'admin' || newest.get(entryOf(record))?.audience.includes(as) === true;
+  return (record) =>
+    reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true;
 }
 
 /**
  * What holds at a moment for a reader. In force is the highest published revision that has
  * been recorded and has begun, unless it withdraws, erases or has ended: then nothing is.
- * A proposal is open while the revision it builds on is in force. N sees no proposals.
+ * A proposal is open while the revision it builds on is in force. Without history
+ * there are no proposals either.
  */
-export function resolve(records, { reader, at }) {
+export function resolve(records, { reader, at, history = true }) {
   const may = readable(records, reader);
   const now = Date.parse(at);
   const top = new Map();
@@ -302,7 +304,7 @@ export function resolve(records, { reader, at }) {
     inForce: written.filter((record) => top.get(entryOf(record)) === record && holds(record)),
     proposals: written.filter((record) => {
       const current = top.get(entryOf(record));
-      if (record.change !== 'propose' || reader === 'N') return false;
+      if (record.change !== 'propose' || !history) return false;
       return holds(current) && current.revision === record.base;
     }),
   };

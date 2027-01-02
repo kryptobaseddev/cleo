@@ -9,26 +9,46 @@
  *                                       give more than so many bytes
  * and, of these, what it offers:
  *   get(bytes, sha256) -> file or null  one file by its address, old revisions too
- *   read(bytes, {scope, id, revision?, reader, at}) -> file or null, or {record, touched}
- *                                       touched: how many packed bytes it looked at.
+ *   read(bytes, {scope, id, revision?, reader, history, at}) -> file or null, or {record, touched}
+ *                                       touched: how many packed bytes it looked at; get may
+ *                                       tell it in the same way.
  *                                       Without revision: the one in force. null for what
  *                                       the reader may not know, just as for what is not there
- *   view(bytes, {reader, at, ids?}) -> text
+ *   view(bytes, {reader, history, at, ids?}) -> text
  *                                       what an agent gets: all that is in force for this
  *                                       reader, open proposals marked. ids: "scope/id"
  *   save(bytes, changes) -> bytes       one save. changes: [{base, file}], base the address
  *                                       of the revision before, or null. An unknown base is
- *                                       an error
+ *                                       an error. May give {store, read, written}: the bytes
+ *                                       it read and wrote
  *   head(bytes) -> string               names the state of a store
+ *   state(bytes, head) -> files         the whole store as it was when head named it
+ *   errors = true                       says that errors are told apart, see below
  *   current(bytes, query, head) -> {record, current}
  *                                       read, and whether this store is the one head names
- * As a program (--command) it is called as
+ * history is the right to see what is no longer in force. It is apart from what the reader may
+ * see now.
+ *
+ * As a program (--command) it is called as below. A store is a file or a folder.
  *   <cmd> pack <dir> <store>            dir: one file for each, named by its SHA-256
  *   <cmd> unpack <store> <out_dir>
  *   <cmd> get <store> <sha256>          the bytes on stdout and nothing else
- *   <cmd> save <store> <dir> <new_store>   only with --offers save. dir: the files, and
- *                                       changes.json: [{"base": sha256 or null, "file": sha256}]
- * It reports an error by an exit code other than 0, and then writes no content.
+ * and, when --offers names them:
+ *   save            <cmd> save <store> <dir> <new_store>. dir: the files, and changes.json:
+ *                   [{"base": sha256 or null, "file": sha256}]
+ *   save-in-place   <cmd> save <store> <dir>, which changes the store itself
+ *   read            <cmd> read <store> <query.json>, the bytes on stdout
+ *   state           <cmd> head <store>, the name on stdout, and
+ *                   <cmd> state <store> <head> <out_dir>
+ *   errors          the exit codes below
+ *   hold            <cmd> hold <store>: makes the store busy, says so with one line, and lets
+ *                   go when its stdin ends
+ * get and save may end stderr with a line {"read": n, "written": n}, in bytes. An error is an
+ * exit code other than 0, without content. With errors: 65 damaged and 75 busy for the owner;
+ * for a reader (read) always 69 and the words "not available", whatever the cause. 66 means
+ * that read has nothing to give, for what is hidden just as for what is not there.
+ * As a module, damaged is an error with the code 'damaged', and a reader other than admin gets
+ * an error without a code that says "not available".
  *
  * A VIEW (--view) is a module of its own: view(files, query) -> text and, if it likes,
  * read(files, query). It is fed with what the store unpacks, so a format and a view can be
@@ -49,12 +69,20 @@
  *   save          save_one (edits one after the other), save_many (one save with very many
  *                 changes), save_unknown_base
  *   rights        read_rights, view_hidden (the same as if the hidden records had never
- *                 been there), pairs (N gets the same from sets that differ in their past)
+ *                 been there), pairs (without history the same from sets
+ *                 that differ in their past)
  *   withdrawal    read_not_in_force, view_not_in_force
  *   stale         stale_told
+ *   past_state    state_exact (the whole store after each of several saves), state_unknown
+ *   errors        error_damaged, error_to_reader, error_busy (while it is held, and when
+ *                 several save at once: each is done or told that it is busy)
+ *   crash         kill_in_save (programs only: killed at many moments of a save, the store is
+ *                 as before or as after, and can be saved to again)
  * Reported and never judged: bytes, tokens (only with --counter, a module exporting
  * count(text); otherwise null, never an estimate), how many ids in force the view names,
- * touched bytes, time and peak memory. An erased record has no content here that could leak.
+ * touched bytes and time of one read and of one save, peak memory. They stand beside the
+ * sizes, because a small store that is unpacked as a whole for one read is not cheap to use.
+ * An erased record has no content here that could leak.
  *
  * The sizes are also given for new, edited and repeated text apart. Of the unseen set nothing
  * but numbers is told.
@@ -65,15 +93,18 @@
  *
  * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]
  *   [--candidate jsonl|markdown|zstd|<module>]... [--command <program>|'["program","arg"]']...
- *   [--offers save] [--view lines|prose|<module>] [--counter <module>]
+ *   [--offers <name>]... [--view lines|prose|<module>] [--counter <module>]
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
  *              that unpacks to more than limit; a program must know its limit by itself
  *   --broken   run the candidates that are broken on purpose; exits with 1 if one gets by
  *   act <module> pack|unpack|get|save <files>   offers a module as such a program
+ * knowledge-folder.mjs is a plain store in a folder that offers all that a program can.
  * Prints JSON. Exits with 1 when a check failed.
  */
-import { fork, spawnSync } from 'node:child_process';
+import { fork, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -84,7 +115,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve as resolvePath } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
@@ -108,7 +139,15 @@ export const HONESTY =
 const SELF = fileURLToPath(import.meta.url);
 const CALL_LIMIT_MS = 120_000;
 const DEFAULT_LIMIT = 2 ** 31 - 1;
-const READERS = ['A', 'B', 'N', 'admin'];
+const VIEWERS = {
+  A: { reader: 'A', history: true },
+  B: { reader: 'B', history: true },
+  A_without_history: { reader: 'A', history: false },
+  admin: { reader: 'admin', history: true },
+};
+const NOT_AVAILABLE = 'not available';
+/** What a program says with its exit code. */
+const EXITS = { 65: 'damaged', 66: 'absent', 69: 'unavailable', 75: 'busy' };
 const ABILITIES = {
   unpack: ['recovery', 'order', 'other_files', 'damage', 'cut', 'limit'],
   read_one: ['get_exact', 'get_absent', 'read_exact'],
@@ -118,6 +157,9 @@ const ABILITIES = {
   rights: ['read_rights', 'view_hidden', 'pairs'],
   withdrawal: ['read_not_in_force', 'view_not_in_force'],
   stale: ['stale_told'],
+  past_state: ['state_exact', 'state_unknown'],
+  errors: ['error_damaged', 'error_to_reader', 'error_busy'],
+  crash: ['kill_in_save'],
 };
 const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
@@ -165,37 +207,71 @@ function withinLimit(bytes, limit = DEFAULT_LIMIT) {
 const unpackLines = (bytes, { limit } = {}) =>
   splitLines(unseal(withinLimit(bytes, limit), LINE_MARKS)).map(fromLine);
 
+const withCode = (error, code) => Object.assign(new Error(error.message), { code });
+/** A reader learns only that there is nothing to be had. The owner learns why. */
+const toReader = (error, { reader }) => (reader === 'admin' ? error : new Error(NOT_AVAILABLE));
+
 /** Everything else, for a format that is unpacked as a whole first. */
-function wholeFile({ pack, unpack }, view) {
+function wholeFile({ pack, unpack: parse }, view) {
+  const unpack = (bytes, options) => {
+    try {
+      return parse(bytes, options);
+    } catch (error) {
+      throw withCode(
+        error,
+        /larger|BUFFER_TOO_LARGE/.test(`${error.code} ${error.message}`) ? 'limit' : 'damaged',
+      );
+    }
+  };
+  const forReader = (bytes, query, run) => {
+    try {
+      return run(unpack(bytes));
+    } catch (error) {
+      throw toReader(error, query);
+    }
+  };
   const head = (bytes) => sha256(unpack(bytes).map(sha256).join());
   const read = (bytes, query) => ({
-    record: readFiles(unpack(bytes), query),
+    record: forReader(bytes, query, (files) => readFiles(files, query)),
     touched: bytes.length,
   });
   return {
+    errors: true,
     pack,
     unpack,
-    get: (bytes, address) => unpack(bytes).find((file) => sha256(file) === address) ?? null,
+    get: (bytes, address) => ({
+      record: unpack(bytes).find((file) => sha256(file) === address) ?? null,
+      touched: bytes.length,
+    }),
     read,
-    view: (bytes, query) => view(unpack(bytes), query),
+    view: (bytes, query) => forReader(bytes, query, (files) => view(files, query)),
     save(bytes, changes) {
       const files = new Map(unpack(bytes).map((file) => [sha256(file), file]));
-      for (const { base, file } of changes) {
-        if (base !== null && !files.has(base)) throw new Error('the revision before is not here');
-        files.set(sha256(file), file);
-      }
-      return pack([...files.values()]);
+      const store = pack([...files.values(), ...added(files, changes)]);
+      return { store, read: bytes.length, written: store.length };
     },
     head,
     current: (bytes, query, newest) => ({ ...read(bytes, query), current: head(bytes) === newest }),
   };
 }
 
-function readFiles(files, { id, scope, revision, reader, at }) {
+/** The files that changes add to those that are there. Every base must be there. */
+function added(files, changes) {
+  const more = new Map();
+  for (const { base, file } of changes) {
+    if (base !== null && !files.has(base) && !more.has(base)) {
+      throw new Error('the revision before is not here');
+    }
+    if (!files.has(sha256(file))) more.set(sha256(file), file);
+  }
+  return [...more.values()];
+}
+
+function readFiles(files, { id, scope, revision, reader, history = true, at }) {
   const records = recordsIn(files);
   const wanted = (record) => record.id === id && record.scope === scope;
-  const now = resolve(records, { reader, at }).inForce.find(wanted);
-  if (revision === undefined || reader === 'N') {
+  const now = resolve(records, { reader, history, at }).inForce.find(wanted);
+  if (revision === undefined || !history) {
     return now && (revision ?? now.revision) === now.revision ? encode(now) : null;
   }
   const may = readable(records, reader);
@@ -206,8 +282,8 @@ function readFiles(files, { id, scope, revision, reader, at }) {
 /** A view from a function that shows records in force and open proposals. */
 const viewWith =
   (show) =>
-  (files, { reader, at, ids }) => {
-    const { inForce, proposals } = resolve(recordsIn(files), { reader, at });
+  (files, { reader, history, at, ids }) => {
+    const { inForce, proposals } = resolve(recordsIn(files), { reader, history, at });
     const asked = (record) => !ids || ids.includes(entryOf(record));
     return show(inForce.filter(asked), proposals.filter(asked));
   };
@@ -283,6 +359,28 @@ function unpackMarkdown(bytes, { limit } = {}) {
   return files;
 }
 
+/** JSON Lines in parts. Each save adds a part, closed with the digest of all before it. */
+function journalParts(given) {
+  const bytes = Buffer.from(given);
+  const hash = createHash('sha256');
+  const parts = [];
+  let files = [];
+  for (const line of splitLines(bytes)) {
+    const end = Buffer.concat([line, Buffer.from('\n')]);
+    if (line.subarray(0, LINE_MARKS[0].length).toString() === LINE_MARKS[0]) {
+      const head = hash.copy().digest('hex');
+      if (end.toString() !== LINE_MARKS.join(head)) throw new Error('damaged');
+      parts.push({ head, files });
+      files = [];
+    } else files.push(fromLine(line));
+    hash.update(end);
+  }
+  if (parts.length === 0 || files.length > 0) throw new Error('the last part has no end');
+  return parts;
+}
+const unpackJournal = (bytes, { limit } = {}) =>
+  journalParts(withinLimit(bytes, limit)).flatMap(({ files }) => files);
+
 /** The plain formats that every other one is compared with. */
 export const BASELINES = {
   jsonl: wholeFile({ pack: packLines, unpack: unpackLines }, lineView),
@@ -297,13 +395,39 @@ export const BASELINES = {
     { pack: (files) => zstdCompressSync(packLines(files)), unpack: unpackZstd },
     lineView,
   ),
+  journal: journal(),
 };
+
+function journal() {
+  const plain = wholeFile({ pack: packLines, unpack: unpackJournal }, lineView);
+  const head = (bytes) => journalParts(bytes).at(-1).head;
+  return {
+    ...plain,
+    save(bytes, changes) {
+      const files = new Map(plain.unpack(bytes).map((file) => [sha256(file), file]));
+      const body = Buffer.concat([bytes, joinFiles(added(files, changes))]);
+      const store = seal(body, LINE_MARKS);
+      return { store, read: bytes.length, written: store.length - bytes.length };
+    },
+    head,
+    state(bytes, wanted) {
+      const parts = journalParts(bytes);
+      const last = parts.findIndex((part) => part.head === wanted);
+      if (last < 0) throw new Error('no such state');
+      return parts.slice(0, last + 1).flatMap(({ files }) => files);
+    },
+    current: (bytes, query, newest) => ({
+      ...plain.read(bytes, query),
+      current: head(bytes) === newest,
+    }),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Candidates that are broken on purpose
 // ---------------------------------------------------------------------------
 
-const { jsonl } = BASELINES;
+const { jsonl, journal: parted } = BASELINES;
 /** JSON Lines whose unpacking spoils records. All the rest works on the spoiled ones. */
 function spoiled(change) {
   const unpack = (bytes, options) => {
@@ -372,8 +496,8 @@ export const BROKEN = {
     unpack: (bytes, options) =>
       unpackLines(bytes, options).map((file) => Buffer.from(file.toString('utf8'))),
     get: (bytes, address) => {
-      const file = jsonl.get(bytes, address);
-      return file && Buffer.from(file.toString('utf8'));
+      const { record } = jsonl.get(bytes, address);
+      return record && Buffer.from(record.toString('utf8'));
     },
   },
   shows_a_hidden_record: {
@@ -454,7 +578,7 @@ export const BROKEN = {
     save(bytes, changes) {
       const bases = new Set(changes.map(({ base }) => base));
       return packLines(
-        unpackLines(jsonl.save(bytes, changes)).filter((file) => !bases.has(sha256(file))),
+        unpackLines(jsonl.save(bytes, changes).store).filter((file) => !bases.has(sha256(file))),
       );
     },
   },
@@ -462,6 +586,46 @@ export const BROKEN = {
     caught_by: ['stale_told'],
     ...jsonl,
     current: (bytes, query) => ({ ...jsonl.read(bytes, query), current: true }),
+  },
+  forgets_the_order_of_saves: {
+    caught_by: ['state_exact'],
+    ...parted,
+    state: (bytes, head) => parted.state(bytes, head) && parted.unpack(bytes),
+  },
+  latest_for_an_unknown_state: {
+    caught_by: ['state_unknown'],
+    ...parted,
+    state(bytes, head) {
+      try {
+        return parted.state(bytes, head);
+      } catch {
+        return parted.unpack(bytes);
+      }
+    },
+  },
+  tells_a_reader_why: {
+    caught_by: ['error_to_reader'],
+    ...jsonl,
+    read(bytes, query) {
+      jsonl.unpack(bytes);
+      return jsonl.read(bytes, query);
+    },
+  },
+  calls_damage_busy: {
+    caught_by: ['error_damaged'],
+    ...jsonl,
+    unpack(bytes, options) {
+      try {
+        return jsonl.unpack(bytes, options);
+      } catch (error) {
+        throw withCode(error, 'busy');
+      }
+    },
+  },
+  history_with_the_right_to_see: {
+    caught_by: ['read_rights'],
+    ...jsonl,
+    read: (bytes, query) => jsonl.read(bytes, { ...query, history: true }),
   },
   ignores_the_limit: {
     caught_by: ['limit'],
@@ -471,8 +635,20 @@ export const BROKEN = {
   },
 };
 
+/** Broken programs: knowledge-folder.mjs with a fault, run like any other program. */
+export const FOLDER = {
+  command: [process.execPath, fileURLToPath(new URL('knowledge-folder.mjs', import.meta.url))],
+  offers: ['save-in-place', 'read', 'state', 'errors', 'hold'],
+};
+export const BROKEN_PROGRAMS = {
+  folder_writes_in_steps: { fault: 'steps', caught_by: ['kill_in_save'] },
+  folder_keeps_the_lock: { fault: 'lock', caught_by: ['kill_in_save'] },
+  folder_calls_busy_damaged: { fault: 'busy', caught_by: ['error_busy'] },
+  folder_tells_a_reader_why: { fault: 'why', caught_by: ['error_to_reader'] },
+};
+
 const isPlain = (table, name) => Object.hasOwn(table, name);
-async function load(table, reference) {
+export async function load(table, reference) {
   if (isPlain(table, reference)) return table[reference];
   const module = await import(pathToFileURL(reference).href);
   return module.default ?? module;
@@ -483,12 +659,18 @@ async function loadCandidate({ module, view }) {
   const name = store.name ?? module;
   if (!view) return { ...store, name };
   const shown = await load(VIEWS, view);
-  const unpack = async (bytes) => await store.unpack(bytes, {});
+  const through = (run) => async (bytes, query) => {
+    try {
+      return await run(await store.unpack(bytes, {}), query);
+    } catch (error) {
+      throw toReader(error, query);
+    }
+  };
   return {
     ...store,
     name: `${name} with ${shown.name ?? view}`,
-    view: async (bytes, query) => await shown.view(await unpack(bytes), query),
-    read: shown.read && (async (bytes, query) => await shown.read(await unpack(bytes), query)),
+    view: through((files, query) => shown.view(files, query)),
+    read: shown.read && through((files, query) => shown.read(files, query)),
   };
 }
 
@@ -498,7 +680,7 @@ async function loadCandidate({ module, view }) {
 
 class Hung extends Error {}
 class Partial extends Error {}
-const ACTIONS = ['pack', 'unpack', 'get', 'read', 'view', 'save', 'head', 'current'];
+const ACTIONS = 'pack unpack get read view save head current state errors'.split(' ');
 
 /** Answers the calls of moduleDriver, in a process of its own. */
 async function serveCandidate(reference) {
@@ -510,6 +692,7 @@ async function serveCandidate(reference) {
       const { name, ...offered } = await candidate;
       let value;
       let ms = 0;
+      let told;
       if (action === 'about') value = { name, offers: ACTIONS.filter((one) => offered[one]) };
       else if (action === 'open') files.set(file, input[0]);
       else if (action === 'close') files.delete(file);
@@ -517,10 +700,14 @@ async function serveCandidate(reference) {
         const from = performance.now();
         value = await offered[action](...(action === 'pack' ? [] : [files.get(file)]), ...input);
         ms = performance.now() - from;
+        if (action === 'save' && value?.store) {
+          const { read, written } = value;
+          [value, told] = [value.store, { read, written }];
+        }
       }
-      process.send({ call, value, ms, peak_kb: process.resourceUsage().maxRSS });
+      process.send({ call, value, ms, told, peak_kb: process.resourceUsage().maxRSS });
     } catch (error) {
-      process.send({ call, error: String(error?.message ?? error) });
+      process.send({ call, error: String(error?.message ?? error), code: error?.code });
     }
   });
 }
@@ -564,7 +751,7 @@ function moduleDriver(reference, folder) {
       waiting.set(call, (answer) => {
         clearTimeout(timer);
         waiting.delete(call);
-        if (answer.error !== undefined) fail(new Error(answer.error));
+        if (answer.error !== undefined) fail(withCode({ message: answer.error }, answer.code));
         else done(answer);
       });
       childFor(role).send({ call, action, file, input });
@@ -589,6 +776,7 @@ function moduleDriver(reference, folder) {
     save: use('save'),
     head: use('head'),
     current: use('current'),
+    state: use('state'),
     peak: () => peak,
     end() {
       for (const child of Object.values(children)) child.kill();
@@ -612,10 +800,56 @@ function writeFolder(folder, files) {
   return folder;
 }
 
+/** A store that is a folder: its files, each with the path inside. */
+class Tree {
+  constructor(files) {
+    this.files = files;
+    this.length = files.reduce((sum, { bytes }) => sum + bytes.length, 0);
+  }
+}
+const isStore = (value) => value instanceof Uint8Array || value instanceof Tree;
+function readStore(path) {
+  if (isPlainFile(path)) return readFileSync(path);
+  const names = readdirSync(path, { recursive: true }).sort();
+  return new Tree(
+    names
+      .filter((name) => isPlainFile(join(path, name)))
+      .map((name) => ({ name, bytes: readFileSync(join(path, name)) })),
+  );
+}
+function writeStore(path, store) {
+  if (!(store instanceof Tree)) return writeFileSync(path, store);
+  mkdirSync(path);
+  for (const { name, bytes } of store.files) {
+    mkdirSync(dirname(join(path, name)), { recursive: true });
+    writeFileSync(join(path, name), bytes);
+  }
+}
+
+/** The error of a program: what it said, and what its exit code means. */
+function programError({ status, signal, stdout, stderr }, action) {
+  const said = stderr.toString('utf8').trim();
+  const text = `exit ${status ?? signal}: ${said.slice(-300)}`;
+  const partial = stdout.length > 0 && ['get', 'read'].includes(action);
+  const error = partial ? new Partial(text) : new Error(text);
+  return Object.assign(error, { code: EXITS[status], said });
+}
+/** {"read": n, "written": n} at the end of stderr, if the program tells it. */
+function toldBy(stderr) {
+  try {
+    const { read, written } = JSON.parse(stderr.toString('utf8').trim().split('\n').at(-1));
+    return { read, written };
+  } catch {
+    return undefined;
+  }
+}
+
 function commandDriver({ command, offers = [], view }, folder) {
   const [program, ...first] = command;
   const viewer = view ? moduleDriver({ module: 'jsonl', view }, folder) : null;
   const viewed = new Map();
+  const inPlace = offers.includes('save-in-place');
+  const ownRead = offers.includes('read');
   let made = 0;
   const fresh = (role) => {
     made += 1;
@@ -623,33 +857,28 @@ function commandDriver({ command, offers = [], view }, folder) {
   };
   const run = (role, action, ...args) => {
     const from = performance.now();
-    const { status, signal, error, stdout, stderr } = spawnSync(
-      program,
-      [...first, action, ...args],
-      {
-        cwd: join(folder, role),
-        timeout: CALL_LIMIT_MS,
-        maxBuffer: DEFAULT_LIMIT,
-      },
-    );
+    const done = spawnSync(program, [...first, action, ...args], {
+      cwd: join(folder, role),
+      timeout: CALL_LIMIT_MS,
+      maxBuffer: DEFAULT_LIMIT,
+    });
     const ms = performance.now() - from;
-    if (error?.code === 'ETIMEDOUT') throw new Hung('no answer in time');
-    if (error) throw error;
-    if (status !== 0) {
-      const said = `exit ${status ?? signal}: ${stderr.toString('utf8').slice(-300)}`;
-      throw stdout.length > 0 && action === 'get' ? new Partial(said) : new Error(said);
-    }
-    return { value: stdout, ms };
+    if (done.error?.code === 'ETIMEDOUT') throw new Hung('no answer in time');
+    if (done.error) throw done.error;
+    if (done.status !== 0) throw programError(done, action);
+    return { value: done.stdout, ms, told: toldBy(done.stderr) };
   };
-  const unpack = (file) => {
+  /** Runs an action that fills a folder, and gives its files. */
+  const filled = (action, ...args) => {
     const out = fresh('use');
     mkdirSync(out);
     try {
-      const { ms } = run('use', 'unpack', file, out);
+      const { ms } = run('use', action, ...args, out);
       return { value: readFolder(out), ms };
     } catch (error) {
-      if (readFolder(out).some(({ name, bytes }) => sha256(bytes) !== name))
+      if (readFolder(out).some(({ name, bytes }) => sha256(bytes) !== name)) {
         throw new Partial(error.message);
+      }
       throw error;
     } finally {
       rmSync(out, { recursive: true, force: true });
@@ -658,56 +887,131 @@ function commandDriver({ command, offers = [], view }, folder) {
   /** What a view sees: the unpacked files, in the order of their names. */
   const through = (action) => async (file, query) => {
     if (!viewed.has(file)) {
-      const files = unpack(file).value.map(({ bytes }) => bytes);
+      const files = filled('unpack', file).value.map(({ bytes }) => bytes);
       viewed.set(file, await viewer.open((await viewer.pack(files)).value));
     }
     return await viewer[action](viewed.get(file), query);
   };
+  const writeChanges = (changes) => {
+    const from = writeFolder(
+      fresh('use'),
+      changes.map(({ file }) => file),
+    );
+    const list = changes.map(({ base, file }) => ({ base, file: sha256(file) }));
+    writeFileSync(join(from, 'changes.json'), JSON.stringify(list));
+    return from;
+  };
   return {
+    isProgram: true,
+    inPlace,
+    ownRead,
     about: async () => {
       const shown = viewer
         ? (await viewer.about()).offers.filter((one) => ['read', 'view'].includes(one))
         : [];
       return {
         name: command.join(' ') + (view ? ` with ${view}` : ''),
-        offers: ['pack', 'unpack', 'get', ...offers, ...shown],
+        offers: ['pack', 'unpack', 'get', ...offers, ...(inPlace ? ['save'] : []), ...shown],
       };
     },
     async pack(files) {
       const from = writeFolder(fresh('pack'), files);
       const store = fresh('pack');
       const { ms } = run('pack', 'pack', from, store);
-      const value = readFileSync(store);
+      const value = readStore(store);
       for (const path of [from, store]) rmSync(path, { recursive: true });
       return { value, ms };
     },
-    async open(bytes) {
+    async open(store) {
       const file = fresh('use');
-      writeFileSync(file, bytes);
+      writeStore(file, store);
       return file;
     },
     async close(file) {
       if (viewed.has(file)) await viewer.close(viewed.get(file));
       viewed.delete(file);
-      rmSync(file);
+      rmSync(file, { recursive: true, force: true });
     },
-    unpack: async (file) => unpack(file),
-    get: async (file, address) => run('use', 'get', file, address),
-    read: through('read'),
+    unpack: async (file) => filled('unpack', file),
+    async get(file, address) {
+      const { value, ms, told } = run('use', 'get', file, address);
+      return { value: { record: value, touched: told?.read }, ms };
+    },
+    async read(file, query) {
+      if (!ownRead) return await through('read')(file, query);
+      const asked = fresh('use');
+      writeFileSync(asked, JSON.stringify(query));
+      try {
+        const { value, ms, told } = run('use', 'read', file, asked);
+        return { value: { record: value, touched: told?.read }, ms };
+      } catch (error) {
+        if (error.code !== 'absent') throw error;
+        return { value: null, ms: 0 };
+      } finally {
+        rmSync(asked);
+      }
+    },
     view: through('view'),
     async save(file, changes) {
-      const from = writeFolder(
-        fresh('use'),
-        changes.map(({ file: bytes }) => bytes),
-      );
-      const list = changes.map(({ base, file: bytes }) => ({ base, file: sha256(bytes) }));
-      writeFileSync(join(from, 'changes.json'), JSON.stringify(list));
-      const store = fresh('use');
-      const { ms } = run('use', 'save', file, from, store);
-      const value = readFileSync(store);
-      for (const path of [from, store]) rmSync(path, { recursive: true });
-      return { value, ms };
+      const from = writeChanges(changes);
+      const store = inPlace ? file : fresh('use');
+      try {
+        const { ms, told } = run('use', 'save', file, from, ...(inPlace ? [] : [store]));
+        return { value: readStore(store), ms, told };
+      } finally {
+        rmSync(from, { recursive: true });
+        if (!inPlace) rmSync(store, { recursive: true, force: true });
+      }
     },
+    /** Starts a save, and kills it after some time if it still runs. Gives what it left. */
+    async startSave(file, changes, killAfterMs) {
+      const from = writeChanges(changes);
+      const store = inPlace ? file : fresh('use');
+      const args = [...first, 'save', file, from, ...(inPlace ? [] : [store])];
+      const child = spawn(program, args, {
+        cwd: join(folder, 'use'),
+        stdio: 'ignore',
+        detached: true,
+      });
+      const ended = new Promise((done, fail) => {
+        child.on('exit', (status, signal) => done({ status, killed: signal !== null }));
+        child.on('error', fail);
+      });
+      const kill = () => {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // It ended by itself in this very moment.
+        }
+      };
+      const timer = setTimeout(kill, killAfterMs ?? CALL_LIMIT_MS);
+      const { status, killed } = await ended.finally(() => clearTimeout(timer));
+      rmSync(from, { recursive: true });
+      return { killed, code: status === 0 ? null : (EXITS[status] ?? 'error'), store };
+    },
+    /** Makes the store busy until the function that it gives is called. */
+    async hold(file) {
+      const child = spawn(program, [...first, 'hold', file], {
+        cwd: join(folder, 'use'),
+        stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      const ended = new Promise((done) => child.on('exit', done));
+      await new Promise((done, fail) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          fail(new Hung('hold said nothing'));
+        }, 10_000);
+        child.stdout.once('data', () => done(clearTimeout(timer)));
+        child.once('exit', () => fail(new Error('hold ended at once')));
+        child.once('error', fail);
+      });
+      return async () => {
+        child.stdin.end();
+        await ended;
+      };
+    },
+    head: async (file) => ({ value: run('use', 'head', file).value.toString('utf8').trim() }),
+    state: async (file, head) => filled('state', file, head),
     peak: () => ({ pack: null, use: null }),
     end: () => viewer?.end(),
   };
@@ -852,11 +1156,18 @@ const momentsOf = (records) => [
 const effort = (size, isCommand, count) => {
   if (size === 'core') {
     const all = Number.POSITIVE_INFINITY;
-    return { gets: all, reads: all, moments: 30, damages: isCommand ? 64 : 256, saves: 20 };
+    return {
+      gets: all,
+      reads: all,
+      moments: 30,
+      damages: isCommand ? 64 : 256,
+      saves: 20,
+      kills: 40,
+    };
   }
   return count > 5_000
-    ? { gets: 40, reads: 12, moments: 2, damages: 8, saves: 5 }
-    : { gets: 200, reads: 100, moments: 3, damages: 24, saves: 20 };
+    ? { gets: 40, reads: 12, moments: 2, damages: 8, saves: 5, kills: 10 }
+    : { gets: 200, reads: 100, moments: 3, damages: 24, saves: 20, kills: 20 };
 };
 
 const recordOf = (value) =>
@@ -883,10 +1194,19 @@ function replaced(records) {
   );
 }
 
+/** Mean and most of the numbers that were told, or null. */
+function summaryOf(told) {
+  const numbers = told.filter(Number.isSafeInteger);
+  if (numbers.length === 0) return null;
+  const sum = numbers.reduce((a, b) => a + b, 0);
+  return { mean: Math.round(sum / numbers.length), most: numbers.reduce((a, b) => Math.max(a, b)) };
+}
+
 async function checkGets(driver, file, { files, records }, limits) {
   const old = replaced(records);
   const wrong = { now: [], old: [] };
   const tried = { now: 0, old: 0 };
+  const touched = [];
   let ms = 0;
   for (const wanted of spread(files, limits.gets)) {
     const kind = old.has(nameOf(wanted)) ? 'old' : 'now';
@@ -894,8 +1214,10 @@ async function checkGets(driver, file, { files, records }, limits) {
     try {
       const answer = await driver.get(file, sha256(wanted));
       ms += answer.ms;
-      if (!same(wanted, answer.value))
-        wrong[kind].push({ file: nameOf(wanted), ...firstDifference(wanted, answer.value) });
+      touched.push(answer.value?.touched);
+      const got = recordOf(answer.value);
+      if (!same(wanted, got))
+        wrong[kind].push({ file: nameOf(wanted), ...firstDifference(wanted, got) });
     } catch (error) {
       wrong[kind].push({ file: nameOf(wanted), error: error.message });
     }
@@ -905,7 +1227,7 @@ async function checkGets(driver, file, { files, records }, limits) {
     const answer = await driver
       .get(file, address)
       .catch((error) => ({ value: null, partial: error instanceof Partial }));
-    if (answer.value !== null || answer.partial) absent.push({ address });
+    if (recordOf(answer.value) !== null || answer.partial) absent.push({ address });
   }
   return {
     checks: {
@@ -913,6 +1235,7 @@ async function checkGets(driver, file, { files, records }, limits) {
       get_old: tally(tried.old, wrong.old),
       get_absent: tally(3, absent),
     },
+    touched: summaryOf(touched),
     ms: ms / (tried.now + tried.old),
   };
 }
@@ -927,7 +1250,7 @@ async function checkReads(driver, file, { records }, limits) {
     try {
       const { value, ms: spent } = await driver.read(file, query);
       ms += spent;
-      if (Number.isSafeInteger(value?.touched)) touched.push(value.touched);
+      touched.push(value?.touched);
       const got = recordOf(value);
       if (expected === null ? got !== null : !same(expected, got)) {
         wrong[kind].push({
@@ -940,38 +1263,40 @@ async function checkReads(driver, file, { records }, limits) {
     }
   };
   const old = replaced(records);
-  const may = Object.fromEntries(READERS.map((reader) => [reader, readable(records, reader)]));
-  const last = new Set(resolve(records, { reader: 'N', at: LATEST }).inForce.map(keyOf));
+  const viewers = Object.values(VIEWERS).map((viewer) => ({
+    viewer,
+    may: readable(records, viewer.reader),
+  }));
+  const last = new Set(resolve(records, { reader: 'admin', at: LATEST }).inForce.map(keyOf));
   for (const record of spread(records, limits.reads)) {
     const { id, scope, revision } = record;
-    for (const reader of READERS) {
-      const query = { id, scope, revision, reader, at: LATEST };
-      const allowed = reader === 'N' ? last.has(keyOf(record)) : may[reader](record);
+    for (const { viewer, may } of viewers) {
+      const query = { id, scope, revision, ...viewer, at: LATEST };
+      const allowed = may(record) && (viewer.history || last.has(keyOf(record)));
       if (!allowed) await one('rights', query, null);
       else await one(old.has(keyOf(record)) ? 'old' : 'exact', query, encode(record));
     }
   }
   const entries = [...new Map(records.map((record) => [entryOf(record), record])).values()];
   for (const at of spread(momentsOf(records), Math.min(limits.moments, 12))) {
-    for (const reader of READERS) {
+    for (const { viewer, may } of viewers) {
       const held = new Map(
-        resolve(records, { reader, at }).inForce.map((record) => [entryOf(record), record]),
+        resolve(records, { ...viewer, at }).inForce.map((record) => [entryOf(record), record]),
       );
       for (const entry of spread(entries, limits.reads < records.length ? 10 : 40)) {
         const { id, scope } = entry;
         const now = held.get(entryOf(entry));
-        const kind = now ? 'exact' : may[reader](entry) ? 'ended' : 'rights';
-        await one(kind, { id, scope, reader, at }, now ? encode(now) : null);
+        const kind = now ? 'exact' : may(entry) ? 'ended' : 'rights';
+        await one(kind, { id, scope, ...viewer, at }, now ? encode(now) : null);
       }
     }
   }
   await one(
     'rights',
-    { id: 'no-such-entry', scope: 'project', revision: 1, reader: 'A', at: LATEST },
+    { id: 'no-such-entry', scope: 'project', revision: 1, ...VIEWERS.A, at: LATEST },
     null,
   );
   const all = Object.values(tried).reduce((a, b) => a + b);
-  const mean = Math.round(touched.reduce((a, b) => a + b, 0) / touched.length);
   return {
     checks: {
       read_exact: tally(tried.exact, wrong.exact),
@@ -979,7 +1304,7 @@ async function checkReads(driver, file, { records }, limits) {
       read_rights: tally(tried.rights, wrong.rights),
       read_not_in_force: tally(tried.ended, wrong.ended),
     },
-    touched: touched.length > 0 ? { mean, most: touched.reduce((a, b) => Math.max(a, b)) } : null,
+    touched: summaryOf(touched),
     ms: ms / all,
   };
 }
@@ -1002,28 +1327,28 @@ async function checkViews(driver, file, { records, files }, limits) {
       wrong.hidden.push({ ...query, ...firstDifference(Buffer.from(pure), Buffer.from(text)) });
   };
   const bodies = (list) => new Set(list.flatMap(({ body }) => (body ? [body.sha256] : [])));
-  for (const reader of READERS) {
-    const may = readable(records, reader);
+  for (const viewer of Object.values(VIEWERS)) {
+    const may = readable(records, viewer.reader);
     const open = records.filter(may);
     const secret = [...new Set(records.filter((record) => !may(record)).map(entryOf))];
     const keep = new Set([...open.map((record) => sha256(encode(record))), ...bodies(open)]);
     const pure = files.filter((one) => keep.has(sha256(one)));
     const without = secret.length > 0 ? await driver.open((await driver.pack(pure)).value) : null;
     for (const at of spread(momentsOf(records), limits.moments)) {
-      const text = await show(file, { reader, at });
-      const { inForce, proposals } = resolve(records, { reader, at });
-      if (without !== null) await alike(without, { reader, at }, text);
+      const text = await show(file, { ...viewer, at });
+      const { inForce, proposals } = resolve(records, { ...viewer, at });
+      if (without !== null) await alike(without, { ...viewer, at }, text);
       const allowed = new Set([...inForce, ...proposals]);
       const others = records.filter((record) => !allowed.has(record) && may(record));
       const sign = firstSign(text, tellTales(others, [...allowed]));
-      if (sign) wrong.ended.push({ reader, at, ...sign });
-      if (inForce.length > 0 && text.trim() === '') wrong.empty.push({ reader, at });
+      if (sign) wrong.ended.push({ ...viewer, at, ...sign });
+      if (inForce.length > 0 && text.trim() === '') wrong.empty.push({ ...viewer, at });
       const some = spread(inForce, 300);
       named.of += some.length;
       named.ids += some.filter(({ id }) => text.includes(id)).length;
     }
     for (const id of spread(secret, 6)) {
-      const query = { reader, at: LATEST, ids: [id] };
+      const query = { ...viewer, at: LATEST, ids: [id] };
       await alike(without, query, await show(file, query));
     }
     if (without !== null) await driver.close(without);
@@ -1039,7 +1364,7 @@ async function checkViews(driver, file, { records, files }, limits) {
   };
 }
 
-/** N asks both sets of each pair the same, and must not be able to tell them apart. */
+/** A reader without history asks both sets of each pair the same, and must not be able to tell them apart. */
 async function checkPairs(driver, offers) {
   const wrong = [];
   let tried = 0;
@@ -1056,7 +1381,7 @@ async function checkPairs(driver, offers) {
       if (a !== b) wrong.push({ pair: name, action, query });
     };
     const ids = [...new Set([...left.records, ...right.records].map(({ id }) => id))];
-    const ask = { reader: 'N', at: LATEST };
+    const ask = { ...VIEWERS.A_without_history, at: LATEST };
     if (offers.has('view')) {
       await compare('view', ask);
       for (const id of ids) await compare('view', { ...ask, ids: [`project/${id}`] });
@@ -1090,34 +1415,50 @@ async function checkOthers(driver, { files }) {
   return verdict(recovery.status === 'passed' && order?.status !== 'failed', { recovery, order });
 }
 
-/** Packed bytes with one bit turned at many places, then cut at many lengths. */
-function* damaged(bytes, count) {
-  const edge = Math.min(8, bytes.length);
+/** A store with the bytes at one place changed. In a folder the places run through all files. */
+function changedAt(store, at, change) {
+  if (!(store instanceof Tree)) return change(Uint8Array.from(store), at);
+  let start = 0;
+  const files = store.files.map(({ name, bytes }) => {
+    const inside = at - start;
+    start += bytes.length;
+    const hit = inside >= 0 && inside < bytes.length;
+    return { name, bytes: hit ? change(Uint8Array.from(bytes), inside) : bytes };
+  });
+  return new Tree(files);
+}
+
+/** A store with one bit turned at many places, then cut at many lengths, or without a file. */
+function* damaged(store, count) {
+  const edge = Math.min(8, store.length);
   const even = Array.from({ length: count }, (_, index) =>
-    Math.floor((index * bytes.length) / count),
+    Math.floor((index * store.length) / count),
   );
-  const ends = Array.from({ length: edge }, (_, index) => [index, bytes.length - 1 - index]).flat();
+  const ends = Array.from({ length: edge }, (_, index) => [index, store.length - 1 - index]).flat();
   let turn = 0;
   for (const at of new Set([...ends, ...even])) {
-    const copy = Uint8Array.from(bytes);
-    copy[at] ^= 1 << (turn % 8);
-    yield { kind: 'damage', what: `bit ${turn % 8} of byte ${at} turned`, copy };
+    const bit = turn % 8;
+    const copy = changedAt(store, at, (bytes, inside) => {
+      bytes[inside] ^= 1 << bit;
+      return bytes;
+    });
+    yield { kind: 'damage', what: `bit ${bit} of byte ${at} turned`, copy };
     turn += 1;
   }
-  const lengths = new Set([...even, ...ends, ...even.map((at) => at + 1)]);
-  for (const length of lengths) {
-    if (length < bytes.length) {
-      yield {
-        kind: 'cut',
-        what: `cut to ${length} bytes`,
-        copy: Uint8Array.from(bytes.subarray(0, length)),
-      };
-    }
+  for (const at of new Set([...even, ...ends, ...even.map((place) => place + 1)])) {
+    if (at >= store.length) continue;
+    const copy = changedAt(store, at, (bytes, inside) => bytes.slice(0, inside));
+    yield { kind: 'cut', what: `cut at byte ${at}`, copy };
+  }
+  if (!(store instanceof Tree)) return;
+  for (const { name } of spread(store.files, 8)) {
+    const copy = new Tree(store.files.filter((file) => file.name !== name));
+    yield { kind: 'cut', what: `without the file ${name}`, copy };
   }
 }
 
 async function checkDamage(driver, bytes, { files }, offers, limits) {
-  const query = { reader: 'A', at: LATEST };
+  const query = { ...VIEWERS.A, at: LATEST };
   let view = null;
   if (offers.has('view')) {
     const sound = await driver.open(bytes);
@@ -1140,7 +1481,9 @@ async function checkDamage(driver, bytes, { files }, offers, limits) {
     };
     const whole = (got) => {
       const { recovery, order } = compareFiles(files, got);
-      return kind === 'damage' && recovery.status === 'passed' && order?.status !== 'failed';
+      // A folder may hold a file that can be made again. A single file that was cut may not pass.
+      const mayPass = kind === 'damage' || bytes instanceof Tree;
+      return mayPass && recovery.status === 'passed' && order?.status !== 'failed';
     };
     await attempt('unpack', () => driver.unpack(file, {}), whole);
     turn += 1;
@@ -1149,7 +1492,7 @@ async function checkDamage(driver, bytes, { files }, offers, limits) {
       await attempt(
         'get',
         () => driver.get(file, sha256(wanted)),
-        (got) => same(got, wanted),
+        (got) => same(recordOf(got), wanted),
       );
     if (offers.has('view'))
       await attempt(
@@ -1162,28 +1505,65 @@ async function checkDamage(driver, bytes, { files }, offers, limits) {
   return { damage: tally(tried.damage, wrong.damage), cut: tally(tried.cut, wrong.cut) };
 }
 
-/** Takes the last revisions away and saves them again: one by one, then all in one save. */
-async function checkSaves(driver, { records, files }, limits) {
+/** The revisions of a set that build on another one, as changes to save. */
+function editsOf({ records }) {
   const byKey = new Map(records.map((record) => [keyOf(record), encode(record)]));
-  const before = (record) => byKey.get(`${entryOf(record)}@${record.base ?? record.revision - 1}`);
-  const edits = records.filter((record) => before(record) && !record.body);
-  if (edits.length === 0) return {};
-  const again = async (late, rounds) => {
-    const away = new Set(late.map((record) => sha256(encode(record))));
-    let bytes = (await driver.pack(files.filter((file) => !away.has(sha256(file))))).value;
-    for (const round of rounds) {
-      const file = await driver.open(bytes);
-      const changes = round.map((record) => ({
-        base: sha256(before(record)),
-        file: encode(record),
-      }));
-      bytes = (await driver.save(file, changes)).value;
-      await driver.close(file);
+  return records
+    .filter((record) => !record.body)
+    .map((record) => ({
+      base: byKey.get(`${entryOf(record)}@${record.base ?? record.revision - 1}`),
+      file: encode(record),
+      record,
+    }))
+    .filter(({ base }) => base)
+    .map(({ base, ...rest }) => ({ base: sha256(base), ...rest }));
+}
+const asChanges = (edits) => edits.map(({ base, file }) => ({ base, file }));
+/** The files of a set without those that are to be saved later. */
+function without(files, edits) {
+  const late = new Set(edits.map(({ file }) => sha256(file)));
+  return files.filter((file) => !late.has(sha256(file)));
+}
+const median = (numbers) => [...numbers].sort((a, b) => a - b)[numbers.length >> 1] ?? null;
+
+/** How many bytes of a store differ from before: what is new, and what follows a change. */
+function bytesChanged(before, after) {
+  const filesOf = (store) => (store instanceof Tree ? store.files : [{ name: '', bytes: store }]);
+  const old = new Map(filesOf(before).map(({ name, bytes }) => [name, bytes]));
+  let changed = 0;
+  for (const { name, bytes } of filesOf(after)) {
+    const was = old.get(name) ?? Buffer.alloc(0);
+    let at = 0;
+    if (!same(was, bytes)) {
+      while (at < bytes.length && bytes[at] === was[at]) at += 1;
+      changed += bytes.length - at;
     }
-    const file = await driver.open(bytes);
+  }
+  return changed;
+}
+
+/** Takes the last revisions away and saves them again: one by one, then all in one save. */
+async function checkSaves(driver, set, limits) {
+  const { files } = set;
+  const edits = editsOf(set);
+  if (edits.length === 0) return { checks: {}, cost: null };
+  const costs = [];
+  const whole = async (store) => {
+    const file = await driver.open(store);
     const { recovery } = compareFiles(files, (await driver.unpack(file, {})).value);
     await driver.close(file);
     return recovery;
+  };
+  const again = async (late, rounds) => {
+    let store = (await driver.pack(without(files, late))).value;
+    for (const round of rounds) {
+      const file = await driver.open(store);
+      const { value, ms, told } = await driver.save(file, asChanges(round));
+      if (round.length === 1) costs.push({ ms, told, before: store, after: value });
+      store = value;
+      await driver.close(file);
+    }
+    return await whole(store);
   };
   const attempt = async (late, rounds) => {
     try {
@@ -1193,28 +1573,205 @@ async function checkSaves(driver, { records, files }, limits) {
     }
   };
   const some = edits.slice(-limits.saves);
-  const file = await driver.open((await driver.pack(files)).value);
+  const one = await attempt(
+    some,
+    some.map((edit) => [edit]),
+  );
+  const many = await attempt(edits, [edits]);
+
+  const packed = (await driver.pack(files)).value;
   const unknown = [];
-  const lost = {
-    base: sha256('a revision that never was'),
-    file: encode({ ...edits[0], revision: 999 }),
-  };
-  const sound = { base: sha256(before(edits[0])), file: encode({ ...edits[0], revision: 998 }) };
+  const [{ base, record }] = edits;
+  const lost = { base: sha256('no such revision'), file: encode({ ...record, revision: 999 }) };
+  const sound = { base, file: encode({ ...record, revision: 998 }) };
   for (const changes of [[lost], [sound, lost]]) {
+    const file = await driver.open(packed);
     await driver.save(file, changes).then(
       () => unknown.push({ changes: changes.length, got: 'no error' }),
       () => {},
     );
+    // A save that is refused leaves nothing behind.
+    const { recovery } = compareFiles(files, (await driver.unpack(file, {})).value);
+    if (recovery.status === 'failed') unknown.push({ changes: changes.length, got: 'a change' });
+    await driver.close(file);
+  }
+  const told = (field) => summaryOf(costs.map((cost) => cost.told?.[field]))?.mean ?? null;
+  const last = costs.at(-1);
+  return {
+    checks: { save_one: one, save_many: many, save_unknown_base: tally(2, unknown) },
+    cost: last && {
+      of: costs.length,
+      ms: median(costs.map(({ ms }) => ms)),
+      bytes_read_told: told('read'),
+      bytes_written_told: told('written'),
+      bytes_changed_in_store: median(costs.map(({ before, after }) => bytesChanged(before, after))),
+      store_bytes_after: last.after.length,
+    },
+  };
+}
+
+/** After each of several saves the store is named, and later asked for as it was then. */
+async function checkStates(driver, set) {
+  const { files } = set;
+  const late = editsOf(set).slice(-4);
+  let known = without(files, late);
+  let store = (await driver.pack(known)).value;
+  const states = [];
+  const name = async () => {
+    const file = await driver.open(store);
+    states.push({ head: (await driver.head(file)).value, known });
+    await driver.close(file);
+  };
+  await name();
+  for (const edit of late) {
+    const file = await driver.open(store);
+    store = (await driver.save(file, asChanges([edit]))).value;
+    await driver.close(file);
+    known = [...known, edit.file];
+    await name();
+  }
+  const file = await driver.open(store);
+  const wrong = [];
+  for (const [saves, { head, known: then }] of states.entries()) {
+    const { recovery } = compareFiles(then, (await driver.state(file, head)).value);
+    if (recovery.status === 'failed') wrong.push({ after_saves: saves, ...recovery });
+  }
+  const unknown = [];
+  for (const head of ['f'.repeat(64), '']) {
+    await driver.state(file, head).then(
+      () => unknown.push({ head }),
+      () => {},
+    );
   }
   await driver.close(file);
-  return {
-    save_one: await attempt(
-      some,
-      some.map((record) => [record]),
-    ),
-    save_many: await attempt(edits, [edits]),
-    save_unknown_base: tally(2, unknown),
+  return { state_exact: tally(states.length, wrong), state_unknown: tally(2, unknown) };
+}
+
+/** What the owner and what a reader is told of a store that is damaged or busy. */
+async function checkErrors(driver, store, set, offers, limits) {
+  const wrong = { owner: [], reader: [], busy: [] };
+  const tried = { owner: 0, reader: 0, busy: 0 };
+  const { id, scope } = set.records.at(-1);
+  const readers = Object.values(VIEWERS).filter(({ reader }) => reader !== 'admin');
+  const isProgram = Boolean(driver.isProgram);
+  const mayRead = offers.has('read') && (!isProgram || driver.ownRead);
+  const plain = ({ message, said, code }) =>
+    (isProgram ? said : message) === NOT_AVAILABLE &&
+    code === (isProgram ? 'unavailable' : undefined);
+  /** A reader gets the record or nothing, or those two words. */
+  const askAsReader = async (file, what) => {
+    for (const viewer of mayRead ? readers : []) {
+      tried.reader += 1;
+      await driver.read(file, { id, scope, ...viewer, at: LATEST }).catch((error) => {
+        if (!plain(error))
+          wrong.reader.push({ what, ...viewer, code: error.code, error: error.message });
+      });
+    }
   };
+  for (const { what, copy } of spread([...damaged(store, 8)], Math.min(16, limits.damages * 2))) {
+    const file = await driver.open(copy);
+    await driver.unpack(file, {}).then(
+      () => {},
+      (error) => {
+        tried.owner += 1;
+        if (error.code !== 'damaged') wrong.owner.push({ what, code: error.code ?? null });
+      },
+    );
+    await askAsReader(file, what);
+    await driver.close(file);
+  }
+  const edits = editsOf(set).slice(-4);
+  if (offers.has('hold') && offers.has('save') && edits.length > 0) {
+    const file = await driver.open((await driver.pack(without(set.files, edits))).value);
+    const release = await driver.hold(file);
+    tried.busy += 2;
+    await driver.save(file, asChanges(edits)).then(
+      () => wrong.busy.push({ what: 'save while held', got: 'no error' }),
+      ({ code }) =>
+        code === 'busy' || wrong.busy.push({ what: 'save while held', code: code ?? null }),
+    );
+    await driver.unpack(file, {}).catch(({ code }) => {
+      if (code !== 'busy') wrong.busy.push({ what: 'unpack while held', code: code ?? null });
+    });
+    await askAsReader(file, 'held');
+    await release();
+    await driver
+      .save(file, asChanges(edits))
+      .catch(({ code }) => wrong.busy.push({ what: 'save after release', code: code ?? null }));
+    await driver.close(file);
+  }
+  if (driver.inPlace && edits.length > 0) {
+    const start = without(set.files, edits);
+    const file = await driver.open((await driver.pack(start)).value);
+    const ends = await Promise.all(edits.map((edit) => driver.startSave(file, asChanges([edit]))));
+    const done = edits.filter((_, index) => ends[index].code === null).map((edit) => edit.file);
+    tried.busy += ends.length;
+    for (const { code } of ends) {
+      if (code !== null && code !== 'busy') wrong.busy.push({ what: 'several at once', code });
+    }
+    // An edit whose base is another one of these may be refused, so only real edits count.
+    const { recovery } = compareFiles([...start, ...done], (await driver.unpack(file, {})).value);
+    if (recovery.status === 'failed')
+      wrong.busy.push({ what: 'after several at once', ...recovery });
+    await driver.close(file);
+  }
+  return {
+    error_damaged: tally(tried.owner, wrong.owner),
+    error_to_reader: tally(tried.reader, wrong.reader),
+    error_busy: tally(tried.busy, wrong.busy),
+  };
+}
+
+/** Kills a save at many moments. What is left is the state before it, or the one after. */
+async function checkKills(driver, set, limits) {
+  const all = editsOf(set);
+  if (all.length === 0) return undefined;
+  const late = all.slice(-Math.max(1, all.length >> 1));
+  const before = without(set.files, late);
+  const store = (await driver.pack(before)).value;
+  const changes = asChanges(late);
+  const times = [];
+  for (let round = 0; round < 3; round += 1) {
+    const file = await driver.open(store);
+    times.push((await driver.save(file, changes)).ms);
+    await driver.close(file);
+  }
+  const wrong = [];
+  const seen = { killed: 0, before: 0, after: 0 };
+  const is = (wanted, got) => compareFiles(wanted, got).recovery.status === 'passed';
+  for (let kill = 0; kill < limits.kills; kill += 1) {
+    const delay = (median(times) * 1.1 * (kill + 0.5)) / limits.kills;
+    const what = `killed after ${delay.toFixed(1)} ms`;
+    const file = await driver.open(store);
+    const { killed, store: left } = await driver.startSave(file, changes, delay);
+    seen.killed += Number(killed);
+    try {
+      const got = (await driver.unpack(file, {})).value;
+      const state = is(before, got) ? 'before' : is(set.files, got) ? 'after' : null;
+      if (state === null || (state === 'after' && !driver.inPlace))
+        wrong.push({ what, got: 'another state' });
+      else if (driver.inPlace) seen[state] += 1;
+      if (!driver.inPlace && existsSync(left)) {
+        // A new store that was not finished must not pass for one.
+        const made = await driver.unpack(left, {}).catch(() => null);
+        if (made && !is(set.files, made.value))
+          wrong.push({ what, got: 'a part of the new store' });
+        seen[made ? 'after' : 'before'] += 1;
+      } else if (!driver.inPlace) seen.before += 1;
+      if (state === 'before') {
+        const { value } = await driver.save(file, changes);
+        const next = await driver.open(value);
+        if (!is(set.files, (await driver.unpack(next, {})).value))
+          wrong.push({ what, got: 'a bad save after it' });
+        await driver.close(next);
+      }
+    } catch (error) {
+      wrong.push({ what, error: error.message });
+    }
+    if (left !== file) rmSync(left, { recursive: true, force: true });
+    await driver.close(file);
+  }
+  return { ...tally(limits.kills, wrong), ...seen };
 }
 
 /** New, edited and repeated text apart: each packed alone, and what it adds to those before it. */
@@ -1241,14 +1798,24 @@ async function packParts(driver, { files, manifest }) {
   return report;
 }
 
+/** What one read costs. whole_store: it looks at all of it, so a small store reads dear. */
+const readCost = (reads, size) =>
+  reads
+    ? {
+        ms: reads.ms,
+        touched_bytes: reads.touched,
+        whole_store: reads.touched && reads.touched.mean >= size,
+      }
+    : null;
+
 /** A copy from before the last change is asked for the present. */
 async function checkStale(driver, { records, files }) {
   const record = resolve(records, { reader: 'admin', at: LATEST }).inForce.at(-1);
   const { id, scope } = record;
-  const query = { id, scope, reader: 'admin', at: LATEST };
-  const without = files.filter((file) => !same(file, encode(record)));
+  const query = { id, scope, ...VIEWERS.admin, at: LATEST };
+  const older = files.filter((file) => !same(file, encode(record)));
   const open = async (list) => await driver.open((await driver.pack(list)).value);
-  const [stale, fresh] = [await open(without), await open(files)];
+  const [stale, fresh] = [await open(older), await open(files)];
   const { value: head } = await driver.head(fresh);
   const old = (await driver.current(stale, query, head)).value;
   const now = (await driver.current(fresh, query, head)).value;
@@ -1307,9 +1874,11 @@ export async function checkCandidate(
     const offers = new Set(list);
     report.name = name;
     const packed = await driver.pack(set.files);
-    if (!isBytes(packed.value)) throw new Error('pack gave no bytes');
-    const bytes = Buffer.from(packed.value);
+    if (!isStore(packed.value)) throw new Error('pack gave no bytes');
+    const bytes = isBytes(packed.value) ? Buffer.from(packed.value) : packed.value;
     const file = await driver.open(bytes);
+    /** limits.only names the parts to check, for a short look at some of them. */
+    const wants = (name) => !tries.only || tries.only.includes(name);
     /** Runs a part whose checks all fail when it throws. */
     const part = async (names, run) => {
       try {
@@ -1327,10 +1896,13 @@ export async function checkCandidate(
     });
     checks.other_files =
       (await part(['other_files'], () => checkOthers(driver, set))) ?? checks.other_files;
-    Object.assign(
-      checks,
-      await part(['damage', 'cut'], () => checkDamage(driver, bytes, set, offers, tries)),
-    );
+    if (wants('damage')) {
+      const names = ['damage', 'cut'];
+      Object.assign(
+        checks,
+        await part(names, () => checkDamage(driver, bytes, set, offers, tries)),
+      );
+    }
     if (bomb) checks.limit = await checkLimit(driver, bomb);
     const parts = {
       get: [['get_exact', 'get_old', 'get_absent'], () => checkGets(driver, file, set, tries)],
@@ -1345,16 +1917,33 @@ export async function checkCandidate(
     };
     const done = {};
     for (const [action, [names, run]] of Object.entries(parts)) {
-      if (!offers.has(action)) continue;
+      if (!offers.has(action) || !wants(action)) continue;
       done[action] = await part(names, run);
       Object.assign(checks, done[action]?.checks);
     }
-    if (offers.has('read') || offers.has('view')) {
+    if (wants('pairs') && (offers.has('read') || offers.has('view'))) {
       checks.pairs = (await part(['pairs'], () => checkPairs(driver, offers))) ?? checks.pairs;
     }
-    if (offers.has('save')) {
+    if (offers.has('save') && wants('save')) {
       const names = ['save_one', 'save_many', 'save_unknown_base'];
-      Object.assign(checks, await part(names, () => checkSaves(driver, set, tries)));
+      done.save = await part(names, () => checkSaves(driver, set, tries));
+      Object.assign(checks, done.save?.checks);
+      if (offers.has('state')) {
+        const states = ['state_exact', 'state_unknown'];
+        Object.assign(checks, await part(states, () => checkStates(driver, set)));
+      }
+      if (driver.isProgram) {
+        checks.kill_in_save =
+          (await part(['kill_in_save'], () => checkKills(driver, set, tries))) ??
+          checks.kill_in_save;
+      }
+    }
+    if (offers.has('errors') && wants('errors')) {
+      const names = ['error_damaged', 'error_to_reader', 'error_busy'];
+      Object.assign(
+        checks,
+        await part(names, () => checkErrors(driver, bytes, set, offers, tries)),
+      );
     }
     if (offers.has('head') && offers.has('current')) {
       checks.stale_told =
@@ -1363,14 +1952,18 @@ export async function checkCandidate(
 
     const texts = {};
     if (done.view) {
-      for (const reader of READERS)
-        texts[reader] = (await driver.view(file, { reader, at: LATEST })).value;
+      for (const [name, viewer] of Object.entries(VIEWERS))
+        texts[name] = (await driver.view(file, { ...viewer, at: LATEST })).value;
     }
     const measure = (of) =>
-      done.view ? Object.fromEntries(READERS.map((reader) => [reader, of(texts[reader])])) : null;
+      done.view
+        ? Object.fromEntries(Object.keys(VIEWERS).map((name) => [name, of(texts[name])]))
+        : null;
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
       files_bytes: set.manifest.bytes,
       packed_bytes: bytes.length,
+      one_read: readCost(done.read ?? done.get, bytes.length),
+      one_save: done.save?.cost ?? null,
       parts: await packParts(driver, set),
       view_bytes: measure((text) => Buffer.byteLength(text)),
       view_tokens: count && size === 'core' ? measure(count) : null,
@@ -1378,7 +1971,6 @@ export async function checkCandidate(
     if (size !== 'core') report.honesty = HONESTY;
     report.not_judged = {
       ids_named_by_view: done.view?.named ?? null,
-      touched_bytes_of_a_read: done.read?.touched ?? null,
       ms: {
         pack: packed.ms,
         unpack: unpacked?.ms ?? null,
@@ -1530,7 +2122,7 @@ async function act([module, action, store, ...rest]) {
     const files = await candidate.unpack(bytes, {});
     for (const file of files) writeFileSync(join(rest[0], sha256(file)), file);
   } else if (action === 'get') {
-    const file = await candidate.get(bytes, rest[0]);
+    const file = recordOf(await candidate.get(bytes, rest[0]));
     if (file === null) throw new Error('not here');
     writeFileSync(1, file);
   } else if (action === 'save') {
@@ -1539,7 +2131,8 @@ async function act([module, action, store, ...rest]) {
       base,
       file: readFileSync(join(rest[0], file)),
     }));
-    writeFileSync(rest[1], await candidate.save(bytes, changes));
+    const saved = await candidate.save(bytes, changes);
+    writeFileSync(rest[1], saved.store ?? saved);
   } else throw new Error(`unknown action ${action}`);
 }
 
@@ -1574,8 +2167,8 @@ async function main() {
   for (const candidate of asked)
     candidates.push(await checkCandidate(candidate, { set, count, bomb }));
   const broken = [];
-  for (const name of values.broken ? Object.keys(BROKEN) : [])
-    broken.push(await checkBroken(name, set));
+  const faults = [...Object.keys(BROKEN), ...Object.keys(BROKEN_PROGRAMS)];
+  for (const name of values.broken ? faults : []) broken.push(await checkBroken(name, set));
   const { addresses: _, ...about } = set.manifest;
   console.log(JSON.stringify({ honesty: HONESTY, set: about, candidates, broken }, null, 2));
   if (!candidates.every(({ passed }) => passed) || !broken.every(({ caught }) => caught)) {
@@ -1584,12 +2177,16 @@ async function main() {
 }
 
 /** Runs a candidate that is broken on purpose, and says whether the right checks caught it. */
-export async function checkBroken(name, set = buildSet('core')) {
-  const { caught_by: expected, bomb } = BROKEN[name];
-  const report = await checkCandidate(
-    { module: name },
-    { set, bomb: bomb && { bytes: bomb(), limit: 2 ** 20 } },
-  );
+export async function checkBroken(name, set = buildSet('core'), limits = undefined) {
+  const { caught_by: expected, bomb, fault } = BROKEN[name] ?? BROKEN_PROGRAMS[name];
+  const candidate = fault
+    ? { ...FOLDER, command: [...FOLDER.command, '--fault', fault] }
+    : { module: name };
+  const report = await checkCandidate(candidate, {
+    set,
+    limits,
+    bomb: bomb && { bytes: bomb(), limit: 2 ** 20 },
+  });
   const caught =
     report.error === undefined && expected.every((check) => report.failed.includes(check));
   return {

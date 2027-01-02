@@ -312,7 +312,7 @@ describe('T16857 AC2: what the core holds', () => {
   it('has pairs that look the same to a reader without the past', () => {
     for (const { left, right } of buildPairs()) {
       const seen = ({ records: all }) =>
-        resolve(all, { reader: 'N', at: LATEST }).inForce.map(canonical);
+        resolve(all, { reader: 'A', history: false, at: LATEST }).inForce.map(canonical);
       expect(seen(left)).toEqual(seen(right));
       expect(left.manifest.sha256).not.toBe(right.manifest.sha256);
     }
