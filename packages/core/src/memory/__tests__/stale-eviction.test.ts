@@ -153,6 +153,22 @@ describe('stale memory eviction (T15929)', () => {
     expect(evictStaleMemories(db, tempDir, 'short')).toEqual({ evicted: [], qualifying: 0 });
   });
 
+  it('the preview works scores and tiers out as a run does, and keeps neither', async () => {
+    await seed('short');
+    // Cited often enough to move up, so a run does not evict it, whatever its old score says.
+    db.prepare("UPDATE brain_observations SET citation_count = 4 WHERE id = 'O-plain'").run();
+    const before = snapshot();
+    const { previewEvictions } = await import('../stale-eviction.js');
+    const preview = await previewEvictions(tempDir);
+    expect(snapshot()).toEqual(before);
+    expect(db.isTransaction).toBe(false);
+    const { recomputeQualityScores, runTierPromotion } = await import('../brain-lifecycle.js');
+    await recomputeQualityScores(tempDir);
+    const run = await runTierPromotion(tempDir);
+    expect(run.evicted.map((e) => e.id)).not.toContain('O-plain');
+    expect(preview.short.evicted.map((e) => e.id)).toEqual(run.evicted.map((e) => e.id));
+  });
+
   it('writes the receipt before it changes a row', async () => {
     await seed('short');
     const before = snapshot();

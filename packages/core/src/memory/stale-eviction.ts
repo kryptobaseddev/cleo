@@ -197,7 +197,10 @@ export function evictStaleMemories(
 
 /**
  * List what the two evicting steps of a consolidation would evict now, and change nothing.
- * A real run updates scores and tiers first, so its rows can differ a little.
+ *
+ * A run recomputes the scores and moves the tiers first, and both decide what is evicted. So the
+ * preview does that as well, in a transaction that is rolled back. Only the contradiction check
+ * between the two steps is left out.
  *
  * @param projectRoot - Project root directory for brain.db resolution.
  * @returns Both steps' rows, and how many qualify before the cap.
@@ -217,7 +220,17 @@ export async function previewEvictions(
   const nativeDb = getBrainNativeDb(projectRoot);
   // @sync-invariant none:local-only no store handle, so nothing is read or written
   if (!nativeDb) throw new Error('BRAIN database unavailable for the eviction preview');
+  const { recomputeDerivedQualities } = await import('./quality-recompute.js');
+  const { promoteTiers } = await import('./brain-lifecycle.js');
   const list = (tier: EvictionRule['tier']) =>
     evictStaleMemories(nativeDb, projectRoot, tier, { dryRun: true });
-  return { short: list('short'), medium: list('medium') };
+  nativeDb.prepare('SAVEPOINT eviction_preview').run();
+  try {
+    recomputeDerivedQualities(nativeDb, Date.now());
+    promoteTiers(nativeDb);
+    return { short: list('short'), medium: list('medium') };
+  } finally {
+    nativeDb.prepare('ROLLBACK TO eviction_preview').run();
+    nativeDb.prepare('RELEASE eviction_preview').run();
+  }
 }

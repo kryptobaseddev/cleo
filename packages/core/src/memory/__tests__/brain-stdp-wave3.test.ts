@@ -642,7 +642,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     closeBrainDb();
 
     const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, 'ses_consol', 'manual');
+    const result = await runConsolidation(tempDir, 'ses_consol', 'manual', { learnWeights: true });
 
     // Result must include all three step fields
     expect(result).toBeDefined();
@@ -733,7 +733,9 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     closeBrainDb();
 
     const { runConsolidation } = await import('../brain-lifecycle.js');
-    const result = await runConsolidation(tempDir, 'ses_order', 'session_end');
+    const result = await runConsolidation(tempDir, 'ses_order', 'session_end', {
+      learnWeights: true,
+    });
 
     // Step 9a must have run (field exists)
     expect(result.rewardBackfilled).toBeDefined();
@@ -769,9 +771,11 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const { runConsolidation } = await import('../brain-lifecycle.js');
 
     // Should not throw even on empty DB
-    await expect(runConsolidation(tempDir, null, 'maintenance')).resolves.toBeDefined();
+    await expect(
+      runConsolidation(tempDir, null, 'maintenance', { learnWeights: true }),
+    ).resolves.toBeDefined();
 
-    const result = await runConsolidation(tempDir, null, 'maintenance');
+    const result = await runConsolidation(tempDir, null, 'maintenance', { learnWeights: true });
     expect(result).toBeDefined();
     // Fields should still exist (populated as 0 or empty defaults)
     expect(typeof result.deduplicated).toBe('number');
@@ -787,7 +791,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const { runConsolidation } = await import('../brain-lifecycle.js');
 
     // Run with 'maintenance' trigger
-    await runConsolidation(tempDir, null, 'maintenance');
+    await runConsolidation(tempDir, null, 'maintenance', { learnWeights: true });
 
     const nativeDb2 = await setupDb(tempDir);
 
@@ -814,7 +818,7 @@ describe('T694 — runConsolidation pipeline (real SQLite, no mocks)', () => {
     const nativeDb3 = await setupDb(tempDir);
     closeBrainDb();
 
-    await runConsolidation(tempDir, null, 'manual');
+    await runConsolidation(tempDir, null, 'manual', { learnWeights: true });
 
     const nativeDb4 = await setupDb(tempDir);
     let count: unknown;

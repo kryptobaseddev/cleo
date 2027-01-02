@@ -86,17 +86,42 @@ describe('plasticity steps under a stop (T15928)', () => {
     expect(db.isTransaction).toBe(false);
   });
 
+  it('the scan for links to code keeps its links and stops; the next scan finds the rest', async () => {
+    const { getNexusDb, getNexusNativeDb } = await import('../../store/nexus-sqlite.js');
+    await getNexusDb(tempDir);
+    getNexusNativeDb(tempDir)
+      ?.prepare(
+        `INSERT INTO nexus_nodes (id, kind, label, name, file_path)
+         VALUES ('src/a.ts::openStore', 'function', 'openStore', 'openStore', 'src/a.ts')`,
+      )
+      .run();
+    const insert = db.prepare(
+      `INSERT INTO brain_page_nodes (id, node_type, label, quality_score, last_activity_at, created_at, updated_at)
+       VALUES (?, 'observation', 'openStore failed', ?, datetime('now'), datetime('now'), datetime('now'))`,
+    );
+    for (const [id, quality] of [
+      ['observation:O-1', 0.9],
+      ['observation:O-2', 0.8],
+      ['observation:O-3', 0.7],
+    ] as const)
+      insert.run(id, quality);
+
+    const { autoLinkMemories } = await import('../graph-memory-bridge.js');
+    let asked = 0;
+    const stopped = await autoLinkMemories(tempDir, () => (++asked > 1 ? 'time-budget' : null));
+    expect(stopped.links.map((l) => l.brainNodeId)).toEqual(['observation:O-1']);
+    const rest = await autoLinkMemories(tempDir, () => null);
+    expect(rest.links.map((l) => l.brainNodeId)).toEqual(['observation:O-2', 'observation:O-3']);
+  });
+
   it('a run that may not learn weights writes no event, and one on request does', async () => {
     retrievals();
     const { runConsolidation } = await import('../brain-lifecycle.js');
     const options = { callModels: false, includeGlobalSteps: false };
-    const quiet = await runConsolidation(tempDir, null, 'maintenance', {
-      ...options,
-      learnWeights: false,
-    });
+    const quiet = await runConsolidation(tempDir, null, 'maintenance', options);
     expect([quiet.stdpPlasticity?.ltpEvents, quiet.homeostaticDecay]).toEqual([0, undefined]);
     expect(rows(EVENTS)).toBe(0);
-    await runConsolidation(tempDir, null, 'manual', options);
+    await runConsolidation(tempDir, null, 'manual', { ...options, learnWeights: true });
     expect(rows(EVENTS)).toBeGreaterThan(0);
   });
 });

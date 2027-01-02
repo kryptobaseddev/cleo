@@ -16,6 +16,7 @@
  * @epic T5149
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
@@ -103,8 +104,8 @@ export interface ConsolidationResult {
 /**
  * Fold old observations that say the same into one of them.
  *
- * Two observations say the same when type, project, title and narrative are
- * equal but for white space (Step 1 finds only an equal `content_hash`). The
+ * Two observations say the same when type, project, peer, title and narrative
+ * are equal but for white space (Step 1 finds only an equal `content_hash`). The
  * verified or else the best copy stays; each other copy is superseded by it
  * with its content unchanged (T13061), under a receipt that makes the run
  * reversible (`cleo memory supersede-rollback`). A verified row is never
@@ -134,9 +135,15 @@ export async function consolidateMemories(
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
-  const rows = typedAll<BrainConsolidationObservationRow & { verified: number | null }>(
+  const rows = typedAll<
+    BrainConsolidationObservationRow & {
+      verified: number | null;
+      peer_id: string;
+      peer_scope: string;
+    }
+  >(
     nativeDb.prepare(`
-      SELECT id, type, title, narrative, project, created_at, verified
+      SELECT id, type, title, narrative, project, created_at, verified, peer_id, peer_scope
       FROM brain_observations
       WHERE created_at < ?
         AND superseded_by IS NULL
@@ -151,7 +158,15 @@ export async function consolidateMemories(
   const survivors = new Map<string, string>();
   const links: Array<{ id: string; survivorId: string }> = [];
   for (const row of rows) {
-    const key = JSON.stringify([row.type, row.project, plain(row.title), plain(row.narrative)]);
+    // Search filters on the peer, so a copy is no stand-in for the one of another peer.
+    const key = JSON.stringify([
+      row.type,
+      row.project,
+      row.peer_id,
+      row.peer_scope,
+      plain(row.title),
+      plain(row.narrative),
+    ]);
     const survivorId = survivors.get(key);
     if (survivorId === undefined) survivors.set(key, row.id);
     else if (!row.verified) links.push({ id: row.id, survivorId });
@@ -234,6 +249,20 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     return { promoted: [], evicted: [] };
   }
 
+  const promoted = promoteTiers(nativeDb);
+  // --- soft eviction of stale short-term entries (T15929) ---
+  const { evictStaleMemories } = await import('./stale-eviction.js');
+  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short');
+  return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
+}
+
+/**
+ * The promotions of {@link runTierPromotion}, without its evictions.
+ *
+ * @param nativeDb - The project brain handle.
+ * @returns The promoted entries.
+ */
+export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
   const promoted: PromotionRecord[] = [];
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
@@ -352,10 +381,7 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     }
   }
 
-  // --- soft eviction of stale short-term entries (T15929) ---
-  const { evictStaleMemories } = await import('./stale-eviction.js');
-  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short');
-  return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
+  return promoted;
 }
 
 // ============================================================================
@@ -604,8 +630,8 @@ export interface RunConsolidationOptions {
    */
   callModels?: boolean;
   /**
-   * Whether Steps 9b and 9c may change the learned weights of graph links. Default true; a run
-   * nobody started sets false: one pass queues a sync row for every link, event and history row
+   * Whether Steps 9b and 9c may change the learned weights of graph links. Default false; only a
+   * command a person starts sets true: one pass queues a sync row for every link, event and history row
    * it writes, over 590,000 on the cleocode store (T15928).
    */
   learnWeights?: boolean;
@@ -1006,7 +1032,7 @@ export async function runConsolidation(
   // edges connecting memory to nexus-indexed symbols.
   try {
     const { autoLinkMemories } = await import('./graph-memory-bridge.js');
-    const bridgeResult = await autoLinkMemories(projectRoot);
+    const bridgeResult = await autoLinkMemories(projectRoot, options.shouldStop);
     result.graphLinksCreated = bridgeResult.linked;
   } catch (err) {
     console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
@@ -1055,7 +1081,7 @@ export async function runConsolidation(
   try {
     const { applyStdpPlasticity, shouldRunPlasticity } = await import('./brain-stdp.js');
     const shouldRun =
-      options.learnWeights !== false &&
+      options.learnWeights === true &&
       (await shouldRunPlasticity(projectRoot, sessionId ?? null, 2));
     if (shouldRun) {
       const stdpResult = await applyStdpPlasticity(projectRoot, {
@@ -1083,7 +1109,7 @@ export async function runConsolidation(
   // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
-    if (options.learnWeights !== false) {
+    if (options.learnWeights === true) {
       const { applyHomeostaticDecay } = await import('./brain-stdp.js');
       result.homeostaticDecay = await applyHomeostaticDecay(projectRoot, {
         shouldStop: options.shouldStop,
@@ -1476,10 +1502,12 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
     id: string;
     content_hash: string;
     verified: number | null;
+    peer_id: string;
+    peer_scope: string;
   }
   const dupes = typedAll<DupRow>(
     nativeDb.prepare(`
-      SELECT id, content_hash, verified
+      SELECT id, content_hash, verified, peer_id, peer_scope
       FROM brain_observations
       WHERE content_hash IN (
           SELECT content_hash FROM brain_observations
@@ -1488,7 +1516,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
         )
         AND invalid_at IS NULL
         AND superseded_by IS NULL
-      ORDER BY content_hash, COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
+      ORDER BY content_hash, peer_id, peer_scope, COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
     `),
   );
 
@@ -1497,7 +1525,12 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   const links: Array<{ id: string; survivorId: string }> = [];
   let survivor: DupRow | undefined;
   for (const row of dupes) {
-    if (survivor?.content_hash === row.content_hash) {
+    // Search filters on the peer, so each peer keeps its own copy (T15928).
+    if (
+      survivor?.content_hash === row.content_hash &&
+      survivor.peer_id === row.peer_id &&
+      survivor.peer_scope === row.peer_scope
+    ) {
       // T15928: a verified copy is never hidden.
       if (!row.verified) links.push({ id: row.id, survivorId: survivor.id });
     } else {

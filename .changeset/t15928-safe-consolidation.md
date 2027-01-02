@@ -8,7 +8,8 @@ summary: "Memory consolidation no longer hides verified or distinct memories, ev
 Both evicting steps now leave decisions and verified memories alone, change at
 most 50 rows a pass and write a receipt first. `cleo memory consolidate
 --preview` lists the rows, and `cleo memory supersede-rollback <receipt>` takes
-a run back. Old observations are folded only when they say the same; they are
+a run back. Old observations are folded only when they say the same and belong to the same
+peer; they are
 no longer replaced by a list of their titles.
 
 The learning step looked every pair of memories up in the whole event table. It

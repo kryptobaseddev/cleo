@@ -1349,7 +1349,7 @@ const consolidateCommand = defineCommand({
       type: 'boolean',
       description:
         'List the old low-quality memories a run would evict now, and change nothing. ' +
-        'A real run updates scores and tiers first, so its list can differ a little.',
+        'Scores and tiers are worked out as in a real run first.',
       default: false,
     },
   },
@@ -1387,7 +1387,9 @@ const consolidateCommand = defineCommand({
     }
 
     try {
-      const result = await runLockedConsolidation(root, null, 'session_end');
+      const result = await runLockedConsolidation(root, null, 'session_end', {
+        learnWeights: true,
+      });
       cliOutput(result, { command: 'memory-consolidate', operation: 'memory.consolidate' });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

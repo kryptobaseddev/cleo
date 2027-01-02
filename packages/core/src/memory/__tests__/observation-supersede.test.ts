@@ -196,6 +196,30 @@ describe('observation supersede chains (T13061)', () => {
     expect(snapshot(db)).toEqual(before);
   });
 
+  it('each peer keeps its own copy, in dedup and in the fold (T15928)', async () => {
+    const db = await openStore();
+    const same = { title: 'Same fact', narrative: 'identical body', contentHash: 'hash-dup' };
+    for (const id of ['O-global', 'O-global2', 'O-agent', 'O-scope'])
+      await addObservation(id, same);
+    db.prepare(
+      "UPDATE brain_observations SET peer_id = 'agent-a', quality_score = 0.9 WHERE id = 'O-agent'",
+    ).run();
+    db.prepare("UPDATE brain_observations SET peer_scope = 'global' WHERE id = 'O-scope'").run();
+    const current = () =>
+      db.prepare('SELECT id FROM brain_observations WHERE invalid_at IS NULL ORDER BY id').all();
+    const kept = [{ id: 'O-agent' }, { id: 'O-global' }, { id: 'O-scope' }];
+
+    const { consolidateMemories, deduplicateByEmbedding } = await import('../brain-lifecycle.js');
+    expect(await deduplicateByEmbedding(tempDir)).toBe(1);
+    expect(current()).toEqual(kept);
+    // The same again for the fold, which does not look at the hash.
+    db.prepare(
+      'UPDATE brain_observations SET content_hash = id, invalid_at = NULL, superseded_by = NULL',
+    ).run();
+    expect((await consolidateMemories(tempDir, { olderThanDays: 1 })).archived).toBe(1);
+    expect(current()).toEqual(kept);
+  });
+
   it('dedup keeps a verified clone, whatever its quality (T15928)', async () => {
     const db = await openStore();
     const same = { title: 'Same fact', narrative: 'identical body', contentHash: 'hash-dup' };

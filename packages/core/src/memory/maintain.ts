@@ -203,7 +203,7 @@ export interface MaintainVisitContext {
   progress: (stoppedInside: MaintainStopReason | null) => MaintainPassProgress;
 }
 
-/** Marker file written when a store's maintain attempt starts (ordering hint only). */
+/** Marker file written when a visit to a store starts (ordering hint only). */
 const LAST_VISIT_MARKER = 'maintain-last-visit';
 
 /** Record a failure that left no attempt row; best-effort, the report still carries it. */
@@ -358,6 +358,16 @@ export async function maintainProject(
     });
   }
 
+  // Before every check that may end the visit: a store that waits for a migration, is locked or
+  // cannot be opened uses a place in the batch too, so this was its turn (T15928).
+  if (!context.checkOnly) {
+    try {
+      writeFileSync(join(cleoDir, LAST_VISIT_MARKER), `${new Date(started).toISOString()}\n`);
+    } catch {
+      // Ordering hint only: the attempt row is the record.
+    }
+  }
+
   // T14748: a project whose `.cleo` has no store fails by name. Probed before
   // the lock and `getDb`, which would create an empty store (or restore one)
   // and report success with zero counts. No store, so no attempt row: the
@@ -432,13 +442,6 @@ export async function maintainProject(
       });
       recordNoRowFailure(cleoDir, failed);
       return failed;
-    }
-
-    try {
-      // At the start, so a killed or stopped visit counts as the store's turn too.
-      writeFileSync(join(cleoDir, LAST_VISIT_MARKER), `${attemptId}\n`);
-    } catch {
-      // Ordering hint only: the attempt row is the record.
     }
 
     heartbeat = setInterval(() => {

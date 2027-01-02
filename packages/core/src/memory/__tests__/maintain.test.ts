@@ -280,6 +280,42 @@ describe('cleo maintain core (T14749)', () => {
     expect(visited).toEqual([endless.path, second.path, third.path, endless.path]);
   });
 
+  it('MT-4d: a store that waits for a migration takes its turn and no more (T15928)', async () => {
+    const [waiting, second, third] = await Promise.all(['mig', 'y2', 'y3'].map(makeProject));
+    if (!waiting || !second || !third) throw new Error('no projects');
+    const { runMaintain, MAINTAIN_SKIP_MIGRATION } = await import('../maintain.js');
+    // Its newest brain migration is taken off the record, as in a store of an older CLEO.
+    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    await getBrainDb(waiting.path);
+    const journal = getBrainNativeDb(waiting.path)
+      ?.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%drizzle%'")
+      .all()
+      .map((row) => String(row.name));
+    for (const name of journal ?? [])
+      getBrainNativeDb(waiting.path)
+        ?.prepare(`DELETE FROM "${name}" WHERE id = (SELECT max(id) FROM "${name}")`)
+        .run();
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+
+    lifecycle.standIn = () => sleep(20);
+    const visited: unknown[] = [];
+    for (let pass = 0; pass < 4; pass++) {
+      const result = await runMaintain({
+        targets: [waiting, second, third],
+        budget: { maxProjects: 1 },
+      });
+      for (const p of result.projects) visited.push([p.name, p.code]);
+      await sleep(20);
+    }
+    expect(visited).toEqual([
+      ['mig', MAINTAIN_SKIP_MIGRATION],
+      ['y2', undefined],
+      ['y3', undefined],
+      ['mig', MAINTAIN_SKIP_MIGRATION],
+    ]);
+  });
+
   it('MT-5: a real pass deletes nothing from a portable brain table and never compacts or purges', async () => {
     const target = await makeProject('real');
     const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
