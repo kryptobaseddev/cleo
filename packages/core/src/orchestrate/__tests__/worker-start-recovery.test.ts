@@ -92,10 +92,11 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
   }
 
   /** The record of a start, as it is before the adapter runs. */
-  async function reserve() {
+  async function reserve(byRunner = false, before = async (_sessionId: string) => {}) {
     const session = await requireSpawnSession(env.tempDir, 'T001');
     if (!session.ok) throw new Error(session.message);
     mkdirSync(gateDir);
+    await before(session.identity.sessionId);
     return recordWorker(
       {
         taskId: 'T001',
@@ -108,6 +109,7 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
         leadMailbox: null,
         sessionId: session.identity.sessionId,
         gateDir,
+        byRunner,
       },
       env.tempDir,
     );
@@ -262,6 +264,27 @@ describe.skipIf(process.platform === 'win32')('a start that was cut off (T16855)
       setClaimClock(null);
     }
     expect((await stored()).pid).toBeNull();
+  });
+
+  it('records no start of the runner whose claim is gone', async () => {
+    await expect(
+      reserve(true, async (sessionId) => {
+        await env.accessor.unclaimTask('T001', { sessionId });
+      }),
+    ).rejects.toThrow('claim of this start');
+    expect(await listWorkerRecords(env.tempDir)).toEqual([]);
+  });
+
+  it('opens the gate for no start of the runner without a generation', async () => {
+    const record = await reserve(true);
+    const child = launch();
+    await change((meta) => {
+      delete meta['dispatchClaimEpoch'];
+    });
+    await expect(saveWorkerProcess(record.recordId, child.pid ?? 0, env.tempDir)).rejects.toThrow(
+      'claim',
+    );
+    expect(starts()).toBe(0);
   });
 
   describe('after a restart of the computer', () => {

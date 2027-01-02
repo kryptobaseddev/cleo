@@ -724,6 +724,14 @@ function reserveWorkerRow(
           };
         }
       }
+      if (worker.byRunner && insert.metadataJson === JSON.stringify(counted)) {
+        // @sync-invariant none:local-only a runner start without the task's claim is refused; nothing is written
+        throw new CleoError(
+          ExitCode.TASK_CLAIMED,
+          `The claim of this start of ${worker.taskId} is gone.`,
+          { fix: 'Nothing to do: the next turn of the runner looks at the task again.' },
+        );
+      }
       tx.insert(tasksAgentInstances).values(insert).run();
       return insert;
     },
@@ -1464,7 +1472,9 @@ export async function saveWorkerProcess(recordId: string, pid: number, cwd: stri
   const processStartedAt = await readWorkerStartTime(pid);
   const db = await getDb(cwd);
   // One statement decides: a claim taken over a moment ago leaves no process behind the gate.
-  const claimed = sql`(json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch') IS NULL OR EXISTS (
+  // A record without a generation is an older or unclaimed start by hand, never one of the runner.
+  const claimed = sql`((json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch') IS NULL
+    AND json_extract(${tasksAgentInstances.metadataJson}, '$.runner') IS NULL) OR EXISTS (
     SELECT 1 FROM ${tasksTasks} WHERE ${tasksTasks.id} = ${tasksAgentInstances.taskId}
       AND ${tasksTasks.claimedBySession} = ${tasksAgentInstances.sessionId}
       AND ${tasksTasks.claimEpoch} = json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch')
