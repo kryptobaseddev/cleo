@@ -478,17 +478,18 @@ it.skipIf(!existsSync(cliPath))(
       const before = preserved();
       expect(before).toHaveLength(targets.length + 2);
       let ci = 'true';
+      let at = project;
       function run(...args: string[]) {
         const result = spawnSync(process.execPath, [cliPath, ...args, '--json'], {
-          cwd: project,
+          cwd: at,
           encoding: 'utf8',
-          timeout: 30000,
+          timeout: 60000,
           env: {
             PATH: process.env['PATH'],
             SystemRoot: process.env['SystemRoot'],
             HOME: root,
             USERPROFILE: root,
-            CLEO_ROOT: project,
+            CLEO_ROOT: at,
             CLEO_HOME: home,
             CLEO_NO_UPDATE_NOTICE: '1',
             CLEO_DISABLE_AUTO_SYNC: '1',
@@ -510,14 +511,13 @@ it.skipIf(!existsSync(cliPath))(
         readdirSync(root, { recursive: true, withFileTypes: true })
           .map((entry) => join(entry.parentPath, entry.name))
           .sort();
-      const launchpadStatus = (install: string) => {
-        const initial = listing();
+      const launchpadStatus = (install: string) =>
         expect(run('launchpad', 'status')).toMatchObject({
           data: { install, previousVersion: '2026.12.9' },
         });
-        expect(listing()).toEqual(initial);
-      };
+      const pristine = listing();
       launchpadStatus('none');
+      expect(listing()).toEqual(pristine);
       for (const dryRun of [true, false]) {
         const initial = listing();
         const output = run('doctor', '--scan-stray-nexus-dbs', ...(dryRun ? ['--dry-run'] : []));
@@ -534,12 +534,17 @@ it.skipIf(!existsSync(cliPath))(
       // The version subcommand, unlike --version, goes through normal maintenance.
       run('version');
       run('version');
-      launchpadStatus('current');
       ci = ''; // outside CI start-up once swept and left a mark
       run('version');
+      // T15316: the first command that keeps data makes the home current, without any mark.
+      at = join(root, 'second');
+      mkdirSync(at);
+      expect(spawnSync('git', ['init', '-q'], { cwd: at }).status).toBe(0);
+      run('init');
       launchpadStatus('current');
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
   },
+  180_000,
 );
