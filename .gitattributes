@@ -4,3 +4,7 @@
 *.md text eol=lf
 # Vendored AKB files are pinned by SHA-256, so git must not convert them (T16048).
 packages/core/vendor/akb/** -text
+# Parsers made by crates/nexus-core/grammars/generate.sh. CI compares them byte
+# for byte with their source (T16828).
+crates/nexus-core/grammars/** text eol=lf
+crates/nexus-core/grammars/typescript/*/src/parser.c linguist-generated -diff
