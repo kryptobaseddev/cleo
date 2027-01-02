@@ -84,6 +84,8 @@ export interface AutoSyncOptions {
   now?: Date;
   /** CLEO home holding the global store and the state file. */
   cleoHome?: string;
+  /** Makes the full copies that are due after a sync that worked (T16874). */
+  copy?: (projectRoot: string, scopes: readonly CloudVaultScope[]) => Promise<unknown>;
   /** Runs the sync; defaults to `cloudSync`. */
   sync?: (projectRoot: string, scope?: CloudVaultScope) => Promise<CloudSyncResult>;
   /** Whether a store has a journal push/pull flag on; defaults to a read-only check. */
@@ -417,6 +419,7 @@ export async function autoCloudSync(
           }),
         ]).finally(() => clearTimeout(timer));
         let outcome: AutoSyncOutcome = 'skipped';
+        const current: CloudVaultScope[] = [];
         for (const { scope, streamId, status, refused } of result.streams) {
           if (!pending.includes(scope)) continue;
           if (status === 'failed' || status === 'refused') {
@@ -437,8 +440,20 @@ export async function autoCloudSync(
               lastOkAt: new Date().toISOString(),
               lastError: null,
             });
+            current.push(scope);
             if (outcome !== 'failed') outcome = 'synced';
           } else skipped(scope);
+        }
+        if (current.length > 0) {
+          const copy =
+            opts.copy ??
+            (async (root: string, scopes: readonly CloudVaultScope[]) => {
+              const { makeDueCopies } = await import('./daily-copy.js');
+              return makeDueCopies(root, scopes, { cleoHome, apiUrl });
+            });
+          await copy(projectRoot, current).catch((err: unknown) => {
+            log.warn({ reason, code: errorCode(err) }, 'automatic cloud copy skipped');
+          });
         }
         return outcome;
       } catch (err) {

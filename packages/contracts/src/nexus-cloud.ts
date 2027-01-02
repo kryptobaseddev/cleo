@@ -916,6 +916,19 @@ export interface CloudStatusSyncStream {
   >;
   /** Conflicts held open on this stream. */
   readonly openConflicts: CloudSyncFact<number>;
+  /**
+   * The newest full copy of this store in the cloud, as this computer knows it (T16874): `at` is
+   * `null` when none is known here. `failed` is the last automatic copy, while it has not worked
+   * since. Absent from older results.
+   */
+  readonly fullCopy?: {
+    readonly at: string | null;
+    readonly failed: {
+      readonly at: string;
+      readonly code: string;
+      readonly message: string;
+    } | null;
+  };
   /** How far this store lags the server. */
   readonly lag: CloudSyncFact<CloudSyncLag>;
 }
