@@ -54,8 +54,12 @@ export interface WorkerRunnerSwitch {
   limit: number;
   /** The epic whose tasks it starts; `null` only when every ready task was allowed on purpose. */
   epicId: string | null;
-  /** Most workers it starts in one day. */
+  /** Most workers it starts in 24 hours. */
   perDay: number;
+  /** US dollars one worker may use, by the harness's own estimate (T16869). */
+  maxUsd: number;
+  /** Minutes one worker may run. */
+  maxMinutes: number;
   /** ISO time it was switched on; it also names this setting, so that no start outlives it. */
   enabledAt: string;
 }
@@ -332,10 +336,11 @@ export async function readSentientState(statePath: string): Promise<SentientStat
 function parseRunnerSwitch(
   stored: Partial<WorkerRunnerSwitch> | null | undefined,
 ): WorkerRunnerSwitch | null {
-  const { adapter, limit, perDay, enabledAt, epicId } = stored ?? {};
+  const { adapter, limit, perDay, maxUsd, maxMinutes, enabledAt, epicId } = stored ?? {};
   // Without the field for the epic nobody said "every task", so nothing is allowed.
-  if (!adapter || !limit || !perDay || !enabledAt || epicId === undefined) return null;
-  return { adapter, limit, perDay, enabledAt, epicId };
+  if (!adapter || !limit || !perDay || !maxUsd || !maxMinutes || !enabledAt) return null;
+  if (epicId === undefined) return null;
+  return { adapter, limit, perDay, maxUsd, maxMinutes, enabledAt, epicId };
 }
 
 /** The state in the text of its file; the default state for no or malformed text. */

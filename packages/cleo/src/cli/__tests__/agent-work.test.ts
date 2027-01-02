@@ -39,7 +39,7 @@ const cli = async (...args: string[]) => run([process.execPath, CLI, ...args], n
 const open = async () => (await listWorkerRecords(root)).filter((r) => r.stoppedAt === null);
 const on = async (...args: string[]) => {
   const set = await cli(
-    ...['sentient', 'workers', 'on', '--adapter', 'claude-code', '--limit', '1'],
+    ...['sentient', 'workers', 'on', '--adapter', 'claude-code', '--limit', '1', '--max-usd', '1'],
     ...(args.length > 0 ? args : ['--all']),
   );
   expect(set.code, set.label).toBe(0);

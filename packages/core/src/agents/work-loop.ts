@@ -106,7 +106,7 @@ export async function assertWorkLoop(config: WorkLoopConfig): Promise<void> {
   if (reason) {
     // @sync-invariant none:input-shape a loop the switch does not cover is refused before any write
     throw new CleoError(ExitCode.VALIDATION_ERROR, `Nothing would start: ${reason}.`, {
-      fix: 'Every worker costs money. Its owner allows it with: cleo sentient workers on --adapter <name> --limit <number> --epic <id>',
+      fix: 'Every worker costs money. Its owner allows it with: cleo sentient workers on --adapter <name> --limit <number> --max-usd <dollars> --epic <id>',
     });
   }
 }

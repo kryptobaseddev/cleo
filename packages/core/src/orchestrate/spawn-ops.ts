@@ -928,6 +928,9 @@ export interface OrchestrateSpawnExecuteOpts {
    */
   byRunner?: {
     switchedOnAt: string;
+    /** What this worker may use at most (T16869). */
+    maxUsd: number;
+    maxMinutes: number;
     wanted: () => Promise<boolean>;
     admit: () => Promise<(() => Promise<void>) | null>;
   };
@@ -1132,6 +1135,17 @@ async function lockTaskStart(taskId: string, root: string): Promise<() => Promis
       details: { field: 'taskId', taskId },
     });
   }
+}
+
+/**
+ * Why the background runner does not use an adapter that cannot limit a worker's cost.
+ *
+ * @param adapterId - The adapter.
+ * @returns The sentence for the refusal.
+ * @task T16869
+ */
+export function workerLimitsRefusal(adapterId: string): string {
+  return `The background runner does not start workers with ${adapterId}: CLEO cannot give it a dollar limit, so nobody could say what a worker costs at most.`;
 }
 
 /** {@link orchestrateSpawnExecute} once the start of the task is its own. */
@@ -1827,7 +1841,13 @@ async function executeSpawn(
     if (opts.byRunner && !adapter.startGate) {
       // @sync-invariant none:input-shape an adapter without a start gate is refused before any process runs
       return engineError('E_START_GATE_REQUIRED', startGateRefusal(adapter.providerId), {
-        fix: 'Name claude-code or codex, on macOS or Linux.',
+        fix: 'Name claude-code, on macOS or Linux.',
+      });
+    }
+    if (opts.byRunner && !adapter.workerLimits) {
+      // @sync-invariant none:input-shape a worker whose cost has no limit is refused before any process runs
+      return engineError('E_WORKER_LIMITS_REQUIRED', workerLimitsRefusal(adapter.providerId), {
+        fix: 'Name claude-code.',
       });
     }
     if (opts.lead === undefined && adapter.startGate) {
@@ -1987,6 +2007,14 @@ async function executeSpawn(
           cwd,
         );
         cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
+        if (opts.byRunner) {
+          const { createWorkerOutput } = await import('./worker-limits.js');
+          cleoSpawnContext.workerLimits = {
+            maxUsd: opts.byRunner.maxUsd,
+            maxSeconds: Math.round(opts.byRunner.maxMinutes * 60),
+            outputDir: createWorkerOutput(cwd, workerInstanceId),
+          };
+        }
       } catch (err) {
         // T16853: another worker has the task; only a record that cannot be written is survived.
         // The background runner survives neither: without a record its worker would be uncounted.

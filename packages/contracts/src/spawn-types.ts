@@ -143,6 +143,8 @@ export interface CLEOSpawnContext {
    * `SpawnContext.workerMcpServers`. Absent for a lead spawn.
    */
   workerMcpServers?: readonly string[];
+  /** Forwarded as {@link SpawnContext.workerLimits} (T16869). */
+  workerLimits?: SpawnContext['workerLimits'];
 }
 
 /**
@@ -209,6 +211,9 @@ export interface CLEOSpawnAdapter {
 
   /** Whether the provider holds a new process at a start gate (T16855). */
   readonly startGate?: boolean;
+
+  /** Whether the provider can limit the dollars and the time of a worker (T16869). */
+  readonly workerLimits?: boolean;
 
   /** Provider ID this adapter uses */
   readonly providerId: string;

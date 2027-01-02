@@ -6,8 +6,8 @@ summary: "The background runner now really starts workers, but only after you sw
 ---
 
 Until now the sentient daemon prepared a worker, never started one, and counted the task as done.
-It now starts real Claude Code or Codex workers, at most one per tick, and follows them to their
-end. This is off by default. `cleo sentient workers on --adapter <name> --limit <number> --epic <id>`
+It now starts real Claude Code workers, at most one per tick, and follows them to their
+end. This is off by default. `cleo sentient workers on --adapter <name> --limit <number> --max-usd <dollars> --epic <id>`
 turns it on for the tasks below one epic (`--all` for every ready task), `cleo sentient workers off`
 turns it off, and `cleo sentient workers status` shows what runs and what is left out. At most ten
 workers start in 24 hours; `--per-day` sets another number. Tasks that wait for somebody are left

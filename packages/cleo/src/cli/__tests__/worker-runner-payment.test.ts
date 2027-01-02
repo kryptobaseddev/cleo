@@ -34,6 +34,7 @@ const on = (request: Partial<WorkerRunnerRequest> = {}) =>
   enableWorkerRunner(root, statePath(), {
     adapter: 'claude-code',
     limit: 1,
+    maxUsd: 1,
     epicId: null,
     ...request,
   });
@@ -292,6 +293,8 @@ describe.skipIf(process.platform === 'win32')(
           autoComplete: false,
           byRunner: {
             switchedOnAt: enabledAt,
+            maxUsd: 1,
+            maxMinutes: 30,
             wanted: async () => recorded.push((await open())[0]?.pid) === 1,
             admit: async () => async () => undefined,
           },

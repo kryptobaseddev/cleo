@@ -54,7 +54,17 @@ const tick = async () => {
 const on = async (limit: number, ...scope: string[]) => {
   const what = scope.length > 0 ? scope : ['--all'];
   const answer = await runner(
-    ...['workers', 'on', '--adapter', 'claude-code', '--limit', String(limit), ...what],
+    ...[
+      'workers',
+      'on',
+      '--adapter',
+      'claude-code',
+      '--limit',
+      String(limit),
+      '--max-usd',
+      '1',
+      ...what,
+    ],
   );
   expect(answer.code, answer.label).toBe(0);
   return answer.body.data.line as string;
@@ -106,18 +116,18 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(await tick()).toMatchObject({ kind: 'off' });
     for (const args of [
       ['--adapter', 'claude-code', '--all'],
-      ['--limit', '1', '--all'],
-      ['--adapter', 'claude-code', '--limit', '0', '--all'],
-      ['--adapter', 'claude-code', '--limit', 'many', '--all'],
-      ['--adapter', 'claude-code', '--limit', '1', '--per-day', '0', '--all'],
-      ['--adapter', 'claude-code', '--limit', '1', '--per-day', 'x', '--all'],
-      ['--adapter', 'opencode', '--limit', '1', '--all'],
+      ['--limit', '1', '--max-usd', '1', '--all'],
+      ['--adapter', 'claude-code', '--limit', '0', '--max-usd', '1', '--all'],
+      ['--adapter', 'claude-code', '--limit', 'many', '--max-usd', '1', '--all'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1', '--per-day', '0', '--all'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1', '--per-day', 'x', '--all'],
+      ['--adapter', 'opencode', '--limit', '1', '--max-usd', '1', '--all'],
       // What may be started must be said, and once.
-      ['--adapter', 'claude-code', '--limit', '1'],
-      ['--adapter', 'claude-code', '--limit', '1', '--all', '--epic', 'T7001'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1', '--all', '--epic', 'T7001'],
       // No epic.
-      ['--adapter', 'claude-code', '--limit', '1', '--epic', 'T7001'],
-      ['--adapter', 'claude-code', '--limit', '1', '--epic', 'T9999'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1', '--epic', 'T7001'],
+      ['--adapter', 'claude-code', '--limit', '1', '--max-usd', '1', '--epic', 'T9999'],
     ])
       expect((await runner('workers', 'on', ...args)).code, args.join(' ')).not.toBe(0);
     expect(await tick()).toMatchObject({ kind: 'off' });
@@ -198,7 +208,17 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
         ],
         nobody(),
       );
-    const set = await there('workers', 'on', '--adapter', 'claude-code', '--limit', '1', '--all');
+    const set = await there(
+      'workers',
+      'on',
+      '--adapter',
+      'claude-code',
+      '--limit',
+      '1',
+      '--max-usd',
+      '1',
+      '--all',
+    );
     expect(set.code, set.label).toBe(0);
     expect((await runner('workers', 'status')).body.data.runner).toEqual(set.body.data.runner);
     expect(await tick()).toMatchObject({ kind: 'started', taskId: 'T7001' });
@@ -208,7 +228,17 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     const seen = await there('workers', 'status');
     expect(seen.body.data.held, seen.label).toMatchObject([{ taskId: 'T7001' }]);
     // Setting it anew from there forgets no hold.
-    await there('workers', 'on', '--adapter', 'claude-code', '--limit', '1', '--all');
+    await there(
+      'workers',
+      'on',
+      '--adapter',
+      'claude-code',
+      '--limit',
+      '1',
+      '--max-usd',
+      '1',
+      '--all',
+    );
     await there('tick');
     expect(starts()).toHaveLength(1);
     await there('workers', 'retry', 'T7001');

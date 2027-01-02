@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.63.0
+  version: 4.64.0
   tier: core
   install: harness
   covers:
@@ -392,10 +392,12 @@ worker with `starter`, and closes it once its claim is over. A forgotten gate en
 minutes. Workers from before a restart of the same computer
 are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
-**Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
---limit 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
+**Background workers (T16849, T16869)**: off by default. `cleo sentient workers on --adapter claude-code
+--limit 2 --max-usd 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
 `--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
-without the owner's word. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
+without the owner's word. `--max-usd` has no default: it is what one worker may use by Claude
+Code's own estimate, and its last answer can pass it. `--max-minutes` (default 30) ends a worker with
+its whole process group, also when nothing of CLEO runs any more; its task is then held. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
 every open worker record of the project, also those started by hand; the lane limit
 (`orchestrate.maxPerLane`, 2) applies as well, and the line says so when it is the lower one. A start by hand at the same moment can give one more.
 Order: by priority, then by the number of the id; a task comes after its open subtasks. Left out are
@@ -407,7 +409,9 @@ finished but the task is still open, when the work failed the check, or when it 
 failure; only a worker that failed is tried again, once. Three workers in a row
 without a result pause the runner, until `workers on` is given again. A closed epic starts nothing.
 `cleo sentient workers status` shows the switch, the running workers, the held tasks and those passed
-over; `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
+over; `cleo orchestrate status` prints one line while it is on. `off` lets
+running workers go on; `off --now` ends those of the runner too and names them. Cost and duration are
+on the worker record; a missing figure is `unknown`, never 0. Only claude-code can be
 used, on macOS and Linux, and on one computer per project. From a subfolder or a linked worktree
 these commands mean the project's main checkout. `off` answers once nobody can start any more.
 Without a daemon (`cleo sentient start`) nothing starts by itself, and the line says that too.

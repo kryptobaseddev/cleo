@@ -363,7 +363,7 @@ const workersOnSub = defineCommand({
     ...projectArgs,
     adapter: {
       type: 'string' as const,
-      description: 'Adapter of every worker: claude-code or codex',
+      description: 'Adapter of every worker: claude-code, as only its cost can be limited',
       required: true,
     },
     limit: {
@@ -371,6 +371,16 @@ const workersOnSub = defineCommand({
       description:
         'Most workers that may run in the project at once, 1 to 10; the lane limit (orchestrate.maxPerLane, default 2) applies as well',
       required: true,
+    },
+    'max-usd': {
+      type: 'string' as const,
+      description:
+        'Dollars one worker may use, by its own estimate; the last answer can pass it a little. No default',
+      required: true,
+    },
+    'max-minutes': {
+      type: 'string' as const,
+      description: 'Minutes one worker may run, 1 to 480 (default: 30); then it is ended',
     },
     'per-day': {
       type: 'string' as const,
@@ -393,6 +403,8 @@ const workersOnSub = defineCommand({
       await enableWorkerRunner(projectRoot, statePath, {
         adapter: args.adapter,
         limit: Number(args.limit),
+        maxUsd: Number(args['max-usd']),
+        ...(args['max-minutes'] === undefined ? {} : { maxMinutes: Number(args['max-minutes']) }),
         epicId: args.epic || null,
         ...(perDay === undefined ? {} : { perDay: Number(perDay) }),
       });
@@ -401,13 +413,33 @@ const workersOnSub = defineCommand({
 });
 
 const workersOffSub = defineCommand({
-  meta: { name: 'off', description: 'Start no more workers; the running ones go on' },
-  args: projectArgs,
+  meta: {
+    name: 'off',
+    description: 'Start no more workers; the running ones go on, unless you add --now',
+  },
+  args: {
+    ...projectArgs,
+    now: {
+      type: 'boolean' as const,
+      description: 'Also end the running ones, with all their processes. Their tasks are held',
+    },
+  },
   run: ({ args }) =>
-    runWorkersVerb(args, async (_projectRoot, statePath) => {
-      const { disableWorkerRunner } = await workerRunner();
-      await disableWorkerRunner(statePath);
-      return undefined;
+    runWorkersVerb(args, async (projectRoot, statePath) => {
+      const { disableWorkerRunner, endRunnerWorkers } = await workerRunner();
+      if (args.now !== true) {
+        await disableWorkerRunner(statePath);
+        return undefined;
+      }
+      const ended = await endRunnerWorkers(projectRoot, statePath);
+      const left = ended.filter(({ how }) => how === null);
+      if (left.length > 0)
+        throw new Error(
+          `Background workers are off, but these may still run: ${left.map((w) => `${w.instanceId} (${w.taskId})`).join(', ')}. See cleo orchestrate status.`,
+        );
+      return ended.length === 0
+        ? 'Background workers are off. None was running.'
+        : `Background workers are off. Ended: ${ended.map((w) => `${w.instanceId} (${w.taskId}, ${w.how === 'killed' ? 'killed' : 'left when asked'})`).join(', ')}.`;
     }),
 });
 

@@ -15,6 +15,7 @@
  */
 
 import { spawn as nodeSpawn } from 'node:child_process';
+import { closeSync, openSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type {
@@ -25,6 +26,7 @@ import type {
 } from '@cleocode/contracts';
 import { getErrorMessage } from '@cleocode/contracts';
 import { E_LEAD_NO_OWNER_CHANNEL } from '@cleocode/contracts/operations/orchestrate.js';
+import { WORKER_OUTPUT_FILES } from '@cleocode/contracts/spawn.js';
 import { canSignalGroup } from '@cleocode/core/resources/safe-signal';
 import { findOnPath } from '@cleocode/paths';
 import { OrcaExecutionError } from '../../orca-execution.js';
@@ -105,6 +107,7 @@ export function buildClaudeArgs(
       '--dangerously-skip-permissions',
       '--output-format',
       'json',
+      ...(context.workerLimits ? ['--max-budget-usd', String(context.workerLimits.maxUsd)] : []),
       ...settingsArgs,
       ...workerMcpArgs,
       promptFile,
@@ -142,6 +145,9 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
 
   /** A new process waits for its record before the harness runs; Windows has no such gate. */
   readonly startGate = process.platform !== 'win32';
+
+  /** `--max-budget-usd` limits the dollars, the start gate the time (T16869). */
+  readonly workerLimits = this.startGate;
 
   /** Map of instance IDs to tracked process info. */
   private processMap = new Map<string, TrackedProcess>();
@@ -183,6 +189,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       trackedId ?? `claude-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     const startTime = new Date().toISOString();
     let tmpFile: string | undefined;
+    let resultFile: number | undefined;
 
     try {
       // Enrich prompt with CANT bundle, memory bridge, mental model, and NEXUS context (T555, T625).
@@ -344,9 +351,15 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       // manages the scope lifecycle).  For the pgid path: we use detached:true
       // so Node creates a new session, giving us a fresh pgid to kill the group.
       const isSystemd = spawnBuild.ownership.mode === 'systemd';
+      const limits = context.workerLimits;
+      resultFile = limits
+        ? openSync(join(limits.outputDir, WORKER_OUTPUT_FILES.result), 'w', 0o600)
+        : undefined;
       const spawnOpts: Parameters<typeof nodeSpawn>[2] = {
         detached: !isSystemd,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        // The result of a limited worker has its cost, so it must outlast this process.
+        stdio:
+          resultFile === undefined ? ['ignore', 'pipe', 'pipe'] : ['ignore', resultFile, 'ignore'],
         // win32 `.cmd` shim routed through cmd.exe: keep its quoting (T12618).
         ...(spawnBuild.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       };
@@ -370,7 +383,16 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       // SIGKILL the child and fail the spawn without swallowing the error.
       const execGate =
         context.onProcessStarted && process.platform !== 'win32'
-          ? createSpawnExecGate(spawnBuild.command, spawnBuild.args, context.scratch)
+          ? createSpawnExecGate(
+              spawnBuild.command,
+              spawnBuild.args,
+              context.scratch,
+              undefined,
+              limits && {
+                seconds: limits.maxSeconds,
+                note: join(limits.outputDir, WORKER_OUTPUT_FILES.overTime),
+              },
+            )
           : null;
       const launchCommand = execGate ? execGate.command : spawnBuild.command;
       const launchArgs = execGate ? execGate.args : spawnBuild.args;
@@ -491,6 +513,9 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
         endTime: new Date().toISOString(),
         error: getErrorMessage(error),
       };
+    } finally {
+      // The worker has its own copy of the handle.
+      if (resultFile !== undefined) closeSync(resultFile);
     }
   }
 

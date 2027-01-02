@@ -226,6 +226,7 @@ export function bridgeSpawnAdapter(
     id: providerId,
     providerId,
     startGate: delegate.startGate === true,
+    workerLimits: delegate.workerLimits === true,
 
     canSpawn(): Promise<boolean> {
       return delegate.canSpawn();
@@ -263,6 +264,7 @@ export function bridgeSpawnAdapter(
         ...(!isLead && context.workerMcpServers
           ? { workerMcpServers: context.workerMcpServers }
           : {}),
+        ...(!isLead && context.workerLimits ? { workerLimits: context.workerLimits } : {}),
       };
       const result: SpawnResult = await delegate.spawn(contractContext);
       return {

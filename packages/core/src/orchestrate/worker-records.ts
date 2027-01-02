@@ -169,6 +169,10 @@ export interface RunnerEnd {
   empty?: true;
   /** Somebody asked for another try, which also forgets the failures. */
   released?: true;
+  /** US dollars by the harness's own estimate; `null` when it gave no figure (T16869). */
+  usd?: number | null;
+  /** From its start to its end. */
+  durationMs?: number;
 }
 
 /** A persisted record of one spawned worker process. */
@@ -2112,7 +2116,7 @@ export const WORKER_RECORD_LIMITS = {
  */
 function isWorkerRecordNeeded(record: WorkerRecord, taskClosed: boolean): boolean {
   if (record.stoppedAt === null) return true;
-  // The background runner has not looked at its end yet.
+  // The background runner has not looked at its end, and its cost, yet.
   if (record.runner === 'open') return true;
   // It alone keeps its open task from being started, and paid for, again.
   if (record.runnerEnd && record.runnerEnd.outcome !== 'done' && !record.runnerEnd.released)

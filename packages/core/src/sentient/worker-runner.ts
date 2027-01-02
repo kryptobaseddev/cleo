@@ -25,6 +25,12 @@ import { isNotNull } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { laneLimits } from '../orchestrate/lane-admission.js';
 import {
+  endWorkerProcess,
+  readWorkerUsage,
+  removeWorkerOutput,
+} from '../orchestrate/worker-limits.js';
+import {
+  assessWorkerProcess,
   listWorkerRecords,
   type RunnerEnd,
   reconcileWorkerExits,
@@ -63,6 +69,13 @@ export const DEFAULT_RUNNER_STARTS_PER_DAY = 10;
 
 /** The most starts in 24 hours the switch accepts. */
 export const MAX_RUNNER_STARTS_PER_DAY = 100;
+
+/** Most US dollars for one worker the switch accepts. There is no default: somebody must say it. */
+export const MAX_RUNNER_USD = 100;
+
+/** How long one worker may run when nobody says another number, and the longest the switch accepts. */
+export const DEFAULT_RUNNER_MINUTES = 30;
+export const MAX_RUNNER_MINUTES = 480;
 
 /** So many workers in a row that end without a result stop the runner: the fault is not the task. */
 export const RUNNER_EMPTY_ENDS = 3;
@@ -105,6 +118,42 @@ function recentStarts(records: readonly WorkerRecord[]): { runner: number; other
   const recent = records.filter((record) => Date.parse(record.startedAt) > Date.now() - DAY_MS);
   const byRunner = recent.filter((record) => record.runner !== undefined).length;
   return { runner: byRunner, others: recent.length - byRunner };
+}
+
+/** What the workers of the runner used that ended in the last 24 hours, or still run. */
+export interface RecentUse {
+  /** Sum of the known figures in US dollars, by the harness's own estimate. */
+  usd: number;
+  /** Ended workers with a figure, and without one. */
+  known: number;
+  unknown: number;
+  /** Workers that run: their cost is not known yet. */
+  running: number;
+}
+
+function recentUse(records: readonly WorkerRecord[]): RecentUse {
+  const use: RecentUse = { usd: 0, known: 0, unknown: 0, running: 0 };
+  for (const { runner, runnerEnd, stoppedAt } of records) {
+    if (!runner) continue;
+    if (stoppedAt === null) use.running += 1;
+    else if (Date.parse(stoppedAt) > Date.now() - DAY_MS) {
+      if (typeof runnerEnd?.usd === 'number') {
+        use.usd += runnerEnd.usd;
+        use.known += 1;
+      } else use.unknown += 1;
+    }
+  }
+  return use;
+}
+
+/** {@link RecentUse} in words; an unknown figure is never a zero. */
+function useInWords({ usd, known, unknown, running: open }: RecentUse): string {
+  const parts = [
+    ...(known > 0 ? [`about $${usd.toFixed(2)} for ${known} ended worker(s)`] : []),
+    ...(unknown > 0 ? [`unknown for ${unknown} ended worker(s)`] : []),
+    ...(open > 0 ? [`not known yet for ${open} that run`] : []),
+  ];
+  return `Cost in 24 hours: ${parts.length > 0 ? parts.join(', ') : 'nothing ran'}.`;
 }
 
 /**
@@ -175,8 +224,18 @@ async function runnerLine(
 ): Promise<string> {
   const { workerRunner: runner } = state;
   const open = running(records).length;
+  const use = recentUse(records);
   if (!runner)
-    return `Background workers are off. ${open} worker(s) run, started by hand or before it was switched off.`;
+    return [
+      'Background workers are off.',
+      use.running > 0
+        ? `${use.running} of them still running; end them with: cleo sentient workers off --now.`
+        : 'None of them is running.',
+      ...(open > use.running
+        ? [`${open - use.running} worker(s) started by hand are running.`]
+        : []),
+      useInWords(use),
+    ].join(' ');
   const why = await whyNobodyStarts(runner, records, projectRoot);
   const recent = recentStarts(records);
   const { maxPerLane } = await laneLimits(projectRoot);
@@ -192,6 +251,8 @@ async function runnerLine(
     `${runner.adapter}, ${runner.epicId ? `epic ${runner.epicId}` : 'EVERY ready task'},`,
     `${open} of at most ${runner.limit}${lane} run now,`,
     `${recent.runner} of ${runner.perDay} started in 24 hours${others}.`,
+    `Each at most $${runner.maxUsd} and ${runner.maxMinutes} minutes.`,
+    useInWords(use),
     ...(ticks(state)
       ? []
       : [
@@ -223,6 +284,10 @@ export interface WorkerRunnerRequest {
   limit: number;
   /** Most workers it starts in 24 hours. */
   perDay?: number;
+  /** US dollars one worker may use; there is no default. */
+  maxUsd: number;
+  /** Minutes one worker may run. */
+  maxMinutes?: number;
   /** The epic whose tasks it starts, or `null` for every ready task of the project. */
   epicId: string | null;
 }
@@ -242,16 +307,27 @@ export async function enableWorkerRunner(
   request: WorkerRunnerRequest,
 ): Promise<WorkerRunnerSwitch> {
   const { adapter: adapterId, limit, perDay = DEFAULT_RUNNER_STARTS_PER_DAY, epicId } = request;
+  const { maxUsd, maxMinutes = DEFAULT_RUNNER_MINUTES } = request;
+  const fix = `cleo sentient workers on --adapter ${adapterId} --limit 1 --max-usd <dollars> --epic <id>`;
+  if (!(maxUsd >= 0.01 && maxUsd <= MAX_RUNNER_USD)) {
+    // @sync-invariant none:input-shape a worker without a dollar limit is refused before any write
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `Say what one worker may cost at most: --max-usd, from 0.01 to ${MAX_RUNNER_USD} dollars.`,
+      { fix },
+    );
+  }
   for (const [name, value, most] of [
     ['limit', limit, MAX_RUNNER_WORKERS],
     ['per-day', perDay, MAX_RUNNER_STARTS_PER_DAY],
+    ['max-minutes', maxMinutes, MAX_RUNNER_MINUTES],
   ] as const)
     if (!Number.isInteger(value) || value < 1 || value > most) {
       // @sync-invariant none:input-shape a limit outside the range is refused before any write
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
         `--${name} must be a whole number from 1 to ${most}.`,
-        { fix: `cleo sentient workers on --adapter ${adapterId} --limit 1 --epic <id>` },
+        { fix },
       );
     }
   if (epicId !== null) {
@@ -266,13 +342,14 @@ export async function enableWorkerRunner(
   const { initializeDefaultAdapters, spawnRegistry } = await import('../spawn/adapter-registry.js');
   await initializeDefaultAdapters();
   const adapter = spawnRegistry.get(adapterId);
-  if (!adapter?.startGate) {
-    const { startGateRefusal } = await import('../orchestrate/spawn-ops.js');
+  if (!adapter?.startGate || !adapter.workerLimits) {
+    const { startGateRefusal, workerLimitsRefusal } = await import('../orchestrate/spawn-ops.js');
+    const why = adapter?.startGate ? workerLimitsRefusal : startGateRefusal;
     // @sync-invariant none:input-shape an adapter the runner cannot use is refused before any write
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      adapter ? startGateRefusal(adapterId) : `There is no spawn adapter ${adapterId} here.`,
-      { fix: 'Name claude-code or codex, on macOS or Linux.' },
+      adapter ? why(adapterId) : `There is no spawn adapter ${adapterId} here.`,
+      { fix: 'Name claude-code, on macOS or Linux.' },
     );
   }
   // The picker reads the store of this project: a wrong folder is refused here, not at every tick.
@@ -282,6 +359,8 @@ export async function enableWorkerRunner(
     limit,
     epicId,
     perDay,
+    maxUsd,
+    maxMinutes,
     enabledAt: new Date().toISOString(),
   };
   await patchSentientState(statePath, { workerRunner: runner });
@@ -320,6 +399,58 @@ export async function disableWorkerRunner(statePath: string): Promise<void> {
   await decided();
 }
 
+/** What `cleo sentient workers off --now` did with one worker. */
+export interface EndedRunnerWorker {
+  taskId: string;
+  instanceId: string;
+  /** `asked`: it left when it was told to. `killed`: it did not. `null`: it may still run. */
+  how: 'asked' | 'killed' | null;
+}
+
+/**
+ * Switch the background runner off and end its workers, each with its whole process group. Their
+ * tasks are held. Workers that somebody started by hand go on.
+ *
+ * @param projectRoot - Project root.
+ * @param statePath - The project's sentient state file.
+ * @returns Every worker that ran, and what became of it.
+ */
+export async function endRunnerWorkers(
+  projectRoot: string,
+  statePath: string,
+): Promise<EndedRunnerWorker[]> {
+  await disableWorkerRunner(statePath);
+  const mine = running(await listWorkerRecords(projectRoot)).filter((record) => record.runner);
+  const ended = await Promise.all(
+    mine.map(async ({ recordId, taskId, instanceId }): Promise<EndedRunnerWorker> => {
+      let how: EndedRunnerWorker['how'] = null;
+      // A start that was let through a moment ago still belongs to its starter for a short while.
+      for (const end = Date.now() + 15_000; ; ) {
+        const record = (await listWorkerRecords(projectRoot)).find((r) => r.recordId === recordId);
+        if (!record || record.stoppedAt !== null) return { taskId, instanceId, how: 'asked' };
+        const state = await assessWorkerProcess(record, projectRoot);
+        if (state === 'running') how = await endWorkerProcess(record);
+        else if (state === 'gone' || state === 'never-ran') how = 'asked';
+        if (how !== null || state === 'running' || Date.now() >= end) break;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      return { taskId, instanceId, how };
+    }),
+  );
+  await reconcileWorkerExits(projectRoot);
+  const names = new Set(mine.map((record) => record.recordId));
+  // One that reported its work complete is checked and settled by the next turn, as always.
+  for (const worker of unsettled(await listWorkerRecords(projectRoot)))
+    if (names.has(worker.recordId) && endStatus(worker) !== 'complete')
+      await storeEnd(
+        worker,
+        projectRoot,
+        undefined,
+        'was ended with cleo sentient workers off --now',
+      );
+  return ended;
+}
+
 /**
  * Let the runner start a task again that it holds, would try later or passes over.
  *
@@ -350,6 +481,8 @@ export interface WorkerRunnerStatus {
   running: { taskId: string; instanceId: string; byRunner: boolean }[];
   /** Starts of the last 24 hours. Only those of the runner count against its limit. */
   recentStarts: { runner: number; others: number };
+  /** What its workers used in the last 24 hours. */
+  recentUse: RecentUse;
   /** Tasks it starts only after `cleo sentient workers retry`. */
   held: { taskId: string; reason: string }[];
   /** Tasks it passes over for now: their start was refused, or is tried again later. */
@@ -414,6 +547,7 @@ export async function workerRunnerStatus(
       byRunner: by !== undefined,
     })),
     recentStarts: recentStarts(records),
+    recentUse: recentUse(records),
     held: keptOpen
       .filter(({ until }) => until === NEVER)
       .map(({ taskId, reason }) => ({ taskId, reason })),
@@ -456,15 +590,21 @@ async function verify(
   }
 }
 
+/** How a worker ended: by its own report, else by what its task says. */
+function endStatus(worker: WorkerRecord): 'complete' | 'partial' | 'blocked' | 'failed' {
+  return worker.result?.status ?? worker.exitStatus ?? 'partial';
+}
+
 /** What follows from an end, but for the check of finished work that cannot run yet. */
 function judgeEnd(
   worker: WorkerRecord,
   verdict: { accepted: boolean; pending?: true } | undefined,
   closed: boolean,
   failures: number,
+  cut: string | null,
 ): RunnerEnd {
   const { taskId, instanceId } = worker;
-  const status = worker.result?.status ?? worker.exitStatus ?? 'partial';
+  const status = endStatus(worker);
   const again = `look at ${taskId}, then cleo sentient workers retry ${taskId}`;
   const held = (reason: string): RunnerEnd => ({ outcome: 'held', reason, attempts: failures });
   if (verdict && !verdict.accepted)
@@ -479,6 +619,8 @@ function judgeEnd(
     };
   if (verdict) return held(`worker ${instanceId} finished; the task is still open`);
   const empty = worker.result?.source === 'report' ? {} : { empty: true as const };
+  // Ended from outside: another try would only pay for the same once more.
+  if (cut) return { ...held(`worker ${instanceId} ${cut}; ${again}`), ...empty };
   if (status !== 'failed')
     return { ...held(`worker ${instanceId} ended ${status}; ${again}`), ...empty };
   const retryAt = Date.now() + (RETRY_BACKOFF_MS[0] ?? 30_000);
@@ -498,6 +640,43 @@ function judgeEnd(
     : { outcome: 'held', reason, attempts, ...empty };
 }
 
+/** Why a limit ended the worker, for {@link judgeEnd}. */
+const LIMIT_REASONS = {
+  time: 'was ended: it ran over its time limit',
+  dollar: 'ended at its dollar limit',
+} as const;
+
+/**
+ * Judge an end and store it with what the worker used, in one write.
+ *
+ * @returns The stored end, or `null` when somebody settled it before.
+ */
+async function storeEnd(
+  worker: WorkerRecord,
+  projectRoot: string,
+  verdict?: { accepted: boolean; pending?: true },
+  cutBy?: string,
+): Promise<RunnerEnd | null> {
+  const { taskId, instanceId, recordId, startedAt, stoppedAt } = worker;
+  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
+  const closed = task ? TERMINAL_TASK_STATUSES.has(task.status) : true;
+  const failures = lastEnds(await listWorkerRecords(projectRoot)).get(taskId)?.attempts ?? 0;
+  const { usd, limit } = readWorkerUsage(projectRoot, instanceId);
+  const cut = cutBy ?? (limit ? LIMIT_REASONS[limit] : null);
+  const end: RunnerEnd = {
+    ...judgeEnd(worker, verdict, closed, failures, cut),
+    // A start that never got through the gate cost nothing, and that is known.
+    usd: worker.pid === null ? 0 : usd,
+    durationMs: Math.max(0, Date.parse(stoppedAt ?? '') - Date.parse(startedAt)),
+  };
+  if (!(await settleRunnerWorker(recordId, end, projectRoot))) return null;
+  removeWorkerOutput(projectRoot, instanceId);
+  return end;
+}
+
+/** How long a worker may take to leave, and to write its cost, after its own hook reported its end. */
+const LEAVES_WITHIN_MS = 60_000;
+
 /**
  * Settle one ended worker of the runner: the only place where an end is counted and a task held.
  *
@@ -508,10 +687,12 @@ async function settleWorker(
   options: TickOptions,
   receipts: WorkerEndReceipts,
 ): Promise<TickOutcome | null> {
-  const { taskId, instanceId, recordId, runnerCheck } = worker;
+  const { taskId, instanceId, recordId, runnerCheck, pid, stoppedAt } = worker;
   const { projectRoot, statePath } = options;
   if (runnerCheck && runnerCheck.nextAt > Date.now()) return null;
-  const complete = (worker.result?.status ?? worker.exitStatus) === 'complete';
+  const leaving = Date.parse(stoppedAt ?? '') > Date.now() - LEAVES_WITHIN_MS;
+  if (leaving && pid !== null && probePidLiveness(pid) !== 'gone') return null;
+  const complete = endStatus(worker) === 'complete';
   const verdict = complete ? await verify(taskId, options) : undefined;
   const count = (runnerCheck?.count ?? 0) + 1;
   if (verdict?.pending && count <= MAX_PENDING_VERIFY) {
@@ -525,11 +706,8 @@ async function settleWorker(
     return { kind: 'backoff', taskId, detail };
   }
 
-  const task = await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
-  const closed = task ? TERMINAL_TASK_STATUSES.has(task.status) : true;
-  const failures = lastEnds(await listWorkerRecords(projectRoot)).get(taskId)?.attempts ?? 0;
-  const end = judgeEnd(worker, verdict, closed, failures);
-  if (!(await settleRunnerWorker(recordId, end, projectRoot))) return null;
+  const end = await storeEnd(worker, projectRoot, verdict);
+  if (!end) return null;
 
   // Figures and memory: a turn that dies here loses a count, and never doubles one.
   const success = verdict?.accepted === true;
@@ -581,7 +759,15 @@ async function startWorker(
       undefined,
       projectRoot,
       undefined,
-      { autoComplete: false, byRunner: { switchedOnAt: runner.enabledAt, ...asks } },
+      {
+        autoComplete: false,
+        byRunner: {
+          switchedOnAt: runner.enabledAt,
+          maxUsd: runner.maxUsd,
+          maxMinutes: runner.maxMinutes,
+          ...asks,
+        },
+      },
     );
     if (answer.success) {
       const { status, instanceId } = answer.data as { status?: string; instanceId?: string };
@@ -653,7 +839,7 @@ const OFF: TickOutcome = {
   kind: 'off',
   taskId: null,
   detail:
-    'no worker starts: cleo sentient workers on --adapter <name> --limit <number> --epic <id>',
+    'no worker starts: cleo sentient workers on --adapter <name> --limit <number> --max-usd <dollars> --epic <id>',
 };
 
 /**
