@@ -858,10 +858,7 @@ fn valid_code_that_no_grammar_knows_is_reported() {
             "{path} is read now: {code}"
         );
         assert!(file.partly_read, "{path}");
-        assert!(
-            file.words.may_hold("a") || file.words.may_hold("x"),
-            "{path}"
-        );
+        assert_ne!(file.words, nexus_core::Words::Complete, "{path}");
     }
 }
 

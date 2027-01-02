@@ -205,7 +205,7 @@ fn links_and_unreadable_files_never_stop_the_run() {
     if fs::read(root.join("locked.ts")).is_err() {
         assert_eq!(result.files[0].status, FileStatus::Failed);
         assert!(
-            result.files[1]
+            result.files[0]
                 .reason
                 .as_deref()
                 .unwrap()
@@ -552,8 +552,8 @@ fn a_link_that_leads_out_of_the_project_says_so() {
         #[cfg(windows)]
         return std::os::windows::fs::symlink_file(target, root.join(name)).is_ok();
     };
-    if !link(&folder.path().join("out/b.ts"), "b.ts") || !link(&root.join(".env"), "env.ts") {
-        assert!(cfg!(windows));
+    let made = link(&folder.path().join("out/b.ts"), "b.ts") && link(&root.join(".env"), "env.ts");
+    if cfg!(windows) && !made {
         return;
     }
     let result = scan_all(&root);
@@ -655,6 +655,25 @@ fn sql_obeys_the_limits_and_is_fast_enough_for_them() {
             file.path
         );
     }
+}
+
+#[test]
+fn one_name_that_is_declared_and_used_very_often_keeps_the_limit() {
+    let source = "function f(){}\n".repeat(20_000) + &"f();\n".repeat(20_000);
+    let folder = project(&[("a.ts", &source)]);
+    let options = ScanOptions {
+        parse_timeout_ms: 20_000,
+        ..ScanOptions::default()
+    };
+    let start = Instant::now();
+    let result = scan(folder.path(), &options).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(facts(&result.files[0]).calls.len(), 20_000);
+    assert_eq!(facts(&result.files[0]).candidates.len(), 1);
 }
 
 #[test]

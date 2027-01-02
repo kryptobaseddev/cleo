@@ -251,6 +251,12 @@ pub(crate) struct Context<'t> {
     /// Types whose next members are private, for `private` of Ruby.
     pub(crate) private_from_here: FxHashSet<u32>,
     members: FxHashSet<(u32, NameId)>,
+    /// The walk is over: no name is declared any more.
+    is_settled: bool,
+    /// What names mean by scope and wanted meaning, once it is known.
+    bound: FxHashMap<(u32, NameId, u8), Binding>,
+    /// Groups of symbols that share a name, by their members.
+    groups: FxHashMap<Vec<u32>, u32>,
     names: FxHashMap<Cow<'t, str>, NameId>,
     prefix: Vec<NameId>,
     scopes: Vec<Scope>,
@@ -287,6 +293,9 @@ impl<'t> Context<'t> {
             inner: FxHashMap::default(),
             private_from_here: FxHashSet::default(),
             members: FxHashSet::default(),
+            is_settled: false,
+            bound: FxHashMap::default(),
+            groups: FxHashMap::default(),
             names: FxHashMap::default(),
             prefix: Vec::new(),
             scopes: vec![Scope {
@@ -1357,6 +1366,7 @@ impl<'t> Context<'t> {
         is_over: &dyn Fn() -> bool,
     ) -> Result<FileFacts, Stopped> {
         language.finish(&mut self);
+        self.is_settled = true;
         self.settle_owners();
         self.settle_exports();
         self.number_parts();
@@ -1505,6 +1515,11 @@ impl<'t> Context<'t> {
     ) -> (Binding, Option<TypeHint>) {
         let mut at = scope;
         while let Some(scope) = self.scopes.get(at as usize) {
+            if let Some(binding) = self.bound.get(&(at, name, wanted)) {
+                return (*binding, None);
+            }
+            let (parent, is_closed) = (scope.parent, scope.closed);
+            let mut skipped_local = false;
             let mut next = self.heads.get(&(at, name)).copied().unwrap_or(NONE);
             let mut found: Vec<(u32, u8)> = Vec::new();
             let mut import = None;
@@ -1514,14 +1529,13 @@ impl<'t> Context<'t> {
                     continue;
                 }
                 match declared.target {
-                    Target::Local(_) if sequential && declared.position > position => {}
+                    Target::Local(_) if sequential && declared.position > position => {
+                        skipped_local = true;
+                    }
                     Target::Local(kind) => return (Binding::Local(kind), declared.hint),
                     Target::This(index) => return (Binding::OwnType(index), None),
                     Target::Import(index) => import = import.or(Some(index)),
-                    Target::Symbol(index) if !found.iter().any(|(at, _)| *at == index) => {
-                        found.push((index, declared.meaning));
-                    }
-                    Target::Symbol(_) => {}
+                    Target::Symbol(index) => found.push((index, declared.meaning)),
                 }
             }
             if let Some(import) = import {
@@ -1533,29 +1547,37 @@ impl<'t> Context<'t> {
                 found.retain(|(_, what)| is_value(*what));
             }
             let mut symbols: Vec<u32> = found.into_iter().map(|(at, _)| at).collect();
-            match symbols.as_slice() {
-                [] => {}
-                [one] => return (Binding::Symbol(*one), None),
-                _ => {
-                    symbols.sort_unstable();
-                    let known = self
-                        .facts
-                        .candidates
-                        .iter()
-                        .position(|group| *group == symbols);
-                    let group = known.unwrap_or_else(|| {
-                        self.facts.candidates.push(symbols);
-                        self.facts.candidates.len() - 1
-                    });
-                    return (Binding::Ambiguous(group as u32), None);
+            symbols.sort_unstable();
+            symbols.dedup();
+            let binding = match symbols.as_slice() {
+                [] => None,
+                [one] => Some(Binding::Symbol(*one)),
+                _ => Some(Binding::Ambiguous(self.group_of(symbols))),
+            };
+            if let Some(binding) = binding {
+                // A file can declare one name thousands of times and use it as
+                // often. After the walk the answer cannot change any more.
+                if self.is_settled && !skipped_local {
+                    self.bound.insert((at, name, wanted), binding);
                 }
+                return (binding, None);
             }
-            if scope.closed {
+            if is_closed {
                 break;
             }
-            at = scope.parent;
+            at = parent;
         }
         (Binding::Unbound, None)
+    }
+
+    fn group_of(&mut self, symbols: Vec<u32>) -> u32 {
+        if let Some(group) = self.groups.get(&symbols) {
+            return *group;
+        }
+        let group = self.facts.candidates.len() as u32;
+        self.facts.candidates.push(symbols.clone());
+        self.groups.insert(symbols, group);
+        group
     }
 
     /// `import a.b` and `import a.c` both make `a` known. What is written behind
