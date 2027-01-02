@@ -363,7 +363,10 @@ fn directive<'t>(cx: &mut Context<'t>, node: Node<'t>, text: &str, list: &[Node<
             true
         }
         "attr_reader" | "attr_writer" | "attr_accessor" if cx.is_in_type() => {
-            for one in list.iter().filter(|one| cx.kind(**one) == K::SimpleSymbol) {
+            for one in list {
+                if cx.kind(*one) != K::SimpleSymbol {
+                    continue;
+                }
                 let name = cx.name(cx.text(*one).trim_start_matches(':'));
                 let index = cx.symbol(SymbolKind::Property, name, *one);
                 if let Some(symbol) = cx.symbol_mut(index) {

@@ -58,9 +58,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          find target/release/build -name 'libtree-sitter*.a' -exec size -t {} \; \
-            | awk '/TOTALS/ { print $4 }' > sizes.txt
-          find target/release/build -name 'libtree-sitter*.a' -printf '%f\n' | paste - sizes.txt
+          find target/release/build -name 'libtree-sitter*.a' -print0 | sort -z \
+            | while IFS= read -r -d '' library; do
+                echo "$(basename "$library") $(size -t "$library" | tail -n 1)"
+              done
           strip -o bench-stripped target/release/examples/bench
           stat -c '%n %s' bench-stripped
           gzip -9 -c bench-stripped | wc -c
