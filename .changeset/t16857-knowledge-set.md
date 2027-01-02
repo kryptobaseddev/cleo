@@ -25,4 +25,4 @@ question, and counts without a model how often the proof was among them, also fo
 that shares no content word with the proof. `.github/workflows/knowledge-large.yml` runs the large
 sets when a person starts it.
 A model may write searches for a question (`--rewrite`), and `scripts/bench/knowledge-phrase.mjs` lets it
-write other wordings for one entry at a time, which a chooser may search too.
+write other wordings for one revision at a time, which a chooser may search too.

@@ -1,21 +1,21 @@
 #!/usr/bin/env node
 /**
- * Writes other wordings for the entries of a set, for choosers (T16857).
+ * Writes other wordings for the revisions of a set, for choosers (T16857).
  *
- * A model gets one entry at a time and nothing else: its title, its text and the quotes of its
- * proofs. It writes three questions in everyday words that the entry answers. It never sees
- * the questions of this set, nor another entry. knowledge-choose.mjs says how a chooser uses
- * them, and that those of a hidden entry must not help.
+ * A model gets one revision at a time and nothing else: its title, its text and the quotes of its
+ * proofs. It writes three questions in everyday words that it answers. It never sees the
+ * questions of this set, nor another entry or revision. knowledge-choose.mjs says how a chooser
+ * uses them: only those of a revision that the reader may see at that moment.
  *
- * Asked about is the revision in force, or the newest one of an entry that is not. An erased entry
- * and one without title and text are left out. A reply that is no list gives no wordings.
+ * Every revision is asked about, open proposals too, except withdrawals, those of an erased entry
+ * and those without title and text. A reply that is no list gives no wordings.
  *
  * Usage: node scripts/bench/knowledge-phrase.mjs --program claude|kimi --model <name>
  *   [--size core|1000|3000|practice]   default: core
  *   --preview          print all that would be sent, and call nothing
  *   --max-calls <n>    needed for a real run, which does not start when it needs more
- *   --out <file>       needed for a real run: {"scope/id": ["..."]}. It is written at the end and
- *                      never over another file. What there is when the program fails stands in
+ *   --out <file>       needed for a real run: {"scope/id@revision": ["..."]}. It is written at
+ *                      the end and never over another file. What there is when the program fails stands in
  *                      <file>.part, and the same command goes on from there
  *   [--binary <path>]  the program itself, when it is not on PATH
  * Prints the digest of the file, and the calls and tokens of this run.
@@ -24,22 +24,21 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
 import { call, checkProgram, readTexts } from './knowledge-ask.mjs';
-import { buildSet, entryOf, LATEST, resolve, sha256 } from './knowledge-set.mjs';
+import { buildSet, entryOf, keyOf, sha256 } from './knowledge-set.mjs';
 
 const COUNT = 3;
 const SYSTEM = `You get one note. Write ${COUNT} questions that it answers, as somebody would ask who has never seen it. Use everyday words and not those of the note. Do not answer them. Reply with one JSON list of ${COUNT} strings and nothing else.`;
 
-/** What the model gets, for each entry by its name. */
+/** What the model gets, for each revision by its name. */
 export function notesOf(records) {
-  const { inForce, old } = resolve(records, { reader: 'admin', at: LATEST });
-  const newest = old.toSorted((a, b) => a.revision - b.revision);
   const erased = new Set(records.filter(({ change }) => change === 'erase').map(entryOf));
-  const shown = new Map([...newest, ...inForce].map((record) => [entryOf(record), record]));
-  return [...shown]
-    .filter(([name, { title, text }]) => !erased.has(name) && (title || text))
-    .map(([name, { title, text, evidence = [] }]) => {
+  return records
+    .filter((record) => record.change !== 'withdraw' && !erased.has(entryOf(record)))
+    .filter(({ title, text }) => title || text)
+    .map(({ title, text, evidence = [], ...record }) => {
       const quotes = evidence.map(({ source, quote }) => `${source}: ${quote}`);
-      return { name, note: `${[title, text, ...quotes].filter(Boolean).join('\n\n')}\n` };
+      const note = `${[title, text, ...quotes].filter(Boolean).join('\n\n')}\n`;
+      return { name: keyOf(record), note };
     });
 }
 
@@ -105,13 +104,13 @@ async function main() {
   const total = (field) =>
     spent.every(Boolean) ? spent.reduce((sum, tokens) => sum + tokens[field], 0) : null;
   const tokens = { input: total('input'), output: total('output') };
-  const entries = notes.length;
+  const revisions = notes.length;
   const digest = sha256(Buffer.from(content));
   console.log(
     JSON.stringify({
       ...about,
       sha256: digest,
-      entries,
+      revisions,
       calls: spent.length,
       not_json: notJson,
       tokens,

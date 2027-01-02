@@ -408,6 +408,29 @@ describe('T16857: one question at a time', () => {
     expect(choosers[0].coverage[0].searched).toBe(ids.length);
   });
 
+  it('gives the words of the store to one call and not to the other', () => {
+    const args = ['--view', 'prose', '--choose', 'bm25', '--rewrite', '2', '--words', 'both'];
+    const { status, lines, out } = real('right', 'words', ...args, '--max-calls', '12');
+    expect(status).toBe(0);
+    const systems = linesOf(join(folder, 'calls.jsonl'))
+      .slice(0, 6)
+      .map(({ args: sent }) => sent[sent.indexOf('--system-prompt') + 1]);
+    expect(systems.map((system) => / manifests /.test(system))).toEqual(
+      [false, true, false, true, false, true],
+    );
+    const row = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect(row).toMatchObject({ words: 'both', calls: 3 * row.of, calls_for_searches: 2 * row.of });
+    const spent = { input: 115 * row.of, cached_input: 100 * row.of, output: 7 * row.of };
+    expect(row.tokens_for_searches).toEqual({ own: spent, store: spent });
+    const judged = spawnSync(
+      process.execPath,
+      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out],
+      { encoding: 'utf8', maxBuffer: 2 ** 26 },
+    );
+    expect(judged.status).toBe(0);
+    expect(run('--program', 'claude', '--model', 'x', '--words', 'on').stderr).toContain('--words');
+  });
+
   it('goes on with the question alone when the model gives no list', () => {
     const args = ['--view', 'prose', '--choose', 'bm25', '--rewrite', '2'];
     const { lines } = real('prose', 'no-searches', ...args);
@@ -416,7 +439,7 @@ describe('T16857: one question at a time', () => {
     );
   });
 
-  it('writes phrasings from one entry at a time, and chooses by them', () => {
+  it('writes phrasings from one revision at a time, and chooses by them', () => {
     const file = join(folder, 'phrasings.json');
     rmSync(join(folder, 'calls.jsonl'), { force: true });
     const notes = notesOf(buildSet('core').records);
@@ -426,25 +449,25 @@ describe('T16857: one question at a time', () => {
         [PHRASE, '--binary', fake, '--program', 'claude', '--out', file, ...more],
         { encoding: 'utf8' },
       );
-    expect(write('--model', 'right', '--max-calls', '5').stderr).toContain('100 calls');
+    expect(write('--model', 'right', '--max-calls', '5').stderr).toContain(`${notes.length} calls`);
     expect(existsSync(join(folder, 'calls.jsonl'))).toBe(false);
-    expect(write('--model', 'error', '--max-calls', '100').status).toBe(1);
+    expect(write('--model', 'error', '--max-calls', String(notes.length)).status).toBe(1);
     expect([existsSync(file), existsSync(file + '.part')]).toEqual([false, true]);
-    expect(write('--model', 'right', '--max-calls', '100').stderr).toContain('another run');
+    expect(write('--model', 'right', '--max-calls', String(notes.length)).stderr).toContain('another run');
     rmSync(file + '.part');
     rmSync(join(folder, 'calls.jsonl'));
-    const { stdout, status } = write('--model', 'right', '--max-calls', '100');
+    const { stdout, status } = write('--model', 'right', '--max-calls', String(notes.length));
     expect(status).toBe(0);
     const sent = linesOf(join(folder, 'calls.jsonl')).map(({ prompt }) => prompt);
     expect(sent).toEqual(notes.map(({ note }) => note));
     const report = JSON.parse(stdout);
-    expect(report).toMatchObject({ calls: 100, not_json: 0, sha256: sha256(readFileSync(file)) });
+    expect(report).toMatchObject({ calls: notes.length, not_json: 0, sha256: sha256(readFileSync(file)) });
     const args = ['--view', 'prose', '--choose', 'bm25', '--phrasings', file];
     const row = real('right', 'phrased', ...args)
       .lines.at(-1)
       .summary.at(-1);
     expect(row.phrasings).toBe(report.sha256);
-    writeFileSync(file, JSON.stringify({ 'project/of-another-set': ['x'] }));
+    writeFileSync(file, JSON.stringify({ 'project/export-route': ['x'] }));
     expect(real('right', 'foreign', ...args).stderr).toContain('no phrasings of this set');
   }, 120_000);
 

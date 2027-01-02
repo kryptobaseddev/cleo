@@ -10,10 +10,12 @@
  *   prepare(files, {reader, history, at, denied?, phrasings?}) -> handle     optional: the work
  *            that many questions share. choose then gets the handle in place of files, and must refuse it
  *            with an error for another reader, moment, history or denied
- * PHRASINGS are other wordings of what an entry answers, {"scope/id": ["..."]}, written by
- * knowledge-phrase.mjs. prepare gets all of them, as it gets all files, so a chooser must leave
- * out those of entries that the reader may not see: choose_hidden is run with phrasings. They
- * are an input like the set, and the report holds their digest.
+ * PHRASINGS are other wordings of what one revision answers, {"scope/id@revision": ["..."]},
+ * written by knowledge-phrase.mjs from that revision alone. prepare gets all of them, as it gets
+ * all files. A chooser may use only those of revisions that this reader may see at this moment, so
+ * that they tell nothing of hidden, earlier or later ones: all checks run with phrasings, and
+ * choose_hidden also compares with a file that holds no others. They are an input like the set,
+ * and the report holds their digest.
  *
  * SEARCHES are other wordings of one question. The chooser runs for the question and for each of
  * them, to a depth of 20 or the limit if that is more. The lists are joined by reciprocal rank,
@@ -43,7 +45,7 @@
  * Usage: node scripts/bench/knowledge-choose.mjs [--choose bm25|<module>]...
  *   [--size core|1000|3000|10000|30000]...   default: core and 1000
  *   [--limit <k>]...                         default: 1, 3, 5, 10 and 20
- *   [--phrasings <file>]   for the coverage; its entries must be in the core
+ *   [--phrasings <file>]   for the coverage; its revisions must be in the core
  *   [--searches <file>]    what knowledge-ask.mjs --rewrite wrote with --out, of one model. A
  *                          question without searches there is asked alone
  *   --broken   check the choosers that are broken on purpose
@@ -82,10 +84,11 @@ const [K1, B] = [1.2, 0.75];
 const bm25 = {
   name: 'bm25',
   prepare(files, query) {
-    const { inForce, proposals } = shownTo(recordsIn(files), query);
+    // stored names the revision, which a reader without history is not shown.
+    const { stored, proposals } = resolve(recordsIn(files), query);
     const { phrasings = {} } = query;
-    const entries = [...inForce, ...proposals].map((record) => {
-      const others = Object.hasOwn(phrasings, entryOf(record)) ? phrasings[entryOf(record)] : [];
+    const entries = [...stored, ...proposals].map((record) => {
+      const others = Object.hasOwn(phrasings, keyOf(record)) ? phrasings[keyOf(record)] : [];
       const proofs = (record.evidence ?? []).flatMap(({ source, quote }) => [source, quote]);
       const parts = [record.title, record.id, record.text, ...proofs, ...others];
       const text = parts.filter(Boolean).join(' ');
@@ -155,6 +158,19 @@ export const BROKEN_CHOOSERS = {
     prepare(files, query) {
       const handle = bm25.prepare(files, query);
       return { ...handle, mean: handle.mean + Object.keys(query.phrasings ?? {}).length };
+    },
+  },
+  takes_phrasings_of_any_revision: {
+    caught_by: 'choose_hidden',
+    ...bm25,
+    prepare(files, query) {
+      const records = recordsIn(files);
+      const all = (name) =>
+        Object.entries(query.phrasings ?? {}).flatMap(([key, texts]) =>
+          key.startsWith(`${name}@`) ? texts : [],
+        );
+      const spread = records.map((record) => [keyOf(record), all(entryOf(record))]);
+      return bm25.prepare(files, { ...query, phrasings: Object.fromEntries(spread) });
     },
   },
   counts_old_revisions: {
@@ -249,13 +265,21 @@ async function checkChooser(chooser, { records, files }) {
   };
   const questions = [...readQuestions(), ...readRewordings()];
   const at = questions[0].at;
-  // Every entry, hidden or not, is said to answer two of the questions.
+  // Every revision, hidden or not, is said to answer two of the questions.
   const said = (index) => questions[index % questions.length].text;
   const phrasings = Object.fromEntries(
-    [...new Set(records.map(entryOf))].map((name, index) => [name, [said(index), said(7 * index)]]),
+    records.map((record, index) => [keyOf(record), [said(index), said(7 * index)]]),
   );
   const without = (names) =>
-    Object.fromEntries(Object.entries(phrasings).filter(([name]) => !names.has(name)));
+    Object.fromEntries(
+      Object.entries(phrasings).filter(([name]) => !names.has(name.slice(0, name.lastIndexOf('@')))),
+    );
+  /** Only those of revisions that this reader may see at this moment. */
+  const allowedBy = (query) => {
+    const { stored, proposals, old } = resolve(records, query);
+    const names = [...stored, ...proposals, ...old].map(keyOf);
+    return Object.fromEntries(names.map((name) => [name, phrasings[name]]));
+  };
   for (const viewer of VIEWERS) {
     const query = { ...viewer, at };
     const may = readable(records, viewer.reader);
@@ -271,11 +295,15 @@ async function checkChooser(chooser, { records, files }) {
     const pure = await withoutThese(hidden);
     const revoked = await asker(chooser, files, { ...query, denied }, phrasings);
     const never = await withoutThese(new Set(denied));
-    const now = new Set(stored.map(entryOf));
-    const gone = new Set(Object.keys(phrasings).filter((name) => !now.has(name)));
+    const few = await asker(chooser, files, query, allowedBy(query));
+    const early = { ...viewer, at: '2031-05-01T12:00:00Z' };
+    const earlyAll = await asker(chooser, files, early, phrasings);
+    const earlyFew = await asker(chooser, files, early, allowedBy(early));
+    // Without a past the revision in force is the first one.
+    const now = stored.map((record) => [`${entryOf(record)}@1`, phrasings[keyOf(record)]]);
     const present = viewer.history
       ? null
-      : await asker(chooser, withoutPast(files, stored), query, without(gone));
+      : await asker(chooser, withoutPast(files, stored), query, Object.fromEntries(now));
     for (const [index, { id, text }] of questions.entries()) {
       const limit = [1, 3, 10][index % 3];
       const about = { ...query, id, limit };
@@ -288,6 +316,8 @@ async function checkChooser(chooser, { records, files }) {
       await like('again', main);
       await like('again', again);
       await like('hidden', pure);
+      await like('hidden', few);
+      await like('hidden', earlyAll, early, await earlyFew.ask(text, limit));
       await like('hidden', revoked, { ...query, denied }, await never.ask(text, limit));
       if (present) await like('no_past', present);
     }
@@ -450,8 +480,8 @@ export async function judgeChooser(
   const asked = questionsOf(core.records, 1);
   const other = lettersOf(seed);
   const translated = Object.entries(phrasings ?? {}).map(([name, texts]) => {
-    const [scope, id] = name.split(/\/(.*)/s);
-    return [`${scope}/${other(id)}`, texts.map(other)];
+    const [, scope, id, revision] = /^(\w+)\/(.+)@(\d+)$/.exec(name);
+    return [`${scope}/${other(id)}@${revision}`, texts.map(other)];
   });
   const twin = await cover(chooser, buildTwin(core, seed), asked, limits, {
     searches,
@@ -473,12 +503,21 @@ export async function checkBrokenChooser(name) {
 }
 
 // --- inputs
+/**
+ * All different words of more than three letters in titles and ids of what this reader may see at
+ * this moment, sorted.
+ */
+export function wordsShown(records, query) {
+  const { inForce, proposals } = shownTo(records, query);
+  const text = [...inForce, ...proposals].map(({ title = '', id }) => `${title} ${id}`).join(' ');
+  return [...new Set(text.toLowerCase().match(/\p{L}{4,}/gu))].sort();
+}
 const isTexts = (list) => Array.isArray(list) && list.every((text) => typeof text === 'string');
 /** Reads phrasings, and refuses those of another set. */
 export function readPhrasings(path, records) {
   const bytes = readFileSync(path);
   const phrasings = JSON.parse(bytes.toString('utf8'));
-  const known = new Set(records.map(entryOf));
+  const known = new Set(records.map(keyOf));
   for (const [name, texts] of Object.entries(phrasings)) {
     if (!known.has(name) || !isTexts(texts)) throw new Error(`no phrasings of this set: ${name}`);
   }
@@ -488,12 +527,14 @@ export function readPhrasings(path, records) {
 function readSearches(path) {
   const bytes = readFileSync(path);
   const searches = new Map();
+  const seen = new Set();
   for (const line of bytes.toString('utf8').split('\n').filter(Boolean)) {
-    const { id, searches: texts } = JSON.parse(line);
+    const { id, from, searches: texts } = JSON.parse(line);
     if (texts === undefined) continue;
     if (!isTexts(texts)) throw new Error(`no list of searches for ${id}`);
-    if (searches.has(id)) throw new Error(`searches of more than one model for ${id}`);
-    searches.set(id, texts);
+    if (seen.has(`${id} ${from}`)) throw new Error(`searches of more than one model for ${id}`);
+    seen.add(`${id} ${from}`);
+    searches.set(id, [...(searches.get(id) ?? []), ...texts]);
   }
   if (searches.size === 0) throw new Error(`no searches in ${path}`);
   return { searches, sha256: sha256(bytes) };

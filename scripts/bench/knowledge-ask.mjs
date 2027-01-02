@@ -37,6 +37,12 @@
  * view, because each view would need them. A reply that is no list gives no searches. They are
  * kept in --out, which knowledge-choose.mjs --searches reads.
  *
+ * --words says where the words of the searches come from. off: from the model ("own"). on: the
+ * model also gets all words of more than three letters in titles and ids of what this reader may
+ * see at the moments of the question, and picks from them ("store"). both: one call for each, and
+ * all searches are joined. tokens_for_searches tells the tokens of the two apart. The list stands
+ * in the system prompt, where a program can keep it in its cache.
+ *
  * The answer must be one JSON object {id: answer}; a code fence around it is let through and
  * noted. A reply that is no such object is not asked for again: every question in it counts as
  * wrong, or as leaked. When the program itself fails, the run stops.
@@ -56,6 +62,7 @@
  *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
  *   [--choose bm25|<module> --limit <k>]   one question for each prompt, with at most k entries
  *   [--rewrite <n>]    with --choose: up to n searches for each question; 0, the default, is off
+ *   [--words off|on|both]   with --rewrite: the model's own words, those of the store, or both
  *   [--phrasings <file>]   with --choose: what knowledge-phrase.mjs wrote about this set
  *   [--size core|1000|3000|10000|30000]    the questions of the core in a larger set
  *   [--wording 1|2]    2: the second wording, for those questions of the core that have one
@@ -88,7 +95,7 @@ import {
   summarise,
   VIEWS,
 } from './knowledge-check.mjs';
-import { CHOOSERS, chosenBy, readPhrasings } from './knowledge-choose.mjs';
+import { CHOOSERS, chosenBy, readPhrasings, wordsShown } from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
 import {
   buildQuiz,
@@ -115,6 +122,10 @@ export const SYSTEM_BY_PARTS = SYSTEM.replace(WHOLE, PARTS);
 
 const searchSystem = (most) =>
   `You get a question. Write up to ${most} short searches that could find its answer. Say it in other words than the question does. Do not answer it. Reply with one JSON list of strings and nothing else.`;
+const wordSystem = (most, words) =>
+  `You get a question. Write up to ${most} short searches that could find its answer. Pick their words from this list, which holds the words of all titles that can be found. Do not answer the question. Reply with one JSON list of strings and nothing else.\n\n${words.join(' ')}`;
+/** Where the words of searches come from, for each value of --words. */
+const WAYS = { off: ['own'], on: ['store'], both: ['own', 'store'] };
 
 /** What a program may see of the environment: how to start and how to sign in. */
 const ENVIRONMENT = [
@@ -380,12 +391,20 @@ export function summariseCalls(calls) {
       const measured = spendings.every(Boolean);
       const paired =
         measured && view !== NO_TEXT && some.every((one) => bare.get(one.prompt)?.tokens);
+      const perWay = [...Map.groupBy(rewrites, ({ from }) => from)].map(([from, calls]) => {
+        const add = (field) => sum(calls.map(({ tokens }) => tokens[field]));
+        const names = ['input', 'cached_input', 'output'];
+        return [from, measured ? Object.fromEntries(names.map((name) => [name, add(name)])) : null];
+      });
       const total = (field) => (measured ? sum(spendings.map((tokens) => tokens[field])) : null);
       const spent = measured ? total('input') + total('output') : null;
       return {
         ...all,
         calls: spendings.length,
-        ...(rewrites.length > 0 && { calls_for_searches: rewrites.length }),
+        ...(rewrites.length > 0 && {
+          calls_for_searches: rewrites.length,
+          tokens_for_searches: Object.fromEntries(perWay),
+        }),
         not_json: some.filter((one) => !one.json).length,
         tokens: measured
           ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
@@ -479,7 +498,7 @@ async function textsOf(reference, files, prompts, secret) {
 /** Lets the chooser choose for the one question of each prompt, at each of its moments. */
 async function chooseFor(prompts, name, files, limit, phrasings, secret) {
   const asked = prompts.flatMap(({ reader, views, rewrite, questions: [{ text: question }] }) =>
-    views.map((at) => ({ reader, at, question, searches: rewrite?.searches })),
+    views.map((at) => ({ reader, at, question, searches: rewrite?.flatMap((one) => one.searches) })),
   );
   const names = await chosenBy(name, files, asked, limit, phrasings).catch((error) => {
     throw secret ? new Error('the chooser failed') : error;
@@ -502,6 +521,7 @@ async function main() {
       choose: { type: 'string' },
       limit: { type: 'string', default: '5' },
       rewrite: { type: 'string', default: '0' },
+      words: { type: 'string', default: 'off' },
       phrasings: { type: 'string' },
       wording: { type: 'string', default: '1' },
       unseen: { type: 'boolean', default: false },
@@ -533,6 +553,9 @@ async function main() {
   }
   const rewrite = Number(values.rewrite);
   if (!isCount(rewrite)) throw new Error('--rewrite takes a whole number');
+  if (!Object.hasOwn(WAYS, values.words)) throw new Error('--words is off, on or both');
+  if (values.words !== 'off' && rewrite === 0) throw new Error('--words goes with --rewrite');
+  const ways = rewrite > 0 ? WAYS[values.words] : [];
   if (!choose && (rewrite > 0 || values.phrasings)) {
     throw new Error('--rewrite and --phrasings go with --choose');
   }
@@ -555,6 +578,7 @@ async function main() {
   const phrased = values.phrasings && readPhrasings(values.phrasings, records);
   const asked = {
     ...{ size, chooser: chooser ?? null, limit: chooser ? most : null, wording, rewrite },
+    words: values.words,
     phrasings: phrased?.sha256 ?? null,
   };
   const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
@@ -575,7 +599,13 @@ async function main() {
       })),
     ]);
   };
-  const perPrompt = 1 + views.length + Number(rewrite > 0);
+  /** The system prompt for searches. Two moments give the words of both. */
+  const systemFor = ({ reader, views: moments }, from) => {
+    if (from === 'own') return searchSystem(rewrite);
+    const shown = moments.flatMap((at) => wordsShown(records, { reader, history: true, at }));
+    return wordSystem(rewrite, [...new Set(shown)].sort());
+  };
+  const perPrompt = 1 + views.length + ways.length;
   const calls = prompts.length * perPrompt * models.length;
   const binary = values.binary ?? program;
   const about = {
@@ -590,7 +620,6 @@ async function main() {
     calls,
     system: SYSTEM,
     system_for_edits_by_parts: SYSTEM_BY_PARTS,
-    ...(rewrite > 0 && { system_for_searches: searchSystem(rewrite) }),
   };
 
   if (preview) {
@@ -605,6 +634,10 @@ async function main() {
       );
     }
     rmSync(beside, { recursive: true });
+    const systems = prompts.flatMap((prompt) => ways.map((from) => systemFor(prompt, from)));
+    for (const system of new Set(systems)) {
+      console.log(`\n########## system prompt for searches\n${secret ? '(not shown)' : system}`);
+    }
     if (rewrite > 0)
       console.log('\nThe texts below are chosen without searches: no model wrote any.');
     const plan = await makePlan();
@@ -630,14 +663,16 @@ async function main() {
   let searched = 0;
   let plan = rewrite > 0 ? null : await makePlan();
   run: for (const model of models) {
-    for (const prompt of rewrite > 0 ? prompts : []) {
+    for (const prompt of prompts) prompt.rewrite = [];
+    const wanted = prompts.flatMap((prompt) => ways.map((from) => ({ prompt, from })));
+    for (const { prompt, from } of wanted) {
       const [{ id, text }] = prompt.questions;
-      const head = { model, prompt: prompt.id, id, for: 'searches' };
+      const head = { model, prompt: prompt.id, id, for: 'searches', from };
       try {
-        const system = searchSystem(rewrite);
+        const system = systemFor(prompt, from);
         const { reply, ...numbers } = await call({ binary, program, model, system }, `${text}\n`);
         const texts = readTexts(reply, rewrite);
-        prompt.rewrite = { tokens: numbers.tokens, searches: texts ?? [] };
+        prompt.rewrite.push({ from, tokens: numbers.tokens, searches: texts ?? [] });
         const kept = secret ? { reply_sha256: sha256(reply) } : { reply, searches: texts ?? [] };
         appendFileSync(
           out,
@@ -648,7 +683,7 @@ async function main() {
         break run;
       }
       searched += 1;
-      console.error(`${done.length + searched}/${calls} ${model} searches ${prompt.id}`);
+      console.error(`${done.length + searched}/${calls} ${model} searches ${from} ${prompt.id}`);
     }
     if (rewrite > 0) plan = await makePlan();
     for (const { view, about: known, prompt, text } of plan) {

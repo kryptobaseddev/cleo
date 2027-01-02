@@ -1,18 +1,24 @@
 import { describe, expect, it } from 'vitest';
+import { withoutEntries } from '../bench/knowledge-check.mjs';
 import {
   BROKEN_CHOOSERS,
   CHOOSERS,
   checkBrokenChooser,
   joined,
   judgeChooser,
+  wordsShown,
 } from '../bench/knowledge-choose.mjs';
 import {
   buildSet,
+  entryOf,
   keyOf,
+  LATEST,
+  readable,
   readAnswers,
   readQuestions,
   readRewordings,
 } from '../bench/knowledge-set.mjs';
+import { recordsIn } from '../bench/knowledge-views.mjs';
 
 const answers = new Map(readAnswers().map((answer) => [answer.id, answer]));
 const byName = new Map(buildSet('core').records.map((record) => [keyOf(record), record]));
@@ -67,6 +73,25 @@ describe('T16857: choosers', () => {
     expect(all.entry / all.questions).toBeGreaterThan(0.9);
   });
 
+  it('lists the words of titles as if hidden and denied entries had never been', () => {
+    const { records, files } = buildSet('core');
+    const all = wordsShown(records, { reader: 'admin', history: true, at: LATEST });
+    expect(all).toEqual([...new Set(all)].sort());
+    expect(all.every((word) => /^\p{L}{4,}$/u.test(word))).toBe(true);
+    for (const reader of ['A', 'B']) {
+      for (const at of ['2031-03-01T00:00:00Z', LATEST]) {
+        const query = { reader, history: true, at };
+        const denied = ['project/export-route'];
+        const may = readable(records, reader, denied);
+        const gone = new Set(records.filter((record) => !may(record)).map(entryOf));
+        const pure = recordsIn(withoutEntries(files, records, gone));
+        const shown = wordsShown(records, { ...query, denied });
+        expect(shown).toEqual(wordsShown(pure, query));
+        expect(shown.length).toBeLessThan(wordsShown(records, query).length);
+      }
+    }
+  });
+
   it('joins lists by reciprocal rank, and leaves one list as it is', () => {
     expect(joined([['a', 'b', 'c']], 2)).toEqual(['a', 'b']);
     expect(joined([['a', 'b'], ['c', 'b'], []], 3)).toEqual(['b', 'a', 'c']);
@@ -80,8 +105,7 @@ describe('T16857: choosers', () => {
     const phrasings = {};
     for (const { id, text } of second) {
       for (const name of answers.get(id.slice(0, -1)).proof) {
-        const entry = name.split('@')[0];
-        phrasings[entry] = [...(phrasings[entry] ?? []), text];
+        phrasings[name] = [...(phrasings[name] ?? []), text];
       }
     }
     const found = async (more) => {
