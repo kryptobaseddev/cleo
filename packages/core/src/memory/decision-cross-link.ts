@@ -27,6 +27,7 @@ import type {
   KnowledgeEvidenceRef,
 } from '@cleocode/contracts';
 import { z } from 'zod';
+import { swallowed } from '../logger.js';
 import {
   assessKnowledgeCoverage,
   KnowledgeSymbolAmbiguityError,
@@ -280,7 +281,8 @@ async function dropProse(projectRoot: string, refs: ExtractedRef[]): Promise<Ext
       "SELECT 1 FROM main.nexus_nodes WHERE name = ? AND kind NOT IN ('file', 'folder', 'community', 'process') LIMIT 1",
     );
     for (const ref of refs) if (isWord(ref) && named?.get(ref.raw)) known.add(ref.raw);
-  } catch {
+  } catch (err) {
+    swallowed('decision-cross-link.dropProse', err);
     /* an unreadable index knows no word; the other references are still linked */
   }
   return refs.filter((ref) => !isWord(ref) || known.has(ref.raw));
@@ -453,7 +455,8 @@ export function isCurrentDecisionCodeEvidence(
       evidenceHash(readFileSync(resolve(decoded.sourceRoot, decoded.filePath), 'utf8')) ===
         decoded.targetContentHash
     );
-  } catch {
+  } catch (err) {
+    swallowed('decision-cross-link.isCurrentDecisionCodeEvidence', err);
     return false;
   }
 }

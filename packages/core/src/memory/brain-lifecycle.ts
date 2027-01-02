@@ -4,8 +4,7 @@
  * Reduces confidence of stale learnings based on age, following an
  * exponential decay model: new_confidence = confidence * (decayRate ^ daysSinceUpdate).
  *
- * Consolidation groups old observations by keyword overlap and merges
- * clusters into summary observations, archiving the originals.
+ * Consolidation folds old observations that say the same into one of them.
  *
  * Wave 3 additions (T549):
  * - runTierPromotion — promotes entries through short→medium→long based on citation count,
@@ -17,15 +16,19 @@
  * @epic T5149
  */
 
-import { createHash, randomUUID } from 'node:crypto';
-import { getLogger } from '../logger.js';
-import { getBrainAccessor } from '../store/memory-accessor.js';
+import type { DatabaseSync } from 'node:sqlite';
+import { swallowed } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
+import type { distilLessons, PromotedText, PruneStaleResult } from './sleep-consolidation.js';
+import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
+
+// Part of the public `./memory` export; it lives with the evictions since T15929.
+export type { EvictionRecord } from './stale-eviction.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -96,246 +99,86 @@ export async function applyTemporalDecay(
 export interface ConsolidationResult {
   grouped: number;
   merged: number;
-  /** Originals superseded by a summary (T13061: content unchanged). */
+  /** Copies superseded by the one that stays (T13061: content unchanged). */
   archived: number;
   /** Rollback receipt of the run, when it superseded anything (T13061). */
   receiptPath?: string;
 }
 
-/** Stop words excluded from keyword extraction. */
-const STOP_WORDS = new Set([
-  'the',
-  'a',
-  'an',
-  'is',
-  'are',
-  'was',
-  'were',
-  'be',
-  'been',
-  'being',
-  'have',
-  'has',
-  'had',
-  'do',
-  'does',
-  'did',
-  'will',
-  'would',
-  'could',
-  'should',
-  'may',
-  'might',
-  'shall',
-  'can',
-  'need',
-  'dare',
-  'ought',
-  'used',
-  'to',
-  'of',
-  'in',
-  'for',
-  'on',
-  'with',
-  'at',
-  'by',
-  'from',
-  'as',
-  'into',
-  'through',
-  'during',
-  'before',
-  'after',
-  'above',
-  'below',
-  'between',
-  'out',
-  'off',
-  'over',
-  'under',
-  'again',
-  'further',
-  'then',
-  'once',
-  'and',
-  'but',
-  'or',
-  'nor',
-  'not',
-  'so',
-  'yet',
-  'both',
-  'either',
-  'neither',
-  'each',
-  'every',
-  'all',
-  'any',
-  'few',
-  'more',
-  'most',
-  'other',
-  'some',
-  'such',
-  'no',
-  'only',
-  'own',
-  'same',
-  'than',
-  'too',
-  'very',
-  'just',
-  'because',
-  'until',
-  'while',
-  'about',
-  'against',
-  'this',
-  'that',
-  'these',
-  'those',
-  'it',
-  'its',
-]);
-
 /**
- * Extract significant keywords from text for grouping.
- * Filters stop words and short tokens, returns lowercase words.
- */
-function extractKeywords(text: string): Set<string> {
-  const words = text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, '')
-    .split(/\s+/);
-  const keywords = new Set<string>();
-  for (const w of words) {
-    if (w.length >= 4 && !STOP_WORDS.has(w)) {
-      keywords.add(w);
-    }
-  }
-  return keywords;
-}
-
-/**
- * Calculate keyword overlap ratio between two sets.
- * Returns the Jaccard similarity coefficient.
- */
-function keywordOverlap(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const w of a) {
-    if (b.has(w)) intersection++;
-  }
-  const union = a.size + b.size - intersection;
-  return union > 0 ? intersection / union : 0;
-}
-
-/**
- * Consolidate old observations by keyword similarity.
+ * Fold old observations that say the same into one of them.
  *
- * Groups observations older than `olderThanDays` by FTS5 keyword overlap.
- * For groups with at least `minClusterSize` entries, creates one summary
- * observation and supersedes the originals by it (T13061): their content is
- * unchanged, they gain `superseded_by` and `invalid_at`, their citations move
- * to the summary, and a receipt makes the run reversible
- * (`cleo memory supersede-rollback`).
+ * Two observations say the same when type, project, peer, title and narrative
+ * are equal but for white space (Step 1 finds only an equal `content_hash`). The
+ * verified or else the best copy stays; each other copy is superseded by it
+ * with its content unchanged (T13061), under a receipt that makes the run
+ * reversible (`cleo memory supersede-rollback`). A verified row is never
+ * retired.
+ *
+ * No model runs here, so rows that are only alike stay as they are: until
+ * T15928 they were replaced by one row that listed their titles, which hid
+ * distinct notes the owner had verified.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @param options - Consolidation configuration
+ * @param options - `olderThanDays` (default 90) and the most copies to retire (`maxRows`)
  * @returns Counts of grouped, merged, and archived observations
  */
 export async function consolidateMemories(
   projectRoot: string,
-  options?: { olderThanDays?: number; minClusterSize?: number },
+  options?: { olderThanDays?: number; maxRows?: number },
 ): Promise<ConsolidationResult> {
   const olderThanDays = options?.olderThanDays ?? 90;
-  const minClusterSize = options?.minClusterSize ?? 3;
+  const none: ConsolidationResult = { grouped: 0, merged: 0, archived: 0 };
 
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-
-  if (!nativeDb) {
-    return { grouped: 0, merged: 0, archived: 0 };
-  }
+  if (!nativeDb) return none;
 
   const cutoffDate = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000)
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
-
-  // Fetch old observations that are not already archived
-  const stmt = nativeDb.prepare(`
-    SELECT id, type, title, narrative, project, created_at
-    FROM brain_observations
-    WHERE created_at < ?
-      AND superseded_by IS NULL
-      AND invalid_at IS NULL
-      AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
-    ORDER BY created_at DESC
-  `);
-  const oldObservations = typedAll<BrainConsolidationObservationRow>(stmt, cutoffDate);
-
-  if (oldObservations.length < minClusterSize) {
-    return { grouped: 0, merged: 0, archived: 0 };
-  }
-
-  // Extract keywords for each observation
-  const entries = oldObservations.map((obs) => ({
-    ...obs,
-    keywords: extractKeywords(`${obs.title} ${obs.narrative ?? ''}`),
-    clustered: false,
-  }));
-
-  // Greedy clustering: group by keyword overlap >= 0.3
-  const clusters: Array<typeof entries> = [];
-  const overlapThreshold = 0.3;
-
-  for (let i = 0; i < entries.length; i++) {
-    if (entries[i]!.clustered) continue;
-
-    const cluster = [entries[i]!];
-    entries[i]!.clustered = true;
-
-    for (let j = i + 1; j < entries.length; j++) {
-      if (entries[j]!.clustered) continue;
-      if (entries[i]!.type !== entries[j]!.type) continue;
-
-      const overlap = keywordOverlap(entries[i]!.keywords, entries[j]!.keywords);
-      if (overlap >= overlapThreshold) {
-        cluster.push(entries[j]!);
-        entries[j]!.clustered = true;
-      }
+  const rows = typedAll<
+    BrainConsolidationObservationRow & {
+      verified: number | null;
+      peer_id: string;
+      peer_scope: string;
     }
+  >(
+    nativeDb.prepare(`
+      SELECT id, type, title, narrative, project, created_at, verified, peer_id, peer_scope
+      FROM brain_observations
+      WHERE created_at < ?
+        AND superseded_by IS NULL
+        AND invalid_at IS NULL
+        AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
+      ORDER BY COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
+    `),
+    cutoffDate,
+  );
 
-    if (cluster.length >= minClusterSize) {
-      clusters.push(cluster);
-    }
+  const plain = (text: string | null): string => (text ?? '').replace(/\s+/g, ' ').trim();
+  const survivors = new Map<string, string>();
+  const links: Array<{ id: string; survivorId: string }> = [];
+  for (const row of rows) {
+    // Search filters on the peer, so a copy is no stand-in for the one of another peer.
+    const key = JSON.stringify([
+      row.type,
+      row.project,
+      row.peer_id,
+      row.peer_scope,
+      plain(row.title),
+      plain(row.narrative),
+    ]);
+    const survivorId = survivors.get(key);
+    if (survivorId === undefined) survivors.set(key, row.id);
+    else if (!row.verified) links.push({ id: row.id, survivorId });
   }
+  links.splice(options?.maxRows ?? links.length);
+  if (links.length === 0) return none;
 
-  const accessor = await getBrainAccessor(projectRoot);
   const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
-  const summaries = clusters.map((cluster) => {
-    // Summary of concatenated titles (unchanged); the originals keep their content.
-    const titles = cluster.map((c) => c.title).join('; ');
-    const title = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
-    const narrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
-    return {
-      id: `O-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
-      cluster,
-      title,
-      narrative,
-      contentHash: createHash('sha256')
-        .update(title + narrative)
-        .digest('hex')
-        .slice(0, 16),
-    };
-  });
-  if (summaries.length === 0) return { grouped: 0, merged: 0, archived: 0 };
-
-  // T13061: originals are superseded by their summary (content unchanged,
-  // citations moved once) under a rollback receipt, never prefixed [ARCHIVED].
   // Imported lazily: doctor loads this module, and its startup graph is budgeted (gate 39).
   const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
     './observation-supersede.js'
@@ -344,29 +187,14 @@ export async function consolidateMemories(
   const receipt = await supersedeWithReceipt(nativeDb, {
     kind: 'consolidate',
     supersededAt: now,
-    links: summaries.flatMap((s) => s.cluster.map((obs) => ({ id: obs.id, survivorId: s.id }))),
-    created: summaries.map((s) => s.id),
+    links,
+    created: [],
     receiptPath,
-    create: async () => {
-      for (const s of summaries) {
-        await accessor.addObservation({
-          id: s.id,
-          type: s.cluster[0]!
-            .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
-          title: s.title,
-          narrative: s.narrative,
-          contentHash: s.contentHash,
-          project: s.cluster[0]!.project ?? null,
-          sourceType: 'agent',
-          createdAt: now,
-        });
-      }
-    },
   });
-
+  const merged = new Set(links.map((link) => link.survivorId)).size;
   return {
-    grouped: summaries.reduce((n, s) => n + s.cluster.length, 0),
-    merged: summaries.length,
+    grouped: links.length + merged,
+    merged,
     archived: receipt.applied?.length ?? 0,
     receiptPath,
   };
@@ -385,18 +213,12 @@ export interface PromotionRecord {
   reason: string;
 }
 
-/** Eviction record for soft-evicted entries. */
-export interface EvictionRecord {
-  id: string;
-  table: string;
-  tier: string;
-  reason: string;
-}
-
 /** Result from runTierPromotion. */
 export interface PromotionResult {
   promoted: PromotionRecord[];
   evicted: EvictionRecord[];
+  /** Receipt of the evictions (T15929); absent when none were made. */
+  evictionReceipt?: string;
 }
 
 /**
@@ -416,13 +238,22 @@ export interface PromotionResult {
  *
  * Eviction rules:
  * - short-term entries older than 7 days with no promotion eligibility are
- *   soft-evicted (invalidAt = now).
- * - long-term entries are NEVER auto-evicted.
+ *   soft-evicted (invalidAt = now), at most a capped number a run and under a
+ *   receipt (`evictStaleMemories`, T15929).
+ * - decisions, verified entries and long-term entries are NEVER auto-evicted.
  *
  * @param projectRoot - Project root directory for brain.db resolution
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
+ * @param judge - Judges the entries about to be evicted, after the promotions and before the
+ *   evictions (T16870). Gets how many the step may evict, returns how many of these it settled: the
+ *   rule evicts only the rest.
  * @returns Lists of promoted and evicted entries
  */
-export async function runTierPromotion(projectRoot: string): Promise<PromotionResult> {
+export async function runTierPromotion(
+  projectRoot: string,
+  maxRows?: number,
+  judge?: (maxRows: number) => Promise<number>,
+): Promise<PromotionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -431,8 +262,25 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     return { promoted: [], evicted: [] };
   }
 
+  const promoted = promoteTiers(nativeDb);
+  // --- soft eviction of stale short-term entries (T15929) ---
+  const { EVICTION_MAX_PER_PASS, evictStaleMemories } = await import('./stale-eviction.js');
+  const may = Math.min(maxRows ?? EVICTION_MAX_PER_PASS, EVICTION_MAX_PER_PASS);
+  const settled = judge ? await judge(may) : 0;
+  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short', {
+    maxRows: may - settled,
+  });
+  return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
+}
+
+/**
+ * The promotions of {@link runTierPromotion}, without its evictions.
+ *
+ * @param nativeDb - The project brain handle.
+ * @returns The promoted entries.
+ */
+export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
   const promoted: PromotionRecord[] = [];
-  const evicted: EvictionRecord[] = [];
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
   // Threshold timestamps
@@ -444,11 +292,6 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
-  const evictionCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-
   // Tables + their date column name (mixed conventions in schema)
   const tables = [
     { table: 'brain_observations', kind: 'observations', dateCol: 'created_at' },
@@ -489,7 +332,8 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         `),
         age24h,
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-lifecycle.promoteTiers', err);
       // Table may lack columns on older DB — best-effort
       continue;
     }
@@ -511,7 +355,8 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
           )
           .run(now, now, reason, row.id);
         promoted.push({ id: row.id, table, fromTier: 'short', toTier: 'medium', reason });
-      } catch {
+      } catch (err) {
+        swallowed('brain-lifecycle.promoteTiers', err);
         /* best-effort */
       }
     }
@@ -532,7 +377,8 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         `),
         age7d,
       );
-    } catch {
+    } catch (err) {
+      swallowed('brain-lifecycle.promoteTiers', err);
       continue;
     }
 
@@ -549,54 +395,14 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
           )
           .run(now, now, reason, row.id);
         promoted.push({ id: row.id, table, fromTier: 'medium', toTier: 'long', reason });
-      } catch {
-        /* best-effort */
-      }
-    }
-
-    // --- soft eviction of stale short-term entries ---
-    // Evict short-term entries older than 7d that are NOT verified and have
-    // low quality (< 0.5). Long-term entries are explicitly protected.
-    interface EvictRow {
-      id: string;
-      quality_score: number | null;
-    }
-    let toEvict: EvictRow[] = [];
-    try {
-      toEvict = typedAll<EvictRow>(
-        nativeDb.prepare(`
-          SELECT id, quality_score
-          FROM ${table}
-          WHERE memory_tier = 'short'
-            AND invalid_at IS NULL
-            AND ${dateCol} < ?
-            AND (verified = 0 OR verified IS NULL)
-            AND (quality_score IS NULL OR quality_score < 0.5)
-        `),
-        evictionCutoff,
-      );
-    } catch {
-      continue;
-    }
-
-    for (const row of toEvict) {
-      try {
-        nativeDb
-          .prepare(`UPDATE ${table} SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-          .run(now, now, row.id);
-        evicted.push({
-          id: row.id,
-          table,
-          tier: 'short',
-          reason: `age > 7d, unverified, qualityScore=${row.quality_score?.toFixed(2) ?? 'null'} < 0.5`,
-        });
-      } catch {
+      } catch (err) {
+        swallowed('brain-lifecycle.promoteTiers', err);
         /* best-effort */
       }
     }
   }
 
-  return { promoted, evicted };
+  return promoted;
 }
 
 // ============================================================================
@@ -628,6 +434,20 @@ export interface TypedPromotionResult {
 }
 
 /**
+ * Most observations that wait to become a lesson or pattern, and so most that one run turns into
+ * one (T16912): one question to the model. A large store has some dozens; the best come first.
+ */
+export const PROMOTIONS_PER_RUN = 10;
+
+/**
+ * The entries of the promotion log that wait for their lesson. One that is done says so in its
+ * rationale. It had columns of its own once; the joint store lacks them, and adding them would hold
+ * the sync of every computer with an older CLEO, which refuses a column it does not know (T16912).
+ */
+export const WAITING =
+  "decided_by = 'composite-scorer' AND json_extract(rationale_json, '$.fulfilled') IS NULL";
+
+/**
  * Scan unpromoted brain_observations and promote eligible entries via composite scoring.
  *
  * Uses a 6-signal composite scorer (promotion-score.ts) instead of the legacy 3-rule
@@ -642,13 +462,15 @@ export interface TypedPromotionResult {
  *  5. user_verified     — hard boost for owner-verified entries
  *  6. outcome_correlated — tied to a completed task outcome
  *
- * This function writes to brain_promotion_log only — it does NOT insert rows
- * into brain_learnings or brain_patterns. The actual typed-table insert is
- * the responsibility of a downstream step (e.g. a nightly consolidation pass
- * that reads brain_promotion_log rows with decided_by='composite-scorer').
+ * This function writes to brain_promotion_log only. {@link fulfillPromotionLog} makes the lesson or
+ * pattern from the entry; both run in Step 3b of a consolidation (T16912).
+ *
+ * Every live observation is scored, those in the long tier too, and the best ones are taken. Until
+ * T16912 nothing called this, it looked at the newest 100 only, and it left the long tier out,
+ * where every observation that reaches the threshold sits.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @param limit - Maximum number of observations to scan per run (default 100)
+ * @param limit - Most observations that may wait in the log (default {@link PROMOTIONS_PER_RUN})
  * @param threshold - Minimum composite score to trigger promotion (default 0.6)
  * @returns Summary of promoted, skipped, and already-promoted observations
  *
@@ -657,7 +479,7 @@ export interface TypedPromotionResult {
  */
 export async function promoteObservationsToTyped(
   projectRoot: string,
-  limit = 100,
+  limit = PROMOTIONS_PER_RUN,
   threshold?: number,
 ): Promise<TypedPromotionResult> {
   const {
@@ -678,11 +500,8 @@ export async function promoteObservationsToTyped(
   }
 
   const promoted: TypedPromotionRecord[] = [];
-  let skippedCount = 0;
-  let alreadyPromotedCount = 0;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-  // Fetch candidates: observations not yet in brain_promotion_log, not in 'long' tier.
   interface ObsRow {
     id: string;
     type: string;
@@ -691,57 +510,31 @@ export async function promoteObservationsToTyped(
     stability_score: number | null;
     created_at: string;
     verified: number;
-    memory_tier: string | null;
-    invalid_at: string | null;
   }
 
-  let candidates: ObsRow[] = [];
-  try {
-    candidates = typedAll<ObsRow>(
-      nativeDb.prepare(`
-        SELECT
-          o.id,
-          o.type,
-          o.citation_count,
-          o.quality_score,
-          o.stability_score,
-          o.created_at,
-          o.verified,
-          o.memory_tier,
-          o.invalid_at
-        FROM brain_observations o
-        WHERE (o.memory_tier IS NULL OR o.memory_tier != 'long')${memoryEligibilityClause('observations', 'o')}
-          AND NOT EXISTS (
-            SELECT 1 FROM brain_promotion_log p
-            WHERE p.observation_id = o.id
-          )${autoRowExclusionClause('observations', 'o')}
-        ORDER BY o.created_at DESC
-        LIMIT ?
-      `),
-      limit,
-    );
-  } catch {
-    // Table or column may not exist yet on older DBs — best-effort
-    return { promoted: [], skippedCount: 0, alreadyPromotedCount: 0 };
-  }
+  const candidates = typedAll<ObsRow>(
+    nativeDb.prepare(`
+      SELECT o.id, o.type, o.citation_count, o.quality_score, o.stability_score, o.created_at,
+             o.verified
+      FROM main.brain_observations o
+      WHERE NOT EXISTS (
+          SELECT 1 FROM main.brain_promotion_log p WHERE p.observation_id = o.id
+        )${memoryEligibilityClause('observations', 'o')}${autoRowExclusionClause('observations', 'o')}
+    `),
+  );
+  const alreadyPromotedCount = Number(
+    nativeDb
+      .prepare('SELECT COUNT(DISTINCT observation_id) AS n FROM main.brain_promotion_log')
+      .get()?.n ?? 0,
+  );
 
-  for (const row of candidates) {
-    // Check idempotency: skip if already logged (shouldn't reach here due to NOT EXISTS above,
-    // but guards concurrent callers)
-    let alreadyLogged = false;
-    try {
-      const existing = nativeDb
-        .prepare('SELECT id FROM brain_promotion_log WHERE observation_id = ? LIMIT 1')
-        .get(row.id) as { id: string } | undefined;
-      if (existing) {
-        alreadyPromotedCount++;
-        alreadyLogged = true;
-      }
-    } catch {
-      /* brain_promotion_log may not exist yet — continue */
-    }
-    if (alreadyLogged) continue;
+  // Without a model the picked ones wait, so do not pick more in every run.
+  const waiting = Number(
+    nativeDb.prepare(`SELECT COUNT(*) AS n FROM main.brain_promotion_log WHERE ${WAITING}`).get()
+      ?.n ?? 0,
+  );
 
+  const scored = candidates.map((row) => {
     const signals = {
       citationCount: row.citation_count ?? 0,
       qualityScore: row.quality_score,
@@ -750,46 +543,30 @@ export async function promoteObservationsToTyped(
       userVerified: row.verified ?? 0,
       outcomeCorrelated: 0, // future: wire to task outcome correlation
     };
+    return { row, signals, score: computePromotionScore(signals) };
+  });
+  const qualified = scored
+    .filter(({ score }) => score >= effectiveThreshold)
+    .sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id));
+  const skippedCount = scored.length - qualified.length;
 
-    const score = computePromotionScore(signals);
-
-    if (score < effectiveThreshold) {
-      skippedCount++;
-      continue;
-    }
-
+  const insert = nativeDb.prepare(
+    `INSERT OR IGNORE INTO brain_promotion_log
+      (id, observation_id, from_tier, to_tier, score, decided_at, decided_by, rationale_json)
+     VALUES (?, ?, 'observation', ?, ?, ?, 'composite-scorer', ?)`,
+  );
+  for (const { row, signals, score } of qualified.slice(0, Math.max(0, limit - waiting))) {
     const toTier = mapObservationTypeToTier(row.type);
-    const rationale = computePromotionRationale(signals, effectiveThreshold);
     const logId = `promo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-
-    try {
-      nativeDb
-        .prepare(
-          `INSERT OR IGNORE INTO brain_promotion_log
-            (id, observation_id, from_tier, to_tier, score, decided_at, decided_by, rationale_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          logId,
-          row.id,
-          'observation',
-          toTier,
-          score,
-          now,
-          'composite-scorer',
-          JSON.stringify(rationale),
-        );
-
-      promoted.push({
-        observationId: row.id,
-        observationType: row.type,
-        toTier,
-        score,
-        logId,
-      });
-    } catch {
-      /* best-effort — brain_promotion_log may not exist yet on older installs */
-    }
+    insert.run(
+      logId,
+      row.id,
+      toTier,
+      score,
+      now,
+      JSON.stringify(computePromotionRationale(signals, effectiveThreshold)),
+    );
+    promoted.push({ observationId: row.id, observationType: row.type, toTier, score, logId });
   }
 
   return { promoted, skippedCount, alreadyPromotedCount };
@@ -815,11 +592,15 @@ export interface AutoExtractMetrics {
   promoted: number;
   /** Existing rows matched by normalized content after a hash miss. */
   merged: number;
+  /** Entries without an answer of the model; the next run asks again (T16912). */
+  waiting: number;
   /** Per-reason rejection counts. */
   rejected: {
     already_fulfilled: number;
     store_error: number;
     no_narrative: number;
+    /** Reports of their day, without a lasting lesson (T16912). */
+    no_lesson: number;
     dedup_hash: number;
     other: number;
   };
@@ -844,7 +625,22 @@ export interface RunConsolidationOptions {
    * provider without anyone asking for it (T15926).
    */
   callModels?: boolean;
+  /**
+   * Whether Steps 9b and 9c may change the learned weights of graph links. Default false; only a
+   * command a person starts sets true: one pass queues a sync row for every link, event and history row
+   * it writes, over 590,000 on the cleocode store (T15928).
+   */
+  learnWeights?: boolean;
+  /**
+   * Most memories all steps of the run may end together (T16866); each step keeps its own limit
+   * too. Default: no common limit, for a run a person starts. A run nobody started sets
+   * {@link UNATTENDED_MAX_ENDED}.
+   */
+  maxEnded?: number;
 }
+
+/** Most memories one unattended consolidation run ends, over all its steps (T16866). */
+export const UNATTENDED_MAX_ENDED = 50;
 
 /** Extended result returned by runConsolidation. */
 export interface RunConsolidationResult {
@@ -874,10 +670,17 @@ export interface RunConsolidationResult {
   };
   /** Entries soft-evicted (low quality medium-term). */
   softEvicted: number;
+  /** Receipt of the Step 5 evictions (T15929); absent when none were made. */
+  softEvictReceipt?: string;
   /** Graph edges strengthened (BRAIN brain_page_edges, Step 6). */
   edgesStrengthened: number;
   /** NEXUS nexus_relations edges strengthened by co-access (Step 6b, T998). */
   nexusEdgesStrengthened: number;
+  /**
+   * Steps that failed, with the reason (T16870). Absent when none did. The run goes on after a
+   * failed step, so a count of 0 alone does not say that there was nothing to do.
+   */
+  failedSteps?: Array<{ step: string; what: string; error: string }>;
   /** Set when `shouldStop` ended the run: the step not started and why (T14749). */
   stoppedBefore?: { step: string; reason: string };
   /** NEXUS nexus_relations edges decayed by plasticity time-decay (Step 6c, T1072). */
@@ -913,6 +716,9 @@ export interface RunConsolidationResult {
     ltdEvents: number;
     edgesCreated: number;
     pairsExamined: number;
+    /** Links written, and retrievals that wait for the next pass (T16863). */
+    linksWritten?: number;
+    retrievalsLeft?: number;
   };
   /**
    * Homeostatic decay result from step 9c (T690).
@@ -953,10 +759,12 @@ export interface RunConsolidationResult {
      */
     degraded: boolean;
     /**
-     * True when prune had candidates but no usable model answer, so it kept
-     * them all; set even when another step's call was answered (T13063).
+     * True when prune had candidates but no usable model answer; set even when
+     * another step's call was answered (T13063).
      */
     pruneDegraded: boolean;
+    /** Who decided about the stale memories (T16870); absent when there were none. */
+    pruneDecidedBy?: 'model' | 'rule' | 'nobody';
     /**
      * True when merge proposed near-duplicate pairs but got no usable model
      * answer, so it kept both rows of every pair (T13063).
@@ -1007,6 +815,45 @@ export interface RunConsolidationResult {
 }
 
 /**
+ * Write one run to `brain_consolidation_events`: trigger, session, what each step did, duration.
+ * Best-effort: a failure is logged and never ends the run.
+ */
+async function recordConsolidation(
+  projectRoot: string,
+  sessionId: string | null | undefined,
+  trigger: string,
+  result: RunConsolidationResult,
+  startedMs: number,
+  succeeded: boolean,
+): Promise<void> {
+  try {
+    const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
+    await getBrainDb(projectRoot);
+    const nativeDb = getBrainNativeDb(projectRoot);
+    // Guard: brain_consolidation_events must exist (M4 migration)
+    const table = nativeDb
+      ?.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get('brain_consolidation_events');
+    if (!nativeDb || !table) return;
+    nativeDb
+      .prepare(
+        `INSERT INTO brain_consolidation_events
+           (trigger, session_id, step_results_json, duration_ms, succeeded)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        trigger,
+        sessionId ?? null,
+        JSON.stringify(result),
+        Date.now() - startedMs,
+        succeeded ? 1 : 0,
+      );
+  } catch (err) {
+    console.warn('[consolidation] Step 9e consolidation event log failed:', err);
+  }
+}
+
+/**
  * Run the full sleep-time consolidation pipeline.
  *
  * This is the "Letta OS sleep-time compute" pattern — consolidation runs
@@ -1015,7 +862,7 @@ export interface RunConsolidationResult {
  * Steps (in order):
  *   1. Deduplication — merge entries with >0.85 content similarity
  *   2. Quality recompute — recalculate scores with current age/citations
- *   3. Tier promotion — runTierPromotion()
+ *   3. Tier promotion — runTierPromotion(); a model may judge what is about to be evicted (T16870)
  *   4. Contradiction detection — from brain-consolidator
  *   5. Soft eviction — invalidate low-quality medium-term entries
  *   6. Graph edge strengthening — increment weight on frequently-traversed edges
@@ -1074,53 +921,124 @@ export async function runConsolidation(
     summariesGenerated: 0,
   };
 
-  // T14749: a budgeted caller stops the run between steps, never inside one.
-  const halt = (step: string): boolean => {
+  // T14749: a budgeted caller stops the run between steps, never inside one. A run that stops
+  // before Step 9e is recorded as a partial one, so the cooldown of the dreams starts (T16866).
+  const halt = async (step: string): Promise<boolean> => {
     const reason = options.shouldStop?.() ?? null;
-    if (reason !== null) result.stoppedBefore = { step, reason };
-    return reason !== null;
+    if (reason === null) return false;
+    result.stoppedBefore = { step, reason };
+    if (step !== '1' && step !== '10')
+      await recordConsolidation(
+        projectRoot,
+        sessionId,
+        trigger,
+        result,
+        consolidationStartMs,
+        false,
+      );
+    return true;
   };
 
-  if (halt('1')) return result;
+  const failed = (step: string, what: string, err: unknown): void => {
+    console.warn(`[consolidation] Step ${step} ${what} failed:`, err); // json-stream-hygiene-allowed: matches the best-effort console.warn pattern in this file
+    result.failedSteps ??= [];
+    result.failedSteps.push({
+      step,
+      what,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  // Shared by the model prune in Step 3 and by Step 10, which reports both (T16870).
+  const modelCalls = { attempted: 0, answered: 0, allowed: options.callModels !== false };
+  let modelPrune: PruneStaleResult | undefined;
+
+  // T16866: what the steps may still end together. A step that fails may have ended rows before it
+  // did, so it leaves nothing for the steps after it.
+  let mayEnd = options.maxEnded ?? Number.POSITIVE_INFINITY;
+  const ending = async (step: (maxRows: number) => Promise<number>): Promise<void> => {
+    const before = mayEnd;
+    if (Number.isFinite(before)) mayEnd = 0;
+    mayEnd = before - (await step(before));
+  };
+
+  if (await halt('1')) return result;
 
   // Step 1: Deduplication (embedding-based when available)
   try {
-    const deduped = await deduplicateByEmbedding(projectRoot);
-    result.deduplicated = deduped;
+    await ending(async (maxRows) => {
+      result.deduplicated = await deduplicateByEmbedding(projectRoot, maxRows);
+      return result.deduplicated;
+    });
   } catch (err) {
-    console.warn('[consolidation] Step 1 deduplication failed:', err);
+    failed('1', 'deduplication', err);
   }
 
-  if (halt('2')) return result;
+  if (await halt('2')) return result;
 
   // Step 2: Quality recompute (age + citation factor)
   try {
     const recomputed = await recomputeQualityScores(projectRoot);
     result.qualityRecomputed = recomputed;
   } catch (err) {
-    console.warn('[consolidation] Step 2 quality recompute failed:', err);
+    failed('2', 'quality recompute', err);
   }
 
-  if (halt('3')) return result;
+  if (await halt('3')) return result;
 
   // Step 3: Tier promotion
   try {
-    result.tierPromotions = await runTierPromotion(projectRoot);
+    // T16870: a model may judge what this step is about to evict. If it is set up but fails, nothing
+    // is evicted in this run.
+    const { pruneStaleWithModel } = await import('./sleep-consolidation.js');
+    await ending(async (maxRows) => {
+      let pruned = 0;
+      const judge = async (may: number): Promise<number> => {
+        try {
+          modelPrune = await pruneStaleWithModel(projectRoot, modelCalls, may);
+          pruned = modelPrune.pruned;
+          // The model saw all that may go, so the rule has nothing to add to its judgment.
+          if (modelPrune.decidedBy !== 'nobody') return modelPrune.decidedBy === 'model' ? may : 0;
+          failed(
+            '3',
+            'model prune',
+            new Error('no usable model answer; no stale memory was ended'),
+          );
+        } catch (err) {
+          failed('3', 'model prune', err);
+          // It may have ended rows before it failed. Under a common limit they count as used up.
+          if (Number.isFinite(maxRows)) pruned = may;
+        }
+        return may; // nothing ends in this run; the next dream asks again
+      };
+      result.tierPromotions = await runTierPromotion(projectRoot, maxRows, judge);
+      return result.tierPromotions.evicted.length + pruned;
+    });
   } catch (err) {
-    console.warn('[consolidation] Step 3 tier promotion failed:', err);
+    failed('3', 'tier promotion', err);
   }
 
-  if (halt('3b')) return result;
+  if (await halt('3b')) return result;
 
-  // Step 3b: Fulfil promotion log — write promotion_log entries into brain_learnings/brain_patterns (T1903)
-  // promoteObservationsToTyped (Step 3) only writes audit rows; this step performs the actual inserts.
+  // Step 3b: take lessons and patterns out of the best observations (T1903, T16912): the first call
+  // picks them and writes them down, the second makes the entries.
   try {
-    result.autoExtractPromotion = await fulfillPromotionLog(projectRoot);
+    await promoteObservationsToTyped(projectRoot);
+    const { distilLessons } = await import('./sleep-consolidation.js');
+    let answer: Awaited<ReturnType<typeof distilLessons>> | undefined;
+    result.autoExtractPromotion = await fulfillPromotionLog(projectRoot, async (texts) => {
+      answer = await distilLessons(projectRoot, modelCalls, texts);
+      return answer;
+    });
+    if (answer === 'no-answer')
+      failed('3b', 'lessons from observations', new Error('no usable model answer; they wait'));
+    const { store_error: notStored } = result.autoExtractPromotion.rejected;
+    if (notStored > 0)
+      failed('3b', 'lessons from observations', new Error(`${notStored} not stored; they wait`));
   } catch (err) {
-    console.warn('[consolidation] Step 3b promotion fulfillment failed:', err);
+    failed('3b', 'promotion fulfillment', err);
   }
 
-  if (halt('4')) return result;
+  if (await halt('4')) return result;
 
   // Step 4: Contradiction detection
   try {
@@ -1140,44 +1058,51 @@ export async function runConsolidation(
       ...(run.receiptPath ? { receiptPath: run.receiptPath } : {}),
     };
   } catch (err) {
-    console.warn('[consolidation] Step 4 contradiction detection failed:', err);
+    failed('4', 'contradiction detection', err);
   }
 
-  if (halt('4b')) return result;
+  if (await halt('4b')) return result;
 
   // Step 4b: Pattern near-duplicate dedup (T1896)
   // Collapse rows with identical normalized title + same peer_id within a 1hr window;
   // duplicates are invalidated, never deleted (T13062).
   try {
     const { dedupePatterns } = await import('./brain-consolidator.js');
-    const dedup = await dedupePatterns(projectRoot);
-    result.patternDeduped = dedup.invalidated;
-    if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+    await ending(async (maxRows) => {
+      const dedup = await dedupePatterns(projectRoot, undefined, maxRows);
+      result.patternDeduped = dedup.invalidated;
+      if (dedup.receipt) result.patternDedupReceipt = dedup.receipt;
+      return dedup.invalidated;
+    });
   } catch (err) {
-    console.warn('[consolidation] Step 4b pattern dedup failed:', err);
+    failed('4b', 'pattern dedup', err);
   }
 
-  if (halt('5')) return result;
+  if (await halt('5')) return result;
 
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
-    const evicted = await softEvictLowQualityMedium(projectRoot);
-    result.softEvicted = evicted;
+    await ending(async (maxRows) => {
+      const soft = await softEvictLowQualityMedium(projectRoot, maxRows);
+      result.softEvicted = soft.evicted.length;
+      if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
+      return soft.evicted.length;
+    });
   } catch (err) {
-    console.warn('[consolidation] Step 5 soft eviction failed:', err);
+    failed('5', 'soft eviction', err);
   }
 
-  if (halt('6')) return result;
+  if (await halt('6')) return result;
 
   // Step 6: Graph edge strengthening
   try {
-    const strengthened = await strengthenCoRetrievedEdges(projectRoot);
+    const strengthened = await strengthenCoRetrievedEdges(projectRoot, options.shouldStop);
     result.edgesStrengthened = strengthened;
   } catch (err) {
-    console.warn('[consolidation] Step 6 edge strengthening failed:', err);
+    failed('6', 'edge strengthening', err);
   }
 
-  if (halt('6b')) return result;
+  if (await halt('6b')) return result;
 
   // Step 6b: NEXUS edge plasticity — co-access strengthening (T998)
   // Extracts co-retrieved node pairs from brain_retrieval_log and strengthens
@@ -1196,11 +1121,11 @@ export async function runConsolidation(
       result.nexusEdgesStrengthened = 0;
     }
   } catch (err) {
-    console.warn('[consolidation] Step 6b nexus plasticity failed:', err);
+    failed('6b', 'nexus plasticity', err);
     result.nexusEdgesStrengthened = 0;
   }
 
-  if (halt('6c')) return result;
+  if (await halt('6c')) return result;
 
   // Step 6c: Plasticity decay (T1072)
   // Applies time-based weight reduction to nexus_relations edges based on
@@ -1216,36 +1141,36 @@ export async function runConsolidation(
       result.nexusEdgesDecayed = decayResult.updated;
     }
   } catch (err) {
-    console.warn('[consolidation] Step 6c plasticity decay failed:', err);
+    failed('6c', 'plasticity decay', err);
   }
 
-  if (halt('7')) return result;
+  if (await halt('7')) return result;
 
-  // Step 7: Summary generation from large observation clusters
+  // Step 7: Fold old observations that say the same (T15928)
   try {
-    const summaryResult = await consolidateMemories(projectRoot, {
-      olderThanDays: 30,
-      minClusterSize: 5,
+    await ending(async (maxRows) => {
+      const folded = await consolidateMemories(projectRoot, { olderThanDays: 30, maxRows });
+      result.deduplicated += folded.archived;
+      return folded.archived;
     });
-    result.summariesGenerated = summaryResult.merged;
   } catch (err) {
-    console.warn('[consolidation] Step 7 summary generation failed:', err);
+    failed('7', 'fold of equal observations', err);
   }
 
-  if (halt('8')) return result;
+  if (await halt('8')) return result;
 
   // Step 8: Link memory nodes to code graph (graph-memory-bridge, T555)
   // Scans brain entries for entity references and creates code_reference
   // edges connecting memory to nexus-indexed symbols.
   try {
     const { autoLinkMemories } = await import('./graph-memory-bridge.js');
-    const bridgeResult = await autoLinkMemories(projectRoot);
+    const bridgeResult = await autoLinkMemories(projectRoot, options.shouldStop);
     result.graphLinksCreated = bridgeResult.linked;
   } catch (err) {
-    console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
+    failed('8', 'graph memory bridge', err);
   }
 
-  if (halt('9a')) return result;
+  if (await halt('9a')) return result;
 
   // Step 9a: R-STDP reward backfill (T681)
   // Derives reward_signal for brain_retrieval_log rows from task outcomes in tasks.db.
@@ -1256,10 +1181,10 @@ export async function runConsolidation(
     const rewardResult = await backfillRewardSignals(projectRoot, sessionId ?? null);
     result.rewardBackfilled = rewardResult;
   } catch (err) {
-    console.warn('[consolidation] Step 9a reward backfill failed:', err);
+    failed('9a', 'reward backfill', err);
   }
 
-  if (halt('9a.5')) return result;
+  if (await halt('9a.5')) return result;
 
   // Step 9a.5: Outcome correlation — quality feedback loop (T994)
   // Applies +0.05/-0.05 quality adjustments based on brain_usage_log outcomes,
@@ -1276,10 +1201,10 @@ export async function runConsolidation(
       flaggedForPruning: correlateResult.flaggedForPruning,
     };
   } catch (err) {
-    console.warn('[consolidation] Step 9a.5 outcome correlation failed:', err);
+    failed('9a.5', 'outcome correlation', err);
   }
 
-  if (halt('9b')) return result;
+  if (await halt('9b')) return result;
 
   // Step 9b: STDP timing-dependent plasticity (T626 phase 5)
   // Refines co_retrieved edge weights using retrieval temporal order.
@@ -1287,9 +1212,13 @@ export async function runConsolidation(
   // T714: Minimum-pair gate — skip if fewer than 2 new retrievals since last event.
   try {
     const { applyStdpPlasticity, shouldRunPlasticity } = await import('./brain-stdp.js');
-    const shouldRun = await shouldRunPlasticity(projectRoot, sessionId ?? null, 2);
+    const shouldRun =
+      options.learnWeights === true &&
+      (await shouldRunPlasticity(projectRoot, sessionId ?? null, 2));
     if (shouldRun) {
-      const stdpResult = await applyStdpPlasticity(projectRoot);
+      const stdpResult = await applyStdpPlasticity(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
       result.stdpPlasticity = stdpResult;
     } else {
       // Gate blocked execution — default result
@@ -1301,10 +1230,10 @@ export async function runConsolidation(
       };
     }
   } catch (err) {
-    console.warn('[consolidation] Step 9b STDP plasticity failed:', err);
+    failed('9b', 'STDP plasticity', err);
   }
 
-  if (halt('9c')) return result;
+  if (await halt('9c')) return result;
 
   // Step 9c: Homeostatic decay — synaptic scaling + pruning (T690)
   // Applies exponential weight decay to hebbian/stdp edges idle beyond grace period.
@@ -1312,14 +1241,17 @@ export async function runConsolidation(
   // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
-    const { applyHomeostaticDecay } = await import('./brain-stdp.js');
-    const decayResult = await applyHomeostaticDecay(projectRoot);
-    result.homeostaticDecay = decayResult;
+    if (options.learnWeights === true) {
+      const { applyHomeostaticDecay } = await import('./brain-stdp.js');
+      result.homeostaticDecay = await applyHomeostaticDecay(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
+    }
   } catch (err) {
-    console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
+    failed('9c', 'homeostatic decay', err);
   }
 
-  if (halt('9d')) return result;
+  if (await halt('9d')) return result;
 
   // Step 9d: History retention report — brain_plasticity_events + brain_weight_history (T10348)
   // The T10301 RCA saw these append-only logs grow 19K → 3.57M rows in 19 days.
@@ -1331,10 +1263,10 @@ export async function runConsolidation(
     const retentionResult = await pruneStaleHistory(projectRoot, { dryRun: true });
     result.historyRetention = retentionResult;
   } catch (err) {
-    console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
+    failed('9d', 'history retention', err);
   }
 
-  if (halt('9f')) return result;
+  if (await halt('9f')) return result;
 
   // Step 9f: Prune sweep — invalidate prune candidates (T995 · T13062)
   // Sets invalid_at on rows satisfying ALL: prune_candidate=1 AND quality_score<0.2
@@ -1343,12 +1275,15 @@ export async function runConsolidation(
   // Best-effort — never blocks.
   try {
     const { runPruneSweep } = await import('./brain-maintenance.js');
-    result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false });
+    await ending(async (maxRows) => {
+      result.pruneSweep = await runPruneSweep(projectRoot, { dryRun: false, atMost: maxRows });
+      return result.pruneSweep.invalidated;
+    });
   } catch (err) {
-    console.warn('[consolidation] Step 9f prune sweep failed:', err);
+    failed('9f', 'prune sweep', err);
   }
 
-  if (halt('9g')) return result;
+  if (await halt('9g')) return result;
 
   // Step 9g: Tier-2 attention consolidation — review the brain_attention
   // working-memory buffer (T11382 · Epic T11289 · Saga T11283).
@@ -1370,53 +1305,21 @@ export async function runConsolidation(
       discarded: attentionResult.discarded,
     };
   } catch (err) {
-    getLogger('consolidation').warn({ err }, 'Step 9g attention consolidation failed');
+    failed('9g', 'attention consolidation', err);
   }
 
-  if (halt('9e')) return result;
+  if (await halt('9e')) return result;
 
   // Step 9e: Log this consolidation run to brain_consolidation_events (T694)
-  // Captures trigger, session_id, per-step stats, duration for pipeline observability.
   // Runs AFTER Step 9f so the event JSON includes the sweep result.
-  // Best-effort — a logging failure MUST NOT abort the pipeline or throw.
-  try {
-    const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
-    await getBrainDb(projectRoot);
-    const nativeDb = getBrainNativeDb(projectRoot);
+  await recordConsolidation(projectRoot, sessionId, trigger, result, consolidationStartMs, true);
 
-    if (nativeDb) {
-      // Guard: brain_consolidation_events must exist (M4 migration)
-      let consolidationEventsExist = false;
-      try {
-        nativeDb.prepare('SELECT 1 FROM brain_consolidation_events LIMIT 1').get();
-        consolidationEventsExist = true;
-      } catch {
-        // table not yet created — skip
-      }
-
-      if (consolidationEventsExist) {
-        const durationMs = Date.now() - consolidationStartMs;
-        const stepResultsJson = JSON.stringify(result);
-
-        nativeDb
-          .prepare(
-            `INSERT INTO brain_consolidation_events
-               (trigger, session_id, step_results_json, duration_ms, succeeded)
-             VALUES (?, ?, ?, ?, 1)`,
-          )
-          .run(trigger, sessionId ?? null, stepResultsJson, durationMs);
-      }
-    }
-  } catch (err) {
-    console.warn('[consolidation] Step 9e consolidation event log failed:', err);
-  }
-
-  if (halt('10')) return result;
+  if (await halt('10')) return result;
 
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
   // patterns, generate insights. Enabled by default. With no model answer the
-  // run is degraded: prune evicts nothing (T13063). Never blocks or throws,
+  // run is degraded: merge keeps both rows; for stale memories see Step 3 (T16870). Never blocks or throws,
   // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
@@ -1424,7 +1327,13 @@ export async function runConsolidation(
       projectRoot,
       undefined,
       options.callModels !== false,
+      mayEnd,
+      { pruneStale: modelPrune, calls: modelCalls },
     );
+    for (const { step, error } of sleepResult.failedSteps ?? []) {
+      result.failedSteps ??= [];
+      result.failedSteps.push({ step: '10', what: step, error });
+    }
     result.sleepConsolidation = {
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
@@ -1437,6 +1346,9 @@ export async function runConsolidation(
         ? { mergeError: sleepResult.mergeDuplicates.error }
         : {}),
       pruned: sleepResult.pruneStale.pruned,
+      ...(sleepResult.pruneStale.decidedBy && {
+        pruneDecidedBy: sleepResult.pruneStale.decidedBy,
+      }),
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
     };
@@ -1448,18 +1360,21 @@ export async function runConsolidation(
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
     }
+    // What became of the candidates, as it was (T16870): the merge keeps both rows without an answer;
+    // the stale memories depend on who decided.
+    const stale = {
+      model: '',
+      rule: 'no model to ask, so the rule decided which stale memories end',
+      nobody: 'no usable model answer, so no stale memory was ended',
+    }[sleepResult.pruneStale.decidedBy ?? 'model'];
+    const merge = sleepResult.mergeDuplicates.degraded
+      ? 'no usable model answer, so every near-duplicate was kept'
+      : '';
     const sleepNotice = !sleepResult.ran
       ? 'skipped (disabled)'
-      : sleepResult.degraded
-        ? 'degraded: no usable model answer, merge and prune kept every candidate'
-        : sleepResult.mergeDuplicates.degraded === true || sleepResult.pruneStale.degraded === true
-          ? `step degraded (no usable model answer, candidates kept): ${[
-              sleepResult.mergeDuplicates.degraded === true ? 'merge' : '',
-              sleepResult.pruneStale.degraded === true ? 'prune' : '',
-            ]
-              .filter(Boolean)
-              .join(', ')}`
-          : null;
+      : [sleepResult.degraded ? 'degraded: no usable model answer at all' : '', stale, merge]
+          .filter(Boolean)
+          .join('; ') || null;
     if (sleepNotice !== null) {
       console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
     }
@@ -1468,7 +1383,7 @@ export async function runConsolidation(
     // so it is rolled back, never committed (T14653).
     const { SleepMergeAbortedError } = await import('./sleep-consolidation.js');
     if (err instanceof SleepMergeAbortedError) throw err;
-    console.warn('[consolidation] Step 10 sleep consolidation failed:', err);
+    failed('10', 'sleep consolidation', err);
   }
 
   return result;
@@ -1482,28 +1397,35 @@ export async function runConsolidation(
  * Fulfill pending entries in brain_promotion_log by inserting them into
  * brain_learnings or brain_patterns.
  *
- * `promoteObservationsToTyped` (Step 3 of runConsolidation) only writes audit
- * rows to brain_promotion_log — it does NOT insert into the typed tables.
- * This step reads those pending log rows and performs the actual inserts.
+ * `promoteObservationsToTyped` only writes audit rows to brain_promotion_log.
+ * This step reads the pending ones and makes the lessons and patterns.
  *
- * Idempotent: rows that have already been fulfilled (fulfilled_at IS NOT NULL)
- * are skipped.
+ * Idempotent: an entry that is done carries `fulfilled` in its rationale and is
+ * skipped. The text of a lesson is noted there before the lesson is made, so a
+ * run after one that was killed finds the same text and makes none twice.
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param distil - Takes the lasting lesson out of each observation (T16912): see
+ *   {@link distilLessons}. Without an answer the entries wait for the next run.
  * @returns AutoExtractMetrics describing what happened
  *
  * @task T1903
  */
-export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtractMetrics> {
+export async function fulfillPromotionLog(
+  projectRoot: string,
+  distil: (texts: PromotedText[]) => ReturnType<typeof distilLessons>,
+): Promise<AutoExtractMetrics> {
   const metrics: AutoExtractMetrics = {
     invocations: 0,
     candidates: 0,
     promoted: 0,
     merged: 0,
+    waiting: 0,
     rejected: {
       already_fulfilled: 0,
       store_error: 0,
       no_narrative: 0,
+      no_lesson: 0,
       dedup_hash: 0,
       other: 0,
     },
@@ -1514,37 +1436,30 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return metrics;
 
-  // Guard: brain_promotion_log must exist
-  try {
-    nativeDb.prepare('SELECT 1 FROM brain_promotion_log LIMIT 1').get();
-  } catch {
-    return metrics;
-  }
-
   interface PromotionLogRow {
     id: string;
     observation_id: string;
     to_tier: string;
     score: number;
-    fulfilled_at: string | null;
+    text: string | null;
   }
 
-  // Fetch unfulfilled promotion log rows
-  let pending: PromotionLogRow[] = [];
-  try {
-    pending = typedAll<PromotionLogRow>(
-      nativeDb.prepare(`
-        SELECT id, observation_id, to_tier, score, fulfilled_at
-        FROM brain_promotion_log
-        WHERE fulfilled_at IS NULL
-          AND decided_by = 'composite-scorer'
-        ORDER BY score DESC
-        LIMIT 200
-      `),
-    );
-  } catch {
-    return metrics;
-  }
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const pending = typedAll<PromotionLogRow>(
+    nativeDb.prepare(`
+      SELECT id, observation_id, to_tier, score, json_extract(rationale_json, '$.text') AS text
+      FROM main.brain_promotion_log
+      WHERE ${WAITING}
+      ORDER BY score DESC, id
+      LIMIT ${PROMOTIONS_PER_RUN}
+    `),
+  );
+  const note = nativeDb.prepare(
+    `UPDATE brain_promotion_log
+     SET rationale_json = json_set(COALESCE(rationale_json, '{}'), ?, json(?)) WHERE id = ?`,
+  );
+  const fulfil = (id: string, how: string): void =>
+    void note.run('$.fulfilled', JSON.stringify({ at: now, note: how }), id);
 
   metrics.invocations = pending.length;
 
@@ -1564,48 +1479,51 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
   }
 
   const obsMap = new Map<string, ObsDetailRow>();
-  try {
-    const rows = typedAll<ObsDetailRow>(
-      nativeDb.prepare(
-        `SELECT id, type, title, narrative, created_at, citation_count
-         FROM brain_observations
-         WHERE id IN (${placeholders})${memoryEligibilityClause('observations')}`,
-      ),
-      ...obsIds,
-    );
-    for (const row of rows) {
-      obsMap.set(row.id, row);
-    }
-  } catch {
-    // If we can't fetch observations, nothing to promote
-    return metrics;
-  }
+  const rows = typedAll<ObsDetailRow>(
+    nativeDb.prepare(
+      `SELECT id, type, title, narrative, created_at, citation_count
+       FROM brain_observations
+       WHERE id IN (${placeholders})${memoryEligibilityClause('observations')}`,
+    ),
+    ...obsIds,
+  );
+  for (const row of rows) obsMap.set(row.id, row);
 
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const { checkHashDedup } = await import('./extraction-gate.js');
-
+  const open: PromotionLogRow[] = [];
+  const ask: PromotedText[] = [];
   for (const logRow of pending) {
     const obs = obsMap.get(logRow.observation_id);
+    const text = (obs?.narrative ?? obs?.title)?.trim();
     if (!obs) {
       metrics.rejected.other++;
-      continue;
-    }
-
-    const content = obs.narrative ?? obs.title;
-    if (!content?.trim()) {
+      fulfil(logRow.id, 'observation-ended');
+    } else if (!text) {
       metrics.rejected.no_narrative++;
-      // Mark as fulfilled with a rejection note so it won't be retried
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = 'no-narrative' WHERE id = ?`,
-          )
-          .run(now, logRow.id);
-      } catch {
-        /* column may not exist — skip */
-      }
+      fulfil(logRow.id, 'no-narrative');
+    } else {
+      open.push(logRow);
+      if (logRow.text === null)
+        ask.push({ id: obs.id, kind: logRow.to_tier, date: obs.created_at.slice(0, 10), text });
+    }
+  }
+  const lessons = ask.length > 0 ? await distil(ask) : new Map<string, string | null>();
+
+  const { checkHashDedup } = await import('./extraction-gate.js');
+
+  for (const logRow of open) {
+    const obs = obsMap.get(logRow.observation_id)!;
+    const content =
+      logRow.text ?? (lessons instanceof Map ? lessons.get(logRow.observation_id) : undefined);
+    if (content === undefined) {
+      metrics.waiting++;
       continue;
     }
+    if (content === null) {
+      metrics.rejected.no_lesson++;
+      fulfil(logRow.id, 'no-lesson');
+      continue;
+    }
+    if (logRow.text === null) note.run('$.text', JSON.stringify(content), logRow.id);
 
     metrics.candidates++;
 
@@ -1616,15 +1534,7 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
     const dedupResult = await checkHashDedup(projectRoot, content, targetTable);
     if (dedupResult.matched) {
       metrics.rejected.dedup_hash++;
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = 'dedup-hash' WHERE id = ?`,
-          )
-          .run(now, logRow.id);
-      } catch {
-        /* best-effort */
-      }
+      fulfil(logRow.id, 'dedup-hash');
       continue;
     }
 
@@ -1656,17 +1566,9 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
       if (stored) metrics.promoted++;
       else metrics.merged++;
 
-      // Mark log row as fulfilled
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = ? WHERE id = ?`,
-          )
-          .run(now, stored ? 'stored' : 'merged', logRow.id);
-      } catch {
-        /* best-effort — fulfilled_at column may not exist in older schema */
-      }
-    } catch {
+      fulfil(logRow.id, stored ? 'stored' : 'merged');
+    } catch (err) {
+      console.warn(`[consolidation] Step 3b: ${logRow.observation_id} was not stored:`, err);
       metrics.rejected.store_error++;
       // Do NOT mark as fulfilled so it can be retried
     }
@@ -1687,9 +1589,13 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
  * the survivor once. The run writes a rollback receipt (T13061).
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param maxRows - Most clones to supersede; the rest waits for the next run
  * @returns Count of merged/evicted duplicate entries
  */
-export async function deduplicateByEmbedding(projectRoot: string): Promise<number> {
+export async function deduplicateByEmbedding(
+  projectRoot: string,
+  maxRows?: number,
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1701,10 +1607,13 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   interface DupRow {
     id: string;
     content_hash: string;
+    verified: number | null;
+    peer_id: string;
+    peer_scope: string;
   }
   const dupes = typedAll<DupRow>(
     nativeDb.prepare(`
-      SELECT id, content_hash
+      SELECT id, content_hash, verified, peer_id, peer_scope
       FROM brain_observations
       WHERE content_hash IN (
           SELECT content_hash FROM brain_observations
@@ -1713,7 +1622,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
         )
         AND invalid_at IS NULL
         AND superseded_by IS NULL
-      ORDER BY content_hash, quality_score DESC, citation_count DESC, id
+      ORDER BY content_hash, peer_id, peer_scope, COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
     `),
   );
 
@@ -1722,12 +1631,19 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   const links: Array<{ id: string; survivorId: string }> = [];
   let survivor: DupRow | undefined;
   for (const row of dupes) {
-    if (survivor?.content_hash === row.content_hash) {
-      links.push({ id: row.id, survivorId: survivor.id });
+    // Search filters on the peer, so each peer keeps its own copy (T15928).
+    if (
+      survivor?.content_hash === row.content_hash &&
+      survivor.peer_id === row.peer_id &&
+      survivor.peer_scope === row.peer_scope
+    ) {
+      // T15928: a verified copy is never hidden.
+      if (!row.verified) links.push({ id: row.id, survivorId: survivor.id });
     } else {
       survivor = row;
     }
   }
+  links.splice(maxRows ?? links.length);
   if (links.length === 0) return 0;
 
   const supersededAt = new Date().toISOString().replace('T', ' ').slice(0, 23);
@@ -1780,55 +1696,24 @@ export async function recomputeQualityScores(
 // ============================================================================
 
 /**
- * Soft-evict medium-term entries that have decayed below quality threshold.
- *
- * Entries are invalidated (invalidAt = now) when:
- * - memoryTier = 'medium'
- * - qualityScore < 0.30 AND age > 30 days
- * - NOT long-term (protected from auto-eviction)
+ * Soft-evict medium-term entries that have decayed below quality threshold:
+ * quality < 0.30 and age > 30 days, never a decision or a verified entry, at
+ * most a capped number a run and under a receipt (T15929).
  *
  * @param projectRoot - Project root for brain.db resolution
- * @returns Count of entries soft-evicted
+ * @param maxRows - Most entries to evict, when that is less than the cap of the step
+ * @returns The evicted entries and the receipt
  */
-async function softEvictLowQualityMedium(projectRoot: string): Promise<number> {
+async function softEvictLowQualityMedium(
+  projectRoot: string,
+  maxRows: number,
+): Promise<EvictionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return 0;
-
-  let evicted = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const age30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-
-  const tables: Array<{ table: string; dateCol: string }> = [
-    { table: 'brain_observations', dateCol: 'created_at' },
-    { table: 'brain_learnings', dateCol: 'created_at' },
-    { table: 'brain_patterns', dateCol: 'extracted_at' },
-    { table: 'brain_decisions', dateCol: 'created_at' },
-  ];
-
-  for (const { table, dateCol } of tables) {
-    try {
-      const stmt = nativeDb.prepare(`
-        UPDATE ${table}
-        SET invalid_at = ?, updated_at = ?
-        WHERE memory_tier = 'medium'
-          AND invalid_at IS NULL
-          AND quality_score IS NOT NULL
-          AND quality_score < 0.30
-          AND ${dateCol} < ?
-      `);
-      const r = stmt.run(now, now, age30d);
-      evicted += typeof r.changes === 'number' ? r.changes : 0;
-    } catch {
-      /* column may not exist on older rows — best-effort */
-    }
-  }
-
-  return evicted;
+  if (!nativeDb) return { evicted: [], qualifying: 0 };
+  const { evictStaleMemories } = await import('./stale-eviction.js');
+  return evictStaleMemories(nativeDb, projectRoot, 'medium', { maxRows });
 }
 
 // ============================================================================
@@ -1872,7 +1757,10 @@ function parseEntryIds(raw: string): string[] {
     .filter(Boolean);
 }
 
-async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> {
+async function strengthenCoRetrievedEdges(
+  projectRoot: string,
+  shouldStop?: () => string | null,
+): Promise<number> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
@@ -1880,8 +1768,9 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
 
   // Check if retrieval log table exists
   try {
-    nativeDb.prepare('SELECT 1 FROM brain_retrieval_log LIMIT 1').get();
-  } catch {
+    nativeDb.prepare('SELECT 1 FROM main.brain_retrieval_log LIMIT 1').get();
+  } catch (err) {
+    swallowed('brain-lifecycle.strengthenCoRetrievedEdges', err);
     // Table doesn't exist yet — nothing to do
     return 0;
   }
@@ -1893,82 +1782,87 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
   interface LogRow {
+    id: number;
     entry_ids: string;
     query: string;
   }
-
-  let logRows: LogRow[] = [];
-  try {
-    logRows = typedAll<LogRow>(
-      nativeDb.prepare(
-        `SELECT entry_ids, query FROM brain_retrieval_log WHERE created_at >= ? LIMIT 1000`,
-      ),
-      age30d,
-    );
-  } catch {
-    return 0;
-  }
-
-  // Build co-occurrence tracking: Map<pair, Set<distinct queries>>
-  const coOccurrence = new Map<string, Set<string>>();
-  for (const row of logRows) {
+  /** Every pair of a retrieval once, in canonical order. */
+  const pairsOf = (row: LogRow): string[] => {
     // BUG-2 fix: handle both JSON array and comma-separated formats
-    const ids = parseEntryIds(row.entry_ids);
-    if (ids.length < 2) continue;
+    const ids = [...new Set(parseEntryIds(row.entry_ids).flatMap((id) => nodeOf(id) ?? []))].sort();
+    return ids.flatMap((a, i) => ids.slice(i + 1).map((b) => `${a}|${b}`));
+  };
 
-    // Generate all pairs from the returned ID list
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = ids[i]!;
-        const b = ids[j]!;
-        // Normalize pair key to canonical order
-        const key = a < b ? `${a}|${b}` : `${b}|${a}`;
-        const querySet = coOccurrence.get(key) ?? new Set<string>();
-        querySet.add(row.query);
-        coOccurrence.set(key, querySet);
-      }
-    }
-  }
+  const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
+    './plasticity-pass.js'
+  );
+  const { entryNodes, ownRetrievalsSql } = await import('./learned-links.js');
+  const own = ownRetrievalsSql(nativeDb); // T16863: the other computers count theirs
+  const { nodeOf } = entryNodes(nativeDb); // T16895: no link to an entry without a node
+  // T16864: only retrievals not counted yet make a pair grow, the oldest of them first. What is over
+  // the limit waits for the next pass.
+  const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.hebbian, shouldStop });
+  const fresh = typedAll<LogRow>(
+    nativeDb.prepare(
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
+       WHERE id > ? AND created_at >= ?${own} ORDER BY id LIMIT 1000`,
+    ),
+    countedRetrievals(nativeDb, 'hebbian').id,
+    age30d,
+  );
+  if (fresh.length === 0) return 0;
+
+  // The distinct queries of the last 30 days that brought each of these pairs.
+  const queriesOf = new Map<string, Set<string>>();
+  for (const row of fresh) for (const pair of pairsOf(row)) queriesOf.set(pair, new Set());
+  for (const row of typedAll<LogRow>(
+    nativeDb.prepare(
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
+       WHERE id <= ? AND created_at >= ?${own}`,
+    ),
+    fresh[fresh.length - 1]!.id,
+    age30d,
+  ))
+    for (const pair of pairsOf(row)) queriesOf.get(pair)?.add(row.query);
+
+  // Update an existing edge — plasticity_class='hebbian' (T693). A row Step 9c pruned (weight 0,
+  // kept since T13062) is revived as if freshly inserted: weight 0.3 and no reinforcement
+  // timestamp, so the next 9c pass does not decay it from its stale timestamp and prune it again
+  // (one more `prune` history row per run). SET reads the old row.
+  const update = nativeDb.prepare(`
+    UPDATE brain_page_edges
+    SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
+        last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
+        plasticity_class = 'hebbian'
+    WHERE from_id = ? AND to_id = ? AND edge_type = ?
+  `);
+  const insert = nativeDb.prepare(`
+    INSERT OR IGNORE INTO brain_page_edges
+      (from_id, to_id, edge_type, weight, provenance, plasticity_class, created_at)
+    VALUES (?, ?, ?, 0.3, 'consolidation:co-retrieval', 'hebbian', ?)
+  `);
 
   let strengthened = 0;
-  for (const [pair, querySet] of coOccurrence) {
-    if (querySet.size < 3) continue;
-    const [fromId, toId] = pair.split('|');
-    if (!fromId || !toId) continue;
-
-    const nodeFrom = `observation:${fromId}`;
-    const nodeTo = `observation:${toId}`;
-
-    try {
-      // Try to update existing edge — set plasticity_class='hebbian' on UPDATE (T693).
-      // A row Step 9c pruned (weight 0, kept since T13062) is revived as if
-      // freshly inserted: weight 0.3 and no reinforcement timestamp, so the
-      // next 9c pass does not decay it from its stale timestamp and prune it
-      // again (one more `prune` history row per run). SET reads the old row.
-      const updateStmt = nativeDb.prepare(`
-        UPDATE brain_page_edges
-        SET weight = CASE WHEN weight <= 0 THEN 0.3 ELSE MIN(1.0, weight + 0.1) END,
-            last_reinforced_at = CASE WHEN weight <= 0 THEN NULL ELSE last_reinforced_at END,
-            plasticity_class = 'hebbian'
-        WHERE from_id = ? AND to_id = ? AND edge_type = ?
-      `);
-      const updateResult = updateStmt.run(nodeFrom, nodeTo, EDGE_TYPES.CO_RETRIEVED);
-      const changes = typeof updateResult.changes === 'number' ? updateResult.changes : 0;
-
-      if (changes === 0) {
-        // Edge doesn't exist; insert it with plasticity_class='hebbian' (T693)
-        nativeDb
-          .prepare(`
-            INSERT OR IGNORE INTO brain_page_edges
-              (from_id, to_id, edge_type, weight, provenance, plasticity_class, created_at)
-            VALUES (?, ?, ?, 0.3, 'consolidation:co-retrieval', 'hebbian', ?)
-          `)
-          .run(nodeFrom, nodeTo, EDGE_TYPES.CO_RETRIEVED, now);
+  const grown = new Set<string>();
+  try {
+    for (const row of fresh) {
+      // A retrieval and its mark go into one transaction; it names few entries, so it is short.
+      if (batches.due() && !(await batches.next())) return strengthened;
+      for (const pair of pairsOf(row)) {
+        if (grown.has(pair) || (queriesOf.get(pair)?.size ?? 0) < 3) continue;
+        grown.add(pair); // once in a pass
+        const [fromId, toId] = pair.split('|');
+        if (!fromId || !toId) continue;
+        const edge = [fromId, toId, EDGE_TYPES.CO_RETRIEVED] as const;
+        if (Number(update.run(...edge).changes) === 0) insert.run(...edge, now);
+        strengthened++;
       }
-      strengthened++;
-    } catch {
-      /* best-effort */
+      batches.at(String(row.id));
     }
+    batches.close();
+  } catch (err) {
+    batches.undo();
+    throw err;
   }
 
   return strengthened;

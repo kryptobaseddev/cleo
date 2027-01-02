@@ -6,13 +6,14 @@
  * 2. Converts them into actual brain_learnings rows via storeLearning.
  * 3. Returns accurate AutoExtractMetrics (invocations, candidates, promoted, rejected).
  * 4. Skips already-fulfilled entries.
- * 5. Marks fulfilled entries with fulfilled_at to prevent retries.
+ * 5. Marks fulfilled entries in their rationale to prevent retries.
  * 6. Handles dedup correctly.
  *
  * @task T1903
  * @epic T1892
  */
 
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // ============================================================================
@@ -54,6 +55,7 @@ vi.mock('../extraction-gate.js', () => ({
 // ============================================================================
 
 import { fulfillPromotionLog } from '../brain-lifecycle.js';
+import { PROMOTION_TABLES } from './helpers/promotion-tables.js';
 
 // ============================================================================
 // Helpers
@@ -66,8 +68,6 @@ interface PromotionLogFixture {
   observation_id: string;
   to_tier: string;
   score: number;
-  fulfilled_at: string | null;
-  fulfillment_note?: string;
 }
 
 interface ObsFixture {
@@ -79,68 +79,40 @@ interface ObsFixture {
   citation_count: number;
 }
 
+/** A store in memory with these rows. */
 function buildMockNativeDb(opts: {
   promotionLogRows: PromotionLogFixture[];
   observations: ObsFixture[];
-  updateFn?: (id: string) => void;
-}): ReturnType<typeof mockGetBrainNativeDb> {
-  const { promotionLogRows, observations, updateFn } = opts;
-
-  return {
-    prepare: (sql: string) => {
-      const trimmed = sql.trim();
-
-      if (trimmed.startsWith('SELECT 1 FROM brain_promotion_log')) {
-        // Existence check — returns something so table "exists"
-        return { get: () => ({ 1: 1 }), all: () => [], run: () => ({ changes: 0 }) };
-      }
-
-      if (
-        trimmed.includes('FROM brain_promotion_log') &&
-        trimmed.includes('fulfilled_at IS NULL')
-      ) {
-        return {
-          get: () => undefined,
-          all: () => promotionLogRows.filter((r) => r.fulfilled_at === null),
-          run: () => ({ changes: 0 }),
-        };
-      }
-
-      if (trimmed.includes('FROM brain_observations')) {
-        return {
-          get: () => undefined,
-          all: (...args: unknown[]) => {
-            // args are the observation IDs passed as spread params
-            const ids = args as string[];
-            return observations.filter((o) => ids.includes(o.id));
-          },
-          run: () => ({ changes: 0 }),
-        };
-      }
-
-      if (trimmed.startsWith('UPDATE brain_promotion_log')) {
-        return {
-          get: () => undefined,
-          all: () => [],
-          run: (...args: unknown[]) => {
-            // The last argument always identifies the fulfilled log row.
-            const id = args[args.length - 1] as string;
-            updateFn?.(id);
-            const row = promotionLogRows.find((r) => r.id === id);
-            if (row) {
-              row.fulfilled_at = args[0] as string;
-              if (trimmed.includes('fulfillment_note = ?')) row.fulfillment_note = String(args[1]);
-            }
-            return { changes: 1 };
-          },
-        };
-      }
-
-      // Default no-op
-      return { get: () => undefined, all: () => [], run: () => ({ changes: 0 }) };
-    },
-  };
+}): DatabaseSync {
+  const db = new DatabaseSync(':memory:'); // db-open-allowed: in-memory test fixture
+  db.exec(PROMOTION_TABLES);
+  for (const { id, observation_id, to_tier, score } of opts.promotionLogRows)
+    db.prepare(
+      `INSERT INTO brain_promotion_log (id, observation_id, to_tier, score, decided_by, rationale_json)
+       VALUES (?, ?, ?, ?, 'composite-scorer', '{"decision":"promote"}')`,
+    ).run(id, observation_id, to_tier, score);
+  for (const o of opts.observations)
+    db.prepare(
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at, citation_count)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run(o.id, o.type, o.title, o.narrative, o.created_at, o.citation_count);
+  return db;
 }
+
+/** A model that takes each text as the lesson. */
+const asItIs = async (texts: Array<{ id: string; text: string }>): Promise<Map<string, string>> =>
+  new Map(texts.map(({ id, text }) => [id, text]));
+
+/** What each log entry says about its end, by id; `null` while it waits. */
+const notes = (db: DatabaseSync): unknown[] =>
+  db
+    .prepare(
+      `SELECT json_extract(rationale_json, '$.fulfilled.note') AS note,
+              json_extract(rationale_json, '$.decision') AS decision
+       FROM brain_promotion_log ORDER BY id`,
+    )
+    .all()
+    .map(({ note, decision }) => (decision === 'promote' ? note : 'rationale lost'));
 
 afterEach(() => {
   vi.clearAllMocks();
@@ -158,26 +130,16 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
   it('returns zero metrics when brain.db is unavailable', async () => {
     mockGetBrainNativeDb.mockReturnValue(null);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.invocations).toBe(0);
     expect(result.promoted).toBe(0);
   });
 
-  it('returns zero metrics when brain_promotion_log table does not exist', async () => {
-    const db = {
-      prepare: vi.fn().mockReturnValue({
-        get: vi.fn().mockImplementation(() => {
-          throw new Error('no such table: brain_promotion_log');
-        }),
-      }),
-    };
+  it('does not hide a store that refuses its query (T16912)', async () => {
+    const db = new DatabaseSync(':memory:'); // db-open-allowed: in-memory test fixture
     mockGetBrainNativeDb.mockReturnValue(db);
-
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
-
-    expect(result.invocations).toBe(0);
-    expect(result.promoted).toBe(0);
+    await expect(fulfillPromotionLog(PROJECT_ROOT, asItIs)).rejects.toThrow('no such table');
   });
 
   it('promotes 5+ matching observations to learnings', async () => {
@@ -195,13 +157,12 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
       observation_id: obs.id,
       to_tier: 'learning',
       score: 0.75,
-      fulfilled_at: null,
     }));
 
     const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.invocations).toBe(6);
     expect(result.candidates).toBe(6);
@@ -225,19 +186,18 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
       observation_id: obs.id,
       to_tier: i === 1 ? 'pattern' : 'learning',
       score: 0.8,
-      fulfilled_at: null,
     }));
-    mockGetBrainNativeDb.mockReturnValue(buildMockNativeDb({ promotionLogRows, observations }));
+    const db = buildMockNativeDb({ promotionLogRows, observations });
+    mockGetBrainNativeDb.mockReturnValue(db);
     mockStorePattern.mockResolvedValueOnce({ id: 'P-old', stored: false });
     mockStoreLearning.mockResolvedValueOnce({ id: 'L-old', stored: false });
-    expect(await fulfillPromotionLog(PROJECT_ROOT)).toMatchObject({
+    expect(await fulfillPromotionLog(PROJECT_ROOT, asItIs)).toMatchObject({
       promoted: 1,
       merged: 2,
       candidates: 3,
     });
-    expect(promotionLogRows.map((r) => r.fulfillment_note)).toEqual(['merged', 'merged', 'stored']);
-    expect(promotionLogRows.every((r) => r.fulfilled_at)).toBe(true);
-    expect((await fulfillPromotionLog(PROJECT_ROOT)).promoted).toBe(0);
+    expect(notes(db)).toEqual(['merged', 'merged', 'stored']);
+    expect((await fulfillPromotionLog(PROJECT_ROOT, asItIs)).promoted).toBe(0);
   });
 
   it('skips observations with no narrative or title', async () => {
@@ -257,14 +217,13 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-empty',
         to_tier: 'learning',
         score: 0.8,
-        fulfilled_at: null,
       },
     ];
 
     const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.invocations).toBe(1);
     expect(result.promoted).toBe(0);
@@ -291,14 +250,13 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-dup',
         to_tier: 'learning',
         score: 0.7,
-        fulfilled_at: null,
       },
     ];
 
     const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.invocations).toBe(1);
     expect(result.candidates).toBe(1);
@@ -324,14 +282,13 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-pat',
         to_tier: 'pattern',
         score: 0.72,
-        fulfilled_at: null,
       },
     ];
 
     const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    await fulfillPromotionLog(PROJECT_ROOT);
+    await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(mockStorePattern).toHaveBeenCalledTimes(1);
     expect(mockStoreLearning).not.toHaveBeenCalled();
@@ -356,22 +313,20 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-err',
         to_tier: 'learning',
         score: 0.65,
-        fulfilled_at: null,
       },
     ];
 
     const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.rejected.store_error).toBe(1);
     expect(result.promoted).toBe(0);
+    expect(notes(db)).toEqual([null]); // tried again in the next run
   });
 
   it('marks rows as fulfilled after successful store', async () => {
-    const updatedIds: string[] = [];
-
     const observations: ObsFixture[] = [
       {
         id: 'O-ok',
@@ -388,21 +343,16 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-ok',
         to_tier: 'learning',
         score: 0.8,
-        fulfilled_at: null,
       },
     ];
 
-    const db = buildMockNativeDb({
-      promotionLogRows,
-      observations,
-      updateFn: (id: string) => updatedIds.push(id),
-    });
+    const db = buildMockNativeDb({ promotionLogRows, observations });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.promoted).toBe(1);
-    expect(updatedIds).toContain('promo-ok');
+    expect(notes(db)).toEqual(['stored']);
   });
 
   it('skips rows with no matching observation', async () => {
@@ -412,17 +362,17 @@ describe('fulfillPromotionLog — T1903 auto-extract repair', () => {
         observation_id: 'O-nonexistent',
         to_tier: 'learning',
         score: 0.75,
-        fulfilled_at: null,
       },
     ];
 
     const db = buildMockNativeDb({ promotionLogRows, observations: [] });
     mockGetBrainNativeDb.mockReturnValue(db);
 
-    const result = await fulfillPromotionLog(PROJECT_ROOT);
+    const result = await fulfillPromotionLog(PROJECT_ROOT, asItIs);
 
     expect(result.invocations).toBe(1);
     expect(result.rejected.other).toBe(1);
     expect(result.promoted).toBe(0);
+    expect(notes(db)).toEqual(['observation-ended']);
   });
 });

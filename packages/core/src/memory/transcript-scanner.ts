@@ -19,6 +19,7 @@
 import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { swallowed } from '../logger.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -144,7 +145,8 @@ export async function scanPendingTranscripts(
         createdAt: row.createdAt,
       };
     });
-  } catch {
+  } catch (err) {
+    swallowed('transcript-scanner.scanPendingTranscripts', err);
     return [];
   }
 }

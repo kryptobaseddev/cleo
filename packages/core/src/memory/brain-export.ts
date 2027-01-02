@@ -9,6 +9,7 @@
  * @epic T626
  */
 
+import { swallowed } from '../logger.js';
 import { getBrainDb } from '../store/memory-sqlite.js';
 import type { BrainPageEdgeRow, BrainPageNodeRow } from '../store/schema/memory-schema.js';
 import * as brainSchema from '../store/schema/memory-schema.js';
@@ -79,7 +80,8 @@ export async function exportBrainAsGexf(projectRoot: string): Promise<BrainExpor
         updatedAt: brainSchema.brainPageNodes.updatedAt,
       })
       .from(brainSchema.brainPageNodes);
-  } catch {
+  } catch (err) {
+    swallowed('brain-export.exportBrainAsGexf', err);
     // If the graph nodes table doesn't exist, default to empty
     nodes = [];
   }
@@ -97,7 +99,8 @@ export async function exportBrainAsGexf(projectRoot: string): Promise<BrainExpor
       .from(brainSchema.brainPageEdges);
     // Add provenance as null for missing rows and cast to the full row type
     edges = rawEdges.map((e) => ({ ...e, provenance: null }) as BrainPageEdgeRow);
-  } catch {
+  } catch (err) {
+    swallowed('brain-export.exportBrainAsGexf', err);
     // If that fails, default to empty
     edges = [];
   }
@@ -152,7 +155,8 @@ export async function exportBrainAsJson(projectRoot: string): Promise<BrainExpor
         updatedAt: brainSchema.brainPageNodes.updatedAt,
       })
       .from(brainSchema.brainPageNodes);
-  } catch {
+  } catch (err) {
+    swallowed('brain-export.exportBrainAsJson', err);
     // If the graph nodes table doesn't exist, default to empty
     nodes = [];
   }
@@ -170,7 +174,8 @@ export async function exportBrainAsJson(projectRoot: string): Promise<BrainExpor
       .from(brainSchema.brainPageEdges);
     // Add provenance as null for missing rows and cast to the full row type
     edges = rawEdges.map((e) => ({ ...e, provenance: null }) as BrainPageEdgeRow);
-  } catch {
+  } catch (err) {
+    swallowed('brain-export.exportBrainAsJson', err);
     // If that fails, default to empty
     edges = [];
   }

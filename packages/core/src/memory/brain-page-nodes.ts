@@ -24,6 +24,7 @@
  * @epic T1056
  */
 
+import { swallowed } from '../logger.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { getNexusNativeDb } from '../store/nexus-sqlite.js';
 import type { BrainEdgeType, BrainNodeType } from '../store/schema/memory-schema.js';
@@ -796,7 +797,8 @@ export async function checkNexusForeignKeys(): Promise<number> {
       .all() as unknown as RawFkViolation[];
 
     return violations.length;
-  } catch {
+  } catch (err) {
+    swallowed('brain-page-nodes.checkNexusForeignKeys', err);
     return 0;
   }
 }

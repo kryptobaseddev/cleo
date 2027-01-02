@@ -12,6 +12,9 @@
  */
 
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
+import { toIsoUtc } from './brain-dates.js';
+import { getDreamStatus } from './dream-cycle.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Health flag severity. */
 export type HealthFlagStatus = 'ok' | 'warn' | 'fail';
@@ -96,7 +99,14 @@ export async function computeBrainHealthDashboard(
     });
 
     // 3. Last consolidation age (days since most recent consolidation event)
-    const lastConsolidationDays = rawLastConsolidationAge(ndb);
+    // The columns this and four more flags once asked for are in no store, so until T16914 they
+    // said "none" and "0" whatever the store held.
+    const { lastConsolidatedAt, lastTickAt } = await getDreamStatus(projectRoot);
+    const hoursSince = (at: string | null): number | null =>
+      at === null ? null : Math.round((Date.now() - Date.parse(toIsoUtc(at))) / 3_600_000);
+    const consolidationHours = hoursSince(lastConsolidatedAt);
+    const lastConsolidationDays =
+      consolidationHours === null ? null : Math.round(consolidationHours / 24);
     flags.push({
       name: 'last-consolidation',
       status: lastConsolidationDays === null ? 'warn' : lastConsolidationDays > 7 ? 'warn' : 'ok',
@@ -114,11 +124,12 @@ export async function computeBrainHealthDashboard(
     const staleCount = rawStaleCount(ndb, 30);
     flags.push({
       name: 'recency-violations',
-      status: staleCount > 100 ? 'fail' : staleCount > 20 ? 'warn' : 'ok',
+      // Old and never found is a hint, not a fault: a large store has thousands of them.
+      status: staleCount > 20 ? 'warn' : 'ok',
       value: staleCount,
       description: `${staleCount} observations older than 30d with zero retrieval`,
       remediationHint: 'See BBTT-W1-3 BriefingFieldContract (T1905) + memory purge',
-      isP0: staleCount > 100,
+      isP0: false,
     });
 
     // 5. Learnings ratio (learnings / observations %)
@@ -142,37 +153,41 @@ export async function computeBrainHealthDashboard(
       isP0: false,
     });
 
-    // 7. Fixture pollution (observations with provenance='test-fixture')
-    const fixtureCount = rawProvenanceCount(ndb, 'test-fixture');
+    // 7. Fixture pollution (live observations that test code wrote: origin='test')
+    const fixtureCount = count(
+      ndb,
+      `SELECT COUNT(*) AS c FROM main.brain_observations
+       WHERE origin = 'test'${memoryEligibilityClause('observations')}`,
+    );
     flags.push({
       name: 'fixture-pollution',
       status: fixtureCount > 0 ? 'fail' : 'ok',
       value: fixtureCount,
-      description: `${fixtureCount} brain_observations with provenance='test-fixture'`,
+      description: `${fixtureCount} brain_observations with origin='test'`,
       remediationHint: 'See BBTT-W3-3 scan-test-fixtures-in-prod (T1909)',
       isP0: fixtureCount > 0,
     });
 
-    // 8. Daemon liveness (brain dream daemon last heartbeat < 24h)
-    const daemonAge = rawDaemonHeartbeatAge(ndb);
+    // 8. Daemon liveness (last tick of the background loop < 24h)
+    const daemonAge = hoursSince(lastTickAt);
     flags.push({
       name: 'daemon-liveness',
       status: daemonAge === null ? 'warn' : daemonAge > 24 ? 'warn' : 'ok',
       value: daemonAge ?? -1,
       description:
         daemonAge === null
-          ? 'No dream daemon heartbeat recorded'
-          : `Dream daemon last heartbeat: ${daemonAge}h ago`,
+          ? 'No tick of the background loop recorded'
+          : `Background loop last ticked ${daemonAge}h ago`,
       remediationHint: 'See BBTT-W2-1 `cleo memory dream --status` (T1895)',
       isP0: false,
     });
-  } catch {
-    // brain.db unavailable — return single-fail dashboard
+  } catch (err) {
+    // The store is unavailable or refused a query: say which, and never report zeros.
     flags.push({
       name: 'brain-db-unavailable',
       status: 'fail',
       value: 0,
-      description: 'brain.db could not be opened',
+      description: `The memory store could not be read: ${err instanceof Error ? err.message : String(err)}`,
       remediationHint: 'Run `cleo init` or check .cleo/ directory permissions',
       isP0: true,
     });
@@ -194,84 +209,30 @@ export async function computeBrainHealthDashboard(
 
 type NativeDb = NonNullable<ReturnType<typeof getBrainNativeDb>>;
 
-function rawCount(ndb: NativeDb, table: string): number {
-  try {
-    const stmt = ndb.prepare(`SELECT COUNT(*) as c FROM ${table}`);
-    const row = stmt.get() as { c: number } | undefined;
-    return row?.c ?? 0;
-  } catch {
-    return 0;
-  }
+function count(ndb: NativeDb, sql: string): number {
+  return Number(ndb.prepare(sql).get()?.c ?? 0);
 }
 
+const rawCount = (ndb: NativeDb, table: string): number =>
+  count(ndb, `SELECT COUNT(*) AS c FROM main.${table}`);
+
+/** Live observations whose text another live one holds as well. */
 function rawDuplicateCount(ndb: NativeDb): number {
-  try {
-    const stmt = ndb.prepare(`
-      SELECT COUNT(*) as c FROM (
-        SELECT content FROM brain_observations
-        WHERE content IS NOT NULL AND content != ''
-        GROUP BY content HAVING COUNT(*) > 1
-      )
-    `);
-    const row = stmt.get() as { c: number } | undefined;
-    return row?.c ?? 0;
-  } catch {
-    return 0;
-  }
+  return count(
+    ndb,
+    `SELECT COUNT(*) AS c FROM (
+       SELECT 1 FROM main.brain_observations
+       WHERE content_hash IS NOT NULL${memoryEligibilityClause('observations')}
+       GROUP BY content_hash HAVING COUNT(*) > 1)`,
+  );
 }
 
-function rawLastConsolidationAge(ndb: NativeDb): number | null {
-  try {
-    const stmt = ndb.prepare(`
-      SELECT MAX(createdAt) as last_at FROM brain_observations
-      WHERE type = 'consolidation' OR provenance = 'consolidation'
-    `);
-    const row = stmt.get() as { last_at: string | null } | undefined;
-    const lastAt = row?.last_at;
-    if (!lastAt) return null;
-    return Math.round((Date.now() - new Date(lastAt).getTime()) / 86_400_000);
-  } catch {
-    return null;
-  }
-}
-
+/** Live observations older than so many days that no search has ever returned. */
 function rawStaleCount(ndb: NativeDb, maxAgeDays: number): number {
-  try {
-    const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
-    const stmt = ndb.prepare(`
-      SELECT COUNT(*) as c FROM brain_observations
-      WHERE createdAt < ?
-    `);
-    const row = stmt.get(cutoff) as { c: number } | undefined;
-    return row?.c ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function rawProvenanceCount(ndb: NativeDb, provenance: string): number {
-  try {
-    const stmt = ndb.prepare(`
-      SELECT COUNT(*) as c FROM brain_observations WHERE provenance = ?
-    `);
-    const row = stmt.get(provenance) as { c: number } | undefined;
-    return row?.c ?? 0;
-  } catch {
-    return 0;
-  }
-}
-
-function rawDaemonHeartbeatAge(ndb: NativeDb): number | null {
-  try {
-    const stmt = ndb.prepare(`
-      SELECT MAX(createdAt) as last_at FROM brain_observations
-      WHERE type = 'daemon-heartbeat' OR provenance = 'dream-daemon'
-    `);
-    const row = stmt.get() as { last_at: string | null } | undefined;
-    const lastAt = row?.last_at;
-    if (!lastAt) return null;
-    return Math.round((Date.now() - new Date(lastAt).getTime()) / 3_600_000);
-  } catch {
-    return null;
-  }
+  return count(
+    ndb,
+    `SELECT COUNT(*) AS c FROM main.brain_observations
+     WHERE julianday(created_at) < julianday('now') - ${maxAgeDays}
+       AND COALESCE(citation_count, 0) = 0${memoryEligibilityClause('observations')}`,
+  );
 }

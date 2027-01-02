@@ -15,6 +15,7 @@
 
 import type { CodeReasonTrace, ReasonTraceStep } from '@cleocode/contracts';
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
+import { swallowed } from '../logger.js';
 import {
   assessKnowledgeCoverage,
   KnowledgeSymbolAmbiguityError,
@@ -82,7 +83,8 @@ export async function reasonWhy(
   let accessor: Awaited<ReturnType<typeof getBrainAccessor>> | null = null;
   try {
     accessor = await getBrainAccessor(projectRoot);
-  } catch {
+  } catch (err) {
+    swallowed('brain-reasoning.reasonWhy', err);
     // brain.db may not exist — proceed without decisions
   }
 
@@ -422,7 +424,8 @@ async function getTaskTitleFromBrain(
     if (link) {
       return `Task ${taskId} (${link.memory_type} context)`;
     }
-  } catch {
+  } catch (err) {
+    swallowed('brain-reasoning.getTaskTitleFromBrain', err);
     // ignore
   }
   return null;

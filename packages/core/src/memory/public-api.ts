@@ -26,6 +26,7 @@ import type {
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { swallowed } from '../logger.js';
 import { getProjectRoot } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
@@ -164,7 +165,8 @@ export async function findMemoryEntries(
           citations: r.citation_count,
         });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.findMemoryEntries', err);
       // Table unavailable
     }
   }
@@ -203,7 +205,8 @@ export async function findMemoryEntries(
           citations: 0,
         });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.findMemoryEntries', err);
       // Table unavailable
     }
   }
@@ -243,7 +246,8 @@ export async function findMemoryEntries(
           citations: r.citation_count,
         });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.findMemoryEntries', err);
       // Table unavailable
     }
   }
@@ -283,7 +287,8 @@ export async function findMemoryEntries(
           citations: r.citation_count,
         });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.findMemoryEntries', err);
       // Table unavailable
     }
   }
@@ -453,7 +458,8 @@ export async function getObservations(
     }));
 
     return { observations, total: totalRow.cnt, filtered: observations.length };
-  } catch {
+  } catch (err) {
+    swallowed('public-api.getObservations', err);
     return { observations: [], total: 0, filtered: 0 };
   }
 }
@@ -755,7 +761,8 @@ export async function getTierStats(
         else if (r.tier === 'long') counts.long = r.cnt;
       }
       tables.push(counts);
-    } catch {
+    } catch (err) {
+      swallowed('public-api.getTierStats', err);
       tables.push({ table: tblName, short: 0, medium: 0, long: 0 });
     }
   }
@@ -791,7 +798,8 @@ export async function getTierStats(
         const track = r.citation_count >= 5 ? `citation (${r.citation_count})` : 'verified';
         upcoming.push({ id: r.id, table: tblName, daysUntil, track });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.getTierStats', err);
       // Table unavailable
     }
   }
@@ -954,7 +962,8 @@ export async function getPendingVerify(
           table: spec.table,
         });
       }
-    } catch {
+    } catch (err) {
+      swallowed('public-api.getPendingVerify', err);
       // Table missing or column drift — skip
     }
   }
@@ -1249,7 +1258,8 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
            LIMIT 20`,
         )
         .all() as Array<{ hash: string; cnt: number }>;
-    } catch {
+    } catch (err) {
+      swallowed('public-api.scanDuplicateEntries', err);
       // Table unavailable — skip
     }
 
@@ -1265,7 +1275,8 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
              LIMIT 3`,
           )
           .all(row.hash) as Array<{ id: string; label: string }>;
-      } catch {
+      } catch (err) {
+        swallowed('public-api.scanDuplicateEntries', err);
         // Skip
       }
 

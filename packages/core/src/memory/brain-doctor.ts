@@ -29,6 +29,7 @@
  */
 
 import type { KnowledgeDiagnostic } from '@cleocode/contracts';
+import { swallowed } from '../logger.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { memoryEligibilityClause } from './eligibility.js';
 
@@ -482,21 +483,15 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
       .get() as { cnt: number } | undefined;
     const learningCount = lrnRow?.cnt ?? 0;
 
-    let pendingPromotions = 0;
-    let fulfilledPromotions = 0;
-    try {
-      const pending = nativeDb
-        .prepare(`SELECT COUNT(*) AS cnt FROM brain_promotion_log WHERE fulfilled_at IS NULL`)
-        .get() as { cnt: number } | undefined;
-      pendingPromotions = pending?.cnt ?? 0;
-
-      const fulfilled = nativeDb
-        .prepare(`SELECT COUNT(*) AS cnt FROM brain_promotion_log WHERE fulfilled_at IS NOT NULL`)
-        .get() as { cnt: number } | undefined;
-      fulfilledPromotions = fulfilled?.cnt ?? 0;
-    } catch {
-      // brain_promotion_log may not exist or lack fulfilled_at column
-    }
+    // An entry that is done carries `fulfilled` in its rationale (T16912).
+    const promotions = nativeDb
+      .prepare(
+        `SELECT COUNT(*) AS total, COUNT(json_extract(rationale_json, '$.fulfilled')) AS done
+         FROM main.brain_promotion_log WHERE decided_by = 'composite-scorer'`,
+      )
+      .get() as { total: number; done: number };
+    const fulfilledPromotions = promotions.done;
+    const pendingPromotions = promotions.total - promotions.done;
 
     let lastConsolidationAt: string | null = null;
     try {
@@ -506,7 +501,8 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
         )
         .get() as { started_at?: string } | undefined;
       lastConsolidationAt = consolRow?.started_at ?? null;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeAutoExtractHealth', err);
       // table may not exist
     }
 
@@ -522,7 +518,8 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
       lastConsolidationAt,
       healthy,
     };
-  } catch {
+  } catch (err) {
+    swallowed('brain-doctor.computeAutoExtractHealth', err);
     return undefined;
   }
 }
@@ -560,7 +557,8 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
       for (const row of rows) {
         byOrigin[row.origin_val === '__null__' ? '(unset)' : row.origin_val] = row.cnt;
       }
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // origin column not yet added
     }
 
@@ -572,7 +570,8 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
         )
         .get() as { cnt: number } | undefined;
       verifiedCount = vRow?.cnt ?? 0;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // validated_at not yet added
     }
 
@@ -584,12 +583,14 @@ function computeProvenanceDistribution(db: unknown): ProvenanceDistribution | un
         )
         .get() as { cnt: number } | undefined;
       derivedCount = dRow?.cnt ?? 0;
-    } catch {
+    } catch (err) {
+      swallowed('brain-doctor.computeProvenanceDistribution', err);
       // provenance_chain not yet added
     }
 
     return { total, byOrigin, verifiedCount, derivedCount };
-  } catch {
+  } catch (err) {
+    swallowed('brain-doctor.computeProvenanceDistribution', err);
     return undefined;
   }
 }

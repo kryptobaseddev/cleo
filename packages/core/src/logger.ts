@@ -480,3 +480,32 @@ export function closeLogger(): Promise<void> {
     }
   });
 }
+
+/** What {@link swallowed} said in this process, so that a loop or a daemon does not fill the log. */
+const said = new Set<string>();
+
+/**
+ * Say in the log that an error was taken for an empty result; the same one only once a process.
+ *
+ * Parts of memory were dead for months: a query named a column that no store has, and a catch took
+ * the error for "nothing there" (T16914). Going on is often right, but never without a word.
+ *
+ * @param where - File and function, for a reader who looks for the place.
+ * @param err - The error that was caught.
+ * @example
+ * ```ts
+ * try {
+ *   return db.prepare(sql).all();
+ * } catch (err) {
+ *   swallowed('dream-cycle.countNewObservations', err);
+ *   return [];
+ * }
+ * ```
+ */
+export function swallowed(where: string, err: unknown): void {
+  const error = err instanceof Error ? err.message : String(err);
+  const key = `${where}|${error}`;
+  if (said.has(key)) return;
+  said.add(key);
+  getLogger('memory').warn({ where, error }, 'An error was taken for an empty result');
+}

@@ -18,7 +18,7 @@
  * @task T13126
  */
 
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { embedText, ensureEmbeddingProvider, getEmbeddingProvider } from './brain-embedding.js';
 import { isBrainWriterIsolate, isLongLivedBrainHost } from './brain-host.js';
 
@@ -221,7 +221,8 @@ export function scheduleEmbedding(projectRoot: string, id: string, text: string)
       }
       const { enqueueBrainWrite } = await import('./brain-writer-thread.js');
       await enqueueBrainWrite({ kind: 'embed', projectRoot, model, rows: [{ id, vector }] });
-    } catch {
+    } catch (err) {
+      swallowed('embedding-backfill.scheduleEmbedding', err);
       // Embedding is enrichment — the row is already persisted.
     }
   });

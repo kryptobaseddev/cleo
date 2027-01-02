@@ -16,7 +16,8 @@ import type { BrainCompactHit } from '@cleocode/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Text search only: no embedding model decides an order here.
-vi.mock('../brain-similarity.js', () => ({
+vi.mock('../brain-similarity.js', async (original) => ({
+  ...(await original<typeof import('../brain-similarity.js')>()),
   MEANING_HITS: 5,
   searchesWithProvider: () => true,
   searchSimilarAfterWords: vi.fn(async () => ({ results: [] })),
@@ -44,6 +45,7 @@ import { type MemoryOutcome, trackMemoryUsage } from '../quality-feedback.js';
 import { type DerivedQualityResult, recomputeDerivedQualities } from '../quality-recompute.js';
 import { logRetrieval } from '../retrieval/log-retrieval.js';
 import { retrieveWithBudget } from '../retrieval/search.js';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 /**
  * The fixed time of every recompute. A recompute stamps `updated_at`, and
@@ -116,6 +118,7 @@ async function brain(root: string): Promise<DatabaseSync> {
   await getBrainDb(root);
   const db = getBrainNativeDb(root);
   if (!db) throw new Error('brain store not opened');
+  nodesForRetrievals(db);
   return db;
 }
 
@@ -608,12 +611,13 @@ describe('the other learning tables', () => {
 
   /** Two retrievals of the same pair, then one plasticity pass over them. */
   async function learnPair(root: string): Promise<void> {
+    await brain(root); // gives each logged entry its node
     await logRetrieval(root, QUERY, PAIR, 'find', 100);
     await logRetrieval(root, QUERY, PAIR, 'find', 100);
     await applyStdpPlasticity(root);
   }
 
-  it('retrieval_log feeds the learned edge; plasticity_events feed the gate and the statistics', async () => {
+  it('retrieval_log feeds the learned edge and the gate; plasticity_events feed the statistics', async () => {
     const root = await openStore();
     const db = await brain(root);
     const edge = () =>
@@ -633,9 +637,12 @@ describe('the other learning tables', () => {
     await learnPair(root);
     expect(edge()).toBeGreaterThan(0);
     expect((await getPlasticityStats(root)).ltpCount).toBeGreaterThan(0);
-    // Two retrievals are enough to run, but the events mark them as handled.
+    // Two retrievals are enough to run, but these two are counted, whatever happens to the events
+    // (T16864).
     expect(await shouldRunPlasticity(root)).toBe(false);
     db.exec('DELETE FROM main.brain_plasticity_events');
+    expect(await shouldRunPlasticity(root)).toBe(false);
+    for (let i = 0; i < 2; i++) await logRetrieval(root, QUERY, PAIR, 'find', 100);
     expect(await shouldRunPlasticity(root)).toBe(true);
   });
 

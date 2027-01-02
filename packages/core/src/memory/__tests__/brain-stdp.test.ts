@@ -124,6 +124,8 @@ describe('applyStdpPlasticity', () => {
           };
           return stmt;
         }
+        // T16895: every entry has its node
+        if (sql.includes('FROM main.brain_page_nodes')) return makeStmt(undefined, { 1: 1 });
         // Update edge weight (LTP or LTD)
         if (sql.includes('UPDATE brain_page_edges')) {
           return makeStmt({ changes: 1 });

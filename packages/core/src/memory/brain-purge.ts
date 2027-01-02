@@ -14,6 +14,7 @@
  */
 
 import { inArray, ne, sql } from 'drizzle-orm';
+import { swallowed } from '../logger.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import {
   brainDecisions,
@@ -56,7 +57,8 @@ function countRowsNative(tableName: string): number {
       | { cnt: number }
       | undefined;
     return row?.cnt ?? 0;
-  } catch {
+  } catch (err) {
+    swallowed('brain-purge.countRowsNative', err);
     return 0;
   }
 }

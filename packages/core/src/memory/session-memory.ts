@@ -13,6 +13,7 @@
 import type { BrainObservationType } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
+import { swallowed } from '../logger.js';
 import type { DebriefData, DebriefDecision } from '../sessions/handoff.js';
 import type { BrainCompactHit, SearchBrainCompactResult } from './brain-retrieval.js';
 
@@ -617,7 +618,8 @@ export async function getSessionMemoryContext(
       // The decision search has the same options, so its answer is the same.
       ...(patternsResult.meaningSearch ? { meaningSearch: patternsResult.meaningSearch } : {}),
     };
-  } catch {
+  } catch (err) {
+    swallowed('session-memory.getSessionMemoryContext', err);
     return emptyContext;
   }
 }

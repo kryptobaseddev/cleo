@@ -19,7 +19,7 @@ import {
   resolveCredentials,
   resolveProviderStatus,
 } from '@cleocode/core/llm/credentials';
-import { getLogger } from '@cleocode/core/logger';
+import { getLogger, swallowed } from '@cleocode/core/logger';
 import {
   approveBackfillRun,
   listBackfillRuns,
@@ -770,7 +770,8 @@ export class MemoryHandler implements DomainHandler {
                 if (!lastExtractionRun.includes('Z')) lastExtractionRun += 'Z';
               }
             }
-          } catch {
+          } catch (storeErr) {
+            swallowed('memory.llm-status', storeErr);
             // brain.db unavailable — non-fatal
           }
 
@@ -821,49 +822,45 @@ export class MemoryHandler implements DomainHandler {
             }
 
             const tables = [
-              { name: 'brain_observations', labelCol: 'title' },
-              { name: 'brain_decisions', labelCol: 'decision' },
-              { name: 'brain_patterns', labelCol: 'pattern' },
-              { name: 'brain_learnings', labelCol: 'insight' },
+              { name: 'brain_observations', labelCol: 'title', dateCol: 'created_at' },
+              { name: 'brain_decisions', labelCol: 'decision', dateCol: 'created_at' },
+              { name: 'brain_patterns', labelCol: 'pattern', dateCol: 'extracted_at' },
+              { name: 'brain_learnings', labelCol: 'insight', dateCol: 'created_at' },
             ] as const;
 
             const { memoryEligibilityClause } = await import('@cleocode/core/memory/eligibility');
             const allPending: Array<PendingRow & { table: string }> = [];
 
             for (const t of tables) {
-              try {
-                const rawRows = nativeDb
-                  .prepare(
-                    `SELECT id,
-                            COALESCE(${t.labelCol}, id) AS title,
-                            source_confidence,
-                            citation_count,
-                            memory_tier,
-                            created_at
-                     FROM ${t.name}
-                     WHERE verified = 0
-                       AND citation_count >= ?${memoryEligibilityClause(t.name)}
-                     ORDER BY citation_count DESC
-                     LIMIT ?`,
-                  )
-                  .all(minCitations, limitVal);
-                const rows: PendingRow[] = rawRows.map((raw) => {
-                  const r = raw as Record<string, unknown>;
-                  return {
-                    id: String(r['id'] ?? ''),
-                    title: r['title'] != null ? String(r['title']) : null,
-                    source_confidence:
-                      r['source_confidence'] != null ? String(r['source_confidence']) : null,
-                    citation_count: Number(r['citation_count'] ?? 0),
-                    memory_tier: r['memory_tier'] != null ? String(r['memory_tier']) : null,
-                    created_at: String(r['created_at'] ?? ''),
-                  };
-                });
-                for (const row of rows) {
-                  allPending.push({ ...row, table: t.name.replace('brain_', '') });
-                }
-              } catch {
-                // Table may not have the column — skip
+              const rawRows = nativeDb
+                .prepare(
+                  `SELECT id,
+                          COALESCE(${t.labelCol}, id) AS title,
+                          source_confidence,
+                          citation_count,
+                          memory_tier,
+                          ${t.dateCol} AS created_at
+                   FROM ${t.name}
+                   WHERE verified = 0
+                     AND citation_count >= ?${memoryEligibilityClause(t.name)}
+                   ORDER BY citation_count DESC
+                   LIMIT ?`,
+                )
+                .all(minCitations, limitVal);
+              const rows: PendingRow[] = rawRows.map((raw) => {
+                const r = raw as Record<string, unknown>;
+                return {
+                  id: String(r['id'] ?? ''),
+                  title: r['title'] != null ? String(r['title']) : null,
+                  source_confidence:
+                    r['source_confidence'] != null ? String(r['source_confidence']) : null,
+                  citation_count: Number(r['citation_count'] ?? 0),
+                  memory_tier: r['memory_tier'] != null ? String(r['memory_tier']) : null,
+                  created_at: String(r['created_at'] ?? ''),
+                };
+              });
+              for (const row of rows) {
+                allPending.push({ ...row, table: t.name.replace('brain_', '') });
               }
             }
 
@@ -952,7 +949,8 @@ export class MemoryHandler implements DomainHandler {
                   created_at: String(r['created_at'] ?? ''),
                 };
               });
-            } catch {
+            } catch (storeErr) {
+              swallowed('memory.digest', storeErr);
               // brain_observations may not exist yet — return empty digest
             }
 
@@ -1406,7 +1404,8 @@ export class MemoryHandler implements DomainHandler {
                   foundTable = t.name.replace('brain_', '');
                   break;
                 }
-              } catch {
+              } catch (storeErr) {
+                swallowed('memory.promote-explain', storeErr);
                 // Table may not have all columns yet — try next
               }
             }
@@ -1429,7 +1428,8 @@ export class MemoryHandler implements DomainHandler {
                 .prepare(`SELECT prune_candidate FROM brain_${foundTable} WHERE id = ? LIMIT 1`)
                 .get(entryId) as { prune_candidate: number } | undefined;
               pruneCandidate = (pruneRow?.prune_candidate ?? 0) === 1;
-            } catch {
+            } catch (storeErr) {
+              swallowed('memory.promote-explain', storeErr);
               // prune_candidate column not yet present — degrade gracefully
             }
 
@@ -1460,7 +1460,8 @@ export class MemoryHandler implements DomainHandler {
                  LIMIT 20`,
               );
               stdpWeights = typedAll<EdgeRow>(stmt, entryId, entryId);
-            } catch {
+            } catch (storeErr) {
+              swallowed('memory.promote-explain', storeErr);
               // plasticity_class column may not exist — fall back to unfiltered weight query
               try {
                 const stmt = nativeDb.prepare(
@@ -1473,7 +1474,8 @@ export class MemoryHandler implements DomainHandler {
                    LIMIT 20`,
                 );
                 stdpWeights = typedAll<EdgeRow>(stmt, entryId, entryId);
-              } catch {
+              } catch (storeErr) {
+                swallowed('memory.promote-explain', storeErr);
                 // brain_page_edges unavailable — degrade gracefully
               }
             }
@@ -1500,7 +1502,8 @@ export class MemoryHandler implements DomainHandler {
                 lastAccessedAt = lastAccessedAt.replace(' ', 'T');
                 if (!lastAccessedAt.endsWith('Z')) lastAccessedAt += 'Z';
               }
-            } catch {
+            } catch (storeErr) {
+              swallowed('memory.promote-explain', storeErr);
               // retrieval log unavailable — degrade gracefully
             }
 

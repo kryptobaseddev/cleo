@@ -16,7 +16,7 @@
 
 import { join } from 'node:path';
 import type { ObserveBrainResult } from '@cleocode/contracts';
-import { getLogger } from '../logger.js';
+import { getLogger, swallowed } from '../logger.js';
 import { isBrainWriterIsolate } from './brain-host.js';
 import type {
   BrainDecisionOp,
@@ -212,7 +212,8 @@ async function handleWeightUpdate(op: BrainWeightUpdateOp): Promise<BrainWriteRe
   // Guard: table may not exist on older schemas — match brain-stdp.ts behaviour.
   try {
     nativeDb.prepare('SELECT 1 FROM brain_weight_history LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('brain-writer-handlers.handleWeightUpdate', err);
     return { kind: 'weight_update', ok: true };
   }
   const stmt = nativeDb.prepare(

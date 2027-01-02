@@ -4,7 +4,8 @@
  * Implements the "sleep-time compute" pattern inspired by Letta OS: after a
  * session ends, a cheap LLM pass runs in the background to:
  *   1. Merge near-duplicate entries (embedding similarity > 0.85)
- *   2. Prune short-tier stale entries with low quality (7d old, quality < 0.4)
+ *   2. Judge the stale short-tier entries of low quality that Step 3 of the dream is about to
+ *      evict. Runs there, through {@link pruneStaleWithModel}, before the evictions (T16870)
  *   3. Synthesize frequently-cited learnings into higher-quality patterns
  *   4. Extract cross-cutting insights from clusters of related observations
  *
@@ -29,11 +30,11 @@
  *     usable answer came back. With an answer, only pairs the model marked
  *     `merge: true` are merged (a `supersedes` chain with a rollback receipt,
  *     T14639); a pair it did not judge is kept.
- *   - Prune stale (step 2) evicts nothing: every candidate is kept, because
- *     only a model may judge which low-quality entries are worth losing.
- *     `pruneStale.degraded` is set when candidates were kept for this reason,
- *     even when another step's call was answered. With an answer, only the
- *     candidates sent to the model are evicted or preserved.
+ *   - Prune stale (step 2) itself evicts and keeps nothing. If a model is set up, no stale entry ends
+ *     in this run and the step is named as failed; if none is, the dream's own rule decides
+ *     (`pruneStale.decidedBy`). `pruneStale.degraded` is set when there were candidates, even when
+ *     another step's call was answered. With an answer, the candidates sent to the model are
+ *     evicted or kept as it says.
  *   - Strengthen patterns (step 3) and generate insights (step 4) write
  *     nothing without a usable answer.
  *
@@ -60,12 +61,15 @@ import { randomBytes } from 'node:crypto';
 import type { TransportMessage } from '@cleocode/contracts/llm/normalized-response.js';
 import type { ContextEngine } from '@cleocode/contracts/memory/context-engine.js';
 import { executeForRole } from '../llm/role-executor.js';
+import { swallowed } from '../logger.js';
+import { type MemoryEvictionImage, writePlasticityMarkNative } from '../store/memory-accessor.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
 import { brainPageEdges } from '../store/schema/memory-schema.js';
 import { typedAll } from '../store/typed-query.js';
-import { memoryEligibilityClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { storeLearning } from './learnings.js';
 import { storePattern } from './patterns.js';
+import { readMark } from './plasticity-pass.js';
 
 // ============================================================================
 // Constants
@@ -87,23 +91,20 @@ const SLEEP_ROLE = 'consolidation' as const;
 /** Embedding similarity threshold above which two entries are considered duplicates. */
 const DUPLICATE_SIMILARITY_THRESHOLD = 0.85;
 
-/** Minimum age (days) before a short-tier entry can be pruned for low quality. */
-const STALE_AGE_DAYS = 7;
-
-/** Maximum quality score for a short-tier entry to be considered for pruning. */
-const PRUNE_QUALITY_THRESHOLD = 0.4;
-
 /** Minimum citation count to trigger pattern synthesis for a learning. */
 const SYNTHESIS_CITATION_MIN = 3;
 
 /** Maximum tokens for LLM responses. */
 const MAX_RESPONSE_TOKENS = 1024;
 
+/** Key in `brain_schema_meta`: the lessons the last synthesis was made from, as JSON (T16913). */
+const SYNTHESIZED_MARK = 'dream:synthesized-lessons';
+
 /** Source tag written to brain_observations for sleep-consolidation results. */
 const SLEEP_SOURCE = 'sleep-consolidation';
 
 /** Per-run counts of model calls (T13063). */
-interface LlmTracker {
+export interface LlmTracker {
   /** Number of {@link callLlm} calls this run made. */
   attempted: number;
   /** Number of {@link callLlm} calls in this run that returned a usable (parsed) answer. */
@@ -111,9 +112,6 @@ interface LlmTracker {
   /** False when this run may not call a model: every step then keeps its candidates. */
   allowed: boolean;
 }
-
-/** Most prune candidates sent to the model in one call; only these are judged. */
-const PRUNE_JUDGE_BATCH = 20;
 
 // ============================================================================
 // Internal row types
@@ -139,16 +137,6 @@ interface RawLearningRow {
   confidence: number;
   citation_count: number;
   source: string | null;
-  memory_tier: string | null;
-}
-
-/** Minimal pattern row for cluster queries. */
-interface RawPatternRow {
-  id: string;
-  pattern: string;
-  context: string | null;
-  impact: string | null;
-  frequency: number;
   memory_tier: string | null;
 }
 
@@ -241,10 +229,18 @@ export interface PruneStaleResult {
   preserved: number;
   /**
    * True when stale candidates existed but no usable model answer came back
-   * (no credential, a failed call, or a malformed reply), so every candidate
-   * was kept and nothing was evicted (T13063).
+   * (no credential, a failed call, or a malformed reply), so this step kept
+   * and evicted nothing (T13063). {@link PruneStaleResult.decidedBy} says what that means for them.
    */
   degraded?: boolean;
+  /**
+   * Who decided about the stale candidates (T16870): the `model`; the `rule` of Step 3, because
+   * there is no model to ask; or `nobody`, because the model that is set up gave no usable answer,
+   * and then Step 3 ends nothing. Absent when there were no candidates.
+   */
+  decidedBy?: 'model' | 'rule' | 'nobody';
+  /** Receipt of the evictions (T16870); absent when none were made. */
+  receiptPath?: string;
 }
 
 /** Count of changes from the strengthen-patterns step. */
@@ -306,6 +302,8 @@ export interface SleepConsolidationResult {
    * Absent when they ran; `dreamerUpgrade` is then set.
    */
   dreamerUpgradeError?: string;
+  /** Steps that failed, with the reason (T16870). Absent when none did. */
+  failedSteps?: Array<{ step: string; error: string }>;
 }
 
 // ============================================================================
@@ -506,10 +504,12 @@ function cosineSimilarity(a: Uint8Array | null, b: Uint8Array | null): number {
  *
  * @param projectRoot - Project root for brain.db resolution.
  * @param tracker - Run tracker for model calls.
+ * @param maxEnded - Most memories the step may end (T16866).
  */
 async function stepMergeDuplicates(
   projectRoot: string,
   tracker: LlmTracker,
+  maxEnded: number,
 ): Promise<MergeDuplicatesResult> {
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
@@ -562,7 +562,8 @@ async function stepMergeDuplicates(
   if (pairs.length === 0) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
 
   // Ask the LLM for a batch merge decision (max 10 pairs per call)
-  const pairBatch = pairs.slice(0, 10);
+  const pairBatch = pairs.slice(0, Math.min(10, maxEnded));
+  if (pairBatch.length === 0) return { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 };
   const pairDescriptions = pairBatch.map(({ a, b, similarity }, idx) => ({
     pair: idx,
     similarity: Math.round(similarity * 100) / 100,
@@ -739,119 +740,199 @@ async function stepMergeDuplicates(
 // ============================================================================
 
 /**
- * Prune short-tier entries older than STALE_AGE_DAYS with quality < PRUNE_QUALITY_THRESHOLD.
+ * Whether a model is set up for the dream, whatever became of it: the configuration names one, one
+ * was found, or a login is stored. A stopped local model and an expired login are set up as well,
+ * they only do not answer. A local model that no configuration names leaves no trace once it stops.
+ */
+async function hasModel(projectRoot: string): Promise<boolean> {
+  const { resolveLLMForRole } = await import('../llm/role-resolver.js');
+  const { source, credential } = await resolveLLMForRole(SLEEP_ROLE, { projectRoot });
+  if (source !== 'implicit-fallback' || credential) return true;
+  const { listCredentials } = await import('../llm/credentials-store.js');
+  return (await listCredentials()).some(({ disabled }) => disabled !== true);
+}
+
+/** An observation that is good enough to become a lesson or a pattern. */
+export interface PromotedText {
+  id: string;
+  kind: string;
+  date: string;
+  text: string;
+}
+
+/**
+ * Ask the model for the lasting lesson in each of these observations (T16912).
  *
- * Before evicting, asks the LLM whether any entries should be preserved despite
- * their low score. Preserved entries have their quality_score bumped to 0.5 so
- * they survive future prune passes.
+ * The best-rated observations are mostly reports of their day: what shipped, what was filed. Their
+ * words would be wrong as a lesson some weeks later, so only what stays true is taken out of them.
  *
- * With no model answer (no credential, a failed call, or an unparseable
- * reply) nothing is evicted: every candidate is kept and the result is marked
- * `degraded` (T13063). Only the first {@link PRUNE_JUDGE_BATCH} candidates are
- * sent to the model, so only those can be evicted; the rest are kept for a
- * later pass.
+ * @param projectRoot - Project root for the configuration and the credential.
+ * @param tracker - Counts of model calls of the run.
+ * @param observations - The observations to read.
+ * @returns For each id its lesson, or `null` when it holds none; `no-model` when there is no model to
+ *   ask; `no-answer` when there is one, but its answer is missing or unusable.
+ * @example
+ * ```ts
+ * const answer = await distilLessons(root, calls, [{ id: 'O-1', kind: 'learning', date, text }]);
+ * if (answer instanceof Map) answer.get('O-1'); // 'Run the checks before the tag is pushed'
+ * ```
+ */
+export async function distilLessons(
+  projectRoot: string,
+  tracker: LlmTracker,
+  observations: readonly PromotedText[],
+): Promise<Map<string, string | null> | 'no-model' | 'no-answer'> {
+  const { enabled } = await loadSleepConfig(projectRoot).catch(() => ({ enabled: true }));
+  if (!enabled || !tracker.allowed) return 'no-model';
+  const systemPrompt =
+    'You are a lesson writer. Each entry is a note from past work on a software project. Write down ' +
+    'what stays true and helps somebody later: for kind "learning" a fact or a rule, for kind ' +
+    '"pattern" a way of working that proved itself. At most 60 words, understandable without the ' +
+    'note, only what the note says. Progress, versions, counts and plans of that day are no lesson: ' +
+    'answer null for a note that holds nothing else. ' +
+    'Return JSON with every id: {"lessons":[{"id":"...","text":"..." or null}]}. Output JSON only.';
+  const userContent = `Notes:\n${JSON.stringify(
+    observations.map(({ text, ...rest }) => ({ ...rest, text: text.slice(0, 2000) })),
+    null,
+    2,
+  )}`;
+  const waiting = new Set(observations.map(({ id }) => id));
+  const answer = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const lessons = parseJson<{ lessons: Array<{ id: string; text: string | null }> }>(
+      raw,
+    )?.lessons;
+    if (!Array.isArray(lessons)) return null;
+    const usable = lessons.every(
+      (lesson) =>
+        waiting.has(lesson?.id) && (lesson.text === null || typeof lesson.text === 'string'),
+    );
+    return usable ? new Map(lessons.map(({ id, text }) => [id, text?.trim() || null])) : null;
+  });
+  return answer ?? ((await hasModel(projectRoot)) ? 'no-answer' : 'no-model');
+}
+
+/** What the model is shown of one candidate: the text columns of its table. */
+const JUDGED_TEXT: Record<MemoryEvictionImage['table'], string> = {
+  brain_observations: "COALESCE(title, '') || ' ' || COALESCE(narrative, '')",
+  brain_learnings: "insight || ' ' || COALESCE(application, '')",
+  brain_patterns: "pattern || ' ' || COALESCE(context, '')",
+};
+
+/**
+ * Let a model judge the stale short-tier memories that Step 3 of the dream is about to evict.
+ *
+ * It sees exactly those rows: over 7 days old, of low quality, never a decision or a verified one,
+ * the worst first. What it wants to keep moves to the medium tier, so no later run evicts it for
+ * the same reason. The rest is ended under a receipt that is written before the change
+ * (`cleo memory supersede-rollback`).
+ *
+ * With no usable answer it changes nothing, and the result is `degraded` (T13063). If a model is set
+ * up, nobody has decided then, and Step 3 ends nothing in this run; the next dream asks again. If
+ * none is set up or the run may not call one, the rule of Step 3 decides.
+ *
+ * Until T16870 this ran after Step 3 and read a column no store has; the error was swallowed, so
+ * it never judged anything.
  *
  * @param projectRoot - Project root for brain.db resolution.
- * @param tracker - Run tracker for model calls.
+ * @param tracker - Counts of model calls of the run.
+ * @param maxRows - Most memories to judge, so most it may end.
+ * @returns What was ended and kept.
+ * @example
+ * ```ts
+ * const calls = { attempted: 0, answered: 0, allowed: true };
+ * const { pruned, preserved } = await pruneStaleWithModel(root, calls, 50);
+ * ```
  */
-async function stepPruneStale(projectRoot: string, tracker: LlmTracker): Promise<PruneStaleResult> {
+export async function pruneStaleWithModel(
+  projectRoot: string,
+  tracker: LlmTracker,
+  maxRows: number,
+): Promise<PruneStaleResult> {
+  const none: PruneStaleResult = { pruned: 0, preserved: 0 };
+  if (!(await loadSleepConfig(projectRoot).catch(() => ({ enabled: true }))).enabled) return none;
   const { getBrainDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return { pruned: 0, preserved: 0 };
+  if (!nativeDb) return none;
 
-  const staleCutoff = new Date(Date.now() - STALE_AGE_DAYS * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-  let candidates: RawObsRow[];
-  try {
-    candidates = typedAll<RawObsRow>(
+  const { evictStaleMemories, evictWithReceipt } = await import('./stale-eviction.js');
+  const { evicted: stale } = evictStaleMemories(nativeDb, projectRoot, 'short', {
+    dryRun: true,
+    maxRows,
+  });
+  const judged = stale.flatMap(({ table, id }) => {
+    const [row] = typedAll<{
+      updatedAt: string | null;
+      quality: number | null;
+      citations: number | null;
+      age: number | null;
+      text: string;
+    }>(
       nativeDb.prepare(
-        `
-        SELECT id, title, narrative, quality_score, citation_count, memory_tier, created_at, embedding
-        FROM brain_observations
-        WHERE memory_tier = 'short'
-          AND invalid_at IS NULL
-          AND quality_score IS NOT NULL
-          AND quality_score < ?
-          AND created_at < ?
-        ORDER BY quality_score ASC
-        LIMIT 50
-      `,
+        `SELECT updated_at AS updatedAt, quality_score AS quality, citation_count AS citations,
+                CAST(julianday('now') - julianday(${table === 'brain_patterns' ? 'extracted_at' : 'created_at'}) AS INTEGER) AS age,
+                ${JUDGED_TEXT[table]} AS text
+         FROM ${table} WHERE id = ?`,
       ),
-      PRUNE_QUALITY_THRESHOLD,
-      staleCutoff,
+      id,
     );
-  } catch {
-    return { pruned: 0, preserved: 0 };
-  }
-
-  if (candidates.length === 0) return { pruned: 0, preserved: 0 };
-
-  // Ask LLM which entries to preserve despite low quality. Only the rows sent
-  // are judged, so only they may be evicted (T13063).
-  const judged = candidates.slice(0, PRUNE_JUDGE_BATCH);
-  const candidateDescriptions = judged.map((row) => ({
-    id: row.id,
-    age_days: Math.round(
-      (Date.now() - new Date(row.created_at ?? 0).getTime()) / (24 * 60 * 60 * 1000),
-    ),
-    quality: Math.round((row.quality_score ?? 0) * 100) / 100,
-    citations: row.citation_count,
-    text: `${row.title ?? ''} ${row.narrative ?? ''}`.trim().slice(0, 100),
-  }));
+    return row ? [{ ...row, table, id }] : [];
+  });
+  if (judged.length === 0) return none;
 
   const systemPrompt =
     'You are a memory curator. Given a list of low-quality, stale memory entries, ' +
     'decide which ones are worth preserving (i.e. contain unique, non-redundant information ' +
     'that would be hard to reconstruct). Return a JSON array of IDs to preserve: {"preserve":["id1","id2",...]}. ' +
     'Only preserve entries with genuinely unique information. When in doubt, allow eviction.';
-
-  const userContent = `Candidate entries for eviction:\n${JSON.stringify(candidateDescriptions, null, 2)}`;
-
-  interface PreserveDecision {
-    preserve: string[];
-  }
-
+  const userContent = `Candidate entries for eviction:\n${JSON.stringify(
+    judged.map(({ id, age, quality, citations, text }) => ({
+      id,
+      age_days: age,
+      quality: quality === null ? null : Math.round(quality * 100) / 100,
+      citations,
+      text: text.trim().slice(0, 200),
+    })),
+    null,
+    2,
+  )}`;
+  // An answer that names anything but the memories it was shown is no answer: taken literally it
+  // would let all of them go.
+  const shown = new Set<unknown>(judged.map(({ id }) => id));
   const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
-    const decision = parseJson<PreserveDecision>(raw);
-    return decision && Array.isArray(decision.preserve) ? decision : null;
+    const decision = parseJson<{ preserve: string[] }>(raw);
+    return decision &&
+      Array.isArray(decision.preserve) &&
+      decision.preserve.every((id) => shown.has(id))
+      ? decision
+      : null;
   });
-  // Only a model may judge what is worth losing: without a usable answer, keep
-  // every candidate (T13063).
-  if (parsed === null) return { pruned: 0, preserved: 0, degraded: true };
-  const preserveIds = new Set(parsed.preserve);
-
-  let pruned = 0;
-  let preserved = 0;
-
-  for (const row of judged) {
-    if (preserveIds.has(row.id)) {
-      // Bump quality so it won't be pruned next pass
-      try {
-        nativeDb
-          .prepare(`UPDATE brain_observations SET quality_score = 0.5, updated_at = ? WHERE id = ?`)
-          .run(now, row.id);
-        preserved++;
-      } catch {
-        /* best-effort */
-      }
-    } else {
-      try {
-        nativeDb
-          .prepare(`UPDATE brain_observations SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-          .run(now, now, row.id);
-        pruned++;
-      } catch {
-        /* best-effort */
-      }
-    }
+  if (parsed === null) {
+    // Whoever has set up a judge does not lose memories because it was away for a moment.
+    const judge = tracker.allowed && (await hasModel(projectRoot));
+    return { ...none, degraded: true, decidedBy: judge ? 'nobody' : 'rule' };
   }
 
-  return { pruned, preserved };
+  const keep = new Set(parsed.preserve);
+  const { keepJudgedMemoriesNative } = await import('../store/memory-accessor.js');
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const preserved = keepJudgedMemoriesNative(
+    nativeDb,
+    judged.filter(({ id }) => keep.has(id)),
+    now,
+    'kept by the model: unique although of low quality (T16870)',
+  );
+  // A memory that was cited or edited while the model thought is another one now.
+  const drop = judged.filter(
+    ({ table, id, updatedAt, citations }) =>
+      !keep.has(id) &&
+      nativeDb
+        .prepare(`SELECT 1 FROM ${table} WHERE id = ? AND updated_at IS ? AND citation_count IS ?`)
+        .get(id, updatedAt, citations),
+  );
+  if (drop.length === 0) return { pruned: 0, preserved, decidedBy: 'model' };
+  const { changed, receiptPath } = evictWithReceipt(nativeDb, projectRoot, 'evict-model', drop);
+  return { pruned: changed.size, preserved, decidedBy: 'model', receiptPath };
 }
 
 // ============================================================================
@@ -879,49 +960,38 @@ async function stepStrengthenPatterns(
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return { synthesized: 0, patternsGenerated: 0 };
 
-  let candidates: RawLearningRow[];
-  try {
-    candidates = typedAll<RawLearningRow>(
-      nativeDb.prepare(
-        `
-        SELECT id, insight, confidence, citation_count, source, memory_tier
-        FROM brain_learnings
-        WHERE citation_count >= ?
-          AND invalid_at IS NULL
-        ORDER BY citation_count DESC, confidence DESC
-        LIMIT 10
-      `,
-      ),
-      SYNTHESIS_CITATION_MIN,
-    );
-  } catch {
-    return { synthesized: 0, patternsGenerated: 0 };
-  }
+  const candidates = typedAll<RawLearningRow>(
+    nativeDb.prepare(
+      `
+      SELECT id, insight, confidence, citation_count, source, memory_tier
+      FROM brain_learnings
+      WHERE citation_count >= ?
+        AND invalid_at IS NULL
+      ORDER BY citation_count DESC, confidence DESC
+      LIMIT 10
+    `,
+    ),
+    SYNTHESIS_CITATION_MIN,
+  );
+  // The same lessons are not put to the model again in every dream (T16913).
+  const lessons = candidates.map(({ id }) => id).sort();
+  const before = readMark(nativeDb, SYNTHESIZED_MARK);
+  const known = new Set<string>(before === null ? [] : JSON.parse(before));
+  if (lessons.every((id) => known.has(id))) return { synthesized: 0, patternsGenerated: 0 };
 
-  if (candidates.length === 0) return { synthesized: 0, patternsGenerated: 0 };
-
-  // Check if we already have a sleep-consolidation pattern from these
-  // (avoid re-synthesizing the same learnings every session)
-  let existingPatterns: RawPatternRow[];
-  try {
-    existingPatterns = typedAll<RawPatternRow>(
-      nativeDb.prepare(
-        `
-        SELECT id, pattern, context, impact, frequency, memory_tier
-        FROM brain_patterns
-        WHERE source_type = ?
-          AND invalid_at IS NULL
-        ORDER BY frequency DESC
-        LIMIT 5
-      `,
-      ),
-      SLEEP_SOURCE,
-    );
-  } catch {
-    existingPatterns = [];
-  }
-
-  const existingPatternTexts = existingPatterns.map((p) => p.pattern.slice(0, 80)).join('; ');
+  // What exists already, whoever made it: the table does not say which ones a dream built. Until
+  // T16913 this asked for a column no store has, so the model was told that there are none.
+  const existingPatterns = typedAll<{ pattern: string }>(
+    nativeDb.prepare(
+      `
+      SELECT pattern FROM brain_patterns
+      WHERE invalid_at IS NULL${autoRowExclusionClause('patterns', 'brain_patterns')}
+      ORDER BY frequency DESC, extracted_at DESC, id
+      LIMIT 30
+    `,
+    ),
+  );
+  const existingPatternTexts = existingPatterns.map((p) => p.pattern.slice(0, 120)).join('; ');
 
   const learningDescriptions = candidates.map((l) => ({
     id: l.id,
@@ -969,10 +1039,11 @@ async function stepStrengthenPatterns(
         source: SLEEP_SOURCE,
       });
       if (saved.stored) patternsGenerated++;
-    } catch {
-      /* best-effort */
+    } catch (err) {
+      console.warn('[sleep-consolidation] a pattern was not stored:', err);
     }
   }
+  writePlasticityMarkNative(nativeDb, SYNTHESIZED_MARK, JSON.stringify(lessons));
 
   return { synthesized: candidates.length, patternsGenerated };
 }
@@ -1013,26 +1084,21 @@ async function stepGenerateInsights(
     text: string;
   }
 
-  let observations: TextRow[];
-  try {
-    observations = typedAll<TextRow>(
-      nativeDb.prepare(
-        `
-        SELECT id,
-               COALESCE(title, '') || ' ' || COALESCE(narrative, '') AS text
-        FROM brain_observations
-        WHERE created_at >= ?${memoryEligibilityClause('observations')}
-          AND (source_type IS NULL OR source_type NOT IN (?, 'observer-compressed'))
-        ORDER BY quality_score DESC
-        LIMIT 60
-      `,
-      ),
-      recent14d,
-      SLEEP_SOURCE,
-    );
-  } catch {
-    return { clustersProcessed: 0, insightsStored: 0 };
-  }
+  const observations = typedAll<TextRow>(
+    nativeDb.prepare(
+      `
+      SELECT id,
+             COALESCE(title, '') || ' ' || COALESCE(narrative, '') AS text
+      FROM brain_observations
+      WHERE created_at >= ?${memoryEligibilityClause('observations')}
+        AND (source_type IS NULL OR source_type NOT IN (?, 'observer-compressed'))
+      ORDER BY quality_score DESC
+      LIMIT 60
+    `,
+    ),
+    recent14d,
+    SLEEP_SOURCE,
+  );
 
   if (observations.length < 5) return { clustersProcessed: 0, insightsStored: 0 };
 
@@ -1169,7 +1235,8 @@ async function stepGenerateInsights(
           SLEEP_SOURCE,
           now,
         );
-    } catch {
+    } catch (err) {
+      swallowed('sleep-consolidation.stepGenerateInsights', err);
       /* best-effort */
     }
   }
@@ -1193,7 +1260,8 @@ async function stepGenerateInsights(
  *
  * Steps (in order):
  *   1. Merge duplicates — embedding similarity proposes pairs; only the LLM's decision merges
- *   2. Prune stale — evict low-quality short-tier entries; LLM may preserve some
+ *   2. Prune stale — already done inside Step 3 of the dream, see {@link pruneStaleWithModel};
+ *      its result is passed in as `earlier`
  *   3. Strengthen patterns — synthesize frequently-cited learnings into patterns
  *   4. Generate insights — extract cross-cutting insights from observation clusters
  *
@@ -1208,6 +1276,9 @@ async function stepGenerateInsights(
  *   compressed via {@link ContextEngine.compress} before being sent to the LLM,
  *   staying within the model's context window. When absent, raw payloads are
  *   used unchanged (the existing behaviour).
+ * @param callModels - Whether the steps may call a model; false is the degraded run above.
+ * @param maxEnded - Most memories Step 1 may end (T16866).
+ * @param earlier - What the model prune did in this dream, and the model calls it made.
  * @returns Aggregated result counts from each step.
  * @throws {SleepMergeAbortedError} When a merge rollback failed inside a caller
  *   transaction; its `mergeDuplicates.failed` counts the failed pairs.
@@ -1216,6 +1287,8 @@ export async function runSleepConsolidation(
   projectRoot: string,
   contextEngine?: ContextEngine,
   callModels = true,
+  maxEnded = Number.POSITIVE_INFINITY,
+  earlier: { pruneStale?: PruneStaleResult; calls?: LlmTracker } = {},
 ): Promise<SleepConsolidationResult> {
   const empty: SleepConsolidationResult = {
     ran: false,
@@ -1238,32 +1311,31 @@ export async function runSleepConsolidation(
     return empty;
   }
 
-  const tracker: LlmTracker = { attempted: 0, answered: 0, allowed: callModels };
+  const tracker: LlmTracker = earlier.calls ?? { attempted: 0, answered: 0, allowed: callModels };
   const result: SleepConsolidationResult = {
     ran: true,
     degraded: false,
     mergeDuplicates: { merged: 0, llmDecisions: 0, failed: 0, skipped: 0 },
-    pruneStale: { pruned: 0, preserved: 0 },
+    pruneStale: earlier.pruneStale ?? { pruned: 0, preserved: 0 },
     strengthenPatterns: { synthesized: 0, patternsGenerated: 0 },
     generateInsights: { clustersProcessed: 0, insightsStored: 0 },
   };
 
+  const failed = (step: string, err: unknown): void => {
+    result.failedSteps ??= [];
+    result.failedSteps.push({ step, error: err instanceof Error ? err.message : String(err) });
+  };
+
   // Step 1: Merge duplicates
   try {
-    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker);
+    result.mergeDuplicates = await stepMergeDuplicates(projectRoot, tracker, maxEnded);
   } catch (err) {
     // A doomed caller transaction: run no further step, so nothing more lands
     // in it, and let the caller roll it back (T14653).
     if (err instanceof SleepMergeAbortedError) throw err;
     console.warn('[sleep-consolidation] Step 1 (merge duplicates) failed:', err);
     result.mergeDuplicates.error = err instanceof Error ? err.message : String(err);
-  }
-
-  // Step 2: Prune stale
-  try {
-    result.pruneStale = await stepPruneStale(projectRoot, tracker);
-  } catch (err) {
-    console.warn('[sleep-consolidation] Step 2 (prune stale) failed:', err);
+    failed('merge duplicates', err);
   }
 
   // Step 3: Strengthen patterns
@@ -1271,6 +1343,7 @@ export async function runSleepConsolidation(
     result.strengthenPatterns = await stepStrengthenPatterns(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 3 (strengthen patterns) failed:', err);
+    failed('strengthen patterns', err);
   }
 
   // Step 4: Generate insights
@@ -1278,6 +1351,7 @@ export async function runSleepConsolidation(
     result.generateInsights = await stepGenerateInsights(projectRoot, tracker, contextEngine);
   } catch (err) {
     console.warn('[sleep-consolidation] Step 4 (generate insights) failed:', err);
+    failed('generate insights', err);
   }
 
   // Steps 5-7: Wave 6 Dreamer Upgrade — Bayesian surprisal + RPTree + specialists
@@ -1290,6 +1364,7 @@ export async function runSleepConsolidation(
     // T14748: keep the reason (e.g. E_BRAIN_STORE_MISSING) on the result.
     result.dreamerUpgradeError = err instanceof Error ? err.message : String(err);
     console.warn('[sleep-consolidation] Wave 6 dreamer upgrade failed:', err);
+    failed('dreamer upgrade', err);
   }
 
   result.degraded = tracker.attempted > 0 && tracker.answered === 0;

@@ -1,7 +1,7 @@
 {
   "note": "Raw SQL writes on SYNCING cleo.db tables outside the sanctioned accessor (T12332, T12343). Non-sync writers are exempt per (file, table) in the script, not here. Counts may only DECREASE, and a decrease must be recorded here. Regenerate with: node scripts/lint-no-raw-table-writes.mjs --update-baseline",
-  "totalFindings": 118,
-  "files": 47,
+  "totalFindings": 110,
+  "files": 46,
   "counts": {
     "packages/core/src/agents/seed-install.ts": {
       "agent_registry_agents": 1
@@ -35,14 +35,11 @@
       "brain_backfill_runs": 3,
       "brain_page_nodes": 2
     },
-    "packages/core/src/memory/brain-consolidator.ts": {
-      "brain_patterns": 2
-    },
     "packages/core/src/memory/brain-lifecycle.ts": {
       "brain_consolidation_events": 1,
       "brain_learnings": 1,
       "brain_page_edges": 2,
-      "brain_promotion_log": 4
+      "brain_promotion_log": 2
     },
     "packages/core/src/memory/brain-page-nodes.ts": {
       "brain_page_edges": 1,
@@ -50,10 +47,10 @@
     },
     "packages/core/src/memory/brain-stdp.ts": {
       "brain_modulators": 1,
-      "brain_page_edges": 4,
+      "brain_page_edges": 3,
       "brain_plasticity_events": 2,
       "brain_retrieval_log": 1,
-      "brain_weight_history": 3
+      "brain_weight_history": 2
     },
     "packages/core/src/memory/brain-stub-prune.ts": {
       "brain_observations": 2
@@ -98,7 +95,7 @@
       "session_narrative": 1
     },
     "packages/core/src/memory/sleep-consolidation.ts": {
-      "brain_observations": 5
+      "brain_observations": 3
     },
     "packages/core/src/memory/specialists.ts": {
       "brain_decisions": 1,

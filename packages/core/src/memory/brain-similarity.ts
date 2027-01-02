@@ -10,6 +10,7 @@
  */
 
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
+import { swallowed } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import {
@@ -45,7 +46,19 @@ export interface SimilarityResult {
 // ID prefix -> table type
 // ============================================================================
 
-function parseIdPrefix(id: string): 'decision' | 'pattern' | 'learning' | 'observation' | null {
+/**
+ * The kind of memory an entry id belongs to, by its prefix.
+ *
+ * @param id - Entry id, such as `D11294` or `O-3fc4709d`.
+ * @returns The kind, which is also the prefix of its graph node; null when unknown.
+ * @example
+ * ```ts
+ * parseIdPrefix('L-15b3dad6'); // 'learning'
+ * ```
+ */
+export function parseIdPrefix(
+  id: string,
+): 'decision' | 'pattern' | 'learning' | 'observation' | null {
   if (id.startsWith('D-') || /^D\d/.test(id)) return 'decision';
   if (id.startsWith('P-') || /^P\d/.test(id)) return 'pattern';
   if (id.startsWith('L-') || /^L\d/.test(id)) return 'learning';
@@ -245,7 +258,8 @@ export async function searchSimilarWithStatus(
           break;
         }
       }
-    } catch {
+    } catch (err) {
+      swallowed('brain-similarity.searchSimilarWithStatus', err);
       // Skip entries that fail to resolve
     }
   }

@@ -20,6 +20,7 @@
  * @epic T991
  */
 
+import { swallowed } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 
 // ---------------------------------------------------------------------------
@@ -116,7 +117,8 @@ export async function strengthenNexusCoAccess(
   // (safety net for databases that haven't run the T11545 migration yet).
   try {
     nativeDb.prepare('SELECT relation_id FROM nexus_relation_weights LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('nexus-plasticity.strengthenNexusCoAccess', err);
     // Table not present — migration hasn't run yet. No-op gracefully.
     return { strengthened: 0, skipped: 0 };
   }
@@ -151,7 +153,8 @@ export async function strengthenNexusCoAccess(
       } else {
         skipped++;
       }
-    } catch {
+    } catch (err) {
+      swallowed('nexus-plasticity.strengthenNexusCoAccess', err);
       // Best-effort per pair — do not abort the whole batch.
       skipped++;
     }
@@ -235,7 +238,8 @@ export async function applyPlasticityDecay(now: Date = new Date()): Promise<Plas
   // Verify the partitioned plasticity table exists before attempting updates.
   try {
     nativeDb.prepare('SELECT weight, last_accessed_at FROM nexus_relation_weights LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('nexus-plasticity.applyPlasticityDecay', err);
     // Table not present — migration hasn't run yet. No-op gracefully.
     return {
       updated: 0,
@@ -258,7 +262,8 @@ export async function applyPlasticityDecay(now: Date = new Date()): Promise<Plas
         .prepare('SELECT value FROM nexus_schema_meta WHERE key = ?')
         .get(PLASTICITY_LAST_DECAY_KEY) as { value: string } | undefined;
       lastDecayAt = row?.value ?? null;
-    } catch {
+    } catch (err) {
+      swallowed('nexus-plasticity.applyPlasticityDecay', err);
       // No meta table (pre-migration store): decay from last access only.
     }
     const result = nativeDb
@@ -277,13 +282,15 @@ export async function applyPlasticityDecay(now: Date = new Date()): Promise<Plas
            ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
         )
         .run(PLASTICITY_LAST_DECAY_KEY, nowIso);
-    } catch {
+    } catch (err) {
+      swallowed('nexus-plasticity.applyPlasticityDecay', err);
       // No meta table (pre-migration store): nothing to stamp.
     }
     if (ownsTransaction) nativeDb.exec('COMMIT');
     const updated = typeof result.changes === 'number' ? result.changes : 0;
     return { updated, halfLifeDays, decayPerDay };
-  } catch {
+  } catch (err) {
+    swallowed('nexus-plasticity.applyPlasticityDecay', err);
     if (ownsTransaction && nativeDb.isTransaction) nativeDb.exec('ROLLBACK');
     // Best-effort: if the query fails, return zeros
     return { updated: 0, halfLifeDays, decayPerDay };
@@ -295,6 +302,7 @@ export async function applyPlasticityDecay(now: Date = new Date()): Promise<Plas
 // ---------------------------------------------------------------------------
 
 interface RetrievalLogRow {
+  id: number;
   entry_ids: string;
 }
 
@@ -324,7 +332,9 @@ function parseEntryIds(raw: string): string[] {
 
 /**
  * Extract nexus node ID pairs from the brain_retrieval_log that were
- * co-retrieved in the same search session.
+ * co-retrieved in the same search session, from the retrievals no earlier call gave out (T16868):
+ * up to 1,000, the oldest first. They are marked as counted here, before their weights are written
+ * to the global store, so a run that is killed in between loses them and counts none twice.
  *
  * Used by Step 6b in runConsolidation to derive which nexus edges to
  * strengthen from recent BRAIN retrieval activity.
@@ -355,7 +365,8 @@ export async function extractNexusPairsFromRetrievalLog(
   // Check if retrieval log table exists.
   try {
     nativeDb.prepare('SELECT 1 FROM brain_retrieval_log LIMIT 1').get();
-  } catch {
+  } catch (err) {
+    swallowed('nexus-plasticity.extractNexusPairsFromRetrievalLog', err);
     return [];
   }
 
@@ -366,17 +377,23 @@ export async function extractNexusPairsFromRetrievalLog(
     .replace('T', ' ')
     .slice(0, 19);
 
-  let rows: RetrievalLogRow[] = [];
-  try {
-    rows = typedAll<RetrievalLogRow>(
-      nativeDb.prepare(
-        `SELECT entry_ids FROM brain_retrieval_log WHERE created_at >= ? LIMIT 1000`,
-      ),
-      cutoff,
-    );
-  } catch {
-    return [];
-  }
+  const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
+    './plasticity-pass.js'
+  );
+  const { ownRetrievalsSql } = await import('./learned-links.js');
+  const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.nexus });
+  const rows = typedAll<RetrievalLogRow>(
+    nativeDb.prepare(
+      `SELECT id, entry_ids FROM brain_retrieval_log
+       WHERE id > ? AND created_at >= ?${ownRetrievalsSql(nativeDb)} ORDER BY id LIMIT 1000`,
+    ),
+    countedRetrievals(nativeDb, 'nexus').id,
+    cutoff,
+  );
+  const last = rows[rows.length - 1];
+  if (!last || !(await batches.next())) return [];
+  batches.at(String(last.id));
+  batches.close();
 
   // Build deduplicated pair set: canonical order (a < b) to avoid duplicates.
   const seen = new Set<string>();

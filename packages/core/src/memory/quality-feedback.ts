@@ -34,6 +34,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { isTaskId } from '@cleocode/contracts/task-id.js';
 import { readPortableProjectId } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
+import { swallowed } from '../logger.js';
 import { captureProjectScope, resolveStoreOwnerRoot, worktreeScope } from '../project-scope.js';
 import { typedAll, typedGet } from '../store/typed-query.js';
 
@@ -117,7 +118,8 @@ async function ensureUsageLogTable(projectRoot: string): Promise<void> {
 
   try {
     createUsageLogTable(nativeDb);
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.ensureUsageLogTable', err);
     // best-effort: DDL failures are non-fatal
   }
 }
@@ -476,7 +478,8 @@ export async function trackMemoryUsage(
 
   try {
     usageInsert(nativeDb).run(entryId, taskId ?? null, used ? 1 : 0, outcome, now);
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.trackMemoryUsage', err);
     // best-effort
   }
 }
@@ -667,7 +670,8 @@ export async function correlateOutcomes(projectRoot: string): Promise<CorrelateO
         .run(cutoffDate);
 
       flaggedForPruning += (result as { changes: number }).changes ?? 0;
-    } catch {
+    } catch (err) {
+      swallowed('quality-feedback.correlateOutcomes', err);
       // best-effort
     }
   }
@@ -744,7 +748,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
       ),
     );
     uniqueEntriesRetrieved = uniqueCount[0]?.cnt ?? 0;
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // brain_retrieval_log not yet created — harmless
   }
 
@@ -761,7 +766,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
     const total = totalUsage[0]?.cnt ?? 0;
     const used = usedCount[0]?.cnt ?? 0;
     usageRate = total > 0 ? used / total : 0;
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // brain_usage_log not yet created
   }
 
@@ -815,7 +821,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
         citationCount: r.citation_count,
       });
     }
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // best-effort
   }
 
@@ -873,7 +880,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
         qualityScore: r.quality_score,
       });
     }
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // best-effort
   }
 
@@ -912,7 +920,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
         high: rows[0].high ?? 0,
       };
     }
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // best-effort
   }
 
@@ -950,7 +959,8 @@ export async function getMemoryQualityReport(projectRoot: string): Promise<Memor
         tierDistribution.unknown += r.cnt;
       }
     }
-  } catch {
+  } catch (err) {
+    swallowed('quality-feedback.getMemoryQualityReport', err);
     // memory_tier column may not exist on older schemas
   }
 
