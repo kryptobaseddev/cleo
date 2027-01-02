@@ -10,6 +10,7 @@ members = [
     "crates/lafs-core",
     "crates/lafs-napi",
     "crates/nexus-core",
+    "crates/nexus-core/grammars/typescript",
     "crates/worktree-napi",
     "crates/worktrunk-core",
     "crates/integration-tests",

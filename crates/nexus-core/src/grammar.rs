@@ -490,8 +490,8 @@ impl GrammarId {
 
     fn language(self) -> Language {
         match self {
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::TypeScript => nexus_grammar_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx => nexus_grammar_typescript::LANGUAGE_TSX.into(),
             Self::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),

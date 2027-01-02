@@ -452,6 +452,10 @@ fn valid_code_that_upstream_rejects_is_read_whole() {
         ),
         ("zero byte in a template", "const a = `${b}\0${c}`;"),
         ("zero byte in a text", "const a = 'b\0';"),
+        (
+            "text that only a tag can read",
+            "const a = String.raw`\\u \\x`;",
+        ),
         ("using", "using a = open();"),
         ("satisfies", "const a = { b: 1 } satisfies C;"),
     ] {
