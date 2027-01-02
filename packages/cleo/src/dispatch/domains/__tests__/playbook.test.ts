@@ -3,7 +3,8 @@
  *
  * Exercises the handler against a real in-memory `node:sqlite` DB with the
  * T889 playbook migration applied. The AgentDispatcher is stubbed inline so
- * every test is deterministic and hermetic — no `@cleocode/*` module mocks.
+ * every test is deterministic and hermetic — no `@cleocode/*` module mocks, but
+ * for the start of a worker in the test of the default dispatcher (T16855).
  *
  * @task T935
  */
@@ -25,6 +26,7 @@ import {
   createPlaybookApproval,
   listPlaybookApprovals,
 } from '@cleocode/playbooks';
+import type { orchestrateSpawnExecute } from '@cleocode/runtime/gateway';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
 import { routeUnary } from '@cleocode/runtime/gateway/http';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -139,6 +141,28 @@ edges:
     to: second
 `;
 
+/** Works on the task of the run, then on another task of the same run. */
+const TWO_TASKS_PLAYBOOK_YAML = `
+version: "1.0"
+name: two-tasks
+nodes:
+  - id: build
+    type: agentic
+    agent: worker
+  - id: next-task
+    type: deterministic
+    command: echo
+    args: [next]
+  - id: build-next
+    type: agentic
+    agent: worker
+edges:
+  - from: build
+    to: next-task
+  - from: next-task
+    to: build-next
+`;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -226,6 +250,42 @@ describe('T935 PlaybookHandler — run/status/resume/list integration', () => {
     expect(finalContext.epicId).toBe('T999');
     expect(finalContext.research_done).toBe(true);
     expect(finalContext.ship_done).toBe(true);
+  });
+
+  it('playbook.run — a step that waited for a worker to the limit does not wait again, a step of another task does (T16855)', async () => {
+    writeFileSync(join(tmpPlaybookDir, 'two-tasks.cantbook'), TWO_TASKS_PLAYBOOK_YAML);
+    delete __playbookRuntimeOverrides.dispatcher;
+    __playbookRuntimeOverrides.deterministicRunner = {
+      run: async () => ({ status: 'success', output: { taskId: 'T2' } }),
+    };
+    const starts: { taskId: string; waits: boolean }[] = [];
+    vi.doMock('@cleocode/runtime/gateway', () => ({
+      orchestrateSpawnExecute: async (
+        ...[taskId, , , , , opts]: Parameters<typeof orchestrateSpawnExecute>
+      ) => {
+        starts.push({ taskId, waits: opts?.waitForWorker !== undefined });
+        if (starts.length > 1) return { success: true, data: {} };
+        // The worker of T1 outlasts the longest wait, so the start refuses.
+        opts?.waitForWorker?.onLimit?.();
+        return { success: false, error: { code: 'E_WORKER_RUNNING', message: 'still works' } };
+      },
+    }));
+    try {
+      const result = await handler.mutate(
+        'run',
+        { name: 'two-tasks', context: JSON.stringify({ taskId: 'T1', isolation: true }) },
+        'cli',
+      );
+      expect(result.data).toMatchObject({ terminalStatus: 'completed' });
+    } finally {
+      vi.doUnmock('@cleocode/runtime/gateway');
+      delete __playbookRuntimeOverrides.deterministicRunner;
+    }
+    expect(starts).toEqual([
+      { taskId: 'T1', waits: true },
+      { taskId: 'T1', waits: false },
+      { taskId: 'T2', waits: true },
+    ]);
   });
 
   it('playbook.run — missing playbook file returns E_NOT_FOUND envelope', async () => {
