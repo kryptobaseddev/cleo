@@ -194,7 +194,15 @@ describe('T16857: choosers', () => {
     expect(none.words).toBeGreaterThan(0);
   });
 
-  it.each(Object.keys(BROKEN_CHOOSERS))('catches %s', async (name) => {
+  // This one prepares nothing: it reads the questions and the whole store again at each of its
+  // 16,000 calls. That is ten times the work of the others, and a busy machine needs over a minute.
+  const SLOW = 'knows_the_questions';
+  const isCaught = async (name) =>
     expect(await checkBrokenChooser(name)).toMatchObject({ caught: true });
-  }, 60_000);
+  it.each(Object.keys(BROKEN_CHOOSERS).filter((name) => name !== SLOW))(
+    'catches %s',
+    isCaught,
+    60_000,
+  );
+  it(`catches ${SLOW}`, () => isCaught(SLOW), 180_000);
 });
