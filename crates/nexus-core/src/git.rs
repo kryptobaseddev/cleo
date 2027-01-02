@@ -19,6 +19,55 @@ const RETRY_FACTOR: u32 = 4;
 /// Name of the setting, for the message. The host reads it, not this crate.
 const SETTING: &str = "CLEO_NEXUS_GIT_TIMEOUT_MS";
 
+/// What is switched off for every call. A repository can name programs in its
+/// own settings, and a scan must never start one. Only two commands are called,
+/// `ls-files` and `config`; what they can reach is marked with *.
+///
+/// The names hold no `=`, so `-c` is safe, and every version of Git knows it.
+const SWITCHED_OFF: &[&str] = &[
+    // * Asked for changed files whenever the index is read.
+    "core.fsmonitor=false",
+    "core.hooksPath=/dev/null",
+    // * A clone that left out objects fetches them when they are needed, through
+    // whatever program the address names.
+    "protocol.allow=never",
+    "core.sshCommand=false",
+    "core.gitProxy=",
+    "core.alternateRefsCommand=",
+    "credential.helper=",
+    "core.askPass=",
+    "core.pager=cat",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "submodule.recurse=false",
+];
+
+/// Variables for every call, for what no setting can switch off.
+const ENVIRONMENT: &[(&str, &str)] = &[
+    // This list wins over `protocol.<name>.allow` of a repository, and there is
+    // no transport of this name. Nothing here needs the network.
+    ("GIT_ALLOW_PROTOCOL", "none"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ASKPASS", ""),
+    ("SSH_ASKPASS", ""),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+    ("GCM_INTERACTIVE", "never"),
+    ("LC_ALL", "C"),
+];
+
+/// The only variables of Git that are passed on. All others could name another
+/// repository, other settings or a program.
+const PASSED_ON: &[&str] = &[
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+/// Git ends with this when it does not know an option.
+const UNKNOWN_OPTION: i32 = 129;
+
 /// Paths that Git tracks below a folder.
 #[derive(Default)]
 pub(crate) struct Tracked {
@@ -83,8 +132,17 @@ pub(crate) struct Call<'a> {
 
 /// Lists what Git tracks below the root. `None` when Git is not installed.
 pub(crate) fn tracked(call: Call<'_>) -> Result<Option<Tracked>, ScanError> {
-    let list = run(call, &["ls-files", "-z", "--cached"])?;
-    Ok(list.map(|list| Tracked::from_list(&list)))
+    // With `--sparse` a folder that is not checked out stays one entry. Without
+    // it Git reads its objects, which a partial clone may not have.
+    let sparse = ["ls-files", "-z", "--cached", "--sparse"];
+    let mut reply = run(call, &sparse)?;
+    if matches!(reply, Reply::UnknownOption) {
+        reply = run(call, &sparse[..3])?;
+    }
+    Ok(match reply {
+        Reply::Text(list) => Some(Tracked::from_list(&list)),
+        Reply::UnknownOption | Reply::NoGit => None,
+    })
 }
 
 /// Settings of Git that decide what is ignored.
@@ -101,7 +159,10 @@ pub(crate) struct Settings {
 pub(crate) fn settings(call: Call<'_>) -> Result<Settings, ScanError> {
     let names = "^core\\.(excludesfile|ignorecase)$";
     let args = ["config", "--path", "--null", "--get-regexp", names];
-    let text = run(call, &args)?.unwrap_or_default();
+    let text = match run(call, &args)? {
+        Reply::Text(text) => text,
+        Reply::UnknownOption | Reply::NoGit => Vec::new(),
+    };
     let mut excludes = None;
     let mut ignore_case = false;
     // The last value of a name counts.
@@ -129,23 +190,22 @@ pub(crate) fn settings(call: Call<'_>) -> Result<Settings, ScanError> {
     })
 }
 
-/// How one call ended.
-enum Answer {
+/// What Git said.
+enum Reply {
     Text(Vec<u8>),
-    Late,
+    /// This version does not know an option.
+    UnknownOption,
+    /// Git is not installed.
     NoGit,
 }
 
-/// Asks Git, and once more with more time when it was late. `None` when Git is
-/// not installed.
-fn run(call: Call<'_>, args: &[&str]) -> Result<Option<Vec<u8>>, ScanError> {
+/// Asks Git, and once more with more time when it was late.
+fn run(call: Call<'_>, args: &[&str]) -> Result<Reply, ScanError> {
     let limit = call.limit;
     let retry = limit.saturating_mul(RETRY_FACTOR);
     for limit in [limit, retry] {
-        match attempt(Call { limit, ..call }, args)? {
-            Answer::Text(output) => return Ok(Some(output)),
-            Answer::NoGit => return Ok(None),
-            Answer::Late => {}
+        if let Some(reply) = attempt(Call { limit, ..call }, args)? {
+            return Ok(reply);
         }
     }
     Err(ScanError::Git {
@@ -159,34 +219,31 @@ fn run(call: Call<'_>, args: &[&str]) -> Result<Option<Vec<u8>>, ScanError> {
     })
 }
 
-/// Runs Git once.
-fn attempt(call: Call<'_>, args: &[&str]) -> Result<Answer, ScanError> {
+/// Runs Git once. `None` when the time was over. Every call goes through here.
+fn attempt(call: Call<'_>, args: &[&str]) -> Result<Option<Reply>, ScanError> {
     let failed = |what: String| ScanError::Git {
         message: format!("`git {}` failed: {what}", args.join(" ")),
     };
     let mut command = Command::new("git");
-    // A monitor that a repository names is a program of its own. Nothing here
-    // needs it, and a scan must not run it.
-    command.arg("-C").arg(call.root);
-    command.args(["-c", "core.fsmonitor=false"]).args(args);
-    // A hook sets these for its own repository; here another one is asked.
-    for name in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_PREFIX",
-        "GIT_COMMON_DIR",
-    ] {
-        command.env_remove(name);
+    command.arg("--no-pager").arg("-C").arg(call.root);
+    for setting in SWITCHED_OFF {
+        command.args(["-c", setting]);
     }
-    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command.args(args);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy().to_ascii_uppercase();
+        if text.starts_with("GIT_") && !PASSED_ON.contains(&text.as_str()) {
+            command.env_remove(&name);
+        }
+    }
+    command.envs(ENVIRONMENT.iter().copied());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Answer::NoGit),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Some(Reply::NoGit)),
         Err(error) => return Err(failed(error.to_string())),
     };
     let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -215,7 +272,7 @@ fn attempt(call: Call<'_>, args: &[&str]) -> Result<Answer, ScanError> {
                 if (call.is_over)() {
                     return Err(ScanError::Cancelled);
                 }
-                return Ok(Answer::Late);
+                return Ok(None);
             }
             Ok(None) => {
                 thread::sleep(pause);
@@ -228,12 +285,15 @@ fn attempt(call: Call<'_>, args: &[&str]) -> Result<Answer, ScanError> {
         let text = errors.join().unwrap_or_default();
         // `git config` ends with 1 when the setting is not there.
         if status.code() == Some(1) && text.is_empty() {
-            return Ok(Answer::Text(Vec::new()));
+            return Ok(Some(Reply::Text(Vec::new())));
+        }
+        if status.code() == Some(UNKNOWN_OPTION) {
+            return Ok(Some(Reply::UnknownOption));
         }
         return Err(failed(String::from_utf8_lossy(&text).trim().to_owned()));
     }
     match output.join() {
-        Ok(Ok(bytes)) => Ok(Answer::Text(bytes)),
+        Ok(Ok(bytes)) => Ok(Some(Reply::Text(bytes))),
         Ok(Err(error)) => Err(failed(error.to_string())),
         Err(_) => Err(failed("its output could not be read".to_owned())),
     }

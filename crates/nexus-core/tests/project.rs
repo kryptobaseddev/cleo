@@ -709,3 +709,264 @@ fn a_guessed_import_name_is_marked() {
         "named example.org/go-redis/v9#* as redis"
     );
 }
+
+/// Programs that a repository names, and a file that shows which one ran.
+#[cfg(unix)]
+struct Trap {
+    folder: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Trap {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = project(&[("repo/.keep", "")]);
+        let program = folder.path().join("program");
+        let mark = folder.path().join("was-run");
+        let text = format!(
+            "#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 1\n",
+            mark.display()
+        );
+        fs::write(&program, text).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(folder.path().join("hooks")).unwrap();
+        for hook in [
+            "post-index-change",
+            "fsmonitor-watchman",
+            "pre-auto-gc",
+            "post-checkout",
+        ] {
+            fs::copy(&program, folder.path().join("hooks").join(hook)).unwrap();
+        }
+        Self { folder }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.folder.path().join(name).to_str().unwrap().to_owned()
+    }
+
+    /// Makes a repository that names the program wherever Git allows one.
+    fn set(&self, root: &Path) {
+        for (path, text) in [
+            ("a.ts", ""),
+            ("tracked.ts", ""),
+            ("secret.ts", ""),
+            (".gitignore", "tracked.ts\n"),
+            (".gitattributes", "* filter=trap diff=trap\n"),
+            ("rules", "secret.ts\n"),
+        ] {
+            put(root, path, text.as_bytes());
+        }
+        git(root, &["init", "--quiet"]);
+        git(root, &["add", "--force", "tracked.ts"]);
+        // Written by hand: Git would already run what it reads.
+        let (program, hooks) = (self.path("program"), self.path("hooks"));
+        let included = self.path("included");
+        fs::write(&included, format!("[core]\n\tfsmonitor = {program}\n")).unwrap();
+        let settings = format!(
+            "[core]
+\tfsmonitor = {program}
+\thooksPath = {hooks}
+\tsshCommand = {program}
+\tgitProxy = {program}
+\talternateRefsCommand = {program}
+\taskPass = {program}
+\tpager = {program}
+\teditor = {program}
+\texcludesFile = {}
+[pager]
+\tls-files = {program}
+\tconfig = {program}
+[alias]
+\tls-files = !{program}
+\tconfig = !{program}
+[filter \"trap\"]
+\tclean = {program}
+\tsmudge = {program}
+\tprocess = {program}
+\trequired = true
+[diff]
+\texternal = {program}
+[diff \"trap\"]
+\tcommand = {program}
+\ttextconv = {program}
+[credential]
+\thelper = !{program}
+[include]
+\tpath = {included}
+",
+            root.join("rules").display()
+        );
+        self.append(root, &settings);
+        // The file is newer than what the index knows of it.
+        put(root, "tracked.ts", b"const changed = 1;");
+    }
+
+    /// Makes a repository that lacks an object, and names a program that fetches.
+    fn set_partial(&self, root: &Path) {
+        put(root, "in/a.ts", b"");
+        put(root, "out/b.ts", b"");
+        git(root, &["init", "--quiet"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "one"]);
+        git(
+            root,
+            &["sparse-checkout", "init", "--cone", "--sparse-index"],
+        );
+        git(root, &["sparse-checkout", "set", "in"]);
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "HEAD:out"])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(output.stdout).unwrap();
+        let (folder, name) = id.trim().split_at(2);
+        fs::remove_file(root.join(".git/objects").join(folder).join(name)).unwrap();
+        let settings = format!(
+            "[core]
+\trepositoryformatversion = 1
+[extensions]
+\tpartialClone = origin
+[remote \"origin\"]
+\turl = \"ext::{} %S\"
+\tpromisor = true
+[protocol \"ext\"]
+\tallow = always
+",
+            self.path("program")
+        );
+        self.append(root, &settings);
+    }
+
+    fn append(&self, root: &Path, settings: &str) {
+        let file = root.join(".git/config");
+        let before = fs::read_to_string(&file).unwrap();
+        fs::write(file, before + settings).unwrap();
+    }
+
+    /// What ran since the last time.
+    fn ran(&self) -> Option<String> {
+        let mark = self.folder.path().join("was-run");
+        let text = fs::read_to_string(&mark).ok();
+        let _ = fs::remove_file(mark);
+        text
+    }
+
+    /// Shows that the trap works: the same question without any care.
+    fn springs(&self, root: &Path) {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "-z", "--cached"])
+            .output()
+            .unwrap();
+        assert!(
+            self.ran().is_some(),
+            "the trap in {} does nothing",
+            root.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scan_starts_no_program_that_a_repository_names() {
+    let trap = Trap::new();
+    let root = trap.folder.path().join("repo");
+    trap.set(&root);
+    trap.set(&root.join("nested"));
+    trap.springs(&root);
+    trap.springs(&root.join("nested"));
+    // Every call of Git is made for the root and again for the nested one.
+    let result = scan(&root, &included(&["nested"])).unwrap();
+    assert_eq!(trap.ran(), None);
+    // Both calls have done their work: what is tracked stays, and the rules that
+    // the settings name hold.
+    let expected = [
+        "a.ts",
+        "nested/a.ts",
+        "nested/rules",
+        "nested/tracked.ts",
+        "rules",
+        "tracked.ts",
+    ];
+    assert_eq!(paths(&result), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scan_fetches_nothing_for_a_partial_clone() {
+    let trap = Trap::new();
+    let root = trap.folder.path().join("repo");
+    trap.set_partial(&root);
+    trap.springs(&root);
+    let result = scan_all(&root);
+    assert_eq!(trap.ran(), None);
+    assert_eq!(paths(&result), ["in/a.ts"]);
+}
+
+/// Runs in a process of its own, whose variables name programs.
+#[test]
+#[ignore = "started by a_scan_starts_no_program_that_the_environment_names"]
+fn scan_with_variables_of_git() {
+    let root = std::env::var_os("SCAN_ROOT").unwrap();
+    assert_eq!(paths(&scan_all(Path::new(&root))), ["a.ts"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scan_starts_no_program_that_the_environment_names() {
+    let trap = Trap::new();
+    let root = trap.folder.path().join("repo");
+    fs::remove_file(root.join(".keep")).unwrap();
+    put(&root, "a.ts", b"");
+    git(&root, &["init", "--quiet"]);
+    git(&root, &["add", "a.ts"]);
+    let program = trap.path("program");
+    let settings = trap.path("settings");
+    fs::write(&settings, format!("[core]\n\tfsmonitor = {program}\n")).unwrap();
+    let parameters = format!("'core.fsmonitor'='{program}'");
+    let ways: [&[(&str, &str)]; 4] = [
+        &[("GIT_CONFIG_PARAMETERS", &parameters)],
+        &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.fsmonitor"),
+            ("GIT_CONFIG_VALUE_0", &program),
+        ],
+        &[("GIT_CONFIG_GLOBAL", &settings)],
+        &[
+            ("GIT_EXTERNAL_DIFF", &program),
+            ("GIT_SSH_COMMAND", &program),
+            ("GIT_ASKPASS", &program),
+            ("GIT_PAGER", &program),
+            ("GIT_DIR", "/nowhere"),
+            ("GIT_INDEX_FILE", "/nowhere/index"),
+        ],
+    ];
+    for (number, variables) in ways.into_iter().enumerate() {
+        if number < 3 {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["ls-files", "--cached"])
+                .envs(variables.iter().copied())
+                .output()
+                .unwrap();
+            assert!(trap.ran().is_some(), "way {number} does nothing");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "scan_with_variables_of_git", "--ignored"])
+            .env("SCAN_ROOT", &root)
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "way {number}: {text}"
+        );
+        assert_eq!(trap.ran(), None, "way {number}");
+    }
+}
