@@ -35,9 +35,9 @@
  * @epic T1075
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
+import { join } from 'node:path';
 import { and, eq } from 'drizzle-orm';
+import { patchSentientState } from '../sentient/state.js';
 import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { brainBackfillRuns, brainObservationsStaging } from '../store/schema/memory-schema.js';
 
@@ -84,36 +84,8 @@ export interface SweepExecutorResult {
 // Self-healing gate (Option A)
 // ---------------------------------------------------------------------------
 
-/** Shape of `.cleo/sentient-state.json`. */
-interface SentientState {
-  killSwitch?: boolean;
-  sweepGateActive?: boolean;
-  sweepRunId?: string;
-  [key: string]: unknown;
-}
-
-/**
- * Reads `.cleo/sentient-state.json`, returning an empty object if absent.
- */
-function readSentientState(projectRoot: string): SentientState {
-  const statePath = path.join(projectRoot, '.cleo', 'sentient-state.json');
-  try {
-    const raw = fs.readFileSync(statePath, 'utf8');
-    return JSON.parse(raw) as SentientState;
-  } catch {
-    return {};
-  }
-}
-
-/**
- * Writes `.cleo/sentient-state.json`, creating parent directories if needed.
- */
-function writeSentientState(projectRoot: string, state: SentientState): void {
-  const statePath = path.join(projectRoot, '.cleo', 'sentient-state.json');
-  const dir = path.dirname(statePath);
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2));
-}
+const sentientStatePath = (projectRoot: string): string =>
+  join(projectRoot, '.cleo', 'sentient-state.json');
 
 /**
  * Enables the sweep gate (sets `killSwitch: true` + `sweepGateActive: true`).
@@ -122,14 +94,11 @@ function writeSentientState(projectRoot: string, state: SentientState): void {
  * @param runId       - The sweep run ID being processed.
  * @returns Original `killSwitch` value before gating (for restore on cleanup).
  */
-function enableSweepGate(projectRoot: string, runId: string): boolean {
-  const existing = readSentientState(projectRoot);
-  const originalKillSwitch = existing.killSwitch === true;
-  writeSentientState(projectRoot, {
-    ...existing,
-    killSwitch: true,
-    sweepGateActive: true,
-    sweepRunId: runId,
+async function enableSweepGate(projectRoot: string, runId: string): Promise<boolean> {
+  let originalKillSwitch = false;
+  await patchSentientState(sentientStatePath(projectRoot), (current) => {
+    originalKillSwitch = current.killSwitch;
+    return { killSwitch: true, sweepGateActive: true, sweepRunId: runId };
   });
   return originalKillSwitch;
 }
@@ -143,11 +112,9 @@ function enableSweepGate(projectRoot: string, runId: string): boolean {
  * @param projectRoot            - Absolute path to the project root.
  * @param originalKillSwitch     - Original `killSwitch` value before sweep started.
  */
-function restoreSweepGate(projectRoot: string, originalKillSwitch: boolean): void {
+async function restoreSweepGate(projectRoot: string, originalKillSwitch: boolean): Promise<void> {
   try {
-    const existing = readSentientState(projectRoot);
-    writeSentientState(projectRoot, {
-      ...existing,
+    await patchSentientState(sentientStatePath(projectRoot), {
       killSwitch: originalKillSwitch,
       sweepGateActive: false,
       sweepRunId: undefined,
@@ -259,7 +226,7 @@ export async function executeSweep(options: SweepExecutorOptions): Promise<Sweep
 
   // ── Step 3: Enable self-healing gate ──────────────────────────────────────
 
-  const originalKillSwitch = enableSweepGate(projectRoot, runId);
+  const originalKillSwitch = await enableSweepGate(projectRoot, runId);
 
   // ── Step 4: Set SQLite busy_timeout ───────────────────────────────────────
 
@@ -371,7 +338,7 @@ export async function executeSweep(options: SweepExecutorOptions): Promise<Sweep
     }
 
     // ── Commit succeeded: restore gate ──────────────────────────────────────
-    restoreSweepGate(projectRoot, originalKillSwitch);
+    await restoreSweepGate(projectRoot, originalKillSwitch);
 
     return {
       runId,
@@ -383,7 +350,7 @@ export async function executeSweep(options: SweepExecutorOptions): Promise<Sweep
     };
   } catch (err) {
     // ── Rollback: restore gate ───────────────────────────────────────────────
-    restoreSweepGate(projectRoot, originalKillSwitch);
+    await restoreSweepGate(projectRoot, originalKillSwitch);
 
     const errorMessage = err instanceof Error ? err.message : String(err);
     console.error('[sweep-executor] Sweep transaction failed:', errorMessage);

@@ -14,6 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { Tier2Stats } from '@cleocode/contracts';
@@ -41,6 +42,22 @@ export interface StuckTaskRecord {
    * failed attempt (T12962).
    */
   pendingVerify?: number;
+  /** The start was refused, so no worker ran; it is tried again after `nextRetryAt` (T16849). */
+  refused?: true;
+}
+
+/** The switch that lets ticks start workers, which costs money (T16849). */
+export interface WorkerRunnerSwitch {
+  /** Spawn adapter of every worker it starts. */
+  adapter: string;
+  /** Most workers that may run in the project at once, whoever started them. */
+  limit: number;
+  /** The epic whose tasks it starts; `null` only when every ready task was allowed on purpose. */
+  epicId: string | null;
+  /** Most workers it starts in one day. */
+  perDay: number;
+  /** ISO time it was switched on; it also names this setting, so that no start outlives it. */
+  enabledAt: string;
 }
 
 /**
@@ -142,6 +159,8 @@ export interface SentientState {
    * Enables `status` to show the in-progress task during a long-running tick.
    */
   activeTaskId: string | null;
+  /** Set while ticks may start workers; `null`, the default, means they start none (T16849). */
+  workerRunner: WorkerRunnerSwitch | null;
   /**
    * Tier-2 proposal queue enabled flag.
    *
@@ -189,6 +208,10 @@ export interface SentientState {
    * T1637: Rolling counts from the last hygiene loop.
    */
   hygieneStats: HygieneStats;
+  /** Set while a brain sweep holds the daemon back; see `memory/brain-sweep-executor.ts`. */
+  sweepGateActive?: boolean;
+  /** The sweep that holds it back. */
+  sweepRunId?: string;
 }
 
 /**
@@ -240,6 +263,7 @@ export const DEFAULT_SENTIENT_STATE: SentientState = {
   stuckTasks: {},
   stuckTimestamps: [],
   activeTaskId: null,
+  workerRunner: null,
   tier2Enabled: false,
   tier2Stats: {
     proposalsGenerated: 0,
@@ -301,8 +325,22 @@ export interface OwnerRevertAttestation {
  * @param statePath - Absolute path to sentient-state.json
  */
 export async function readSentientState(statePath: string): Promise<SentientState> {
+  return parseSentientState(await readFile(statePath, 'utf-8').catch(() => ''));
+}
+
+/** A stored switch with a gap is off: a missing limit must never mean no limit (T16849). */
+function parseRunnerSwitch(
+  stored: Partial<WorkerRunnerSwitch> | null | undefined,
+): WorkerRunnerSwitch | null {
+  const { adapter, limit, perDay, enabledAt, epicId } = stored ?? {};
+  // Without the field for the epic nobody said "every task", so nothing is allowed.
+  if (!adapter || !limit || !perDay || !enabledAt || epicId === undefined) return null;
+  return { adapter, limit, perDay, enabledAt, epicId };
+}
+
+/** The state in the text of its file; the default state for no or malformed text. */
+function parseSentientState(raw: string): SentientState {
   try {
-    const raw = await readFile(statePath, 'utf-8');
     const parsed = JSON.parse(raw) as Partial<SentientState>;
     return {
       ...DEFAULT_SENTIENT_STATE,
@@ -310,6 +348,7 @@ export async function readSentientState(statePath: string): Promise<SentientStat
       stats: { ...DEFAULT_SENTIENT_STATE.stats, ...(parsed.stats ?? {}) },
       stuckTasks: parsed.stuckTasks ?? {},
       stuckTimestamps: parsed.stuckTimestamps ?? [],
+      workerRunner: parseRunnerSwitch(parsed.workerRunner),
       tier2Enabled: parsed.tier2Enabled ?? false,
       tier2Stats: { ...DEFAULT_SENTIENT_STATE.tier2Stats, ...(parsed.tier2Stats ?? {}) },
       pausedByRevert: parsed.pausedByRevert ?? false,
@@ -368,25 +407,52 @@ export async function writeSentientState(statePath: string, state: SentientState
 /**
  * Patch a subset of fields in the sentient state file.
  *
- * Reads current state, merges patch, writes back. Nested `stats` merges
- * with existing stats (never clobbered wholesale).
+ * Reads current state, merges patch, writes back, under one lock: the daemon and the CLI write
+ * this file at the same time, and a lost switch-off or hold would start a paid worker (T16849).
+ * Nested `stats` merges with existing stats (never clobbered wholesale).
  *
  * @param statePath - Absolute path to sentient-state.json
- * @param patch - Partial state to merge over the existing state
+ * @param patch - Partial state to merge over the existing state, or a function that derives it
+ *   from the current one; needed when the new value depends on the old, as for `stuckTasks`.
  * @returns The merged state that was written to disk.
+ * @throws When the lock cannot be had; nothing is written then.
  */
 export async function patchSentientState(
   statePath: string,
-  patch: Partial<SentientState>,
+  patch: Partial<SentientState> | ((current: SentientState) => Partial<SentientState>),
 ): Promise<SentientState> {
-  const current = await readSentientState(statePath);
-  const updated: SentientState = {
-    ...current,
-    ...patch,
-    stats: { ...current.stats, ...(patch.stats ?? {}) },
-  };
-  await writeSentientState(statePath, updated);
-  return updated;
+  const { withLockSync } = await import('../store/lock.js');
+  return withLockSync(
+    statePath,
+    () => {
+      let raw = '';
+      try {
+        raw = readFileSync(statePath, 'utf-8');
+      } catch {
+        // No file yet: the default state.
+      }
+      const current = parseSentientState(raw);
+      const change = typeof patch === 'function' ? patch(current) : patch;
+      const updated: SentientState = {
+        ...current,
+        ...change,
+        stats: { ...current.stats, ...(change.stats ?? {}) },
+      };
+      const tmpPath = join(
+        dirname(statePath),
+        `.sentient-state-${process.pid}-${randomUUID()}.tmp`,
+      );
+      try {
+        writeFileSync(tmpPath, JSON.stringify(updated, null, 2), 'utf-8');
+        renameSync(tmpPath, statePath);
+      } catch (err) {
+        rmSync(tmpPath, { force: true });
+        throw err;
+      }
+      return updated;
+    },
+    { label: 'the sentient state' },
+  );
 }
 
 /**
@@ -399,17 +465,15 @@ export async function incrementStats(
   statePath: string,
   delta: Partial<SentientStats>,
 ): Promise<SentientState> {
-  const current = await readSentientState(statePath);
-  const nextStats: SentientStats = {
-    tasksPicked: current.stats.tasksPicked + (delta.tasksPicked ?? 0),
-    tasksCompleted: current.stats.tasksCompleted + (delta.tasksCompleted ?? 0),
-    tasksFailed: current.stats.tasksFailed + (delta.tasksFailed ?? 0),
-    ticksExecuted: current.stats.ticksExecuted + (delta.ticksExecuted ?? 0),
-    ticksKilled: current.stats.ticksKilled + (delta.ticksKilled ?? 0),
-  };
-  const updated: SentientState = { ...current, stats: nextStats };
-  await writeSentientState(statePath, updated);
-  return updated;
+  return patchSentientState(statePath, ({ stats }) => ({
+    stats: {
+      tasksPicked: stats.tasksPicked + (delta.tasksPicked ?? 0),
+      tasksCompleted: stats.tasksCompleted + (delta.tasksCompleted ?? 0),
+      tasksFailed: stats.tasksFailed + (delta.tasksFailed ?? 0),
+      ticksExecuted: stats.ticksExecuted + (delta.ticksExecuted ?? 0),
+      ticksKilled: stats.ticksKilled + (delta.ticksKilled ?? 0),
+    },
+  }));
 }
 
 /**

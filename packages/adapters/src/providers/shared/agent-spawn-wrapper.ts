@@ -51,7 +51,7 @@ const DEFAULT_MEMORY_MAX = '32G' as const;
 // Availability probe
 // ---------------------------------------------------------------------------
 
-/** Cached result of the systemd-run probe. */
+/** What a test wants the probe to say. */
 let _systemdRunAvailable: boolean | undefined;
 
 /** Whether the pgid-demotion log line has been emitted for this process. */
@@ -68,17 +68,21 @@ let _scopeCounter = 0;
  */
 function hasSystemdRun(): boolean {
   if (_systemdRunAvailable !== undefined) return _systemdRunAvailable;
-  if (process.platform !== 'linux') {
-    _systemdRunAvailable = false;
-    return false;
-  }
-  const probe = spawnSync('systemd-run', ['--version'], { stdio: 'ignore' });
-  _systemdRunAvailable = probe.status === 0;
-  return _systemdRunAvailable;
+  if (process.platform !== 'linux') return false;
+  // The program alone is not enough: without the user's bus, as in a service or cron job, the
+  // scope fails after the start was reported, and the agent never runs (T16849). Asked for every
+  // start: the bus can go while a daemon lives on.
+  const answers = (command: string, args: string[]) =>
+    spawnSync(command, args, { stdio: 'ignore', timeout: 1000 }).status === 0;
+  return (
+    Boolean(process.env['DBUS_SESSION_BUS_ADDRESS'] || process.env['XDG_RUNTIME_DIR']) &&
+    answers('systemd-run', ['--version']) &&
+    answers('systemctl', ['--user', 'show-environment'])
+  );
 }
 
 /**
- * Force the cached systemd-run availability for tests.
+ * Force the systemd-run availability for tests.
  *
  * @param available - `true` = systemd path, `false` = pgid fallback.
  */

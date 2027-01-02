@@ -12,8 +12,8 @@ AgentMBX, CLEO and Cleo Nexus: `cleo docs fetch adr-037-project-mailbox-role-per
 | Task worker | `cleo orchestrate spawn-execute T1586` |
 
 - A named role runs once at a time; the next start under the same `--role` takes the same mailbox.
-- A second worker of a task gets `-2` while the first one runs. Once a worker has ended and its
-  mailbox is free, the follow-up on the same task gets its name.
+- A task has one worker at a time, a named role included; a second start is refused while it runs.
+  Once it has ended and its mailbox is free, the follow-up on the same task gets its name.
 - A named role runs with a worker's session, environment and rights; a lead's rights come from its
   lead record or seat.
 

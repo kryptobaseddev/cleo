@@ -22,8 +22,7 @@
  * @see ADR-054 — Sentient Loop Tier-1
  */
 
-import { spawn } from 'node:child_process';
-import type { Task, TaskType } from '@cleocode/contracts';
+import type { Task } from '@cleocode/contracts';
 import { pushWarning } from '@cleocode/lafs';
 import {
   type ReVerifyOptions,
@@ -70,7 +69,7 @@ export const DREAM_VOLUME_THRESHOLD_DEFAULT = 50;
 export const DREAM_IDLE_TICKS_DEFAULT = 5;
 
 // NOTE: `@cleocode/core/sdk` and `@cleocode/core/tasks` are lazy-imported
-// inside the helpers that use them (`defaultPickTask`, writeSuccessReceipt,
+// inside the helpers that use them (the picker, writeSuccessReceipt,
 // writeFailureReceipt). That keeps the test surface tiny — tests that inject
 // their own `pickTask` / `spawn` never trigger the real SDK load.
 
@@ -128,6 +127,9 @@ export const SPAWN_TIMEOUT_MS = 30 * 60 * 1000;
 /** Discriminant for the tick outcome. */
 export type TickOutcomeKind =
   | 'killed' // killSwitch was active at some checkpoint
+  | 'off' // starting workers is not switched on
+  | 'started' // a worker was started and runs
+  | 'waiting' // the runner may start nothing now, or another start must come first
   | 'no-task' // no unblocked task available
   | 'backoff' // a task is in retry backoff, skipped this tick
   | 'success' // spawn exited 0
@@ -169,11 +171,10 @@ export interface TickOptions {
   dryRun?: boolean;
   /**
    * Override for the spawn function — lets tests inject a deterministic fake
-   * without forking real subprocesses. Must resolve to an exit code.
+   * without forking real subprocesses. Must resolve to an exit code: the worker has ended.
    *
-   * When omitted, the default implementation spawns
-   * `cleo orchestrate spawn <taskId> --adapter <adapter>` and resolves with
-   * the child's exit code.
+   * When omitted, the background runner starts real workers, if it is switched on
+   * (`cleo sentient workers on`, T16849); see `worker-runner.ts`.
    */
   spawn?: (taskId: string, adapter: string) => Promise<SpawnResult>;
   /**
@@ -381,225 +382,6 @@ function pruneStuckWindow(timestamps: readonly number[], now: number): number[] 
 }
 
 /**
- * Canonical task-id shape. Mirrors `TASK_ID_PATTERN` in `tasks/id-generator.ts`.
- *
- * @task T12077
- */
-const PICKABLE_TASK_ID = /^T\d{3,}$/;
-
-/**
- * Reject candidates whose id is not a canonical task id.
- *
- * The sentient loop spawns a worker against whatever it picks, so a malformed
- * id is not merely useless — it burns a tick, and if it sorts early it burns
- * EVERY tick. This project's database contains exactly such a row: a task
- * whose id is the absolute project root (`/mnt/projects/cleocode`), created
- * 2026-05-28 by a caller that passed a projectRoot where a taskId was
- * expected. Because it begins with `/` it sorts ahead of every `T####` id, so
- * dependency-wave ordering placed it first in wave 0 and the picker would
- * select it forever.
- *
- * Filtering here keeps the loop live even when the task table has a bad row —
- * the loop should degrade to "skip that one", never to "spin on it".
- *
- * @param task - a candidate task.
- * @returns true when the id is a canonical `T####`.
- *
- * @task T12077
- */
-function isPickableTaskId(task: Task): boolean {
-  return typeof task.id === 'string' && PICKABLE_TASK_ID.test(task.id);
-}
-
-/**
- * Task types the sentient loop may execute.
- *
- * T12079: `saga` and `epic` are CONTAINERS — they group work, they are not
- * work. Spawning a worker against one asks an agent to "do" a grouping, which
- * cannot succeed; the attempt burns a retry, and after three it marks the
- * container stuck. Five stuck items in an hour trips `SELF_PAUSE_STUCK_THRESHOLD`
- * and the whole loop pauses itself — so a handful of unfiltered containers can
- * take the autonomous layer offline.
- *
- * The picker had NO type filter. It survived in this repo only by alphabetical
- * luck (wave-0 ordering happened to surface `T1009`, a task). In a fresh
- * project the root saga sorts first — `T001` — so the very first tick picks a
- * container and fails, every time.
- */
-const EXECUTABLE_TASK_TYPES: ReadonlySet<TaskType> = new Set<TaskType>(['task', 'subtask']);
-
-/**
- * Whether a candidate is executable work rather than a container.
- *
- * An unset type is treated as executable: `tasks.add` infers `task` when the
- * type is omitted, so a null here means "leaf" rather than "unknown".
- *
- * @param task - a candidate task.
- * @returns true when the loop may spawn a worker for it.
- *
- * @task T12079
- */
-function isExecutableType(task: Task): boolean {
-  if (task.type == null) return true;
-  return EXECUTABLE_TASK_TYPES.has(task.type);
-}
-
-/**
- * Default SDK-backed task picker. Delegates to the orchestration domain via
- * the @cleocode/core/sdk facade.
- *
- * Tier-1 scope: picks the first ready task in dependency-wave order. When a
- * `scopeEpicId` or `scopeSagaId` is supplied the candidate set is restricted
- * to tasks within that Epic or Saga respectively, enabling the headless /
- * walk-away daemon variant (T11497 E5-HEADLESS AC1).
- *
- * Ordering: wave 0 (no unmet deps) is preferred; within a wave tasks are
- * sorted alphabetically by ID for determinism (reproducible for tests).
- *
- * @param projectRoot - Absolute path to the project root.
- * @param scope - Optional saga or epic scope filter.
- */
-async function defaultPickTask(
-  projectRoot: string,
-  scope?: { sagaId?: string; epicId?: string },
-): Promise<Task | null> {
-  // Lazy import so unit tests that inject `pickTask` never trigger the SDK
-  // load (which pulls in the full @cleocode/core graph).
-  const { Cleo } = await import('@cleocode/core/sdk');
-  const { getReadyTasks, loadReadinessDependencyLookup } = await import(
-    '../tasks/dependency-check.js'
-  );
-  const { getTaskAccessor } = await import('../store/data-accessor.js');
-  // graph-ops is an intra-package import (not part of the @cleocode/core/tasks barrel).
-  const { computeDependencyWaves } = await import('../tasks/graph-ops.js');
-  const { collectionOf } = await import('../tasks/collection.js');
-
-  const cleo = await Cleo.init(projectRoot);
-
-  // Resolve the allowed parent IDs when a scope filter is active.
-  let allowedParentIds: Set<string> | null = null;
-
-  if (scope?.epicId) {
-    // Epic scope: only tasks directly under this epic.
-    allowedParentIds = new Set([scope.epicId]);
-  } else if (scope?.sagaId) {
-    // Saga scope: resolve member epic IDs via parent_id containment (T10638).
-    // Lazy import keeps the happy-path test surface tight.
-    const { resolveSagaMemberIds } = await import('../sagas/storage.js');
-    const accessor = await getTaskAccessor(projectRoot);
-    try {
-      const memberIds = await resolveSagaMemberIds(accessor, scope.sagaId);
-      if (memberIds === null || memberIds.length === 0) {
-        // Saga not found or has no members — nothing to pick.
-        return null;
-      }
-      allowedParentIds = new Set(memberIds);
-    } finally {
-      await accessor.close();
-    }
-  }
-
-  // Use find() to get candidate tasks. We specifically avoid 'proposed' by
-  // only filtering on pending/active/blocked. getReadyTasks() from the
-  // dependency-check module is authoritative for "unblocked".
-  // T12077: read the collection through the shared resolver.
-  //
-  // This previously read `pending.data.tasks`, which is wrong TWICE over:
-  // `cleo.tasks.find()` returns the payload BARE (no `data` envelope), and its
-  // collection key is `results`, not `tasks`. `allCandidates` was therefore
-  // always `[]`, `defaultPickTask` always returned null, and `runTick` always
-  // returned `no-task`.
-  //
-  // The failure is silent by construction — an absent key is indistinguishable
-  // from an empty result set — so the sentient loop reported "no unblocked
-  // tasks available" on every tick it ever ran (24 ticks, 0 tasks picked, over
-  // three months) while 836 candidates were in fact ready. It read as "there
-  // is nothing to do", not as a defect, which is why it sat unnoticed.
-  const pending = await cleo.tasks.find({ status: 'pending', limit: 500 });
-  const allCandidates: Task[] = collectionOf<Task>(pending)
-    .filter(isPickableTaskId)
-    .filter(isExecutableType);
-
-  // Apply scope filter when active.
-  const candidates =
-    allowedParentIds !== null
-      ? allCandidates.filter((t) => t.parentId != null && allowedParentIds!.has(t.parentId))
-      : allCandidates;
-
-  if (candidates.length === 0) return null;
-
-  const accessor = await getTaskAccessor(projectRoot);
-  const dependencyLookup = await loadReadinessDependencyLookup(candidates, accessor);
-  const ready = getReadyTasks(candidates, dependencyLookup);
-  if (ready.length === 0) return null;
-
-  // Dependency-wave ordering: wave 0 (no unmet deps) is picked first.
-  // Within a wave, tasks are sorted alphabetically by ID for determinism.
-  // This replaces the previous lowest-id-first global sort (T11497 AC1).
-  const waves = computeDependencyWaves(ready);
-  if (waves.length > 0 && waves[0]!.taskIds.length > 0) {
-    const waveZeroIds = waves[0]!.taskIds; // already sorted alphabetically by computeDependencyWaves
-    const taskMap = new Map(ready.map((t) => [t.id, t]));
-    const first = taskMap.get(waveZeroIds[0]!);
-    if (first) return first;
-  }
-
-  // Fallback: alphabetical sort (cycle-safe, no wave computed).
-  ready.sort((a, b) => a.id.localeCompare(b.id));
-  return ready[0] ?? null;
-}
-
-/**
- * Default spawn implementation. Shells out to
- * `cleo orchestrate spawn <taskId> --adapter <adapter>` and captures output.
- *
- * Note: we MUST shell out here — the spawn verb shells out to
- * claude-code / gemini-cli / ollama as external tools. Using the SDK
- * directly is not possible without re-implementing adapter dispatch.
- */
-function defaultSpawn(taskId: string, adapter: string, projectRoot: string): Promise<SpawnResult> {
-  return new Promise<SpawnResult>((resolve) => {
-    const args = ['orchestrate', 'spawn', taskId, '--adapter', adapter];
-    const child = spawn('cleo', args, {
-      cwd: projectRoot,
-      env: { ...process.env, CLEO_SENTIENT_SPAWN: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf-8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf-8');
-    });
-
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-    }, SPAWN_TIMEOUT_MS);
-
-    child.on('error', (err: Error) => {
-      clearTimeout(timer);
-      resolve({
-        exitCode: 1,
-        stdout,
-        stderr: stderr + `\n[sentient] spawn error: ${err.message}`,
-      });
-    });
-    child.on('exit', (code) => {
-      clearTimeout(timer);
-      resolve({
-        exitCode: code ?? 1,
-        stdout: stdout.slice(-4000),
-        stderr: stderr.slice(-4000),
-      });
-    });
-  });
-}
-
-/**
  * Record a successful spawn to the brain via `memory.observe`.
  * Swallows errors: receipt write must never break the tick.
  */
@@ -803,7 +585,7 @@ async function writeFailureReceipt(
  * @returns Structured outcome describing how the tick ended.
  */
 export async function runTick(options: TickOptions): Promise<TickOutcome> {
-  const { projectRoot, statePath } = options;
+  const { projectRoot, statePath, spawn } = options;
   const adapter = options.adapter ?? DEFAULT_ADAPTER;
   const now = Date.now();
 
@@ -814,19 +596,31 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     return { kind: 'killed', taskId: null, detail: 'killSwitch active before pick' };
   }
 
+  // T16849: real workers belong to the background runner, which starts nobody until it is switched
+  // on, so a daemon never spends money by itself. It alone counts, holds and settles them.
+  if (spawn === undefined && options.dryRun !== true) {
+    const { runWorkerTurn } = await import('./worker-runner.js');
+    const turn = await runWorkerTurn(options, {
+      succeeded: (taskId) => writeSuccessReceipt(projectRoot, taskId, 0),
+      failed: (taskId, attempt, reason) =>
+        writeFailureReceipt(projectRoot, taskId, attempt, 1, reason),
+    });
+    await incrementStats(statePath, { ticksExecuted: 1 });
+    await patchSentientState(statePath, { lastTickAt: new Date(now).toISOString() });
+    return turn;
+  }
+
   // -- Pick next unblocked task ---------------------------------------------
   // When options.pickTask is injected (tests / custom pickers), use it directly.
-  // Otherwise delegate to defaultPickTask, forwarding the scope filter (T11497 AC1).
-  const scope =
-    options.scopeEpicId !== undefined || options.scopeSagaId !== undefined
-      ? { epicId: options.scopeEpicId, sagaId: options.scopeSagaId }
-      : undefined;
-  const picker = options.pickTask
-    ? (pr: string) => options.pickTask!(pr)
-    : (pr: string) => defaultPickTask(pr, scope);
+  // Otherwise take the first ready task, within the scope filter (T11497 AC1).
   let task: Task | null;
   try {
-    task = await picker(projectRoot);
+    if (options.pickTask) task = await options.pickTask(projectRoot);
+    else {
+      const { readyTasks } = await import('./task-picker.js');
+      const within = options.scopeEpicId ?? options.scopeSagaId;
+      task = (await readyTasks(projectRoot, within))[0] ?? null;
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     await incrementStats(statePath, { ticksExecuted: 1 });
@@ -886,8 +680,9 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     };
   } else {
     try {
-      const spawner = options.spawn ?? ((tid, adp) => defaultSpawn(tid, adp, projectRoot));
-      spawnResult = await spawner(task.id, adapter);
+      // @sync-invariant none:local-only a tick without a starter starts nothing; nothing is written
+      if (!spawn) throw new Error('no way to start a worker was given');
+      spawnResult = await spawn(task.id, adapter);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       spawnResult = { exitCode: 1, stdout: '', stderr: `spawn threw: ${message}` };
@@ -946,10 +741,9 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
         const pendingReason =
           `worker re-verify pending (T12962): test slot busy; ` +
           `pending ${pendingCount}/${MAX_PENDING_VERIFY}, retry later`;
-        const postPending = await readSentientState(statePath);
-        await patchSentientState(statePath, {
+        await patchSentientState(statePath, ({ stuckTasks }) => ({
           stuckTasks: {
-            ...postPending.stuckTasks,
+            ...stuckTasks,
             [task.id]: {
               attempts: existingStuck?.attempts ?? 0,
               lastFailureAt: existingStuck?.lastFailureAt ?? new Date(now).toISOString(),
@@ -960,7 +754,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
           },
           activeTaskId: null,
           lastTickAt: new Date(now).toISOString(),
-        });
+        }));
         await incrementStats(statePath, { ticksExecuted: 1 });
         return {
           kind: 'backoff',
@@ -994,12 +788,11 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
           nextRetryAt: nextAttempts >= MAX_TASK_ATTEMPTS ? Number.MAX_SAFE_INTEGER : now + backoff,
           lastReason: failureReason,
         };
-        const postReject = await readSentientState(statePath);
-        await patchSentientState(statePath, {
-          stuckTasks: { ...postReject.stuckTasks, [task.id]: stuckRecord },
+        await patchSentientState(statePath, ({ stuckTasks }) => ({
+          stuckTasks: { ...stuckTasks, [task.id]: stuckRecord },
           activeTaskId: null,
           lastTickAt: new Date(now).toISOString(),
-        });
+        }));
         return {
           kind: 'failure',
           taskId: task.id,
@@ -1009,14 +802,14 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     }
 
     await writeSuccessReceipt(projectRoot, task.id, spawnResult.exitCode);
-    // Clear stuck entry on success.
-    const post = await readSentientState(statePath);
-    const { [task.id]: _removed, ...rest } = post.stuckTasks;
-    void _removed;
-    await patchSentientState(statePath, {
-      stuckTasks: rest,
-      activeTaskId: null,
-      lastTickAt: new Date(Date.now()).toISOString(),
+    // Clear stuck entry on success; a dry run proved nothing, so it clears none.
+    await patchSentientState(statePath, ({ stuckTasks }) => {
+      const { [task.id]: cleared, ...rest } = stuckTasks;
+      return {
+        stuckTasks: options.dryRun === true && cleared ? stuckTasks : rest,
+        activeTaskId: null,
+        lastTickAt: new Date(Date.now()).toISOString(),
+      };
     });
     await incrementStats(statePath, { tasksCompleted: 1, ticksExecuted: 1 });
     return {
@@ -1052,21 +845,15 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
       lastReason: failureReason,
     };
 
-    const post = await readSentientState(statePath);
-    const updatedStuckTasks: Record<string, StuckTaskRecord> = {
-      ...post.stuckTasks,
-      [task.id]: stuckRecord,
-    };
-
     const shouldSelfPause = windowed.length >= SELF_PAUSE_STUCK_THRESHOLD;
 
-    await patchSentientState(statePath, {
-      stuckTasks: updatedStuckTasks,
+    await patchSentientState(statePath, ({ stuckTasks }) => ({
+      stuckTasks: { ...stuckTasks, [task.id]: stuckRecord },
       stuckTimestamps: windowed,
       activeTaskId: null,
       lastTickAt: new Date(now).toISOString(),
       ...(shouldSelfPause ? { killSwitch: true, killSwitchReason: SELF_PAUSE_REASON } : {}),
-    });
+    }));
 
     if (shouldSelfPause) {
       return {
@@ -1083,7 +870,7 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
       taskId: task.id,
       detail:
         `task ${task.id} stuck after ${nextAttempts} attempts; ` +
-        `owner must re-enable via \`cleo sentient resume\``,
+        `start it again with \`cleo sentient workers retry ${task.id}\``,
     };
   }
 
@@ -1096,12 +883,11 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     nextRetryAt: now + backoff,
     lastReason: failureReason,
   };
-  const post = await readSentientState(statePath);
-  await patchSentientState(statePath, {
-    stuckTasks: { ...post.stuckTasks, [task.id]: stuckRecord },
+  await patchSentientState(statePath, ({ stuckTasks }) => ({
+    stuckTasks: { ...stuckTasks, [task.id]: stuckRecord },
     activeTaskId: null,
     lastTickAt: new Date(now).toISOString(),
-  });
+  }));
 
   return {
     kind: 'failure',
