@@ -1877,9 +1877,43 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     expect(recovered.device?.deviceId).not.toBe(originalId);
     expect(server.live(originalId).map((c) => c.token)).toEqual([activeToken]);
     expect(server.live(recovered.device?.deviceId ?? '-')).toHaveLength(1);
+    const calls = server.calls.slice(before);
+    const enrolls = calls.filter((c) => c.method === 'POST' && c.path === '/v1/devices/enroll');
+    expect(enrolls).toHaveLength(1);
+    const enrollment = enrolls[0];
+    if (!enrollment) throw new Error('missing independent enrollment request');
+    expect(enrollment.body?.['deviceId']).toBe(recovered.device?.deviceId);
+    // Step 8 signs out the NEW browser session, never either copied device credential.
+    // This is a required part of login, not old-device sign-out.
     expect(
-      server.calls.slice(before).some((c) => /sign-out|revoke|\/v1\/projects/.test(c.path)),
-    ).toBe(false);
+      calls
+        .filter((c) => c.path.includes('sign-out'))
+        .map((c) => ({
+          method: c.method,
+          path: c.path,
+          isEnrollmentSession: c.auth === enrollment.auth,
+        })),
+    ).toEqual([{ method: 'POST', path: '/api/auth/sign-out', isEnrollmentSession: true }]);
+    expect(server.sessions.size).toBe(0);
+    expect(calls.some((c) => c.auth === stale || c.auth === activeToken)).toBe(false);
+    expect(server.devices.get(originalId)?.revoked).toBe(false);
+    expect(recovered.account).toMatchObject({
+      status: 'ready',
+      escrow: 'fetched',
+      certificate: 'new',
+    });
+    // Permit only the new enrollment, its browser-session disposal and its own certificate.
+    // No device-level sign-out/revocation, old escrow write, project binding or sync operation.
+    expect(
+      calls
+        .filter((c) => c.method !== 'GET' && !c.path.startsWith('/api/auth/device/'))
+        .map((c) => `${c.method} ${c.path}`),
+    ).toEqual([
+      'POST /v1/devices/enroll',
+      'POST /api/auth/sign-out',
+      `PUT /v1/devices/${recovered.device?.deviceId}/key`,
+    ]);
+    expect(calls.some((c) => /revoke|\/v1\/(projects|streams|blobs)/.test(c.path))).toBe(false);
     expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
   });
 
