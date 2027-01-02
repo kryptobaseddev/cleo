@@ -463,6 +463,16 @@ export const SYNC_WRITE_INVARIANTS: readonly SyncWriteInvariant[] = Object.freez
   ),
   implemented(
     rule(
+      'account-task.status.absorbing',
+      'T16053',
+      'account_tasks',
+      ['status', 'closed_at', 'outcome'],
+      ['T16053'],
+      'done and cancelled account tasks stay closed; reopening needs its own op',
+    ),
+  ),
+  implemented(
+    rule(
       'task.pipeline-stage.max',
       'T12938',
       'tasks_tasks',

@@ -93,6 +93,7 @@
  */
 
 export * from '../cleo-shared/index.js';
+export * from './account-tasks.js';
 export * from './accounts.js';
 export * from './agent-registry.js';
 // E8-CATALOG-CURATION (T11733) — the models.dev catalog SSoT (`models_catalog`).
