@@ -9,7 +9,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DependencyReport } from '@cleocode/contracts';
-import { findOnPath } from '@cleocode/paths';
+import { findOnPath, resolveNexusVaultStatePath } from '@cleocode/paths';
 import {
   checkRuntimeFileHistory,
   checkTrackedCleoRuntime,
@@ -1647,6 +1647,11 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   checks.push(mapCheckResult(checkTrackedCleoRuntime(projectRoot)));
   checks.push(mapCheckResult(checkRuntimeFileHistory(projectRoot)));
   checks.push(mapCheckResult(checkCloudSyncedProject(projectRoot)));
+  // T16874: the last full copy in the cloud; only a computer that has used the cloud loads this.
+  if (existsSync(resolveNexusVaultStatePath())) {
+    const { checkCloudCopies } = await import('../doctor/cloud-copy.js');
+    checks.push(mapCheckResult(checkCloudCopies(projectRoot)));
+  }
   // T15350: macOS Spotlight indexing on CLEO worktree/home roots (read-only).
   if (process.platform === 'darwin') {
     const { checkSpotlightWorktreeRoots } = await import('../doctor/spotlight.js');

@@ -24,7 +24,6 @@ import {
   runtimeDenyPatterns,
   uncoveredStoreWarning,
 } from '../../doctor/cleo-runtime-tracking.js';
-import { checkCloudCopies } from '../../doctor/cloud-copy.js';
 import { checkCloudSyncedProject } from '../../doctor/cloud-sync-folder.js';
 import { inspectProjectIdentity, inspectProjectNameDrift } from '../../doctor/project-identity.js';
 import { detectLegacyAgentOutputs } from '../../migration/agent-outputs.js';
@@ -2505,7 +2504,6 @@ export function runAllGlobalChecks(cleoHome?: string, projectRoot?: string): Che
     checkTrackedCleoRuntime(getProjectRoot(projectRoot)),
     checkRuntimeFileHistory(getProjectRoot(projectRoot)),
     checkCloudSyncedProject(getProjectRoot(projectRoot)),
-    checkCloudCopies(getProjectRoot(projectRoot)),
     checkLegacyAgentOutputs(projectRoot),
     // ADR-045 canonical paths check (T708)
     checkCanonicalRcasdPaths(projectRoot),

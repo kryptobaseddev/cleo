@@ -7,7 +7,24 @@ import { DatabaseSync } from 'node:sqlite';
 import type { CloudPushResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordCloudCopy } from '../../cloud/daily-copy.js';
+import { coreDoctorReport } from '../../system/health.js';
 import { checkCloudCopies } from '../cloud-copy.js';
+
+// As in system/health.test.ts: a report in a test asks neither npm nor this host's agentmbx.
+vi.mock('../../goal/runtime.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../goal/runtime.js')>()),
+  inspectGoalRuntime: () => ({
+    bin: null,
+    foreign: null,
+    version: null,
+    latest: null,
+    updateAvailable: false,
+  }),
+}));
+vi.mock('../../orchestrate/agentmbx-host.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../orchestrate/agentmbx-host.js')>()),
+  probeAgentMbxHost: async () => ({ state: 'absent' as const }),
+}));
 
 const api = 'https://api.nexus.test';
 let dir: string;
@@ -29,6 +46,7 @@ beforeEach(() => {
   project = join(dir, 'project');
   mkdirSync(home);
   mkdirSync(join(project, '.cleo'), { recursive: true });
+  mkdirSync(join(project, '.git'));
   vi.stubEnv('CLEO_HOME', home);
   vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
   vi.stubEnv('CLEO_NEXUS_API_URL', api);
@@ -81,4 +99,14 @@ it('warns about a syncing store without a known copy, and shows the date of one'
     status: 'passed',
     details: { project: at, global: at },
   });
+});
+
+it('is part of `cleo doctor` on a computer that has used the cloud, and of no other', async () => {
+  const shown = async () =>
+    (await coreDoctorReport(project)).checks.filter((c) => c.check === 'cloud_full_copy');
+  expect(await shown()).toEqual([]);
+  writeFileSync(join(home, 'nexus-vault.json'), '{"version":1,"accounts":{}}');
+  expect(await shown()).toMatchObject([
+    { status: 'ok', message: 'Nothing here syncs to the cloud' },
+  ]);
 });
