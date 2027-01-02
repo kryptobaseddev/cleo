@@ -8,3 +8,5 @@ packages/core/vendor/akb/** -text
 # for byte with their source (T16828).
 crates/nexus-core/grammars/** text eol=lf
 crates/nexus-core/grammars/typescript/*/src/parser.c linguist-generated -diff
+# Compared byte for byte with what notices.mjs makes (T16828).
+crates/nexus-core/THIRD-PARTY-NOTICES.txt text eol=lf
