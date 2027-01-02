@@ -3316,6 +3316,72 @@ describe('docs reach a second device (T12919)', () => {
     expect(readFileSync(blobFile('b'), 'utf8')).toBe(BODY);
   });
 
+  it('a new doc is readable after one sync on each side, with hundreds of older texts queued (T16919)', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    for (const r of [a, b]) uniqueDocIndexes(r.db);
+    const file = (name: string, s: string) => join(dir, name, '.cleo', 'blobs', 'blobs', s);
+    for (const name of ['a', 'b'])
+      mkdirSync(join(dir, name, '.cleo', 'blobs', 'blobs'), { recursive: true });
+    // Both computers hold 349 older texts, and none of them is on the stream.
+    const old = Array.from({ length: 349 }, (_, i) => `# Old doc ${i}\n`);
+    old.forEach((body, i) => {
+      addDoc(a.db, `old-${i}`, sha(body), null, 'T1');
+      for (const name of ['a', 'b']) writeFileSync(file(name, sha(body)), body);
+    });
+    await push(a, stream);
+    await pull(b, stream);
+    // The new one comes last in the order of the hashes.
+    let fresh = '# New doc\n';
+    while (!sha(fresh).startsWith('fff')) fresh += '.';
+    addDoc(a.db, 'new', sha(fresh), 'new-doc', 'T1');
+    writeFileSync(file('a', sha(fresh)), fresh);
+
+    const server = attachmentServer();
+    const warnings: CloudWarning[] = [];
+    const sync = async (r: Replica, name: string) => {
+      await push(r, stream);
+      await pushDocBytes(r.db, server.journal(r), docBytes(r, name, warnings));
+      await pull(r, stream);
+      await pullDocBytes(r.db, server.journal(r), docBytes(r, name, warnings));
+    };
+    await sync(a, 'a');
+    await sync(b, 'b');
+    const model = new DocsReadModel({ projectRoot: join(dir, 'b') });
+    expect(await model.fetchDecoded('new-doc')).toMatchObject({ ok: true, content: fresh });
+
+    // However often both sync, each text goes up once.
+    for (let i = 0; i < 4; i++) {
+      await sync(a, 'a');
+      await sync(b, 'b');
+    }
+    const uploads = server.calls.filter((c) => c.endsWith('/v1/blobs/presign'));
+    expect(uploads).toHaveLength(old.length + 1);
+    expect(server.refs.size).toBe(old.length + 1);
+    expect(warnings).toEqual([]);
+  }, 120_000);
+
+  it('says that a text is on its way, and advises a repair only for a lost one (T16919)', async () => {
+    const { a, b } = await docOnBoth();
+    const missing = async (name: string) => {
+      const model = new DocsReadModel({ projectRoot: join(dir, name) });
+      const got = await model.fetchDecoded('gate-doc');
+      if (got.ok || got.reason !== 'no-content') throw new Error('the text is there');
+      const { message, fix } = await model.describeMissingContent('gate-doc', got.doc);
+      return `${message}. ${fix}`;
+    };
+    expect(await missing('b')).toContain('still on its way');
+    expect(await missing('b')).not.toContain('--repair');
+    // It arrived and was lost again, or was written here: nothing is on its way.
+    const server = attachmentServer();
+    await pushDocBytes(a.db, server.journal(a), docBytes(a, 'a', []));
+    await pullDocBytes(b.db, server.journal(b), docBytes(b, 'b', []));
+    for (const name of ['a', 'b']) {
+      rmSync(blobFile(name));
+      expect(await missing(name)).toContain('docs doctor --repair');
+    }
+  });
+
   it('more than a run of byte-less rows ahead of a real doc never starve it: the cursor moves on (T13721)', async () => {
     const { a, b } = await twoDevices();
     const stream = fakeStream();
@@ -3334,6 +3400,8 @@ describe('docs reach a second device (T12919)', () => {
         .join('\n'),
     );
     addDoc(a.db, 'doc-1', SHA, 'gate-doc', 'T1');
+    // The oldest one, so that the newest come first as well (T16919).
+    write(a.db, "UPDATE docs_attachments SET created_at = '2026-01-01' WHERE id = 'doc-1'");
     mkdirSync(join(dir, 'a', '.cleo', 'blobs', 'blobs'), { recursive: true });
     writeFileSync(join(dir, 'a', '.cleo', 'blobs', 'blobs', SHA), BODY);
     await push(a, stream);

@@ -125,10 +125,8 @@ const viewCommand = defineCommand({
 
     const content = await model.fetchContent(doc);
     if (content === null) {
-      cliError(`Content not retrievable: ${ref}`, ExitCode.NOT_FOUND, {
-        name: 'E_NOT_FOUND',
-        fix: 'The doc metadata exists but its bytes are not in the blob store. Try: cleo docs doctor --repair',
-      });
+      const { message, fix } = await model.describeMissingContent(ref, doc);
+      cliError(message, ExitCode.NOT_FOUND, { name: 'E_NOT_FOUND', fix });
       return;
     }
 
