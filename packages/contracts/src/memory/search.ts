@@ -49,6 +49,8 @@ export interface BrainCompactHit {
   partial?: true;
   /** Obsolete decision IDs matching the query whose explicit supersededBy chain resolves to this current hit. */
   matchedHistoricalIds?: string[];
+  /** The further wording that found this hit (T16940); absent when the question itself found it. */
+  foundBy?: string;
   /** Entry identifier (e.g. `D-arch-001`, `P-feat-042`). */
   id: string;
   /** Source that produced the hit: a BRAIN table, or `doc` for the docs store (T14152). */
@@ -197,9 +199,11 @@ export interface SearchBrainCompactResult {
   /**
    * `memory find` only: how many of the question's words the best returned hit
    * holds in its stored text (T16268). Common words and words under three letters
-   * are not counted. Absent without hits, or when the texts could not be read.
+   * are not counted. Absent without hits, or when the texts could not be read. With further
+   * wordings the one whose words are held best is counted, and `wording` names it unless it is
+   * the question (T16940).
    */
-  wordsCovered?: { best: number; of: number };
+  wordsCovered?: { best: number; of: number; wording?: string };
   /**
    * `memory find` only: the search found every returned hit by some of the
    * words only, and none holds enough of them, or hits were found by meaning (T16150), so ask again in other words or treat the hits as unproven (T16268). An answer in

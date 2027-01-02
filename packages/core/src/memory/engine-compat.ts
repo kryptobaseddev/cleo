@@ -62,6 +62,7 @@ import { MEANING_DISTANCE, MEANING_HITS, searchSimilarOnDemand } from './brain-s
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
 import { memoryEligibilityClause } from './eligibility.js';
+import type { WordingHits } from './find-wordings.js';
 import {
   type DecisionGetRow,
   fetchGlobalBrain,
@@ -903,10 +904,11 @@ export function rankAndCapFindHits(
  */
 function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   return hits.map(
-    ({ id, type, title, date, _next, scope, partial, observationType, verified }) => ({
+    ({ id, type, title, date, _next, scope, partial, observationType, verified, foundBy }) => ({
       ...(observationType ? { observationType, verified } : {}),
       ...(scope === 'global' ? { scope } : {}),
       ...(partial ? { partial } : {}),
+      ...(foundBy !== undefined ? { foundBy } : {}),
       id,
       type,
       title,
@@ -1115,10 +1117,29 @@ export async function memoryFind(
     lessons?: boolean;
     /** T15046: each hit as id, type, title, date and its `_next` fetch command only. */
     compact?: boolean;
+    /** Up to eight further wordings of the same question, joined to one list (T16940). */
+    also?: string[];
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
-  const found = await findByWords(params, projectRoot);
+  let found: EngineResult<SearchBrainCompactResult>;
+  if (params.also?.length) {
+    const { MOST_WORDINGS, otherWordings } = await import('./find-wordings.js');
+    const also = otherWordings(params.query, params.also);
+    if (also.length > MOST_WORDINGS) {
+      // @sync-invariant none:input-shape reject too many wordings before any read
+      return engineError(
+        'E_INVALID_INPUT',
+        `At most ${MOST_WORDINGS} further wordings, got ${also.length}.`,
+        { fix: 'Keep the ones that differ most from the question.' },
+      );
+    }
+    found = also.length
+      ? await findInWordings(params, also, resolveRoot(projectRoot))
+      : await findByWords(params, projectRoot);
+  } else {
+    found = await findByWords(params, projectRoot);
+  }
   if (!found.success) return found;
   // Every search that can use the vectors has done so in a long-lived host, and says it.
   if (isLongLivedBrainHost())
@@ -1237,27 +1258,136 @@ async function addMeaningHits(
   };
 }
 
+/**
+ * {@link findByWords} for a question and its further wordings (T16940). Every wording is searched
+ * with the same filters and rights. The reply is one list, and one search in the log.
+ */
+async function findInWordings(
+  params: Parameters<typeof memoryFind>[0],
+  also: string[],
+  root: string,
+): Promise<EngineResult<SearchBrainCompactResult>> {
+  const limit = memoryFindLimit(params.limit) ?? 10;
+  // As many candidates as one find ranks, so that agreement further down counts.
+  const pool = { ...params, limit: Math.max(25, limit) };
+  const asked = await findByWords(pool, root, true);
+  if (!asked.success) return asked;
+  const unavailable = new Set(asked.data.unavailableScopes);
+  const others: WordingHits[] = [];
+  for (const wording of also) {
+    const found = await findOnce({ ...pool, query: wording }, root, wording, true);
+    if (!found.success) return found;
+    for (const scope of found.data.unavailableScopes ?? []) unavailable.add(scope);
+    others.push({ wording, hits: found.data.results });
+  }
+  const { joinWordings } = await import('./find-wordings.js');
+  const joined = joinWordings(asked.data.results, others);
+  const results = joined.slice(0, limit);
+
+  // The wording whose words the hits hold best speaks for the answer.
+  let evidence: Awaited<ReturnType<typeof wordEvidence>> = {};
+  let share = -1;
+  let weak = true;
+  for (const wording of [params.query, ...also]) {
+    const { wordsCovered, weakMatch } = await wordEvidence(root, wording, results);
+    if (!wordsCovered) continue;
+    weak &&= weakMatch === true;
+    if (wordsCovered.best / wordsCovered.of <= share) continue;
+    share = wordsCovered.best / wordsCovered.of;
+    evidence = {
+      wordsCovered: { ...wordsCovered, ...(wording !== params.query && { wording }) },
+    };
+  }
+  if (evidence.wordsCovered && weak) evidence.weakMatch = true;
+
+  return {
+    success: true,
+    data: await presentFind(root, params, evidence, {
+      ...(asked.data.searchedInstead ? { searchedInstead: asked.data.searchedInstead } : {}),
+      results,
+      total: joined.length,
+      tokensEstimated: results.length * 50,
+      ...(unavailable.size
+        ? { unavailableScopes: [...unavailable], fix: unreadableStoreFix(unavailable) }
+        : {}),
+      ...(results.length < joined.length
+        ? {
+            truncated: {
+              shown: results.length,
+              matched: joined.length,
+              notice: `Showing the ${results.length} best of at least ${joined.length} matches of ${also.length + 1} wordings. Add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`,
+            },
+          }
+        : {}),
+    }),
+  };
+}
+
 /** The search of {@link memoryFind} by words, with its second try for misspelled ones. */
 async function findByWords(
   params: Parameters<typeof memoryFind>[0],
   projectRoot?: string,
+  part = false,
 ): Promise<EngineResult<SearchBrainCompactResult>> {
-  const first = await findOnce(params, projectRoot);
+  const first = await findOnce(params, projectRoot, params.query, part);
   if (!first.success || first.data.results.length || !params.includePartial) return first;
   const root = resolveRoot(projectRoot);
   // The empty answer stands when the words cannot be read.
   const other = await respellQuery(root, params.query, params).catch(() => null);
   if (!other) return first;
-  const second = await findOnce({ ...params, query: other.query }, root, params.query);
+  const second = await findOnce({ ...params, query: other.query }, root, params.query, part);
   if (!second.success || !second.data.results.length) return first;
   return { success: true, data: { searchedInstead: other.replaced, ...second.data } };
 }
 
-/** One search of {@link memoryFind}. `wordsCovered` counts the words of `asked`, the user's own. */
+/** Log what a find returns, compact its hits or attach the current documents, and add the evidence. */
+async function presentFind(
+  root: string,
+  params: Parameters<typeof memoryFind>[0],
+  evidence: Awaited<ReturnType<typeof wordEvidence>>,
+  result: SearchBrainCompactResult,
+): Promise<SearchBrainCompactResult> {
+  // Record only the local memory IDs that survived the cross-source limit.
+  const projectHits = params.lessons
+    ? []
+    : result.results.filter((hit) => hit.scope !== 'global' && hit.type !== 'doc');
+  if (projectHits.length) {
+    await scheduleRetrievalTelemetry(
+      root,
+      params.query,
+      projectHits.map((hit) => hit.id),
+      projectHits.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
+      projectHits.length * 50,
+    );
+  }
+  // Compact hits retain ranked docs but never carry attachments. Resolving
+  // discarded attachments also emits a warning for every legacy document.
+  if (params.compact) {
+    result.results = compactFindHits(result.results);
+  } else if (
+    !params.lessons &&
+    (/\bT\d{2,}\b/.test(params.query) || result.results.some((h) => h.type === 'decision'))
+  ) {
+    // T14110: surface only current documents for decisions and named tasks.
+    const { attachCurrentDocs } = await import('../docs/lineage.js');
+    await attachCurrentDocs(root, params.query, result);
+  }
+  return {
+    ...evidence,
+    ...result,
+    ...(await logGlobalRetrieval(root, 'find', result.results)),
+  };
+}
+
+/**
+ * One search of {@link memoryFind}. `wordsCovered` counts the words of `asked`, the user's own.
+ * With `part` it gives the bare hits for {@link findInWordings} and logs nothing.
+ */
 async function findOnce(
   params: Parameters<typeof memoryFind>[0],
   projectRoot?: string,
   asked = params.query,
+  part = false,
 ): Promise<EngineResult<SearchBrainCompactResult>> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
@@ -1310,17 +1440,15 @@ async function findOnce(
         tokensEstimated: hits.length * 50,
       };
       applyPartialMatchPolicy(result, params.includePartial);
+      if (unavailable.size) {
+        result.unavailableScopes = [...unavailable];
+        result.fix = unreadableStoreFix(unavailable);
+      }
       return {
         success: true,
-        data: {
-          ...(await wordEvidence(root, asked, result.results)),
-          ...result,
-          results: params.compact ? compactFindHits(result.results) : result.results,
-          ...(unavailable.size
-            ? { unavailableScopes: [...unavailable], fix: unreadableStoreFix(unavailable) }
-            : {}),
-          ...(await logGlobalRetrieval(root, 'find', result.results)),
-        },
+        data: part
+          ? result
+          : await presentFind(root, params, await wordEvidence(root, asked, hits), result),
       };
     }
     if (
@@ -1446,39 +1574,11 @@ async function findOnce(
       result.truncated = capped.truncated;
       result.total = capped.truncated.matched;
     }
-    // Record only the local memory IDs that survived the cross-source limit.
-    const projectHits = result.results.filter(
-      (hit) => hit.scope !== 'global' && hit.type !== 'doc',
-    );
-    if (projectHits.length) {
-      await scheduleRetrievalTelemetry(
-        root,
-        params.query,
-        projectHits.map((hit) => hit.id),
-        projectHits.some((hit) => hit.rrfScore !== undefined) ? 'find-rrf' : 'find',
-        projectHits.length * 50,
-      );
-    }
-    const evidence = await wordEvidence(root, asked, result.results);
-    // Compact hits retain ranked docs but never carry attachments. Resolving
-    // discarded attachments also emits a warning for every legacy document.
-    if (params.compact) {
-      result.results = compactFindHits(result.results);
-    } else if (
-      /\bT\d{2,}\b/.test(params.query) ||
-      result.results.some((h) => h.type === 'decision')
-    ) {
-      // T14110: surface only current documents for decisions and named tasks.
-      const { attachCurrentDocs } = await import('../docs/lineage.js');
-      await attachCurrentDocs(root, params.query, result);
-    }
     return {
       success: true,
-      data: {
-        ...evidence,
-        ...result,
-        ...(await logGlobalRetrieval(root, 'find', result.results)),
-      },
+      data: part
+        ? result
+        : await presentFind(root, params, await wordEvidence(root, asked, result.results), result),
     };
   } catch (error) {
     // @sync-invariant none:local-only a failed memory read, no mutation
