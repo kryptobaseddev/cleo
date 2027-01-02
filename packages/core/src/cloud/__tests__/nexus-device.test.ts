@@ -19,18 +19,20 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import { DeviceScope } from '@cleocode/contracts/cloud';
 import { getCleoHome } from '@cleocode/paths';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import { nexusCredentialsPath } from '../nexus-credentials.js';
 import {
@@ -152,6 +154,199 @@ describe('path and switch', () => {
     for (const off of ['false', 'OFF', ' no ', 'False']) {
       expect(isNexusDeviceEnabled({ [NEXUS_DEVICE_ENV]: off })).toBe(false);
     }
+  });
+});
+
+describe('public identity metadata', () => {
+  it('lists only identity and slot presence even in a foreign home and leaves it unchanged', async () => {
+    const entry = enrolled();
+    await new NexusDeviceStore(location).update((tx) => tx.set(API, USER_A, entry));
+    const otherHome = join(dir, 'metadata-only');
+    mkdirSync(otherHome, { mode: 0o700 });
+    const copy = join(otherHome, 'nexus-device.json');
+    const original = readFileSync(location, 'utf-8');
+    writeFileSync(copy, original, { mode: 0o600 });
+    const before = readdirSync(otherHome);
+    const view = new NexusDeviceStore(copy).listIdentityMetadata();
+    expect(view).toEqual([
+      {
+        origin: ORIGIN,
+        userId: USER_A,
+        deviceId: entry.deviceId,
+        hasStoredCredential: true,
+        hasPendingOperation: false,
+      },
+    ]);
+    expect(readFileSync(copy, 'utf-8')).toBe(original);
+    expect(readdirSync(otherHome)).toEqual(before);
+  });
+
+  it('reports no entries for an absent store without creating machine-key material', () => {
+    mkdirSync(home, { mode: 0o700 });
+    expect(new NexusDeviceStore(location).listIdentityMetadata()).toEqual([]);
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('reports pending sign-out without returning its credential', async () => {
+    const entry = applyBeginSignOut(enrolled());
+    const store = new NexusDeviceStore(location);
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    expect(store.listIdentityMetadata()).toEqual([
+      {
+        origin: ORIGIN,
+        userId: USER_A,
+        deviceId: entry.deviceId,
+        hasStoredCredential: false,
+        hasPendingOperation: true,
+      },
+    ]);
+  });
+});
+
+describe.skipIf(!posix)('copied-device hold', () => {
+  beforeEach(() => {
+    // The hold intentionally rejects even sticky writable ancestors such as
+    // /tmp; use an isolated owner-only directory under the actual home path.
+    dir = mkdtempSync(join(realpathSync(homedir()), '.nexus-hold-test-'));
+    home = join(dir, 'home');
+    location = join(home, 'nexus-device.json');
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('refuses a changed credential and pending operations without writing', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const old = readFileSync(location, 'utf-8');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    await storeError(
+      store.holdForCopiedDeviceRecovery({ ...expected, credentialId: credId() }),
+      'E_NEXUS_DEVICE_BUSY',
+    );
+    expect(readFileSync(location, 'utf-8')).toBe(old);
+
+    await store.update((tx) => tx.set(API, USER_A, applyBeginSignOut(entry)));
+    const pending = readFileSync(location, 'utf-8');
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(readFileSync(location, 'utf-8')).toBe(pending);
+  });
+
+  it('refuses writable homes and ancestors or symlinked homes and ancestors without chmod or byte changes', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const bytes = readFileSync(location, 'utf-8');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    const before = readdirSync(home);
+    for (const [component, mode] of [
+      [home, 0o770],
+      [home, 0o702],
+      [dir, 0o770],
+      [dir, 0o702],
+    ] as const) {
+      chmodSync(component, mode);
+      try {
+        await storeError(
+          store.holdForCopiedDeviceRecovery(expected),
+          'E_NEXUS_DEVICE_DIR_UNSAFE',
+        );
+        expect(statSync(component).mode & 0o777).toBe(mode);
+        expect(readFileSync(location, 'utf-8')).toBe(bytes);
+        expect(readdirSync(home)).toEqual(before);
+      } finally {
+        chmodSync(component, 0o700);
+      }
+    }
+    const homeLink = join(dir, 'home-link');
+    symlinkSync(home, homeLink, 'dir');
+    const ancestorLink = join(dir, 'ancestor-link');
+    symlinkSync(dir, ancestorLink, 'dir');
+    for (const alias of [homeLink, join(ancestorLink, 'home')]) {
+      await storeError(
+        new NexusDeviceStore(join(alias, 'nexus-device.json')).holdForCopiedDeviceRecovery(expected),
+        'E_NEXUS_DEVICE_DIR_UNSAFE',
+      );
+      expect(readFileSync(location, 'utf-8')).toBe(bytes);
+      expect(readdirSync(home)).toEqual(before);
+    }
+    // Ordinary v1 transactions still take their established permission path.
+    chmodSync(home, 0o770);
+    await store.update((tx) => expect(tx.get(API, USER_A)?.deviceId).toBe(entry.deviceId));
+    expect(statSync(home).mode & 0o777).toBe(0o750);
+    expect(readFileSync(location, 'utf-8')).toBe(bytes);
+  });
+
+  it('refuses a changed pre-lock directory inode before making a transient lock', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    const bytes = readFileSync(location, 'utf-8');
+    const movedHome = join(dir, 'moved-home');
+    // Deterministically introduce a same-UID rename after the first secure
+    // path snapshot. The replacement has identical sealed file bytes, but
+    // not the directory identity; the pre-lock guard must refuse it.
+    const internal = store as unknown as {
+      assertRecoveryDirectory(expected?: readonly string[]): string[];
+    };
+    const check = internal.assertRecoveryDirectory.bind(store);
+    const spy = vi.spyOn(internal, 'assertRecoveryDirectory').mockImplementationOnce((expected) => {
+      const originalIdentity = check(expected);
+      renameSync(home, movedHome);
+      mkdirSync(home, { mode: 0o700 });
+      writeFileSync(location, bytes, { mode: 0o600 });
+      return originalIdentity;
+    });
+    try {
+      await storeError(
+        store.holdForCopiedDeviceRecovery({
+          origin: ORIGIN,
+          userId: USER_A,
+          deviceId: entry.deviceId,
+          credentialId: entry.current.credentialId,
+        }),
+        'E_NEXUS_DEVICE_LOCK_COMPROMISED',
+      );
+      expect(readFileSync(location, 'utf-8')).toBe(bytes);
+      expect(readFileSync(join(movedHome, 'nexus-device.json'), 'utf-8')).toBe(bytes);
+      expect(readdirSync(home)).toEqual(['nexus-device.json']);
+      expect(readdirSync(movedHome)).not.toContain('nexus-device.json.lock');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('refuses to quarantine multiple accounts or a missing device store', async () => {
+    const store = new NexusDeviceStore(location);
+    const entry = enrolled();
+    if (!entry.current) throw new Error('missing synthetic credential');
+    const expected = {
+      origin: ORIGIN,
+      userId: USER_A,
+      deviceId: entry.deviceId,
+      credentialId: entry.current.credentialId,
+    };
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(existsSync(location)).toBe(false);
+    await store.update((tx) => {
+      tx.set(API, USER_A, entry);
+      tx.set(API, USER_B, enrolled());
+    });
+    const old = readFileSync(location, 'utf-8');
+    await storeError(store.holdForCopiedDeviceRecovery(expected), 'E_NEXUS_DEVICE_BUSY');
+    expect(readFileSync(location, 'utf-8')).toBe(old);
   });
 });
 
