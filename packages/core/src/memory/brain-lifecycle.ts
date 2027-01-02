@@ -26,6 +26,9 @@ import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
 
+// Part of the public `./memory` export; it lives with the evictions since T15929.
+export type { EvictionRecord } from './stale-eviction.js';
+
 /** Result from applying temporal decay. */
 export interface DecayResult {
   updated: number;
@@ -1660,7 +1663,7 @@ async function strengthenCoRetrievedEdges(
 
   // Check if retrieval log table exists
   try {
-    nativeDb.prepare('SELECT 1 FROM brain_retrieval_log LIMIT 1').get();
+    nativeDb.prepare('SELECT 1 FROM main.brain_retrieval_log LIMIT 1').get();
   } catch {
     // Table doesn't exist yet — nothing to do
     return 0;
@@ -1695,7 +1698,7 @@ async function strengthenCoRetrievedEdges(
   const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.hebbian, shouldStop });
   const fresh = typedAll<LogRow>(
     nativeDb.prepare(
-      `SELECT id, entry_ids, query FROM brain_retrieval_log
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
        WHERE id > ? AND created_at >= ?${own} ORDER BY id LIMIT 1000`,
     ),
     countedRetrievals(nativeDb, 'hebbian').id,
@@ -1708,7 +1711,7 @@ async function strengthenCoRetrievedEdges(
   for (const row of fresh) for (const pair of pairsOf(row)) queriesOf.set(pair, new Set());
   for (const row of typedAll<LogRow>(
     nativeDb.prepare(
-      `SELECT id, entry_ids, query FROM brain_retrieval_log
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
        WHERE id <= ? AND created_at >= ?${own}`,
     ),
     fresh[fresh.length - 1]!.id,

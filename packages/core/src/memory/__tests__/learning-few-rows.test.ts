@@ -34,7 +34,11 @@ const links = (): Record<string, unknown>[] =>
     )
     .all();
 /** The i-th retrieval of a fixed series: 2 or 3 of 7 entries, 20 s apart, two sessions in turn. */
-const ENTRIES = (i: number): string[] => [`O-${i % 7}`, `O-${(i * 3) % 5}x`, ...(i % 2 ? ['O-hub'] : [])];
+const ENTRIES = (i: number): string[] => [
+  `O-${i % 7}`,
+  `O-${(i * 3) % 5}x`,
+  ...(i % 2 ? ['O-hub'] : []),
+];
 function retrieve(i: number, ids = ENTRIES(i), uid: string | null = null): void {
   db.prepare(
     `INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source, session_id, created_at, uid)
@@ -43,7 +47,9 @@ function retrieve(i: number, ids = ENTRIES(i), uid: string | null = null): void 
 }
 
 async function open(nodes = true): Promise<void> {
-  const { closeBrainDb, getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+  const { closeBrainDb, getBrainDb, getBrainNativeDb } = await import(
+    '../../store/memory-sqlite.js'
+  );
   closeBrainDb();
   tempDir = await mkdtemp(join(tmpdir(), 'cleo-few-rows-'));
   await mkdir(join(tempDir, '.cleo'), { recursive: true });
@@ -90,7 +96,9 @@ describe('a learning pass writes few rows (T16863)', () => {
     expect(count('brain_weight_history')).toBe(history);
 
     // The sum of the summed rows is the weight that was learned.
-    const sum = Number(db.prepare('SELECT SUM(delta_w) AS s FROM brain_plasticity_events').get()?.s);
+    const sum = Number(
+      db.prepare('SELECT SUM(delta_w) AS s FROM brain_plasticity_events').get()?.s,
+    );
     const weight = step.reduce((total, link) => total + Number(link.weight), 0);
     expect(sum).toBeCloseTo(weight, 5);
   });
@@ -105,7 +113,10 @@ describe('a learning pass writes few rows (T16863)', () => {
     for (let i = 0; i < 24; i++) retrieve(i);
     const left: number[] = [];
     for (let pass = 0; pass < 200 && left.at(-1) !== 0; pass++) {
-      const { linksWritten, retrievalsLeft } = await applyStdpPlasticity(tempDir, { ...ALL, maxLinks: 3 });
+      const { linksWritten, retrievalsLeft } = await applyStdpPlasticity(tempDir, {
+        ...ALL,
+        maxLinks: 3,
+      });
       expect(linksWritten).toBeGreaterThan(0);
       expect(linksWritten).toBeLessThanOrEqual(3);
       left.push(retrievalsLeft);
@@ -164,7 +175,9 @@ describe('a learning pass writes few rows (T16863)', () => {
     retrieve(91, ['O-c']); // 20 s after O-b: 0.028
     retrieve(91, ['O-d']); // at once: 0.075
     const pass = await applyStdpPlasticity(tempDir);
-    expect(links().map((l) => [l.from_id, l.to_id])).toEqual([['observation:O-c', 'observation:O-d']]);
+    expect(links().map((l) => [l.from_id, l.to_id])).toEqual([
+      ['observation:O-c', 'observation:O-d'],
+    ]);
     expect(pass.linksTooWeak).toBe(5);
     retrieve(92, ['O-c']);
     await applyStdpPlasticity(tempDir);
@@ -180,7 +193,9 @@ describe('a learning pass writes few rows (T16863)', () => {
     const quiet = before + 0.05; // each more pair of the same moment adds 0.05 at most
     await applyStdpPlasticity(tempDir, {
       shouldStop: () => {
-        db.prepare("UPDATE brain_page_edges SET weight = weight + 0.2 WHERE from_id = 'observation:O-a'").run();
+        db.prepare(
+          "UPDATE brain_page_edges SET weight = weight + 0.2 WHERE from_id = 'observation:O-a'",
+        ).run();
         return null;
       },
     });
@@ -250,7 +265,10 @@ describe('two computers count a retrieval once (T16863)', () => {
       const pass = await applyStdpPlasticity(tempDir, ALL);
       expect([pass.retrievalsCounted, pass.retrievalsLeft]).toEqual([10, 0]);
       const rows = new Set(
-        db.prepare('SELECT retrieval_log_id AS r FROM brain_plasticity_events').all().map((e) => e.r),
+        db
+          .prepare('SELECT retrieval_log_id AS r FROM brain_plasticity_events')
+          .all()
+          .map((e) => e.r),
       );
       return rows;
     };

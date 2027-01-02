@@ -55,7 +55,9 @@ export interface SimilarityResult {
  * parseIdPrefix('L-15b3dad6'); // 'learning'
  * ```
  */
-export function parseIdPrefix(id: string): 'decision' | 'pattern' | 'learning' | 'observation' | null {
+export function parseIdPrefix(
+  id: string,
+): 'decision' | 'pattern' | 'learning' | 'observation' | null {
   if (id.startsWith('D-') || /^D\d/.test(id)) return 'decision';
   if (id.startsWith('P-') || /^P\d/.test(id)) return 'pattern';
   if (id.startsWith('L-') || /^L\d/.test(id)) return 'learning';

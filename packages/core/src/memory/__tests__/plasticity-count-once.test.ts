@@ -141,7 +141,7 @@ describe('a retrieval is counted once (T16864)', () => {
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
     let asked = 0;
     const first = await applyStdpPlasticity(tempDir, {
-        ...ALL,
+      ...ALL,
       shouldStop: () => {
         // Between two transactions of the pass another process counts two retrievals.
         if (++asked === 3) {

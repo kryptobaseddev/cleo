@@ -54,7 +54,7 @@ export function entryNodes(nativeDb: DatabaseSync): {
   nodeOf: (entryId: string) => string | null;
   missing: ReadonlySet<string>;
 } {
-  const find = nativeDb.prepare('SELECT 1 FROM brain_page_nodes WHERE id = ?');
+  const find = nativeDb.prepare('SELECT 1 FROM main.brain_page_nodes WHERE id = ?');
   const known = new Map<string, string | null>();
   const missing = new Set<string>();
   return {
