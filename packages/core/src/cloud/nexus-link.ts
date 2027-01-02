@@ -73,7 +73,7 @@ import {
   resolveNexusApiUrl,
 } from './nexus-auth.js';
 import { FileNexusTokenStore } from './nexus-credentials.js';
-import { isNexusDeviceEnabled, type NexusDeviceStore } from './nexus-device.js';
+import { isNexusDeviceEnabled, NexusDeviceStore, type SealedNexusDevice } from './nexus-device.js';
 import { ensureNexusDeviceCredential, nexusApiErrorToAccountError } from './nexus-enrol.js';
 import {
   type LinkJson,
@@ -82,6 +82,7 @@ import {
   nexusLinkPath,
   readNexusProjectLink,
 } from './nexus-link-file.js';
+import { checkedNexusRequest } from './nexus-receipt.js';
 import type { NexusVaultState } from './nexus-vault-state.js';
 import { registerProject } from './projects.js';
 
@@ -360,6 +361,7 @@ async function probeInitialKey(
   opts: NexusLinkOptions,
   apiUrl: string,
   bearer: string,
+  device: SealedNexusDevice,
   projectId: string,
 ): Promise<InitialKeyProbe> {
   const base: FetchLike =
@@ -372,7 +374,9 @@ async function probeInitialKey(
     fetch: (input, init) => base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) }),
   });
   try {
-    const status = await http.request(
+    const status = await checkedNexusRequest(
+      { store: opts.deviceStore ?? new NexusDeviceStore(), device },
+      http,
       'GET',
       `/v1/status?projectId=${encodeURIComponent(projectId)}`,
       nexusCloudStatusSchema,
@@ -511,7 +515,9 @@ export async function linkProjectToNexus(
   // Onboarding B: a new project is registered with its first data key. A 9.24
   // session has no account key, so it never sends one.
   let initialKey: InitialProjectKey | undefined;
-  const probe = handle ? await probeInitialKey(opts, apiUrl, bearer, projectId) : 'no-key';
+  const probe = handle
+    ? await probeInitialKey(opts, apiUrl, bearer, handle.device, projectId)
+    : 'no-key';
   if (probe === 'key') {
     const minted = await newInitialProjectKey(opts, apiUrl, projectId);
     if ('initialKey' in minted) initialKey = minted.initialKey;

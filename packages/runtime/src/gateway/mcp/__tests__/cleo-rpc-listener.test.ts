@@ -31,6 +31,7 @@ import {
   type CleoRpcInboxHeader,
   type CleoRpcListenerLogRecord,
   type CleoRpcListenerMailbox,
+  CleoRpcMailboxPausedError,
   type CleoRpcReplyInput,
   cleoRpcCallerKey,
   cleoRpcNexusSenderFor,
@@ -206,6 +207,7 @@ function memMailbox() {
         from: NEXUS,
         subject: 'cleo-rpc/v1 tasks.show',
         kind: 'request',
+        sentAt: Date.now(),
         ...hdr,
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -318,9 +320,10 @@ describe('startCleoRpcHostListener', () => {
     const replies = m.log.map((l, i) => (l === 'reply:' + id ? i : -1)).filter((i) => i >= 0);
     expect(replies).toHaveLength(2);
     expect(firstAck).toBeGreaterThan(replies[1] ?? Infinity);
-    // The mutation ran once; the retry replayed the cached result.
+    // The mutation ran once; the retry sent the kept answer without opening the request again.
     expect(calls).toHaveLength(1);
-    expect(parse(m.replies[0])).toMatchObject({ status: 'ok', replayed: true });
+    expect(m.log.filter((l) => l === 'open:' + id)).toHaveLength(1);
+    expect(parse(m.replies[0])).toMatchObject({ status: 'ok' });
     expect(logs.some((l) => l.event === 'rpc.reply-failed')).toBe(true);
   });
 
@@ -1532,5 +1535,270 @@ describe('G11 org-bound Nexus relay keys', () => {
   it('end to end, neither: the org-b key is replied (this is the hole G11 closes)', async () => {
     const { stats } = await runListener(e2eRows(), { mailboxCheck: false, filteredList: false });
     expect(stats).toMatchObject({ replied: 3, dropped: 0 });
+  });
+});
+
+describe('T16805: newest first, old requests closed, no call during a pause', () => {
+  const NOW = Date.parse('2027-01-02T04:00:00.000Z');
+  const SECOND = 1000;
+  const sent = (secondsAgo: number) => ({ sentAt: NOW - secondsAgo * SECOND });
+  const write = (rpc_id: string) =>
+    request({
+      rpc_id,
+      gateway: 'mutate',
+      operation: 'add',
+      params: { title: 'x' },
+      idempotency_key: 'k-' + rpc_id,
+    });
+  const run = async (
+    m: ReturnType<typeof memMailbox>,
+    gateway: GatewayHandler,
+    over: Partial<Parameters<typeof startCleoRpcHostListener>[0]> = {},
+  ) => {
+    const logs: CleoRpcListenerLogRecord[] = [];
+    const sleeps: number[] = [];
+    const stats = await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(gateway),
+      now: () => NOW,
+      maxPolls: 1,
+      concurrency: 1,
+      log: (rec) => logs.push(rec),
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+      ...over,
+    }).done;
+    return { stats, logs, sleeps };
+  };
+
+  it('answers the newest request first and closes those nobody waits for, with one line a poll', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const old = Array.from({ length: 30 }, (_, i) => m.add(request(), sent(5 * 86_400 + i)));
+    const earlier = m.add(request({ rpc_id: 'earlier' }), sent(40));
+    const newest = m.add(request({ rpc_id: 'newest' }), sent(2));
+    // This mailbox hands out 20 rows at a time, the oldest first.
+    const { stats, logs, sleeps } = await run(m, handler, { maxPolls: 2 });
+    expect(sleeps).toEqual([]);
+    expect(m.replies.map((r) => r.inReplyTo)).toEqual([newest, earlier]);
+    expect(calls).toHaveLength(2);
+    expect(stats).toMatchObject({ replied: 2, expired: 30 });
+    for (const id of old) expect(m.log).not.toContain('open:' + id);
+    expect(m.rows.every((r) => r.acked)).toBe(true);
+    expect(logs.filter((l) => l.event === 'listener.backlog')).toEqual([
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 20 },
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 10 },
+    ]);
+  });
+
+  it('never runs a write late, though a read of that age is still answered', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const late = m.add(write('late'), sent(61));
+    m.add(request({ rpc_id: 'read' }), sent(61));
+    m.add(write('no-time'), { sentAt: undefined });
+    const { stats } = await run(m, handler);
+    expect(calls.map((c) => c.gateway)).toEqual(['query']);
+    expect(stats).toMatchObject({ replied: 1, expired: 2 });
+    expect(m.rows.find((r) => r.header.id === late)?.acked).toBe(true);
+  });
+
+  it('never runs a write whose turn came only after a pause', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    let clock = NOW;
+    m.add(request({ rpc_id: 'first' }), sent(1));
+    m.add(write('second'), sent(2));
+    m.fail.reply = 1;
+    m.fail.replyWith = new CleoRpcMailboxPausedError(90 * SECOND);
+    const { stats } = await run(m, handler, {
+      now: () => clock,
+      maxPolls: 2,
+      sleep: async (ms) => {
+        clock += ms;
+      },
+    });
+    expect(calls.map((c) => c.gateway)).toEqual(['query']);
+    expect(stats).toMatchObject({ replied: 1, expired: 1 });
+  });
+
+  it('runs a tool once and sends its kept answer until it is delivered', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    // The handler forgets at once, so only the kept answer can prevent a second run.
+    const id = m.add(write('w'), sent(1));
+    m.fail.reply = 3;
+    const { stats } = await run(m, handler, {
+      handler: rpcHandler(handler, { idempotencyTtlMs: 0 }),
+      maxPolls: 4,
+    });
+    expect(calls).toHaveLength(1);
+    expect(m.log.filter((l) => l === 'reply:' + id)).toHaveLength(4);
+    expect(stats).toMatchObject({ replied: 1, replyFailures: 3 });
+  });
+
+  it('stops everything during a pause and sleeps exactly as long as told', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    for (let i = 0; i < 5; i++) m.add(request({ rpc_id: 'r' + i }), sent(i));
+    m.fail.reply = 1;
+    m.fail.replyWith = new CleoRpcMailboxPausedError(60 * SECOND);
+    const { stats, sleeps, logs } = await run(m, handler, { maxPolls: 2 });
+    expect(sleeps).toEqual([60 * SECOND]);
+    expect(stats).toMatchObject({ replied: 5, replyFailures: 1, stalledBatches: 0 });
+    expect(calls).toHaveLength(5);
+    expect(logs).toContainEqual({
+      level: 'info',
+      event: 'listener.backlog',
+      waiting: 4,
+      undelivered: 1,
+      expired: 0,
+    });
+    // A refused poll waits as told, too, and not by the doubling backoff.
+    const p = memMailbox();
+    const list = p.mailbox.list.bind(p.mailbox);
+    let polls = 0;
+    p.mailbox.list = async (o) => {
+      if (++polls <= 2) throw new CleoRpcMailboxPausedError(7 * SECOND);
+      return list(o);
+    };
+    expect((await run(p, handler, { maxPolls: 3 })).sleeps).toEqual([7 * SECOND, 7 * SECOND]);
+  });
+
+  it('rests after a full batch in which some replies failed', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    for (let i = 0; i < 6; i++) m.add(request({ rpc_id: 'r' + i }), sent(i));
+    m.fail.reply = 1;
+    const { sleeps, stats } = await run(m, handler, { batchSize: 3, maxPolls: 3, pollMs: 2000 });
+    expect(sleeps).toEqual([2000]);
+    expect(stats.replied).toBe(6);
+  });
+
+  it('reaches a new request behind more than one page that cannot be answered', async () => {
+    const { handler, calls } = fakeGateway();
+    const rows = Array.from({ length: 25 }, (_, i) => ({ id: 'stuck' + i, ts: NOW - 30_000 + i }));
+    rows.push({ id: 'new', ts: NOW - 1000 });
+    const answered: string[] = [];
+    // As agentmbx: a page of the oldest messages, or of the newest when asked.
+    const core: AgentMbxRpcCoreMailbox = {
+      inbox: (o = {}) => {
+        const open = rows.filter((r) => !answered.includes(r.id));
+        return (o.newest ? open.reverse() : open).slice(0, o.limit).map((r) => ({
+          id: r.id,
+          from: NEXUS,
+          subject: 'cleo-rpc/v1 tasks.show',
+          kind: 'request',
+          thread: null,
+          ts: new Date(r.ts).toISOString(),
+        }));
+      },
+      read: (id) => {
+        if (id.startsWith('stuck')) throw new Error('cannot be opened');
+        return { message: realRow(KID, { id, body: JSON.stringify(request()) }) };
+      },
+      send: (input) => {
+        answered.push(input.replyTo ?? '');
+        return { id: 'r' };
+      },
+      ack: (ids) => ({ acked: [ids].flat(), failed: [] }),
+    };
+    const box = createAgentMbxCoreRpcMailbox(core);
+    const { stats } = await run({ ...memMailbox(), mailbox: box }, handler);
+    expect(answered).toEqual(['new']);
+    expect(calls).toHaveLength(1);
+    expect(stats.replied).toBe(1);
+  });
+
+  it('obeys a pause of more than an hour, and names it once', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    const list = m.mailbox.list.bind(m.mailbox);
+    const day = 86_400 * SECOND;
+    let polls = 0;
+    m.mailbox.list = async (o) => {
+      polls += 1;
+      if (polls <= 2 || polls === 4) throw new CleoRpcMailboxPausedError(day);
+      return list(o);
+    };
+    const { sleeps, logs } = await run(m, handler, { maxPolls: 5, pollMs: 2000 });
+    expect(sleeps).toEqual([day, day, 2000, day]);
+    // Twice for the first pause, once more after it was over.
+    expect(logs.filter((l) => l.event === 'listener.long-pause')).toHaveLength(2);
+  });
+
+  it('never runs an expired request whose ack failed', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const id = m.add(request(), sent(86_400));
+    m.fail.ack = 1;
+    const { stats } = await run(m, handler, { maxPolls: 2 });
+    expect(calls).toHaveLength(0);
+    expect(stats.expired).toBe(1);
+    expect(m.log).not.toContain('open:' + id);
+    expect(m.rows[0]?.acked).toBe(true);
+  });
+
+  it('checks the age of a write again when its turn comes after another write', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    let clock = NOW;
+    m.add(write('slow'), sent(1));
+    m.add(write('queued'), sent(2));
+    const { stats } = await run(
+      m,
+      {
+        async handle(req) {
+          // The first write takes longer than the second may wait.
+          clock += 90 * SECOND;
+          return handler.handle(req);
+        },
+      },
+      { now: () => clock, concurrency: 2 },
+    );
+    expect(calls).toHaveLength(1);
+    expect(stats).toMatchObject({ replied: 1, expired: 1 });
+  });
+
+  it('keeps the answer of a write that ran, however long the relay refuses it', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    let clock = NOW;
+    const id = m.add(write('ran'), sent(1));
+    m.fail.reply = 3;
+    const { stats, logs } = await run(m, handler, {
+      now: () => clock,
+      maxPolls: 4,
+      sleep: async () => {
+        clock += 86_400 * SECOND;
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(m.replies.map((r) => r.inReplyTo)).toEqual([id]);
+    expect(stats).toMatchObject({ replied: 1, expired: 0, replyFailures: 3 });
+    expect(logs.filter((l) => l.event === 'listener.backlog')).toEqual([
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 1, expired: 0 },
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 0 },
+    ]);
+  });
+
+  it('leaves a read without a time and task/v1 mail to their own rules', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    m.add(request(), { sentAt: undefined });
+    const task = m.add('{}', { subject: 'task/v1 open', ...sent(86_400) });
+    const seen: unknown[] = [];
+    await run(m, handler, {
+      taskHandler: {
+        handle: async (input) => {
+          seen.push(input.body);
+          return null;
+        },
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(seen).toEqual(['{}']);
+    expect(m.log).toContain('open:' + task);
   });
 });

@@ -18,12 +18,17 @@
  */
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
-import { parseConfigValue, setConfigValue } from '@cleocode/core/config';
+import {
+  MEMORY_BACKEND_UNAVAILABLE,
+  parseConfigValue,
+  setConfigValue,
+} from '@cleocode/core/config';
 import {
   isProjectResumeAnchorsKey,
   type ValidateScope,
   validateConfig,
 } from '@cleocode/core/config/registry';
+import { CleoError } from '@cleocode/core/errors';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { defineCommand } from '../../lib/define-cli-command.js';
 import { cliError, cliOutput } from '../../renderers/index.js';
@@ -155,6 +160,12 @@ export const configSetCommand = defineCommand({
         : await validateConfig(scope as ValidateScope, projectRoot);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // T16792: this refusal keeps its own code; every other failure answers as before.
+      if (err instanceof CleoError && err.codeName === MEMORY_BACKEND_UNAVAILABLE) {
+        cliError(`config set failed: ${message}`, err.code, { name: err.codeName, fix: err.fix });
+        process.exit(err.code);
+        return;
+      }
       cliError(`config set failed: ${message}`, ExitCode.GENERAL_ERROR, {
         name: 'E_CONFIG_SET_FAILED',
       });

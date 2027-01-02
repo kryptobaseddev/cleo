@@ -1,33 +1,31 @@
 /**
- * Automatic first-run migration executor: project-tier signaldock.db → conduit.db.
+ * Automatic first-run migration executor: project-tier signaldock.db → cleo.db.
  *
  * Implements ADR-037 §8 — on the first cleo invocation after upgrading to
  * v2026.4.12, if a project-tier `.cleo/signaldock.db` exists and
- * `.cleo/conduit.db` does not, this module migrates all project-local data to
- * conduit.db and copies global-identity rows to the global-tier signaldock.db.
+ * `.cleo/cleo.db` does not, this module migrates all project-local data to
+ * cleo.db and copies global-identity rows to the existing global-tier signaldock.db.
  *
  * Key properties:
- *   - Idempotent: `needsSignaldockToConduitMigration` returns false once conduit.db exists.
- *   - Atomic per file: transactions are used for conduit.db and global signaldock.db writes.
+ *   - Idempotent: `needsSignaldockToConduitMigration` returns false once cleo.db exists.
+ *   - Atomic per file: transactions are used for cleo.db and global signaldock.db writes.
  *   - Non-destructive: legacy signaldock.db is renamed to `.pre-t310.bak`, not deleted.
- *   - Multi-project safe: `INSERT OR IGNORE` prevents duplicate global rows when multiple
- *     projects migrate the same agent.
+ *   - Multiple projects can import the same agent without changing an existing identity.
  *   - Migrated agents flagged `requires_reauth=1` (new KDF scheme, ADR-037 §5).
  *
  * @task T358
  * @epic T310
  * @why ADR-037 §8 — automatic first-run migration from the pre-T310 project-tier
- *      signaldock.db to the new T310 topology (conduit.db + global signaldock.db
+ *      signaldock.db to the new T310 topology (cleo.db + global signaldock.db
  *      + global-salt). Runs once per project on first cleo invocation after upgrade.
  */
 
-import { existsSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType, SQLInputValue } from 'node:sqlite';
 import { getLogger } from '../logger.js';
 import { getCleoHome } from '../paths.js';
-import { ensureGlobalAgentRegistryDb } from './agent-registry-store.js';
 import { ensureConduitDb, getConduitDbPath } from './conduit-sqlite.js';
 import { getGlobalSalt } from './global-salt.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
@@ -56,7 +54,7 @@ export interface MigrationResult {
   projectRoot: string;
   /** Number of agents copied to global signaldock.db. */
   agentsCopied: number;
-  /** Absolute path to the conduit.db that was created. */
+  /** Absolute path to the shared project cleo.db. */
   conduitPath: string;
   /** Absolute path to the global signaldock.db. */
   globalSignaldockPath: string;
@@ -123,9 +121,9 @@ const GLOBAL_IDENTITY_TABLES = [
  * Returns true when the legacy migration is needed for the given project.
  *
  * Detection heuristic (ADR-037 §8):
- *   - `.cleo/signaldock.db` EXISTS AND `.cleo/conduit.db` DOES NOT EXIST
+ *   - `.cleo/signaldock.db` EXISTS AND `.cleo/cleo.db` DOES NOT EXIST
  *
- * Idempotent: returns false once conduit.db is present, regardless of .bak state.
+ * Idempotent: returns false once cleo.db is present, regardless of .bak state.
  *
  * @param projectRoot - Absolute path to the project root directory.
  * @returns True if migration is needed; false otherwise.
@@ -192,11 +190,11 @@ function getTableColumns(db: DatabaseSync, tableName: string): string[] {
  * bare names.
  *
  * @param srcDb - Source database (legacy signaldock.db).
- * @param destDb - Destination database (conduit.db or global signaldock.db).
+ * @param destDb - Destination database (cleo.db or global signaldock.db).
  * @param srcTableName - Table to read rows from in `srcDb`.
  * @param destTableName - Table to write rows into in `destDb`. Defaults to `srcTableName`.
  * @param ignoreConflicts - When true uses INSERT OR IGNORE; when false uses INSERT.
- * @returns Number of rows found in source (not necessarily inserted — some may have been ignored).
+ * @returns Number of rows inserted, excluding ignored duplicates.
  */
 function copyTableRows(
   srcDb: DatabaseSync,
@@ -208,8 +206,11 @@ function copyTableRows(
   const srcCols = getTableColumns(srcDb, srcTableName);
   const destCols = getTableColumns(destDb, destTableName);
   // Only copy columns that exist in both tables
-  const cols = srcCols.filter((c) => destCols.includes(c));
-  if (cols.length === 0) return 0;
+  const cols = srcCols.filter(
+    (c) => destCols.includes(c) && !(destTableName === 'agents' && c === 'requires_reauth'),
+  );
+  // @sync-invariant none:local-only incompatible legacy schema blocks the local copy
+  if (cols.length === 0) throw new Error(`No matching columns for ${destTableName}`);
 
   // T11578 (AC4): the prefixed `conduit_*` targets carry ISO-8601 TEXT timestamp
   // columns with an ISO GLOB CHECK, while the legacy bare source stored epoch
@@ -219,8 +220,13 @@ function copyTableRows(
 
   const colList = cols.map((c) => `"${c}"`).join(', ');
   const placeholders = cols.map(() => '?').join(', ');
-  const conflictClause = ignoreConflicts ? 'OR IGNORE' : '';
-  const insertSql = `INSERT ${conflictClause} INTO "${destTableName}" (${colList}) VALUES (${placeholders})`;
+  // Mark only newly inserted agents. Updating by agent_id would change other projects' rows.
+  const agents = destTableName === 'agents';
+  const columns = agents ? colList + ', "requires_reauth"' : colList;
+  const params = agents ? placeholders + ', 1' : placeholders;
+  const conflict = agents ? ' ON CONFLICT(agent_id) DO NOTHING' : '';
+  const verb = ignoreConflicts && !agents ? 'INSERT OR IGNORE' : 'INSERT';
+  const insertSql = `${verb} INTO "${destTableName}" (${columns}) VALUES (${params})${conflict}`;
 
   const rows = srcDb.prepare(`SELECT ${colList} FROM "${srcTableName}"`).all() as Record<
     string,
@@ -229,6 +235,7 @@ function copyTableRows(
   if (rows.length === 0) return 0;
 
   const stmt = destDb.prepare(insertSql);
+  let inserted = 0;
   for (const row of rows) {
     // Values originate from another SQLite row via prepare().all(), so at runtime
     // they are already SQLInputValue-compatible (string | number | bigint | Uint8Array | null).
@@ -240,9 +247,9 @@ function copyTableRows(
       }
       return (raw ?? null) as SQLInputValue;
     });
-    stmt.run(...values);
+    inserted += Number(stmt.run(...values).changes);
   }
-  return rows.length;
+  return inserted;
 }
 
 /**
@@ -307,26 +314,12 @@ function integrityCheckPasses(db: DatabaseSync): boolean {
   return rows.length === 1 && rows[0]?.integrity_check === 'ok';
 }
 
-/**
- * Generate a timestamp suffix for broken-file names: `YYYYMMDD-HHmmss-mmm`.
- */
-function brokenTimestamp(): string {
-  const now = new Date();
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  const pad3 = (n: number) => String(n).padStart(3, '0');
-  return (
-    `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}` +
-    `-${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}` +
-    `-${pad3(now.getMilliseconds())}`
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Main executor
 // ---------------------------------------------------------------------------
 
 /**
- * Runs the signaldock.db → conduit.db migration for the given project.
+ * Runs the signaldock.db → cleo.db migration for the given project.
  *
  * The migration is atomic per file (SQLite transactions for DB writes, atomic
  * rename for the backup step). Failures are captured in `result.errors` and
@@ -334,7 +327,7 @@ function brokenTimestamp(): string {
  * `status: 'failed'` on error.
  *
  * Safe to call when no migration is needed (returns `{status: 'no-op', ...}`).
- * Safe to call on a partially-migrated install (idempotent via needsMigration check).
+ * An existing project store suppresses automatic retry. Reconcile a retained source explicitly.
  *
  * @param projectRoot - Absolute path to the project root directory.
  * @returns A `MigrationResult` describing what was done and any errors encountered.
@@ -368,7 +361,7 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
     return result;
   }
 
-  log.info({ projectRoot, legacyPath }, 'T310 migration: starting signaldock.db → conduit.db');
+  log.info({ projectRoot, legacyPath }, 'T310 migration: starting signaldock.db → cleo.db');
 
   // -----------------------------------------------------------------------
   // Step 2: Open legacy signaldock.db in READ-ONLY mode
@@ -410,44 +403,46 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
   }
 
   // -----------------------------------------------------------------------
-  // Steps 4–5: Ensure global cleo home + global signaldock.db exist
+  // Steps 4–6: The live registry initializes cleo.db, never the old bare tables.
   // -----------------------------------------------------------------------
-  const cleoHome = getCleoHome();
-  try {
-    if (!existsSync(cleoHome)) {
-      mkdirSync(cleoHome, { recursive: true });
+  const globalTables: string[] = [];
+  let step = 'step-11-open-global';
+  const failMigration = (reason: string, db?: DatabaseSync | null): MigrationResult => {
+    if (db?.isTransaction) {
+      try {
+        db.exec('ROLLBACK');
+      } catch (rollbackError) {
+        log.error({ step, rollbackError }, 'T310 rollback failed');
+      }
     }
-    // ensureGlobalSignaldockDb is async but we need it sync here; open directly.
-    // The global signaldock schema is applied by ensureGlobalSignaldockDb() when
-    // the CLI starts. For migration purposes we open the DB (creating it if needed)
-    // and rely on the schema already having been applied (or apply it inline).
-    // We call ensureGlobalSignaldockDb() in a fire-and-forget style here, and
-    // handle the open synchronously below with DatabaseSync.
-    void ensureGlobalAgentRegistryDb();
-  } catch {
-    // Non-fatal: the global DB open below will create the file if needed.
-  }
-
-  // -----------------------------------------------------------------------
-  // Step 6: Ensure global-salt exists (generates if absent)
-  // -----------------------------------------------------------------------
+    const error = `${reason}. Reconcile ${legacyPath} with ${conduitPath} on a copy.`;
+    log.error({ step, error, globalSignaldockPath }, 'T310 migration failed');
+    result.errors.push({ step, error });
+    result.status = 'failed';
+    legacy?.close();
+    return result;
+  };
   try {
+    for (const table of GLOBAL_IDENTITY_TABLES) {
+      if (!tableExistsInDb(legacy, table)) continue;
+      if (legacy.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get()) globalTables.push(table);
+    }
+    step = 'step-6-global-salt';
     getGlobalSalt();
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error({ error: message }, 'T310 migration: getGlobalSalt failed — migration aborted');
-    result.errors.push({ step: 'step-6-global-salt', error: message });
-    result.status = 'failed';
-    legacy.close();
-    return result;
+    return failMigration(err instanceof Error ? err.message : String(err));
   }
 
   // -----------------------------------------------------------------------
-  // Step 7: Create conduit.db via ensureConduitDb (applies full schema)
+  // Steps 7–10 share the project store. Only the migration transaction is ours.
   // -----------------------------------------------------------------------
   let conduit: DatabaseSync | null = null;
+  step = 'step-7-create-conduit';
   try {
     const ensureResult = await ensureConduitDb(projectRoot);
+    if (ensureResult.action === 'exists') {
+      return failMigration('Another opener created the project store during migration');
+    }
     // Open a direct handle for migration writes (ensureConduitDb returns singleton;
     // we open a fresh handle to avoid interfering with any singleton state).
     conduit = new DatabaseSync(ensureResult.path);
@@ -459,19 +454,8 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
     // when a prior handle set FK=ON. The explicit OFF here ensures bulk INSERT is not
     // blocked by cross-table FK ordering (messages before conversations in PROJECT_TIER_TABLES).
     conduit.exec('PRAGMA foreign_keys = OFF');
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error({ conduitPath, error: message }, 'T310 migration: failed to create conduit.db');
-    result.errors.push({ step: 'step-7-create-conduit', error: message });
-    result.status = 'failed';
-    legacy.close();
-    return result;
-  }
 
-  // -----------------------------------------------------------------------
-  // Steps 8–9: Copy project-tier tables + derive project_agent_refs + COMMIT
-  // -----------------------------------------------------------------------
-  try {
+    step = 'step-8-conduit-write';
     conduit.exec('BEGIN TRANSACTION');
 
     // Copy project-local messaging tables verbatim. Source/destination names may
@@ -492,7 +476,6 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
     }
 
     // Derive project_agent_refs from legacy agents table
-    let agentsCountForConduit = 0;
     if (tableExistsInDb(legacy, 'agents')) {
       const legacyAgents = legacy.prepare('SELECT * FROM agents').all() as Array<
         Record<string, unknown>
@@ -526,214 +509,63 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
              VALUES (?, ?, ?, NULL, ?, 1)`,
           )
           .run(agentId, attachedAt, role, lastUsedAt);
-
-        agentsCountForConduit++;
       }
     }
 
-    conduit.exec('COMMIT');
-    result.agentsCopied = agentsCountForConduit;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error({ error: message }, 'T310 migration: conduit.db write failed — rolling back');
-    result.errors.push({ step: 'step-8-conduit-write', error: message });
-    result.status = 'failed';
-
-    try {
-      conduit.exec('ROLLBACK');
-    } catch {
-      // Ignore rollback errors
-    }
-    conduit.close();
-    conduit = null;
-    // Delete partial conduit.db
-    try {
-      if (existsSync(conduitPath)) {
-        unlinkSync(conduitPath);
-      }
-    } catch {
-      // Ignore deletion errors
-    }
-    legacy.close();
-    return result;
-  }
-
-  // -----------------------------------------------------------------------
-  // Step 10: PRAGMA integrity_check on conduit.db
-  // -----------------------------------------------------------------------
-  try {
+    // Check the pending rows while rollback is still possible.
+    step = 'step-10-conduit-integrity';
     if (!integrityCheckPasses(conduit)) {
-      const msg = 'conduit.db failed PRAGMA integrity_check after write';
-      log.error({ conduitPath }, msg);
-      result.errors.push({ step: 'step-10-conduit-integrity', error: msg });
-      result.status = 'failed';
-      conduit.close();
-      conduit = null;
-      // Move broken conduit.db
-      const brokenPath = `${conduitPath}.broken-${brokenTimestamp()}`;
-      try {
-        renameSync(conduitPath, brokenPath);
-      } catch {
-        // Ignore rename errors
-      }
-      legacy.close();
-      return result;
+      // @sync-invariant none:local-only the project file fails integrity before commit
+      throw new Error('Project cleo.db failed PRAGMA integrity_check');
     }
+    step = 'step-8-conduit-write';
+    conduit.exec('COMMIT');
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error({ error: message }, 'T310 migration: conduit.db integrity_check threw');
-    result.errors.push({ step: 'step-10-conduit-integrity', error: message });
-    result.status = 'failed';
-    if (conduit) {
-      conduit.close();
-      conduit = null;
-    }
-    legacy.close();
-    return result;
+    return failMigration(err instanceof Error ? err.message : String(err), conduit);
+  } finally {
+    conduit?.close();
   }
 
-  // Close our migration handle for conduit; the singleton from ensureConduitDb is untouched
-  conduit.close();
-  conduit = null;
-
   // -----------------------------------------------------------------------
-  // Steps 11–13: Copy global-identity rows to global signaldock.db
+  // Steps 11–14: Only write an existing legacy destination with matching tables.
   // -----------------------------------------------------------------------
-  let globalDb: DatabaseSync | null = null;
-  try {
-    if (!existsSync(globalSignaldockPath)) {
-      // Ensure the schema exists — open and apply minimal schema
-      // ensureGlobalSignaldockDb() was called above (async); give it a chance
-      // to complete by opening directly here.
-      mkdirSync(cleoHome, { recursive: true });
-    }
-    globalDb = new DatabaseSync(globalSignaldockPath);
-    installSchemaWriteGuard(globalDb); // T12687
-    applyPerfPragmas(globalDb, { enableForeignKeys: false }); // FK off during bulk copy (T9023)
-    globalDb.exec('PRAGMA foreign_keys = OFF'); // Explicit OFF — same node:sqlite per-file FK cache issue (T9023)
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error(
-      { globalSignaldockPath, error: message },
-      'T310 migration: cannot open global signaldock.db',
-    );
-    result.errors.push({ step: 'step-11-open-global', error: message });
-    result.status = 'failed';
-    legacy.close();
-    return result;
-  }
-
-  let agentsCopiedToGlobal = 0;
-  try {
-    globalDb.exec('BEGIN TRANSACTION');
-
-    // Copy all global-identity tables using INSERT OR IGNORE. Source and
-    // destination share the same name for this tier.
-    for (const tableName of GLOBAL_IDENTITY_TABLES) {
-      if (tableExistsInDb(legacy, tableName) && tableExistsInDb(globalDb, tableName)) {
-        copyTableRows(legacy, globalDb, tableName, tableName, true /* ignoreConflicts */);
-      }
-    }
-
-    // Count agents actually in legacy
-    if (tableExistsInDb(legacy, 'agents')) {
-      const countRow = legacy.prepare('SELECT COUNT(*) as cnt FROM agents').get() as {
-        cnt: number;
-      };
-      agentsCopiedToGlobal = countRow.cnt;
-    }
-
-    // Mark ALL migrated agents as requiring reauth (new KDF scheme)
-    // Only mark rows that came from THIS legacy (i.e., all rows — INSERT OR IGNORE
-    // means existing rows were skipped; their requires_reauth stays unchanged).
-    // We mark every agent we inserted (agent_id from legacy) as requires_reauth=1.
-    if (tableExistsInDb(legacy, 'agents') && tableExistsInDb(globalDb, 'agents')) {
-      const legacyAgentIds = legacy.prepare('SELECT agent_id FROM agents').all() as Array<{
-        agent_id: string;
-      }>;
-
-      for (const { agent_id } of legacyAgentIds) {
-        // Only update if this is a newly-inserted row (requires_reauth=0 means it was
-        // either newly inserted or pre-existing with requires_reauth not set).
-        // We unconditionally set requires_reauth=1 for all agents from this migration;
-        // if the row was already present (INSERT OR IGNORE skipped it), we leave it.
-        // To detect new insertions: compare changes() or use a marker.
-        // Per spec: mark all migrated agents requires_reauth=1.
-        // We use a conservative approach: only update if the row was NOT pre-existing.
-        // Since INSERT OR IGNORE doesn't tell us if a row was inserted or ignored,
-        // we use the approach of: set requires_reauth=1 WHERE requires_reauth=0.
-        // This safely marks newly-inserted agents and leaves pre-existing ones unchanged.
-        globalDb
-          .prepare(
-            'UPDATE agents SET requires_reauth = 1 WHERE agent_id = ? AND requires_reauth = 0',
-          )
-          .run(agent_id);
-      }
-    }
-
-    globalDb.exec('COMMIT');
-    result.agentsCopied = agentsCopiedToGlobal;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error(
-      { error: message },
-      'T310 migration: global signaldock.db write failed — rolling back',
-    );
-    result.errors.push({ step: 'step-12-global-write', error: message });
-    result.status = 'failed';
-
+  if (globalTables.length) {
+    let globalDb: DatabaseSync | null = null;
+    step = 'step-11-open-global';
     try {
-      globalDb.exec('ROLLBACK');
-    } catch {
-      // Ignore rollback errors
-    }
-    globalDb.close();
-    globalDb = null;
-    legacy.close();
-    // conduit.db is valid — leave it in place
-    return result;
-  }
-
-  // -----------------------------------------------------------------------
-  // Step 14: PRAGMA integrity_check on global signaldock.db
-  // -----------------------------------------------------------------------
-  try {
-    if (!integrityCheckPasses(globalDb)) {
-      const msg = 'Global signaldock.db failed PRAGMA integrity_check after write';
-      log.error({ globalSignaldockPath }, msg);
-      result.errors.push({ step: 'step-14-global-integrity', error: msg });
-      result.status = 'failed';
-      globalDb.close();
-      globalDb = null;
-      const brokenPath = `${globalSignaldockPath}.broken-${brokenTimestamp()}`;
-      try {
-        renameSync(globalSignaldockPath, brokenPath);
-      } catch {
-        // Ignore rename errors
+      // A new host can still import project messages without the old global registry.
+      if (!existsSync(globalSignaldockPath)) {
+        return failMigration(`Project imported. Missing ${globalSignaldockPath}`);
       }
-      legacy.close();
-      return result;
+      globalDb = new DatabaseSync(globalSignaldockPath);
+      installSchemaWriteGuard(globalDb);
+      applyPerfPragmas(globalDb, { enableForeignKeys: false });
+      globalDb.exec('PRAGMA foreign_keys = OFF');
+      step = 'step-12-global-write';
+      globalDb.exec('BEGIN TRANSACTION');
+      let agentsCopied = 0;
+      for (const table of globalTables) {
+        if (!tableExistsInDb(globalDb, table)) {
+          // @sync-invariant none:local-only the legacy global file lacks the target table
+          throw new Error(`Missing table ${table} in ${globalSignaldockPath}`);
+        }
+        const count = copyTableRows(legacy, globalDb, table, table, true);
+        if (table === 'agents') agentsCopied = count;
+      }
+      step = 'step-14-global-integrity';
+      if (!integrityCheckPasses(globalDb)) {
+        // @sync-invariant none:local-only the global file fails integrity before commit
+        throw new Error(`Global ${globalSignaldockPath} failed PRAGMA integrity_check`);
+      }
+      step = 'step-12-global-write';
+      globalDb.exec('COMMIT');
+      result.agentsCopied = agentsCopied;
+    } catch (err) {
+      return failMigration(err instanceof Error ? err.message : String(err), globalDb);
+    } finally {
+      globalDb?.close();
     }
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error({ error: message }, 'T310 migration: global signaldock.db integrity_check threw');
-    result.errors.push({ step: 'step-14-global-integrity', error: message });
-    result.status = 'failed';
-    if (globalDb) {
-      globalDb.close();
-      globalDb = null;
-    }
-    legacy.close();
-    return result;
   }
-
-  globalDb.close();
-  globalDb = null;
-
-  // -----------------------------------------------------------------------
-  // Step 15: Ensure global-salt exists (already done in step 6, re-check)
-  // -----------------------------------------------------------------------
-  // Salt was already ensured in step 6 — no repeat action needed.
 
   // -----------------------------------------------------------------------
   // Step 16: Atomic rename legacy → .pre-t310.bak
@@ -746,15 +578,13 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
     result.bakPath = bakPath;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    // Non-fatal per spec §4.4: next run will re-attempt (conduit.db absent check
-    // handles idempotency). But here conduit.db IS present, so needsMigration
-    // returns false on next run — the legacy file stays around harmlessly.
+    // The existing project store prevents another automatic import.
     log.error(
       { legacyPath, bakPath, error: message },
       'T310 migration: rename to .pre-t310.bak failed — legacy file left in place (harmless)',
     );
     result.errors.push({ step: 'step-16-rename-bak', error: message });
-    // Still consider the migration successful — conduit.db and global signaldock.db are valid.
+    // Still consider the migration successful — cleo.db and global signaldock.db are valid.
   }
 
   // -----------------------------------------------------------------------
@@ -762,7 +592,7 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
   // -----------------------------------------------------------------------
   log.info(
     { projectRoot, agentsCopied: result.agentsCopied, conduitPath, bakPath: result.bakPath },
-    `T310 migration complete: ${result.agentsCopied} agents migrated to global, conduit.db created`,
+    `T310 migration complete: ${result.agentsCopied} agents migrated to global, cleo.db created`,
   );
   log.warn(
     {},
@@ -771,8 +601,7 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
   );
   log.info(
     { legacyPath, bakPath: result.bakPath, conduitPath },
-    'T310 migration recovery: if problems occur, rename .pre-t310.bak to signaldock.db ' +
-      'and delete conduit.db to re-run migration.',
+    'T310 recovery: preserve the project store and reconcile the retained source on a copy.',
   );
 
   result.status = 'migrated';

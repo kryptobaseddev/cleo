@@ -74,6 +74,22 @@ export const configShowCommand = defineCommand({
     try {
       const projectRoot = getProjectRoot();
       const config = await resolveCleoConfig({ scope, projectRoot });
+      // T16792: every file of the asked scope that says akb is named, also one the project hides.
+      for (const from of scope === 'merged' ? (['project', 'global'] as const) : [scope]) {
+        const own =
+          from === scope
+            ? config
+            : await resolveCleoConfig({ scope: from, projectRoot }).catch((): MergedConfig => ({}));
+        if (!saysAkb(own)) continue;
+        // Loaded only for this value, so no other config pays for the check.
+        const [{ unusedAkbSetting }, { pushWarning }] = await Promise.all([
+          import('@cleocode/core/config'),
+          import('@cleocode/core/output'),
+        ]);
+        const message = await unusedAkbSetting(from);
+        if (message)
+          pushWarning({ code: 'W_MEMORY_BACKEND_UNAVAILABLE', message, severity: 'warn' });
+      }
       const result: ConfigShowResult = { scope, config };
       cliOutput(result, {
         command: 'config-show',
@@ -88,6 +104,13 @@ export const configShowCommand = defineCommand({
     }
   },
 });
+
+/** Whether a config sets `brain.backend` to `akb` (T16792). @internal */
+function saysAkb({ brain }: MergedConfig): boolean {
+  return (
+    typeof brain === 'object' && brain !== null && 'backend' in brain && brain.backend === 'akb'
+  );
+}
 
 /**
  * Validate a string against the `ResolveScope` union. Returns `null` for

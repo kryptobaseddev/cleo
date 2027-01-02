@@ -49,4 +49,5 @@ Agents and tools can call the SDK directly instead of spawning the CLI; see
 
 ## License
 
-MIT
+MIT. Third-party code bundled in this package keeps its own licence; the texts are in
+`dist/THIRD-PARTY-LICENSES.txt` (the CLI) and `studio-dist/THIRD-PARTY-LICENSES.txt` (Studio).

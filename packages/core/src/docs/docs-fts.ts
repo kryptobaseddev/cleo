@@ -181,6 +181,49 @@ function ensureIndex(native: DatabaseSync): boolean {
 }
 
 /**
+ * Give the connection a small `last_insert_rowid` again after a delete from the index (T16772).
+ *
+ * A contentless FTS5 table keeps its deleted rows in `docs_fts_data` pages numbered from 2^53 on,
+ * and SQLite can leave the last such number as the connection's `last_insert_rowid`. Node reads
+ * it after every `StatementSync.run()`, on any table, and throws once the statement has taken
+ * effect. Only an insert into an ordinary table replaces it, and one into a temporary table needs
+ * neither the write lock nor room in the store.
+ */
+function narrowLastInsertRowid(native: DatabaseSync): void {
+  const last = native
+    .prepare(`SELECT last_insert_rowid() > ${Number.MAX_SAFE_INTEGER} AS wide`)
+    .get();
+  if (!last?.wide) return;
+  native.exec(
+    'CREATE TEMP TABLE IF NOT EXISTS docs_fts_small_rowid (id INTEGER PRIMARY KEY); ' +
+      // replace-allowed: a temporary table of one row that nothing references; an upsert that updates would not change last_insert_rowid
+      'INSERT OR REPLACE INTO temp.docs_fts_small_rowid VALUES (0)',
+  );
+}
+
+/**
+ * Undo a failed sync and throw its error, also when the clean-up fails. A full store makes SQLite
+ * roll back by itself: the savepoint is gone then, and when its release was the commit the
+ * connection still counts as inside a transaction until a `ROLLBACK` (T16772).
+ */
+function undoSync(native: DatabaseSync, ownTransaction: boolean, error: unknown): never {
+  try {
+    if (native.isTransaction) {
+      native.exec(ownTransaction ? 'ROLLBACK' : 'ROLLBACK TO docs_fts_sync; RELEASE docs_fts_sync');
+    }
+  } catch {
+    // The first error says more.
+  }
+  try {
+    // A rollback does not take the number back.
+    narrowLastInsertRowid(native);
+  } catch {
+    // The first error says more.
+  }
+  throw error;
+}
+
+/**
  * Bring the docs index in step with the store: index every slugged text doc
  * whose body the index lacks or holds at another sha256, and drop rows whose
  * slug is gone. Creates (and so rebuilds) the table when it is missing. A
@@ -270,6 +313,7 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
     }
   }
 
+  const ownTransaction = !native.isTransaction;
   native.exec('SAVEPOINT docs_fts_sync');
   try {
     const removeText = prepare(`DELETE FROM ${DOCS_FTS_TABLE} WHERE rowid = ?`);
@@ -287,11 +331,10 @@ async function syncWith(projectRoot: string, native: DatabaseSync): Promise<Docs
       const title = [doc.summary ?? '', doc.slug.replace(/[-_]+/g, ' ')].join(' ').trim();
       insertText.run(lastInsertRowid, title, body);
     }
+    narrowLastInsertRowid(native);
     native.exec('RELEASE docs_fts_sync');
   } catch (err) {
-    native.exec('ROLLBACK TO docs_fts_sync');
-    native.exec('RELEASE docs_fts_sync');
-    throw err;
+    undoSync(native, ownTransaction, err);
   }
   return {
     available: true,

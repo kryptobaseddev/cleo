@@ -47,6 +47,7 @@ import {
   NexusDeviceStore,
 } from './nexus-device.js';
 import { ensureNexusDeviceCredential, type NexusDeviceFlowOptions } from './nexus-enrol.js';
+import { checkedNexusRequest } from './nexus-receipt.js';
 
 /** Options for {@link rotateNexusDeviceCredential}. */
 export interface NexusDeviceRotateOptions extends NexusDeviceFlowOptions {
@@ -256,7 +257,16 @@ export async function rotateNexusDeviceCredential(
   if (promoted) {
     try {
       const http = new Http({ baseUrl: apiUrl, token: newToken, fetch, maxAttempts: 2 });
-      await http.request('GET', '/v1/account/me', nexusAccountMeSchema);
+      const device = await devices.get(apiUrl, userId);
+      await (device
+        ? checkedNexusRequest(
+            { store: devices, device },
+            http,
+            'GET',
+            '/v1/account/me',
+            nexusAccountMeSchema,
+          )
+        : http.request('GET', '/v1/account/me', nexusAccountMeSchema));
       previousEnded = true;
     } catch (err) {
       const detail = err instanceof NexusError ? `HTTP ${err.status} ${err.code}` : 'no answer';

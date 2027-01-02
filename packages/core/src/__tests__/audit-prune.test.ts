@@ -1,10 +1,11 @@
-import { createReadStream } from 'node:fs';
+import { createReadStream, promises as fs } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { createGunzip } from 'node:zlib';
+import { createGunzip, gzipSync } from 'node:zlib';
 import type { LoggingConfig } from '@cleocode/contracts';
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AUDIT_GATE_RECEIPT_ACTION,
@@ -129,7 +130,78 @@ describe('pruneAuditLog', () => {
     const archiveDir = join(cleoDir, 'backups', 'logs');
     const files = await readdir(archiveDir);
     expect(files.length).toBeGreaterThan(0);
-    expect(files[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}\.jsonl\.gz$/);
+    expect(files[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}-[a-f0-9-]{36}\.jsonl\.gz$/);
+  });
+
+  it('keeps each same-day archive and verifies its own rows', async () => {
+    const timestamp = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    const prior = { id: 'first', timestamp, action: 'add', taskId: 'T1' };
+    await insertAuditRows(projectRoot, [prior]);
+    const first = await pruneAuditLog(cleoDir, defaultConfig);
+    const bytes = await readGzipFile(first.archivePath!);
+    await insertAuditRows(projectRoot, [{ ...prior, id: 'second' }]);
+    const second = await pruneAuditLog(cleoDir, defaultConfig);
+
+    expect(second.archivePath).not.toBe(first.archivePath);
+    expect(await readGzipFile(first.archivePath!)).toBe(bytes);
+    expect(JSON.parse(bytes).id).toBe('first');
+    expect(JSON.parse(await readGzipFile(second.archivePath!)).id).toBe('second');
+    expect(await readdir(join(cleoDir, 'backups', 'logs'))).toHaveLength(2);
+    expect(await countAuditRows(projectRoot)).toBe(0);
+  });
+
+  it('keeps rows if the published gzip contains the right count but different bytes', async () => {
+    const timestamp = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    await insertAuditRows(projectRoot, [{ id: 'kept', timestamp, action: 'add', taskId: 'T1' }]);
+    const rename = fs.rename;
+    const publish = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (String(to).endsWith('.jsonl.gz')) await fs.writeFile(to, gzipSync('{"id":"other"}\n'));
+    });
+    try {
+      expect(await pruneAuditLog(cleoDir, defaultConfig)).toEqual({
+        rowsArchived: 0,
+        rowsDeleted: 0,
+        pruneError: 'archive_failed',
+      });
+      expect(await countAuditRows(projectRoot)).toBe(1);
+    } finally {
+      publish.mockRestore();
+    }
+  });
+
+  it('spares changed and late rows and counts only actual deletions', async () => {
+    const { getDb } = await import('../store/sqlite.js');
+    const { auditLog } = await import('../store/tasks-schema.js');
+    const db = await getDb(projectRoot);
+    const timestamp = new Date(Date.now() - 100 * 86_400_000).toISOString();
+    const row = { timestamp, action: 'add', taskId: 'T1' };
+    await insertAuditRows(projectRoot, [
+      { ...row, id: 'changed' },
+      { ...row, id: 'unchanged' },
+    ]);
+
+    const rename = fs.rename;
+    const publish = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await rename(from, to);
+      if (!String(to).endsWith('.jsonl.gz')) return;
+      db.update(auditLog).set({ actor: 'later' }).where(eq(auditLog.id, 'changed')).run();
+      db.insert(auditLog)
+        .values({ ...row, id: 'late' })
+        .run();
+    });
+    try {
+      const result = await pruneAuditLog(cleoDir, defaultConfig);
+      expect(result).toMatchObject({ rowsArchived: 2, rowsDeleted: 1 });
+      const remaining = db.select({ id: auditLog.id }).from(auditLog).orderBy(auditLog.id).all();
+      expect(remaining).toEqual([{ id: 'changed' }, { id: 'late' }]);
+      const bytes = await readGzipFile(result.archivePath!);
+      expect(bytes).toContain('"unchanged"');
+      expect(bytes).not.toContain('"later"');
+      expect(bytes).not.toContain('"late"');
+    } finally {
+      publish.mockRestore();
+    }
   });
 
   it('deletes rows older than retention period', async () => {

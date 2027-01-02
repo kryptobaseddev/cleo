@@ -178,6 +178,7 @@ import { loginToNexusDevice } from '../nexus-enrol.js';
 import { hasUnsyncedNexusBackup, runNexusFirstRun } from '../nexus-first-run.js';
 import { linkProjectToNexus } from '../nexus-link.js';
 import { listNexusNamedProjects, resolveNexusProjectRef } from '../nexus-project-names.js';
+import { readNexusReceipt } from '../nexus-receipt.js';
 import {
   classifySyncLegs,
   cloudSync,
@@ -6244,6 +6245,10 @@ describe('cloud project link stores a new project key with its registration (onb
     seedLinkProject(a, 2);
     const linked = await linkOn(a);
     expect(linked.alreadyLinked).toBe(false);
+    // T16860: the link asks the server about this device, so it keeps a receipt too.
+    expect(
+      readNexusReceipt(a.home, { origin: API, userId: USER, deviceId: DEVICE_A }),
+    ).toMatchObject({ deviceState: 'active', refusal: null });
     expect(linked.initialKeyVersion).toBe(1);
     expect(linked.warnings).toEqual([]);
     const sent = sentKey(0);

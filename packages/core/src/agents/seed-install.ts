@@ -636,7 +636,7 @@ export interface ProjectTierForceInstallResult {
  *
  * @example
  * ```typescript
- * // Inside cleo init, after deployStarterBundle has copied the seeds:
+ * // Inside cleo init, after installTemplatesAtProjectTier:
  * const result = await forceInstallProjectTierAgents(projectRoot);
  * for (const agent of result.installed) {
  *   created.push(`agent: ${agent.agentId} (${agent.inserted ? 'inserted' : 'updated'})`);

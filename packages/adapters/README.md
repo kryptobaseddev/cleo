@@ -124,4 +124,5 @@ Detection pattern types are `env`, `file`, `process` and `cli`.
 
 ## License
 
-MIT License - see [LICENSE](../../LICENSE) for details.
+MIT License - see [LICENSE](../../LICENSE) for details. Third-party code bundled in `dist` keeps
+its own licence; the texts are in `dist/THIRD-PARTY-LICENSES.txt`.

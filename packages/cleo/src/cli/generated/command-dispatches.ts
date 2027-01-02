@@ -1014,6 +1014,12 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
   },
   {
+    name: 'launchpad',
+    description: 'Onboarding: what this computer needs next (status), or ask later (later).',
+    dispatches: [],
+    load: async () => (await import('../commands/launchpad.js')).launchpadCommand as CommandDef,
+  },
+  {
     name: 'lean',
     description:
       'ct-lean (smallest complete change) levels and tools: cleo lean level [off|lite|full|ultra] [--session|--global] · cleo lean debt [--file-tasks --parent <epic>] · cleo lean gain',

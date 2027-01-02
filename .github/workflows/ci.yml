@@ -2979,7 +2979,12 @@ jobs:
                 SELECTED+="$f"$'\n' ;;
               scripts/*.mjs)
                 sib="scripts/__tests__/$(basename "$f" .mjs).test.mjs"
-                [[ -f "$sib" ]] && SELECTED+="$sib"$'\n' ;;
+                [[ -f "$sib" ]] && SELECTED+="$sib"$'\n'
+                # Benchmarks also share fixtures and use names like brain-recall-bench.test.mjs.
+                if [[ "$f" == scripts/bench/* ]]; then
+                  refs=$(grep -Fl -- "../${f#scripts/}" scripts/__tests__/*.test.mjs) || [[ $? == 1 ]]
+                  SELECTED+="$refs"$'\n'
+                fi ;;
             esac
           done <<< "$CHANGED"
 

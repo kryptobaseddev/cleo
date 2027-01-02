@@ -473,7 +473,8 @@ export type CleoRpcRefusal =
   | 'session-unbound'
   | 'remote-command-execution-forbidden'
   | 'idempotency-key-conflict'
-  | 'replay-cache-full';
+  | 'replay-cache-full'
+  | 'request-expired';
 
 /** The op ran (or was replayed from the idempotency cache). */
 export interface CleoRpcOk {
@@ -713,8 +714,11 @@ export interface CleoRpcHandler {
    * (and nothing is consumed or dispatched) when the sender-key source or a
    * grant / ticket verifier reports its key set as temporarily unavailable:
    * the caller must retry later rather than refuse or drop the request.
+   *
+   * @param mayStart - Asked right before a mutate op starts, after it waited for other writes and
+   *   for the store. False refuses it with `request-expired`. A stored result is still returned.
    */
-  handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse>;
+  handle(envelope: unknown, auth: CleoRpcAuth, mayStart?: () => boolean): Promise<CleoRpcResponse>;
   /** Live (unexpired) idempotency entries; for diagnostics and tests. */
   idempotencyEntries(): number;
   /** Live consumed-jti entries (grants + confirm tickets); for diagnostics and tests. */
@@ -1179,7 +1183,11 @@ export function createCleoRpcHandler(
       return consumed.size;
     },
 
-    async handle(envelope: unknown, auth: CleoRpcAuth): Promise<CleoRpcResponse> {
+    async handle(
+      envelope: unknown,
+      auth: CleoRpcAuth,
+      mayStart: () => boolean = () => true,
+    ): Promise<CleoRpcResponse> {
       purge();
       // Nothing from an unauthenticated sender is read, echoed or acted on.
       if (
@@ -1531,6 +1539,10 @@ export function createCleoRpcHandler(
           }
         }
       }
+      // No stored result: from here on the op would run. A late one spends no grant (T16805).
+      const late = (): CleoRpcRefused =>
+        refuse('request-expired', req.rpc_id, tool + ' did not run: the request is too old');
+      if (!mayStart()) return late();
       // Consume synchronously with the check below so two racing requests with
       // the same single-use grant or ticket cannot both pass.
       for (const use of [grantUse, confirmUse]) {
@@ -1617,6 +1629,25 @@ export function createCleoRpcHandler(
           : refuse('confirm-ticket-invalid', req.rpc_id, tool + ' confirm ticket already used');
       }
 
+      if (!mayStart()) {
+        // The store was busy for too long. Keep that it did not run: a pending row reads as unknown.
+        const notRun: DispatchResponse = {
+          meta: {
+            gateway: def.gateway,
+            domain: def.domain,
+            operation: def.operation,
+            timestamp: new Date().toISOString(),
+            duration_ms: 0,
+            source: 'mcp',
+            requestId: req.rpc_id,
+          },
+          success: false,
+          error: { code: 'E_REQUEST_EXPIRED', message: late().message },
+        };
+        await opts.grantStore?.put(durableUses, JSON.stringify(notRun));
+        return late();
+      }
+
       if (idemKey !== undefined) {
         const result = dispatch(req, def, sessionId, grantUse?.forceClaim === true);
         const entry: IdempotencyEntry = {
@@ -1649,10 +1680,10 @@ export function createCleoRpcHandler(
   };
   const queued: CleoRpcHandler = {
     ...handler,
-    handle(envelope, auth) {
+    handle(envelope, auth, mayStart) {
       const parsed = parseCleoRpcRequest(envelope);
       if (!parsed.ok || parsed.request.gateway === 'query') return handler.handle(envelope, auth);
-      return withCleoRpcWriteQueue(queued, () => handler.handle(envelope, auth));
+      return withCleoRpcWriteQueue(queued, () => handler.handle(envelope, auth, mayStart));
     },
   };
   return queued;

@@ -928,6 +928,12 @@ export const COMMAND_MANIFEST: readonly CommandManifestEntry[] = [
     load: async () => (await import('../commands/labels.js')).labelsCommand as CommandDef,
   },
   {
+    exportName: 'launchpadCommand',
+    name: 'launchpad',
+    description: 'Onboarding: what this computer needs next (status), or ask later (later).',
+    load: async () => (await import('../commands/launchpad.js')).launchpadCommand as CommandDef,
+  },
+  {
     exportName: 'leanCommand',
     name: 'lean',
     description:

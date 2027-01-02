@@ -29,6 +29,11 @@ import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { depsFor } from './scripts/build-deps.mjs';
+import {
+  esbuildModules,
+  LICENSES_FILE,
+  writeBundledLicenses,
+} from './scripts/lib/bundled-licenses.mjs';
 
 // ---------------------------------------------------------------------------
 // Auto-scan: build core entry points by scanning the source tree rather than
@@ -613,6 +618,22 @@ const adaptersBuildOptions = {
 };
 
 /**
+ * Bundle, and write the licence texts of what went in beside the output (T16790).
+ *
+ * @param {esbuild.BuildOptions[]} runs - Builds that share one `outdir`.
+ */
+async function buildWithLicenses(...runs) {
+  const modules = [];
+  for (const options of runs) {
+    const { metafile } = await esbuild.build({ ...options, metafile: true });
+    modules.push(...esbuildModules(metafile, process.cwd()));
+  }
+  const outFile = resolve(__dirname, runs[0].outdir, LICENSES_FILE);
+  const packages = writeBundledLicenses(outFile, { 'this folder': modules });
+  console.log(`  -> ${runs[0].outdir}/${LICENSES_FILE} (${packages.length} packages)`);
+}
+
+/**
  * Fail the build when a package `exports` entry names a file the build did not
  * emit. A subpath with only its .d.ts shipped typechecks everywhere and throws
  * ERR_MODULE_NOT_FOUND at run time: `@cleocode/adapters/heavy-command-hook`
@@ -1047,7 +1068,7 @@ async function build() {
     // it in the same wave without a separate buildPkg invocation.
     (async () => {
       assertDepsReady('packages/adapters/dist/');
-      await esbuild.build(adaptersBuildOptions);
+      await buildWithLicenses(adaptersBuildOptions);
       await sanitizeSourcemaps('packages/adapters/dist'); // T9184
       console.log('  -> packages/adapters/dist/{index,heavy-command-hook}.js (esbuild)');
       await rm(resolve(__dirname, 'packages/adapters/tsconfig.tsbuildinfo'), { force: true });
@@ -1283,8 +1304,7 @@ async function build() {
   // ---------------------------------------------------------------------------
   console.log('\n[build] Wave 8: cleo (esbuild)');
   assertDepsReady('packages/cleo/dist/');
-  await esbuild.build(cleoBuildOptions);
-  await esbuild.build(goalStatusBuildOptions);
+  await buildWithLicenses(cleoBuildOptions, goalStatusBuildOptions);
   await sanitizeSourcemaps('packages/cleo/dist'); // T9184
   // Make CLI entry executable (shebang only works with +x)
   await chmod('packages/cleo/dist/cli/index.js', 0o755);

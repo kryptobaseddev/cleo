@@ -157,7 +157,8 @@ jobs:
           echo "base=$(git merge-base FETCH_HEAD HEAD)" >> "$GITHUB_OUTPUT"
           # No unit test runs the installed package (T16475).
           if [ "$JOINED" = true ] || ! git diff --quiet FETCH_HEAD...HEAD -- \
-            scripts/packed-install-smoke.mjs packages/cleo/scripts packages/studio; then
+            scripts/packed-install-smoke.mjs scripts/lib/package-read-trace.mjs \
+            scripts/lib/bundled-licenses.mjs packages/cleo/scripts packages/studio; then
             echo 'packed=true' >> "$GITHUB_OUTPUT"
           fi
           if [ "$JOINED" != true ]; then

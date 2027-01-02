@@ -24,10 +24,12 @@ import {
   getRawConfig,
   getRawConfigValue,
   listStrictnessPresets,
+  MEMORY_BACKEND_UNAVAILABLE,
   type StrictnessPreset,
   setConfigValue,
 } from '../config.js';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
+import { CleoError } from '../errors.js';
 import type { ModelTransport } from '../llm/types-config.js';
 
 /** Allowed daemon provider transport names (T1677). */
@@ -102,6 +104,12 @@ export async function configSet(
     const result = await setConfigValue(key, value, projectRoot);
     return engineSuccess(result);
   } catch (err: unknown) {
+    if (err instanceof CleoError && err.codeName === MEMORY_BACKEND_UNAVAILABLE)
+      // @sync-invariant none:local-only a backend this build cannot run is refused before any write
+      return engineError(MEMORY_BACKEND_UNAVAILABLE, err.message, {
+        exitCode: err.code,
+        fix: err.fix,
+      });
     return engineError('E_CONFIG_WRITE_FAILED', (err as Error).message);
   }
 }

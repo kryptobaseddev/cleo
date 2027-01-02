@@ -1,5 +1,6 @@
 /**
- * Nothing that ships reads `brain.backend` yet (T16115), and only Studio depends
+ * Nothing that ships acts on `brain.backend` yet (T16115): `cleo config show` only
+ * names an `akb` that this build cannot run (T16792). And only Studio depends
  * on the AKB package: it reads project documents there, no memory (T15957). The
  * first real reader changes these lists on purpose.
  *
@@ -35,9 +36,10 @@ function shippedFilesNaming(pattern: string): string[] {
   ]);
 }
 
-it('outside the pilot, only the reader and its types name the setting', () => {
+it('outside the pilot, only the reader, its types and config show name the setting', () => {
   const files = shippedFilesNaming('readMemoryBackendSetting|brain[?!]?\\.backend');
   expect(files.filter((file) => !file.startsWith(PILOT))).toEqual([
+    'packages/cleo/src/cli/commands/config/show.ts',
     'packages/contracts/src/config/types.ts',
     'packages/contracts/src/memory/backend.ts',
     'packages/core/src/config.ts',
