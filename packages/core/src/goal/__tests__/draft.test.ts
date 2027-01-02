@@ -371,8 +371,10 @@ describe('draftGoal (T13793)', () => {
       expect(refused).toMatchObject({
         success: false,
         error: {
-          message: expect.stringContaining(join(from, slug)),
-          fix: expect.stringContaining('cleo-goal migrate --confirm'),
+          message: expect.stringMatching(
+            new RegExp(`${join(from, slug)}\\. .*cleo-goal migrate --confirm`),
+          ),
+          fix: 'cleo goal status --open',
         },
       });
     }

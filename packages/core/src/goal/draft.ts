@@ -365,10 +365,8 @@ export async function draftGoal(
     if (other) {
       throw new CleoError(
         ExitCode.VALIDATION_ERROR,
-        `${id} already exists in ${other}. A second goal of this id would hide one of the two.`,
-        {
-          fix: 'See it with cleo goal status --open. To move goals out of .opencode/goals, preview with cleo-goal migrate, then run cleo-goal migrate --confirm',
-        },
+        `${id} already exists in ${other}. A second goal of this id would hide one of the two. Goals in .opencode/goals can be moved: cleo-goal migrate previews it, cleo-goal migrate --confirm does it.`,
+        { fix: 'cleo goal status --open' },
       );
     }
     const accessor = await getTaskAccessor(root);
