@@ -261,7 +261,9 @@ describe('T16857 AC4: the checker', () => {
   it('passes a module only when its source was read', async () => {
     const path = moduleOf(
       'own-lines',
-      'import { BASELINES } from ' + JSON.stringify(CHECKER_URL.href) + ";\nexport const { pack, unpack } = BASELINES.jsonl;\n",
+      'import { BASELINES } from ' +
+        JSON.stringify(CHECKER_URL.href) +
+        ';\nexport const { pack, unpack } = BASELINES.jsonl;\n',
     );
     const limits = { only: [] };
     const report = await checkCandidate({ module: path }, { set, limits });
@@ -273,7 +275,9 @@ describe('T16857 AC4: the checker', () => {
     expect([read.passed, read.source.status]).toEqual([true, 'read by a reader']);
     const ours = await checkCandidate({ module: 'jsonl' }, { set, limits });
     expect([ours.passed, ours.source.status]).toEqual([true, 'built in']);
-    expect(inAll([{ ...report, passed: false }], [], [source.sha256 + ':a reader']).passed).toBe(false);
+    expect(inAll([{ ...report, passed: false }], [], [source.sha256 + ':a reader']).passed).toBe(
+      false,
+    );
   });
 
   it('finds brief partial, and exact with the store', async () => {

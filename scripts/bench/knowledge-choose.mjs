@@ -593,8 +593,11 @@ export async function judgeChooser(
     core: onCore[index]?.entry ?? null,
     twin: entry,
   }));
-  const larger = SIZES_TO_CHECK.slice(1 + Math.max(...sizes.map((size) => SIZES_TO_CHECK.indexOf(size))));
-  const not_checked = larger.length > 0 ? `larger sizes were not checked: ${larger.join(', ')}` : null;
+  const larger = SIZES_TO_CHECK.slice(
+    1 + Math.max(...sizes.map((size) => SIZES_TO_CHECK.indexOf(size))),
+  );
+  const not_checked =
+    larger.length > 0 ? `larger sizes were not checked: ${larger.join(', ')}` : null;
   const summary = { looks_known: on_twin.looks_known, core_and_twin, sizes, not_checked };
   return { passed: failed.length === 0, failed, summary, checks, coverage, on_twin };
 }
@@ -817,7 +820,9 @@ async function main() {
       : sourceOf(name, values['approve-source']);
     choosers.push({ name, source, ...judged, passed: verdictOn(judged.passed, source) });
   }
-  console.log(JSON.stringify({ checker: chooserCheckerDigest(), inputs, choosers, broken }, null, 2));
+  console.log(
+    JSON.stringify({ checker: chooserCheckerDigest(), inputs, choosers, broken }, null, 2),
+  );
   const isFine = choosers.every(({ passed }) => passed) && broken.every(({ caught }) => caught);
   if (!isFine) process.exitCode = 1;
 }

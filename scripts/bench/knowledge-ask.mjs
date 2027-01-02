@@ -114,7 +114,13 @@ import {
   VIEWS,
   WEIGHTS,
 } from './knowledge-check.mjs';
-import { CHOOSERS, chooserCheckerDigest, chosenBy, readPhrasings, wordsShown } from './knowledge-choose.mjs';
+import {
+  CHOOSERS,
+  chooserCheckerDigest,
+  chosenBy,
+  readPhrasings,
+  wordsShown,
+} from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
 import {
   buildQuiz,
