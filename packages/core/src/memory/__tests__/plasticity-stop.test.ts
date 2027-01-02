@@ -107,8 +107,12 @@ describe('plasticity steps under a stop (T15928)', () => {
       insert.run(id, quality);
 
     const { autoLinkMemories } = await import('../graph-memory-bridge.js');
+    // Asked twice while it sets up, then before each memory.
     let asked = 0;
-    const stopped = await autoLinkMemories(tempDir, () => (++asked > 1 ? 'time-budget' : null));
+    const early = await autoLinkMemories(tempDir, () => (++asked > 1 ? 'time-budget' : null));
+    expect([early.links, asked]).toEqual([[], 2]);
+    asked = 0;
+    const stopped = await autoLinkMemories(tempDir, () => (++asked > 3 ? 'time-budget' : null));
     expect(stopped.links.map((l) => l.brainNodeId)).toEqual(['observation:O-1']);
     const rest = await autoLinkMemories(tempDir, () => null);
     expect(rest.links.map((l) => l.brainNodeId)).toEqual(['observation:O-2', 'observation:O-3']);

@@ -662,7 +662,7 @@ export async function autoLinkMemories(
       `),
     );
 
-    if (nexusNodes.length === 0) return result;
+    if (nexusNodes.length === 0 || stopped()) return result;
 
     // Build lookup indexes
     const byFilePath = new Map<string, RawNexusNode[]>();
@@ -689,6 +689,7 @@ export async function autoLinkMemories(
       }
     }
 
+    if (stopped()) return result;
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
     // Load existing code_reference edges to avoid duplicates
