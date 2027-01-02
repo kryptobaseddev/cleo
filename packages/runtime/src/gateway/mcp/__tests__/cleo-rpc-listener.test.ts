@@ -207,6 +207,7 @@ function memMailbox() {
         from: NEXUS,
         subject: 'cleo-rpc/v1 tasks.show',
         kind: 'request',
+        sentAt: Date.now(),
         ...hdr,
       },
       body: typeof body === 'string' ? body : JSON.stringify(body),
@@ -1586,8 +1587,8 @@ describe('T16805: newest first, old requests closed, no call during a pause', ()
     for (const id of old) expect(m.log).not.toContain('open:' + id);
     expect(m.rows.every((r) => r.acked)).toBe(true);
     expect(logs.filter((l) => l.event === 'listener.backlog')).toEqual([
-      { level: 'info', event: 'listener.backlog', waiting: 0, expired: 20 },
-      { level: 'info', event: 'listener.backlog', waiting: 0, expired: 10 },
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 20 },
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 10 },
     ]);
   });
 
@@ -1596,7 +1597,7 @@ describe('T16805: newest first, old requests closed, no call during a pause', ()
     const { handler, calls } = fakeGateway();
     const late = m.add(write('late'), sent(61));
     m.add(request({ rpc_id: 'read' }), sent(61));
-    m.add('not json', sent(61));
+    m.add(write('no-time'), { sentAt: undefined });
     const { stats } = await run(m, handler);
     expect(calls.map((c) => c.gateway)).toEqual(['query']);
     expect(stats).toMatchObject({ replied: 1, expired: 2 });
@@ -1650,7 +1651,8 @@ describe('T16805: newest first, old requests closed, no call during a pause', ()
     expect(logs).toContainEqual({
       level: 'info',
       event: 'listener.backlog',
-      waiting: 5,
+      waiting: 4,
+      undelivered: 1,
       expired: 0,
     });
     // A refused poll waits as told, too, and not by the doubling backoff.
@@ -1686,10 +1688,53 @@ describe('T16805: newest first, old requests closed, no call during a pause', ()
     expect(m.rows[0]?.acked).toBe(true);
   });
 
-  it('leaves a request without a time and task/v1 mail to their own rules', async () => {
+  it('checks the age of a write again when its turn comes after another write', async () => {
     const m = memMailbox();
     const { handler, calls } = fakeGateway();
-    m.add(write('no-time'));
+    let clock = NOW;
+    m.add(write('slow'), sent(1));
+    m.add(write('queued'), sent(2));
+    const { stats } = await run(
+      m,
+      {
+        async handle(req) {
+          // The first write takes longer than the second may wait.
+          clock += 90 * SECOND;
+          return handler.handle(req);
+        },
+      },
+      { now: () => clock, concurrency: 2 },
+    );
+    expect(calls).toHaveLength(1);
+    expect(stats).toMatchObject({ replied: 1, expired: 1 });
+  });
+
+  it('keeps the answer of a write that ran, however long the relay refuses it', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    let clock = NOW;
+    const id = m.add(write('ran'), sent(1));
+    m.fail.reply = 3;
+    const { stats, logs } = await run(m, handler, {
+      now: () => clock,
+      maxPolls: 4,
+      sleep: async () => {
+        clock += 86_400 * SECOND;
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(m.replies.map((r) => r.inReplyTo)).toEqual([id]);
+    expect(stats).toMatchObject({ replied: 1, expired: 0, replyFailures: 3 });
+    expect(logs.filter((l) => l.event === 'listener.backlog')).toEqual([
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 1, expired: 0 },
+      { level: 'info', event: 'listener.backlog', waiting: 0, undelivered: 0, expired: 0 },
+    ]);
+  });
+
+  it('leaves a read without a time and task/v1 mail to their own rules', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    m.add(request(), { sentAt: undefined });
     const task = m.add('{}', { subject: 'task/v1 open', ...sent(86_400) });
     const seen: unknown[] = [];
     await run(m, handler, {

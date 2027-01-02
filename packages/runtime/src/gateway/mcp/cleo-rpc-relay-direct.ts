@@ -222,9 +222,9 @@ const GRANT_FETCH_TIMEOUT_MS = 15_000;
 const GRANT_RETRY_MIN_MS = 15_000;
 const GRANT_RETRY_MAX_MS = 300_000;
 const PULL_GRANT_REFRESH_MIN_MS = 30_000;
-/** The pause after a 429 without a readable Retry-After, and the longest one that is followed. */
+/** The pause after a 429 without a readable Retry-After, and the most that doubling makes of one. */
 const PAUSE_DEFAULT_MS = 60_000;
-const PAUSE_MAX_MS = 3_600_000;
+const PAUSE_GROWN_MAX_MS = 3_600_000;
 /** Share of a pause that is added by chance, so that listeners behind one address do not return together. */
 const PAUSE_SPREAD = 0.25;
 /** How long the advertised key of a receiver is kept. */
@@ -236,7 +236,7 @@ const MAX_PAGES = 50;
 function retryAfterMs(value: string | null): number | undefined {
   if (!value) return undefined;
   const ms = /^\d+$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-  return Number.isNaN(ms) ? undefined : Math.min(PAUSE_MAX_MS, Math.max(1000, ms));
+  return Number.isNaN(ms) ? undefined : Math.max(1000, ms);
 }
 
 // Only documented host route reasons are useful in logs. An arbitrary response
@@ -605,10 +605,11 @@ export function createRelayDirectRpcMailbox(
         return result;
       } catch (err) {
         if ((err as { status?: unknown } | null)?.status !== 429) throw err;
-        const told = (toldToWait ?? PAUSE_DEFAULT_MS) * 2 ** Math.min(refusals, 3);
+        const told = toldToWait ?? PAUSE_DEFAULT_MS;
+        const grown = Math.min(PAUSE_GROWN_MAX_MS, told * 2 ** Math.min(refusals, 3));
         refusals += 1;
         const wait = Math.ceil(
-          Math.min(PAUSE_MAX_MS, told) * (1 + PAUSE_SPREAD * (o.random ?? Math.random)()),
+          Math.max(told, grown) * (1 + PAUSE_SPREAD * (o.random ?? Math.random)()),
         );
         pausedUntil = monotonicNow() + wait;
         throw new CleoRpcMailboxPausedError(wait);

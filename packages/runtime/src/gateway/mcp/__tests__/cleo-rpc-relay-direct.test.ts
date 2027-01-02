@@ -941,6 +941,16 @@ describe('a relay that limits its callers (T16805)', () => {
     }
   });
 
+  it('waits as long as the relay says, also for days', async () => {
+    const r = limitedRelay(1000);
+    const headers = { 'retry-after': String(3 * 86_400) };
+    const mb = mailboxOf(r, { fetch: async () => new Response('{}', { status: 429, headers }) });
+    const retryAfterMs = 3 * 86_400_000;
+    await expect(mb.list({ limit: 1 })).rejects.toMatchObject({ retryAfterMs });
+    r.pass(retryAfterMs);
+    await expect(mb.list({ limit: 1 })).rejects.toMatchObject({ retryAfterMs });
+  });
+
   it('waits a minute when a 429 names no time', async () => {
     const r = limitedRelay(1000);
     const mb = mailboxOf(r, { fetch: async () => new Response('{}', { status: 429 }) });

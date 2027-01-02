@@ -129,7 +129,7 @@ export interface CleoRpcInboxHeader {
   subject: string;
   /** AgentMBX kind (`request`, `reply`, …). */
   kind: string;
-  /** When the sender signed it, epoch ms. Without it the request never counts as too old. */
+  /** When the sender signed it, epoch ms. Without it a write counts as too old; a read does not. */
   sentAt?: number;
 }
 
@@ -239,9 +239,11 @@ export interface CleoRpcListenerLogRecord {
   error?: string;
   /** UTF-8 size of an oversized response that was replaced. */
   responseBytes?: number;
-  /** Requests that wait for a later poll. */
+  /** Requests that wait for a later poll and have not run. */
   waiting?: number;
-  /** Requests closed as too old since the last such line. */
+  /** Requests that ran and whose answer is not delivered yet. */
+  undelivered?: number;
+  /** Requests closed as too old, without running, since the last such line. */
   expired?: number;
 }
 
@@ -259,7 +261,7 @@ export interface CleoRpcListenerStats {
   replyFailures: number;
   /** Replies refused for good (non-retryable): request acked without a reply. */
   replyDropped: number;
-  /** Requests closed as too old: acked without a reply. */
+  /** Requests closed as too old: never run, acked without a reply. */
   expired: number;
   /** Responses over the relay body cap, replaced by `response-too-large`. */
   oversizedReplies: number;
@@ -376,7 +378,8 @@ export function describeListenerError(err: unknown): string {
 function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => {
     if (signal?.aborted) return resolve();
-    const t = setTimeout(done, ms);
+    // A longer timer would fire at once. The loop sleeps again when more is left.
+    const t = setTimeout(done, Math.min(ms, 2 ** 31 - 1));
     function done(): void {
       clearTimeout(t);
       signal?.removeEventListener('abort', done);
@@ -467,10 +470,11 @@ function duplicateReplyId(err: unknown): string | null {
  * AgentMBX.
  *
  * Age (T16805): the newest request is handled first. A `cleo-rpc` request older
- * than `maxAgeMs`, or than `maxWriteAgeMs` when it may write, is acked without
- * running and without a reply, and counted. `task/v1` mail carries its own
- * signed expiry and is left to its handler. A finished answer is kept until it
- * was delivered, so a failed reply never runs the tool again in this process.
+ * than `maxAgeMs`, or than `maxWriteAgeMs` (or without a time) when it may
+ * write, is acked without running and without a reply, and counted. A write is
+ * checked right before it starts. `task/v1` mail carries its own signed expiry
+ * and is left to its handler. A finished answer is kept until it was delivered,
+ * however old it gets: it is no expired request, and the tool never runs again.
  *
  * Backoff: when the mailbox throws {@link CleoRpcMailboxPausedError}, no call is
  * made until the pause ends. Transient `list` errors and batches that make no progress (every
@@ -568,17 +572,17 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
   /** Requests closed as too old since the last backlog line, and what that line said was waiting. */
   let newlyExpired = 0;
   let lastWaiting = 0;
+  let lastUndelivered = 0;
 
   const notePause = (err: unknown): void => {
     if (err instanceof CleoRpcMailboxPausedError) pauseMs = Math.max(1, err.retryAfterMs);
   };
-  const isOlder = (row: CleoRpcInboxHeader, limit: number): boolean =>
-    row.sentAt !== undefined && !isTaskV1RequestHeader(row) && now() - row.sentAt > limit;
+  const isOlder = (row: CleoRpcInboxHeader): boolean =>
+    row.sentAt !== undefined && !isTaskV1RequestHeader(row) && now() - row.sentAt > maxAge;
 
   /** Close requests nobody waits for any more: acked together, never run, no reply. */
   const closeExpired = async (rows: readonly CleoRpcInboxHeader[]): Promise<void> => {
     const ids = rows.map((row) => row.id);
-    for (const id of ids) finished.delete(id);
     try {
       if (mailbox.ackMany) await mailbox.ackMany(ids);
       else for (const id of ids) await mailbox.ack(id);
@@ -641,14 +645,6 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         envelope = null;
       }
     }
-    const reads =
-      typeof envelope === 'object' &&
-      envelope !== null &&
-      (envelope as { gateway?: unknown }).gateway === 'query';
-    if (isOlder(row, reads ? maxAge : maxWriteAge)) {
-      await closeExpired([row]);
-      return 'expired';
-    }
     const senderAddress =
       typeof opened.senderAddress === 'string' && opened.senderAddress.length > 0
         ? opened.senderAddress
@@ -674,10 +670,18 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           },
         });
       } else {
-        res = await handler.handle(envelope, {
-          senderKeyId,
-          ...(senderAddress !== null ? { senderAddress } : {}),
-        });
+        res = await handler.handle(
+          envelope,
+          {
+            senderKeyId,
+            ...(senderAddress !== null ? { senderAddress } : {}),
+          },
+          () => row.sentAt !== undefined && now() - row.sentAt <= maxWriteAge,
+        );
+        if (res.status === 'refused' && res.reason === 'request-expired') {
+          await closeExpired([row]);
+          return 'expired';
+        }
       }
     } catch (err) {
       if (err instanceof TaskV1PendingError) {
@@ -957,7 +961,9 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
         if (pauseMs > 0) backoff = 0;
         continue;
       }
-      const old = work.filter((row) => !ackPending.has(row.id) && isOlder(row, maxAge));
+      const old = work.filter(
+        (row) => !ackPending.has(row.id) && !finished.has(row.id) && isOlder(row),
+      );
       if (old.length > 0) await closeExpired(old);
       const open = work.filter((row) => !old.includes(row));
       // Somebody may still wait for the newest one. Rows without a time keep their order.
@@ -965,10 +971,18 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
       work = open.slice(0, batch);
       for (const row of work) inFlight.add(row.id);
       const result = work.length > 0 ? await drain(work) : { progressed: 0, deferred: 0 };
-      const waiting = open.length - result.progressed;
-      if (newlyExpired > 0 || waiting !== lastWaiting) {
-        log({ level: 'info', event: 'listener.backlog', waiting, expired: newlyExpired });
+      const undelivered = open.filter((row) => finished.has(row.id)).length;
+      const waiting = open.length - result.progressed - undelivered;
+      if (newlyExpired > 0 || waiting !== lastWaiting || undelivered !== lastUndelivered) {
+        log({
+          level: 'info',
+          event: 'listener.backlog',
+          waiting,
+          undelivered,
+          expired: newlyExpired,
+        });
         newlyExpired = 0;
+        lastUndelivered = undelivered;
         lastWaiting = waiting;
       }
       polls += 1;

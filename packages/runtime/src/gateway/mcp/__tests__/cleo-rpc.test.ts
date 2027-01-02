@@ -740,6 +740,48 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     }
   });
 
+  it('T16805 starts no late write, but still returns the stored result of one that ran', async () => {
+    const env = await createTestDb();
+    try {
+      const grantStore = createCleoRpcGrantStore(env.tempDir);
+      const claims = (jti: string) => grantClaims({ single_use: true, jti });
+      const first = withClaims(claims('ran'), { grantStore });
+      const ran = addReq({ idempotency_key: 'ran' });
+      expect((await first.rpc.handle(ran, AUTH, () => true)).status).toBe('ok');
+      const late = () => false;
+      const restarted = withClaims(claims('ran'), { grantStore });
+      expect(await restarted.rpc.handle(ran, AUTH, late)).toMatchObject({
+        status: 'ok',
+        replayed: true,
+      });
+      expect(restarted.calls).toHaveLength(0);
+
+      // A refused one spends no grant.
+      const other = withClaims(claims('late'), { grantStore });
+      const req = addReq({ idempotency_key: 'late' });
+      expect(await other.rpc.handle(req, AUTH, late)).toMatchObject({
+        status: 'refused',
+        reason: 'request-expired',
+      });
+      expect(await grantStore.getByJti('grant:late')).toBeNull();
+
+      // It became late while the grant was written. The store then says that it did not run.
+      let asked = 0;
+      expect(await other.rpc.handle(req, AUTH, () => ++asked === 1)).toMatchObject({
+        status: 'refused',
+        reason: 'request-expired',
+      });
+      expect(await other.rpc.handle(req, AUTH)).toMatchObject({
+        status: 'ok',
+        replayed: true,
+        response: { success: false, error: { code: 'E_REQUEST_EXPIRED' } },
+      });
+      expect(other.calls).toHaveLength(0);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
   it('single-use idempotency retry replays the cached result without re-spending the grant', async () => {
     const { rpc, calls } = withClaims(grantClaims({ single_use: true, jti: 'gj-4' }));
     const first = await rpc.handle(addReq({ idempotency_key: 'k1' }), AUTH);
