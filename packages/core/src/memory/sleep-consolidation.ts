@@ -30,10 +30,11 @@
  *     usable answer came back. With an answer, only pairs the model marked
  *     `merge: true` are merged (a `supersedes` chain with a rollback receipt,
  *     T14639); a pair it did not judge is kept.
- *   - Prune stale (step 2) evicts nothing and keeps nothing: the dream's own
- *     rule decides. `pruneStale.degraded` is set when there were candidates,
- *     even when another step's call was answered. With an answer, the
- *     candidates sent to the model are evicted or kept as it says.
+ *   - Prune stale (step 2) itself evicts and keeps nothing. If a model is set up, no stale entry ends
+ *     in this run and the step is named as failed; if none is, the dream's own rule decides
+ *     (`pruneStale.decidedBy`). `pruneStale.degraded` is set when there were candidates, even when
+ *     another step's call was answered. With an answer, the candidates sent to the model are
+ *     evicted or kept as it says.
  *   - Strengthen patterns (step 3) and generate insights (step 4) write
  *     nothing without a usable answer.
  *
@@ -233,10 +234,16 @@ export interface PruneStaleResult {
   preserved: number;
   /**
    * True when stale candidates existed but no usable model answer came back
-   * (no credential, a failed call, or a malformed reply), so every candidate
-   * was kept and nothing was evicted (T13063).
+   * (no credential, a failed call, or a malformed reply), so this step kept
+   * and evicted nothing (T13063). {@link PruneStaleResult.decidedBy} says what that means for them.
    */
   degraded?: boolean;
+  /**
+   * Who decided about the stale candidates (T16870): the `model`; the `rule` of Step 3, because
+   * there is no model to ask; or `nobody`, because the model that is set up gave no usable answer,
+   * and then Step 3 ends nothing. Absent when there were no candidates.
+   */
+  decidedBy?: 'model' | 'rule' | 'nobody';
   /** Receipt of the evictions (T16870); absent when none were made. */
   receiptPath?: string;
 }
@@ -737,6 +744,13 @@ async function stepMergeDuplicates(
 // Step 2: Prune Stale Entries
 // ============================================================================
 
+/** Whether a model is set up for the dream: its provider has a credential. */
+async function hasModel(projectRoot: string): Promise<boolean> {
+  const { resolveLLMForRole } = await import('../llm/role-resolver.js');
+  const { credential, sealedCredential } = await resolveLLMForRole(SLEEP_ROLE, { projectRoot });
+  return Boolean(credential && sealedCredential);
+}
+
 /** What the model is shown of one candidate: the text columns of its table. */
 const JUDGED_TEXT: Record<MemoryEvictionImage['table'], string> = {
   brain_observations: "COALESCE(title, '') || ' ' || COALESCE(narrative, '')",
@@ -752,8 +766,9 @@ const JUDGED_TEXT: Record<MemoryEvictionImage['table'], string> = {
  * the same reason. The rest is ended under a receipt that is written before the change
  * (`cleo memory supersede-rollback`).
  *
- * With no model answer (no credential, a failed call, or an unparseable reply) it changes nothing,
- * and the result is marked `degraded` (T13063).
+ * With no usable answer it changes nothing, and the result is `degraded` (T13063). If a model is set
+ * up, nobody has decided then, and Step 3 ends nothing in this run; the next dream asks again. If
+ * none is set up or the run may not call one, the rule of Step 3 decides.
  *
  * Until T16870 this ran after Step 3 and read a column no store has; the error was swallowed, so
  * it never judged anything.
@@ -821,13 +836,22 @@ export async function pruneStaleWithModel(
     null,
     2,
   )}`;
+  // An answer that names anything but the memories it was shown is no answer: taken literally it
+  // would let all of them go.
+  const shown = new Set<unknown>(judged.map(({ id }) => id));
   const parsed = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
     const decision = parseJson<{ preserve: string[] }>(raw);
-    return decision && Array.isArray(decision.preserve) ? decision : null;
+    return decision &&
+      Array.isArray(decision.preserve) &&
+      decision.preserve.every((id) => shown.has(id))
+      ? decision
+      : null;
   });
-  // Only a model may judge what is worth losing: without a usable answer, keep
-  // every candidate (T13063).
-  if (parsed === null) return { ...none, degraded: true };
+  if (parsed === null) {
+    // Whoever has set up a judge does not lose memories because it was away for a moment.
+    const judge = tracker.allowed && (await hasModel(projectRoot));
+    return { ...none, degraded: true, decidedBy: judge ? 'nobody' : 'rule' };
+  }
 
   const keep = new Set(parsed.preserve);
   const { keepJudgedMemoriesNative } = await import('../store/memory-accessor.js');
@@ -838,10 +862,17 @@ export async function pruneStaleWithModel(
     now,
     'kept by the model: unique although of low quality (T16870)',
   );
-  const drop = judged.filter(({ id }) => !keep.has(id));
-  if (drop.length === 0) return { pruned: 0, preserved };
+  // A memory that was cited or edited while the model thought is another one now.
+  const drop = judged.filter(
+    ({ table, id, updatedAt, citations }) =>
+      !keep.has(id) &&
+      nativeDb
+        .prepare(`SELECT 1 FROM ${table} WHERE id = ? AND updated_at IS ? AND citation_count IS ?`)
+        .get(id, updatedAt, citations),
+  );
+  if (drop.length === 0) return { pruned: 0, preserved, decidedBy: 'model' };
   const { changed, receiptPath } = evictWithReceipt(nativeDb, projectRoot, 'evict-model', drop);
-  return { pruned: changed.size, preserved, receiptPath };
+  return { pruned: changed.size, preserved, decidedBy: 'model', receiptPath };
 }
 
 // ============================================================================

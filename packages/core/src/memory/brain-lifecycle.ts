@@ -244,7 +244,8 @@ export interface PromotionResult {
  * @param projectRoot - Project root directory for brain.db resolution
  * @param maxRows - Most entries to evict, when that is less than the cap of the step
  * @param judge - Judges the entries about to be evicted, after the promotions and before the
- *   evictions (T16870). Gets how many the step may evict, returns how many of them it settled.
+ *   evictions (T16870). Gets how many the step may evict, returns how many of these it settled: the
+ *   rule evicts only the rest.
  * @returns Lists of promoted and evicted entries
  */
 export async function runTierPromotion(
@@ -775,10 +776,12 @@ export interface RunConsolidationResult {
      */
     degraded: boolean;
     /**
-     * True when prune had candidates but no usable model answer, so it kept
-     * them all; set even when another step's call was answered (T13063).
+     * True when prune had candidates but no usable model answer; set even when
+     * another step's call was answered (T13063).
      */
     pruneDegraded: boolean;
+    /** Who decided about the stale memories (T16870); absent when there were none. */
+    pruneDecidedBy?: 'model' | 'rule' | 'nobody';
     /**
      * True when merge proposed near-duplicate pairs but got no usable model
      * answer, so it kept both rows of every pair (T13063).
@@ -1001,8 +1004,8 @@ export async function runConsolidation(
 
   // Step 3: Tier promotion
   try {
-    // T16870: a model may judge what this step is about to evict. Its own failure is named and
-    // leaves the step to its rule.
+    // T16870: a model may judge what this step is about to evict. If it is set up but fails, nothing
+    // is evicted in this run.
     const { pruneStaleWithModel } = await import('./sleep-consolidation.js');
     await ending(async (maxRows) => {
       let pruned = 0;
@@ -1010,14 +1013,19 @@ export async function runConsolidation(
         try {
           modelPrune = await pruneStaleWithModel(projectRoot, modelCalls, may);
           pruned = modelPrune.pruned;
-          return modelPrune.pruned + modelPrune.preserved;
+          // The model saw all that may go, so the rule has nothing to add to its judgment.
+          if (modelPrune.decidedBy !== 'nobody') return modelPrune.decidedBy === 'model' ? may : 0;
+          failed(
+            '3',
+            'model prune',
+            new Error('no usable model answer; no stale memory was ended'),
+          );
         } catch (err) {
           failed('3', 'model prune', err);
           // It may have ended rows before it failed. Under a common limit they count as used up.
-          if (!Number.isFinite(maxRows)) return 0;
-          pruned = may;
-          return may;
+          if (Number.isFinite(maxRows)) pruned = may;
         }
+        return may; // nothing ends in this run; the next dream asks again
       };
       result.tierPromotions = await runTierPromotion(projectRoot, maxRows, judge);
       return result.tierPromotions.evicted.length + pruned;
@@ -1317,7 +1325,7 @@ export async function runConsolidation(
   // Step 10: LLM-driven sleep consolidation (T734)
   // Runs the 4-step LLM pipeline: merge duplicates, prune stale, strengthen
   // patterns, generate insights. Enabled by default. With no model answer the
-  // run is degraded: prune evicts nothing (T13063). Never blocks or throws,
+  // run is degraded: merge keeps both rows; for stale memories see Step 3 (T16870). Never blocks or throws,
   // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
@@ -1344,6 +1352,9 @@ export async function runConsolidation(
         ? { mergeError: sleepResult.mergeDuplicates.error }
         : {}),
       pruned: sleepResult.pruneStale.pruned,
+      ...(sleepResult.pruneStale.decidedBy && {
+        pruneDecidedBy: sleepResult.pruneStale.decidedBy,
+      }),
       patternsGenerated: sleepResult.strengthenPatterns.patternsGenerated,
       insightsStored: sleepResult.generateInsights.insightsStored,
     };
@@ -1355,18 +1366,21 @@ export async function runConsolidation(
         sleepResult.strengthenPatterns.patternsGenerated +
         sleepResult.generateInsights.insightsStored;
     }
+    // What became of the candidates, as it was (T16870): the merge keeps both rows without an answer;
+    // the stale memories depend on who decided.
+    const stale = {
+      model: '',
+      rule: 'no model to ask, so the rule decided which stale memories end',
+      nobody: 'no usable model answer, so no stale memory was ended',
+    }[sleepResult.pruneStale.decidedBy ?? 'model'];
+    const merge = sleepResult.mergeDuplicates.degraded
+      ? 'no usable model answer, so every near-duplicate was kept'
+      : '';
     const sleepNotice = !sleepResult.ran
       ? 'skipped (disabled)'
-      : sleepResult.degraded
-        ? 'degraded: no usable model answer, merge and prune kept every candidate'
-        : sleepResult.mergeDuplicates.degraded === true || sleepResult.pruneStale.degraded === true
-          ? `step degraded (no usable model answer, candidates kept): ${[
-              sleepResult.mergeDuplicates.degraded === true ? 'merge' : '',
-              sleepResult.pruneStale.degraded === true ? 'prune' : '',
-            ]
-              .filter(Boolean)
-              .join(', ')}`
-          : null;
+      : [sleepResult.degraded ? 'degraded: no usable model answer at all' : '', stale, merge]
+          .filter(Boolean)
+          .join('; ') || null;
     if (sleepNotice !== null) {
       console.warn(`[consolidation] Step 10 sleep consolidation ${sleepNotice}`);
     }
