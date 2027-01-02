@@ -43,7 +43,7 @@ import { buildSandbox, sandboxEnv } from './hot-commands.mjs';
  * Any change here changes `fixture.hash` and rejects cross-fixture comparison.
  */
 export const SYNTHETIC_FIXTURE_SPEC = Object.freeze({
-  specVersion: '1.0.0',
+  specVersion: '1.1.0',
   seed: 0xc1e0_1534,
   baseTimestamp: '2026-06-01T00:00:00.000Z',
   counts: Object.freeze({
@@ -190,6 +190,9 @@ export function generateSyntheticDataset(spec = SYNTHETIC_FIXTURE_SPEC) {
     acceptance: [
       `Sub-tasks for ${SUBSYSTEMS[i % SUBSYSTEMS.length]} meet latency target`,
       `Payload tokens stay within MVI projection ceiling for ${SUBSYSTEMS[i % SUBSYSTEMS.length]}`,
+      'The board retains the full child task count after recovery',
+      'No dependency edge is lost during recovery',
+      'A fresh session can retrieve the saved next action',
     ],
     createdAt: isoAt(baseMs, 10 + i * 5),
     completedAt: i === 5 ? isoAt(baseMs, 4000) : null,
@@ -240,7 +243,8 @@ export function generateSyntheticDataset(spec = SYNTHETIC_FIXTURE_SPEC) {
       labels: [subsystem, i % 4 === 0 ? 'perf' : 'runtime'],
       acceptance: [
         `Measure p50 and p95 latency for ${subsystem} case ${i + 1}`,
-        `Verify deterministic envelope bytes and o200k token budget for ${id}`,
+        `Verify deterministic envelope bytes for ${id}`,
+        `Verify the o200k token budget for ${id}`,
       ],
       blockedBy: status === 'blocked' ? `Waiting on upstream ${subsystem} prerequisite` : null,
       createdAt,
