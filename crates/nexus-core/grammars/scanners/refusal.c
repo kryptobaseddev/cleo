@@ -2,11 +2,7 @@
 // parses one file at a time and has a mark of its own.
 #include <stdbool.h>
 
-#if defined(_MSC_VER) && !defined(__clang__)
-#define PER_THREAD __declspec(thread)
-#else
-#define PER_THREAD _Thread_local
-#endif
+#include "per_thread.h"
 
 static PER_THREAD bool has_refused = false;
 

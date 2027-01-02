@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tree_sitter::{ParseOptions, ParseState, Parser, Point, Tree};
 
 use crate::cache::{self, Cache, CacheEntry, Reading};
-use crate::context::{Context, Extract, first_error, walk as walk_tree};
+use crate::context::{Context, Extract, Stopped, first_error, walk as walk_tree};
 use crate::evidence::{self, Assessment, Capabilities, FileStatus, Role};
 use crate::facts::FileFacts;
 use crate::grammar::Grammar;
@@ -34,6 +34,9 @@ pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 1_000;
 /// levels than bytes, so each thread gets this much for each byte of the largest
 /// file. A system only uses memory for the part that was reached.
 const STACK_PER_BYTE: usize = 512;
+/// Memory for the parser while it reads one file. Code of people takes a tenth of
+/// it, but the ways to read some texts grow faster than the texts.
+const MAX_PARSE_BYTES: isize = 512 * 1024 * 1024;
 /// Stack for everything else.
 const LEAST_STACK: usize = 16 * 1024 * 1024;
 /// A run that is killed loses at most the work of this time.
@@ -492,17 +495,19 @@ impl Run<'_> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.within_time(|is_over| match reader {
                 Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, is_over),
-                None => sql::read(text, is_over).ok().map(|found| {
-                    let facts = FileFacts {
-                        sql: Some(found),
-                        ..FileFacts::default()
-                    };
-                    (facts, false)
-                }),
+                None => sql::read(text, is_over)
+                    .map(|found| {
+                        let facts = FileFacts {
+                            sql: Some(found),
+                            ..FileFacts::default()
+                        };
+                        (facts, false)
+                    })
+                    .map_err(|_| Unread::Time),
             })
         }));
         let reason = match result {
-            Ok(Some((facts, was_refused))) => {
+            Ok(Ok((facts, was_refused))) => {
                 let assessment = if was_refused {
                     let reason = "E_PARSE_STATE: blocks, texts or a word in this file are deeper \
                                   or longer than the parser can keep; it was not read whole";
@@ -515,7 +520,11 @@ impl Run<'_> {
                     true,
                 );
             }
-            Ok(None) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
+            Ok(Err(Unread::Time)) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
+            Ok(Err(Unread::Memory)) => {
+                let most = MAX_PARSE_BYTES / 1024 / 1024;
+                format!("E_PARSE_MEMORY: the parser needs more than {most} MB for this file")
+            }
             Err(_) => "E_EXTRACT: a fault in the reader of this language".to_owned(),
         };
         let assessment = evidence::failed(language, reason);
@@ -611,33 +620,56 @@ thread_local! {
     static PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
 }
 
-/// Parses a text and reads the tree. `None` when the time is over. The second
-/// value is true when the tree cannot be trusted: see [`parse`].
+/// Why a file gives no facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unread {
+    Time,
+    Memory,
+}
+
+impl From<Stopped> for Unread {
+    fn from(_: Stopped) -> Self {
+        Self::Time
+    }
+}
+
+/// Parses a text and reads the tree. The second value is true when the tree
+/// cannot be trusted: see [`parse`].
 fn extract(
     text: &str,
     grammar: &'static Grammar,
     language: &dyn Extract,
     is_over: &dyn Fn() -> bool,
-) -> Option<(FileFacts, bool)> {
+) -> Result<(FileFacts, bool), Unread> {
     let (tree, was_refused) = parse(text, grammar, is_over)?;
     let root = tree.root_node();
     let mut context = Context::new(text, grammar);
     context.facts.syntax_error = first_error(root).map(|line| line as u32);
-    walk_tree(language, &mut context, root, is_over).ok()?;
-    let facts = context.finish(language, is_over).ok()?;
-    Some((facts, was_refused))
+    walk_tree(language, &mut context, root, is_over)?;
+    let facts = context.finish(language, is_over)?;
+    Ok((facts, was_refused))
 }
 
 /// Parses a text. The second value is true when a scanner met a state that it
 /// cannot keep: then the tree may look whole and is not.
-fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<(Tree, bool)> {
+fn parse(
+    text: &str,
+    grammar: &Grammar,
+    is_over: &dyn Fn() -> bool,
+) -> Result<(Tree, bool), Unread> {
     // What a stopped run left behind says nothing about this text.
     let _ = nexus_grammar_scanners::take_refusal();
     let mut parser = PARSER.take().unwrap_or_default();
-    parser.set_language(grammar.language()).ok()?;
+    parser
+        .set_language(grammar.language())
+        .map_err(|_| Unread::Time)?;
     let bytes = text.as_bytes();
+    let before = nexus_grammar_scanners::memory_held();
+    let is_full = || nexus_grammar_scanners::memory_held() - before > MAX_PARSE_BYTES;
+    let mut was_full = false;
     let mut progress = |_: &ParseState| {
-        if is_over() {
+        was_full = is_full();
+        if was_full || is_over() {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -646,12 +678,18 @@ fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<(T
     let options = ParseOptions::new().progress_callback(&mut progress);
     let mut read = |at: usize, _: Point| bytes.get(at..).unwrap_or_default();
     let tree = parser.parse_with_options(&mut read, None, Some(options));
-    if tree.is_none() {
+    let Some(tree) = tree else {
+        if was_full {
+            // A new parser takes its place, without what this one has gathered.
+            return Err(Unread::Memory);
+        }
         // Without this the next file would go on where this one stopped.
         parser.reset();
-    }
+        PARSER.set(Some(parser));
+        return Err(Unread::Time);
+    };
     PARSER.set(Some(parser));
-    Some((tree?, nexus_grammar_scanners::take_refusal()))
+    Ok((tree, nexus_grammar_scanners::take_refusal()))
 }
 
 #[cfg(test)]
@@ -663,7 +701,7 @@ mod tests {
     fn every_grammar_loads() {
         for id in GrammarId::ALL {
             let tree = parse("", Grammar::get(*id), &|| false);
-            assert!(tree.is_some(), "{id:?}");
+            assert!(tree.is_ok(), "{id:?}");
         }
     }
 }

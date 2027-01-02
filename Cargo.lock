@@ -1418,6 +1418,7 @@ name = "nexus-grammar-scanners"
 version = "2026.5.105"
 dependencies = [
  "cc",
+ "tree-sitter",
  "tree-sitter-language",
  "tree-sitter-python",
  "tree-sitter-ruby",

@@ -9,9 +9,10 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -460,8 +461,19 @@ fn fuzz_scan_in_a_process_of_its_own() {
         "{:?}",
         result.left_out
     );
+    let mut codes: BTreeMap<String, usize> = BTreeMap::new();
+    for file in &result.files {
+        let reason = file.reason.as_deref().unwrap_or("read whole");
+        *codes
+            .entry(reason.split(':').next().unwrap().to_owned())
+            .or_default() += 1;
+    }
+    println!("READ {codes:?}");
     for file in result.files {
         let reason = file.reason.unwrap_or_default();
+        if reason.starts_with("E_PARSE_MEMORY") {
+            println!("READ {} of {} bytes: {reason}", file.path, file.size);
+        }
         assert!(!reason.starts_with("E_EXTRACT"), "{}: {reason}", file.path);
         assert!(
             !reason.starts_with("E_DUPLICATE_ID"),
@@ -479,7 +491,19 @@ fn problem_with(path: &str, files: &[Vec<u8>]) -> Option<String> {
     }
     let told = folder.path().join("told");
     let output = fs::File::create(&told).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    // Without a limit the system could end the whole job. Only Linux has one that
+    // holds, and the sanitizer has its own.
+    let program = std::env::current_exe().unwrap();
+    let memory = setting("FUZZ_MEMORY_KB", 0);
+    let mut command = if memory > 0 {
+        let mut shell = Command::new("sh");
+        let script = format!("ulimit -v {memory}; exec \"$0\" \"$@\"");
+        shell.arg("-c").arg(script).arg(program);
+        shell
+    } else {
+        Command::new(program)
+    };
+    let mut child = command
         .args([
             "--exact",
             "fuzz_scan_in_a_process_of_its_own",
@@ -488,7 +512,7 @@ fn problem_with(path: &str, files: &[Vec<u8>]) -> Option<String> {
         ])
         .env("SCAN_ROOT", folder.path().join("all"))
         .env("SCAN_FILES", files.len().to_string())
-        .stdout(Stdio::null())
+        .stdout(output.try_clone().unwrap())
         .stderr(output)
         .spawn()
         .unwrap();
@@ -505,6 +529,9 @@ fn problem_with(path: &str, files: &[Vec<u8>]) -> Option<String> {
         std::thread::sleep(Duration::from_millis(20));
     };
     let told = String::from_utf8_lossy(&fs::read(&told).unwrap()).into_owned();
+    for line in told.lines().filter(|line| line.starts_with("READ ")) {
+        println!("  {line}");
+    }
     let told: String = told.chars().take(3_000).collect();
     (!status.success()).then(|| format!("{status}\n{told}"))
 }

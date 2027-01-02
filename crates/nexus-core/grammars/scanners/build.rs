@@ -16,6 +16,9 @@ fn main() {
     cc::Build::new()
         .std("c11")
         .file("refusal.c")
-        .compile("tree-sitter-nexus-refusal");
-    println!("cargo::rerun-if-changed=refusal.c");
+        .file("memory.c")
+        .compile("tree-sitter-nexus-limits");
+    for file in ["refusal.c", "memory.c", "per_thread.h"] {
+        println!("cargo::rerun-if-changed={file}");
+    }
 }

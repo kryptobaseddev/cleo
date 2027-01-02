@@ -24,6 +24,7 @@ name = "nexus_grammar_scanners"
 path = "lib.rs"
 
 [dependencies]
+tree-sitter = "=0.27.3"
 tree-sitter-language = "0.1"
 tree-sitter-python = "=0.25.0"
 tree-sitter-ruby = "=0.23.1"

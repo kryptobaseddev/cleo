@@ -110,6 +110,7 @@ jobs:
         env:
           FUZZ_FILES: '2000'
           FUZZ_TIMEOUT_MS: '5000'
+          FUZZ_MEMORY_KB: '8000000'
         run: cargo test --release -p nexus-core --test fuzz --locked -- --nocapture
       - name: Sizes of the grammars
         if: ${{ !cancelled() }}
@@ -134,7 +135,7 @@ jobs:
       CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address -fno-omit-frame-pointer
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
       # The grammars and the kept parsers live as long as the process.
-      ASAN_OPTIONS: detect_leaks=0
+      ASAN_OPTIONS: detect_leaks=0:hard_rss_limit_mb=12000
       FUZZ_FILES: '1000'
       # This build is slow, so each file gets more time to reach its depth.
       FUZZ_TIMEOUT_MS: '3000'
