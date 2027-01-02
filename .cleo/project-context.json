@@ -72,7 +72,7 @@
   },
   "evidence": {
     "ciSatisfies": true,
-    "scopeExcludes": [".opencode/**", ".wrangler/**"],
+    "scopeExcludes": [".cleo/goals/**", ".cleo/goals-archive/**", ".opencode/**", ".wrangler/**"],
     "ciChecks": {
       "tests": ["CI"],
       "qa": ["CI", "Contracts Dep Lint"],

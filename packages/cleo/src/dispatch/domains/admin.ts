@@ -1213,6 +1213,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           });
         }
       }
+      for (const made of [data, global]) {
+        if (made?.dropped === undefined) continue;
+        pushWarning({
+          code: 'W_BACKUP_CONTENT_DROPPED', // @sync-invariant none:local-only a local backup file; no synced row is written
+          message: made.dropped,
+          context: { backupId: made.backupId },
+        });
+      }
       return lafsSuccess({ ...data, ...(global ? { global } : {}) }, 'backup.mutate');
     } catch (err) {
       return lafsError(

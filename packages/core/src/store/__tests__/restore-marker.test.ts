@@ -7,7 +7,15 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,7 +25,9 @@ import {
   openUnlessRestoring,
   RESTORE_MARKER_MAX_AGE_MS,
   RESTORE_MARKER_SUFFIX,
+  repairFileHash,
   writeRestoreMarker,
+  writeStoreRestoreIntentMarker,
 } from '../restore-marker.js';
 import { openNativeDatabase } from '../sqlite-native.js';
 
@@ -97,6 +107,120 @@ describe('restore-in-progress marker (T13258)', () => {
   it('an unreadable marker blocks', () => {
     writeFileSync(db + RESTORE_MARKER_SUFFIX, '{not json');
     expect(() => assertStoreNotRestoring(db)).toThrow(/E_STORE_RESTORING/);
+  });
+
+  it('an unreadable marker that nobody finished is ignored: its writer was killed', () => {
+    const file = db + RESTORE_MARKER_SUFFIX;
+    writeFileSync(file, '');
+    expect(() => assertStoreNotRestoring(db)).toThrow(/E_STORE_RESTORING/);
+    const past = new Date(Date.now() - 11_000);
+    utimesSync(file, past, past);
+    expect(() => assertStoreNotRestoring(db)).not.toThrow();
+    writeRestoreMarker(db, 'restore')();
+    expect(existsSync(file)).toBe(false);
+  });
+
+  describe('a restore killed inside its swap', () => {
+    let aside: string;
+    let said: string;
+
+    beforeEach(() => {
+      writeFileSync(db, 'live');
+      aside = `${db}.restore-1-a.live-wal`;
+      writeFileSync(aside, 'commits');
+      writeFileSync(join(dir, 'restored'), 'restored');
+      writeStoreRestoreIntentMarker({
+        version: 1,
+        target: db,
+        state: 'prepared',
+        intent: null,
+        previous: null,
+        mainSha256: repairFileHash(join(dir, 'restored')),
+        previousMainSha256: repairFileHash(db),
+        previousWalSha256: repairFileHash(aside),
+      });
+      markerOf(deadPid());
+      said = '';
+      vi.spyOn(process.stderr, 'write').mockImplementation((text) => {
+        said += String(text);
+        return true;
+      });
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it.each([
+      ['open', () => assertStoreNotRestoring(db)],
+      ['restore', () => writeRestoreMarker(db, 'restore')()],
+    ])('before the rename: the next %s puts the WAL back and names it', (_name, next) => {
+      writeFileSync(`${db}-wal`, ''); // as a read-only open leaves it
+      next();
+      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
+      expect(existsSync(aside)).toBe(false);
+      expect(said).toContain(aside);
+    });
+
+    it('in a project that was copied or is opened through a link: the hashes decide', () => {
+      const intent = `${db}.restore.intent.json`;
+      writeFileSync(intent, readFileSync(intent, 'utf8').replaceAll(dir, '/elsewhere'));
+      assertStoreNotRestoring(db);
+      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
+    });
+
+    it('after the rename: the WAL of the replaced store never goes back, and is named once', () => {
+      writeFileSync(db, 'restored');
+      assertStoreNotRestoring(db);
+      expect(existsSync(`${db}-wal`)).toBe(false);
+      const file = aside.replace('.live-', '.replaced-');
+      expect(readFileSync(file, 'utf8')).toBe('commits');
+      expect(said).toContain(file);
+      said = '';
+      assertStoreNotRestoring(db);
+      expect(said).toBe('');
+    });
+
+    it.each([
+      ['a foreign WAL, or one of an earlier restore', () => writeFileSync(aside, 'planted')],
+      ['a store that changed since', () => writeFileSync(db, 'newer')],
+      ['a WAL written since', () => writeFileSync(`${db}-wal`, 'newer')],
+      ['no intent', () => rmSync(`${db}.restore.intent.json`)],
+    ])('%s: refused, naming the file, and nothing is touched', (_name, change) => {
+      change();
+      const files = () =>
+        [db, `${db}-wal`, aside].map((f) => (existsSync(f) ? readFileSync(f, 'utf8') : null));
+      const before = files();
+      expect(() => assertStoreNotRestoring(db)).toThrow(
+        `left ${aside} aside: it is not known whether it belongs to this store`,
+      );
+      expect(files()).toEqual(before);
+    });
+
+    it('an older WAL left by a removed marker never goes onto the store of a later restore', () => {
+      const old = `${db}.restore-0-a.live-wal`;
+      writeFileSync(old, 'old commits');
+      expect(() => assertStoreNotRestoring(db)).toThrow(old);
+      expect(readFileSync(old, 'utf8')).toBe('old commits');
+      rmSync(old);
+      assertStoreNotRestoring(db);
+      expect(readFileSync(`${db}-wal`, 'utf8')).toBe('commits');
+    });
+
+    it('while its process lives, however old the marker: refused, naming the file', () => {
+      const old = new Date(Date.now() - RESTORE_MARKER_MAX_AGE_MS - 1_000).toISOString();
+      markerOf(process.ppid, { startedAt: old });
+      expect(() => assertStoreNotRestoring(db)).toThrow(aside);
+      expect(readFileSync(aside, 'utf8')).toBe('commits');
+    });
+
+    it('the advice to remove the marker says first what to do with the WAL', () => {
+      markerOf(process.ppid);
+      expect(() => assertStoreNotRestoring(db)).toThrow(
+        expect.objectContaining({
+          fix: expect.stringContaining(
+            `put it back: mv '${aside}' '${db}-wal'. Then remove ${db}${RESTORE_MARKER_SUFFIX}`,
+          ),
+        }),
+      );
+    });
   });
 
   it('a marker cleared while the open waits lets it through', () => {

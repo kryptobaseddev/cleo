@@ -84,7 +84,7 @@ export function autonomyLines({ autonomy }: Contract): string[] {
 export function renderSystemBlock(
   contract: Contract,
   lock: string,
-  goalsRel = '.opencode/goals',
+  goalsRel = '.cleo/goals',
 ): string {
   const out: string[] = [];
   out.push(`<goal_contract id="${contract.id}" lock="${lock.slice(0, 12)}">`);

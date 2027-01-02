@@ -5,11 +5,11 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, extname, join } from 'node:path';
 import type { DependencyReport } from '@cleocode/contracts';
-import { findOnPath } from '@cleocode/paths';
+import { boundedExecOptions, findOnPath, readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   checkRuntimeFileHistory,
   checkTrackedCleoRuntime,
@@ -21,6 +21,7 @@ import { stuckProcessesDoctorCheck } from '../doctor/stuck-processes.js';
 import { syncSealerDoctorCheck } from '../doctor/sync-sealer.js';
 import { syncTriggersDoctorCheck } from '../doctor/sync-triggers.js';
 import { twinCollapseDoctorCheck } from '../doctor/twin-collapse.js';
+import { CleoError } from '../errors.js';
 import { checkGitHooks, type HookCheckResult } from '../hooks.js';
 import {
   checkCaampBinary,
@@ -28,6 +29,7 @@ import {
   checkHarnessInstructions,
   checkInjection,
 } from '../injection.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { findActiveLogFile, resolveLoggerConfig } from '../logger.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import type { HostStepRunner } from '../orchestrate/agentmbx-host.js';
@@ -77,6 +79,7 @@ import {
   checkStagedCleoState,
   checkVitalFilesTracked,
 } from '../validation/doctor/checks.js';
+import type { TaskBackupSearch } from './backup.js';
 import { checkAllDependencies } from './dependencies.js';
 import { checkStorageMigration } from './storage-preflight.js';
 
@@ -163,7 +166,7 @@ function checkDependencyCycles(dbPath: string): HealthCheck | null {
     }
     return {
       name: 'dependency_cycles',
-      status: 'warn',
+      status: 'fail',
       message:
         `${DEPENDENCY_CYCLE_CODE}: ${cycleCount} stored dependency cycle(s); cleo doctor exits 2. ` +
         'Review the repair plan: cleo doctor dep-cycles',
@@ -178,6 +181,64 @@ function checkDependencyCycles(dbPath: string): HealthCheck | null {
     };
   } catch {
     return null;
+  }
+}
+
+/** The first few items of a list for a one-line message; `details` carries them all. */
+function firstFew(items: string[]): string {
+  const shown = items.slice(0, 3).join('; ');
+  return items.length > 3 ? `${shown}; and ${items.length - 3} more` : shown;
+}
+
+/** Saga invariant violations (ADR-073), each with its repair command (T16481). */
+async function checkSagaHierarchy(projectRoot: string): Promise<HealthCheck> {
+  const name = 'saga_hierarchy';
+  try {
+    const { auditSagaHierarchy } = await import('../doctor/saga-audit.js');
+    const { sagas, count } = await auditSagaHierarchy(projectRoot);
+    if (count === 0)
+      return { name, status: 'pass', message: `no saga violations (${sagas.length} saga(s))` };
+    const violations = sagas
+      .flatMap((saga) => saga.violations)
+      .filter((violation) => violation.kind !== 'auto-close-drift');
+    return {
+      name,
+      status: 'fail',
+      message: `${count} saga violation(s): ${firstFew(violations.map((v) => v.message))}`,
+      details: { count, violations },
+    };
+  } catch (error) {
+    return {
+      name,
+      status: 'info',
+      message: `saga audit did not run: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** Open conflicts of `cleo migrate agents-v2`, each with its repair command (T16481). */
+async function checkAgentMigrationConflicts(projectRoot: string): Promise<HealthCheck> {
+  const name = 'agent_migration_conflicts';
+  try {
+    const { readMigrationConflicts } = await import('../doctor/agent-migration-conflicts.js');
+    const conflicts = readMigrationConflicts(projectRoot);
+    if (conflicts.length === 0)
+      return { name, status: 'pass', message: 'no agent migration conflicts' };
+    const repairs = conflicts.map((c) => `cleo agent install --force ${shellQuote(c.filePath)}`);
+    return {
+      name,
+      status: 'fail',
+      message:
+        `${conflicts.length} agent file(s) differ from the registry. Keep the file with: ` +
+        `${firstFew(repairs)}. Or remove it. Then run: cleo migrate agents-v2`,
+      details: { count: conflicts.length, conflicts, repairs },
+    };
+  } catch (error) {
+    return {
+      name,
+      status: 'info',
+      message: `agent migration log not read: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -289,6 +350,253 @@ export function countStoredTasks(db: {
   return count('tasks') ?? 0;
 }
 
+/**
+ * Count the tasks in the store file. A read-only store in WAL mode opens only
+ * immutably; with commits waiting in its WAL the probe has already said that it
+ * cannot be checked (T16481).
+ */
+async function countTasksIn(dbPath: string, readOnly: boolean): Promise<number> {
+  const { openCleoDbImmutable, openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const count = (open: () => ReturnType<typeof openCleoDbSnapshot>): number => {
+    const store = open();
+    try {
+      return countStoredTasks(store.db);
+    } finally {
+      store.close();
+    }
+  };
+  try {
+    return count(() => openCleoDbSnapshot(dbPath, { applyPragmas: false }));
+  } catch (error) {
+    if (!readOnly) throw error;
+    return count(() => openCleoDbImmutable(dbPath));
+  }
+}
+
+/** Entries of `.cleo/` that git carries to a clone, and the log that doctor itself writes. */
+const CLONED_CLEO_ENTRIES = new Set([
+  '.gitignore',
+  'DATA-SAFETY-IMPLEMENTATION-SUMMARY.md',
+  'adrs',
+  'agent-outputs',
+  'logs',
+  'owner-settings.json',
+  'project-context.json',
+  'project-id',
+  'project.json',
+  'setup-otel.sh',
+  'worktree-include',
+]);
+
+/** Names that only a store leaves, even where git tracks them. */
+const STORE_ENTRY = /\.db\b|^\.?backups$|^blobs$|^quarantine$/;
+
+/**
+ * Whether a project without a store is a fresh clone (T16481): it declares its
+ * identity, and `.cleo/` holds nothing but what git brought.
+ */
+function isFreshClone(projectRoot: string): boolean {
+  const cleoDir = join(projectRoot, '.cleo');
+  if (!existsSync(join(cleoDir, 'project.json'))) return false;
+  try {
+    const rest = readdirSync(cleoDir).filter((name) => !CLONED_CLEO_ENTRIES.has(name));
+    if (rest.length === 0) return true;
+    if (rest.some((name) => STORE_ENTRY.test(name))) return false;
+    const tracked = execFileSync(
+      'git',
+      ['ls-files', '-z', '--', '.cleo'],
+      boundedExecOptions({
+        cwd: projectRoot,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    ).split('\0');
+    return rest.every((name) =>
+      tracked.some((path) => path === `.cleo/${name}` || path.startsWith(`.cleo/${name}/`)),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What doctor says of a project without a store (T16481). A fresh clone is a
+ * warning. What only git brought looks the same after `git clean -x`, so the
+ * registry of this device decides: a store it knew at this path is a loss.
+ */
+async function checkMissingStore(projectRoot: string): Promise<HealthCheck> {
+  const name = 'tasks_db';
+  const restore =
+    `cleo cloud restore ${shellQuote(readDeclaredProjectIdentity(projectRoot)?.name ?? basename(projectRoot))} ` +
+    '(or its id from cleo cloud projects)';
+  const linked = existsSync(join(projectRoot, '.cleo', 'nexus-link.json'));
+  if (!isFreshClone(projectRoot)) {
+    const { findTaskBackup } = await import('./backup.js');
+    const search = await findTaskBackup(projectRoot).catch(() => null);
+    const local = search === null || search.total === 0 ? '' : `. ${describeTaskBackup(search)}`;
+    const cloud = search?.best
+      ? `. The project is also linked to Cleo Nexus, which may hold newer tasks: ${restore}. That refuses once a store here holds data`
+      : `. The project is linked to Cleo Nexus. Run first: ${restore}`;
+    return {
+      name,
+      status: 'fail',
+      message: `tasks.db not found${local}${linked ? cloud : ''}`,
+    };
+  }
+  const next =
+    `If the project is in Cleo Nexus, run first: ${restore}. It refuses once a new store holds ` +
+    'data of its own. Otherwise run: cleo init';
+  const [{ formerStoreAt }, { resolveDualScopeDbPath }, { getStableDeviceId }] = await Promise.all([
+    import('../store/relocated-store-guard.js'),
+    import('../store/dual-scope-db.js'),
+    import('../llm/stable-device-id.js'),
+  ]);
+  const former = formerStoreAt(resolveDualScopeDbPath('global'), projectRoot, getStableDeviceId());
+  if (former === null)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: a fresh clone, or everything that git ignores was deleted. ${next}`,
+    };
+  if (former.movedTo !== null)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: the store of this project on this computer is now in ${former.movedTo}. Work there`,
+    };
+  if (former.recloned)
+    return {
+      name,
+      status: 'warn',
+      message: `No store here: a new clone. The store that this computer had at this path (known since ${former.since}) is gone with the old folder. ${next}`,
+    };
+  // A CI workspace is made or cleaned anew for each run, so there it is no loss.
+  if (!['', '0', 'false'].includes((process.env['CI'] ?? '').trim().toLowerCase()))
+    return {
+      name,
+      status: 'warn',
+      message: `No store here, and this computer had one at this path (known since ${former.since}). CI is set, so doctor takes this for a new or cleaned workspace. ${next}`,
+    };
+  return {
+    name,
+    status: 'fail',
+    message:
+      `The store and its backups are gone: this computer had a store at this path (known since ${former.since}; ` +
+      'see cleo nexus projects list), and .cleo/ holds only what git tracks, as after git clean -x. ' +
+      `Look for .cleo/cleo.db in your own backups of this folder. ${next}`,
+    details: { knownSince: former.since },
+  };
+}
+
+/** How doctor names the backup that brings the tasks back, or why it names none (T16812). */
+function describeTaskBackup({ total, best, passedOver, unchecked }: TaskBackupSearch): string {
+  const parts: string[] = [];
+  if (best === null) {
+    if (passedOver === null) return `None of its ${total} backup(s) holds a task`;
+    parts.push(
+      `No backup that can be used holds a task. Not named, because it cannot be used: ${passedOver}`,
+    );
+  } else {
+    parts.push(
+      `Latest with tasks: ${best.backupId} (${best.timestamp}, ${best.tasks} task(s)` +
+        `${best.ownIdentity ? '' : '; it does not record which project it is of'})`,
+    );
+    if (best.warnings.length > 0)
+      parts.push(
+        `Its restore brings the tasks back, but ends as partial: ${best.warnings.join('; ')}`,
+      );
+    if (passedOver !== null) parts.push(`A newer one is not named: ${passedOver}`);
+  }
+  if (unchecked !== null)
+    parts.push(
+      `${unchecked.count} more that may hold tasks were not checked, because the ones before them ` +
+        `failed (check the newest of them: ${unchecked.command} --dry-run)`,
+    );
+  parts.push(
+    best === null
+      ? 'See every backup: cleo backup list'
+      : `Preview the restore: ${best.command} --dry-run (then run it without --dry-run)`,
+  );
+  return parts.join('. ');
+}
+
+/**
+ * Whether a restore put the empty store there (T16812): its record says that it
+ * placed no task, the best backup is the store it replaced, this is still the
+ * file it placed, and no task was made in it since.
+ */
+async function emptiedByRestore(
+  dbPath: string,
+  { best, passedOver }: TaskBackupSearch,
+): Promise<boolean> {
+  if (!best?.backupId.startsWith('pre-restore-') || passedOver !== null) return false;
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const { readStoreRestoreIntentMarker } = await import('../store/restore-marker.js');
+  // By any path: the record stays true when the project moves.
+  const marker = readStoreRestoreIntentMarker(dbPath, true);
+  const intent = marker?.state === 'committed' ? marker.intent : null;
+  if (intent?.tasks !== 0 || intent.restoredAt !== best.timestamp) return false;
+  // The file is staged before the restore records its time; 0 where the disk keeps no birth time.
+  const { birthtimeMs } = statSync(dbPath);
+  if (birthtimeMs === 0 || birthtimeMs > Date.parse(intent.restoredAt)) return false;
+  let store: ReturnType<typeof openCleoDbSnapshot> | undefined;
+  try {
+    store = openCleoDbSnapshot(dbPath, { applyPragmas: false });
+    return (
+      store.db
+        .prepare(
+          "SELECT 1 FROM tasks_audit_log WHERE task_id GLOB 'T[0-9]*' AND julianday(timestamp) > julianday(?) LIMIT 1",
+        )
+        .get(intent.restoredAt) === undefined
+    );
+  } catch {
+    return false;
+  } finally {
+    store?.close();
+  }
+}
+
+/**
+ * The wipe guard for a store with no tasks (T724). A session that ends before the
+ * first task leaves a backup without one, so only a backup that holds tasks, or
+ * one that cannot be used, is an alert (T16481).
+ */
+async function checkEmptyStoreBackups(projectRoot: string, dbPath: string): Promise<HealthCheck> {
+  const name = 'tasks_wipe_guard';
+  const { findTaskBackup } = await import('./backup.js');
+  const search = await findTaskBackup(projectRoot);
+  if (search.total === 0)
+    return {
+      name,
+      status: 'warn',
+      message:
+        'tasks.db has 0 tasks and no backups of this project exist (fresh install or data loss without backup recovery).',
+    };
+  if (search.best === null && search.passedOver === null)
+    return {
+      name,
+      status: 'warn',
+      message: `tasks.db has 0 tasks, and none of its ${search.total} backup(s) holds one (new project).`,
+    };
+  if (search.best !== null && (await emptiedByRestore(dbPath, search)))
+    return {
+      name,
+      status: 'warn',
+      message:
+        `tasks.db has 0 tasks because a restore put a store without tasks here at ${search.best.timestamp}. ` +
+        `The store it replaced is kept: ${search.best.backupId} (${search.best.tasks} task(s)). ` +
+        `To get it back: ${search.best.command}`,
+    };
+  return {
+    name,
+    status: 'fail',
+    message:
+      `WIPE ALERT: tasks.db has 0 tasks but ${search.total} backup(s) exist. Probable data loss. ` +
+      `${describeTaskBackup(search)} (T724)`,
+  };
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -312,11 +620,19 @@ export async function getSystemHealth(
   const dbPath = join(cleoDir, 'cleo.db');
   // T14751: the maintenance check reads attempt rows only from a store this probe passed.
   let storeProbeOk = false;
+  let readOnly = false;
   {
     const { probeDb } = await import('./project-health.js');
     const probe = await probeDb(dbPath);
+    readOnly = probe.readOnly === true && !probe.unchecked;
     if (!probe.exists) {
-      checks.push({ name: 'tasks_db', status: 'fail', message: 'tasks.db not found' });
+      checks.push(await checkMissingStore(projectRoot));
+    } else if (probe.unchecked) {
+      checks.push({
+        name: 'tasks_db',
+        status: 'info',
+        message: `cannot check tasks.db: it is read-only here, and its WAL holds commits that need a writable .cleo (${probe.error ?? 'open failed'})`,
+      });
     } else if (!probe.sqliteOpenable) {
       checks.push({
         name: 'tasks_db',
@@ -332,11 +648,12 @@ export async function getSystemHealth(
     } else if (probe.sizeBytes === 0) {
       checks.push({ name: 'tasks_db', status: 'warn', message: 'tasks.db exists but is empty' });
     } else {
-      storeProbeOk = true;
+      // The checks behind this flag open the store, which needs a writable one.
+      storeProbeOk = !probe.readOnly;
       checks.push({
         name: 'tasks_db',
         status: 'pass',
-        message: `tasks.db: ${probe.sizeBytes} bytes, integrity ok`,
+        message: `tasks.db: ${probe.sizeBytes} bytes, integrity ok${probe.readOnly ? ' (read-only: the checks that open the store are left out)' : ''}`,
       });
     }
   }
@@ -362,42 +679,13 @@ export async function getSystemHealth(
   // T724 safeguard: detect tasks.db wipe — zero tasks but backups exist indicates
   // a recent accidental wipe. Fires a critical warning so the operator can restore
   // before data loss is compounded (e.g., new tasks written to empty DB overwrite
-  // the backup window). See docs/RECOVERY.md for procedure.
-  if (existsSync(dbPath) && databaseSyncCtor) {
+  // the backup window).
+  if (existsSync(dbPath)) {
     try {
-      const tasksDb = new databaseSyncCtor(dbPath, { readOnly: true });
-      let taskCount = 0;
-      try {
-        taskCount = countStoredTasks(tasksDb);
-      } finally {
-        tasksDb.close();
-      }
+      const taskCount = await countTasksIn(dbPath, readOnly);
 
       if (taskCount === 0) {
-        // Check whether backups exist with data (indicates possible wipe)
-        const { listSqliteBackups } = await import('../store/sqlite-backup.js');
-        const backups = listSqliteBackups(projectRoot);
-        if (backups.length > 0) {
-          // There are backups — this empty DB is suspicious
-          const latestBackup = backups[0];
-          checks.push({
-            name: 'tasks_wipe_guard',
-            status: 'fail',
-            message:
-              `WIPE ALERT: tasks.db has 0 tasks but ${backups.length} backup(s) exist. ` +
-              `Latest: ${latestBackup?.name ?? 'unknown'} (${new Date(latestBackup?.mtimeMs ?? 0).toISOString()}). ` +
-              `Probable data loss — restore via: cleo restore backup --file tasks.db. ` +
-              `See docs/RECOVERY.md for the full procedure. (T724)`,
-          });
-        } else {
-          // No backups — could be a fresh install or genuine empty project
-          checks.push({
-            name: 'tasks_wipe_guard',
-            status: 'warn',
-            message:
-              'tasks.db has 0 tasks and no backups exist (fresh install or data loss without backup recovery).',
-          });
-        }
+        checks.push(await checkEmptyStoreBackups(projectRoot, dbPath));
       } else {
         checks.push({
           name: 'tasks_wipe_guard',
@@ -405,8 +693,19 @@ export async function getSystemHealth(
           message: `tasks.db integrity: ${taskCount} task(s) present`,
         });
       }
-    } catch {
-      // Non-fatal — skip the wipe guard if DB can't be read
+    } catch (error) {
+      // Every command refuses such a store, and only the operator can end that.
+      if (error instanceof CleoError && error.codeName === 'E_STORE_RESTORING')
+        checks.push({
+          name: 'interrupted_restore',
+          status: 'fail',
+          message: `${error.message}. Fix: ${error.fix}`,
+        });
+      checks.push({
+        name: 'tasks_wipe_guard',
+        status: 'info',
+        message: `not checked whether tasks were lost: ${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
@@ -714,6 +1013,11 @@ export async function getSystemHealth(
   } catch {
     // An unreadable enrollment must not break doctor; resolveOverrideCap audits it.
   }
+
+  // T16481: findings that make `cleo doctor` exit 2 stand in its report. The
+  // saga audit opens the store, so it runs only on one the probe passed.
+  if (storeProbeOk) checks.push(await checkSagaHierarchy(projectRoot));
+  if (existsSync(cleoDir)) checks.push(await checkAgentMigrationConflicts(projectRoot));
 
   // T15040: a stale CAAMP-managed protocol block in the project's AGENTS.md or
   // CLAUDE.md loads a second, older protocol version; `cleo doctor --fix` refreshes it.

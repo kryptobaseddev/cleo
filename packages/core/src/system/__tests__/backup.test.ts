@@ -711,7 +711,10 @@ describe('system/backup — rotation (T9194)', () => {
     const { createBackup } = await import('../backup.js');
     try {
       const result = await createBackup(testDir, { maxSnapshots: 1 });
-      expect(result.retainedSnapshots?.[keptName]).toContain('recover-me: missing live key');
+      // Both reasons, and first the one that names what is missing.
+      expect(result.retainedSnapshots?.[keptName]).toMatch(
+        /recover-me: missing live key.*; the newest backup that holds any: 1 task\(s\)$/s,
+      );
       expect(existsSync(join(backupDir, keptName))).toBe(true);
     } finally {
       live.close();

@@ -394,6 +394,10 @@ describe('cliOutput — --summary precedence with --output modes', () => {
       'b [active] Read lab reports | 1/3 | nobody | next Name the values | waits for an answer of the owner',
       '1 more',
     ]);
+    // The step of a save comes with its age (T16858).
+    const age = 'saved 3 days ago, check first whether it is done';
+    const old = { ...line, next: { text: 'Name the values', source: 'save', ref: 'r1', age } };
+    expect(renderSummary({ total: 1, plans: [old] }, 'tasks.plans').text).toBe(`${one} (${age})`);
     expect(renderSummary({ total: 0, plans: [] }, 'tasks.plans').text).toContain('No open plan');
   });
 

@@ -41,7 +41,7 @@ import type {
   LegacyBackupScanResult,
 } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
-import { keptFileTest, readHeldBackups } from '../store/backup-sidecar.js';
+import { keptFileTest, newestBackupsFirst, readHeldBackups } from '../store/backup-sidecar.js';
 
 /**
  * Number of `.cleo/backups/sqlite/<prefix>-*.db` rotation snapshots to
@@ -301,7 +301,7 @@ function mintEntry(
  * Mark `.cleo/backups/sqlite/<prefix>-YYYYMMDD-HHmmss.db` files that
  * exceed the rotation cap as `db-backup-rotation` overflow.
  *
- * Per-prefix sorting is by mtime (newest first); everything past index
+ * Per-prefix sorting is by age, newest first; everything past index
  * {@link SQLITE_BACKUP_ROTATION_CAP} is overflow.
  *
  * @param dir - Absolute path to `.cleo/backups/sqlite/`.
@@ -311,7 +311,7 @@ function mintEntry(
  */
 function collectSqliteRotationOverflow(dir: string): string[] {
   const entries = safeReaddir(dir);
-  const groups = new Map<string, Array<{ path: string; mtimeMs: number }>>();
+  const groups = new Map<string, string[]>();
   const held = readHeldBackups(dir);
   for (const entry of entries) {
     if (!entry.isFile()) continue;
@@ -323,24 +323,15 @@ function collectSqliteRotationOverflow(dir: string): string[] {
     if (!match || held.reason(`session-end-${match[2]}`) !== null) continue;
     const prefix = match[1];
     if (prefix === undefined) continue;
-    const full = join(dir, entry.name);
-    let mtimeMs = 0;
-    try {
-      mtimeMs = statSync(full).mtimeMs;
-    } catch {
-      continue;
-    }
     const list = groups.get(prefix) ?? [];
-    list.push({ path: full, mtimeMs });
+    list.push(entry.name);
     groups.set(prefix, list);
   }
   const overflow: string[] = [];
   for (const list of groups.values()) {
-    list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (let i = SQLITE_BACKUP_ROTATION_CAP; i < list.length; i += 1) {
-      const item = list[i];
-      if (item) overflow.push(item.path);
-    }
+    // A backup that stays for the tasks it holds is no overflow either (T16817).
+    for (const name of newestBackupsFirst(dir, list).slice(SQLITE_BACKUP_ROTATION_CAP))
+      if (held.lastContent(name) === null) overflow.push(join(dir, name));
   }
   return overflow;
 }

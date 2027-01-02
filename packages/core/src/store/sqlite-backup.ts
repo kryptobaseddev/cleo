@@ -70,7 +70,9 @@ import {
 import {
   applyBackupByteCap,
   copyVerified,
+  newestBackupsFirst,
   readHeldBackups,
+  removeDeadTempSnapshots,
   resolveAutoBackupMinAgeMs,
 } from './backup-sidecar.js';
 import { ensureConduitDb, getConduitNativeDb } from './conduit-sqlite.js';
@@ -679,7 +681,7 @@ function rotateSnapshots(
       nowStamp: formatTimestamp(new Date()),
     });
     for (const name of names) {
-      if (keep.has(name)) continue;
+      if (keep.has(name) || held.lastContent(name) !== null) continue;
       if (source !== null && basename(source) === 'cleo.db') {
         const reason = snapshotRecoveryReason(source, join(backupDir, name));
         if (reason) {
@@ -729,7 +731,7 @@ function pruneLegacyProjectSnapshots(backupDir: string, prefixes: Iterable<strin
       const pattern = snapshotPattern(prefix);
       for (const name of names) {
         if (!pattern.test(name) || stampOf(name) >= oldestTasks) continue;
-        if (held.reason(sessionEndIdOf(name)) !== null) continue;
+        if (held.reason(sessionEndIdOf(name)) !== null || held.lastContent(name) !== null) continue;
         const reason = snapshotRecoveryReason(
           join(backupDir, '..', '..', 'cleo.db'),
           join(backupDir, name),
@@ -942,15 +944,6 @@ function assertOwnedByProject(source: string, prefix: string, cwd?: string): voi
 }
 
 /**
- * An in-progress snapshot file `<name>.tmp-<pid>`, or a SQLite sidecar
- * (`-journal`, `-wal`, `-shm`) that `VACUUM INTO` may leave beside it.
- */
-const TEMP_SNAPSHOT_RE = /\.db\.tmp-(\d+)(?:-journal|-wal|-shm)?$/;
-
-/** Age after which any temp snapshot is a leftover, even if its pid was reused. */
-const TEMP_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
-
-/**
  * Temp path a snapshot is written to before it is committed. It does not end
  * in `.db`, so every snapshot reader (listing, retention, restore, doctor)
  * ignores it.
@@ -983,40 +976,6 @@ function commitSnapshotFile(tmp: string, dest: string): void {
     }
   } catch {
     // Not every platform can fsync a directory; the rename is still atomic.
-  }
-}
-
-/** Whether a process with this pid exists (EPERM means it exists but is not ours). */
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err instanceof Error && 'code' in err && err.code === 'EPERM';
-  }
-}
-
-/**
- * Remove temp snapshots left by a process killed mid-write: those whose pid
- * is dead, or that are older than {@link TEMP_SNAPSHOT_MAX_AGE_MS}. Never
- * throws.
- *
- * @task T12508
- */
-function removeDeadTempSnapshots(backupDir: string): void {
-  try {
-    for (const name of readdirSync(backupDir)) {
-      const m = TEMP_SNAPSHOT_RE.exec(name);
-      if (!m) continue;
-      const pid = Number(m[1]);
-      const path = join(backupDir, name);
-      const stale =
-        pid !== process.pid &&
-        (!isPidAlive(pid) || Date.now() - statSync(path).mtimeMs > TEMP_SNAPSHOT_MAX_AGE_MS);
-      if (stale) rmSync(path, { force: true });
-    }
-  } catch {
-    // Cleanup is best-effort.
   }
 }
 
@@ -1275,14 +1234,14 @@ function listSqliteBackupsForPrefix(
     if (!existsSync(backupDir)) return [];
 
     const pattern = snapshotPattern(prefix);
-    return readdirSync(backupDir)
-      .filter((f) => pattern.test(f))
-      .map((f) => ({
-        name: f,
-        path: join(backupDir, f),
-        mtimeMs: statSync(join(backupDir, f)).mtimeMs,
-      }))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs); // newest first
+    return newestBackupsFirst(
+      backupDir,
+      readdirSync(backupDir).filter((f) => pattern.test(f)),
+    ).map((f) => ({
+      name: f,
+      path: join(backupDir, f),
+      mtimeMs: statSync(join(backupDir, f)).mtimeMs,
+    }));
   } catch {
     return [];
   }
@@ -1476,22 +1435,23 @@ export async function vacuumIntoGlobalBackup(
     // A failed capture never costs a prior recovery point.
     try {
       const held = readHeldBackups(backupDir);
-      const existing = readdirSync(backupDir)
-        .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
-        // T16713: one somebody keeps stays and does not count.
-        .filter((name) => held.reason(sessionEndIdOf(name)) === null)
-        .map((name) => ({
-          path: join(backupDir, name),
-          mtime: statSync(join(backupDir, name)).mtimeMs,
-        }))
-        .sort((a, b) => a.mtime - b.mtime);
+      const existing = newestBackupsFirst(
+        backupDir,
+        readdirSync(backupDir)
+          .filter((name) => snapshotPattern(target.prefix).test(name) && name !== snapshotName)
+          // T16713: one somebody keeps stays and does not count.
+          .filter((name) => held.reason(sessionEndIdOf(name)) === null),
+      )
+        .reverse()
+        .map((name) => ({ name, path: join(backupDir, name) }));
       while (existing.length > Math.max(0, maxSnaps - 1)) {
         const oldest = existing.shift();
         if (!oldest) break;
         const reason =
-          source !== null && basename(source) === 'cleo.db'
+          held.lastContent(oldest.name) ??
+          (source !== null && basename(source) === 'cleo.db'
             ? snapshotRecoveryReason(source, oldest.path)
-            : undefined;
+            : undefined);
         if (reason) {
           getLogger('backup-rotation').warn(
             { snapshot: oldest.path, reason },

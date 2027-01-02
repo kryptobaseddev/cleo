@@ -265,6 +265,49 @@ describe('release-mac-smoke (T14250)', () => {
     expect(step.timeoutMs).toBeGreaterThanOrEqual(2 * inner);
   });
 
+  it('takes doctor exit 2 for findings about task data only (T16481)', () => {
+    const cli = join(root, 'doctor.cjs');
+    writeFileSync(
+      cli,
+      'console.log(process.env.STUB_OUT); process.exit(Number(process.env.STUB_EXIT));',
+    );
+    const step = SMOKE_STEPS.find((s) => s.argv[0] === 'doctor');
+    const run = (stdout, { exit = 2, steps = [step] } = {}) =>
+      runSteps({
+        cli,
+        env: { PATH: process.env.PATH, STUB_OUT: stdout, STUB_EXIT: String(exit) },
+        cwd: root,
+        out: join(root, 'out'),
+        steps,
+      }).results[0];
+    const report = (checks, success = true) => JSON.stringify({ success, data: { checks } });
+    const store = { name: 'tasks_db', status: 'pass' };
+    const cycles = { name: 'dependency_cycles', status: 'fail' };
+
+    expect(run(report([store, cycles]))).toMatchObject({ ok: true, exit: 2, error: null });
+    const sagas = { name: 'saga_hierarchy', status: 'fail' };
+    expect(run(report([store, sagas]))).toMatchObject({ ok: true, exit: 2 });
+    const { okExits: _, ...strict } = step;
+    expect(run(report([store, cycles]), { steps: [strict] })).toMatchObject({
+      ok: false,
+      error: 'exit 2',
+    });
+
+    for (const name of ['tasks_db', 'agent_migration_conflicts', 'a_check_nobody_knows']) {
+      const failing = report([store, cycles, { name, status: 'fail' }]);
+      expect(run(failing)).toMatchObject({ ok: false, error: `doctor failed: ${name}` });
+    }
+    expect(run(report([cycles]))).toMatchObject({ ok: false });
+    expect(run(report([store]))).toMatchObject({
+      ok: false,
+      error: 'exit 2, but the report names no failing check',
+    });
+    expect(run(JSON.stringify({ success: true }))).toMatchObject({ ok: false });
+    expect(run(report([store], false))).toMatchObject({ ok: false, error: 'exit 2' });
+    expect(run('not an envelope')).toMatchObject({ ok: false, error: 'exit 2' });
+    expect(run(report([store]), { exit: 1 })).toMatchObject({ ok: false, error: 'exit 1' });
+  });
+
   it('fails a step that succeeds over its budget, and budgets the first store open (T15691)', () => {
     const slow = join(root, 'slow-ok.cjs');
     writeFileSync(slow, 'setTimeout(() => console.log(JSON.stringify({ success: true })), 300);');
