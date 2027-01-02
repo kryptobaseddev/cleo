@@ -34,7 +34,7 @@ async function seedSlug(slug: string, content: string): Promise<void> {
   const store = createAttachmentStore();
   await store.put(
     Buffer.from(content, 'utf-8'),
-    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: content.length },
+    { kind: 'blob', storageKey: '', mime: 'text/markdown', size: Buffer.byteLength(content) },
     'task',
     'T9999',
     'docs-doctor-test',
@@ -663,6 +663,50 @@ describe('runDocsDoctor — legacy-blob-coverage backfill (T13653)', () => {
     expect(followUp.ok).toBe(true);
     if (!followUp.ok) return;
     expect(diagnostic(followUp.report, 'legacy-blob-coverage').count).toBe(0);
+  });
+
+  it('fetches every original byte after repairing a mix of legacy and current docs (T13653)', async () => {
+    const { createDocsReadModel } = await import('../docs-read-model.js');
+    const { buildDocsFetchResult } = await import('../fetch-result.js');
+    const originals = new Map([
+      ['guide', '\uFEFF# Résumé\r\n[[decision]]\r\n'],
+      ['decision', '# Decision\n\n保留 🌱\n'],
+      ['current', '# Current\n\nNo final newline'],
+    ]);
+    for (const [slug, content] of originals) {
+      await seedSlug(slug, content);
+      if (slug !== 'current') removeBlobMirror(content);
+    }
+    const repair = await doctor({ repair: true, receipt: makeReceipt() });
+    expect(repair.ok).toBe(true);
+    if (!repair.ok) return;
+    expect(
+      repair.report.repairs.filter((r) => r.action === 'backfill-blob-bytes' && r.applied),
+    ).toHaveLength(2);
+    expect(diagnostic(repair.report, 'legacy-blob-coverage').count).toBe(0);
+
+    // Fetch can heal a missing blob. Prove repair itself succeeded before the first read.
+    for (const content of originals.values()) expect(blobStoreHas(content)).toBe(true);
+    const model = createDocsReadModel(tempDir);
+    try {
+      for (const [slug, original] of originals) {
+        const result = await model.fetchDecoded(slug);
+        expect(result.ok, slug).toBe(true);
+        if (!result.ok) return;
+        const fetched = await buildDocsFetchResult({
+          doc: result.doc,
+          content: result.content,
+          projectRoot: tempDir,
+        });
+        expect(fetched.metadata.sha256, slug).toBe(
+          createHash('sha256').update(original).digest('hex'),
+        );
+        expect(fetched.sizeBytes, slug).toBe(Buffer.byteLength(original));
+        expect(fetched.content, slug).toBe(original);
+      }
+    } finally {
+      model.close();
+    }
   });
 
   it('--repair is idempotent: a second run backfills nothing', async () => {

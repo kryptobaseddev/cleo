@@ -489,7 +489,8 @@ export class DocsReadModel {
   async fetchContent(doc: ResolvedDoc): Promise<string | null> {
     const bytes = await blobReadBySha(doc.sha256, this.projectRoot);
     if (!bytes) return null;
-    return new TextDecoder().decode(bytes);
+    // The leading UTF-8 BOM belongs to the hashed document, even on a repaired read.
+    return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
   }
 
   /**
