@@ -26,6 +26,7 @@
  * fork's process and overrides the default established here.
  */
 
+import { randomUUID } from 'node:crypto';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import {
   existsSync,
@@ -849,4 +850,41 @@ try {
   registerGuardHooks();
 } catch (err) {
   if (!/failed to find the runner/i.test(err instanceof Error ? err.message : String(err))) throw err;
+}
+
+// ---------------------------------------------------------------------------
+// The modules this test file loaded, for the test impact map
+// (scripts/ci-test-impact.mjs). Written when the file ends, so a module a test
+// imported lazily is in the list. CI sets the directory; without it nothing
+// runs. Read now, because a test may replace the environment.
+// ---------------------------------------------------------------------------
+const moduleMapDir = process.env['VITEST_MODULE_MAP_DIR'];
+if (moduleMapDir) {
+  const recordModules = (): void => {
+    const worker = (globalThis as Record<string, unknown>)['__vitest_worker__'] as
+      | {
+          filepath?: string;
+          evaluatedModules?: { idToModuleMap?: Map<string, { file?: string }> };
+          moduleExecutionInfo?: Map<string, unknown>;
+        }
+      | undefined;
+    if (!worker?.filepath) return;
+    const modules = [
+      ...[...(worker.evaluatedModules?.idToModuleMap?.values() ?? [])].map((m) => m.file),
+      ...(worker.moduleExecutionInfo?.keys() ?? []),
+    ];
+    try {
+      writeFileSync(
+        join(moduleMapDir, `${randomUUID()}.json`),
+        JSON.stringify({ test: worker.filepath, modules: modules.filter(Boolean) }),
+      );
+    } catch {
+      // Best effort: a test without a list always runs.
+    }
+  };
+  try {
+    afterAll(recordModules);
+  } catch (err) {
+    if (!/failed to find the runner/i.test(err instanceof Error ? err.message : String(err))) throw err;
+  }
 }
