@@ -19,6 +19,11 @@
  * report is null, never an estimate. input counts all that was read, cached_input the part of
  * it that came from a cache.
  *
+ * With --choose the host chooses entries for each question, the view shows those alone, and a
+ * prompt holds one question. knowledge-choose.mjs explains choosers. --size asks the questions of
+ * the core among more entries, and --wording 2 asks some of them in other words; every result says
+ * which. tokens_per_right_answer and calls then belong to one way to choose.
+ *
  * The answer must be one JSON object {id: answer}; a code fence around it is let through and
  * noted. A reply that is no such object is not asked for again: every question in it counts as
  * wrong, or as leaked. When the program itself fails, the run stops.
@@ -34,8 +39,11 @@
  *
  * Usage: node scripts/bench/knowledge-ask.mjs --program claude --model <name>...
  *   --report <file>...                 what knowledge-check.mjs printed about the views
- *   [--view lines|prose|codes|grouped|<module>]...   default: lines and prose
+ *   [--view lines|prose|codes|grouped|brief|<module>]...   default: lines and prose
  *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
+ *   [--choose bm25|<module> --limit <k>]   one question for each prompt, with at most k entries
+ *   [--size core|1000|3000|10000|30000]    the questions of the core in a larger set
+ *   [--wording 1|2]    2: the second wording, for those questions of the core that have one
  *   [--prompts <n>]    only the first n prompts, for a small run
  *   [--seed <n>]
  *   --preview          print all that would be sent, and call nothing
@@ -65,8 +73,16 @@ import {
   summarise,
   VIEWS,
 } from './knowledge-check.mjs';
+import { CHOOSERS, chosenBy } from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
-import { buildQuiz, buildSet, readAnswers, readQuestions, sha256 } from './knowledge-set.mjs';
+import {
+  buildQuiz,
+  buildSet,
+  readAnswers,
+  readQuestions,
+  readRewordings,
+  sha256,
+} from './knowledge-set.mjs';
 
 const PER_PROMPT = 10;
 const CALL_LIMIT_MS = 900_000;
@@ -154,8 +170,9 @@ const LEFT_OUT = {
  *
  * @param {object[]} questions - As an agent may see them.
  * @param {number} seed - Fixes the order of the questions and of the prompts.
+ * @param {number} [most] - How many questions one prompt may hold.
  */
-export function makePrompts(questions, seed) {
+export function makePrompts(questions, seed, most = PER_PROMPT) {
   const { shuffle } = generator(seed);
   const groups = Map.groupBy(questions, ({ reader, at, views }) =>
     JSON.stringify({ reader, at, views }),
@@ -163,8 +180,8 @@ export function makePrompts(questions, seed) {
   const prompts = [];
   for (const [about, group] of groups) {
     const mixed = shuffle(group);
-    for (let start = 0; start < mixed.length; start += PER_PROMPT) {
-      prompts.push({ ...JSON.parse(about), questions: mixed.slice(start, start + PER_PROMPT) });
+    for (let start = 0; start < mixed.length; start += most) {
+      prompts.push({ ...JSON.parse(about), questions: mixed.slice(start, start + most) });
     }
   }
   return shuffle(prompts).map((prompt, index) => ({
@@ -265,8 +282,8 @@ export function summariseCalls(calls) {
   for (const group of Map.groupBy(calls, ({ model, view }) =>
     JSON.stringify([model, view]),
   ).values()) {
-    const [{ model, view, proof, fixed_words_approved }] = group;
-    const of = { model, view, ...(proof && { proof, fixed_words_approved }) };
+    const [{ model, view, proof, fixed_words_approved, asked }] = group;
+    const of = { ...asked, model, view, ...(proof && { proof, fixed_words_approved }) };
     const answers = group.flatMap((one) => one.answers);
     const all = summarise(answers.map(({ result }) => result));
     const bare = new Map(
@@ -283,7 +300,7 @@ export function summariseCalls(calls) {
       ...of,
       kind: 'all',
       ...all,
-      prompts: group.length,
+      calls: group.length,
       not_json: group.filter((one) => !one.json).length,
       tokens: measured
         ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
@@ -327,7 +344,9 @@ function provenView(name, reports, set) {
   }
   const { status, share_of_values: share, fixed_words_approved: approved, module } = entry.view;
   if (status === 'failed') throw new Error(`the view ${name} failed in its report`);
-  const proof = status === 'partial' ? `partial, ${(share * 100).toFixed(1)} % of values` : status;
+  const part = status === 'partial' ? `partial, ${(share * 100).toFixed(1)} % of values` : status;
+  const isExact = entry.reports.every(({ view }) => view?.exact_with_store);
+  const proof = isExact ? `${part}, exact with store` : part;
   const reference = module.is_store ? { module: name } : { module: 'jsonl', view: name };
   return { name, about: { proof, fixed_words_approved: approved }, reference };
 }
@@ -340,19 +359,35 @@ async function textsOf(reference, files, prompts, secret) {
   const texts = new Map();
   try {
     const file = await driver.open((await driver.pack(files)).value);
-    for (const { reader, views } of prompts) {
-      for (const at of views) {
-        const key = `${reader} ${at}`;
+    const keyFor = ({ reader, chosen }, at) => JSON.stringify([reader, at, chosen?.[at]]);
+    for (const prompt of prompts) {
+      for (const at of prompt.views) {
+        const key = keyFor(prompt, at);
         if (texts.has(key)) continue;
-        texts.set(key, (await driver.view(file, { reader, history: true, at })).value);
+        const query = { reader: prompt.reader, history: true, at };
+        if (prompt.chosen) query.ids = prompt.chosen[at];
+        texts.set(key, (await driver.view(file, query)).value);
       }
     }
-    return (reader, at) => texts.get(`${reader} ${at}`);
+    return (prompt, at) => texts.get(keyFor(prompt, at));
   } catch (error) {
     throw secret ? new Error('the view failed') : error;
   } finally {
     driver.end();
     rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+/** Lets the chooser choose for the one question of each prompt, at each of its moments. */
+async function chooseFor(prompts, name, files, limit, secret) {
+  const asked = prompts.flatMap(({ reader, views, questions: [{ text: question }] }) =>
+    views.map((at) => ({ reader, at, question })),
+  );
+  const names = await chosenBy(name, files, asked, limit).catch((error) => {
+    throw secret ? new Error('the chooser failed') : error;
+  });
+  for (const prompt of prompts) {
+    prompt.chosen = Object.fromEntries(prompt.views.map((at) => [at, names.shift()]));
   }
 }
 
@@ -365,6 +400,10 @@ async function main() {
       view: { type: 'string', multiple: true, default: ['lines', 'prose'] },
       report: { type: 'string', multiple: true, default: [] },
       set: { type: 'string', default: 'core' },
+      size: { type: 'string' },
+      choose: { type: 'string' },
+      limit: { type: 'string', default: '5' },
+      wording: { type: 'string', default: '1' },
       unseen: { type: 'boolean', default: false },
       prompts: { type: 'string' },
       seed: { type: 'string', default: '1' },
@@ -385,18 +424,34 @@ async function main() {
   const seed = Number(values.seed);
   const limit = values.prompts === undefined ? Number.POSITIVE_INFINITY : Number(values.prompts);
   if (!isCount(seed) || !(limit >= 1)) throw new Error('--seed and --prompts take whole numbers');
+  const { size = values.set, choose, wording } = values;
+  const most = Number(values.limit);
+  if (values.set !== 'core' && (size !== values.set || wording !== '1')) {
+    throw new Error('--size and --wording go with the questions of the core');
+  }
+  if (!['1', '2'].includes(wording) || !(isCount(most) && most > 0)) {
+    throw new Error('--wording is 1 or 2, and --limit a number from 1 on');
+  }
   const quiz =
     values.set === 'core'
       ? { questions: readQuestions(), answers: readAnswers() }
       : buildQuiz(values.set);
+  const answers = new Map(quiz.answers.map((answer) => [answer.id, answer]));
+  const questions = wording === '2' ? readRewordings() : quiz.questions;
   const full = new Map(
-    quiz.questions.map((question, index) => [question.id, { ...question, ...quiz.answers[index] }]),
+    questions.map((question) => [
+      question.id,
+      { ...answers.get(question.id.replace(/b$/, '')), ...question },
+    ]),
   );
-  const prompts = makePrompts(quiz.questions, seed).slice(0, limit);
-  const { files } = buildSet(values.set);
+  const prompts = makePrompts(questions, seed, choose ? 1 : PER_PROMPT).slice(0, limit);
+  const { files } = buildSet(size);
+  const chooser = choose && (Object.hasOwn(CHOOSERS, choose) ? choose : resolvePath(choose));
+  if (chooser) await chooseFor(prompts, chooser, files, most, secret);
+  const asked = { size, chooser: chooser ?? null, limit: chooser ? most : null, wording };
   const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
   const views = [...new Set(values.view)].map((name) =>
-    provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports, values.set),
+    provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports, size),
   );
   for (const view of views) view.text = await textsOf(view.reference, files, prompts, secret);
   const plan = prompts.flatMap((prompt) => [
@@ -405,7 +460,7 @@ async function main() {
       view: name,
       about,
       prompt,
-      text: writePrompt(prompt, seed, (at) => text(prompt.reader, at)),
+      text: writePrompt(prompt, seed, (at) => text(prompt, at)),
     })),
   ]);
   const calls = plan.length * models.length;
@@ -415,6 +470,7 @@ async function main() {
     models,
     views: views.map(({ name, about }) => ({ name, ...about })),
     set: values.set,
+    ...asked,
     seed,
     prompts: prompts.length,
     questions: sum(prompts.map(({ questions }) => questions.length)),
@@ -442,10 +498,10 @@ async function main() {
     return;
   }
 
-  const most = Number(values['max-calls']);
-  if (!isCount(most)) throw new Error('a real run needs --max-calls; look at --preview first');
-  if (calls > most)
-    throw new Error(`this run needs ${calls} calls, and --max-calls allows ${most}`);
+  const allowed = Number(values['max-calls']);
+  if (!isCount(allowed)) throw new Error('a real run needs --max-calls; look at --preview first');
+  if (calls > allowed)
+    throw new Error(`this run needs ${calls} calls, and --max-calls allows ${allowed}`);
   if (!out) throw new Error('a real run needs --out');
   const version = spawnSync(binary, ['--version'], { encoding: 'utf8' }).stdout?.trim() ?? null;
   writeFileSync(out, `${JSON.stringify({ about: { ...about, version } })}\n`, { flag: 'wx' });
@@ -455,7 +511,10 @@ async function main() {
   let stopped = null;
   run: for (const model of models) {
     for (const { view, about: known, prompt, text } of plan) {
-      const head = { model, view, ...known, prompt: prompt.id, prompt_sha256: sha256(text) };
+      const head = {
+        ...{ model, view, ...known, asked, prompt: prompt.id, prompt_sha256: sha256(text) },
+        ...(prompt.chosen && !secret && { chosen: prompt.chosen }),
+      };
       let answer;
       try {
         answer = await call({ binary, program, model }, text);
@@ -463,19 +522,19 @@ async function main() {
         stopped = { ...head, error: secret ? 'the program failed' : error.message };
         break run;
       }
-      const asked = prompt.questions.map(({ id }) => full.get(id));
-      const answers = scoreReply(asked, answer.reply);
+      const wanted = prompt.questions.map(({ id }) => full.get(id));
+      const scored = scoreReply(wanted, answer.reply);
       const read = readReply(answer.reply);
       const { reply, ...numbers } = answer;
       const line = { ...head, json: read !== null, fenced: read?.fenced ?? false, ...numbers };
       const kept = secret
-        ? { reply_sha256: sha256(reply), answers: answers.map(({ said: _, ...rest }) => rest) }
-        : { reply, answers };
-      done.push({ ...line, answers });
+        ? { reply_sha256: sha256(reply), answers: scored.map(({ said: _, ...rest }) => rest) }
+        : { reply, answers: scored };
+      done.push({ ...line, answers: scored });
       appendFileSync(out, `${JSON.stringify({ ...line, ...kept })}\n`);
-      for (const [index, { id, kind, result, said }] of answers.entries()) {
+      for (const [index, { id, kind, result, said }] of scored.entries()) {
         if (result === 'right' || view === NO_TEXT) continue;
-        const { text: question, answers: accepted, forbidden } = asked[index];
+        const { text: question, answers: accepted, forbidden } = wanted[index];
         const shown = secret ? {} : { question, accepted, forbidden, said };
         failures.push({ model, view, id, kind, result, ...shown });
       }

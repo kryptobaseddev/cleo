@@ -1,0 +1,38 @@
+name: Knowledge Large Sets
+
+# Checks the plain store and the plain chooser of scripts/bench/knowledge-*.mjs on
+# made sets of 3,000 to 30,000 records (T16857). It takes too long for every pull
+# request, so a person starts it:
+#   gh workflow run knowledge-large.yml --ref <branch with this file>
+# The scripts need no package, so nothing is installed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  large:
+    name: ${{ matrix.size }} records
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        size: ['3000', '10000', '30000']
+    env:
+      SIZE: ${{ matrix.size }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Chooser
+        run: node scripts/bench/knowledge-choose.mjs --size "$SIZE"
+
+      - name: Store
+        if: ${{ !cancelled() }}
+        run: node scripts/bench/knowledge-check.mjs --candidate zstd --size "$SIZE"

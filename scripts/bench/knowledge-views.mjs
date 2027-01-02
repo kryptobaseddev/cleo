@@ -4,8 +4,12 @@
  *   view(files, {reader, history, at, ids?, aliases?, denied?}) -> text
  *   back(text, query) -> the entries that the text shows, with every field that it shows
  *   leaves_out (optional): says what a view leaves out on purpose
+ *   recover(text, get) -> entries (optional): all that the text shows, whole, with the help of
+ *            the store. get(ref) gives the file of "scope/id" or "scope/id@revision" as this
+ *            reader may see it now, or null. It must refuse when the text or the store changed
  *
- * ids is what was chosen, earlier: names of entries ("scope/id") or second names, which
+ * ids is what was chosen, earlier: names of entries ("scope/id"), of one revision
+ * ("scope/id@revision", for a reader with history only) or second names, which
  * aliases = {"second name": "scope/id"} leads to an entry. denied lists the entries whose right
  * was taken away between the choice and this call. For them the text is the same, byte for
  * byte, as if they had never been there. resolve() of knowledge-set.mjs knows denied, and
@@ -19,11 +23,22 @@
  * any in it, so that nobody takes its lines for an entry or a source.
  *
  * lines and prose are plain. codes and grouped are examples of dense views: marks with a
- * legend, and a heading for what several entries share. knowledge-check.mjs explains how back
+ * legend, and a heading for what several entries share. brief gives names, titles and texts, and
+ * recovers the rest. knowledge-check.mjs explains how back
  * is used. A record is named by scope, id and revision, and a proposal has change: "propose".
- * Without history there is neither revision nor change: resolve() takes them away.
+ * Without history there is neither revision nor change: resolve() takes them away. A revision
+ * that was asked for and is not in force has in_force: false, and a text must say so.
  */
-import { canonical, encode, entryOf, readable, recordIn, resolve } from './knowledge-set.mjs';
+import {
+  canonical,
+  encode,
+  entryOf,
+  keyOf,
+  readable,
+  recordIn,
+  resolve,
+  sha256,
+} from './knowledge-set.mjs';
 
 export const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
@@ -45,21 +60,34 @@ export function readFiles(files, { id, scope, revision, reader, history = true, 
   return isThere ? encode(asSeen(old)) : null;
 }
 
-/** What a view has to show: the records in force and the open proposals. */
+/** By moment and name, because the order of a store can depend on records that are hidden. */
+const inOrder = (records) =>
+  records.toSorted(
+    (a, b) => Date.parse(a.recorded) - Date.parse(b.recorded) || (keyOf(a) < keyOf(b) ? -1 : 1),
+  );
+/**
+ * What a view has to show: the records in force and the open proposals, and those old revisions
+ * that ids name one by one.
+ */
 export function shownTo(records, { ids, aliases = {}, ...query }) {
-  const { inForce, proposals } = resolve(records, query);
+  const { inForce, proposals, old } = resolve(records, query);
   const names = ids?.map((name) => aliases[name] ?? name);
-  const asked = (record) => !names || names.includes(entryOf(record));
-  return { inForce: inForce.filter(asked), proposals: proposals.filter(asked) };
+  const one = (record) => record.revision !== undefined && names?.includes(keyOf(record));
+  const asked = (record) => !names || names.includes(entryOf(record)) || one(record);
+  return {
+    inForce: inOrder(inForce.filter(asked)),
+    proposals: inOrder(proposals.filter(asked)),
+    old: inOrder(old.filter(one)).map((record) => ({ ...record, in_force: false })),
+  };
 }
 const viewWith = (show) => (files, query) => {
-  const { inForce, proposals } = shownTo(recordsIn(files), query);
-  return show(inForce, proposals);
+  const { inForce, proposals, old } = shownTo(recordsIn(files), query);
+  return show(inForce, proposals, old);
 };
 
 const lines = {
-  view: viewWith((inForce, proposals) =>
-    [...inForce, ...proposals].map((record) => `${canonical(record)}\n`).join(''),
+  view: viewWith((inForce, proposals, old) =>
+    [...inForce, ...proposals, ...old].map((record) => `${canonical(record)}\n`).join(''),
   ),
   back: (text) =>
     text
@@ -79,7 +107,7 @@ const filled = (record) =>
 const numberOf = (digits) => (digits ? Number(digits) : undefined);
 /** Lines that a view could have written itself, after any line break that there is. */
 const LOOKALIKE =
-  /(?:^|[\n\r\u0085\u2028\u2029])(?:## |[-+*] .*[/"]|[gp]\/\S+ [DFLPOTM]|PROPOSAL |@\d* |= |\((?:Holds|no text|\w+, (?:revision|by) )|\[About |\x60{3}|~\d*$|\d+ bytes that are no text$)/;
+  /(?:^|[\n\r\u0085\u2028\u2029])(?:## |[-+*] .*[/"]|[gp]\/\S+ [DFLPOTM]|PROPOSAL |OLD |@\d* |= |\((?:Holds|no text|\w+, (?:revision|by) )|\[About |\x60{3}|~\d*$|\d+ bytes that are no text$)/;
 /** A text, between fences when it could be taken for something else. */
 function framed(text) {
   if (!LOOKALIKE.test(text)) return text;
@@ -157,9 +185,10 @@ function notesOn(text) {
   return notes.length > 0 ? `[About the text above: ${notes.join(' ')}]\n\n` : '';
 }
 const NOTICE = 'OPEN PROPOSAL, not in force: ';
+const OLD = 'OTHER REVISION, not in force: ';
 const PROSE_HEAD = new RegExp(
   [
-    `(?<![^\\n])## (?:${NOTICE})?(?<scope>project|global)/(?<id>[^\\s:]+): (?<title>[^\\n]*)\\n`,
+    `(?<![^\\n])## (?:${NOTICE}|(?<old>${OLD}))?(?<scope>project|global)/(?<id>[^\\s:]+): (?<title>[^\\n]*)\\n`,
     `\\((?<kind>\\w+), (?:revision (?<revision>\\d+), (?<done>\\w+) )?by (?<author>[^\\n]+) on (?<recorded>\\S+)\\)\\n`,
     '(?:\\(Holds(?: from (?<valid_from>\\S+?))?(?: until (?<valid_until>\\S+?))?\\.\\)\\n)?\\n',
   ].join(''),
@@ -168,7 +197,7 @@ const PROSE_HEAD = new RegExp(
 const PROSE_BODY =
   /^([\s\S]*?)\n\n(?:\[About the text above: [^\n]*\]\n\n)?((?:- \w+ (?:project|global)\/\S+\n)*)((?:- [^\n]*?: "[^\n]*"\n)*)\n$/;
 const prose = {
-  view: viewWith((inForce, proposals) => {
+  view: viewWith((inForce, proposals, old) => {
     const one = (record, label) => {
       const links = (record.links ?? []).map(({ type, ...to }) => `- ${type} ${entryOf(to)}\n`);
       const proofs = (record.evidence ?? []).map(
@@ -191,6 +220,7 @@ const prose = {
     return [
       ...inForce.map((record) => one(record, '')),
       ...proposals.map((record) => one(record, NOTICE)),
+      ...old.map((record) => one(record, OLD)),
     ].join('');
   }),
   back: (text) =>
@@ -199,9 +229,10 @@ const prose = {
       PROSE_HEAD,
       PROSE_BODY,
       { missing: '(no text)', bytes: /^(\d+) bytes that are no text$/ },
-      ({ done, revision, ...rest }, links, proofs) =>
+      ({ old, done, revision, ...rest }, links, proofs) =>
         filled({
           ...rest,
+          in_force: old && false,
           revision: numberOf(revision),
           change: turned(DONE)[done],
           links: inLines(links, '- (\\w+) (\\w+)/(\\S+)', ['type', 'scope', 'id']),
@@ -248,11 +279,11 @@ const TITLE = '\\n= (?<title>[^\\n]*)\\n';
 const HELD = '(?: >(?<valid_from>\\S+))?(?: <(?<valid_until>\\S+))?';
 
 const CODES_HEAD = new RegExp(
-  `(?<![^\\n])(?:PROPOSAL )?(?<scope>[gp])/(?<id>[^\\s@]+)(?:@(?<revision>\\d+))? (?<kind>[DFLPOTM])(?<change>[+~!^<?])? (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}${TITLE}`,
+  `(?<![^\\n])(?:PROPOSAL |(?<old>OLD ))?(?<scope>[gp])/(?<id>[^\\s@]+)(?:@(?<revision>\\d+))? (?<kind>[DFLPOTM])(?<change>[+~!^<?])? (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}${TITLE}`,
   'g',
 );
 const codes = {
-  view: viewWith((inForce, proposals) => {
+  view: viewWith((inForce, proposals, old) => {
     const one = (record, label) => {
       const revision = record.revision ? `@${record.revision}` : '';
       const name = `${SCOPES[record.scope]}/${record.id}${revision}`;
@@ -271,12 +302,14 @@ const codes = {
       LEGEND,
       ...inForce.map((record) => one(record, '')),
       ...proposals.map((record) => one(record, 'PROPOSAL ')),
+      ...old.map((record) => one(record, 'OLD ')),
     ].join('');
   }),
   back: (text) =>
-    partsOf(text, CODES_HEAD, DENSE_BODY, DENSE, (head, links, proofs) =>
+    partsOf(text, CODES_HEAD, DENSE_BODY, DENSE, ({ old, ...head }, links, proofs) =>
       filled({
         ...head,
+        in_force: old && false,
         scope: turned(SCOPES)[head.scope],
         kind: turned(KINDS)[head.kind],
         change: turned(CHANGES)[head.change],
@@ -291,13 +324,43 @@ const codes = {
     ),
 };
 
+// --- exact with the store: names, titles and texts, and the rest is fetched
+const refOf = (record) =>
+  record.in_force === false || record.change === 'propose' ? keyOf(record) : entryOf(record);
+/** The first line names the state of all that is shown, and of nothing that is not. */
+function writeBrief(records) {
+  const state = sha256(records.map(encode).map(sha256).join());
+  const lines = records.map((record) => {
+    const { scope, id, revision, change, in_force, title, text } = record;
+    const proposed = change === 'propose' ? { change } : {};
+    return { scope, id, revision, ...proposed, in_force, title, text };
+  });
+  return [{ state }, ...lines].map((line) => `${JSON.stringify(line)}\n`).join('');
+}
+const brief = {
+  leaves_out: 'kinds, changes, moments, authors, links, proofs and sizes, which recover fetches',
+  view: viewWith((inForce, proposals, old) => writeBrief([...inForce, ...proposals, ...old])),
+  back: (text) => lines.back(text).slice(1),
+  /** Fetches what the text names and writes it again: any difference shows. */
+  async recover(text, get) {
+    const records = [];
+    for (const named of brief.back(text)) {
+      const file = await get(refOf(named));
+      if (file === null) throw new Error('an entry of this text is not available');
+      records.push({ ...recordIn(file), ...(named.in_force === false && { in_force: false }) });
+    }
+    if (writeBrief(records) !== text) throw new Error('this text is not what the store holds');
+    return records.map(({ in_force: _, ...record }) => record);
+  },
+};
+
 const GROUP = /^## (project|global) (\w+)$/;
 const GROUPED_HEAD = new RegExp(
-  `(?<![^\\n])(?:(?<heading>## (?:project|global) \\w+)\\n|PROPOSAL (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d*) (?:(?<change>${Object.keys(CHANGES).join('|')}) )?(?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)${TITLE}`,
+  `(?<![^\\n])(?:(?<heading>## (?:project|global) \\w+)\\n|(?:PROPOSAL|(?<old>OLD)) (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d*) (?:(?<change>${Object.keys(CHANGES).join('|')}) )?(?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)${TITLE}`,
   'g',
 );
 const grouped = {
-  view: viewWith((inForce, proposals) => {
+  view: viewWith((inForce, proposals, old) => {
     const one = (record) =>
       `@${record.revision ? `${record.revision} ${record.change}` : ''} ${record.author} ${record.recorded.slice(0, 16)}${held(record)} ${record.id}` +
       bodyOf(record);
@@ -305,17 +368,19 @@ const grouped = {
     return [
       ...[...groups].map(([name, group]) => `## ${name}\n${group.map(one).join('')}`),
       ...proposals.map((record) => `PROPOSAL ${record.scope} ${record.kind} ${one(record)}`),
+      ...old.map((record) => `OLD ${record.scope} ${record.kind} ${one(record)}`),
     ].join('');
   }),
   back(text) {
     let [scope, kind] = [];
     return partsOf(text, GROUPED_HEAD, DENSE_BODY, DENSE, (found, links, proofs) => {
-      const { heading, minute, revision, ...head } = found;
+      const { old, heading, minute, revision, ...head } = found;
       if (heading) [, scope, kind] = GROUP.exec(heading);
       return filled({
         ...head,
         scope: head.scope ?? scope,
         kind: head.kind ?? kind,
+        in_force: old && false,
         revision: numberOf(revision),
         recorded: `${minute}:00Z`,
         links: linksIn(links),
@@ -327,7 +392,7 @@ const grouped = {
 
 /** Views that go with any store. */
 export const VIEWS = Object.fromEntries(
-  Object.entries({ lines, prose, codes, grouped }).map(([name, view]) => [
+  Object.entries({ lines, prose, codes, grouped, brief }).map(([name, view]) => [
     name,
     { ...view, read: readFiles },
   ]),
@@ -354,7 +419,8 @@ function valuesOf(record) {
 const nameOf = (record) =>
   entryOf(record) +
   (record.revision === undefined ? '' : `@${record.revision}`) +
-  (record.change === 'propose' ? ' proposed' : '');
+  (record.change === 'propose' ? ' proposed' : '') +
+  (record.in_force === false ? ' not in force' : '');
 
 /**
  * Compares what a text gives back with what it has to show, field by field. Digests, the

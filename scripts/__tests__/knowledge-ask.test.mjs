@@ -31,8 +31,8 @@ const log = new URL('calls.jsonl', import.meta.url);
 appendFileSync(log, JSON.stringify({ args, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
 const model = args[args.indexOf('--model') + 1];
 const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
-const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+(?=:)/gm);
-const right = Object.fromEntries(readAnswers().map(({ id, answers }) => [id, answers.map(([first]) => first)]));
+const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+b?(?=:)/gm);
+const right = Object.fromEntries(readAnswers().flatMap(({ id, answers }) => [id, id + 'b'].map((one) => [one, answers.map(([first]) => first)])));
 const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
 const json = JSON.stringify(given);
 const result = { right: json, prose: 'Sure! ' + json }[model] ?? json;
@@ -302,6 +302,32 @@ describe('T16857: runs with a program that is no model', () => {
     );
     expect(stdout).toContain('(not shown)');
     expect(stdout).not.toContain('What is known');
+  });
+});
+
+describe('T16857: one question at a time', () => {
+  it('shows only what was chosen for it, and says how it was asked', () => {
+    const { status, lines, stderr } = real(
+      ...['right', 'chosen', '--view', 'prose', '--choose', 'bm25', '--limit', '2'],
+      ...['--wording', '2', '--max-calls', '6'],
+    );
+    expect([status, stderr.includes('Error')]).toEqual([0, false]);
+    const calls = linesOf(join(folder, 'calls.jsonl'));
+    for (const [index, { prompt }] of calls.entries()) {
+      expect(prompt.match(/^Q\d+b: /gm)).toHaveLength(1);
+      const shown = [...prompt.matchAll(/^## (?:OPEN PROPOSAL, not in force: )?(\S+?):/gm)];
+      const { chosen, view } = lines[index + 1];
+      const names = new Set(view === 'none' ? [] : Object.values(chosen).flat());
+      expect(new Set(shown.map(([, name]) => name))).toEqual(names);
+    }
+    const all = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect(all).toMatchObject({ size: 'core', chooser: 'bm25', limit: 2, wording: '2', calls: 3 });
+    expect(all.right).toBe(3);
+  });
+
+  it('asks in a larger set only with a report on it', () => {
+    const args = ['--program', 'claude', '--model', 'x', '--size', '1000', '--preview'];
+    expect(run(...args).stderr).toContain('no report on the set 1000');
   });
 });
 

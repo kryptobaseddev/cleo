@@ -19,3 +19,8 @@ compression ratio. `knowledge-broken.mjs` holds the candidates that must be caug
 `scripts/bench/knowledge-ask.mjs` asks a model about such a text without a word on how it is written,
 and counts right, unknown, wrong and leaked answers, scored by the rules in `knowledge-score.mjs`,
 and the tokens that were reported. It calls a model only with `--max-calls`.
+A view may also be exact with the help of the store: its `recover` fetches the rest and refuses what
+changed. `scripts/bench/knowledge-choose.mjs` checks choosers, which pick the entries for one
+question, and counts without a model how often the proof was among them, also for a second wording
+that shares no content word with the proof. `.github/workflows/knowledge-large.yml` runs the large
+sets when a person starts it.

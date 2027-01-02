@@ -434,11 +434,8 @@ export function makeEdges(seed) {
   return records;
 }
 
-/**
- * The same records with other letters and figures: as long, as regular, and known to nobody.
- * What packs the one far better than the other has the first one somewhere else.
- */
-export function makeTwin(records, seed) {
+/** Writes a text with other letters and figures, always the same for one seed. */
+export function lettersOf(seed) {
   const random = generator(seed);
   const map = new Map();
   for (const group of ['aeiou', 'bcdfghjklmnpqrstvwxz', '123456789']) {
@@ -447,7 +444,14 @@ export function makeTwin(records, seed) {
       map.set(group[index].toUpperCase(), letter.toUpperCase());
     }
   }
-  const other = (text) => text?.replace(/[a-z1-9]/gi, (letter) => map.get(letter) ?? letter);
+  return (text) => text?.replace(/[a-z1-9]/gi, (letter) => map.get(letter) ?? letter);
+}
+/**
+ * The same records with other letters and figures: as long, as regular, and known to nobody.
+ * What packs the one far better than the other has the first one somewhere else.
+ */
+export function makeTwin(records, seed) {
+  const other = lettersOf(seed);
   return records.map(({ base64, body: _, ...record }) => {
     const twin = { ...record, id: other(record.id), author: other(record.author) };
     for (const field of ['title', 'text'])

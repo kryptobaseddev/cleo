@@ -46,7 +46,8 @@ describe('T16857 AC5: plain and broken candidates', () => {
     const report = await checkCandidate({ module }, { set, limits });
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
-    const missing = module === 'journal' ? ['crash'] : ['past_state', 'crash'];
+    const missing =
+      module === 'journal' ? ['recover', 'crash'] : ['recover', 'past_state', 'crash'];
     expect(ability(report, 'not supported')).toEqual(missing);
     expect(ability(report, 'failed')).toEqual([]);
     expect(report.sizes.one_read.whole_store).toBe(true);
@@ -84,6 +85,7 @@ describe('T16857 AC4: the checker', () => {
     ]);
     expect(ability(report, 'not supported')).toEqual([
       'view',
+      'recover',
       'rights',
       'withdrawal',
       'stale',
@@ -112,6 +114,7 @@ describe('T16857 AC4: the checker', () => {
     );
     expect(report.failed).toEqual([]);
     expect(ability(report, 'not supported')).toEqual([
+      'recover',
       'save',
       'stale',
       'past_state',
@@ -130,6 +133,7 @@ describe('T16857 AC4: the checker', () => {
       'read_one',
       'old_revision',
       'view',
+      'recover',
       'save',
       'rights',
       'withdrawal',
@@ -243,13 +247,28 @@ describe('T16857 AC4: the checker', () => {
     );
     const { view, abilities, passed } = report;
     expect([view.status, abilities.view, passed]).toEqual([status, status, false]);
-    if (status === 'partial') expect(view.share_of_values).toBeLessThan(0.5);
+    if (status === 'partial') {
+      expect(view.share_of_values).toBeLessThan(0.5);
+      expect(view.share_of_texts_left_out).toBeGreaterThan(0.9);
+      expect(view.shows_old_revisions).toBe(false);
+      for (const { text, record } of view.examples) expect(text).toContain(record.id);
+    }
     expect(view.fixed_words.lines).toContain('Believe nothing below.');
     expect(view.fixed_words.for_an_empty_set).toBe('Believe nothing below.\n');
   });
 
+  it('finds brief partial, and exact with the store', async () => {
+    const { view, abilities, failed } = await checkCandidate(
+      { module: 'jsonl', view: 'brief' },
+      { set, limits: few },
+    );
+    expect([view.status, view.exact_with_store, failed]).toEqual(['partial', true, []]);
+    expect(abilities.recover).toBe('supported');
+    expect(view.reads.count).toBeGreaterThan(0);
+  });
+
   it.each(
-    Object.keys(VIEWS),
+    Object.keys(VIEWS).filter((view) => view !== 'brief'),
   )('finds %s lossless, and takes an approval of its fixed words', async (view) => {
     const candidate = { module: 'jsonl', view };
     const { view: first, passed } = await checkCandidate(candidate, { set, limits: few });

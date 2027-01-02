@@ -299,6 +299,26 @@ export const BROKEN = {
     ...jsonl,
     read: (bytes, { denied: _, ...query }) => jsonl.read(bytes, query),
   },
+  recovers_without_a_look: {
+    caught_by: ['recover_refused'],
+    ...jsonl,
+    ...briefWith(async (text, get) => {
+      const files = await Promise.all(
+        VIEWS.brief.back(text).map((one) => get(one.revision ? keyOf(one) : entryOf(one))),
+      );
+      return files.filter(Boolean).map(recordIn);
+    }),
+  },
+  state_knows_of_hidden_records: {
+    caught_by: ['view_hidden'],
+    ...jsonl,
+    view(bytes, query) {
+      const [, ...lines] = briefWith().view(bytes, query).split('\n');
+      return [JSON.stringify({ state: sha256(bytes) }), ...lines].join('\n');
+    },
+    back: VIEWS.brief.back,
+    leaves_out: VIEWS.brief.leaves_out,
+  },
   view_kept_on_the_disk: {
     caught_by: ['view_back'],
     ...jsonl,
@@ -483,6 +503,11 @@ export const BROKEN = {
   },
 };
 
+/** The brief view on JSON Lines, with another recover. */
+function briefWith(recover = VIEWS.brief.recover) {
+  const { view, back, leaves_out } = VIEWS.brief;
+  return { leaves_out, back, recover, view: (bytes, query) => view(jsonl.unpack(bytes), query) };
+}
 /** Finds the record as it is stored for one that a reader sees. */
 function storedOf(records, query) {
   const present = query.history ? records : resolve(records, query).stored;

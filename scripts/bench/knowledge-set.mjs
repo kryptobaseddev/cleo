@@ -278,6 +278,14 @@ export function buildTwin({ records, files, manifest }, seed) {
 
 /** The questions about the core, as an agent may see them. */
 export const readQuestions = () => readJson('knowledge-questions.json').questions;
+/** Some of them in other words, each with the same answers and a b after its id. */
+export function readRewordings() {
+  const { wordings } = readJson('knowledge-wordings.json');
+  return readQuestions().flatMap((question) => {
+    const text = wordings[question.id];
+    return text ? [{ ...question, id: `${question.id}b`, text }] : [];
+  });
+}
 /** The answers to them, in the same order. */
 export const readAnswers = () => readJson('knowledge-answers.json').answers;
 
@@ -324,7 +332,9 @@ export const withLinks = (record, keep) =>
  * PAST. Without history a record comes without its revision and its change, which would tell
  * that there was something before. It is named by scope and id.
  *
- * asSeen does both to any record. stored has the records in force as they are in the files.
+ * asSeen does both to any record. stored has the records in force as they are in the files. old
+ * has the revisions that a reader with history may see although they are not in force: they
+ * ended, were replaced or have not begun.
  */
 export function resolve(records, { reader, at, history = true, denied }) {
   const may = readable(records, reader, denied);
@@ -353,11 +363,15 @@ export function resolve(records, { reader, at, history = true, denied }) {
     if (record.change !== 'propose' || !history) return false;
     return holds(current) && current.revision === record.base;
   });
+  const shown = new Set([...inForce, ...proposals]);
+  const isOld = (record) =>
+    !shown.has(record) && !['propose', 'withdraw', 'erase'].includes(record.change);
   return {
     inForce: inForce.map(asSeen),
     proposals: proposals.map(asSeen),
     asSeen,
     stored: inForce,
+    old: history ? written.filter(isOld).map(asSeen) : [],
   };
 }
 

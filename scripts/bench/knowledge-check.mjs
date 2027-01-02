@@ -26,6 +26,7 @@
  *                                       an error. May give {store, read, written}: the bytes
  *                                       it read and wrote
  *   back(text, query) -> entries        the way back from a view, see below
+ *   recover(text, get) -> entries       the same with the help of the store, see below
  *   head(bytes) -> string               names the state of a store
  *   state(bytes, head) -> files         the whole store as it was when head named it
  *   errors = true                       says that errors are told apart, see below
@@ -70,7 +71,7 @@
  * an error without a code that says "not available".
  *
  * A VIEW (--view) is a module of its own: view(files, query) -> text and, if it likes,
- * back(text, query) and read(files, query). It is fed with what the store unpacks.
+ * back(text, query), recover(text, get) and read(files, query). It is fed with what the store unpacks.
  *
  * HOW A VIEW IS JUDGED. No rule reads the text. back gets the text and the query, in a new
  * process for each text, and never the files. It returns the entries that the text shows, as
@@ -87,6 +88,13 @@
  * that a view leaves out stands apart from the share of values, where one text counts no more
  * than one date. Marks that say the opposite of what back makes of them are found by no program:
  * the report prints three entries beside their records, for a person to compare.
+ * EXACT WITH THE STORE is a class of its own, beside these. recover(text, get) gives every entry
+ * of the text whole, byte for byte, in a new process. get(ref) reads "scope/id" or
+ * "scope/id@revision" through the checker, for the same reader, moment and history, and gives
+ * what this reader may see, or null. recover must refuse, with an error, when a shown entry has
+ * changed since, when the text was changed, and when an entry may no longer be seen. Number and
+ * bytes of its reads are reported. A name of a state in the text must not depend on what is
+ * hidden: view_hidden finds that.
  * What a text says besides the values (legend, headings, sentences) is printed in full as
  * fixed_words, collected on the core and on 1000. A person reads and approves it with --approve;
  * advice on how to answer does not belong there, and no program can judge that. Whether anybody
@@ -108,7 +116,9 @@
  *   read_one      get_exact, get_absent, read_exact, fresh_process (get, read and view as
  *                 the first call of a new process)
  *   old_revision  get_old, read_old, read_at_time (a revision is there from its moment on)
- *   view          view_back (see above)
+ *   view          view_back (see above). shows_old_revisions tells whether it shows a revision
+ *                 that ids name and that is not in force
+ *   recover       recover_exact, recover_refused (see above)
  *   save          save_one (edits one after the other), save_new (new entries, without a
  *                 base), save_many (one save with very many changes), save_then_read (get, read
  *                 and view after a save, in the same process and in a new one),
@@ -151,7 +161,7 @@
  * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]...
  *              default: core and 1000, because some faults begin with the size
  *   [--candidate jsonl|markdown|zstd|journal|<module>]... [--command <program>|'["program","arg"]']...
- *   [--offers <name>]... [--view lines|prose|codes|grouped|<module>] [--counter <module>]
+ *   [--offers <name>]... [--view lines|prose|codes|grouped|brief|<module>] [--counter <module>]
  *   [--approve <sha256 of the fixed words>:<who read them>]
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
  *              that unpacks to more than limit; a program must know its limit by itself
@@ -178,7 +188,7 @@ import {
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { isMain } from '../lib/is-main.mjs';
 import {
@@ -222,6 +232,7 @@ const ABILITIES = {
   read_one: ['get_exact', 'get_absent', 'read_exact', 'fresh_process'],
   old_revision: ['get_old', 'read_old', 'read_at_time'],
   view: ['view_back'],
+  recover: ['recover_exact', 'recover_refused'],
   save: ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'],
   rights: ['read_rights', 'view_hidden', 'view_no_past', 'view_revoked', 'pairs'],
   withdrawal: ['read_not_in_force'],
@@ -479,6 +490,7 @@ async function loadCandidate({ module, view }) {
     name: `${name} with ${shown.name ?? view}`,
     leaves_out: shown.leaves_out,
     back: shown.back,
+    recover: shown.recover,
     view: through((files, query) => shown.view(files, query)),
     read: shown.read && through((files, query) => shown.read(files, query)),
   };
@@ -490,14 +502,26 @@ async function loadCandidate({ module, view }) {
 
 class Hung extends Error {}
 class Partial extends Error {}
-const ACTIONS = 'pack unpack get read view back save head current state errors'.split(' ');
+const ACTIONS = 'pack unpack get read view back recover save head current state errors'.split(' ');
 
 /** Answers the calls of moduleDriver, in a process of its own. */
 async function serveCandidate(reference) {
   const files = new Map();
   const candidate = loadCandidate(reference);
   candidate.catch(() => {});
-  process.on('message', async ({ call, action, file, input = [] }) => {
+  const waiting = new Map();
+  process.on('message', async ({ call, action, file, input = [], got }) => {
+    if (got) {
+      waiting.get(got.number)(got.bytes);
+      return;
+    }
+    /** What recover reads comes from the checker. */
+    const get = (ref) =>
+      new Promise((done) => {
+        const number = waiting.size + 1;
+        waiting.set(number, done);
+        process.send({ call, ref: String(ref), number });
+      });
     try {
       const { name, ...offered } = await candidate;
       let value;
@@ -511,8 +535,9 @@ async function serveCandidate(reference) {
       else {
         const from = performance.now();
         value = await offered[action](
-          ...(['pack', 'back'].includes(action) ? [] : [files.get(file)]),
+          ...(['pack', 'back', 'recover'].includes(action) ? [] : [files.get(file)]),
           ...input,
+          ...(action === 'recover' ? [get] : []),
         );
         ms = performance.now() - from;
         if (action === 'save' && value?.store) {
@@ -527,21 +552,30 @@ async function serveCandidate(reference) {
   });
 }
 
+const realPath = (path) => (path && existsSync(path) ? realpathSync(path) : path);
 export function moduleDriver(reference, folder, { quiet = false, sealed = false } = {}) {
   const waiting = new Map();
+  const readers = new Map();
   const peak = { pack: null, use: null };
   const children = {};
   let calls = 0;
   let opened = 0;
   const childFor = (role) => {
     if (children[role]) return children[role];
-    const child = fork(SELF, ['serve', JSON.stringify(reference)], {
+    // A sealed process may not follow a link on the way to its module, so it gets the real path.
+    const named = Object.entries(reference).map(([role, path]) => [role, realPath(path)]);
+    const given = sealed ? Object.fromEntries(named) : reference;
+    const child = fork(SELF, ['serve', JSON.stringify(given)], {
       cwd: join(folder, role),
       execArgv: sealed ? sealOf(reference) : [],
       serialization: 'advanced',
       stdio: ['ignore', 'ignore', quiet ? 'ignore' : 'inherit', 'ipc'],
     });
-    child.on('message', ({ call, ...answer }) => {
+    child.on('message', ({ call, ref, number, ...answer }) => {
+      if (ref !== undefined) {
+        child.send({ got: { number, bytes: readers.get(call)?.(ref) ?? null } });
+        return;
+      }
       if (answer.peak_kb) peak[role] = Math.max(peak[role] ?? 0, answer.peak_kb);
       waiting.get(call)?.(answer);
     });
@@ -558,6 +592,7 @@ export function moduleDriver(reference, folder, { quiet = false, sealed = false 
     new Promise((done, fail) => {
       calls += 1;
       const call = `${role}${calls}`;
+      if (action === 'recover') readers.set(call, input.pop());
       const timer = setTimeout(() => {
         waiting.delete(call);
         childFor(role).kill('SIGKILL');
@@ -589,6 +624,7 @@ export function moduleDriver(reference, folder, { quiet = false, sealed = false 
     read: use('read'),
     view: use('view'),
     back: (text, query) => ask('use', 'back', undefined, text, query),
+    recover: (text, get) => ask('use', 'recover', undefined, text, get),
     save: use('save'),
     head: use('head'),
     current: use('current'),
@@ -1092,7 +1128,9 @@ async function checkReads(driver, file, { records }, limits) {
     }
   }
   // The right to an entry was taken away: it is not there, and no link leads to it.
-  const linking = resolve(records, { ...VIEWERS.A, at: LATEST }).inForce.filter(({ links }) => links);
+  const linking = resolve(records, { ...VIEWERS.A, at: LATEST }).inForce.filter(
+    ({ links }) => links,
+  );
   for (const { scope, id, links } of spread(linking, Math.min(4, limits.reads))) {
     const query = { scope, id, ...VIEWERS.A, at: LATEST, denied: [entryOf(links[0])] };
     const { inForce } = resolve(records, query);
@@ -1178,12 +1216,90 @@ async function newView(newDriver, files, query) {
  * say the opposite of what back makes of them can be seen here, and by no program.
  */
 function examplesOf(texts) {
-  const alone = texts.filter(({ query, shown, isTwin }) => !isTwin && query.ids && shown.length === 1);
+  const alone = texts.filter(
+    ({ query, shown, isTwin }) => !isTwin && query.ids && shown.length === 1,
+  );
   const byName = new Map(alone.map((one) => [entryOf(one.shown[0]), one]));
   return [...byName.values()]
     .sort((a, b) => Object.keys(b.shown[0]).length - Object.keys(a.shown[0]).length)
     .slice(0, 3)
     .map(({ text, shown: [record] }) => ({ text, record }));
+}
+
+/** Gives the files that recover may have: what this reader may see at this moment. */
+function readerOf(records, query) {
+  const { inForce, proposals, old } = resolve(records, query);
+  const named = query.history ? [...inForce, ...proposals, ...old] : [];
+  const files = new Map([
+    ...inForce.map((record) => [entryOf(record), record]),
+    ...named.map((record) => [keyOf(record), record]),
+  ]);
+  const reads = { count: 0, bytes: 0 };
+  const get = (ref) => {
+    const file = files.has(ref) ? encode(files.get(ref)) : null;
+    reads.count += 1;
+    reads.bytes += file?.length ?? 0;
+    return file;
+  };
+  return { get, reads };
+}
+/**
+ * EXACT WITH THE STORE: recover gives every entry of a text whole, each in a new process. It must
+ * refuse when an entry has changed since, when the text was changed, and when an entry may no
+ * longer be seen.
+ */
+async function checkRecover(newBack, { records }, texts) {
+  const ours = texts.filter(({ isTwin, shown }) => !isTwin && shown.length > 0);
+  const reads = { texts: 0, text_bytes: 0, count: 0, bytes: 0 };
+  const wrong = { exact: [], refused: [] };
+  const tried = { exact: 0, refused: 0 };
+  const recover = async (text, from, query) => {
+    const child = newBack();
+    const reader = readerOf(from, query);
+    try {
+      return { value: (await child.recover(text, reader.get)).value, reads: reader.reads };
+    } catch (error) {
+      return { error: error.message };
+    } finally {
+      child.end();
+    }
+  };
+  const sorted = (list) => list.map((record) => canonical(record)).sort();
+  for (const { text, query, shown } of spread(ours, 24)) {
+    const { value, error, reads: told } = await recover(text, records, query);
+    const expected = sorted(shown.map(({ in_force: _, ...record }) => record));
+    tried.exact += 1;
+    if (!Array.isArray(value) || !isDeepStrictEqual(sorted(value), expected)) {
+      wrong.exact.push({ query, error: error ?? 'not the same entries' });
+      continue;
+    }
+    reads.texts += 1;
+    reads.text_bytes += Buffer.byteLength(text);
+    for (const name of ['count', 'bytes']) reads[name] += told[name];
+  }
+  const current = ours.filter(({ shown: [first] }) => first.in_force !== false && first.text);
+  for (const { text, query, shown } of spread(current, 4)) {
+    const name = entryOf(shown[0]);
+    const newest = records.findLast((record) => entryOf(record) === name);
+    const { valid_from: _, valid_until: __, ...rest } = newest;
+    const next = { ...rest, revision: newest.revision + 1, change: 'revise', recorded: query.at };
+    const middle = text.length >> 1;
+    const other = text[middle] === 'x' ? 'y' : 'x';
+    for (const [what, given, from, as] of [
+      ['a changed entry', text, [...records, { ...next, text: 'Something else.' }], query],
+      ['a changed text', text.slice(0, middle) + other + text.slice(middle + 1), records, query],
+      ['a hidden entry', text, records, { ...query, denied: [...(query.denied ?? []), name] }],
+    ]) {
+      tried.refused += 1;
+      const { error } = await recover(given, from, as);
+      if (error === undefined) wrong.refused.push({ query, what });
+    }
+  }
+  const checks = {
+    recover_exact: tally(tried.exact, wrong.exact),
+    recover_refused: tally(tried.refused, wrong.refused),
+  };
+  return { checks, reads, isExact: wrong.exact.length + wrong.refused.length === 0 };
 }
 
 /** Gives every text back in a process of its own, and compares it with the records. */
@@ -1210,7 +1326,7 @@ async function proveView(newBack, texts) {
   return sum;
 }
 
-async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGoBack }) {
+async function checkViews(driver, newBack, set, twin, limits, { leavesOut, offers }) {
   const { records, files } = set;
   const wrong = { view_hidden: [], view_no_past: [], view_revoked: [] };
   const texts = [];
@@ -1225,8 +1341,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
   };
   const look = async (from, query, of = records) => {
     const text = await show(from, query);
-    const { inForce, proposals } = shownTo(of, query);
-    texts.push({ text, query, shown: [...inForce, ...proposals], isTwin: of !== records });
+    const shown = Object.values(shownTo(of, query)).flat();
+    texts.push({ text, query, shown, isTwin: of !== records });
     return text;
   };
   const alike = async (check, other, query, text) => {
@@ -1258,13 +1374,25 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
   for (const at of spread(momentsOf(records), Math.min(4, limits.moments))) {
     const query = { ...VIEWERS.A_without_history, at };
     const { stored } = resolve(records, query);
-    const now = await open(withoutPast(filesOf(files, stored), new Set(stored.map(entryOf))));
+    const now = await open(withoutPast(files, stored));
     await alike('view_no_past', now, query, await show(file, query));
     await driver.close(now);
   }
   const entries = [...new Set(records.map(entryOf))];
   for (const [turn, id] of spread(entries, limits.ones).entries()) {
     await look(file, { ...viewers[turn % viewers.length].viewer, at: LATEST, ids: [id] });
+  }
+  // One old revision, chosen by name. A view that shows nothing then does not offer it.
+  let showsOld = false;
+  const { old } = resolve(records, { ...VIEWERS.A, at: LATEST });
+  for (const id of spread(old.map(keyOf), 3)) {
+    const query = { ...VIEWERS.A, at: LATEST, ids: [id] };
+    if ((await show(file, query)) !== (await show(file, { ...query, ids: [] }))) {
+      showsOld = true;
+      await look(file, query);
+    }
+    const present = { ...query, ...VIEWERS.A_without_history };
+    await alike('view_no_past', file, { ...present, ids: [] }, await show(file, present));
   }
   for (const { viewer, secret, pure } of viewers) {
     for (const id of spread(secret, 6)) {
@@ -1318,7 +1446,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     .catch(() => null);
   await driver.close(file);
 
-  const proof = canGoBack ? await proveView(newBack, texts) : null;
+  const proof = offers.has('back') ? await proveView(newBack, texts) : null;
+  const recovered = offers.has('recover') ? await checkRecover(newBack, set, texts) : null;
   const isShort = proof && (proof.left_out > 0 || proof.same === 0);
   const status =
     proof === null
@@ -1352,6 +1481,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     share_of_values: proof && proof.same / proof.values,
     share_of_texts_left_out: proof && proof.texts_left_out / proof.entries,
     examples: examplesOf(texts),
+    shows_old_revisions: showsOld,
+    ...(recovered && { exact_with_store: recovered.isExact, reads: recovered.reads }),
     bytes: bytesOf(twin !== null),
     bytes_of_this_set: bytesOf(false),
     fixed_words: { for_an_empty_set: empty, lines: fixed },
@@ -1368,6 +1499,7 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     view_hidden: tally(views, wrong.view_hidden),
     view_no_past: tally(views, wrong.view_no_past),
     view_revoked: tally(views, wrong.view_revoked),
+    ...recovered?.checks,
   };
   checks.view_back ??= { status };
   return { checks, view, ms: ms / views };
@@ -1379,14 +1511,16 @@ function filesOf(files, records) {
   return files.filter((file) => wanted.has(nameOf(file)));
 }
 /** Files of records in force as if each had been written once and never changed. */
-const withoutPast = (files, names) =>
-  files.map((file) => {
+export const withoutPast = (files, stored) => {
+  const names = new Set(stored.map(entryOf));
+  return filesOf(files, stored).map((file) => {
     const record = recordIn(file);
     const first = { ...record, revision: 1, change: 'create' };
     return record ? encode(withLinks(first, (link) => names.has(entryOf(link)))) : file;
   });
+};
 /** The files of a set as if some entries had never been there: no record of them and no link. */
-function withoutEntries(files, records, gone) {
+export function withoutEntries(files, records, gone) {
   const rest = records.filter((record) => !gone.has(entryOf(record)));
   return filesOf(files, rest).map((file) => {
     const record = recordIn(file);
@@ -2222,7 +2356,9 @@ export async function checkCandidate(
     drivers += 1;
     const own = join(folder, String(drivers));
     for (const role of ['pack', 'use']) mkdirSync(join(own, role), { recursive: true });
-    return who.command ? commandDriver(who, own, { quiet }) : moduleDriver(who, own, { quiet, sealed });
+    return who.command
+      ? commandDriver(who, own, { quiet })
+      : moduleDriver(who, own, { quiet, sealed });
   };
   const shownBy = candidate.command ? { module: 'jsonl', view: candidate.view } : candidate;
   const driver = newDriver();
@@ -2278,7 +2414,7 @@ export async function checkCandidate(
         () =>
           checkViews(driver, () => newDriver(shownBy, true), set, twin, tries, {
             leavesOut,
-            canGoBack: offers.has('back'),
+            offers,
           }),
       ],
     };
@@ -2514,6 +2650,7 @@ const FOR_PROGRAMS = { gets: 3, reads: 3, moments: 1, damages: 2, saves: 2, kill
 /** The part that a check belongs to. A broken candidate runs through the parts that must catch it. */
 const PARTS = {
   cut: 'damage',
+  recover: 'view',
   stores: 'apart',
   fresh: 'apart',
   kill: 'save',
