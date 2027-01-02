@@ -20,7 +20,8 @@
  * @epic T310
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -378,6 +379,7 @@ describe('migrate-signaldock-to-conduit', () => {
   });
 
   afterEach(() => {
+    vi.doUnmock('../conduit-sqlite.js');
     vi.restoreAllMocks();
     dirs.cleanup();
   });
@@ -402,6 +404,71 @@ describe('migrate-signaldock-to-conduit', () => {
       const result = await getNeedsMigration(dirs.projectRoot, dirs.home);
       expect(result).toBe(true);
     });
+  });
+
+  it.each([
+    ['exists', 'step-7-create-conduit'],
+    ['write', 'step-8-conduit-write'],
+    ['integrity', 'step-10-conduit-integrity'],
+  ])('keeps shared rows on %s failure', async (failure, step) => {
+    const legacy = createLegacySignaldockDb(dirs.projectRoot, [
+      { id: '1', agent_id: 'agent-alpha', name: 'Alpha' },
+      { id: '2', agent_id: 'agent-beta', name: 'Beta' },
+    ]);
+    createGlobalSignaldockDb(dirs.home, []);
+    const original = readFileSync(legacy);
+    const path = join(dirs.projectRoot, '.cleo', 'cleo.db');
+
+    // A second process commits before or after the shared opener inspects the path.
+    const otherWriter = () =>
+      execFileSync(process.execPath, [
+        '-e',
+        `const { DatabaseSync } = require('node:sqlite');
+         const db = new DatabaseSync(process.argv[1]);
+         db.exec("CREATE TABLE other_work (value TEXT CHECK (value = 'saved'))");
+         db.exec("INSERT INTO other_work VALUES ('saved')");
+         if (process.argv[2] === 'write') {
+           db.exec(\`CREATE TRIGGER reject_beta BEFORE INSERT ON conduit_project_agent_refs
+             WHEN NEW.agent_id = 'agent-beta' BEGIN SELECT RAISE(ABORT, 'fixture'); END\`);
+         }
+         if (process.argv[2] === 'integrity') {
+           db.exec("PRAGMA ignore_check_constraints = ON");
+           db.exec("INSERT INTO other_work VALUES ('invalid')");
+         }
+         db.close();`,
+        path,
+        failure,
+      ]);
+
+    vi.doMock('../conduit-sqlite.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../conduit-sqlite.js')>();
+      return {
+        ...actual,
+        async ensureConduitDb(root: string) {
+          if (failure === 'exists') otherWriter();
+          const opened = await actual.ensureConduitDb(root);
+          if (failure !== 'exists') otherWriter();
+          return opened;
+        },
+      };
+    });
+
+    const result = await runMigration(dirs.projectRoot, dirs.home);
+    expect(result.status).toBe('failed');
+    expect(result.errors[0]?.step).toBe(step);
+    expect(result.errors[0]?.error).toContain(legacy);
+    expect(result.bakPath).toBeNull();
+    expect(readFileSync(legacy)).toEqual(original);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT value FROM other_work WHERE value = 'saved'").get()).toEqual({
+        value: 'saved',
+      });
+      expect(db.prepare('SELECT agent_id FROM conduit_project_agent_refs').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+    expect(await getNeedsMigration(dirs.projectRoot, dirs.home)).toBe(false);
   });
 
   // -------------------------------------------------------------------------
