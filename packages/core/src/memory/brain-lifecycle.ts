@@ -1757,7 +1757,7 @@ async function strengthenCoRetrievedEdges(
   const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.hebbian, shouldStop });
   const fresh = typedAll<LogRow>(
     nativeDb.prepare(
-      `SELECT id, entry_ids, query FROM brain_retrieval_log
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
        WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 1000`,
     ),
     countedRetrievals(nativeDb, 'hebbian').id,
@@ -1770,7 +1770,7 @@ async function strengthenCoRetrievedEdges(
   for (const row of fresh) for (const pair of pairsOf(row)) queriesOf.set(pair, new Set());
   for (const row of typedAll<LogRow>(
     nativeDb.prepare(
-      'SELECT id, entry_ids, query FROM brain_retrieval_log WHERE id <= ? AND created_at >= ?',
+      'SELECT id, entry_ids, query FROM main.brain_retrieval_log WHERE id <= ? AND created_at >= ?',
     ),
     fresh[fresh.length - 1]!.id,
     age30d,
