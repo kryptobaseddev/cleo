@@ -69,6 +69,9 @@ pub enum Capability {
     AccessReferences,
     /// Parents of types.
     TypeHeritage,
+    /// Uses of types. Asked of all code, and not completed for a language whose
+    /// reader records none: there a type without uses may still be used.
+    TypeReferences,
     /// Tables, views and indexes.
     SqlSchemaObjects,
     /// Statements that change a schema.
@@ -135,7 +138,11 @@ const CODE: &[Capability] = &[
     Capability::CallReferences,
     Capability::AccessReferences,
     Capability::TypeHeritage,
+    Capability::TypeReferences,
 ];
+
+/// Languages whose reader records no uses of types.
+const WITHOUT_TYPE_USES: &[&str] = &["c", "cpp", "ruby"];
 
 const SQL: &[Capability] = &[
     Capability::FileEvidence,
@@ -202,10 +209,14 @@ fn gaps_of(language: &str) -> &'static [&'static str] {
         "go" => &[
             "Names of imported packages are guessed from their paths, which the import says",
             "Uses of types are read from code only, not from comments or tags",
+            "Keys in a value whose type is not declared in the same file are read as uses, though \
+             they may be fields",
         ],
         "rust" => &["Uses of types inside of macros and of cfg_attr are not read"],
         "java" => &["Uses of types in comments are not read"],
-        "c" | "cpp" | "ruby" => &["Uses of types are not read as references"],
+        other if WITHOUT_TYPE_USES.contains(&other) => {
+            &["Uses of types are not read as references"]
+        }
         _ => &[],
     }
 }
@@ -221,11 +232,12 @@ pub(crate) fn failed(language: &str, reason: String) -> Assessment {
 
 /// Code that has a reader. `problem` says why it was not read whole.
 pub(crate) fn code(language: &str, status: FileStatus, problem: Option<String>) -> Assessment {
-    let done = if status == FileStatus::Analyzed {
-        CODE
-    } else {
-        &CODE[..1]
-    };
+    let mut done = CODE.to_vec();
+    if status != FileStatus::Analyzed {
+        done.truncate(1);
+    } else if WITHOUT_TYPE_USES.contains(&language) {
+        done.retain(|one| *one != Capability::TypeReferences);
+    }
     let why = "The language has a reader";
     let mut code = assessment(
         Role::Executable,
@@ -234,7 +246,7 @@ pub(crate) fn code(language: &str, status: FileStatus, problem: Option<String>) 
         status,
         problem,
         CODE,
-        done,
+        &done,
     );
     let gaps = ["Callers that only exist at runtime, such as reflection, cannot be seen"];
     let gaps = gaps.iter().chain(gaps_of(language));
