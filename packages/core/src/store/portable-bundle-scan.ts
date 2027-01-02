@@ -18,6 +18,7 @@ import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
 import type { PortableExclusion, PortableSymlinkEntry } from '@cleocode/contracts';
 import { DB_INVENTORY } from '@cleocode/contracts/db-inventory.js';
 import { resolveDualScopeDbPath } from './dual-scope-db.js';
+import { holdsLogin, type LoginFileKind, loginFileKind } from './login-files.js';
 import { RESTORE_MARKER_SUFFIX } from './restore-marker.js';
 import { applyPerfPragmas } from './sqlite-pragmas.js';
 import { TRIGGER_SUSPEND_TABLE, withTriggersSuspended } from './sync/trigger-classes.js';
@@ -115,23 +116,18 @@ const AUDIT_SECRET_REMEDY =
 const LOGIN_FILE_REMEDY =
   'Login file of a program or a copied checkout. Put it back by hand on the target machine.';
 
-const CONFIG_COPY_REMEDY =
-  'Copy of a config.json from before its API keys moved to the credential store; it can still hold them.';
+/** What to do about a file whose name alone says that it is a login ({@link loginFileKind}, T16873). */
+const LOGIN_KIND_REMEDIES: Readonly<Record<LoginFileKind, string>> = {
+  'audit-key': AUDIT_SECRET_REMEDY,
+  'config-copy':
+    'Copy of a config.json; it can still hold API keys that moved to the credential store.',
+  login: LOGIN_FILE_REMEDY,
+};
 
-/**
- * What a file is when its name alone says that it holds a login, at any depth (T16873): an
- * environment file, a token, an audit key in a copied project folder, or an old copy of a
- * `config.json`. It is left out and listed, and never stops a copy.
- */
+/** The remedy for a login file by its name, at any depth. It is left out and listed, and never stops a copy. */
 function namedLoginRemedy(relPath: string): string | null {
-  const name = path.posix.basename(relPath);
-  if (name === '.audit-secret') return AUDIT_SECRET_REMEDY;
-  if (/^config\.json\..*bak/.test(name)) return CONFIG_COPY_REMEDY;
-  return /^\.env($|\.(?!(example|sample|template)$))|\.(env|token)$|^cookies\.txt$|^\.netrc$/.test(
-    name,
-  )
-    ? LOGIN_FILE_REMEDY
-    : null;
+  const kind = loginFileKind(relPath);
+  return kind === null ? null : LOGIN_KIND_REMEDIES[kind];
 }
 
 /** Walk rules for a project `.cleo/` directory; what leaves the device takes {@link PROJECT_SHARED_RULES}. */
@@ -249,6 +245,7 @@ export const GLOBAL_HOME_RULES: SectionRules = {
     '.backups': 'local snapshots (regenerable)',
     locks: 'lock directory (machine-local runtime state)',
     cache: 'cache (regenerable)',
+    keys: 'keys of this machine (evidence cache key); never exported, even encrypted (T16873)',
     '.cleanup-*': 'upgrade cleanup markers (machine-local)',
     '.cleo-import-*': 'in-progress import staging',
   },
@@ -324,47 +321,10 @@ const LOGIN_FILE_MAX_BYTES = 64 * 1024;
 /** Folders of document texts, named by their hash. A document may show what a login looks like. */
 const DOCUMENT_TEXT_DIRS = /^(attachments|blobs)\//;
 
-/** A field or variable that holds a login: `accessToken`, `API_KEY`, `client_secret`, `password`. */
-const LOGIN_FIELD = /(^|[_-])(token|api[_-]?key|access[_-]?key|private[_-]?key|secret|password)$/i;
-
-/** A value as a login has it: one long word, not a reference such as `${NAME}`. */
-const LOGIN_VALUE = /^(?!\$)\S{16,}$/;
-
-const isLoginField = (name: string, value: string): boolean =>
-  LOGIN_FIELD.test(name.replace(/([a-z0-9])([A-Z])/g, '$1_$2')) && LOGIN_VALUE.test(value);
-
-/** Whether the text of a small file is a login: a private key, a JSON or an environment file with one. */
-function holdsLogin(text: string): boolean {
-  const body = text.trim();
-  if (/^-----BEGIN [A-Z ]*PRIVATE KEY/.test(body)) return true;
-  if (body.startsWith('{') || body.startsWith('[')) {
-    let found = false;
-    try {
-      JSON.parse(body, (key, value) => {
-        if (typeof value === 'string' && isLoginField(key, value)) found = true;
-        return value;
-      });
-    } catch {
-      return false;
-    }
-    return found;
-  }
-  // `.npmrc`: `//registry.example/:_authToken=<value>`
-  if (/:_(authToken|password)\s*=\s*(?!\$)\S/.test(body)) return true;
-  const lines = body.split(/\r?\n/).filter((line) => line.trim() !== '' && !/^\s*#/.test(line));
-  const pairs = lines.map((line) => /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line));
-  return (
-    pairs.every((pair) => pair !== null) &&
-    pairs.some((pair) =>
-      isLoginField(pair?.[1] ?? '', (pair?.[2] ?? '').replace(/^["']|["']$/g, '')),
-    )
-  );
-}
-
 /**
- * Whether the content of a file is a login, as far as CLEO can tell: a help, no guarantee. It knows
- * private keys and JSON, environment and `.npmrc` files with a filled login field. It does not judge
- * a file over 64 KB, nor document texts, which may show what a login looks like.
+ * Whether the content of a file is a login, as far as CLEO can tell ({@link holdsLogin}): a help, no
+ * guarantee. It does not judge a file over 64 KB, nor document texts, which may show what a login
+ * looks like.
  *
  * @param abs - The file to read.
  * @param relPath - Its path in the section.
@@ -375,7 +335,11 @@ export function isLoginByContent(abs: string, relPath: string): boolean {
   if (DOCUMENT_TEXT_DIRS.test(relPath)) return false;
   try {
     const { size } = fs.lstatSync(abs);
-    return size > 0 && size <= LOGIN_FILE_MAX_BYTES && holdsLogin(fs.readFileSync(abs, 'utf8'));
+    return (
+      size > 0 &&
+      size <= LOGIN_FILE_MAX_BYTES &&
+      holdsLogin(fs.readFileSync(abs, 'utf8'), path.posix.basename(relPath))
+    );
   } catch {
     return false; // gone or unreadable: the copy of it fails by name
   }

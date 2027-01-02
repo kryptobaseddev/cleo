@@ -40,6 +40,16 @@ import {
   SYNC_FLAGS,
   setSyncFlag,
 } from '../sync/flags.js';
+import {
+  CLEO_HOME_LOGINS,
+  CLEO_PROJECT_LOGINS,
+  filesBelow,
+  LOGIN,
+  LOGINS_BY_CONTENT,
+  LOGINS_BY_NAME,
+  NO_LOGINS,
+  plant,
+} from './login-file-fixtures.js';
 
 const _require = createRequire(import.meta.url);
 type DatabaseSync = _DatabaseSyncType;
@@ -963,7 +973,6 @@ describe('portable bundle v2 (T12318)', () => {
   });
 
   describe('login files (T16873)', () => {
-    const LOGIN = 'LOGIN-VALUE-4c1d9e77a0b2';
     const write = (root: string, rel: string, text: string) => {
       fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
       fs.writeFileSync(path.join(root, rel), text, { mode: 0o600 });
@@ -982,44 +991,37 @@ describe('portable bundle v2 (T12318)', () => {
 
     it('a bundle holds no login file that CLEO or a copied checkout leaves in its folders', async () => {
       const cleo = path.join(projectRoot, '.cleo');
-      const json = JSON.stringify({ tokens: { api: { accessToken: LOGIN, refreshToken: LOGIN } } });
-      for (const rel of [
-        'nexus-harness-tokens.json',
-        'nexus-credentials.json',
-        'llm-credentials.json',
-        'decide-credentials.json',
-        'google_oauth.json',
-      ])
-        write(home, rel, json);
-      for (const rel of ['gateway.token', 'anthropic-key']) write(home, rel, LOGIN);
-      write(home, 'config.json.bak.2026-12-29T03-15-23-585Z', json);
-      write(home, 'worktree-quarantine/w1/.env.local', `API_TOKEN=${LOGIN}\n`);
-      write(home, 'worktree-quarantine/w1/.cleo/audit/.audit-secret', LOGIN);
-      write(home, 'old/warm.token', LOGIN);
-      write(cleo, 'review-secrets/ses_1.secret', LOGIN);
-      write(cleo, 'audit/.audit-secret', LOGIN);
-      write(cleo, 'config.json.pre-migration-bak', json);
-      write(cleo, 'scratch/.env', `API_TOKEN=${LOGIN}\n`);
-      // What only looks like one stays in: an example, and a document that shows a key.
-      write(cleo, 'scratch/.env.example', 'API_TOKEN=\n');
-      write(
-        cleo,
-        'attachments/sha256/ab/cd.json',
-        JSON.stringify({ apiKey: 'shown-in-a-document' }),
-      );
+      plant(home, CLEO_HOME_LOGINS);
+      plant(cleo, CLEO_PROJECT_LOGINS);
+      plant(configHome, {
+        'config.json.bak.2026-12-29T03-15-23-585Z': LOGIN,
+        '.backups/config.json.1': LOGIN,
+        'auth/auth.json': LOGIN,
+      });
+      for (const root of [home, cleo, configHome]) {
+        plant(path.join(root, 'copied/named'), LOGINS_BY_NAME);
+        plant(path.join(root, 'copied/filled'), LOGINS_BY_CONTENT);
+        // What only looks like one stays in.
+        plant(path.join(root, 'copied/plain'), NO_LOGINS);
+      }
+      // So does a document that shows a key.
+      const shown = JSON.stringify({ apiKey: 'shown-in-a-document' });
+      write(cleo, 'attachments/sha256/ab/cd.json', shown);
 
       const { bundlePath } = await exportAll('logins');
 
       const unpacked = path.join(tmp, 'logins-unpacked');
       fs.mkdirSync(unpacked);
       await tarExtract({ file: bundlePath, cwd: unpacked });
-      const files = fs
-        .readdirSync(unpacked, { recursive: true, withFileTypes: true })
-        .filter((f) => f.isFile())
-        .map((f) => path.join(f.parentPath, f.name));
-      expect(files.filter((f) => fs.readFileSync(f).includes(LOGIN))).toEqual([]);
-      expect(files.some((f) => f.endsWith('scratch/.env.example'))).toBe(true);
-      expect(files.some((f) => f.endsWith('sha256/ab/cd.json'))).toBe(true);
+      const files = filesBelow(unpacked);
+      expect([...files].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+      const names = [...files.keys()];
+      for (const name of Object.keys(NO_LOGINS))
+        expect(
+          names.filter((f) => f.endsWith(`copied/plain/${name}`)),
+          name,
+        ).toHaveLength(3);
+      expect(names.some((f) => f.endsWith('sha256/ab/cd.json'))).toBe(true);
     });
 
     it('a file whose content is a login stays out and is named, never what it holds; the bundle is made', async () => {

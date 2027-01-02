@@ -59,6 +59,16 @@ import { decryptGlobal, encryptGlobal } from '../../crypto/credentials.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
 import { getProjectRoot } from '../../project-scope.js';
 import {
+  CLEO_HOME_LOGINS,
+  CLEO_PROJECT_LOGINS,
+  filesBelow,
+  LOGIN,
+  LOGINS_BY_CONTENT,
+  LOGINS_BY_NAME,
+  NO_LOGINS,
+  plant,
+} from '../../store/__tests__/login-file-fixtures.js';
+import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -2157,8 +2167,18 @@ describe('cloud vault restore and verify across two devices', () => {
     fs.writeFileSync(at(a, 'copied/.env.local'), 'PIN=old-login');
     fs.writeFileSync(at(a, 'copied/link-data.json'), login);
     fs.writeFileSync(at(a, 'copied/readme.md'), 'kept');
+    plant(at(a, 'copied/named'), LOGINS_BY_NAME);
+    plant(at(a, 'copied/owned'), CLEO_PROJECT_LOGINS);
+    plant(at(a, 'copied/text'), LOGINS_BY_CONTENT);
+    plant(at(a, 'copied/plain'), NO_LOGINS);
     await on(a, () => beforeLoginRules(() => pushNexusVault(vopts(a))));
-    const old = fs.readdirSync((await unpackHead(a, 'old')).dir, { recursive: true }).map(String);
+    const oldFiles = filesBelow((await unpackHead(a, 'old')).dir);
+    const old = [...oldFiles.keys()];
+    // The old snapshot really holds them all, so the restore below has something to hold back.
+    const planted = { ...LOGINS_BY_NAME, ...LOGINS_BY_CONTENT, ...CLEO_PROJECT_LOGINS };
+    expect(Object.keys(planted).filter((name) => !old.some((f) => f.endsWith(`/${name}`)))).toEqual(
+      [],
+    );
     expect(old.some((n) => n.endsWith('.env.local'))).toBe(true);
     expect(old.some((n) => n.endsWith('copied/link-data.json'))).toBe(true);
 
@@ -2178,6 +2198,13 @@ describe('cloud vault restore and verify across two devices', () => {
       expect(fs.existsSync(at(b, 'copied/readme.md'))).toBe(true);
       expect(fs.existsSync(at(b, 'copied/.env.local'))).toBe(false);
       expect(fs.existsSync(at(b, 'copied/link-data.json'))).toBe(false);
+      const placed = filesBelow(at(b, 'copied'));
+      expect([...placed].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+      expect([...placed.keys()].filter((f) => f.startsWith('plain/')).sort()).toEqual(
+        Object.keys(NO_LOGINS)
+          .map((name) => `plain/${name}`)
+          .sort(),
+      );
     }
     // What was held back is no local change of B: a later pull goes on.
     await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
@@ -3603,6 +3630,42 @@ describe('cloud vault global scope', () => {
     for (const t of journal) {
       expect(homeSql<{ n: number }>(a, `SELECT count(*) AS n FROM ${t}`)).toEqual([{ n: 1 }]);
     }
+  });
+
+  it('a snapshot of the CLEO home holds no login file, whatever its name (T16873)', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    await seedHome(a, ['p1']);
+    const own = Object.entries(CLEO_HOME_LOGINS).filter(
+      ([name]) => !fs.existsSync(path.join(a.home, name)),
+    );
+    plant(a.home, Object.fromEntries(own));
+    plant(path.join(a.home, 'copied/named'), LOGINS_BY_NAME);
+    plant(path.join(a.home, 'copied/text'), LOGINS_BY_CONTENT);
+    plant(path.join(a.home, 'copied/plain'), NO_LOGINS);
+    const pushed = await on(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    expect(pushed.status).toBe('pushed');
+    const head = fake.stream(HOME_STREAM).checkpoints.at(-1);
+    if (!head || !fake.escrow) throw new Error('fixture');
+    const gz = path.join(base, 'home-logins.tar.gz');
+    fs.writeFileSync(
+      gz,
+      openAead(
+        nexusHomeDataKey(fake.escrow.mk),
+        fake.blobs.get(head.blobSha256)?.bytes ?? Buffer.alloc(0),
+        'checkpoint',
+        `checkpoint/v2\n${head.streamId}\n${head.checkpointId}\n${head.coversSeq}`,
+      ),
+    );
+    const dir = path.join(base, 'home-logins');
+    fs.mkdirSync(dir);
+    await tarExtract({ file: gz, cwd: dir });
+    const files = filesBelow(dir);
+    expect([...files].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+    for (const name of Object.keys(NO_LOGINS))
+      expect(
+        [...files.keys()].some((f) => f.endsWith(`copied/plain/${name}`)),
+        name,
+      ).toBe(true);
   });
 
   it('the pushing device verifies match; a later heartbeat then reads ahead (T13852)', async () => {
