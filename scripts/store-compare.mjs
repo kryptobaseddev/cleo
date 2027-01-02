@@ -1178,11 +1178,7 @@ export function compareStores(opts) {
   const directories = {};
   const directoryDetail = {};
   for (const kind of ['blobs', 'attachments']) {
-    const result = compareDirs(
-      before.other[`${kind}-a`],
-      before.other[`${kind}-b`],
-      opts.maxKeys,
-    );
+    const result = compareDirs(before.other[`${kind}-a`], before.other[`${kind}-b`], opts.maxKeys);
     directories[kind] = result ? result.summary : null;
     if (result) directoryDetail[kind] = result.detail;
   }

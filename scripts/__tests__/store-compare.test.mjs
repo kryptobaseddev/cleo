@@ -501,7 +501,10 @@ describe('store-compare', () => {
       [contentless.byName.get('x').class, contentless.byName.get('x').rebuildable],
       ['fts-unproven', false],
     );
-    assert.match(contentless.res.summary.comparison.coverage.blocking[0], /not in a rebuildable class/);
+    assert.match(
+      contentless.res.summary.comparison.coverage.blocking[0],
+      /not in a rebuildable class/,
+    );
 
     // Content-bearing on one side only: its text cannot be compared on both sides.
     const oneSided = classes(`CREATE VIRTUAL TABLE x USING fts5(body)`, 'SELECT 1');
@@ -1062,7 +1065,10 @@ describe('store-compare', () => {
     assert.match(artifact.inputCheckNote, /does not attest final input integrity/);
     assert.equal(artifact.inputsUnchangedPreWrite, true);
     assert.equal('inputsUnchanged' in artifact.comparison, false);
-    assert.match(ok.stderr, /final verdict: differences-found \(exit 1\); inputs unchanged after the run: true[^\n]*\n$/);
+    assert.match(
+      ok.stderr,
+      /final verdict: differences-found \(exit 1\); inputs unchanged after the run: true[^\n]*\n$/,
+    );
 
     // The exported API enforces the same isolation as the CLI.
     const inside = join(dir, 'api-detail.json');
@@ -1071,8 +1077,7 @@ describe('store-compare', () => {
       /refusing --detail .* is inside the directory holding input A/,
     );
     assert.throws(
-      () =>
-        compareStores({ a, b, detail: `${b}-wal`, maxKeys: DEFAULT_MAX_KEYS, startedAt: 't' }),
+      () => compareStores({ a, b, detail: `${b}-wal`, maxKeys: DEFAULT_MAX_KEYS, startedAt: 't' }),
       /input B -wal sidecar path/,
     );
     assert.equal(existsSync(inside), false);
@@ -1191,7 +1196,6 @@ describe('store-compare', () => {
     assert.equal(edited.comparison.inputs.directories.blobsA.unchanged, false);
   });
 
-
   it('canonicalises database paths and checks sidecars beside both names', () => {
     const real = caseDir();
     const links = outDir();
@@ -1219,7 +1223,10 @@ describe('store-compare', () => {
     assert.equal(existsSync(`${alias}-wal`), false);
     const hiddenWal = runJson(alias, clean);
     assert.equal(hiddenWal.status, 4, hiddenWal.stderr);
-    assert.match(hiddenWal.summary.comparison.coverage.blocking[0], /^A: a 21-byte -wal sidecar exists;/);
+    assert.match(
+      hiddenWal.summary.comparison.coverage.blocking[0],
+      /^A: a 21-byte -wal sidecar exists;/,
+    );
     assert.equal(hiddenWal.summary.comparison.inputs.a.before.sidecars['-wal'].exists, true);
     rmSync(`${db}-wal`);
 
@@ -1227,7 +1234,10 @@ describe('store-compare', () => {
     writeFileSync(`${db}-journal`, 'j');
     const hiddenJournal = runJson(clean, alias);
     assert.equal(hiddenJournal.status, 4);
-    assert.match(hiddenJournal.summary.comparison.coverage.blocking[0], /^B: a -journal sidecar exists \(/);
+    assert.match(
+      hiddenJournal.summary.comparison.coverage.blocking[0],
+      /^B: a -journal sidecar exists \(/,
+    );
     rmSync(`${db}-journal`);
 
     // Sidecars beside the alias name are checked too.
@@ -1256,7 +1266,10 @@ describe('store-compare', () => {
     const linked = runJson(hard, clean);
     assert.equal(linked.status, 0, linked.stderr);
     assert.equal(linked.summary.comparison.inputs.a.hardLinks, 2);
-    assert.match(linked.summary.comparison.coverage.gaps[0], /^A: the database file has 2 hard links/);
+    assert.match(
+      linked.summary.comparison.coverage.gaps[0],
+      /^A: the database file has 2 hard links/,
+    );
     assert.match(linked.stderr, /warning: A: the database file has 2 hard links/);
     const strict = runJson(hard, clean, [...fullInputs(links), '--require-complete']);
     assert.equal(strict.status, 4);
@@ -1264,7 +1277,6 @@ describe('store-compare', () => {
     rmSync(hard);
     assert.equal(runJson(db, clean, [...fullInputs(outDir()), '--require-complete']).status, 0);
   });
-
 
   it('reads FTS options only from top-level, unquoted arguments', () => {
     const base = 'CREATE TABLE base (id INTEGER PRIMARY KEY, body TEXT)';
@@ -1362,5 +1374,4 @@ describe('store-compare', () => {
     assert.deepEqual([contentless.x.class, contentless.x.rebuildable], ['fts-unproven', false]);
     assert.equal(contentless.res.status, 4);
   });
-
 });
