@@ -440,6 +440,27 @@ export function restoreEvictedMemoriesNative(
   });
 }
 
+/**
+ * Write how far a learning step has come (T16864), in the transaction of the changes it stands for.
+ * `brain_schema_meta` belongs to this store file alone and never syncs.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param key - The step's key.
+ * @param mark - The place.
+ * @example
+ * ```ts
+ * writePlasticityMarkNative(nativeDb, 'plasticity:counted-stdp', '3955');
+ * ```
+ */
+export function writePlasticityMarkNative(nativeDb: DatabaseSync, key: string, mark: string): void {
+  nativeDb
+    .prepare(
+      `INSERT INTO main.brain_schema_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(key, mark);
+}
+
 /** The supersession links one `decision-store` call asks for (T15658). */
 export interface DecisionLinks {
   /** Decision the stored one replaces. */
