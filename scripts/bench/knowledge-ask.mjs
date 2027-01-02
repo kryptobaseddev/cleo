@@ -295,7 +295,10 @@ async function call({ binary, program, model, system }, prompt) {
   );
   const from = performance.now();
   try {
-    const child = spawn(binary, PROGRAMS[program].args({ model, beside, system }), { cwd: empty, env });
+    const child = spawn(binary, PROGRAMS[program].args({ model, beside, system }), {
+      cwd: empty,
+      env,
+    });
     const output = { stdout: '', stderr: '' };
     for (const name of ['stdout', 'stderr']) {
       child[name].setEncoding('utf8').on('data', (data) => {
