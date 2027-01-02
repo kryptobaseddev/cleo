@@ -210,8 +210,8 @@ fn gaps_of(language: &str) -> &'static [&'static str] {
         "go" => &[
             "Names of imported packages are guessed from their paths, which the import says",
             "Uses of types are read from code only, not from comments or tags",
-            "Keys in a value whose type is not declared in the same file are read as uses, though \
-             they may be fields",
+            "Keys in a value whose type is not declared in the same file are bound like uses, and \
+             marked, since they may be fields",
         ],
         "rust" => &["Uses of types inside of macros and of cfg_attr are not read"],
         "java" => &["Uses of types in comments are not read"],
@@ -628,7 +628,7 @@ fn scalar_length(text: &str) -> usize {
 }
 
 /// Replaces comments and final commas by spaces, outside of texts.
-fn without_comments(text: &str) -> String {
+pub(crate) fn without_comments(text: &str) -> String {
     let mut clean: Vec<char> = Vec::with_capacity(text.len());
     let mut rest = text.trim_start_matches('\u{FEFF}').chars().peekable();
     let mut comma = None;

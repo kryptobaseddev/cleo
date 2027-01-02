@@ -1,7 +1,7 @@
 //! Code mapping core: finds the files of a project, parses them and lists their
 //! symbols and references.
 //!
-//! [`scan`] is the one entry. It reads the ignore rules of Git, hashes every
+//! [`scan`] comes first. It reads the ignore rules of Git, hashes every
 //! file, parses the code with grammars that are compiled into the crate, and
 //! gives plain data: [`ScanResult`]. It opens no database, uses no network and
 //! starts no process but `git`.
@@ -14,7 +14,10 @@
 //! 3. A tree is parsed and walked once. The reader of the language says what
 //!    each node means; scopes, ids and places are the same for all languages.
 //! 4. Names are bound by the scopes of the file. What another file declares is
-//!    left open, for the step that looks at all files together.
+//!    left open.
+//!
+//! [`resolve()`] looks at all files together and gives the [`Graph`]: what uses
+//! what, how sure that is, and every reference that stays open with the reason.
 
 mod cache;
 mod context;
@@ -23,6 +26,7 @@ mod facts;
 mod git;
 mod grammar;
 mod languages;
+mod resolve;
 mod rules;
 mod scan;
 mod sql;
@@ -38,6 +42,10 @@ pub use facts::{
     SymbolKind, TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 pub use languages::language_of_path;
+pub use resolve::{
+    Counts, Doubts, Edge, EdgeKind, Evidence, Gap, Graph, Node, OpenKind, OpenReason,
+    OpenReference, ResolveOptions, resolve,
+};
 pub use scan::{
     DEFAULT_MAX_SOURCE_BYTES, DEFAULT_PARSE_TIMEOUT_MS, OnCache, OnProgress, ScanOptions,
     ScanResult, ScanSummary, ScannedFile, scan,
@@ -88,10 +96,10 @@ pub enum ScanError {
         message: String,
     },
     /// The host cancelled the run.
-    #[error("the scan was cancelled")]
+    #[error("the run was cancelled")]
     Cancelled,
     /// The time the host gave was over.
-    #[error("the scan did not end in its time")]
+    #[error("the run did not end in its time")]
     Deadline,
 }
 
@@ -118,8 +126,8 @@ impl ScanError {
                  set CLEO_NEXUS_GIT_TIMEOUT_MS to a higher number of milliseconds"
             }
             Self::Threads { .. } => "Ask for fewer threads, or end other programs",
-            Self::Cancelled => "Start the scan again. What was read is in the cache",
-            Self::Deadline => "Allow more time, or scan again: what was read is in the cache",
+            Self::Cancelled => "Start the run again. What was read is in the cache",
+            Self::Deadline => "Allow more time, or start again: what was read is in the cache",
         }
     }
 }

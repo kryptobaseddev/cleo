@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 
 use nexus_core::{
-    Access, Binding, Call, FileFacts, Receiver, ScanOptions, ScanResult, ScannedFile, TypeHint,
-    scan,
+    Access, Binding, Call, EdgeKind, FileFacts, Graph, Receiver, ResolveOptions, ScanOptions,
+    ScanResult, ScannedFile, TypeHint, resolve, scan,
 };
 use tempfile::TempDir;
 
@@ -59,6 +59,91 @@ pub fn read(path: &str, source: &str) -> ScannedFile {
     let mut result = scan_all(folder.path());
     assert_eq!(result.files.len(), 1, "{:?}", result.left_out);
     result.files.remove(0)
+}
+
+/// A project with its edges.
+pub struct Resolved {
+    pub folder: TempDir,
+    pub scan: ScanResult,
+    pub graph: Graph,
+}
+
+/// Scans a project with these files and resolves its references.
+pub fn resolved(files: &[(&str, &str)]) -> Resolved {
+    let folder = project(files);
+    let scan = scan_all(folder.path());
+    let graph = resolve(folder.path(), &scan, &ResolveOptions::default()).unwrap();
+    Resolved {
+        folder,
+        scan,
+        graph,
+    }
+}
+
+impl Resolved {
+    pub fn id(&self, node: u32) -> String {
+        self.graph.id(&self.scan, node)
+    }
+
+    pub fn node(&self, id: &str) -> u32 {
+        let found = self.graph.node(&self.scan, id);
+        found.unwrap_or_else(|| panic!("no node {id}"))
+    }
+
+    /// Edges as `source kind target confidence`, without those that only say
+    /// where things stand.
+    pub fn edges(&self) -> Vec<String> {
+        let says_place = |kind| {
+            matches!(
+                kind,
+                EdgeKind::Contains
+                    | EdgeKind::Defines
+                    | EdgeKind::HasMethod
+                    | EdgeKind::HasProperty
+            )
+        };
+        let edges = self.graph.edges.iter();
+        edges
+            .filter(|edge| !says_place(edge.kind))
+            .map(|edge| {
+                let (source, target) = (self.id(edge.source), self.id(edge.target));
+                let confidence = edge.evidence.confidence();
+                format!("{source} {} {target} {confidence}", word(&edge.kind))
+            })
+            .collect()
+    }
+
+    /// Open references as `source relation name: reason [candidates]`.
+    pub fn open(&self) -> Vec<String> {
+        let open = self.graph.open.iter();
+        open.map(|one| {
+            let candidates = self.graph.candidates[one.candidates as usize].iter();
+            let candidates: Vec<String> = candidates.map(|node| self.id(*node)).collect();
+            format!(
+                "{} {} {}: {} [{}]",
+                self.id(one.source),
+                word(&one.relation),
+                self.graph.names[one.name as usize],
+                word(&one.reason),
+                candidates.join(", ")
+            )
+        })
+        .collect()
+    }
+
+    /// Who uses a symbol, as `source kind`.
+    pub fn users(&self, id: &str) -> Vec<String> {
+        let node = self.node(id);
+        let edges = self.graph.edges.iter().filter(|edge| edge.target == node);
+        let uses = edges.filter(|edge| {
+            !matches!(
+                edge.kind,
+                EdgeKind::Defines | EdgeKind::HasMethod | EdgeKind::HasProperty
+            )
+        });
+        uses.map(|edge| format!("{} {}", self.id(edge.source), word(&edge.kind)))
+            .collect()
+    }
 }
 
 pub fn facts(file: &ScannedFile) -> &FileFacts {

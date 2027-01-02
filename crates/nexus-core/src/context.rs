@@ -15,7 +15,7 @@ use crate::facts::{
     TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 use crate::grammar::{F, Grammar, K};
-use crate::text::{LineIndex, escape_part, first_sentence, type_name};
+use crate::text::{LineIndex, escape_part, first_sentence, returned_type, type_name};
 
 /// Marks a number that points to nothing.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -429,9 +429,11 @@ impl<'t> Context<'t> {
     }
 
     pub(crate) fn interned_hint(&mut self, hint: Option<Hint<'t>>) -> Option<TypeHint> {
+        // What the name means is known at the end of the file.
         hint.map(|(origin, text)| TypeHint {
             origin,
             name: self.name(text),
+            binding: Binding::Unbound,
         })
     }
 
@@ -590,6 +592,7 @@ impl<'t> Context<'t> {
             body_start: end as u32,
             params: Vec::new(),
             return_type: None,
+            returns: None,
             value_type: None,
             doc,
         });
@@ -655,9 +658,18 @@ impl<'t> Context<'t> {
         if text.is_empty() || text.len() > TYPE_TEXT_LIMIT {
             return;
         }
+        self.set_returns(index, returned_type(text));
         let text = self.name(text);
         if let Some(symbol) = self.symbol_mut(index) {
             symbol.return_type = Some(text);
+        }
+    }
+
+    /// Stores the name of the type that a call gives.
+    pub(crate) fn set_returns(&mut self, index: u32, name: Option<&'t str>) {
+        let hint = self.interned_hint(name.map(|name| (TypeOrigin::Written, name)));
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.returns = hint;
         }
     }
 
@@ -994,8 +1006,8 @@ impl<'t> Context<'t> {
             .insert((node.start_byte() as u32, node.end_byte() as u32));
     }
 
-    /// Drops the access at a node if the type turns out to be a struct of this
-    /// file: then the name is one of its fields.
+    /// Notes that the name at a node is a key in a value of this type. If the
+    /// type is a struct, the name is one of its fields.
     pub(crate) fn field_if_struct(&mut self, node: Node<'_>, made: &'t str) {
         self.maybe_fields.insert(node.start_byte() as u32, made);
     }
@@ -1140,6 +1152,13 @@ impl<'t> Context<'t> {
                 type_hint: None,
             },
         }
+    }
+
+    /// The chain of a value without a name of which only the type may be known.
+    pub(crate) fn typed_chain(&mut self, hint: Option<Hint<'t>>) -> Chain {
+        let mut chain = Self::expression_chain();
+        chain.receiver.type_hint = self.interned_hint(hint);
+        chain
     }
 
     /// The chain of a value that has no name.
@@ -1386,18 +1405,28 @@ impl<'t> Context<'t> {
                 .iter()
                 .any(|import| import.kind == ImportKind::Wildcard);
         let sequential = language.is_sequential();
-        for (number, reference) in std::mem::take(&mut self.references).into_iter().enumerate() {
+        self.settle_hints();
+        for (number, mut reference) in std::mem::take(&mut self.references).into_iter().enumerate()
+        {
             // A name in very deep nesting asks every scope above it.
             if number % 256 == 255 && is_over() {
                 return Err(Stopped);
             }
-            if let Some(made) = self.maybe_fields.get(&reference.from).copied()
-                && let Some(at) = self.resolve_path(reference.scope, made)
-                && self.symbol_kind(at) == Some(SymbolKind::Struct)
-            {
-                continue;
+            let mut key_of = None;
+            if let Some(made) = self.maybe_fields.get(&reference.from).copied() {
+                let known = self.resolve_path(reference.scope, made);
+                if known.and_then(|at| self.symbol_kind(at)) == Some(SymbolKind::Struct) {
+                    let hint = Some((TypeOrigin::Constructed, made));
+                    reference.receiver = Some(self.typed_chain(hint).receiver);
+                    reference.start = Start::Expression;
+                    reference.what = Use::Access {
+                        mode: AccessMode::Write,
+                    };
+                } else {
+                    key_of = Some(self.name(made));
+                }
             }
-            self.bind(reference, sequential, keep_unbound);
+            self.bind(reference, key_of, sequential, keep_unbound);
         }
         self.settle_type_owners();
         self.place();
@@ -1638,7 +1667,54 @@ impl<'t> Context<'t> {
         Binding::OwnType(this)
     }
 
-    fn bind(&mut self, reference: Reference, sequential: bool, keep_unbound: bool) {
+    /// Binds the types of properties and results.
+    fn settle_hints(&mut self) {
+        for index in 0..self.facts.symbols.len() {
+            let symbol = &self.facts.symbols[index];
+            let (value, returns) = (symbol.value_type, symbol.returns);
+            let this = symbol.owner.unwrap_or(NONE);
+            let scope = self.extras[index].scope;
+            let value = value.map(|hint| self.bound_hint(hint, scope, this, NONE, false));
+            let returns = returns.map(|hint| self.bound_hint(hint, scope, this, NONE, false));
+            let symbol = &mut self.facts.symbols[index];
+            (symbol.value_type, symbol.returns) = (value, returns);
+        }
+    }
+
+    /// Says what the first name of a type hint means.
+    fn bound_hint(
+        &mut self,
+        hint: TypeHint,
+        scope: u32,
+        this: u32,
+        position: u32,
+        sequential: bool,
+    ) -> TypeHint {
+        let text = self.facts.name(hint.name);
+        let first = text.split(['.', ':']).next().unwrap_or(text);
+        let is_own = matches!(first, "this" | "self" | "Self" | "super");
+        let wanted = match hint.origin {
+            TypeOrigin::Written => meaning::TYPE,
+            TypeOrigin::Returned if first.len() == text.len() => meaning::CALL,
+            TypeOrigin::Constructed | TypeOrigin::Returned => meaning::VALUE | meaning::TYPE,
+        };
+        let name = self.names.get(first).copied();
+        let mut binding = name.map_or(Binding::Unbound, |name| {
+            self.look_up(scope, name, wanted, position, sequential).0
+        });
+        if binding == Binding::Unbound && is_own && this != NONE {
+            binding = self.own_type(this);
+        }
+        TypeHint { binding, ..hint }
+    }
+
+    fn bind(
+        &mut self,
+        reference: Reference,
+        key_of: Option<NameId>,
+        sequential: bool,
+        keep_unbound: bool,
+    ) {
         let Reference {
             what,
             name,
@@ -1664,7 +1740,9 @@ impl<'t> Context<'t> {
             (binding, _) => binding,
         };
         if let Some(receiver) = &mut receiver {
-            receiver.type_hint = receiver.type_hint.or(hint);
+            let hint = receiver.type_hint.or(hint);
+            receiver.type_hint =
+                hint.map(|hint| self.bound_hint(hint, scope, this, from, sequential));
         }
         let place = Place {
             start: from,
@@ -1709,12 +1787,13 @@ impl<'t> Context<'t> {
                     Binding::Unbound => is_plain && !keep_unbound,
                     _ => false,
                 };
-                if !says_nothing {
+                if !says_nothing || key_of.is_some() {
                     self.facts.accesses.push(Access {
                         owner: caller,
                         name,
                         receiver,
                         mode,
+                        key_of,
                         binding,
                         place,
                     });

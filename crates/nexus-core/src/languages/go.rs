@@ -7,7 +7,7 @@ use crate::facts::{
     AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin,
 };
 use crate::grammar::{F, K};
-use crate::text::bracket_type_name;
+use crate::text::{bracket_type_name, first_result};
 
 /// The reader.
 pub(crate) struct Go;
@@ -360,7 +360,12 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
 /// Stores parameters, result and body of a function.
 fn signature<'t>(cx: &mut Context<'t>, node: Node<'t>, index: u32) {
     cx.set_body(index, cx.field(node, F::Body));
-    cx.set_return_type(index, cx.field(node, F::Result));
+    let result = cx.field(node, F::Result);
+    cx.set_return_type(index, result);
+    cx.set_returns(
+        index,
+        result.and_then(|result| first_result(cx.text(result))),
+    );
     let list = cx.field(node, F::Parameters).map(|list| cx.children(list));
     for one in list.unwrap_or_default() {
         let written = cx.field(one, F::Type);
@@ -590,7 +595,7 @@ fn field_keys<'t>(cx: &mut Context<'t>, body: Node<'t>, made: Node<'t>) {
         let kind = made.map_or(K::Other, |made| cx.kind(made));
         // A type of this file may be declared further down.
         let named = made
-            .filter(|_| matches!(kind, K::TypeIdentifier | K::GenericType))
+            .filter(|_| matches!(kind, K::TypeIdentifier | K::GenericType | K::QualifiedType))
             .and_then(|made| bracket_type_name(cx.text(made)));
         for one in cx.children(body) {
             let (key, value) = match cx.kind(one) {

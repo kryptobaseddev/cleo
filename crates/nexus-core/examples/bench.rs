@@ -1,4 +1,5 @@
-//! Scans a folder and prints one JSON object with sizes, times and memory.
+//! Scans a folder, resolves its references, and prints one JSON object with
+//! sizes, times and memory.
 //!
 //! `cargo run --release -p nexus-core --example bench -- <folder> [threads]`
 //!
@@ -11,7 +12,9 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
-use nexus_core::{Cache, FileStatus, ScanOptions, ScanResult, scan};
+use nexus_core::{
+    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, resolve, scan,
+};
 
 type Counts = BTreeMap<String, usize>;
 
@@ -27,6 +30,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let (mut first, first_ms) = timed(root, &options)?;
     let peak = peak_memory();
+    let (edges, peak_with_edges) = resolved(root, &first, threads)?;
     let mut full_ms = vec![first_ms];
     for _ in 0..2 {
         full_ms.push(timed(root, &options)?.1);
@@ -90,11 +94,75 @@ fn main() -> Result<(), Box<dyn Error>> {
         "sameResult": first.files == second.files,
         "cacheBytes": cache_bytes,
         "peakMemoryBytes": peak,
+        "resolve": edges,
+        "peakMemoryBytesWithEdges": peak_with_edges,
         "threads": if threads == 0 { cores } else { threads },
         "cores": cores,
     });
     println!("{report:#}");
     Ok(())
+}
+
+/// Resolves three times and describes the edges.
+fn resolved(
+    root: &Path,
+    scan: &ScanResult,
+    threads: usize,
+) -> Result<(serde_json::Value, Option<u64>), Box<dyn Error>> {
+    let options = ResolveOptions {
+        threads,
+        ..ResolveOptions::default()
+    };
+    let (mut times, mut graph) = (Vec::new(), Graph::default());
+    let mut peak = None;
+    for _ in 0..3 {
+        drop(std::mem::take(&mut graph));
+        let start = Instant::now();
+        graph = resolve(root, scan, &options)?;
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        peak = peak.or_else(peak_memory);
+    }
+    let mut edges: BTreeMap<String, BTreeMap<u8, usize>> = BTreeMap::new();
+    for edge in &graph.edges {
+        let of_kind = edges.entry(text_of(&edge.kind)?).or_default();
+        *of_kind.entry(edge.evidence.confidence()).or_default() += 1;
+    }
+    let mut open = Counts::new();
+    for one in &graph.open {
+        *open.entry(text_of(&one.reason)?).or_default() += 1;
+    }
+    let of_kind = |kind| {
+        let same = graph.open.iter().filter(|one| one.reason.kind() == kind);
+        same.count()
+    };
+    let sum = |count: fn(&nexus_core::Counts) -> u32| -> u64 {
+        graph.counts.iter().map(|one| u64::from(count(one))).sum()
+    };
+    let report = serde_json::json!({
+        "ms": times,
+        "nodes": graph.nodes.len(),
+        "edges": graph.edges.len(),
+        "edgesByKindAndConfidence": edges,
+        "open": graph.open.len(),
+        "openByReason": open,
+        "ambiguous": of_kind(OpenKind::Ambiguous),
+        "unresolved": of_kind(OpenKind::Unresolved),
+        "unmodeledSource": of_kind(OpenKind::UnmodeledSource),
+        "candidateLists": graph.candidates.len(),
+        "candidates": graph.candidates.iter().map(Vec::len).sum::<usize>(),
+        "external": sum(|one| one.external),
+        "shadowed": sum(|one| one.shadowed),
+        "dynamic": sum(|one| one.dynamic),
+        "unknown": sum(|one| one.unknown),
+        "gaps": graph.gaps,
+    });
+    Ok((report, peak))
+}
+
+/// The word that a value has in JSON.
+fn text_of(value: &impl serde::Serialize) -> Result<String, Box<dyn Error>> {
+    let value = serde_json::to_value(value)?;
+    Ok(value.as_str().unwrap_or("?").to_owned())
 }
 
 fn timed(root: &Path, options: &ScanOptions<'_>) -> Result<(ScanResult, f64), Box<dyn Error>> {

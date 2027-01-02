@@ -3,7 +3,7 @@
 use tree_sitter::Node;
 
 use crate::context::{
-    Context, Extract, Hint, NONE, PEEL_LIMIT, Root, ScopeKind, Step, Target, meaning,
+    Chain, Context, Extract, Hint, NONE, PEEL_LIMIT, Root, ScopeKind, Step, Target, meaning,
 };
 use crate::facts::{
     AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, NameId, SymbolKind, TypeOrigin,
@@ -206,6 +206,11 @@ impl Extract for JavaScript {
             }
         }
         inner
+    }
+
+    /// Scripts that are no modules share their names.
+    fn sees_other_files(&self) -> bool {
+        true
     }
 
     fn hint<'t>(&self, cx: &Context<'t>, node: Node<'t>) -> Option<Hint<'t>> {
@@ -649,6 +654,42 @@ fn bound_names<'t>(cx: &Context<'t>, pattern: Node<'t>) -> Vec<Bound<'t>> {
     names
 }
 
+/// Lists the properties that a pattern takes out of a value, and whether they
+/// are those of the value itself and not of something in it.
+fn taken_keys<'t>(cx: &Context<'t>, pattern: Node<'t>) -> Vec<(Node<'t>, bool)> {
+    let mut keys = Vec::new();
+    let mut open = vec![(pattern, 0_u8)];
+    while let Some((node, depth)) = open.pop() {
+        match cx.kind(node) {
+            K::ShorthandPropertyIdentifierPattern => keys.push((node, depth == 1)),
+            K::PairPattern => {
+                keys.extend(cx.field(node, F::Key).map(|key| (key, depth == 1)));
+                open.extend(cx.field(node, F::Value).map(|value| (value, depth)));
+            }
+            K::AssignmentPattern | K::ObjectAssignmentPattern => {
+                open.extend(cx.field(node, F::Left).map(|left| (left, depth)));
+            }
+            K::ObjectPattern | K::ArrayPattern | K::RestPattern => {
+                let depth = depth.saturating_add(1);
+                open.extend(cx.children(node).into_iter().rev().map(|one| (one, depth)));
+            }
+            _ => {}
+        }
+    }
+    keys
+}
+
+/// Records that a pattern reads a property. A computed key has no name.
+fn take<'t>(cx: &mut Context<'t>, key: Node<'t>, chain: Chain) {
+    let name = match cx.kind(key) {
+        K::String => cx.unquoted(key),
+        _ => cx.text(key),
+    };
+    if is_path(name) {
+        cx.access(name, Some(chain), AccessMode::Read, key);
+    }
+}
+
 fn declare_pattern<'t>(
     cx: &mut Context<'t>,
     pattern: Node<'t>,
@@ -657,6 +698,10 @@ fn declare_pattern<'t>(
     hint: Option<Hint<'t>>,
 ) {
     let is_name = cx.kind(pattern) == K::Identifier;
+    for (key, is_outer) in taken_keys(cx, pattern) {
+        let chain = cx.typed_chain(hint.filter(|_| is_outer));
+        take(cx, key, chain);
+    }
     for bound in bound_names(cx, pattern) {
         cx.declare_local(scope, bound.name, kind, hint.filter(|_| is_name));
     }
@@ -921,9 +966,16 @@ fn variable<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
         cx.push_prefix(text);
         return;
     }
-    let hint = written(cx, node)
-        .or_else(|| value.and_then(|value| language.hint(cx, value)))
-        .filter(|_| is_name);
+    let hint = written(cx, node).or_else(|| value.and_then(|value| language.hint(cx, value)));
+    for (key, is_outer) in taken_keys(cx, name) {
+        // `const { a } = b` reads `b.a`. A written type says more than that.
+        let chain = match value.filter(|_| is_outer && cx.field(node, F::Type).is_none()) {
+            Some(value) => cx.chain(language, value),
+            None => cx.typed_chain(hint.filter(|_| is_outer)),
+        };
+        take(cx, key, chain);
+    }
+    let hint = hint.filter(|_| is_name);
     let is_top = cx.is_top();
     let statement = cx.path.last().map_or("", |level| cx.text(level.node));
     // What `using` declares is not assigned again either.

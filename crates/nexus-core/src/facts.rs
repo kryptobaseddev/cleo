@@ -103,6 +103,8 @@ pub struct TypeHint {
     pub origin: TypeOrigin,
     /// Name of the type, or of the function for [`TypeOrigin::Returned`].
     pub name: NameId,
+    /// Meaning of the first name of it. A type parameter `T` is no class `T`.
+    pub binding: Binding,
 }
 
 /// One parameter of a function.
@@ -148,6 +150,8 @@ pub struct Symbol {
     pub params: Vec<Param>,
     /// Return type as written.
     pub return_type: Option<NameId>,
+    /// Type of the value that a call gives: `User` for `Promise<User>`.
+    pub returns: Option<TypeHint>,
     /// What is known about the type of a property, constant or variable.
     pub value_type: Option<TypeHint>,
     /// First sentence of the comment above, at most 200 characters.
@@ -363,6 +367,9 @@ pub struct Access {
     pub receiver: Option<Receiver>,
     /// Mode.
     pub mode: AccessMode,
+    /// The name is a key in a value of this type of Go. If that is a struct, it
+    /// names a field and not what the binding says.
+    pub key_of: Option<NameId>,
     /// Meaning of the name, or of the first name of the receiver.
     pub binding: Binding,
     /// Place.
@@ -503,6 +510,7 @@ impl FileFacts {
             symbol.owner_type.iter_mut().for_each(&mut visit);
             symbol.return_type.iter_mut().for_each(&mut visit);
             symbol.doc.iter_mut().for_each(&mut visit);
+            hint(&mut symbol.returns, &mut visit);
             hint(&mut symbol.value_type, &mut visit);
             for param in &mut symbol.params {
                 visit(&mut param.name);
@@ -529,6 +537,7 @@ impl FileFacts {
         }
         for access in &mut self.accesses {
             visit(&mut access.name);
+            access.key_of.iter_mut().for_each(&mut visit);
             receiver(&mut access.receiver, &mut visit);
         }
         for one in &mut self.type_uses {
@@ -552,18 +561,23 @@ impl FileFacts {
             Binding::Ambiguous(at) => (at as usize) < groups,
             Binding::Unbound | Binding::Local(_) | Binding::Expression => true,
         };
+        let hint = |hint: Option<TypeHint>| hint.is_none_or(|hint| binding(hint.binding));
+        let receiver = |receiver: Option<Receiver>| receiver.is_none_or(|one| hint(one.type_hint));
         sound
-            && self.symbols.iter().all(|one| symbol(one.owner))
+            && self
+                .symbols
+                .iter()
+                .all(|one| symbol(one.owner) && hint(one.value_type) && hint(one.returns))
             && self.imports.iter().all(|one| symbol(one.scope))
             && self.candidates.iter().flatten().all(|at| symbol(Some(*at)))
             && self
                 .calls
                 .iter()
-                .all(|one| symbol(one.caller) && binding(one.binding))
+                .all(|one| symbol(one.caller) && binding(one.binding) && receiver(one.receiver))
             && self
                 .accesses
                 .iter()
-                .all(|one| symbol(one.owner) && binding(one.binding))
+                .all(|one| symbol(one.owner) && binding(one.binding) && receiver(one.receiver))
             && self
                 .type_uses
                 .iter()
@@ -675,6 +689,7 @@ mod tests {
             body_start: 1,
             params: Vec::new(),
             return_type: None,
+            returns: None,
             value_type: None,
             doc: None,
         }

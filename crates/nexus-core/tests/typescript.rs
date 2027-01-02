@@ -208,7 +208,14 @@ function twice() {} function twice() {} twice();
             "file > twice(0) free = one of twice, twice~2",
         ],
     );
-    assert!(accesses(facts).is_empty(), "{:?}", accesses(facts));
+    // A pattern reads what it takes out of a value.
+    assert_eq!(
+        accesses(facts),
+        [
+            "run > read [()].value = expression",
+            "caught > read [()].taken = expression",
+        ]
+    );
 }
 
 #[test]
@@ -299,6 +306,31 @@ fn receivers_say_what_is_known_about_their_type() {
         ],
     );
     assert_eq!(facts.dynamic_calls, 1);
+}
+
+#[test]
+fn patterns_read_the_properties_they_take_out() {
+    let source = "const { a, b: { c }, 'd': [e] } = space;
+function run({ f = 1, ...rest }: Box, g: T) {}
+function typed<T>(h: T) { h.i(); }
+";
+    let file = read("take.ts", source);
+    let facts = facts(&file);
+    let found = accesses(facts);
+    assert_has(
+        &found,
+        &[
+            "file > read [space].a = ?",
+            "file > read [space].b = ?",
+            "file > read [()].c = expression",
+            "file > read [space].d = ?",
+            "run > read [(): written Box].f = expression",
+        ],
+    );
+    assert_eq!(found.len(), 5, "{found:#?}");
+    // A type parameter is no type of this name elsewhere.
+    let hint = facts.calls[0].receiver.unwrap().type_hint.unwrap();
+    assert_eq!(binding(facts, hint.binding), "type_parameter");
 }
 
 #[test]

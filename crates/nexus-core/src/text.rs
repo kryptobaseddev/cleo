@@ -184,6 +184,43 @@ pub(crate) fn type_name(written: &str) -> Option<&str> {
     (starts_well && is_single && !is_list && !rest.starts_with("=>")).then_some(name)
 }
 
+/// Types around the value that a caller works with: one that waits is taken out
+/// with `await`, and a good result with `?`.
+const RESULT_WRAPPERS: &[&str] = &[
+    "Promise<",
+    "PromiseLike<",
+    "Awaitable[",
+    "Coroutine[",
+    "Result<",
+    "io::Result<",
+    "anyhow::Result<",
+    "Option<",
+];
+
+/// Name of the type that a call gives, from the written result.
+pub(crate) fn returned_type(written: &str) -> Option<&str> {
+    let text = written.trim();
+    let inner = RESULT_WRAPPERS
+        .iter()
+        .find_map(|wrapper| text.strip_prefix(wrapper));
+    let Some(inner) = inner else {
+        return type_name(text);
+    };
+    let inner = inner.strip_suffix(['>', ']']).unwrap_or(inner);
+    type_name(inner.split(',').next().unwrap_or(inner))
+}
+
+/// The same for Go. By custom the first of several results is the one that
+/// matters, and a result can have a name.
+pub(crate) fn first_result(written: &str) -> Option<&str> {
+    let text = written.trim();
+    let Some(list) = text.strip_prefix('(') else {
+        return bracket_type_name(text);
+    };
+    let first = list.split([',', ')']).next()?.trim();
+    bracket_type_name(first.rsplit(' ').next().unwrap_or(first))
+}
+
 /// The same for languages that write type arguments in square brackets.
 pub(crate) fn bracket_type_name(written: &str) -> Option<&str> {
     let text = written.trim().trim_start_matches(['*', '&', ' ']);
@@ -251,6 +288,13 @@ mod tests {
         assert_eq!(type_name("[]User"), None);
         assert_eq!(type_name("A | B"), None);
         assert_eq!(type_name("(a: string) => void"), None);
+        assert_eq!(returned_type("Promise<User>"), Some("User"));
+        assert_eq!(returned_type("Result<Self, Error>"), Some("Self"));
+        assert_eq!(returned_type("Promise<User[]>"), None);
+        assert_eq!(returned_type("Promise<A | B>"), None);
+        assert_eq!(first_result("(*Shop, error)"), Some("Shop"));
+        assert_eq!(first_result("(shop *a.Shop, err error)"), Some("a.Shop"));
+        assert_eq!(first_result("[]Shop"), None);
         assert_eq!(bracket_type_name("*Repo[K, V]"), Some("Repo"));
         assert_eq!(bracket_type_name("Optional[User]"), Some("User"));
         assert_eq!(bracket_type_name("map[string]User"), None);
