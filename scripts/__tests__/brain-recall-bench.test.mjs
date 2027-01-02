@@ -213,6 +213,11 @@ describe('scoreAnswers', () => {
     });
   });
 
+  it('records nonfinite numbers as malformed misses', () => {
+    const score = scoreAnswers(QS, { a: Number.NaN, b: Infinity, n: -Infinity });
+    expect(score).toMatchObject({ complete: false, tp: 0, fp: 0, miss: 3, tn: 0, precision: null });
+  });
+
   it('treats missing answers as misses, with precision undefined', () => {
     const s = scoreAnswers(QS, {});
     expect(s).toMatchObject({ tp: 0, fp: 0, miss: 3, tn: 0, recall: 0, precision: null });

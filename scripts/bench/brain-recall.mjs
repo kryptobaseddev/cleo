@@ -298,7 +298,7 @@ export function scoreAnswers(questions, answers) {
   const perQuestion = questions.map((q) => {
     const raw = answers?.[q.id];
     const a =
-      typeof raw === 'string' || typeof raw === 'number' ? String(raw).trim().toLowerCase() : '';
+      typeof raw === 'string' || Number.isFinite(raw) ? String(raw).trim().toLowerCase() : '';
     let verdict;
     if (!a) {
       complete = false;
