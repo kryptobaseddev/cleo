@@ -161,6 +161,10 @@ describe('AgentMBX MBXRPC1 client', () => {
         request['verb'] === 'version'
           ? { agentmbx: '0.5.93', rpc: [1], verbs: ['version', 'inbox', 'future.verb'] }
           : [{ id: 'm1', subject: 'hello' }],
+      ...(request['verb'] === 'inbox' && {
+        stages: { 'send: insert message': 0.38225 },
+        mono: { in: 100.5, out: 101.5 },
+      }),
     }));
     try {
       expect(await server.client.capabilities()).toMatchObject({
@@ -174,7 +178,12 @@ describe('AgentMBX MBXRPC1 client', () => {
           verb: 'inbox',
           args: { as: 'worker', all: true, limit: 50 },
         }),
-      ).toEqual({ ok: true, data: [{ id: 'm1', subject: 'hello' }] });
+      ).toEqual({
+        ok: true,
+        data: [{ id: 'm1', subject: 'hello' }],
+        stages: { 'send: insert message': 0.38225 },
+        mono: { in: 100.5, out: 101.5 },
+      });
       expect(server.connections()).toBe(2);
       expect(server.requests).toHaveLength(2);
       expect(server.requests[1]).toMatchObject({
@@ -184,6 +193,41 @@ describe('AgentMBX MBXRPC1 client', () => {
         deadline_ms: 100,
       });
       expect(typeof server.requests[1]?.['id']).toBe('string');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('ignores malformed optional timing metadata without invalidating pooled calls', async () => {
+    const server = await fixture(
+      (request) => ({
+        v: 1,
+        id: request['id'],
+        ok: true,
+        data:
+          request['verb'] === 'version'
+            ? { agentmbx: '0.5.124', rpc: [1], rpc_revision: 1, verbs: [...allVerbs] }
+            : request['verb'] === 'status'
+              ? { state: 'bound' }
+              : [],
+        ...(request['verb'] === 'inbox' && {
+          stages: { 'send: insert message': 'not-a-number' },
+          mono: { in: 'not-a-number', out: 101.5 },
+        }),
+      }),
+      true,
+    );
+    try {
+      expect(await server.client.capabilities()).toMatchObject({ rpcRevision: 1 });
+      expect(await server.client.call({ verb: 'inbox', args: {} })).toEqual({
+        ok: true,
+        data: [],
+      });
+      expect(await server.client.call({ verb: 'status', args: {} })).toEqual({
+        ok: true,
+        data: { state: 'bound' },
+      });
+      expect(server.connections()).toBe(2);
     } finally {
       await server.close();
     }

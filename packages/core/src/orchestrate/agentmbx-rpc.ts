@@ -46,6 +46,10 @@ export interface MbxRpcSuccess {
   ok: true;
   /** The same data the corresponding CLI `--json` call returns. */
   data: unknown;
+  /** Optional daemon stage durations in milliseconds, when MBX_RPC_STAGES is enabled. */
+  stages?: Record<string, number>;
+  /** Optional daemon receipt and response-encoding marks on its monotonic clock. */
+  mono?: { in: number; out: number };
 }
 
 /** A daemon refusal or operation failure. */
@@ -223,6 +227,30 @@ function parseCapabilities(data: unknown): MbxRpcCapabilities | null {
   return { agentmbx, rpc, rpcRevision, verbs: supported };
 }
 
+function parseStages(value: unknown): Record<string, number> | undefined {
+  if (
+    !isRecord(value) ||
+    Object.values(value).some((ms) => typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
+  ) {
+    return undefined;
+  }
+  return value as Record<string, number>;
+}
+
+function parseMono(value: unknown): { in: number; out: number } | undefined {
+  const receivedIn = isRecord(value) ? value['in'] : undefined;
+  const receivedOut = isRecord(value) ? value['out'] : undefined;
+  if (
+    typeof receivedIn !== 'number' ||
+    !Number.isFinite(receivedIn) ||
+    typeof receivedOut !== 'number' ||
+    !Number.isFinite(receivedOut)
+  ) {
+    return undefined;
+  }
+  return { in: receivedIn, out: receivedOut };
+}
+
 function parseResponse(encoded: string, id: string): MbxRpcResult {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
     throw new Error('AgentMBX RPC returned invalid base64'); // @sync-invariant none:input-shape AgentMBX response validation does not mutate CLEO state
@@ -231,7 +259,11 @@ function parseResponse(encoded: string, id: string): MbxRpcResult {
   if (!isRecord(value) || value['v'] !== 1 || value['id'] !== id) {
     throw new Error('AgentMBX RPC returned a version or correlation mismatch'); // @sync-invariant none:input-shape correlation validation does not mutate CLEO state
   }
-  if (value['ok'] === true && 'data' in value) return { ok: true, data: value['data'] };
+  if (value['ok'] === true && 'data' in value) {
+    const stages = parseStages(value['stages']);
+    const mono = parseMono(value['mono']);
+    return { ok: true, data: value['data'], ...(stages && { stages }), ...(mono && { mono }) };
+  }
   if (value['ok'] === false && isRecord(value['error'])) {
     const error = value['error'];
     if (

@@ -1,0 +1,111 @@
+{
+  "schema": "cleo.agentmbx-benchmark-lock/v1",
+  "task": "T16155",
+  "createdAt": "2026-12-28T02:39:23Z",
+  "status": "pending-cleo-candidate-artifact",
+  "benchmarkExecuted": false,
+  "execution": {
+    "authorized": false,
+    "guardVerifiedAt": "2026-12-28T03:51:53Z",
+    "guardEvidence": "Pending lock previously exited 1 before results.jsonl or load.log was created. Missing-lock refusal, distinct-version and nonempty-pin checks, current main-cut CI/smoke/restart/continuity requirements, report-digest verification, transport/hardware/workload comparability, direct/group stage-sample requirements, npm-package sourcing, and per-artifact integrity/shasum/candidate-commit checks were added on 2026-12-28; static syntax passes, but the new guards have not been executed.",
+    "hold": "Wait for the CLEO lead's Mac-free notice, then run T15638 first and this A/B alone afterward.",
+    "forbiddenCandidateSources": [
+      "candidate/v2026.12.20-pack",
+      "v2026.12.20-canary.0",
+      "candidate-f349200340a93caa24137232222fda30c3fe5b22",
+      "f349200340a93caa24137232222fda30c3fe5b22"
+    ],
+    "outputDirectory": "temp/T15057/agentmbx-0.5.124-clean-ab",
+    "runCommand": "OUT_DIR=temp/T15057/agentmbx-0.5.124-clean-ab CANDIDATE_VERSION=0.5.124 bash scripts/bench/agentmbx-run-ab.sh",
+    "analyzeCommand": "BENCH_ROOT=temp/T15057/agentmbx-0.5.124-clean-ab CANDIDATE_VERSION=0.5.124 node scripts/bench/agentmbx-analyze-ab.mjs",
+    "requiredReports": 10,
+    "quietWindow": "Three consecutive load-average samples at or below 4.0 with no pnpm build or CLEO build/full-build process, followed by exclusive execution."
+  },
+  "hardware": {
+    "cpu": "Apple M5 Pro",
+    "memoryBytes": 68719476736,
+    "os": "macOS",
+    "architecture": "arm64"
+  },
+  "workload": {
+    "payloadBytes": 1024,
+    "backlog": 1000,
+    "history": 10000,
+    "concurrency": 1,
+    "warmupRuns": 1,
+    "durability": "agentmbx-default-transaction",
+    "runs": [10, 50],
+    "transportBaseline": "cli",
+    "transportCandidate": "mbxrpc1-pooled",
+    "ordering": "Interleaved 0.5.104 and 0.5.124 with fresh same-session 0.5.104 CLI controls; N=10 and N=50 analyzed separately."
+  },
+  "agentmbx": {
+    "baseline": {
+      "version": "0.5.104",
+      "tarball": "https://registry.npmjs.org/agentmbx/-/agentmbx-0.5.104.tgz",
+      "integrity": "sha512-pm6Dtb0yMO0KuTKK8SyDbvOamu4N9d9yRRxLp4twnQ5jvZCwe+Y+1T0W6Jz34PFPh/8tX370+2RGGhz3WGmzvg==",
+      "shasum": "f2a1dc95627c631a228d84489df99872253dec5a"
+    },
+    "candidate": {
+      "version": "0.5.124",
+      "gitTag": "v0.5.124",
+      "gitCommit": "e9079d58ca0894e0c631462b23d3e6a401f7a82f",
+      "releaseUrl": "https://github.com/kryptobaseddev/agentmbx/releases/tag/v0.5.124",
+      "publishedAt": "2026-12-27T23:54:46Z",
+      "tarball": "https://registry.npmjs.org/agentmbx/-/agentmbx-0.5.124.tgz",
+      "integrity": "sha512-r06lztbSjV5ANSfeOXGPtCVlOYzmuMl3PsAFANwwmjvcWopTpOzQKjbDTGJPsq/4V3P8Djal/uDEE5wUN1HO4Q==",
+      "shasum": "69b180c9df744d3a6d58c0608cf791649b3f3668"
+    }
+  },
+  "cleo": {
+    "plannedVersion": "2026.12.20",
+    "releaseMethod": "cleo release cut from main",
+    "sourceHead": null,
+    "mainCiRun": null,
+    "macSmokeEvidence": null,
+    "restartTrialEvidence": null,
+    "continuityAncestryVerified": false,
+    "continuityPrs": [3717, 3720, 3722, 3724],
+    "releasedVersion": null,
+    "releasedCommit": null,
+    "packageTarball": null,
+    "packageIntegrity": null,
+    "finalizeBeforeRun": "Populate every current-candidate evidence field from the new main cut, packed candidate and installed-release receipts. Verify the release commit contains the continuity PRs and that main CI, Mac smoke and T15638 passed. The superseded #3701 evidence does not qualify this run."
+  },
+  "supersededCleoCandidates": [
+    {
+      "sourceHead": "053068a94ef5054ee46078c452a21c6257e405f1",
+      "releasePrepareRun": 52206432414,
+      "releasePrepareState": "completed successfully; all eight test shards, lint, typecheck and build passed",
+      "bumpPr": 3701,
+      "bumpHead": "f349200340a93caa24137232222fda30c3fe5b22",
+      "bumpCiRun": 52214004495,
+      "bumpCiState": "success; no failed checks at bumpHead",
+      "continuityAncestryVerified": true,
+      "continuityPrs": [3506, 3507, 3509, 3510, 3511],
+      "releaseBumpChanges": "21 package version fields changed from sourceHead to bumpHead; no other files changed",
+      "disposition": "Closed unmerged at 2026-12-28T05:53:37Z after failing the T15638 restart trial; no tag or publication. Historical evidence only."
+    }
+  ],
+  "sources": {
+    "runAbSha256": "fa0f367ccd8368db65a26da909acf37fedc61ca4e4ffdec49105c69b19ab119d",
+    "previousRunAbSha256": "37c061e1dcba998e8296862949c09ca991cdb1cef0c41194ae86e74c53a9c70b",
+    "runAbSha256Reason": "Require a lock before any writes; validate distinct versions and nonempty pins; require current main-cut CI, smoke, restart and continuity receipts while rejecting superseded candidates; verify every report's digest, transport, hardware, workload and direct/group stage samples; require npm-package reports matching each side's integrity, shasum and candidate commit before appending results.",
+    "analyzerSha256": "d514b3f1ab4ffb000137c48c928cb404ab6b40a152d59a6cc2f73a0b651c6aac",
+    "previousAnalyzerSha256": "b9acb25ed641254365210eaf4c30c0e8a43deb8f18465ccd32a8442b5a24ef95",
+    "benchmarkSha256": "678aad46d79b8eec186885d279bd4f5b434694345d8be87241917f6ee670312f",
+    "previousBenchmarkSha256": "34f73a6d4bc5a2fa43e610562f30b77c1f04b92a80fd02eee36daf12b0dad6cf",
+    "benchmarkSourceBranch": "task/T15057-stage-evidence",
+    "storedBaselineSha256": "58ad1a9982cce6fff14c91d14a9f909653d63814b4802805b9479dbc8edb1202"
+  },
+  "acceptance": {
+    "directAndGroupFreshCliP95Speedup": 100,
+    "storedBaselineIsSupportingEvidenceOnly": true,
+    "reportSeparately": ["throughput", "p99Ms", "harnessCpuMs", "harnessMaxRssBytes", "storeBytes", "walBytes"],
+    "requiredDeliveryLoss": 0,
+    "requiredFactsVerified": 10000,
+    "allReplayRowsRequireStableIdsAndExactBodies": true,
+    "tokenReductionTargetPct": 50,
+    "realHarnessSelectionAndRecallRemainSeparateUnprovenCriteria": true
+  }
+}
