@@ -78,11 +78,9 @@ export const RESOURCE_CLASSES: readonly ResourceClass[] = Object.freeze([
 export const RESOURCE_DEFERRED_CODE = 'E_RESOURCE_DEFERRED' as const;
 
 /**
- * `cleo run --wait` (and a queued evidence run): memory pressure held the
- * queue above the refuse line while CLEO itself held nothing, for two notice
- * intervals. The pressure is another program's, so waiting longer is not a
- * plan: the verdict names those programs ({@link ExternalPressureDetails}).
- * Nothing was started.
+ * Memory pressure prevented admission. Queued runs waited two notice
+ * intervals with no CLEO holders. A spawn can be refused immediately,
+ * even during a CLEO build. See {@link ExternalPressureDetails}.
  *
  * @task T14282
  */
@@ -213,8 +211,7 @@ export interface ResourceDeferral {
 }
 
 /**
- * One process (or aggregated multi-process app) outside CLEO holding the memory
- * behind an {@link RESOURCE_EXTERNAL_PRESSURE_CODE} verdict.
+ * One process (or aggregated multi-process app) sampled at refusal.
  *
  * @task T14282
  */
@@ -234,17 +231,16 @@ export interface ExternalPressureProcess {
 }
 
 /**
- * Why admission gave up on a wait: pressure from processes outside CLEO
- * ({@link RESOURCE_EXTERNAL_PRESSURE_CODE}).
+ * Pressure readings at refusal ({@link RESOURCE_EXTERNAL_PRESSURE_CODE}).
  *
  * @task T14282
  */
 export interface ExternalPressureDetails {
-  /** The largest memory users outside CLEO, largest first; empty when none could be listed. */
+  /** Memory users, largest first. Empty when none could be listed. */
   readonly topProcesses: readonly ExternalPressureProcess[];
-  /** Always `null`: CLEO cannot say when another program frees its memory. */
+  /** Always `null` because the time of relief is unknown. */
   readonly expectedAdmitAt: null;
-  /** How long the run waited before the verdict. */
+  /** Zero for an immediate spawn refusal, which does not establish process ownership. */
   readonly waitedMs: number;
   /** The memory gate's readings at the verdict. */
   readonly memoryPressure: MemoryPressureReading;
