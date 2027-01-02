@@ -1211,8 +1211,18 @@ describe('copy-only whole-store repair', () => {
     expect(check.prepare("SELECT id FROM tasks_tasks WHERE id='T950009'").get()).toBeUndefined();
     check.close();
     const { enforceBackupByteCap } = await import('../backup-sidecar.js');
-    const rotation = enforceBackupByteCap(join(env.cleoDir, 'backups', 'sqlite'), 0);
-    expect(rotation.removed.flatMap((r) => r.files)).toContain(basename(newer));
+    const capOfZero = () => enforceBackupByteCap(join(env.cleoDir, 'backups', 'sqlite'), 0);
+    // Rolled back on purpose, but no other copy holds a task: it stays, also with no room at all.
+    expect(capOfZero().kept).toContainEqual(
+      expect.objectContaining({
+        set: 'vacuum-20261114-000000',
+        reason: 'the newest backup that holds any: 1 task(s)',
+      }),
+    );
+    expect(existsSync(newer)).toBe(true);
+    // The rollback alone does not hold it: it goes once a newer copy holds a task.
+    copyFileSync(newer, join(env.cleoDir, 'backups', 'sqlite', 'tasks-20261116-000000.db'));
+    expect(capOfZero().removed.flatMap((r) => r.files)).toContain(basename(newer));
     expect(existsSync(newer)).toBe(false);
   });
 

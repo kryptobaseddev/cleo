@@ -54,7 +54,7 @@ import type {
   StoreTableHighWater,
 } from '@cleocode/contracts/db-recovery.js';
 import { getCleoHome } from '@cleocode/paths';
-import { forgetReleasedContent } from './backup-sidecar.js';
+import { forgetReleasedContent, isUnfinishedCopy } from './backup-sidecar.js';
 import { inspectStoreRestoreIntent, repairFileHash } from './restore-marker.js';
 import { loadSqliteVecExtension, openNativeDatabase } from './sqlite-native.js';
 
@@ -774,7 +774,8 @@ export function collectStoreSnapshotCandidates(target: string): SnapshotCandidat
         !/^(?:cleo|tasks|brain|conduit|nexus|global|skills|telemetry|signaldock)(?:\.db[.-]|-.*\.db$)/.test(
           name,
         ) ||
-        /pre-restore|\.restoring(?:\.|$)|\.tmp(?:[.-]|$)|(?:-wal|-shm|-journal|\.json)$/.test(name)
+        /pre-restore|\.restoring(?:\.|$)|\.json$/.test(name) ||
+        isUnfinishedCopy(name)
       )
         continue;
       const path = join(directory, name);

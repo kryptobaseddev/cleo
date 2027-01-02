@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,12 +28,15 @@ import {
   openDualScopeDb,
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
+import { fingerprintTable } from '../migration-safety.js';
 import {
   nameCopy,
+  OPEN_TABLES,
   planMigrationSnapshot,
   syncCopy,
   writeMigrationSnapshot,
 } from '../pre-repair-snapshot.js';
+import { repairStore } from '../repair-store.js';
 import { WRITER_LEASES_TABLE } from '../writer-lease-schema.js';
 import { runRacingChildren } from './race-store-children.js';
 
@@ -379,5 +382,109 @@ describe.each([
     await open();
     await open();
     expect(made()).toHaveLength(4);
+  });
+});
+
+describe.each([
+  'global',
+  'project',
+] as const)('a %s store put back from its migration copy, which has no lock records', (scope) => {
+  const business = ['note', 'brain_observations', scope === 'global' ? 'office' : 'tasks_tasks'];
+  let project: string;
+  let file: string;
+  let copy: string;
+  let before: Record<string, unknown>;
+
+  /** Count and digest of every ordinary table but those of the locks. */
+  const contents = () =>
+    raw(file, (db) =>
+      Object.fromEntries(
+        db
+          .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%'",
+          )
+          .all()
+          .map((row) => String(row['name']))
+          .filter((name) => !OPEN_TABLES.has(name))
+          .map((name) => {
+            const { count, hash } = fingerprintTable(db, name, Number.MAX_SAFE_INTEGER);
+            return [name, { count, hash }];
+          }),
+      ),
+    );
+  const businessRows = () =>
+    raw(file, (db) => business.map((name) => db.prepare(`SELECT * FROM ${name}`).all()));
+  const locks = (path: string) =>
+    raw(path, (db) => fingerprintTable(db, WRITER_LEASES_TABLE).count);
+
+  beforeEach(async () => {
+    project = join(root, 'project');
+    for (const dir of ['.cleo', '.git']) mkdirSync(join(project, dir), { recursive: true });
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    file = scope === 'global' ? store : resolveDualScopeDbPath('project', project);
+    expect(file.startsWith(root)).toBe(true);
+    const open = async () => {
+      await (scope === 'global' ? openDualScopeDb('global') : openDualScopeDb('project', project));
+      _resetDualScopeDbCache();
+    };
+    await open();
+    raw(file, (db) => {
+      db.exec(
+        `CREATE TABLE note (id INTEGER PRIMARY KEY, t TEXT);
+         CREATE INDEX note_t ON note (t);
+         INSERT INTO note (t) VALUES ('one'), ('two');
+         INSERT INTO brain_observations (id, type, title, narrative, content_hash, source_type, quality_score, created_at)
+         VALUES ('G-1', 'context', 'kept', 'text', 'h1', 'agent', 0.7, '2026-10-05 10:00:00');
+         INSERT INTO ${WRITER_LEASES_TABLE}
+           (scope, lane, holder_id, holder_pid, epoch, acquired_at, heartbeat_at, ttl_ms, active)
+         VALUES ('${scope}', 'bulk', 'pid-1:bulk', 1, 1, 1, 1, 1, 0)`,
+      );
+      if (scope === 'project')
+        db.exec(
+          `INSERT INTO tasks_tasks (id, title, description, status, priority, created_at)
+           VALUES ('T1', 'kept', 'work', 'pending', 'medium', '2026-10-05T10:00:00.000Z')`,
+        );
+    });
+    await open(); // gives the rows above their identity, as a repair would
+    raw(file, (db) => {
+      copy = writeMigrationSnapshot(db, planMigrationSnapshot(db, file), 'before an update');
+    });
+    before = contents();
+    expect(Object.keys(before)).toEqual(expect.arrayContaining(business));
+    expect(locks(file)).toBeGreaterThan(0);
+    expect(locks(copy)).toBe(0);
+  });
+
+  it('comes back whole by the restore of a backup id', async () => {
+    raw(file, (db) => {
+      db.exec("DROP TABLE note; UPDATE brain_observations SET title = 'changed'");
+      if (scope === 'project') db.exec('DELETE FROM tasks_tasks');
+    });
+    expect(contents()).not.toEqual(before);
+    const backupId = basename(copy).slice('cleo.db.'.length);
+    const result = await restoreBackupById(project, { backupId, scope, cwd: project });
+    expect(result.store).toMatchObject({ restored: true, scope });
+    expect(contents()).toEqual(before);
+  });
+
+  it('comes back whole by the repair that an open of a damaged store starts', async () => {
+    const rows = businessRows();
+    const page = raw(file, (db) =>
+      Number(
+        db.prepare("SELECT rootpage FROM sqlite_schema WHERE name = 'note_t'").get()?.['rootpage'],
+      ),
+    );
+    writeFileSync(file, readFileSync(file).fill(0, (page - 1) * 4096, page * 4096));
+    const receipt = await repairStore({
+      scope,
+      projectRoot: project,
+      cwd: project,
+      openTime: true,
+    });
+    expect(receipt).toMatchObject({ status: 'repaired', snapshot: copy, possibleLoss: false });
+    expect(businessRows()).toEqual(rows);
+    expect(raw(file, (db) => db.prepare('PRAGMA integrity_check').get())).toEqual({
+      integrity_check: 'ok',
+    });
   });
 });

@@ -109,6 +109,20 @@ export function newestBackupsFirst(backupDir: string, names: readonly string[]):
  */
 const TEMP_SNAPSHOT_RE = /\.db\.tmp-(\d+)(?:-journal|-wal|-shm)?$/;
 
+/**
+ * Whether a file name is that of a copy still being written, or of a SQLite sidecar:
+ * `<name>.tmp`, `<name>.tmp-<pid>`, `<store>.import-tmp-<ms>`, `<store>.recovery-tmp`,
+ * and `-wal`, `-shm`, `-journal` of any file. Such a file is no backup, however whole
+ * it looks: its writer renames or deletes it, and a sweep deletes what a dead one left
+ * (T16817). Every other name counts: the types of backups are open, and older versions
+ * and people gave names no list has. So does `tmp-<stamp>`, a backup of a type `tmp`.
+ *
+ * @param name - The file name.
+ */
+export function isUnfinishedCopy(name: string): boolean {
+  return /\.(?:import-|recovery-)?tmp(?:$|[.-](?!\d{8}-\d{6}$))|-(?:wal|shm|journal)$/.test(name);
+}
+
 /** Age after which any temp snapshot is a leftover, even if its pid was reused. */
 const TEMP_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
 
@@ -190,14 +204,14 @@ export function rotateBackupDir(
     // canonical (`YYYYMMDD-HHmmss`) or legacy-ISO (`YYYY-MM-DDTHH-MM-SS-mmmZ`).
     // Excludes:
     //   - `.meta.json` sidecars (filtered explicitly below)
-    //   - `.tmp` partial writes
+    //   - copies still being written ({@link isUnfinishedCopy})
     //   - vacuum-snapshot files (`tasks-YYYYMMDD-HHmmss.db`, `brain-...`) —
     //     those start with the prefix, not `.<file>.${backupType}-`.
     const escapedType = backupType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const ownedPattern = new RegExp(`\\.${escapedType}-`);
     const groups = new Map<string, { names: string[]; madeAt: number }>();
     for (const f of readdirSync(backupDir)) {
-      if (f.endsWith('.meta.json') || f.endsWith('.tmp') || !ownedPattern.test(f)) continue;
+      if (f.endsWith('.meta.json') || isUnfinishedCopy(f) || !ownedPattern.test(f)) continue;
       // A pinned backup (T12535) is never rotated and does not count toward the cap.
       if (isPinnedBackup(backupDir, f, backupType)) continue;
       const id = backupIdOf(f, backupType) ?? f;
@@ -242,12 +256,12 @@ export function rotateBackupDir(
       const oldest = files.shift();
       if (!oldest) break;
       for (const name of oldest.names) {
-        const reason =
-          held?.lastContent(name) ??
-          (name.startsWith('cleo.db.')
-            ? snapshotRecoveryReason(join(backupDir, '..', '..', 'cleo.db'), join(backupDir, name))
-            : undefined);
-        if (reason) retained[name] = reason;
+        // The rows that are missing first: that it is the newest copy does not tell them.
+        const recovery = name.startsWith('cleo.db.')
+          ? snapshotRecoveryReason(join(backupDir, '..', '..', 'cleo.db'), join(backupDir, name))
+          : undefined;
+        const reasons = [recovery, held?.lastContent(name)].filter(Boolean);
+        if (reasons.length > 0) retained[name] = reasons.join('; ');
       }
       if (oldest.names.some((name) => retained[name])) {
         getLogger('backup-rotation').warn(
@@ -624,7 +638,7 @@ export function pinBackup(snapshotPath: string, backupType: string, reason: stri
     writeBackupSidecar(backupDir, {
       backupId: id,
       type: current?.type ?? backupType,
-      timestamp: current?.timestamp ?? statSync(snapshotPath).mtime.toISOString(),
+      timestamp: current?.timestamp ?? new Date(backupMadeAt(backupDir, id, file)).toISOString(),
       ...(current?.note !== undefined ? { note: current.note } : {}),
       files: current?.files ?? [file.slice(0, file.length - id.length - 1)],
       pinned: true,
@@ -993,7 +1007,7 @@ function storeCopyId(name: string): string | null {
   const vacuum = /^[a-z][a-z0-9_-]*-(\d{8}-\d{6})\.db$/.exec(name)?.[1];
   if (vacuum !== undefined) return `session-end-${vacuum}`;
   const typed = /^(?:cleo|tasks|brain)\.db\.(.+)$/.exec(name)?.[1];
-  return typed === undefined || /(?:\.tmp|-wal|-shm|-journal)$/.test(typed) ? null : typed;
+  return typed === undefined || isUnfinishedCopy(name) ? null : typed;
 }
 
 /**
@@ -1330,9 +1344,9 @@ export function unpinBackup(
   const { pinnedReason: _dropped, ...kept } = current ?? {
     backupId: id,
     type: backupType,
-    timestamp: existsSync(snapshotPath)
-      ? statSync(snapshotPath).mtime.toISOString()
-      : new Date().toISOString(),
+    timestamp: new Date(
+      existsSync(snapshotPath) ? backupMadeAt(backupDir, id, file) : Date.now(),
+    ).toISOString(),
     files: [file.slice(0, file.length - id.length - 1)],
   };
   const sidecar: BackupSidecar = {
@@ -1666,7 +1680,7 @@ export function enforceBackupByteCap(
     (opts.probe !== undefined || !/\.db(\.|-|$)/.test(name) || copyVerified(join(backupDir, name)));
   // Sorted: readdir order differs by filesystem, and the plan must not.
   const names = readdirSync(backupDir)
-    .filter((n) => !n.endsWith('.tmp'))
+    .filter((n) => !isUnfinishedCopy(n))
     .sort();
   const size = (name: string): number => {
     try {

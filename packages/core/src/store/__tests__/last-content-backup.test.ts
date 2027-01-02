@@ -4,6 +4,7 @@
  * cap, the session-end retention, `admin cleanup backups` and the legacy prune.
  */
 
+import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -16,9 +17,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { writeSourceLoader } from '../../__tests__/source-loader.js';
 import { pruneLegacyBackups } from '../../doctor/legacy-backups.js';
 import {
   createBackup,
@@ -26,19 +29,30 @@ import {
   keepBackup,
   listSystemBackups,
   releaseBackup,
+  restoreBackupById,
 } from '../../system/backup.js';
 import { cleanupSystem } from '../../system/cleanup.js';
 import {
+  backupStampTime,
   droppedContentNotice,
   enforceBackupByteCap,
   forgetReleasedContent,
   formatBackupTimestamp,
   keepBackupSet,
+  pinBackup,
   releaseBackupSet,
+  removeDeadTempSnapshots,
   rotateBackupDir,
+  unpinBackup,
   whyBackupStays,
 } from '../backup-sidecar.js';
-import { getDualScopeNativeDb, openDualScopeDb } from '../dual-scope-db.js';
+import {
+  _resetDualScopeDbCache,
+  getDualScopeNativeDb,
+  openDualScopeDb,
+  resolveDualScopeDbPath,
+} from '../dual-scope-db.js';
+import { planMigrationSnapshot, writeMigrationSnapshot } from '../pre-repair-snapshot.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getDb, getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { listSqliteBackups, vacuumIntoBackup } from '../sqlite-backup.js';
@@ -246,6 +260,51 @@ describe('rotation of made-up backups', () => {
     });
     rotateBackupDir(dir, 2, 'snapshot');
     expect(left()).toEqual(ids.slice(2));
+  });
+
+  it('counts every name but that of a copy still being written', () => {
+    const stays = (name: string) => {
+      store(join(dir, name), 1);
+      const why = whyBackupStays(dir, name.replace(/^(?:cleo|tasks)\.db\./, ''));
+      rmSync(join(dir, name));
+      return why !== null;
+    };
+    for (const name of [
+      'cleo.db.snapshot-20260101-000000',
+      'cleo.db.snapshot-20260101-000000-2',
+      'cleo.db.snapshot-2026-05-12T00-33-56-575Z',
+      'cleo.db.pre-restore-20260101-000000-1a2b3c4d-5e6f',
+      'cleo.db.tmp-20260101-000000',
+      'tasks.db.pre-migration.1767225600000',
+      'cleo.db.by-hand',
+    ])
+      expect(stays(name), name).toBe(true);
+    for (const name of [
+      'cleo.db.tmp-4242',
+      'cleo.db.tmp-4242-journal',
+      'cleo.db.snapshot-20260101-000000.4242-1a2b3c4d.tmp',
+      'cleo.db.snapshot-20260101-000000.4242-1a2b3c4d.tmp-journal',
+      'cleo.db.pre-restore-20260101-000000-1a2b3c4d-5e6f-wal',
+    ])
+      expect(stays(name), name).toBe(false);
+
+    // Nor does one take a place of the rotation.
+    const ids = [2, 1].map((age) => backup(age, 5));
+    writeFileSync(join(dir, `cleo.db.${ids[1]}.4242-1a2b3c4d.tmp-journal`), 'x');
+    rotateBackupDir(dir, 2, 'snapshot');
+    expect(left()).toEqual(expect.arrayContaining(ids));
+  });
+
+  it('dates a pin and a release without a record by the name, in a folder copied today', () => {
+    const ids = [20, 10].map((age) => backup(age, 5, 'migration'));
+    for (const id of ids) rmSync(join(dir, `${id}.meta.json`));
+    const [pinned = '', released = ''] = ids;
+    pinBackup(join(dir, `cleo.db.${pinned}`), 'migration', 'kept');
+    unpinBackup(join(dir, `cleo.db.${released}`), 'migration', 'done');
+    for (const id of ids)
+      expect(JSON.parse(readFileSync(join(dir, `${id}.meta.json`), 'utf-8')).timestamp).toBe(
+        backupStampTime(id.slice('migration-'.length)).toISOString(),
+      );
   });
 
   it('holds against the byte cap, across kinds, and takes no room of the others', () => {
@@ -589,5 +648,117 @@ describe('backups of a real store', () => {
     expect(said[0]).toContain(`--scope global --id ${good.backupId}`);
     expect(said.slice(1)).toEqual([undefined, undefined]);
     expect(existsSync(join(good.path, `cleo.db.${good.backupId}`))).toBe(true);
+  });
+
+  describe.each([
+    'project',
+    'global',
+  ] as const)('a copy of the %s store that got no name', (scope) => {
+    let file: string;
+    let folder: string;
+
+    beforeEach(() => {
+      file = resolveDualScopeDbPath(scope, env.tempDir);
+      expect(file.startsWith(env.tempDir)).toBe(true);
+      folder = join(dirname(file), 'backups', 'sqlite');
+    });
+    afterEach(() => _resetDualScopeDbCache());
+
+    const handle = async () => {
+      const db =
+        scope === 'project'
+          ? getNativeTasksDb(env.tempDir)
+          : getDualScopeNativeDb(await openDualScopeDb('global'));
+      if (!db) throw new Error('no native handle');
+      return db;
+    };
+    const fill = async (n: number) => {
+      if (scope === 'project')
+        await seedTasks(env.accessor, [{ id: `T00${n}`, title: `task ${n}`, type: 'task' }]);
+      else
+        (await handle()).exec(
+          `INSERT INTO brain_observations (id, type, title, narrative, content_hash, source_type, quality_score, created_at) VALUES ('O-${n}', 'discovery', 't', 'n', 'h${n}', 'manual', 0.5, '2026-12-01 00:00:00')`,
+        );
+    };
+    const lose = async () =>
+      scope === 'project' ? wipe() : (await handle()).exec('DELETE FROM brain_observations');
+    const add = () =>
+      scope === 'project'
+        ? createBackup(env.tempDir, { maxSnapshots: 2 })
+        : createGlobalBackup({ maxSnapshots: 2 });
+    const unnamed = () => readdirSync(folder).filter((name) => /\.tmp-\d+$/.test(name));
+    const table = scope === 'project' ? 'tasks_tasks' : 'brain_observations';
+    const rows = (path: string) => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.['n']);
+      } finally {
+        db.close();
+      }
+    };
+
+    it('does not stand for the good one when its process died, and the good one restores', async () => {
+      await fill(1);
+      const { backupId } = await add();
+      const good = join(folder, `cleo.db.${backupId}`);
+      // The real writer, killed after VACUUM INTO and before the rename.
+      const child = spawnSync(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(writeSourceLoader(env.tempDir)).href,
+          '--input-type=module',
+          '-e',
+          `import { DatabaseSync } from 'node:sqlite';
+          import { planMigrationSnapshot, writeMigrationSnapshot } from ${JSON.stringify(new URL('../pre-repair-snapshot.ts', import.meta.url).href)};
+          const file = ${JSON.stringify(file)};
+          const db = new DatabaseSync(file);
+          const exec = db.exec.bind(db);
+          db.exec = (sql) => {
+            exec(sql);
+            if (sql.startsWith('VACUUM INTO')) process.kill(process.pid, 'SIGKILL');
+          };
+          writeMigrationSnapshot(db, planMigrationSnapshot(db, file), 'killed');`,
+        ],
+        { encoding: 'utf-8', timeout: 60_000 },
+      );
+      expect(unnamed(), child.stderr).toHaveLength(1);
+      expect(rows(join(folder, unnamed()[0] ?? ''))).toBe(1);
+
+      await lose();
+      for (let i = 0; i < 4; i++) await add();
+      expect(existsSync(good)).toBe(true);
+      removeDeadTempSnapshots(folder);
+      expect(unnamed()).toEqual([]);
+      expect(existsSync(good)).toBe(true);
+
+      resetDbState();
+      _resetDualScopeDbCache();
+      expect(rows(file)).toBe(0);
+      await restoreBackupById(env.tempDir, { backupId, scope, cwd: env.tempDir });
+      expect(rows(file)).toBe(1);
+    }, 120_000);
+
+    it('does not stand for the good one while another process rotates, and then it fails', async () => {
+      await fill(1);
+      const { backupId } = await add();
+      await lose();
+      for (let i = 0; i < 2; i++) await add();
+      await fill(2);
+      const db = await handle();
+      const failing = {
+        exec: (sql: string) => {
+          db.exec(sql);
+          expect(unnamed()).toHaveLength(1);
+          rotateBackupDir(folder, 2, 'snapshot');
+          throw new Error('database or disk is full');
+        },
+      } as Pick<DatabaseSync, 'exec'> as DatabaseSync;
+      expect(() => writeMigrationSnapshot(failing, planMigrationSnapshot(db, file), 'x')).toThrow(
+        'disk is full',
+      );
+      expect(unnamed()).toEqual([]);
+      expect(rows(join(folder, `cleo.db.${backupId}`))).toBe(1);
+    });
   });
 });

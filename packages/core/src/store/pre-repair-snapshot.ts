@@ -240,8 +240,11 @@ export function rotateMigrationSnapshots(backupDir: string): void {
   applyBackupByteCap(backupDir);
 }
 
-/** Tables every open writes, so they say nothing about a change of the store. */
-const OPEN_TABLES = new Set<string>([WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE]);
+/**
+ * Tables every open writes, so they say nothing about a change of the store. A migration copy has
+ * no rows in them ({@link dropOpenRecords}).
+ */
+export const OPEN_TABLES: ReadonlySet<string> = new Set([WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE]);
 
 const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
