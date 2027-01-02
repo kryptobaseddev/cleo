@@ -24,6 +24,19 @@ afterEach(() => {
 });
 
 describe('memory find authority filters', () => {
+  it('passes the decision query and both scopes to the shared search', async () => {
+    await runCommand(memoryCommand, {
+      rawArgs: ['decision-find', 'AMBER', '--task', 'T101', '--epic', 'T100', '--limit', '1'],
+    });
+    expect(dispatch).toHaveBeenCalledWith(
+      'query',
+      'memory',
+      'decision.find',
+      expect.objectContaining({ query: 'AMBER', taskId: 'T101', epicId: 'T100', limit: 1 }),
+      expect.any(Object),
+    );
+  });
+
   it('dispatches only decisions for --type decision', async () => {
     await runCommand(memoryCommand, { rawArgs: ['find', 'rush', '--type', 'decision'] });
     expect(dispatch).toHaveBeenCalledWith(

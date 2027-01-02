@@ -252,6 +252,9 @@ export class CodexSpawnProvider implements AdapterSpawnProvider {
   /** Cannot remove tools from a spawned agent: a lead spawn is refused (T14357). */
   readonly leadToolStrip = 'unsupported' as const;
 
+  /** A new process waits for its record before the harness runs; Windows has no such gate. */
+  readonly startGate = process.platform !== 'win32';
+
   /** Map of instance IDs to tracked process info. */
   private processMap = new Map<string, TrackedProcess>();
 

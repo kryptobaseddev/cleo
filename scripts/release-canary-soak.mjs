@@ -150,6 +150,8 @@ const SOAK_ACCEPTANCE = 'installs|starts|writes|reads|finds';
  *   and optional timeout. A check without a command only inspects the sandbox.
  * @property {(result: RunResult | null, ctx: SoakContext) => string} verify - Returns a
  *   one-line detail, throws when the check fails.
+ * @property {readonly number[]} [okExits] - Non-zero exits that are an answer; `verify`
+ *   judges them.
  * @property {(result: RunResult) => boolean} [pending] - True when a failed run is
  *   registry propagation, retried through `converge` within the soak's window.
  */
@@ -412,11 +414,15 @@ export const SOAK_CHECKS = Object.freeze([
   {
     name: 'doctor',
     command: (ctx) => [ctx.bin, ['doctor']],
+    // 2 is doctor's verdict "overall: error" (T16481); the names below say why.
+    okExits: [2],
     verify: (result) => {
       const data = successData(result);
       const checks = Array.isArray(data.checks) ? data.checks : [];
       const failed = checks.filter((c) => c?.status === 'fail').map((c) => c.name);
       if (failed.length > 0) throw new Error(`cleo doctor failed: ${failed.join(', ')}`);
+      if (result?.status !== 0)
+        throw new Error(`exited ${result?.status}, but the report names no failing check`);
       const warned = checks.filter((c) => c?.status === 'warn').map((c) => c.name);
       return `cleo doctor: ${checks.length} checks, none failed${warned.length ? ` (warnings: ${warned.join(', ')})` : ''}`;
     },
@@ -571,7 +577,7 @@ export async function soak({
         } else {
           result = once();
         }
-        const problem = exitProblem(result);
+        const problem = check.okExits?.includes(result.status) ? null : exitProblem(result);
         if (problem) throw new Error(`${problem}${retried}`);
       }
       const detail = `${check.verify(result, ctx)}${retried}`;

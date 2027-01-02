@@ -11,7 +11,7 @@
  * @task T12344
  */
 
-import type { LedgerWireValue } from '@cleocode/contracts/ledger';
+import type { LedgerValue, LedgerWireValue } from '@cleocode/contracts/ledger';
 
 /** One column's merged value and the HLC of the write that set it. */
 export interface FieldState {
@@ -130,6 +130,17 @@ export interface TableMergeSpec {
    */
   readonly bookkeeping?: readonly string[];
   /**
+   * Timestamp columns. In an insert they say when that device wrote the row, so
+   * two inserts of one row merge them by LWW without a conflict (T16717).
+   */
+  readonly stamps?: readonly string[];
+  /**
+   * What a column that a delete's before-image leaves out held for its writer:
+   * NULL, or the column's default when the writer's schema was older (T16716).
+   * Columns that never travel, and those whose default is computed, are not listed.
+   */
+  readonly unsent?: Readonly<Record<string, LedgerWireValue>>;
+  /**
    * Columns a terminal status fixes (T13243): whenever the merged `status`
    * column holds a key of `map`, `column` shows the mapped value, so the two
    * never disagree after a race (a task done with stage `cancelled`). The
@@ -151,11 +162,28 @@ export interface TableMergeSpec {
   readonly immutable?: string;
 }
 
+/** One column a transaction wrote. */
+export interface FieldWrite {
+  readonly table: string;
+  readonly uid: string;
+  readonly column: string;
+  readonly hlc: string;
+  readonly value: LedgerValue;
+}
+
 /** The transaction-level context an op is applied in. */
 export interface MergeContext {
   readonly table: TableMergeSpec;
   /** The transaction's `actor.op` (command), which explicit-leave rules read. */
   readonly actorOp?: string | null;
+  /** The replica that wrote the transaction. */
+  readonly writer?: string;
+  /**
+   * Whether exactly this write is on the stream from the very replica its HLC
+   * names, and was judged then; another writer's op that carries it is a
+   * repeat. Without it, or in doubt, a conflict is recorded.
+   */
+  readonly sentByItself?: (write: FieldWrite) => boolean;
 }
 
 /** The kinds of conflict the engine records (`ConflictSummary.byKind`, §3.2). */
@@ -164,9 +192,9 @@ export type MergeConflictKind =
   | 'field'
   /** A typed merge rule refused or overrode a write. */
   | 'typed-rule'
-  /** An update of a row the stream has deleted: the op is voided and stays revivable. */
+  /** An update of a row the stream has deleted (voided, stays revivable), or any op older than the delete (skipped). */
   | 'edit-vs-delete'
-  /** A delete of a row whose fields carry newer writes than the delete. */
+  /** A delete of a row that holds values its writer had not seen. */
   | 'delete-vs-edit'
   /** (applier) A reference to a deleted row: the op is voided and stays revivable. */
   | 'dangling-ref'

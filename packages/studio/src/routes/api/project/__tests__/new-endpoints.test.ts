@@ -164,6 +164,32 @@ describe('POST /api/project/doctor', () => {
     expect(opts?.cwd).toBe(TEST_CTX.projectPath);
   });
 
+  it('returns the report when doctor exits 2 with a success envelope, and only then (T16481)', async () => {
+    const { POST } = await import('../doctor/+server.js');
+    const report = { overall: 'error', checks: [{ name: 'tasks_db', status: 'fail' }] };
+    const exited = (exitCode: number, envelope: Record<string, unknown> | null) => {
+      runCleoCli.mockResolvedValue({ ok: false, envelope, stdout: '', stderr: '', exitCode });
+      return POST(
+        asEvent<typeof POST>({ request: makeRequest({}), locals: { projectCtx: TEST_CTX } }),
+      );
+    };
+
+    const res = await exited(2, { success: true, data: report });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true, data: report });
+
+    for (const [exitCode, envelope] of [
+      [2, { success: false, error: { message: 'refused' } }],
+      [2, null],
+      [1, { success: true, data: report }],
+      [3, { success: false, error: { message: 'store is damaged' } }],
+    ] as const) {
+      const failed = await exited(exitCode, envelope);
+      expect(failed.status).toBe(400);
+      expect((await failed.json()).error.code).toBe('E_DOCTOR_FAILED');
+    }
+  });
+
   it('scopes cwd to the registered project when projectId is supplied', async () => {
     listRegisteredProjects.mockReturnValue([
       {

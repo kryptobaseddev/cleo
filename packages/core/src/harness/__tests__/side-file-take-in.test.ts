@@ -13,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { captureSideFiles, type SaveSideFile, type SideFileCopy } from '../side-file-capture.js';
 import { sideFilesInCommit, takeInSideFiles } from '../side-file-take-in.js';
 
@@ -34,6 +34,7 @@ beforeEach(() => {
   broken = false;
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -184,6 +185,22 @@ describe('sideFilesInCommit', () => {
     execFileSync('git', ['-C', repo, 'add', 'RESUME.md']);
     expect(await commit([...others, path])).toMatchObject([{ path, id: 'id1' }]);
     expect(saved).toHaveLength(1);
+  });
+
+  it('keeps nothing from a worktree of a private project, whatever git tells its hook (T16765)', async () => {
+    const project = join(repo, 'clones', 'other');
+    const tree = join(home, 'Worktrees.noindex', 'p', 'T9');
+    execFileSync('git', ['init', '-q', project]);
+    writeFileSync(join(repo, '.git', 'info', 'exclude'), 'clones/\n');
+    const git = ['-C', project, '-c', 'user.name=a', '-c', 'user.email=a@example.org'];
+    execFileSync('git', [...git, 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', [...git, 'worktree', 'add', '-q', '--detach', tree]);
+    const path = join(tree, 'RESUME.md');
+    writeFileSync(path, 'x');
+    // A commit in a linked worktree names its own repository to the hook.
+    vi.stubEnv('GIT_DIR', join(project, '.git', 'worktrees', 'T9'));
+    expect(await commit([path])).toEqual([{ path, kind: 'resume' }]);
+    expect(saved).toEqual([]);
   });
 
   it('lets it through when the person named it, when observing, off, masked or broken', async () => {

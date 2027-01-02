@@ -31,16 +31,20 @@
  *   the transaction writes. That is deliberate: the command's own cascade
  *   (children restored or reopened with their parent) is part of its
  *   transaction.
- * - **Deletes:** a D removes a live row whatever its HLC, recording the newer
- *   edits it removes. Tombstones never resurrect: an op older than the delete
- *   is skipped; a newer update of a deleted row is voided with an
+ * - **Deletes:** a D removes a live row whatever its HLC, recording the values
+ *   its writer had not seen: newer ones, and those that differ from its
+ *   before-image (T16716). Tombstones never resurrect: an op older than the
+ *   delete is skipped, a newer update of a deleted row is voided, both with an
  *   `edit-vs-delete` conflict. A newer insert re-creates the row (a
  *   natural-key re-add), so a re-insert racing a delete is ORDER-SENSITIVE:
  *   deterministic per stream (§3.5 Rule 1), not order-free, since the row
  *   state keeps no birth HLC to compare the delete against.
  * - **Conflicts are never dropped:** a concurrent divergent edit (the op's
- *   before-image differs from the current value) is recorded whichever side
- *   wins, as is every typed-rule refusal or override, rank-max included.
+ *   before-image differs from the current value, or it has none and its own
+ *   value differs, T16717) is recorded whichever side wins, as is every
+ *   typed-rule refusal or override, rank-max included. A replica's own older
+ *   values are none: it saw them when it wrote on. Under a new id only the
+ *   before-image shows that, because the file may have been put back (T16716).
  * - **Schema skew is refused** explicitly: an op naming a column this schema
  *   lacks is `refused-schema`, never partly applied ({@link checkSchemaVersion}
  *   covers the segment level).
@@ -476,6 +480,60 @@ function ruleVerdict(
   }
 }
 
+/** Whether one replica wrote both HLCs: it had seen the older. A successor may not have (a file put back). */
+function sameReplica(a: string, b: string): boolean {
+  return parseHlc(a).replica === parseHlc(b).replica;
+}
+
+/**
+ * Whether the op repeats a write that another replica sent itself and that was
+ * judged then (a rebind's pinned field). A write the stream never had, such as
+ * an unsent one a new replica id sends on, is judged here.
+ */
+function relayed(op: LedgerOp, column: string, ctx: MergeContext): boolean {
+  const hlc = opFieldHlc(op, column);
+  const value = op.a?.[column];
+  return (
+    value !== undefined &&
+    ctx.writer !== undefined &&
+    parseHlc(hlc).replica !== ctx.writer &&
+    ctx.sentByItself?.({ table: op.t, uid: op.u, column, hlc, value }) === true
+  );
+}
+
+/** Counters merge by delta and bookkeeping is nobody's edit: losing one is no conflict. */
+function isTally(col: string, ctx: MergeContext): boolean {
+  return col in (ctx.table.counters ?? {}) || ctx.table.bookkeeping?.includes(col) === true;
+}
+
+/** Whether a delete removes a live value that its writer had not seen (T16716). */
+function unseenByDelete(op: LedgerOp, col: string, live: FieldState, ctx: MergeContext): boolean {
+  const own = sameReplica(op.h, live.hlc);
+  if (!own && cmp(live.hlc, op.h) > 0) return true;
+  if (isTally(col, ctx)) return false;
+  // Without a before-image nothing shows that another replica's value was seen.
+  if (!op.b) return !own;
+  const before = op.b[col];
+  if (before !== undefined) return !same(before, live.value);
+  // Left out: NULL for the writer, a column its schema lacks, or one never sent.
+  const missing = ctx.table.unsent?.[col];
+  return missing !== undefined && live.value !== null && !same(missing, live.value);
+}
+
+/** The values an op older than the row's delete would have written, and nobody saw (T16716). */
+function lostToDelete(op: LedgerOp, tombstone: string, ctx: MergeContext): string[] {
+  return Object.entries(op.a ?? {})
+    .filter(([c, v]) => {
+      if (isIncrement(v) || isTally(c, ctx)) return false;
+      if (op.o === 'I' ? v === null || ctx.table.stamps?.includes(c) : same(op.b?.[c], v)) {
+        return false;
+      }
+      return !sameReplica(opFieldHlc(op, c), tombstone) && !relayed(op, c, ctx);
+    })
+    .map(([c]) => c)
+    .sort();
+}
+
 /** Merge the op's after-values into a live row, unit by unit. */
 function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext): void {
   const after = op.a ?? {};
@@ -546,14 +604,21 @@ function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext):
       continue;
     }
     const wins = incomingWins || force !== undefined;
-    // A concurrent divergent edit: the writer started from another value.
+    // A concurrent divergent edit: the writer started from another value, or an op
+    // without a before-image (an insert, a repair) does not say from which (T16717).
     const divergent = unit.filter((c) => {
       const before = op.b?.[c];
       const cur = d.fields[c]?.value;
       const inc = after[c];
-      if (before === undefined || inc === undefined || isIncrement(inc)) return false;
+      if (inc === undefined || isIncrement(inc)) return false;
       if (ctx.table.bookkeeping?.includes(c)) return false;
-      return !same(before, cur) && !same(plain(inc), cur);
+      if (op.o === 'I' && ctx.table.stamps?.includes(c)) return false;
+      if (same(plain(inc), cur)) return false;
+      if (op.b !== undefined) return before !== undefined && !same(before, cur);
+      // Filling a NULL replaces nothing.
+      if (wins ? cur === undefined || cur === null : relayed(op, c, ctx)) return false;
+      const held = d.fields[c]?.hlc;
+      return held === undefined || !sameReplica(opFieldHlc(op, c), held);
     });
     if (wins) {
       for (const c of unit) {
@@ -578,19 +643,8 @@ function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext):
     } else {
       for (const c of unit) d.skipped.push({ column: c, reason: 'older' });
       d.older++;
-      // An edit of an unknown old value may be the one the winner never saw (T16418).
-      const undecided =
-        op.o === 'U' && op.b === undefined
-          ? unit.filter((c) => {
-              const inc = after[c];
-              if (inc === undefined || isIncrement(inc)) return false;
-              if (ctx.table.bookkeeping?.includes(c)) return false;
-              return !same(plain(inc), d.fields[c]?.value);
-            })
-          : [];
-      const dropped = [...divergent, ...undecided];
-      if (dropped.length > 0) {
-        d.conflicts.push(conflict(op, 'field', dropped, 'incoming-dropped', { localHlc: hl }));
+      if (divergent.length > 0) {
+        d.conflicts.push(conflict(op, 'field', divergent, 'incoming-dropped', { localHlc: hl }));
       }
     }
   }
@@ -763,14 +817,14 @@ export function applyOp(row: RowState, incoming: LedgerOp, ctx: MergeContext): O
   if (op.o === 'D') {
     if (row.live) {
       const d = newDraft(row);
-      const newer = Object.entries(row.fields)
-        .filter(([, f]) => cmp(f.hlc, op.h) > 0)
+      const lost = Object.entries(row.fields)
+        .filter(([c, f]) => unseenByDelete(op, c, f, ctx))
         .map(([c]) => c)
         .sort();
-      if (newer.length > 0) {
+      if (lost.length > 0) {
         let lh: string | undefined;
-        for (const c of newer) lh = maxOf(lh, row.fields[c]?.hlc);
-        d.conflicts.push(conflict(op, 'delete-vs-edit', newer, 'row-deleted', { localHlc: lh }));
+        for (const c of lost) lh = maxOf(lh, row.fields[c]?.hlc);
+        d.conflicts.push(conflict(op, 'delete-vs-edit', lost, 'row-deleted', { localHlc: lh }));
       }
       return outcome('applied', { live: false, tombstone: op.h, fields: {} }, 'delete', d);
     }
@@ -783,8 +837,16 @@ export function applyOp(row: RowState, incoming: LedgerOp, ctx: MergeContext): O
 
   if (!row.live) {
     if (row.tombstone !== null && cmp(op.h, row.tombstone) <= 0) {
-      // Older than the delete: never resurrect.
-      return outcome('skipped', row, 'none');
+      // Older than the delete: never resurrect. It stays `skipped`, not `void`:
+      // a void transaction is taken off the stream's row tallies.
+      const d = newDraft(row);
+      const lost = lostToDelete(op, row.tombstone, ctx);
+      if (lost.length > 0) {
+        d.conflicts.push(
+          conflict(op, 'edit-vs-delete', lost, 'incoming-dropped', { localHlc: row.tombstone }),
+        );
+      }
+      return outcome('skipped', row, 'none', d);
     }
     if (op.o === 'I') {
       const fresh = inserted(op);

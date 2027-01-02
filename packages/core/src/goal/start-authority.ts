@@ -59,6 +59,7 @@ async function recordedAuthority(
   session: Session,
   seen: ReadonlySet<string> = new Set(),
   isOwnRoot = false,
+  spawningCounts = true,
 ): Promise<GoalStartAuthority | null> {
   if (seen.has(session.id)) return null;
   const spawned = isSpawnedWorkerSession(session);
@@ -100,6 +101,7 @@ async function recordedAuthority(
       onBehalfOf: OWNER,
       delegation: { kind: 'owner-session', epicId: null },
     };
+  if (!spawningCounts) return null;
   const sessions = await (await getTaskAccessor(root)).loadSessions({
     newestStarted: {},
     lean: true,
@@ -335,11 +337,14 @@ export function recordHarnessCommand(target: string): string {
  *
  * @param projectRoot - Project whose session store and lead records are read.
  * @param target - Harness session the goal is meant for; the caller's own when omitted.
+ * @param spawningCounts - Whether having spawned a session makes a root session an orchestrator. A
+ *   goal start says yes; the claim fence (T16850) asks for the owner or a recorded lead only.
  * @returns The authority to record, or why there is none.
  */
 export async function resolveGoalStartAuthority(
   projectRoot: string,
   target?: string,
+  spawningCounts = true,
 ): Promise<GoalStartDecision> {
   const bound = await resolveBoundSession(projectRoot, undefined, { readOnly: true });
   // An adopted session's lead record names someone else's harness session.
@@ -381,7 +386,13 @@ export async function resolveGoalStartAuthority(
   if (isImplicitSession(session) && !owns)
     return { allowed: false, reason: 'implicit', ...refused };
 
-  const authority = await recordedAuthority(projectRoot, session, undefined, isOwnRoot);
+  const authority = await recordedAuthority(
+    projectRoot,
+    session,
+    undefined,
+    isOwnRoot,
+    spawningCounts,
+  );
   if (authority) return { allowed: true, authority, harnessSessionId, provider };
   const { harnessDoubt, isLeadSession } = await import('../sessions/lead-checkpoint.js');
   // A declared role is inherited by every child process, so it counts only in a harness no

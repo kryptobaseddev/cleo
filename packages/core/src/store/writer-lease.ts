@@ -753,6 +753,41 @@ export function processPlace(): string | null {
   return _place;
 }
 
+let _boot: string | null | undefined;
+
+/**
+ * The run of this computer since its last start, as a hash (T16855). A process recorded in the same
+ * {@link processPlace} under another boot is gone. Cloned machines can share a machine id and so a
+ * place: a caller must also rule out that the process was seen after this boot.
+ *
+ * @returns The boot, or `null` when the system does not name it.
+ */
+export function processBoot(): string | null {
+  if (_boot !== undefined) return _boot;
+  _boot = null;
+  try {
+    const id =
+      process.platform === 'linux'
+        ? readFileSync('/proc/sys/kernel/random/boot_id', 'utf8')
+        : process.platform === 'darwin'
+          ? execFileSync(
+              '/usr/sbin/sysctl',
+              ['-n', 'kern.bootsessionuuid'],
+              boundedExecOptions({
+                encoding: 'utf8',
+                timeout: 1000,
+                stdio: ['ignore', 'pipe', 'ignore'],
+              }),
+            )
+          : '';
+    if (/^[0-9a-f-]{36}$/i.test(id.trim()))
+      _boot = createHash('sha256').update(`cleo-boot:${id.trim()}`).digest('hex').slice(0, 16);
+  } catch {
+    // Unnamed: no restart is proven.
+  }
+  return _boot;
+}
+
 /** This process's stable holder identity for a lane, with its origin so a reused pid is provable. */
 function makeHolderId(lane: LeaseLane): string {
   const origin = ownOrigin();

@@ -44,6 +44,40 @@ function joinSegments(base: string, ...parts: string[]): string {
 }
 
 /**
+ * The git folder of the checkout at `dir`, read without asking git.
+ *
+ * @param dir - Root of a checkout.
+ * @returns Its `.git` folder, or the one its `.git` file names; null when it has neither.
+ * @throws When the `.git` file names no folder.
+ * @task T16765
+ * @public
+ */
+export function gitFolderOf(dir: string): string | null {
+  const link = join(dir, '.git');
+  const stat = statSync(link, { throwIfNoEntry: false });
+  if (stat === undefined) return null;
+  if (stat.isDirectory()) return link;
+  const target = /^gitdir:\s*(.+)$/m.exec(readFileSync(link, 'utf-8'))?.[1];
+  if (!target) throw new Error(`${link} names no repository`);
+  return resolve(dir, target.trim());
+}
+
+/**
+ * The git folder that the linked worktree at `dir` shares with its project.
+ *
+ * @param dir - Root of a checkout.
+ * @returns The shared folder, which may be gone, or null when `dir` is no linked worktree.
+ * @throws When its `.git` file names no folder.
+ * @task T16765
+ * @public
+ */
+export function sharedGitFolderOf(dir: string): string | null {
+  const own = gitFolderOf(dir);
+  if (own === null || own === join(dir, '.git')) return null;
+  return basename(dirname(own)) === 'worktrees' ? dirname(dirname(own)) : null;
+}
+
+/**
  * The main checkout that owns the linked git worktree at `dir`, or null when `dir`
  * is not a linked worktree (T14126). Only the `<main>/.git/worktrees/<name>` gitlink
  * layout counts: a submodule (`.git/modules/<name>`) or a bare repository's worktree
@@ -54,14 +88,8 @@ function joinSegments(base: string, ...parts: string[]): string {
  * @throws When `dir` is linked, or may be, but its repository cannot be found (T16400).
  */
 function findMainCheckout(dir: string): string | null {
-  const link = join(dir, '.git');
-  const stat = statSync(link, { throwIfNoEntry: false });
-  if (stat === undefined || stat.isDirectory()) return null;
-  const target = /^gitdir:\s*(.+)$/m.exec(readFileSync(link, 'utf-8'))?.[1];
-  if (!target) throw new Error(`${link} names no repository`);
-  const gitdir = resolve(dir, target.trim());
-  if (basename(dirname(gitdir)) !== 'worktrees') return null;
-  const commonDir = dirname(dirname(gitdir));
+  const commonDir = sharedGitFolderOf(dir);
+  if (commonDir === null) return null;
   if (basename(commonDir) === '.git') return realpathSync(dirname(commonDir));
   statSync(commonDir); // a bare repository that is there has no main checkout
   return null;

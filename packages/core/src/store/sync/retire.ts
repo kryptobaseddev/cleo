@@ -107,6 +107,48 @@ export function queueRetireTxn(db: DatabaseSync, o: QueueRetireOptions): string 
 }
 
 /**
+ * Correct a queued `retire` transaction that is not packed yet (T16747).
+ *
+ * @param db - The store, inside a transaction.
+ * @param stream - The stream it is announced on.
+ * @param txn - The transaction.
+ * @param retire - The corrected body.
+ */
+export function correctRetireTxn(
+  db: DatabaseSync,
+  stream: string,
+  txn: string,
+  retire: LedgerTxnRetire,
+): void {
+  db.prepare("UPDATE _sync_txn SET retire_json = ? WHERE txn = ? AND state = 'sealed'").run(
+    canonicalJson(retire),
+    txn,
+  );
+  db.prepare(
+    'UPDATE _sync_retired SET last_replica_seq = ? WHERE stream = ? AND replica_id = ? AND txn = ?',
+  ).run(retire.lastReplicaSeq, stream, retire.replica, txn);
+}
+
+/**
+ * Take back a queued `retire` transaction that is not packed yet, with the
+ * store's own record of it (T16781). A receiver allows the gap in the numbers.
+ *
+ * @param db - The store, inside a transaction.
+ * @param stream - The stream it was to be announced on.
+ * @param txn - The transaction.
+ */
+export function withdrawRetireTxn(db: DatabaseSync, stream: string, txn: string): void {
+  // `inherited`: the store changed its id again before the server answered.
+  db.prepare(
+    "DELETE FROM _sync_txn WHERE txn = ? AND kind = 'retire' AND state IN ('sealed', 'inherited')",
+  ).run(txn);
+  db.prepare('DELETE FROM _sync_retired WHERE stream = ? AND txn = ? AND seq IS NULL').run(
+    stream,
+    txn,
+  );
+}
+
+/**
  * Record a retirement a stream carries (staging), or this replica's own
  * before its echo. The first retirement of a replica stands; a later record
  * of the same retire transaction only fills its seq.

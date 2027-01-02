@@ -82,7 +82,10 @@ describe('goal/v1 parity with open-goal #69 (T15397, T15463)', () => {
         constraints: parsed.contract!.constraints.filter((rule) => rule !== readBack),
       };
       expect(sha(JSON.stringify(contract))).toBe(entry.contractSha256);
-      expect(sha(renderSystemBlock(contract, parsed.lock))).toBe(entry.renderSha256);
+      expect(sha(renderSystemBlock(contract, parsed.lock, '.opencode/goals'))).toBe(
+        entry.renderSha256,
+      );
+      expect(sha(renderSystemBlock(contract, parsed.lock))).toBe(entry.renderCleoSha256);
       expect(sha(renderSystemBlock(contract, parsed.lock, '.cleo/goals'))).toBe(
         entry.renderCleoSha256,
       );

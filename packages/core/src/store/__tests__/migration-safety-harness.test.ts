@@ -817,6 +817,64 @@ describe('rollbackMigrationStep (T13448, AC3)', () => {
     expect(doc0.content_hash).toBe(beforeDoc0Hash);
   });
 
+  /** A store with one plain table and one old lock record, after a step that changed nothing. */
+  async function unchangedStep(): Promise<MigrationStepReport> {
+    db.exec(
+      `CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT);
+       INSERT INTO plain VALUES (1, 'a'), (2, 'b');
+       INSERT INTO _writer_leases
+         (scope, lane, holder_id, holder_pid, epoch, acquired_at, heartbeat_at, ttl_ms, active)
+       VALUES ('project', 'bulk', 'pid-1:bulk', 1, 1, 1, 1, 1, 0)`,
+    );
+    const run = await runMigrationSteps([{ name: 'nothing', run() {} }], {
+      db,
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+    });
+    expect(run.status).toBe('completed');
+    return lastStep(run);
+  }
+  const rollBack = (step: MigrationStepReport) => {
+    if (!step.backup) throw new Error('expected a backup receipt');
+    return rollbackMigrationStep({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      step: step.step,
+      backup: step.backup,
+      before: step.tables.map((t) => t.before),
+    });
+  };
+
+  it('names the two tables of lock records as skipped, and no other readable table', async () => {
+    const rollback = await rollBack(await unchangedStep());
+    expect(rollback).toMatchObject({ verified: true, failures: [] });
+    const skipped = rollback.tables.filter(
+      (t) => t.skipped !== null && !t.skipped.includes('no such module'),
+    );
+    expect(skipped.map((t) => [t.table, t.skipped])).toEqual([
+      ['_writer_leases', expect.stringContaining('lock records')],
+      ['_writer_queue', expect.stringContaining('lock records')],
+    ]);
+    // Why: the store had such a record, and the copy has none.
+    expect(skipped[0]?.expected.count).toBeGreaterThan(0);
+    expect(skipped[0]?.actual?.count).toBe(0);
+  });
+
+  it('does not verify a rollback that misses one row of any other table', async () => {
+    const step = await unchangedStep();
+    const copy = new DatabaseSync(step.backup?.snapshotPath ?? '');
+    copy.exec('DELETE FROM plain WHERE id = 2');
+    copy.close();
+    expect(await rollBack(step)).toMatchObject({
+      restored: true,
+      verified: false,
+      failures: [
+        'rollback verify: plain row count 1 != pre-step 2',
+        'rollback verify: plain content hash differs from the pre-step snapshot',
+      ],
+    });
+  });
+
   it('rolls back a failed step: the halted run report is the rollback input', async () => {
     seedDocsHistory(db, env.cleoDir, 10);
     const tamper: MigrationStep = {

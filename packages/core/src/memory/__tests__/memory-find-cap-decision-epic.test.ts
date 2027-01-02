@@ -10,8 +10,10 @@ import { join } from 'node:path';
 import type { BrainCompactHit, SearchBrainCompactResult } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { storeDecision } from '../decisions.js';
 import {
   memoryDecisionFind,
+  memoryDecisionGet,
   memoryDecisionStore,
   memoryFind,
   memoryObserve,
@@ -462,14 +464,54 @@ describe('memory decision-find --epic (T14930)', () => {
     expect(decisionsOf(unscoped.data)).toHaveLength(2);
   });
 
+  it.each(['WAL', 'ock'])('intersects task and epic scopes for %s', async (query) => {
+    const params = { query, taskId: 'T200' };
+    const scoped = await memoryDecisionFind(params, env.tempDir);
+    expect(decisionsOf(scoped.data)).toEqual(['Use WAL for the cache store']);
+    const outside = await memoryDecisionFind({ ...params, epicId: 'T100' }, env.tempDir);
+    expect(decisionsOf(outside.data)).toEqual([]);
+  });
+
+  it('limits current decisions and keeps the replaced decision readable by id', async () => {
+    const params = {
+      type: 'technical',
+      confidence: 'high',
+      confirmationState: 'accepted',
+      contextTaskId: 'T101',
+      rationale: 'Use the approved recovery plan',
+    } as const;
+    const old = await storeDecision(env.tempDir, {
+      ...params,
+      decision: 'AMBER AMBER COPPERROSE',
+    });
+    const current = await storeDecision(env.tempDir, {
+      ...params,
+      decision: 'AMBER now uses AZUREPONY for the next action',
+      supersedes: old.id,
+    });
+    // MBER is a substring only, so it exercises the LIKE fallback.
+    for (const query of ['AMBER', 'MBER']) {
+      const result = await memoryDecisionFind({ query, taskId: 'T101', limit: 1 }, env.tempDir);
+      expect(decisionsOf(result.data)).toEqual([current.decision]);
+    }
+    const historical = await memoryDecisionFind({ query: 'COPPERROSE' }, env.tempDir);
+    expect(decisionsOf(historical.data)).toEqual([]);
+    expect(await memoryDecisionGet({ id: old.id }, env.tempDir)).toMatchObject({
+      data: { confirmationState: 'superseded', supersededBy: current.id },
+    });
+  });
+
   it('refuses an epic that does not exist', async () => {
     const result = await memoryDecisionFind({ query: 'WAL', epicId: 'T999' }, env.tempDir);
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_NOT_FOUND');
   });
 
-  it('refuses an empty epic id instead of searching unscoped', async () => {
-    const result = await memoryDecisionFind({ query: 'WAL', epicId: ' ' }, env.tempDir);
+  it.each([
+    'epicId',
+    'taskId',
+  ])('refuses an empty %s instead of searching unscoped', async (key) => {
+    const result = await memoryDecisionFind({ query: 'WAL', [key]: ' ' }, env.tempDir);
     expect(result.success).toBe(false);
     expect(result.error?.code).toBe('E_INVALID_INPUT');
   });

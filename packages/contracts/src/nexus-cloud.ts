@@ -329,6 +329,8 @@ export const nexusCloudStatusSchema = z.object({
       lastSyncAt: isoTime.nullable(),
       presenceAt: isoTime.nullable(),
       lastReplicaSeq: z.number().int().nonnegative().nullable().optional(),
+      /** When the replica was retired, or null; absent from older servers (T16797). */
+      retiredAt: isoTime.nullable().optional(),
     })
     .nullable(),
   stream: z
@@ -931,6 +933,8 @@ export interface CloudStatusSync {
 
 /** `cleo cloud status`: this device's global store (the main brain) on Cleo Nexus (T12952). */
 export interface CloudStatusGlobalStore {
+  /** When Cleo Nexus retired this store's replica; absent for a live one (T16797). */
+  retiredAt?: string;
   /** The server lists home-stream replicas. */
   supported: boolean;
   /** This device's global store is attached. */

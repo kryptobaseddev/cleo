@@ -21,10 +21,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type { CloudWarning } from '@cleocode/contracts';
+import type { CloudVaultScope, CloudWarning } from '@cleocode/contracts';
 import { resolveNexusVaultStatePath } from '@cleocode/paths';
 import { z } from 'zod';
 import { withLockSync } from '../store/lock.js';
+import { namedByFolder } from '../store/snapshot-files.js';
 import { initialTrustState, type TrustState } from './keys.js';
 
 const trustStateSchema = z.object({
@@ -37,6 +38,20 @@ const trustStateSchema = z.object({
     }),
   ),
   revoked: z.array(z.string()),
+});
+
+/** Files the newest snapshot lacks, since when, and the last snapshot that has them (T16798). */
+export const missingSchema = z.object({
+  since: z.string(),
+  snapshot: z.string(),
+  files: z.array(z.string()),
+  /**
+   * Those of `files` that only a document names: the last snapshot could not be read any more, so
+   * nobody knows whether it had their bytes. They are told, and stop no later snapshot.
+   */
+  unproven: z.array(z.string()).optional(),
+  /** The snapshots that could not be read, for `unproven`. */
+  unread: z.array(z.string()).optional(),
 });
 
 const streamStateSchema = z.looseObject({
@@ -56,6 +71,8 @@ const streamStateSchema = z.looseObject({
       /** The pushed snapshot's marks and per-path digests, for a recovered push (#1773 R6). */
       gitTracked: z.array(z.string()).optional(),
       files: z.record(z.string(), z.string()).optional(),
+      /** What it lacks of earlier ones; null when confirmed (T16798). */
+      missing: missingSchema.nullish(),
     })
     .optional(),
   /**
@@ -70,6 +87,24 @@ const streamStateSchema = z.looseObject({
    * whatever either side's git tracks (T13038).
    */
   files: z.record(z.string(), z.string()).optional(),
+  /**
+   * The snapshot of this store that Cleo Nexus refused, until one is stored or restored (T16797).
+   * `since` is the first refusal in a row.
+   */
+  refused: z
+    .object({
+      since: z.string(),
+      reason: z.string(),
+      fix: z.string(),
+      /** The missing files it named: what `--confirm-missing` confirms (T16798). */
+      files: z.array(z.string()).optional(),
+    })
+    .optional(),
+  /**
+   * Files a stored snapshot no longer has, until they are back or the person confirms (T16798).
+   * `snapshot` is the last one that has them.
+   */
+  missing: missingSchema.optional(),
 });
 
 const accountStateSchema = z.looseObject({
@@ -86,6 +121,52 @@ type VaultStateFile = z.infer<typeof stateSchema>;
 
 /** What a store last synced with on a stream. */
 export type VaultStreamState = z.infer<typeof streamStateSchema>;
+
+/** Warning code: Cleo Nexus refused this store's last snapshot (T16797). */
+export const W_NEXUS_SNAPSHOT_REFUSED = 'W_NEXUS_SNAPSHOT_REFUSED';
+
+/** The warning about a store whose last snapshot was refused, or null (T16797). */
+export function snapshotRefusedWarning(state: VaultStreamState | null): CloudWarning | null {
+  const r = state?.refused;
+  return r === undefined
+    ? null
+    : {
+        code: W_NEXUS_SNAPSHOT_REFUSED,
+        message: `no snapshot of this store was accepted since ${r.since}: ${r.reason}. ${r.fix ? `${r.fix} ` : ''}The next \`cleo cloud push\` that goes through clears this.`,
+      };
+}
+
+/** Warning code: the newest snapshot lacks files an earlier one had (T16798). */
+export const W_NEXUS_FILES_MISSING = 'W_NEXUS_FILES_MISSING';
+
+/**
+ * The warning about files the newest snapshot lacks, or null (T16798).
+ *
+ * @param state - What the store recorded.
+ * @param scope - The store's scope, for the command it names.
+ */
+export function filesMissingWarning(
+  state: Pick<VaultStreamState, 'missing'> | null,
+  scope: CloudVaultScope,
+): CloudWarning | null {
+  const m = state?.missing;
+  if (m === undefined) return null;
+  const unproven = new Set(m.unproven);
+  const known = m.files.filter((p) => !unproven.has(p));
+  const said = [
+    ...(known.length > 0
+      ? [
+          `${known.length} file(s) of an earlier snapshot are not in the newest one of this store, since ${m.since}: ${namedByFolder(known)}. Snapshot ${m.snapshot} still has them. If they were removed on purpose, \`cleo cloud push${scope === 'global' ? ' --scope global' : ''} --confirm-missing\` ends this warning.`,
+        ]
+      : []),
+    ...(unproven.size > 0
+      ? [
+          `${unproven.size} document file(s) are in neither this store nor its newest snapshot: ${namedByFolder([...unproven])}. Snapshot ${m.unread?.join(', ') ?? m.snapshot} could not be read, so whether it had them is not known. This warning ends when the bytes are back or the documents are removed.`,
+        ]
+      : []),
+  ];
+  return { code: W_NEXUS_FILES_MISSING, message: said.join(' ') };
+}
 
 /** Key of one account in the state file. */
 const accountKey = (apiUrl: string, userId: string) => `${apiUrl} ${userId}`;
@@ -260,7 +341,11 @@ export class NexusVaultState {
     streamId: string,
     storeRoot: string,
     parentCheckpointId: string | null,
-    pushed: { gitTracked?: readonly string[]; files?: Readonly<Record<string, string>> } = {},
+    pushed: {
+      gitTracked?: readonly string[];
+      files?: Readonly<Record<string, string>>;
+      missing?: VaultStreamState['missing'] | null;
+    } = {},
   ): void {
     this.update((s) => {
       const streams = this.account(s, apiUrl, userId).streams;
@@ -279,7 +364,35 @@ export class NexusVaultState {
             ? { gitTracked: [...pushed.gitTracked].sort() }
             : {}),
           ...(pushed.files !== undefined ? { files: { ...pushed.files } } : {}),
+          ...(pushed.missing !== undefined ? { missing: pushed.missing } : {}),
         },
+      };
+    });
+  }
+
+  /**
+   * Record that Cleo Nexus refused a snapshot of `storeRoot` (T16797). {@link saveStream} clears it,
+   * unless told that only files were taken.
+   */
+  saveRefusal(
+    apiUrl: string,
+    userId: string,
+    streamId: string,
+    storeRoot: string,
+    refusal: { readonly reason: string; readonly fix: string; readonly files?: string[] },
+  ): void {
+    this.update((s) => {
+      const streams = this.account(s, apiUrl, userId).streams;
+      const key = vaultStreamKey(streamId, storeRoot);
+      const prior = streams[key];
+      const now = new Date().toISOString();
+      streams[key] = {
+        ...prior,
+        lastCheckpointId: prior?.lastCheckpointId ?? null,
+        lastCoversSeq: prior?.lastCoversSeq ?? 0,
+        // Never synced: any fork is news to this store.
+        updatedAt: prior?.updatedAt ?? new Date(0).toISOString(),
+        refused: { since: prior?.refused?.since ?? now, ...refusal },
       };
     });
   }
@@ -295,18 +408,38 @@ export class NexusVaultState {
       lastCoversSeq: number;
       gitTracked?: readonly string[];
       files?: Readonly<Record<string, string>>;
+      keepRefused?: true;
+      /** What is missing now (T16798); null once confirmed. Without it what was recorded stays, less what is back. */
+      missing?: VaultStreamState['missing'] | null;
     },
   ): void {
-    const { gitTracked, files, ...rest } = value;
+    const { gitTracked, files, keepRefused, missing: given, ...rest } = value;
     this.update((s) => {
+      const streams = this.account(s, apiUrl, userId).streams;
+      const key = vaultStreamKey(streamId, storeRoot);
+      const refused = keepRefused ? streams[key]?.refused : undefined;
+      const missing = given === undefined ? streams[key]?.missing : given;
+      const away = missing?.files.filter((p) => files?.[p] === undefined) ?? [];
       // In the schema's key order, so a later read-modify-write keeps the bytes.
-      this.account(s, apiUrl, userId).streams[vaultStreamKey(streamId, storeRoot)] = {
+      streams[key] = {
         ...rest,
         updatedAt: new Date().toISOString(),
         ...(gitTracked !== undefined && gitTracked.length > 0
           ? { gitTracked: [...gitTracked].sort() }
           : {}),
         ...(files !== undefined ? { files: { ...files } } : {}),
+        ...(refused !== undefined ? { refused } : {}),
+        ...(missing && away.length > 0
+          ? {
+              missing: {
+                ...missing,
+                files: away,
+                ...(missing.unproven
+                  ? { unproven: missing.unproven.filter((p) => away.includes(p)) }
+                  : {}),
+              },
+            }
+          : {}),
       };
     });
   }

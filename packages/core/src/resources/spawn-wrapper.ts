@@ -920,25 +920,44 @@ export async function captureWrapped(
     const cleanupErrors: string[] = [];
     let cleanupObservation: ProcessCaptureResult['cleanupObservation'] = 'unverified';
     let terminated = false;
+    let retryGroupSignal = false;
+    const signalGroup = () => {
+      if (!child.pid) return;
+      let observation: ProcessCaptureResult['cleanupObservation'];
+      try {
+        if (process.platform === 'win32') {
+          child.kill('SIGKILL');
+          return;
+        }
+        if (!canSignalGroup(child.pid)) {
+          child.kill('SIGKILL');
+          cleanupErrors.push('refused an unsafe process-group target: ' + String(child.pid));
+          return;
+        }
+        process.kill(-child.pid, 'SIGKILL');
+        observation = 'process-group-signalled';
+      } catch (cause) {
+        const code = cause instanceof Error && 'code' in cause ? cause.code : undefined;
+        if (code === 'ESRCH') observation = 'process-group-absent';
+        else {
+          const unreaped = child.exitCode === null && child.signalCode === null;
+          if (code === 'EPERM' && process.platform === 'darwin' && unreaped) {
+            // Darwin's kill(2) reports EPERM, not ESRCH, for a group whose only
+            // remaining members are unreaped zombies. That looks the same as a
+            // live group that refuses the signal, so signal the leader itself
+            // and ask the group again once 'close' proves the leader is reaped.
+            retryGroupSignal = true;
+            child.kill('SIGKILL');
+          } else cleanupErrors.push(String(cause));
+          return;
+        }
+      }
+      if (cleanupObservation !== 'scope-terminal') cleanupObservation = observation;
+    };
     const terminate = () => {
       if (terminated) return;
       terminated = true;
-      if (child.pid) {
-        try {
-          if (process.platform === 'win32') child.kill('SIGKILL');
-          else if (!canSignalGroup(child.pid)) {
-            child.kill('SIGKILL');
-            cleanupErrors.push('refused an unsafe process-group target: ' + String(child.pid));
-          } else {
-            process.kill(-child.pid, 'SIGKILL');
-            cleanupObservation = 'process-group-signalled';
-          }
-        } catch (cause) {
-          if (cause instanceof Error && 'code' in cause && cause.code === 'ESRCH')
-            cleanupObservation = 'process-group-absent';
-          else cleanupErrors.push(String(cause));
-        }
-      }
+      signalGroup();
       if (owned.unitName) {
         if (owned.unitName !== requestedLimits.unitName) {
           cleanupErrors.push('Scope cleanup unverified: refused mismatched capture scope');
@@ -1084,6 +1103,7 @@ export async function captureWrapped(
         error ??= `Capture transport incomplete (wrapper code ${wrapperCode}, signal ${wrapperSignal}): ${wrapperError}`;
       }
       terminate();
+      if (retryGroupSignal) signalGroup();
       if (
         Buffer.byteLength(Buffer.concat(stdout).toString('utf8')) +
           Buffer.byteLength(Buffer.concat(stderr).toString('utf8')) >

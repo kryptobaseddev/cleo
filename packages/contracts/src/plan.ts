@@ -23,15 +23,15 @@ export interface PlanNext {
   source: 'plan-change' | 'save' | 'criterion' | 'step';
   /** Criterion alias or task id, when the step has one. */
   ref?: string;
+  /** For a step of a save: how old the save is, and to check first when that is over a day. */
+  age?: string;
 }
 
-/** The goal of a plan. */
+/** The goal of a plan, always one of its own project. */
 export interface PlanGoal {
   slug: string;
   /** Run state as the goal runtime reports it, or `draft`. */
   status: string;
-  /** Set when the goal runs in another project. */
-  project?: string;
   /** The command that goes on with it. */
   continue: string;
 }
@@ -106,8 +106,8 @@ export interface PlanLine {
   /** What it waits for, and the command that shows it. */
   waitsFor: { what: string; read?: string } | null;
   goal: PlanGoal | null;
-  /** Said when the plan names a goal of another project that is not there, with the read command. */
-  goalMissing?: string;
+  /** Says which goal of another project the plan names. No work of this one, so without a command. */
+  goalElsewhere?: string;
   change: PlanChange | null;
   /** The command that opens it. */
   open: string;

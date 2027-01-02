@@ -33,6 +33,7 @@ import {
   listProjectCheckouts,
   recordProjectCheckout,
   supersededRegistryPath,
+  touchProjectLocation,
 } from '../path-map.js';
 
 let testDir: string;
@@ -250,6 +251,36 @@ describe('a path that now holds another project (T12469)', () => {
     expect(olderBinaryView(first, 'moved-T12469').driftRow).toBe('moved-T12469');
     expect(driftCheckPasses(second)).toBe(true);
     expect(driftCheckPasses(first)).toBe(true);
+  });
+});
+
+describe('the date of a location (T16481)', () => {
+  it('starts again with another nonce, and only then', async () => {
+    const dir = makeProject(join(testDir, 'nonce'), 'nonce-T16481');
+    const { db, projectLocations } = await registryDb();
+    const firstSeen = () =>
+      db.select().from(projectLocations).where(eq(projectLocations.projectId, 'nonce-T16481')).get()
+        ?.firstSeen;
+    const at = (day: number) => `2026-01-0${day}T00:00:00.000Z`;
+    const [first, second] = ['a'.repeat(32), 'b'.repeat(32)];
+    for (const [day, checkoutNonce, expected] of [
+      [1, first, 1],
+      [2, first, 1],
+      [3, undefined, 1],
+      [4, second, 4],
+      [5, second, 4],
+    ] as const) {
+      const record = { projectId: 'nonce-T16481', projectPath: dir, now: at(day), checkoutNonce };
+      recordProjectCheckout(db, record);
+      expect(firstSeen()).toBe(at(expected));
+    }
+    touchProjectLocation(db, {
+      projectId: 'nonce-T16481',
+      projectPath: dir,
+      now: at(6),
+      checkoutNonce: first,
+    });
+    expect(firstSeen()).toBe(at(6));
   });
 });
 

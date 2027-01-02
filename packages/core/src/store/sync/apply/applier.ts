@@ -133,7 +133,8 @@ import {
 } from '../inbox.js';
 import { inheritRetiredTxns } from '../inherit.js';
 import { applyOp, checkSchemaVersion } from '../merge/engine.js';
-import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf } from '../merge/rules.js';
+import { mergeSpecFor } from '../merge/spec.js';
 import {
   type FieldState,
   type MergeConflict,
@@ -185,6 +186,7 @@ import { type ApplyApi, withApplyFrame } from './frame.js';
 import { parentDeletePolicy } from './parent-delete.js';
 import { checkApplyPreconditions, checkTaskTreeShape, type PageRow } from './post-apply.js';
 import { resolveRef, uidOfKey } from './refs.js';
+import { sentByItself } from './sent-writes.js';
 import { type ApplyWriteApi, wireToSql } from './write-api.js';
 
 /** How {@link applyStagedTxns} runs. */
@@ -1343,6 +1345,8 @@ export function applyOne(
       {
         table: mergeSpecFor(op.t, def.columns),
         actorOp: (c.replay ? c.replay.actor?.op : c.st.txn.actor?.op) ?? null,
+        writer: c.replay ? c.replica : c.st.replicaId,
+        sentByItself: (w) => sentByItself(c.db, c.st.key.stream, w),
       },
     ),
     c.trade,
@@ -2447,7 +2451,12 @@ function mergeTakesWhole(
     before = { live: true, tombstone: null, fields };
   }
   const echo = journalGroups(ownEcho(op, st, replica), st, before, def.columns);
-  const out = applyOp(before, echo, { table: spec, actorOp: st.txn.actor?.op ?? null });
+  const out = applyOp(before, echo, {
+    table: spec,
+    actorOp: st.txn.actor?.op ?? null,
+    writer: st.replicaId,
+    sentByItself: (w) => sentByItself(db, st.key.stream, w),
+  });
   // A rebind also journals rows that were gone already: gone is gone, whatever the stamps.
   if (op.o === 'D') {
     return !out.next.live && (out.conflicts.length === 0 || isJournalVia(st.txn.via));

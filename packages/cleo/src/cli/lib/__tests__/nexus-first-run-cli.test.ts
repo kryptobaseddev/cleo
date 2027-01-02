@@ -443,21 +443,28 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     expect(summary).not.toContain('--uninstall');
   });
 
-  it('does not try fresh setup or link after an existing install fails daemon verification', async () => {
-    maintainExistingAgentMbx.mockResolvedValueOnce({
+  it.each([
+    'failed',
+    'declined',
+  ] as const)('links an existing install whose update %s, and reports the update', async (state) => {
+    const kept = {
       kind: 'upgrade',
-      state: 'failed',
+      state,
       installed: false,
       previousVersion: '0.5.131',
-      version: '0.5.132',
-      reason: 'daemon not verified',
+      version: '0.5.131',
+      reason: 'the old daemon still runs',
       restart: [],
-      fix: 'cleo upgrade agentmbx',
-    });
+      fix: 'restart it',
+    };
+    maintainExistingAgentMbx.mockResolvedValueOnce(kept);
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
     await login({ yes: true });
     expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
-    expect(ensureAgentMbxLinked).not.toHaveBeenCalled();
-    expect(envelope().data.agentmbx.state).toBe('failed');
+    expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: kept });
+    expect(err()).toContain(
+      'warning: AgentMBX needs attention: the old daemon still runs (W_AGENTMBX_SETUP); repair: restart it\n',
+    );
   });
 
   it('a terminal is asked once, and a no installs and links nothing', async () => {
