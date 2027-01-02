@@ -314,11 +314,10 @@ async function settleRequest(
   const end = async (token: string, outcome: NexusDeviceEndOutcome, note: string | null) => {
     const settled = await settleEnded(ctx, req, token);
     if (settled.applied && req.action === 'sign-out' && !req.retired) {
-      await recordNexusSignOut(
+      const { userId, deviceId } = req;
+      recordNexusSignOut(
         ctx.devices,
-        ctx.origin,
-        req.userId,
-        req.deviceId,
+        { origin: ctx.origin, userId, deviceId },
         outcome === 'confirmed',
       );
     }

@@ -314,7 +314,6 @@ export async function loginToNexus(opts: NexusLoginOptions = {}): Promise<NexusL
 
   const warnings: string[] = [];
   let me: NexusAccountMe | null = null;
-  const order = await beginNexusCheck(store);
   try {
     me = await fetchAccountMe(apiUrl, token.accessToken, opts.fetch ? { fetch: opts.fetch } : {});
   } catch (err) {
@@ -336,7 +335,11 @@ export async function loginToNexus(opts: NexusLoginOptions = {}): Promise<NexusL
     organization,
   });
   const session = me ? await store.get(apiUrl) : null;
-  if (session) await recordNexusAnswer({ store, session }, order, me);
+  // This sign-in is new, so no other request can have asked about it before.
+  if (session) {
+    const who = { store, session };
+    await recordNexusAnswer(who, beginNexusCheck(who), me);
+  }
 
   return {
     apiUrl,
@@ -526,16 +529,17 @@ async function checkSession(
   const base = opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timed: FetchLike = (input, init) =>
     base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-  const order = await beginNexusCheck(store);
+  const who = { store, session };
+  const check = beginNexusCheck(who);
   try {
     const me = await fetchAccountMe(session.apiUrl, session.bearer(), {
       fetch: timed,
       maxAttempts: 1,
     });
-    await recordNexusAnswer({ store, session }, order, me);
+    await recordNexusAnswer(who, check, me);
     return statusRow(session.apiUrl, 'signed-in', session, me);
   } catch (err) {
-    await recordNexusRefusal({ store, session }, order, err);
+    await recordNexusRefusal(who, check, err);
     if (err instanceof NexusError && err.status === 401) {
       return statusRow(session.apiUrl, 'expired', session, null);
     }

@@ -214,6 +214,8 @@ export const GLOBAL_HOME_RULES: SectionRules = {
   excludedDirs: {
     [GLOBAL_RUN_DIRECTORY]: 'machine-local jobs, queue, supervisor and warm runner state',
     worktrees: 'agent git worktrees (recreated per machine)',
+    'nexus-receipts':
+      'last server answers about the Nexus sign-ins of this machine (machine-local, T16860)',
     'side-files':
       'copies of files agents wrote, kept by the side-file hook; they never leave this computer (T16690)',
     evidence:
@@ -245,8 +247,6 @@ export const GLOBAL_HOME_RULES: SectionRules = {
     // suffix rule above.
     'nexus-device.json':
       'Nexus device credential and device keys; device-local, never exported, even encrypted. Run `cleo login nexus` on the target machine to enrol it as its own device',
-    'nexus-receipt.json':
-      'last server answer about the Nexus sign-in of this machine (machine-local, T16860)',
     // Machine-local cloud vault bookkeeping (T12336): which snapshot each local
     // store last synced, and the signer trust this machine learned.
     'nexus-vault.json':

@@ -708,7 +708,8 @@ export type OnboardingContext = 'terminal' | 'agent_harness' | 'studio' | 'non_i
  * - `receipt`: the server's last answer about the stored sign-in, in `accountReceipt`.
  * - `no_receipt`: a sign-in is stored, but no server answer about it is.
  * - `several_sign_ins`: more than one sign-in is stored; none is picked.
- * - `store_unreadable`: the sign-in files could not be read.
+ * - `store_unreadable`: the sign-in files could not be read, or this home lacks the
+ *   machine key that sealed them.
  */
 export type OnboardingAccountReason =
   | 'no_credential'

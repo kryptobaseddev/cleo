@@ -33,9 +33,9 @@ import { NEXUS_DEVICE_FILE, NexusDeviceStore } from '../cloud/nexus-device.js';
 import {
   NEXUS_RECEIPT_SCHEMA,
   type NexusReceipt,
-  type NexusSignInIdentity,
-  readNexusReceipts,
-  sameNexusSignIn,
+  type NexusSignInSlot,
+  nexusKeyMark,
+  readNexusReceipt,
 } from '../cloud/nexus-receipt.js';
 import { getCleoHome } from '../paths.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
@@ -221,33 +221,43 @@ async function readAccountFacts(
     const sessionFile = join(cleoHome, NEXUS_CREDENTIALS_FILE);
     const sessions = await new FileNexusTokenStore(sessionFile).listStrict();
     const entries = new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedSignIns();
-    const receipts = readNexusReceipts(cleoHome);
-    const receiptOf = (signIn: NexusSignInIdentity): NexusReceipt | undefined =>
-      receipts.find((r) => sameNexusSignIn(r, signIn));
+    // A receipt counts for the sign-in that is stored now: same credential and key.
+    const receiptOf = (
+      slot: NexusSignInSlot,
+      credential: string | null,
+      signingPublicKey: string | null,
+    ): NexusReceipt | undefined => {
+      const r = readNexusReceipt(cleoHome, slot);
+      return r?.credential === credential && r.signingPublicKey === signingPublicKey
+        ? r
+        : undefined;
+    };
     // An entry stays after a logout; it stops counting once the server ended the sign-in.
     const signedOut = entries.flatMap((d) => {
-      const end = d.holdsCredential ? undefined : receiptOf({ ...d, credential: null });
+      const end = d.holdsCredential ? undefined : receiptOf(d, null, d.signingPublicKey);
       return end ? [{ entry: d, end }] : [];
     });
     const devices = entries.filter((d) => !signedOut.some((o) => o.entry === d));
     const signIns = [
       ...devices.map((d) => ({
         createdAt: d.createdAt,
+        expiresAt: null,
+        sealed: true,
         receipt:
-          d.credentialId === null ? undefined : receiptOf({ ...d, credential: d.credentialId }),
+          d.credentialId === null ? undefined : receiptOf(d, d.credentialId, d.signingPublicKey),
       })),
       // A leftover session of a user a device entry already covers is no second sign-in.
       ...sessions
         .filter((s) => !devices.some((d) => d.origin === s.apiUrl && d.userId === s.user?.id))
         .map((s) => ({
           createdAt: s.createdAt,
-          receipt: receiptOf({
-            origin: s.apiUrl,
-            userId: s.user?.id ?? null,
-            deviceId: null,
-            signingPublicKey: null,
-            credential: s.createdAt,
-          }),
+          expiresAt: s.expiresAt,
+          sealed: false,
+          receipt: receiptOf(
+            { origin: s.apiUrl, userId: s.user?.id ?? null, deviceId: null },
+            s.createdAt,
+            null,
+          ),
         })),
     ];
     const storedAt =
@@ -272,10 +282,17 @@ async function readAccountFacts(
     }
     // Which account is meant is the person's choice, never a guess from the receipts.
     if (signIns.length > 1) return { ...unknown, reason: 'several_sign_ins', storedAt };
-    const last = signIns[0]?.receipt;
+    const signIn = signIns[0];
+    const last = signIn?.receipt;
     if (last === undefined) return { ...unknown, reason: 'no_receipt', storedAt };
+    // Without the key that sealed it, this home cannot use the sign-in it holds.
+    if (signIn?.sealed && (last.keyMark === null || last.keyMark !== nexusKeyMark(cleoHome))) {
+      warnings.push("The stored sign-in cannot be opened: this home's machine key is another one");
+      return { ...unknown, reason: 'store_unreadable', storedAt };
+    }
+    const over = signIn?.expiresAt != null && Date.parse(signIn.expiresAt) <= now.getTime();
     return {
-      ...judgeReceipt(last),
+      ...(over && last.refusal === null ? ENDED : judgeReceipt(last)),
       reason: 'receipt',
       receipt: receiptView(last, now),
       storedAt,
