@@ -1328,8 +1328,8 @@ function warnQuestionNotSaved(io: HookIo, err: unknown): void {
 /** Refuse a dialog where nobody sits (T16862); `notStored` says why the question could not be saved. */
 async function refuseDialog(io: HookIo, absent: string, notStored?: unknown): Promise<'away'> {
   const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
-  const why = notStored instanceof Error ? notStored.message : notStored && String(notStored);
-  io.writeStderr(`${dialogRefusal(absent, why ? why.replace(/\s+/g, ' ').trim() : undefined)}\n`);
+  const why = notStored instanceof Error ? notStored.message : String(notStored ?? '');
+  io.writeStderr(`${dialogRefusal(absent, why.replace(/\s+/g, ' ').trim() || undefined)}\n`);
   return 'away';
 }
 
