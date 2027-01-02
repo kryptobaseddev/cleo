@@ -37,11 +37,12 @@
  * @epic T11666
  */
 
-import type {
-  CleoRpcInboxHeader,
-  CleoRpcListenerMailbox,
-  CleoRpcOpenedMail,
-  CleoRpcReplyInput,
+import {
+  type CleoRpcInboxHeader,
+  type CleoRpcListenerMailbox,
+  type CleoRpcOpenedMail,
+  type CleoRpcReplyInput,
+  sentAtOf,
 } from './cleo-rpc-listener.js';
 
 /** The subset of an agentmbx/core `InboxItem` the adapter reads. */
@@ -51,6 +52,8 @@ export interface AgentMbxRpcInboxItem {
   subject: string;
   kind: string;
   thread?: string;
+  /** When the sender signed it, ISO-8601. */
+  ts?: string;
 }
 
 /** The subset of an agentmbx/core stored `MessageRow` the adapter reads. */
@@ -97,6 +100,7 @@ export interface AgentMbxRpcCoreMailbox {
   inbox(opts?: {
     all?: boolean;
     limit?: number;
+    newest?: boolean;
   }): AgentMbxRpcInboxItem[] | Promise<AgentMbxRpcInboxItem[]>;
   read(
     id: string,
@@ -237,12 +241,14 @@ export function createAgentMbxCoreRpcMailbox(
   const keyOf = opts.senderKeyIdOf ?? verifiedCloudSignerKeyId;
   return {
     async list({ limit }): Promise<readonly CleoRpcInboxHeader[]> {
-      const items = await mailbox.inbox({ limit });
+      // Oldest first, a new request would wait behind every one that cannot be answered (T16805).
+      const items = await mailbox.inbox({ limit, newest: true });
       return (Array.isArray(items) ? items : []).map((m) => ({
         id: m.id,
         from: m.from,
         subject: m.subject,
         kind: m.kind,
+        ...sentAtOf(m.ts),
       }));
     },
     async open(id: string): Promise<CleoRpcOpenedMail> {
