@@ -54,6 +54,12 @@ import {
   type SealedNexusSession,
 } from './nexus-credentials.js';
 import { NexusDeviceStore, SealedNexusDevice } from './nexus-device.js';
+import {
+  beginNexusCheck,
+  checkedNexusRequest,
+  recordNexusAnswer,
+  recordNexusRefusal,
+} from './nexus-receipt.js';
 
 /** Environment override for the default API origin (e.g. staging). */
 export const NEXUS_API_URL_ENV = 'CLEO_NEXUS_API_URL';
@@ -328,6 +334,12 @@ export async function loginToNexus(opts: NexusLoginOptions = {}): Promise<NexusL
     user: me?.user ?? null,
     organization,
   });
+  const session = me ? await store.get(apiUrl) : null;
+  // This sign-in is new, so no other request can have asked about it before.
+  if (session) {
+    const who = { store, session };
+    await recordNexusAnswer(who, beginNexusCheck(who), me);
+  }
 
   return {
     apiUrl,
@@ -508,6 +520,7 @@ function statusRow(
 
 /** Check one stored session against the API. 401 means expired, never a crash. */
 async function checkSession(
+  store: NexusTokenStore,
   session: SealedNexusSession,
   opts: NexusStatusOptions,
 ): Promise<NexusAccountStatus> {
@@ -516,13 +529,17 @@ async function checkSession(
   const base = opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const timed: FetchLike = (input, init) =>
     base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+  const who = { store, session };
+  const check = beginNexusCheck(who);
   try {
     const me = await fetchAccountMe(session.apiUrl, session.bearer(), {
       fetch: timed,
       maxAttempts: 1,
     });
+    await recordNexusAnswer(who, check, me);
     return statusRow(session.apiUrl, 'signed-in', session, me);
   } catch (err) {
+    await recordNexusRefusal(who, check, err);
     if (err instanceof NexusError && err.status === 401) {
       return statusRow(session.apiUrl, 'expired', session, null);
     }
@@ -536,6 +553,7 @@ async function checkSession(
  * expired) reads as `expired`; no answer reads as `unverified`.
  */
 async function checkDevice(
+  store: NexusDeviceStore,
   device: SealedNexusDevice,
   bearer: string,
   opts: NexusStatusOptions,
@@ -550,7 +568,13 @@ async function checkDevice(
     maxAttempts: 1,
   });
   try {
-    const me = await http.request('GET', '/v1/whoami', nexusAccountMeSchema);
+    const me = await checkedNexusRequest(
+      { store, device },
+      http,
+      'GET',
+      '/v1/whoami',
+      nexusAccountMeSchema,
+    );
     return statusRow(device.origin, 'signed-in', null, me);
   } catch (err) {
     if (err instanceof NexusError && err.status === 401) {
@@ -585,7 +609,8 @@ export async function getNexusAccountStatus(
   // `CLEO_NEXUS_DEVICE=0` users believe they are signed out (review M2).
   if (opts.devices ?? true) {
     try {
-      for (const d of await (opts.deviceStore ?? new NexusDeviceStore()).list()) {
+      const deviceStore = opts.deviceStore ?? new NexusDeviceStore();
+      for (const d of await deviceStore.list()) {
         if (only !== null && d.origin !== only) continue;
         if (!(d instanceof SealedNexusDevice)) {
           extra.push({
@@ -603,7 +628,7 @@ export async function getNexusAccountStatus(
         const bearer = d.currentBearer();
         if (bearer === null) continue;
         covered.add(`${d.origin}\u0000${d.userId}`);
-        checks.push(checkDevice(d, bearer, opts));
+        checks.push(checkDevice(deviceStore, d, bearer, opts));
       }
     } catch (err) {
       // A device file that cannot be read never hides the session rows (review M1).
@@ -622,7 +647,7 @@ export async function getNexusAccountStatus(
     // A leftover 9.24 session of the user a device credential already covers
     // is not shown twice; a session of any other user is (review L3).
     if (s.user !== null && covered.has(`${s.apiUrl}\u0000${s.user.id}`)) continue;
-    checks.push(checkSession(s, opts));
+    checks.push(checkSession(store, s, opts));
   }
   const rows = [...(await Promise.all(checks)), ...extra];
   if (rows.length === 0) {

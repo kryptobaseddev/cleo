@@ -55,6 +55,7 @@ import {
   nexusApiErrorToAccountError,
 } from './nexus-enrol.js';
 import { nexusLinkPath, nexusStoreIdentity, readNexusProjectLink } from './nexus-link.js';
+import { checkedNexusRequest } from './nexus-receipt.js';
 
 /** Timeout of one `cleo cloud` request. */
 export const NEXUS_CLOUD_TIMEOUT_MS = 15_000;
@@ -154,20 +155,21 @@ export async function connectNexusCloud(
   const timed: FetchLike = (input, init) =>
     base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   const http = new Http({ baseUrl: apiUrl, token: bearer, fetch: timed, maxAttempts: 1 });
+  const who = { store: opts.deviceStore ?? new NexusDeviceStore(), device: handle.device };
   return {
     apiUrl,
     device: handle.device,
     warnings: nexusCredentialWarnings(handle.warnings),
     async get<T>(path: string, schema: ResponseSchema<T>): Promise<T> {
       try {
-        return await http.request('GET', path, schema);
+        return await checkedNexusRequest(who, http, 'GET', path, schema);
       } catch (err) {
         throw nexusApiErrorToAccountError(err);
       }
     },
     async find<T>(path: string, schema: ResponseSchema<T>): Promise<T | null> {
       try {
-        return await http.request('GET', path, schema);
+        return await checkedNexusRequest(who, http, 'GET', path, schema);
       } catch (err) {
         if (err instanceof NexusError && err.status === 404 && err.code === 'E_NOT_FOUND') {
           return null;

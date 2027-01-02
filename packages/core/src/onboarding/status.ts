@@ -16,8 +16,11 @@ import { join } from 'node:path';
 import {
   ONBOARDING_STATUS_SCHEMA_VERSION,
   type OnboardingAccountReason,
+  type OnboardingAccountReceipt,
+  type OnboardingAccountState,
   type OnboardingAction,
   type OnboardingContext,
+  type OnboardingDeviceRegistration,
   type OnboardingInstallState,
   type OnboardingQuestion,
   type OnboardingQuestionId,
@@ -27,6 +30,13 @@ import {
 } from '@cleocode/contracts/onboarding.js';
 import { FileNexusTokenStore, NEXUS_CREDENTIALS_FILE } from '../cloud/nexus-credentials.js';
 import { NEXUS_DEVICE_FILE, NexusDeviceStore } from '../cloud/nexus-device.js';
+import {
+  NEXUS_RECEIPT_SCHEMA,
+  type NexusReceipt,
+  type NexusSignInSlot,
+  nexusKeyMark,
+  readNexusReceipt,
+} from '../cloud/nexus-receipt.js';
 import { getCleoHome } from '../paths.js';
 import { getCleoVersion } from '../scaffold/ensure-config.js';
 import { TERMINAL_KEY_SOURCES } from '../sessions/terminal-identity.js';
@@ -92,6 +102,10 @@ const QUESTIONS: Readonly<
     question: 'Do you have a Cleo account?',
     actions: ['sign_in', 'create_account', 'later'],
   },
+  sign_in_again: {
+    question: 'Your Cleo sign-in on this computer is no longer valid. Sign in again?',
+    actions: ['sign_in', 'later'],
+  },
 };
 
 /** Inputs of {@link readOnboardingStatus}. */
@@ -134,23 +148,158 @@ function hasUnmovedStores(dir: string, files: readonly string[]): boolean {
   return !existsSync(join(dir, 'cleo.db')) && files.some((f) => existsSync(join(dir, f)));
 }
 
-/** What the sign-in files hold, without opening a secret. */
+/** What is known about the account. */
+interface AccountFacts {
+  readonly account: OnboardingAccountState;
+  readonly registration: OnboardingDeviceRegistration;
+  readonly reason: OnboardingAccountReason;
+  readonly receipt: OnboardingAccountReceipt | null;
+  readonly storedAt: string | null;
+}
+
+/** The sign-in ended and a new one is the normal way on. */
+const ENDED = { account: 'expired', registration: 'unknown' } as const;
+/** The server ended this computer's registration. */
+const DEREGISTERED = { account: 'expired', registration: 'missing' } as const;
+
+/**
+ * What each refusal says (device contract §4.0.4). A reason that is not listed,
+ * such as a disabled account, proves neither state.
+ */
+const REFUSALS: Readonly<Record<string, Pick<AccountFacts, 'account' | 'registration'>>> = {
+  invalid: ENDED,
+  'credential-expired': ENDED,
+  'session-bearer-retired': ENDED,
+  'session-used': ENDED,
+  rotated: ENDED,
+  'device-signed-out': DEREGISTERED,
+  'signed-out': DEREGISTERED,
+  'device-revoked': DEREGISTERED,
+  revoked: DEREGISTERED,
+  'device-not-enrolled': DEREGISTERED,
+  reenrolled: { account: 'expired', registration: 'copied' },
+};
+
+/** What a receipt says about the account and this computer. */
+function judgeReceipt(receipt: NexusReceipt): Pick<AccountFacts, 'account' | 'registration'> {
+  if (receipt.refusal !== null) {
+    return Object.hasOwn(REFUSALS, receipt.refusal)
+      ? REFUSALS[receipt.refusal]
+      : { account: 'unknown', registration: 'unknown' };
+  }
+  const state = receipt.deviceState;
+  return {
+    account: 'signed_in',
+    registration:
+      state === 'active'
+        ? 'valid'
+        : state === 'signed-out' || state === 'revoked'
+          ? 'missing'
+          : 'unknown',
+  };
+}
+
+/** The part of a receipt the status shows, with its age. */
+function receiptView(receipt: NexusReceipt, now: Date): OnboardingAccountReceipt {
+  return {
+    checkedAt: receipt.checkedAt,
+    ageSeconds: Math.max(0, Math.round((now.getTime() - Date.parse(receipt.checkedAt)) / 1000)),
+    schema: NEXUS_RECEIPT_SCHEMA,
+    keyGeneration: receipt.keyGeneration,
+    refusal: receipt.refusal,
+  };
+}
+
+/** What the sign-in files and the last receipt say, without opening a secret. */
 async function readAccountFacts(
   cleoHome: string,
+  now: Date,
   warnings: string[],
-): Promise<{ reason: OnboardingAccountReason; storedAt: string | null }> {
+): Promise<AccountFacts> {
+  const unknown = { account: 'unknown', registration: 'unknown', receipt: null } as const;
   try {
     const sessionFile = join(cleoHome, NEXUS_CREDENTIALS_FILE);
     const sessions = await new FileNexusTokenStore(sessionFile).listStrict();
-    const times = [
-      ...new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedEntryTimes(),
-      ...sessions.map((s) => s.createdAt),
-    ].sort();
-    const storedAt = times.at(-1) ?? null;
-    return { reason: storedAt === null ? 'no_credential' : 'no_receipt', storedAt };
+    const entries = new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedSignIns();
+    // A receipt counts for the sign-in that is stored now: same credential and key.
+    const receiptOf = (
+      slot: NexusSignInSlot,
+      credential: string | null,
+      signingPublicKey: string | null,
+    ): NexusReceipt | undefined => {
+      const r = readNexusReceipt(cleoHome, slot);
+      return r?.credential === credential && r.signingPublicKey === signingPublicKey
+        ? r
+        : undefined;
+    };
+    // An entry stays after a logout; it stops counting once the server ended the sign-in.
+    const signedOut = entries.flatMap((d) => {
+      const end = d.holdsCredential ? undefined : receiptOf(d, null, d.signingPublicKey);
+      return end ? [{ entry: d, end }] : [];
+    });
+    const devices = entries.filter((d) => !signedOut.some((o) => o.entry === d));
+    const signIns = [
+      ...devices.map((d) => ({
+        createdAt: d.createdAt,
+        expiresAt: null,
+        sealed: true,
+        receipt:
+          d.credentialId === null ? undefined : receiptOf(d, d.credentialId, d.signingPublicKey),
+      })),
+      // A leftover session of a user a device entry already covers is no second sign-in.
+      ...sessions
+        .filter((s) => !devices.some((d) => d.origin === s.apiUrl && d.userId === s.user?.id))
+        .map((s) => ({
+          createdAt: s.createdAt,
+          expiresAt: s.expiresAt,
+          sealed: false,
+          receipt: receiptOf(
+            { origin: s.apiUrl, userId: s.user?.id ?? null, deviceId: null },
+            s.createdAt,
+            null,
+          ),
+        })),
+    ];
+    const storedAt =
+      signIns
+        .map((c) => c.createdAt)
+        .sort()
+        .at(-1) ?? null;
+    if (storedAt === null) {
+      const end = signedOut.length === 1 ? signedOut[0]?.end : undefined;
+      return {
+        account: 'none',
+        registration:
+          signedOut.length === 0
+            ? 'none'
+            : end?.deviceState === 'signed-out'
+              ? 'missing'
+              : 'unknown',
+        reason: end ? 'receipt' : signedOut.length === 0 ? 'no_credential' : 'several_sign_ins',
+        receipt: end ? receiptView(end, now) : null,
+        storedAt,
+      };
+    }
+    // Which account is meant is the person's choice, never a guess from the receipts.
+    if (signIns.length > 1) return { ...unknown, reason: 'several_sign_ins', storedAt };
+    const signIn = signIns[0];
+    const last = signIn?.receipt;
+    if (last === undefined) return { ...unknown, reason: 'no_receipt', storedAt };
+    // Without the key that sealed it, this home cannot use the sign-in it holds.
+    if (signIn?.sealed && (last.keyMark === null || last.keyMark !== nexusKeyMark(cleoHome))) {
+      warnings.push("The stored sign-in cannot be opened: this home's machine key is another one");
+      return { ...unknown, reason: 'store_unreadable', storedAt };
+    }
+    const over = signIn?.expiresAt != null && Date.parse(signIn.expiresAt) <= now.getTime();
+    return {
+      ...(over && last.refusal === null ? ENDED : judgeReceipt(last)),
+      reason: 'receipt',
+      receipt: receiptView(last, now),
+      storedAt,
+    };
   } catch (err) {
     warnings.push(`Sign-in files not read: ${err instanceof Error ? err.message : String(err)}`);
-    return { reason: 'store_unreadable', storedAt: null };
+    return { ...unknown, reason: 'store_unreadable', storedAt: null };
   }
 }
 
@@ -186,11 +335,12 @@ function questionFor(id: OnboardingQuestionId): OnboardingQuestion {
 /**
  * Read the Launchpad status of this computer from local files only.
  *
- * `account` and `deviceRegistration` are `none` when nothing is stored and
- * `unknown` otherwise: CLEO keeps no authenticated server receipt yet, and a
- * copied home carries the machine key along, so a copy cannot be told apart
- * locally. The stored offer preference `declined` is about the tour and does not
- * hold back the account question; only "later" does, for 7 days.
+ * `account` and `deviceRegistration` are `none` when nothing is stored, and come
+ * from the last server receipt about the stored sign-in (T16860) otherwise;
+ * without one they are `unknown`. A copied home carries the receipt along, so
+ * it shows as a copy only once the server has refused it. The stored offer
+ * preference `declined` is about the tour and does not hold back the account
+ * question; only "later" does, for 7 days.
  *
  * @param options - The context, and overrides for tests and other surfaces.
  * @returns The status with the next question, if one is due.
@@ -233,15 +383,21 @@ export async function readOnboardingStatus(
   // clock or an edit; capping it at 7 days from now would move with every read.
   const wait = storedAskAgain === null ? 0 : Date.parse(storedAskAgain) - now.getTime();
   const askAgainAt = wait > 0 && wait <= ASK_AGAIN_AFTER_MS ? storedAskAgain : null;
-  const account = await readAccountFacts(cleoHome, warnings);
-  const known = account.reason === 'no_credential' ? 'none' : 'unknown';
+  const account = await readAccountFacts(cleoHome, now, warnings);
+  // A copy, or a credential someone else rotated, is for the owner to look at:
+  // a plain sign-in there could end the other computer's registration.
+  const signInHelps =
+    account.account === 'expired' &&
+    account.registration !== 'copied' &&
+    account.receipt?.refusal !== 'rotated';
 
   let next: OnboardingQuestion | null = null;
   if (options.context !== 'non_interactive' && askAgainAt === null) {
     // Both commands of this question work inside a project only.
     if (legacyStores && options.projectRoot !== undefined) next = questionFor('legacy_stores');
     else if (legacyHome) next = questionFor('legacy_home');
-    else if (known === 'none') next = questionFor('account');
+    else if (account.account === 'none') next = questionFor('account');
+    else if (signInHelps) next = questionFor('sign_in_again');
   }
 
   return {
@@ -251,10 +407,10 @@ export async function readOnboardingStatus(
     installedVersion,
     previousVersion,
     onboardingRun: run,
-    account: known,
-    deviceRegistration: known,
+    account: account.account,
+    deviceRegistration: account.registration,
     accountReason: account.reason,
-    accountReceipt: null,
+    accountReceipt: account.receipt,
     credentialStoredAt: account.storedAt,
     addressForm: 'old',
     context: options.context,

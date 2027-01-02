@@ -69,6 +69,7 @@ import {
   NexusDeviceStore,
   UnreadableNexusDevice,
 } from './nexus-device.js';
+import { recordNexusSignOut } from './nexus-receipt.js';
 
 /**
  * Timeout of each E9/E10 call when a login or a link only retries on the way
@@ -312,6 +313,14 @@ async function settleRequest(
       : `sign out or revoke device ${req.deviceId} on cleocode.dev (Devices)`;
   const end = async (token: string, outcome: NexusDeviceEndOutcome, note: string | null) => {
     const settled = await settleEnded(ctx, req, token);
+    if (settled.applied && req.action === 'sign-out' && !req.retired) {
+      const { userId, deviceId } = req;
+      recordNexusSignOut(
+        ctx.devices,
+        { origin: ctx.origin, userId, deviceId },
+        outcome === 'confirmed',
+      );
+    }
     if (!settled.applied) {
       warnings.push(
         `${what}: the local entry changed while the request was in flight (a login or another logout?); this machine may hold a newer credential. Run \`cleo logout nexus${req.action === 'revoke' ? ' --revoke' : ''}\` again`,

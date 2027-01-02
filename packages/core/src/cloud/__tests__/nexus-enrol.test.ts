@@ -66,6 +66,7 @@ import {
   W_NEXUS_TEST_BEARER_IGNORED,
 } from '../nexus-enrol.js';
 import { linkProjectToNexus } from '../nexus-link.js';
+import { readNexusReceipt } from '../nexus-receipt.js';
 import { connectNexusVault, escrowContext, unlockNexusAccountKey } from '../nexus-vault-keys.js';
 import { NexusVaultState } from '../nexus-vault-state.js';
 
@@ -633,6 +634,17 @@ describe('loginToNexusDevice: fresh enrolment (§3.3 steps 1-10)', () => {
     expect(text).not.toContain(live[0]?.token ?? '-');
     if (process.platform !== 'win32') expect(statSync(devices.location).mode & 0o777).toBe(0o600);
     expect(existsSync(join(home, 'nexus-credentials.json'))).toBe(false);
+    // T16860: the E2 answer about the new credential is kept as a receipt.
+    expect(
+      readNexusReceipt(home, {
+        origin: API,
+        userId: USER,
+        deviceId: result.device?.deviceId ?? null,
+      }),
+    ).toMatchObject({
+      deviceState: 'active',
+      refusal: null,
+    });
 
     // The intent was cleared at step 7.
     expect((await devices.get(API, USER))?.unseal().enrolIntent ?? null).toBeNull();
