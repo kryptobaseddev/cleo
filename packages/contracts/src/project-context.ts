@@ -151,7 +151,7 @@ export interface ProjectEvidenceContext {
   /**
    * Repo-relative paths or globs (`path.matchesGlob`, `**` crosses directories)
    * that never count as part of a change when evidence decides its scope —
-   * runtime state a tool writes into the checkout, e.g. `.opencode/goals/**`.
+   * runtime state a tool writes into the checkout, e.g. `.cleo/goals/**`.
    * CLEO's own installed hook files are always excluded (T13135, gh#1805).
    */
   scopeExcludes?: string[];

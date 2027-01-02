@@ -726,7 +726,7 @@ export interface TraceResult {
 
 /** A drafted goal and the CLEO tasks it serves, from its `goal.yaml` (T13821). */
 export interface GoalDraftEntry {
-  /** Goal slug (its directory under `.opencode/goals/`). */
+  /** Goal slug, the directory name in the resolved goal store. */
   slug: string;
   /** Contract title, when the contract parses. */
   title: string | null;

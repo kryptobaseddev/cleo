@@ -32,7 +32,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { join, posix, resolve } from 'node:path';
+import { join, posix, relative, resolve, sep } from 'node:path';
 import type { GoalOutcome, VerificationGate } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalCheck } from '@cleocode/contracts/goal-contract.js';
@@ -47,7 +47,13 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { type ChangeSetDeps, isLandedOnOriginDefault } from '../tasks/change-set.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
-import { GOAL_ID } from './draft-paths.js';
+import {
+  archiveDirectories,
+  draftDirectories,
+  draftPath,
+  GOAL_ID,
+  readDraftBytes,
+} from './draft-paths.js';
 import { GOAL_SIGNING_FIX } from './runtime.js';
 
 /** One acceptance criterion a close left open, and why. */
@@ -213,7 +219,12 @@ interface HeadTree {
 }
 
 /** The tree of commit `ref`, or the working tree (what `files:` hashes) when `ref` is null. */
-function treeAt(root: string, ref: string | null, workspace: string | undefined): HeadTree {
+function treeAt(
+  root: string,
+  ref: string | null,
+  workspace: string | undefined,
+  exclusions: string[],
+): HeadTree {
   const repoPath = (p: string): string =>
     posix.normalize(posix.join(workspace ?? '.', p.replace(/^\.\//, '')));
   return {
@@ -240,7 +251,7 @@ function treeAt(root: string, ref: string | null, workspace: string | undefined)
             ...(ref ? [ref] : []),
             '--',
             ...(paths.length ? paths.map(repoPath) : [workspace ?? '.']),
-            ':(exclude).opencode/goals',
+            ...exclusions,
           ],
           boundedExecOptions({ stdio: 'ignore' }),
         );
@@ -374,7 +385,7 @@ function contribution(
  * Close runs typed gates. A task with all criteria mapped can still require
  * test or QA evidence before completion. See `evidenceNeeded` for the commands.
  *
- * @param slug - Goal slug; the contract is `.opencode/goals/<slug>/goal.yaml`.
+ * @param slug - Goal slug in the project's active or legacy store.
  * @param opts - Project root, outcome path and test seams.
  * @returns Per-task results, or a refusal when the outcome does not match.
  * @example
@@ -391,10 +402,11 @@ export async function closeGoal(
     const root = opts.projectRoot ?? getProjectRoot();
     if (!GOAL_ID.test(slug))
       fail(`Goal slug "${slug}" is not a goal id (a-z, 0-9, hyphens, at most 64)`);
-    const contractPath = join(root, '.opencode', 'goals', slug, 'goal.yaml');
+    const stores = await draftDirectories(root);
+    const contractPath = draftPath(stores, slug);
     if (!existsSync(contractPath))
       fail(`No goal contract at ${contractPath}`, `cleo goal draft <taskId>`);
-    const bytes = readFileSync(contractPath);
+    const bytes = readDraftBytes(root, contractPath);
     const lock = createHash('sha256').update(bytes).digest('hex');
     const outcomeParsed = outcomeSchema.safeParse(
       JSON.parse(readFileSync(resolve(opts.outcomePath), 'utf8')),
@@ -438,11 +450,14 @@ export async function closeGoal(
       const r = resolveToolCommand(tool, root);
       if (r.ok) qaCommands.set(joinCommandLine([r.command.cmd, ...r.command.args]), tool);
     }
+    const exclusions = [...new Set([...stores, ...(await archiveDirectories(root))])].map(
+      (store) => `:(exclude,literal)${relative(root, store).split(sep).join('/')}`,
+    );
     const ctx: JudgeContext = {
       root,
       head: outcome.headCommit,
-      tree: treeAt(root, outcome.headCommit, contract.workspace),
-      live: treeAt(root, null, contract.workspace),
+      tree: treeAt(root, outcome.headCommit, contract.workspace, exclusions),
+      live: treeAt(root, null, contract.workspace, exclusions),
       qaCommands,
     };
 

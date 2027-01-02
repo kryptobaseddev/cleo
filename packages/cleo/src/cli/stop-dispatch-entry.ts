@@ -471,9 +471,7 @@ async function goalBlock(
     const file = join(dir, `goal-${runId}.txt`);
     const pointer = `Read the matching turn before acting.\nFull goal text: ${file}`;
     if (/[\r\n]/.test(file) || Buffer.byteLength(pointer) > 1500)
-      return stop(
-        'Full text unavailable. Check the matching .opencode/goals/<slug>/run.json before acting.',
-      );
+      return stop('Full text unavailable. Do not continue until the matching goal is recovered.');
     const inline = omitted ? goalContinuation(original, '\n' + pointer)?.reason : display;
     if (provider === 'codex' && inline && Buffer.byteLength(inline) > CODEX_REASON_TOKENS)
       counter = await codexCounter();
@@ -489,7 +487,7 @@ async function goalBlock(
     return showInline ? blockAnswer(inline, provider) : stop(pointer, true);
   } catch {
     return stop(
-      'Full text could not be saved. Check the matching .opencode/goals/<slug>/run.json before acting.',
+      'Full text could not be saved. Do not continue until the matching goal is recovered.',
     );
   }
 }
