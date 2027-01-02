@@ -769,7 +769,8 @@ describe('getNexusAccountStatus with device credentials (T12904)', () => {
       user: { id: 'u-1', email: 'cached@example.test' },
       organization: null,
     });
-    writeFileSync(devices.location, '{not json');
+    // Owner-only, so the read reaches the parser: a 0644 file is refused on its mode first.
+    writeFileSync(devices.location, '{not json', { mode: 0o600 });
     const { fetchImpl } = mockNexus();
     const rows = await getNexusAccountStatus({ store, fetch: fetchImpl, deviceStore: devices });
     expect(rows.map((r) => r.state)).toEqual(['unverified']);
