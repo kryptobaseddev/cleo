@@ -103,6 +103,12 @@ function rpcHandler(gateway: GatewayHandler, over: Partial<CleoRpcHandlerOptions
     expectedOrgId: ORG,
     expectedProjectId: PROJ,
     allowedSenderKeyIds: [KID],
+    verifyMutationGrant: (_grant, r) => ({
+      exp: Math.floor(Date.now() / 1000) + 300,
+      org_id: ORG,
+      project_id: PROJ,
+      agent_label: r.caller.agent_label,
+    }),
     ...over,
   });
 }
@@ -113,7 +119,12 @@ function caller(over: Partial<CleoRpcCaller> = {}): CleoRpcCaller {
     project_id: PROJ,
     agent_label: 'grok-bot',
     scopes: ['cleo:read', 'cleo:write'],
-    owner_certified: true,
+    owner_certified: false,
+    mutation_grant: {
+      grant_id: 'g1',
+      signature: 'sig',
+      expires_at: '2099-01-01T00:00:00.000Z',
+    },
     ...over,
   };
 }
@@ -487,6 +498,31 @@ describe('startCleoRpcHostListener', () => {
     });
     expect(m.log).toContain('ack:' + id);
     expect(stats.replied).toBe(1);
+  });
+
+  it('a mutation from the Nexus sender without a grant asks, whatever owner_certified says', async () => {
+    const m = memMailbox();
+    const { handler, calls } = fakeGateway();
+    const id = m.add(
+      request({
+        gateway: 'mutate',
+        operation: 'add',
+        params: { title: 'x' },
+        idempotency_key: 'k-certified',
+        caller: caller({ owner_certified: true, mutation_grant: undefined }),
+      }),
+      { subject: 'cleo-rpc/v1 tasks.add' },
+    );
+    await startCleoRpcHostListener({
+      mailbox: m.mailbox,
+      handler: rpcHandler(handler),
+      maxPolls: 1,
+      sleep: noSleep,
+    }).done;
+    expect(calls).toHaveLength(0);
+    expect(m.replies[0]?.to).toBe(NEXUS);
+    expect(parse(m.replies[0])).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
+    expect(m.log).toContain('ack:' + id);
   });
 
   it('a refusal for an authenticated sender (wrong org) is replied cleanly', async () => {

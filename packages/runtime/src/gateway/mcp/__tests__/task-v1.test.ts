@@ -803,7 +803,12 @@ describe('task/v1 claim mapping', () => {
           project_id: 'proj-a',
           agent_label: 'worker@host-a',
           scopes: ['cleo:write'],
-          owner_certified: true,
+          owner_certified: false,
+          mutation_grant: {
+            grant_id: 'plain-grant',
+            signature: 'a.b.reusable-grant',
+            expires_at: '2099-01-01T00:00:00.000Z',
+          },
         },
       };
       const plain = fixture.handler.handle(request, {
@@ -871,7 +876,12 @@ describe('task/v1 claim mapping', () => {
           project_id: 'proj-a',
           agent_label: 'worker@host-a',
           scopes: ['cleo:write'],
-          owner_certified: true,
+          owner_certified: false,
+          mutation_grant: {
+            grant_id: 'plain-grant',
+            signature: 'a.b.reusable-grant',
+            expires_at: '2099-01-01T00:00:00.000Z',
+          },
         },
       };
       const auth = { senderKeyId: 'key-a', senderAddress: 'worker@host-a' };

@@ -97,17 +97,24 @@ function opts(over: Partial<CleoRpcHandlerOptions> = {}): CleoRpcHandlerOptions 
     expectedProjectId: PROJ,
     allowedSenderKeyIds: [KEY],
     now: () => NOW_MS,
+    verifyMutationGrant: (_grant, r) => grantClaims({ agent_label: r.caller.agent_label }),
     ...over,
   };
 }
 
+/** A caller as Nexus sends it: never owner certified, with a mutation grant. */
 function caller(over: Partial<CleoRpcCaller> = {}): CleoRpcCaller {
   return {
     org_id: ORG,
     project_id: PROJ,
     agent_label: 'grok-bot',
     scopes: ['cleo:read', 'cleo:write'],
-    owner_certified: true,
+    owner_certified: false,
+    mutation_grant: {
+      grant_id: 'g1',
+      signature: 'sig',
+      expires_at: new Date(NOW_MS + 300_000).toISOString(),
+    },
     ...over,
   };
 }
@@ -126,19 +133,6 @@ function req(
       ? { idempotency_key: 'auto-' + ++autoIdem }
       : {};
   return { rpc_id: 'rpc-1', domain: 'tasks', params: {}, caller: caller(), ...auto, ...over };
-}
-
-/** A non-owner caller carrying a mutation grant. */
-function grantCaller(over: Partial<CleoRpcCaller> = {}): CleoRpcCaller {
-  return caller({
-    owner_certified: false,
-    mutation_grant: {
-      grant_id: 'g1',
-      signature: 'sig',
-      expires_at: new Date(NOW_MS + 300_000).toISOString(),
-    },
-    ...over,
-  });
 }
 
 function grantClaims(over: Partial<CleoRpcGrantClaims> = {}): CleoRpcGrantClaims {
@@ -166,7 +160,7 @@ const addReq = (over: Partial<CleoRpcRequest> = {}) =>
     gateway: 'mutate',
     operation: 'add',
     params: { title: 'x' },
-    caller: grantCaller(),
+    caller: caller(),
     ...over,
   });
 
@@ -248,7 +242,7 @@ describe('cleo-rpc envelope validation', () => {
       gateway: 'mutate',
       domain: 'tasks',
       operation: 'add',
-      caller: caller({ owner_certified: false }),
+      caller: caller({ mutation_grant: undefined }),
     };
     expect(
       parseCleoRpcRequest({
@@ -271,7 +265,7 @@ describe('cleo-rpc envelope validation', () => {
       gateway: 'mutate',
       domain: 'tasks',
       operation: 'add',
-      caller: grantCaller({ confirm_ticket: 'tkt' }),
+      caller: caller({ confirm_ticket: 'tkt' }),
     });
     expect(r.ok).toBe(true);
     if (r.ok) {
@@ -456,7 +450,7 @@ describe('cleo-rpc reads (cleo:read)', () => {
         gateway: 'query',
         operation: op,
         params: READ_PARAMS[op],
-        caller: caller({ scopes: ['cleo:read'], owner_certified: false }),
+        caller: caller({ scopes: ['cleo:read'], mutation_grant: undefined }),
       }),
       AUTH,
     );
@@ -488,8 +482,8 @@ describe('cleo-rpc reads (cleo:read)', () => {
   });
 });
 
-describe('cleo-rpc writes (cleo:write + owner or grant)', () => {
-  it.each(WRITES)('tasks.%s runs for an owner-certified caller with cleo:write', async (op) => {
+describe('cleo-rpc writes (cleo:write + grant)', () => {
+  it.each(WRITES)('tasks.%s runs for a caller with cleo:write and a grant', async (op) => {
     const { handler, calls } = fakeGateway();
     const res = await createCleoRpcHandler(handler, opts()).handle(
       req({ gateway: 'mutate', operation: op, params: WRITE_PARAMS[op] }),
@@ -521,7 +515,7 @@ describe('cleo-rpc writes (cleo:write + owner or grant)', () => {
         operation: op,
         params: WRITE_PARAMS[op],
         idempotency_key: 'k1',
-        caller: caller({ owner_certified: false }),
+        caller: caller({ mutation_grant: undefined }),
       }),
       AUTH,
     );
@@ -540,6 +534,88 @@ describe('cleo-rpc writes (cleo:write + owner or grant)', () => {
       AUTH,
     );
     expect(calls.map((c) => c.operation)).toEqual(['show']);
+  });
+});
+
+describe('caller.owner_certified never replaces a verified grant', () => {
+  const MUTATES = exposedOperations().filter(
+    (op) =>
+      op.gateway === 'mutate' &&
+      CLEO_RPC_REMOTE_OPERATIONS.includes(op.domain + '.' + op.operation),
+  );
+  const FROM_NEXUS = { senderKeyId: KEY, senderAddress: 'cleo-rpc@nexus-org-a' };
+
+  it('covers every remote mutation', () => {
+    expect(MUTATES.length).toBeGreaterThan(20);
+  });
+
+  it.each([
+    ['no grant', undefined],
+    ['a rejected grant', caller().mutation_grant],
+  ])('every remote mutation asks when the body says true and carries %s', async (_n, grant) => {
+    const { handler, calls } = fakeGateway();
+    let resolved = 0;
+    const rpc = createCleoRpcHandler(
+      handler,
+      opts({
+        verifyMutationGrant: () => null,
+        verifyConfirmTicket: (_ticket, r) =>
+          confirmClaims(r.params, { op: r.domain + '.' + r.operation }),
+        resolveSession: () => {
+          resolved++;
+          return 'ses-remote';
+        },
+        isSessionLive: () => true,
+      }),
+    );
+    for (const op of MUTATES) {
+      const res = await rpc.handle(
+        req({
+          gateway: 'mutate',
+          domain: op.domain,
+          operation: op.operation,
+          caller: caller({
+            owner_certified: true,
+            mutation_grant: grant,
+            confirm_ticket: 'tkt',
+          }),
+        }),
+        FROM_NEXUS,
+      );
+      expect(res, op.domain + '.' + op.operation).toMatchObject({
+        status: 'ask',
+        reason: 'mutation-grant-required',
+        wake: false,
+      });
+    }
+    expect(calls).toHaveLength(0);
+    expect(resolved).toBe(0);
+    expect(rpc.idempotencyEntries()).toBe(0);
+    expect(rpc.consumedJtiEntries()).toBe(0);
+  });
+
+  it('covers a plain mutation and both confirm-ticket mutations', () => {
+    const gated = MUTATES.filter((op) => op.mcpApprovalRequired === true);
+    expect(gated.map((op) => op.domain + '.' + op.operation).sort()).toEqual([
+      'pipeline.stage.reset',
+      'tasks.delete',
+    ]);
+    expect(MUTATES.some((op) => op.domain === 'tasks' && op.operation === 'add')).toBe(true);
+  });
+
+  it('a read still needs cleo:read when the body says true', async () => {
+    const { handler, calls } = fakeGateway();
+    const res = await createCleoRpcHandler(handler, opts()).handle(
+      req({
+        gateway: 'query',
+        operation: 'show',
+        params: { taskId: 'T1' },
+        caller: caller({ owner_certified: true, scopes: ['cleo:write'] }),
+      }),
+      FROM_NEXUS,
+    );
+    expect(res).toMatchObject({ status: 'refused', reason: 'scope-missing' });
+    expect(calls).toHaveLength(0);
   });
 });
 
@@ -623,7 +699,7 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
       }),
     );
     expect((await throwing.handle(addReq(), AUTH)).status).toBe('ask');
-    const none = createCleoRpcHandler(handler, opts());
+    const none = createCleoRpcHandler(handler, opts({ verifyMutationGrant: undefined }));
     expect((await none.handle(addReq(), AUTH)).status).toBe('ask');
     expect(calls).toHaveLength(0);
   });
@@ -631,7 +707,7 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
   it('asks when the envelope expires_at is expired or unparseable even if claims.exp is fine', async () => {
     const { rpc, calls } = withClaims(grantClaims());
     for (const expires_at of ['2026-12-12T11:59:59Z', 'not-a-date']) {
-      const c = grantCaller();
+      const c = caller();
       c.mutation_grant = {
         ...(c.mutation_grant as NonNullable<typeof c.mutation_grant>),
         expires_at,
@@ -643,7 +719,7 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
 
   it('a missing expires_at is an invalid envelope', async () => {
     const { rpc, calls } = withClaims(grantClaims());
-    const c = grantCaller();
+    const c = caller();
     c.mutation_grant = { grant_id: 'g1', signature: 'sig' } as never;
     expect(await rpc.handle(addReq({ caller: c }), AUTH)).toMatchObject({
       status: 'refused',
@@ -691,7 +767,7 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
             gateway: 'mutate',
             operation: 'cancel',
             params: { taskId: 'T1' },
-            caller: grantCaller(),
+            caller: caller(),
           }),
           AUTH,
         )
@@ -710,22 +786,16 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
     expect(rpc.consumedJtiEntries()).toBe(0);
   });
 
-  it.each([
-    false,
-    true,
-  ])('replays a restart-safe idempotent result when owner certified is %s', async (owner) => {
+  it('replays a restart-safe idempotent result under a reusable grant', async () => {
     const env = await createTestDb();
     try {
       const durable = {
         grantStore: createCleoRpcGrantStore(env.tempDir),
         ledgerStore: createTaskV1ReplayStore(env.tempDir),
       };
-      const claims = grantClaims({ jti: `reusable-${owner}` });
+      const claims = grantClaims({ jti: 'reusable' });
       const first = withClaims(claims, durable);
-      const request = addReq({
-        idempotency_key: `restart-${owner}`,
-        ...(owner ? { caller: caller({ owner_certified: true, mutation_grant: undefined }) } : {}),
-      });
+      const request = addReq({ idempotency_key: 'restart' });
       expect((await first.rpc.handle(request, AUTH)).status).toBe('ok');
       expect(first.calls).toHaveLength(1);
 
@@ -765,16 +835,6 @@ describe('cleo-rpc mutation grants (verified claims)', () => {
       const restarted = withClaims(claims, { grantStore, ledgerStore });
       expect(
         await restarted.rpc.handle(addReq({ idempotency_key: 'restart-key' }), AUTH),
-      ).toMatchObject({ status: 'ok', replayed: true });
-      expect(
-        await restarted.rpc.handle(
-          addReq({
-            rpc_id: 'rpc-owner-certified-retry',
-            idempotency_key: 'restart-key',
-            caller: caller({ owner_certified: true }),
-          }),
-          AUTH,
-        ),
       ).toMatchObject({ status: 'ok', replayed: true });
       expect(
         await restarted.rpc.handle(
@@ -955,7 +1015,7 @@ describe('cleo-rpc approval-gated tasks.delete (signed confirm ticket)', () => {
     return { ...gw, rpc };
   };
 
-  it('control: runs with cleo:write + owner + matching signed ticket', async () => {
+  it('control: runs with cleo:write + grant + matching signed ticket', async () => {
     const { rpc, calls } = withTicket(confirmClaims(PARAMS));
     const res = await rpc.handle(del(), AUTH);
     expect(res).toMatchObject({ status: 'ok', tool: 'cleo_tasks_delete' });
@@ -967,7 +1027,7 @@ describe('cleo-rpc approval-gated tasks.delete (signed confirm ticket)', () => {
     });
   });
 
-  it('refuses without a ticket even for an owner-certified writer', async () => {
+  it('refuses without a ticket even with a valid grant', async () => {
     const { rpc, calls } = withTicket(confirmClaims(PARAMS));
     const res = await rpc.handle(del({ caller: caller() }), AUTH);
     expect(res).toMatchObject({ status: 'refused', reason: 'confirm-ticket-required' });
@@ -1076,12 +1136,12 @@ describe('cleo-rpc approval-gated tasks.delete (signed confirm ticket)', () => {
 
   it('asks (not refuses) when the grant is missing, before checking the ticket', async () => {
     const { rpc, calls } = withTicket(confirmClaims(PARAMS));
-    const res = await rpc.handle(del({}, { owner_certified: false }), AUTH);
+    const res = await rpc.handle(del({}, { mutation_grant: undefined }), AUTH);
     expect(res).toMatchObject({ status: 'ask', reason: 'mutation-grant-required', wake: false });
     expect(calls).toHaveLength(0);
   });
 
-  it('a non-owner needs both a valid grant AND a valid ticket', async () => {
+  it('needs both a valid grant AND a valid ticket', async () => {
     const gw = fakeGateway();
     const rpc = createCleoRpcHandler(
       gw.handler,
@@ -1090,12 +1150,12 @@ describe('cleo-rpc approval-gated tasks.delete (signed confirm ticket)', () => {
         verifyConfirmTicket: () => confirmClaims(PARAMS),
       }),
     );
-    const c = grantCaller({ confirm_ticket: 'tkt' });
+    const c = caller({ confirm_ticket: 'tkt' });
     expect((await rpc.handle(del({ caller: c }), AUTH)).status).toBe('ok');
     expect(gw.calls).toHaveLength(1);
   });
 
-  it('recovers an owner-certified pending operation after restart without rejecting its ticket', async () => {
+  it('recovers a pending operation after restart without rejecting its ticket', async () => {
     const env = await createTestDb();
     try {
       const durable = {
@@ -1376,7 +1436,7 @@ describe('cleo-rpc hardening (PR #3103 review nits)', () => {
     const withGrant = (id: string, rpcId: string) =>
       addReq({
         rpc_id: rpcId,
-        caller: grantCaller({
+        caller: caller({
           mutation_grant: {
             grant_id: id,
             signature: 'sig',
@@ -1420,13 +1480,13 @@ describe('cleo-rpc hardening (PR #3103 review nits)', () => {
   describe('nit 2: idempotency replay only after authorization', () => {
     const KEYED = { idempotency_key: 'shared-key' };
 
-    it('a caller without a grant cannot read an owner-certified cached result', async () => {
+    it('a caller without a grant cannot read a cached result', async () => {
       const { handler, calls } = fakeGateway();
-      const rpc = createCleoRpcHandler(handler, opts({ verifyMutationGrant: () => null }));
+      const rpc = createCleoRpcHandler(handler, opts());
       const first = await rpc.handle(addReq({ ...KEYED, caller: caller() }), AUTH);
       expect(first).toMatchObject({ status: 'ok', replayed: false });
       const probe = await rpc.handle(
-        addReq({ ...KEYED, rpc_id: 'probe', caller: caller({ owner_certified: false }) }),
+        addReq({ ...KEYED, rpc_id: 'probe', caller: caller({ mutation_grant: undefined }) }),
         AUTH,
       );
       expect(probe).toMatchObject({ status: 'ask', wake: false });
@@ -1444,7 +1504,7 @@ describe('cleo-rpc hardening (PR #3103 review nits)', () => {
       const ok = await rpc.handle(
         addReq({
           ...KEYED,
-          caller: grantCaller({
+          caller: caller({
             mutation_grant: {
               grant_id: 'g1',
               signature: 'sig',
@@ -1708,7 +1768,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
   it.each(NEW_QUERIES)('%s runs with cleo:read only and no grant', async (op) => {
     const { handler, calls } = fakeGateway();
     const res = await createCleoRpcHandler(handler, withSession()).handle(
-      lifecycleReq(op, { caller: caller({ scopes: ['cleo:read'], owner_certified: false }) }),
+      lifecycleReq(op, { caller: caller({ scopes: ['cleo:read'], mutation_grant: undefined }) }),
       AUTH,
     );
     expect(res.status).toBe('ok');
@@ -1778,7 +1838,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const res = await createCleoRpcHandler(
         handler,
         withSession({ verifyMutationGrant: () => null }),
-      ).handle(lifecycleReq(op, { caller: caller({ owner_certified: false }) }), AUTH);
+      ).handle(lifecycleReq(op, { caller: caller({ mutation_grant: undefined }) }), AUTH);
       expect(res).toMatchObject({ status: 'ask', reason: 'mutation-grant-required', wake: false });
       expect(calls).toHaveLength(0);
     });
@@ -1798,12 +1858,12 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
             }),
         }),
       );
-      expect(await rpc.handle(lifecycleReq(op, { caller: grantCaller() }), AUTH)).toMatchObject({
+      expect(await rpc.handle(lifecycleReq(op, { caller: caller() }), AUTH)).toMatchObject({
         status: 'ok',
       });
       // Single use: a second call with another key is asked again.
       expect(
-        await rpc.handle(lifecycleReq(op, { caller: grantCaller(), rpc_id: 'r2' }), AUTH),
+        await rpc.handle(lifecycleReq(op, { caller: caller(), rpc_id: 'r2' }), AUTH),
       ).toMatchObject({ status: 'ask', wake: false });
       expect(calls).toHaveLength(1);
     });
@@ -1813,7 +1873,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
       const res = await createCleoRpcHandler(
         handler,
         withSession({ verifyMutationGrant: () => grantClaims({ op: 'tasks.add' }) }),
-      ).handle(lifecycleReq(op, { caller: grantCaller() }), AUTH);
+      ).handle(lifecycleReq(op, { caller: caller() }), AUTH);
       expect(res).toMatchObject({ status: 'ask' });
       expect(calls).toHaveLength(0);
     });
@@ -1876,7 +1936,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       expect(
-        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: caller() }), AUTH),
       ).toMatchObject({ status: 'ask', reason: 'mutation-grant-required' });
       expect(calls).toHaveLength(0);
     });
@@ -1900,7 +1960,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       expect(
-        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: caller() }), AUTH),
       ).toMatchObject({ status: 'ok' });
       expect(calls).toHaveLength(1);
     });
@@ -1924,7 +1984,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       expect(
-        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: caller() }), AUTH),
       ).toMatchObject({ status: 'refused', reason: 'invalid-params' });
       expect(calls).toHaveLength(0);
     });
@@ -1945,7 +2005,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       expect(
-        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: grantCaller() }), AUTH),
+        await rpc.handle(lifecycleReq('tasks.claim', { params, caller: caller() }), AUTH),
       ).toMatchObject({ status: 'refused', reason: 'invalid-params' });
       expect(calls).toHaveLength(0);
     });
@@ -1967,7 +2027,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       expect(
-        await rpc.handle(lifecycleReq('tasks.update', { params, caller: grantCaller() }), AUTH),
+        await rpc.handle(lifecycleReq('tasks.update', { params, caller: caller() }), AUTH),
       ).toMatchObject({ status: 'ok' });
       expect(calls[0]?.params).toMatchObject({ expectedEpoch: 1 });
       expect(calls[0]?.params.forceClaim).toBeUndefined();
@@ -1989,7 +2049,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         }),
       );
       const response = await rpc.handle(
-        lifecycleReq('tasks.claim', { params, caller: grantCaller() }),
+        lifecycleReq('tasks.claim', { params, caller: caller() }),
         AUTH,
       );
       expect(response).toMatchObject({ status: 'refused', reason: 'lead-delegation-unavailable' });
@@ -2004,9 +2064,7 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
         withSession({ verifyMutationGrant: () => grantClaims() }),
       );
       for (const op of ['pipeline.stage.gate.fail', 'check.gate.set']) {
-        expect((await rpc.handle(lifecycleReq(op, { caller: grantCaller() }), AUTH)).status).toBe(
-          'ok',
-        );
+        expect((await rpc.handle(lifecycleReq(op, { caller: caller() }), AUTH)).status).toBe('ok');
       }
       expect(calls).toHaveLength(2);
     });
@@ -2154,7 +2212,10 @@ describe('cleo-rpc Phase 1.6d lifecycle parity (T14847)', () => {
             return SES;
           },
         }),
-      ).handle(lifecycleReq('tasks.claim', { caller: caller({ owner_certified: false }) }), AUTH);
+      ).handle(
+        lifecycleReq('tasks.claim', { caller: caller({ mutation_grant: undefined }) }),
+        AUTH,
+      );
       expect(res).toMatchObject({ status: 'ask' });
       expect(resolved).toBe(0);
       expect(calls).toHaveLength(0);
@@ -2418,7 +2479,7 @@ describe('B2b: a resolved session id must be a live session', () => {
         verifyMutationGrant: () => grantClaims({ jti: 'j-1', single_use: true }),
       }),
     );
-    const r = lifecycleReq('tasks.claim', { caller: grantCaller() });
+    const r = lifecycleReq('tasks.claim', { caller: caller() });
     expect(await rpc.handle(r, AUTH)).toMatchObject({ reason: 'session-unbound' });
     expect(seen).toEqual(['ses-x']);
     expect(rpc.consumedJtiEntries()).toBe(0);
@@ -2504,7 +2565,7 @@ describe('polish 4: omitted agent identity defaults to caller.agent_label', () =
     );
     const r = lifecycleReq('tasks.claim', {
       params,
-      caller: grantCaller(),
+      caller: caller(),
       idempotency_key: 'k-inject',
     });
     expect((await rpc.handle(r, AUTH)).status).toBe('ok');
@@ -2687,7 +2748,7 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
   it.each(F_QUERIES)('%s runs with cleo:read only and no grant', async (op) => {
     const { handler, calls } = fakeGateway();
     const res = await createCleoRpcHandler(handler, opts()).handle(
-      planReq(op, { caller: caller({ scopes: ['cleo:read'], owner_certified: false }) }),
+      planReq(op, { caller: caller({ scopes: ['cleo:read'], mutation_grant: undefined }) }),
       AUTH,
     );
     expect(res.status).toBe('ok');
@@ -2730,7 +2791,7 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
   it.each(F_MUTATES)('%s from a non-owner without a grant is a non-waking ask', async (op) => {
     const { handler, calls } = fakeGateway();
     const res = await createCleoRpcHandler(handler, opts()).handle(
-      planReq(op, { caller: caller({ owner_certified: false }) }),
+      planReq(op, { caller: caller({ mutation_grant: undefined }) }),
       AUTH,
     );
     expect(res).toMatchObject({ status: 'ask', reason: 'mutation-grant-required', wake: false });
@@ -2744,7 +2805,7 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
       (F_SESSION_BOUND.includes(op) ? withSession : opts)({
         verifyMutationGrant: () => grantClaims(),
       }),
-    ).handle(planReq(op, { caller: grantCaller() }), AUTH);
+    ).handle(planReq(op, { caller: caller() }), AUTH);
     expect(res.status).toBe('ok');
     expect(calls).toHaveLength(1);
   });
@@ -2791,7 +2852,7 @@ describe('cleo-rpc Phase 1.6f planning / structure parity (T14848)', () => {
     const ticket = (over: Partial<CleoRpcConfirmClaims> = {}) =>
       confirmClaims(PARAMS, { op: 'pipeline.stage.reset', ...over });
 
-    it('refuses without a ticket even for an owner-certified writer', async () => {
+    it('refuses without a ticket even with a valid grant', async () => {
       const { handler, calls } = fakeGateway();
       const res = await createCleoRpcHandler(
         handler,
@@ -2879,7 +2940,7 @@ describe('resolveSession that throws fails closed for every op (PR #3105 nit)', 
         verifyMutationGrant: () => grantClaims({ jti: 'j-throw', single_use: true }),
       }),
     );
-    const r = planReq('tasks.relates.add', { caller: grantCaller() });
+    const r = planReq('tasks.relates.add', { caller: caller() });
     expect(await rpc.handle(r, AUTH)).toMatchObject({ reason: 'session-unbound' });
     expect(rpc.consumedJtiEntries()).toBe(0);
     expect(calls).toHaveLength(0);
@@ -2943,7 +3004,7 @@ describe('PR #3106 nit 1: remote batch ops are capped at 50 entries', () => {
       opts({ verifyMutationGrant: () => grantClaims({ jti: 'j-batch', single_use: true }) }),
     );
     const res = await rpc.handle(
-      planReq(op, { params: params(51), caller: grantCaller(), idempotency_key: 'k-batch' }),
+      planReq(op, { params: params(51), caller: caller(), idempotency_key: 'k-batch' }),
       AUTH,
     );
     expect(res).toMatchObject({ status: 'refused', reason: 'invalid-params' });
@@ -2953,7 +3014,7 @@ describe('PR #3106 nit 1: remote batch ops are capped at 50 entries', () => {
     expect(rpc.idempotencyEntries()).toBe(0);
     // The same grant still works for a batch inside the cap.
     const ok = await rpc.handle(
-      planReq(op, { params: params(50), caller: grantCaller(), idempotency_key: 'k-batch-ok' }),
+      planReq(op, { params: params(50), caller: caller(), idempotency_key: 'k-batch-ok' }),
       AUTH,
     );
     expect(ok.status).toBe('ok');

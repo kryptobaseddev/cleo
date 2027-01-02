@@ -64,7 +64,8 @@ const caller = (over: Partial<CleoRpcCaller> = {}): CleoRpcCaller => ({
   project_id: 'proj-1',
   agent_label: 'grok-bot',
   scopes: ['cleo:read', 'cleo:write'],
-  owner_certified: true,
+  owner_certified: false,
+  mutation_grant: { grant_id: 'g1', signature: 'sig', expires_at: '2099-01-01T00:00:00.000Z' },
   ...over,
 });
 const opts = (over = {}) => ({
@@ -72,6 +73,12 @@ const opts = (over = {}) => ({
   expectedProjectId: 'proj-1',
   allowedSenderKeyIds: ['k1'],
   now: () => NOW_MS,
+  verifyMutationGrant: () => ({
+    exp: NOW_MS / 1000 + 300,
+    org_id: 'org-a',
+    project_id: 'proj-1',
+    agent_label: 'grok-bot',
+  }),
   ...over,
 });
 function gateway(): { handler: GatewayHandler; calls: DispatchRequest[] } {
