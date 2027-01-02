@@ -136,7 +136,9 @@ part of the consolidated schema in `cleo-shared/brain.ts`.
 
 `brain_promotion_log` (`cleo-shared/brain.ts:1304`) records observation
 promotions decided by the composite scorer (`from_tier`, `to_tier`, `score`,
-`decided_by`, `rationale_json`).
+`decided_by`, `rationale_json`). What became of an entry stands in
+`rationale_json.fulfilled`; without it the entry waits. It is no column of its own,
+because an older CLEO refuses a synced change with a column it does not know.
 
 ### §3.3 Transcript records in `brain_observations`
 
@@ -266,7 +268,8 @@ a failing step logs and the run continues.
 Step 1:    deduplicateByEmbedding
 Step 2:    recomputeQualityScores
 Step 3:    runTierPromotion (§5)
-Step 3b:   fulfillPromotionLog — turns promotion-log rows into learnings/patterns
+Step 3b:   promoteObservationsToTyped picks the best observations; fulfillPromotionLog
+           lets the model take a lasting lesson or pattern out of each (T16912)
 Step 4:    detectContradictions
 Step 4b:   dedupePatterns
 Step 5:    softEvictLowQualityMedium
@@ -294,7 +297,12 @@ runs four sub-steps through the `consolidation` LLM role, enabled unless
    today:** the step selects `brain_observations.embedding`, a column that does
    not exist, and swallows the error, so it never merges anything
    (`sleep-consolidation.ts:360-377`). T14599 tracks the fix.
-2. Prune stale — short-tier entries older than 7 days with quality < 0.4
+2. Prune stale — runs earlier, inside Step 3, between the promotions and the
+   evictions (`pruneStaleWithModel`, T16870): the model judges the short-tier
+   entries that Step 3 is about to evict, up to 50 in one call. What it keeps
+   moves to the medium tier; the rest is ended under a receipt. If a model is
+   set up but gives no usable answer, no stale entry ends in that run; without
+   a model the rule of Step 3 decides
 3. Strengthen patterns — synthesize learnings cited at least 3 times into patterns
 4. Generate insights — cross-cutting insights from clusters of observations
 
