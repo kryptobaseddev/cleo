@@ -202,7 +202,7 @@ function stubs() {
     ),
     confirm: vi.fn(async () => true),
     enableSync: vi.fn(async (_o: unknown) => ({})),
-    readAutoSync: vi.fn(async (_root: string): Promise<boolean | undefined> => undefined),
+    readAutoSync: vi.fn(async (_root: string | null): Promise<boolean | undefined> => undefined),
   };
 }
 
@@ -461,9 +461,12 @@ describe('guided first run inside an unlinked project', () => {
         message: expect.stringContaining('E_NEXUS_UNREACHABLE: no answer from the API'),
       },
     ]);
-    for (const step of [s.confirm, s.link, s.push, s.restore, s.enableSync]) {
+    for (const step of [s.confirm, s.link, s.push, s.restore]) {
       expect(step).not.toHaveBeenCalled();
     }
+    // The knowledge about the person needs no project (T16882); nothing of the project is turned on.
+    expect(s.enableSync).toHaveBeenCalledTimes(1);
+    expect(s.enableSync).toHaveBeenCalledWith(expect.objectContaining({ scope: 'global' }));
   });
 
   it('the questions say that the Git address is sent (T16373)', () => {
@@ -810,5 +813,57 @@ describe('login leaves the linked project syncing (T13549)', () => {
       readAutoSync: async () => undefined,
     });
     expect(defaults.enableSync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('the knowledge about the person comes with the sign-in (T16882)', () => {
+  const scopes = (s: ReturnType<typeof stubs>) =>
+    s.enableSync.mock.calls.map((c) => (c[0] as { scope: string }).scope);
+  const offline = () => new NexusAccountError('E_NEXUS_UNREACHABLE', 'no answer');
+
+  it('outside a project only the computer-wide store is turned on, after its own opt-out', async () => {
+    delete process.env['CLEO_DIR'];
+    const s = stubs();
+    const r = await run(s, { consent: 'unattended', projectRoot: outside });
+    expect(r).toMatchObject({ state: 'projects', personal: 'here', warnings: [] });
+    expect(scopes(s)).toEqual(['global']);
+    expect(s.readAutoSync).toHaveBeenCalledWith(null);
+    s.readAutoSync.mockResolvedValue(false);
+    expect((await run(s, { consent: 'yes', projectRoot: outside })).personal).toBeNull();
+    expect(scopes(s)).toEqual(['global']);
+  });
+
+  it('a project that is declined stays off, the knowledge about the person still comes', async () => {
+    const s = stubs();
+    s.confirm.mockResolvedValueOnce(false);
+    const r = await run(s, { consent: 'prompt' });
+    expect(r).toMatchObject({ state: 'declined', personal: 'here' });
+    expect(scopes(s)).toEqual(['global']);
+  });
+
+  it('offline or refused: the sign-in stands and the answer says what is missing', async () => {
+    delete process.env['CLEO_DIR'];
+    const s = stubs();
+    s.listProjects.mockRejectedValueOnce(offline());
+    s.enableSync.mockRejectedValueOnce(offline());
+    const r = await run(s, { consent: 'yes', projectRoot: outside });
+    expect(r).toMatchObject({ state: 'projects', personal: 'missing' });
+    expect(r.warnings.find((w) => w.code === W_NEXUS_FIRST_RUN_SYNC)?.message).toMatch(
+      /knowledge about you is not on this computer yet.*E_NEXUS_UNREACHABLE.*cleo sync enable push --scope global/,
+    );
+  });
+
+  it('a merge that did not finish is missing and named; a store turned off is off', async () => {
+    const s = stubs();
+    const pending = { code: 'W_SYNC_MERGE_PENDING', message: 'did not finish' };
+    s.confirm.mockResolvedValue(false);
+    s.enableSync.mockResolvedValueOnce({ warnings: [pending] });
+    const half = await run(s, { consent: 'prompt' });
+    expect(half.personal).toBe('missing');
+    expect(half.warnings).toContainEqual(pending);
+    const kept = { code: 'W_SYNC_DISABLED_KEPT', message: 'sync stays off' };
+    s.enableSync.mockResolvedValueOnce({ warnings: [kept] });
+    const off = await run(s, { consent: 'prompt' });
+    expect(off).toMatchObject({ personal: 'off', warnings: [kept] });
   });
 });

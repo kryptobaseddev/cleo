@@ -24,6 +24,9 @@
  *   command for each one this machine can restore.
  * - **A read-only device, or device credentials off**: skipped.
  *
+ * In every other case the knowledge about the person, which belongs to no
+ * project, comes with the sign-in ({@link withSyncOn}, T16882).
+ *
  * Every printed command carries `--api-url` when the origin is not the
  * default. No function here logs, prompts or prints: the caller supplies
  * `confirm` and `onStep`.
@@ -146,8 +149,8 @@ export interface NexusFirstRunOptions extends NexusVaultOptions {
   enableSync?: (
     opts: NexusVaultCommandOptions & { keepDisabled?: boolean },
   ) => Promise<{ warnings?: readonly CloudWarning[] }>;
-  /** The `cloud.autoSync` config opt-out (tests); defaults to the config registry. */
-  readAutoSync?: (projectRoot: string) => Promise<boolean | undefined>;
+  /** The `cloud.autoSync` opt-out, of the computer with `null` (tests); defaults to the config registry. */
+  readAutoSync?: (projectRoot: string | null) => Promise<boolean | undefined>;
 }
 
 /**
@@ -172,6 +175,7 @@ export function nexusFirstRunResult(
     projects: [],
     nextCommand: null,
     choices: [],
+    personal: null,
     warnings: [],
     ...fields,
   };
@@ -533,7 +537,7 @@ export async function runNexusFirstRun(opts: NexusFirstRunOptions): Promise<Nexu
   const apiUrl = resolveNexusApiUrl(opts.apiUrl);
   const vault = { ...rest, apiUrl };
   const project = currentNexusCloudProject(apiUrl, opts.projectRoot);
-  if (project === null) return listProjectsStep(opts, vault);
+  if (project === null) return withSyncOn(opts, vault, await listProjectsStep(opts, vault));
   const result = attachedHere(project.link, deviceId ?? null)
     ? nexusFirstRunResult('already-linked', { projectRoot: project.root, link: project.link })
     : await offerInProject(opts, vault, project);
@@ -541,31 +545,34 @@ export async function runNexusFirstRun(opts: NexusFirstRunOptions): Promise<Nexu
 }
 
 /**
- * After a link that holds (backed up, on hold, restored or already linked), turn sync
- * on for the project and the account's home stream, so login leaves the
- * project syncing with no enable step (T13549). Skipped when consent is
- * `never` (CI and redirected stderr only print), and by the opt-outs
- * `CLEO_DISABLE_AUTO_SYNC=1` or `cloud.autoSync: false`. A failure warns;
- * the login result stands.
+ * Turn sync on after a sign-in, so nobody needs an enable step: for the
+ * computer-wide store always, because the knowledge about the person belongs
+ * to the sign-in and not to a project (T16882), and for the project after a
+ * link that holds (backed up, on hold, restored or already linked; T13549).
+ * Skipped when consent is `never` (CI and redirected stderr only print), and
+ * by the opt-outs `CLEO_DISABLE_AUTO_SYNC=1` or `cloud.autoSync: false`. A
+ * failure warns; the login result stands.
  */
 async function withSyncOn(
   opts: NexusFirstRunOptions,
   vault: NexusVaultOptions & { apiUrl: string },
   result: NexusFirstRunResult,
 ): Promise<NexusFirstRunResult> {
+  if (opts.consent === 'never' || process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return result;
   const linked =
     result.state === 'backed-up' ||
     result.state === 'on-hold' ||
     result.state === 'restored' ||
     result.state === 'already-linked';
-  if (!linked || result.projectRoot === null || opts.consent === 'never') return result;
-  if (process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return result;
   const projectRoot = result.projectRoot;
   const readAutoSync =
     opts.readAutoSync ??
-    (async (root: string) => {
+    (async (root: string | null) => {
       const { getConfigValue } = await import('../config/registry.js');
-      return getConfigValue<boolean>('cloud.autoSync', { projectRoot: root });
+      return getConfigValue<boolean>('cloud.autoSync', {
+        scope: root === null ? 'global' : 'merged',
+        projectRoot: root ?? '',
+      });
     });
   try {
     if ((await readAutoSync(projectRoot)) === false) return result;
@@ -574,20 +581,32 @@ async function withSyncOn(
   }
   const enable = opts.enableSync ?? enableSyncPush;
   const warnings = [...result.warnings];
-  for (const scope of ['project', 'global'] as const) {
+  let personal: NexusFirstRunResult['personal'] = null;
+  for (const scope of linked ? (['project', 'global'] as const) : (['global'] as const)) {
     try {
       // A store the operator disabled, or a project on hold, stays off and the login envelope says
       // so, once: a restore just before may have said it already.
-      const kept = keptOffWarnings(
-        await enable({ ...vault, projectRoot, scope, keepDisabled: true }),
-      );
+      const enabled = await enable({
+        ...vault,
+        ...(projectRoot !== null ? { projectRoot } : {}),
+        scope,
+        keepDisabled: true,
+      });
+      const kept = keptOffWarnings(enabled);
       warnings.push(...kept.filter((k) => !result.warnings.some((w) => w.message === k.message)));
+      if (scope === 'global') {
+        // Joined, but the merge did not finish: the rows are not here yet.
+        const pending = enabled.warnings?.find((w) => w.code === 'W_SYNC_MERGE_PENDING');
+        if (pending) warnings.push(pending);
+        personal = pending ? 'missing' : kept.length > 0 ? 'off' : 'here';
+      }
     } catch (err) {
+      if (scope === 'global') personal = 'missing';
       warnings.push({
         code: W_NEXUS_FIRST_RUN_SYNC,
-        message: `sync is not on for the ${scope} store: ${describeFailure(err)}; run \`cleo sync enable push --scope ${scope}\``,
+        message: `${scope === 'global' ? 'the knowledge about you is not on this computer yet: ' : ''}sync is not on for the ${scope} store: ${describeFailure(err)}; run \`cleo sync enable push --scope ${scope}\``,
       });
     }
   }
-  return { ...result, warnings };
+  return { ...result, personal, warnings };
 }

@@ -11680,6 +11680,41 @@ describe('the main brain stream through cloud sync (T13370)', () => {
     expect(codes).not.toContain('W_SYNC_MERGE_PENDING');
   });
 
+  it('T16882: a sign-in on B outside any project brings the knowledge about the person; offline it stands and says so', async () => {
+    const { b } = await twoBrains(
+      [obsAt('O-a0000001', 'known on A', 'a', '2026-10-10 08:00:00')],
+      [],
+    );
+    const signIn = (extra: Partial<Parameters<typeof runNexusFirstRun>[0]> = {}) =>
+      onM(b, () =>
+        runNexusFirstRun({
+          ...vopts(b, { projectRoot: b.home }),
+          consent: 'unattended',
+          deviceId: DEVICE_B,
+          ...extra,
+        }),
+      );
+    const titles = () => rowsOf(b, 'SELECT title FROM brain_observations');
+    const offline = await signIn({
+      fetch: async () => {
+        throw new TypeError('fetch failed');
+      },
+    });
+    expect(offline).toMatchObject({ state: 'projects', personal: 'missing' });
+    expect(offline.warnings.map((w) => w.message).join()).toContain('knowledge about you');
+    expect(await titles()).toEqual([]);
+
+    expect(await signIn()).toMatchObject({
+      state: 'projects',
+      projectRoot: null,
+      personal: 'here',
+    });
+    expect(await titles()).toEqual([{ title: 'known on A' }]);
+    // Signing in again changes nothing.
+    expect((await signIn()).personal).toBe('here');
+    expect(await titles()).toHaveLength(1);
+  });
+
   it('B with its own main brain joins without a restore: both end with the union, same uids and hashes, and no local edit is lost silently (T13466, T13503)', async () => {
     const { a, b } = await twoBrains(
       [

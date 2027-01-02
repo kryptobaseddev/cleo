@@ -30,6 +30,7 @@ vi.mock('@cleocode/core/cloud/nexus-first-run.js', () => ({
     projects: [],
     nextCommand: null,
     choices: [],
+    personal: null,
     warnings: [],
     ...fields,
   }),
@@ -98,6 +99,7 @@ function firstRun(fields: Partial<NexusFirstRunResult>): NexusFirstRunResult {
     projects: [],
     nextCommand: null,
     choices: [],
+    personal: null,
     warnings: [],
     ...fields,
   };
@@ -607,6 +609,15 @@ describe('human summary', () => {
         firstRun({ state: 'declined', offer: 'restore', nextCommand: 'R' }),
       ),
     ).toContain('Not restored');
+  });
+
+  it('says whether the knowledge about the person came with the sign-in, in any state (T16882)', () => {
+    const text = (personal: NexusFirstRunResult['personal']) =>
+      nexusFirstRunSummary(LOGIN, firstRun({ state: 'projects', personal }));
+    expect(text('here')).toContain('The knowledge about you is on this computer and syncs.');
+    expect(text('off')).toContain('does not sync');
+    expect(text('missing')).toContain('signed in, but the knowledge about you is not on this');
+    expect(text(null)).not.toContain('knowledge about you');
   });
 
   it('restore-failed with choices lists each command and its effect', () => {
