@@ -15,8 +15,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   createReadStream,
   existsSync,
-  mkdirSync,
   promises as fs,
+  mkdirSync,
   readFileSync,
   writeFileSync,
 } from 'node:fs';
@@ -32,7 +32,7 @@ import { getLogger } from './logger.js';
 import { getCleoDir } from './paths.js';
 import { AC_BINDINGS_PRUNED_ACTION } from './store/ac-binding-prune.js';
 import type { auditLog } from './store/schema/audit.js';
-import type { tasksAuditLog, TasksAuditLogRow } from './store/schema/cleo-project/audit.js';
+import type { TasksAuditLogRow, tasksAuditLog } from './store/schema/cleo-project/audit.js';
 
 const log = getLogger('prune');
 

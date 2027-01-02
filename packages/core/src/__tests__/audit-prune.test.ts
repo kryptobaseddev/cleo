@@ -186,7 +186,9 @@ describe('pruneAuditLog', () => {
       await rename(from, to);
       if (!String(to).endsWith('.jsonl.gz')) return;
       db.update(auditLog).set({ actor: 'later' }).where(eq(auditLog.id, 'changed')).run();
-      db.insert(auditLog).values({ ...row, id: 'late' }).run();
+      db.insert(auditLog)
+        .values({ ...row, id: 'late' })
+        .run();
     });
     try {
       const result = await pruneAuditLog(cleoDir, defaultConfig);
