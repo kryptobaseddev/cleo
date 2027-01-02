@@ -378,12 +378,19 @@ implementation stage, pass `--protocol research`; the stage disagreement stays v
 `cleo orchestrate spawn` first settle the task's earlier workers on this computer. A worker whose
 process is proved gone is closed and its claim freed; the next attempt gets a session of its own and
 the same worktree, unsaved work included. Anything else refuses with `E_TASK_CLAIMED`;
-`details.state` says why: `running` (wait, or send it the work), `unproved` (no process number, an old
-record, another computer or container, or its process group still lives: check it, then
+`details.state` says why: `running` (wait, or send it the work), `starting` (another process is
+starting it now), `unproved` (an old record, another computer or container, or its process group still
+lives: check it, then
 `cleo orchestrate worker-exit --instance <id>`), `resumed` (its session was used again: `cleo session
 end --session <id>` if nobody works there), `open` (two starts at once: start again). Never close a
 record you did not check. A playbook's next agent step waits for the running worker. A lead has no
 worker record and is not counted.
+A start that was cut off repairs itself (T16855): claude-code and codex hold the new process at a
+gate until it is on record. The next start of the task lets it through, once, while its claim lives,
+else ends it before its harness runs. `cleo orchestrate status` starts nothing: it shows such a
+worker with `starter`, and closes it once its claim is over. A forgotten gate ends after about five
+minutes. Workers from before a restart of the same computer
+are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,

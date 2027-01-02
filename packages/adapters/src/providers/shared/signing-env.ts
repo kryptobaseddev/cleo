@@ -21,6 +21,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SIGNING_SENSITIVE_ENV_KEYS } from '@cleocode/contracts/signing-identity.js';
+import { START_GATE_FILES } from '@cleocode/contracts/spawn.js';
 import { getCleoScratchRoot } from '@cleocode/paths';
 
 const SENSITIVE_SIGNING_KEYS: ReadonlySet<string> = new Set(SIGNING_SENSITIVE_ENV_KEYS);
@@ -110,14 +111,17 @@ export interface SpawnExecGate {
   /** Private `0o700` gate directory (allocated via core scratch API when supplied). */
   readonly gateDir: string;
   /**
-   * Create the release marker so the paused child `exec`s its target binary,
-   * wait briefly for the shell barrier's ack, and immediately release the
-   * scratch directory (T15383).
+   * Create the release marker so the paused child `exec`s its target binary, wait for the
+   * shell barrier's ack, then release the scratch directory (T15383). Throws without an ack: the
+   * child may still wait, so the caller must end it (T16856).
    */
   release(): Promise<void>;
   /** Release the private gate directory immediately (idempotent). */
   cleanup(): void;
 }
+
+/** How long the waiting process has to confirm the start signal. */
+const GATE_ACK_MS = 10_000;
 
 /**
  * Create a POSIX pre-exec release-file barrier so a newly spawned child process
@@ -132,6 +136,7 @@ export interface SpawnExecGate {
  * @param targetCommand - Target harness binary to `exec` once released.
  * @param targetArgs - Target harness argv.
  * @param scratch - Optional core scratch allocator/releaser.
+ * @param looks - How often the process looks for the signal: every 10 ms, then once a second.
  * @returns Gate handle with `command`, `args`, `release()`, and `cleanup()`.
  * @task T15383
  */
@@ -139,6 +144,7 @@ export function createSpawnExecGate(
   targetCommand: string,
   targetArgs: readonly string[],
   scratch?: SpawnScratchAllocator,
+  looks: { fast: number; slow: number } = { fast: 300, slow: 300 },
 ): SpawnExecGate {
   const gateDir = scratch
     ? scratch.allocate('adapters/spawn-gate', 'pre-exec-barrier')
@@ -151,9 +157,12 @@ export function createSpawnExecGate(
         return dir;
       })();
   chmodSync(gateDir, 0o700);
-  const releaseFile = join(gateDir, 'release');
-  const ackFile = `${releaseFile}.ack`;
-  const script = 'while [ ! -f "$1" ]; do sleep 0.01; done; : > "$1.ack"; shift; exec "$@"';
+  const releaseFile = join(gateDir, START_GATE_FILES.release);
+  const ackFile = join(gateDir, START_GATE_FILES.ack);
+  // It ends by itself on an abort, when its folder is gone, and when it was forgotten. Each look
+  // starts a program, so after the first seconds it looks once a second.
+  const script =
+    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; : > "$1.ack" || exit 75; shift 4; exec "$@"';
   let cleaned = false;
   const cleanup = (): void => {
     if (cleaned) return;
@@ -166,14 +175,26 @@ export function createSpawnExecGate(
   };
   return {
     command: '/bin/sh',
-    args: ['-c', script, 'cleo-spawn-gate', releaseFile, targetCommand, ...targetArgs],
+    args: [
+      '-c',
+      script,
+      'cleo-spawn-gate',
+      releaseFile,
+      gateDir,
+      String(looks.fast),
+      String(looks.fast + looks.slow),
+      targetCommand,
+      ...targetArgs,
+    ],
     gateDir,
     release: async () => {
       writeFileSync(releaseFile, '1', { mode: 0o600 });
-      // Wait up to 500ms for the barrier shell to ack before `exec "$@"`,
-      // then release the scratch dir immediately so no gate dir lingers.
-      const deadline = Date.now() + 500;
-      while (!existsSync(ackFile) && Date.now() < deadline) {
+      // A loaded machine can take long to run the shell again; removing the marker before its
+      // ack would leave it waiting.
+      const deadline = Date.now() + GATE_ACK_MS;
+      while (!existsSync(ackFile)) {
+        if (Date.now() >= deadline)
+          throw new Error(`The process at the start gate did not go on within ${GATE_ACK_MS} ms.`);
         await new Promise((r) => setTimeout(r, 10));
       }
       cleanup();

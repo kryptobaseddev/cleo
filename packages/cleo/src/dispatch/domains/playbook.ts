@@ -391,6 +391,9 @@ async function buildDefaultDispatcher(): Promise<AgentDispatcher> {
     };
   };
 
+  /** Tasks whose running worker outlasted the longest wait of a step (T16855). */
+  const waitedInVain = new Set<string>();
+
   /** Subprocess-spawn fallback — retained for isolation/agent nodes (AC3). */
   const spawn = async (input: AgentDispatchInput): Promise<AgentDispatchResult> => {
     const result = await orchestrateSpawnExecute(
@@ -399,8 +402,19 @@ async function buildDefaultDispatcher(): Promise<AgentDispatcher> {
       /* protocolType */ undefined,
       projectRoot,
       /* tier */ undefined,
-      // T16853: a task has one worker at a time, so the next agent step waits for the last one.
-      { waitForWorker: true },
+      // T16853: a task has one worker at a time, so the next agent step waits for the last one. A
+      // step that waited in vain is repeated by the runtime, but does not wait again.
+      waitedInVain.has(input.taskId)
+        ? {}
+        : {
+            waitForWorker: {
+              onWait: ({ instanceId, pid }) =>
+                process.stderr.write(
+                  `Step ${input.nodeId} waits for worker ${instanceId} (process ${pid ?? 'unknown'}), which still works on ${input.taskId}.\n`,
+                ),
+              onLimit: () => waitedInVain.add(input.taskId),
+            },
+          },
     );
     if (result.success) {
       return {
