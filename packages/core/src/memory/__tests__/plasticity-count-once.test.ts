@@ -12,9 +12,12 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { applyStdpPlasticity, shouldRunPlasticity } from '../brain-stdp.js';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 let tempDir: string;
 let db: DatabaseSync;
+/** Also links that are too weak to be made by default (T16863). */
+const ALL = { minNewLink: 0 } as const;
 
 const all = (sql: string): Record<string, unknown>[] => db.prepare(sql).all();
 const weights = () =>
@@ -49,6 +52,7 @@ async function open(): Promise<void> {
   const handle = getBrainNativeDb(tempDir);
   if (!handle) throw new Error('no brain handle');
   db = handle;
+  nodesForRetrievals(db);
 }
 async function close(): Promise<void> {
   const { closeBrainDb } = await import('../../store/memory-sqlite.js');
@@ -68,20 +72,20 @@ describe('a retrieval is counted once (T16864)', () => {
     retrieve(['a', 'b'], 100);
     retrieve(['c'], 80);
     expect(await shouldRunPlasticity(tempDir)).toBe(true);
-    const first = await applyStdpPlasticity(tempDir);
+    const first = await applyStdpPlasticity(tempDir, ALL);
     // a>b in one retrieval, then a>c and b>c
     expect([first.pairsExamined, first.edgesCreated, first.retrievalsCounted]).toEqual([3, 3, 2]);
     expect(weights()).toHaveLength(3);
     const before = [weights(), events()];
 
     expect(await shouldRunPlasticity(tempDir)).toBe(false);
-    const again = await applyStdpPlasticity(tempDir);
+    const again = await applyStdpPlasticity(tempDir, ALL);
     expect([again.pairsExamined, again.retrievalsCounted]).toEqual([0, 0]);
     expect([weights(), events()]).toEqual(before);
 
     // Brought by sync: older than all, but new here.
     retrieve(['d'], 120);
-    const late = await applyStdpPlasticity(tempDir);
+    const late = await applyStdpPlasticity(tempDir, ALL);
     expect([late.pairsExamined, late.edgesCreated]).toEqual([3, 3]);
     expect(weights().filter((w) => w.from_id === 'observation:d')).toHaveLength(3);
   });
@@ -98,7 +102,7 @@ describe('a retrieval is counted once (T16864)', () => {
         );
     };
     fill();
-    const whole = await applyStdpPlasticity(tempDir);
+    const whole = await applyStdpPlasticity(tempDir, ALL);
     const expected = weights().map(({ from_id, to_id, weight, n }) => [from_id, to_id, weight, n]);
     await close();
 
@@ -106,23 +110,23 @@ describe('a retrieval is counted once (T16864)', () => {
     fill();
     let passes = 0;
     let counted = 0;
-    let pairs = 0;
-    // The clock jumps, so a transaction holds two pairs and a pass ends inside a retrieval.
+    let written = 0;
+    // The clock jumps, so a transaction holds few links and a pass ends between two of them.
     let at = Date.now();
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
     while (counted < 12 && passes < 200) {
       let asked = 0;
       const part = await applyStdpPlasticity(tempDir, {
+        ...ALL,
         shouldStop: () => (++asked > 2 ? 'time-budget' : null),
       });
-      expect(part.pairsExamined).toBeGreaterThan(0);
       counted += part.retrievalsCounted;
-      pairs += part.pairsExamined;
+      written += part.linksWritten;
       passes++;
     }
     clock.mockRestore();
-    expect(passes).toBeGreaterThan(12); // so passes ended inside a retrieval
-    expect([counted, pairs]).toEqual([12, whole.pairsExamined]);
+    expect(passes).toBeGreaterThan(5);
+    expect([counted, written]).toEqual([12, whole.linksWritten]);
     const got = weights().map(({ from_id, to_id, weight, n }) => [from_id, to_id, weight, n]);
     expect(got.map((row) => [row[0], row[1], row[3]])).toEqual(
       expected.map((row) => [row[0], row[1], row[3]]),
@@ -136,6 +140,7 @@ describe('a retrieval is counted once (T16864)', () => {
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
     let asked = 0;
     const first = await applyStdpPlasticity(tempDir, {
+      ...ALL,
       shouldStop: () => {
         // Between two transactions of the pass another process counts two retrievals.
         if (++asked === 3) {
@@ -148,9 +153,10 @@ describe('a retrieval is counted once (T16864)', () => {
     });
     clock.mockRestore();
     expect(asked).toBe(3);
-    expect(first.pairsExamined).toBeLessThan(5); // 276 in all
-    expect(events()).toBe(first.pairsExamined);
-    const other = await applyStdpPlasticity(tempDir);
+    expect(first.linksWritten).toBeLessThan(5); // 276 in all
+    expect(first.retrievalsCounted).toBe(0);
+    expect(events()).toBe(first.linksWritten);
+    const other = await applyStdpPlasticity(tempDir, ALL);
     expect(other.retrievalsCounted).toBe(8);
   });
 
@@ -160,7 +166,7 @@ describe('a retrieval is counted once (T16864)', () => {
        VALUES ('observation:x', 'observation:y', 0.05, 'ltp', datetime('now', '+9 days'))`,
     ).run();
     retrieve(['a', 'b'], 100);
-    expect((await applyStdpPlasticity(tempDir)).pairsExamined).toBe(1);
+    expect((await applyStdpPlasticity(tempDir, ALL)).pairsExamined).toBe(1);
   });
 
   it('sessions that overlap in time give only forward pairs with bounded changes', async () => {
@@ -168,7 +174,7 @@ describe('a retrieval is counted once (T16864)', () => {
     retrieve(['b'], 3600, 's2');
     retrieve(['c'], 60, 's1');
     retrieve(['d'], 30, 's2');
-    await applyStdpPlasticity(tempDir);
+    await applyStdpPlasticity(tempDir, ALL);
     const rows = all('SELECT delta_w, delta_t_ms FROM brain_plasticity_events');
     expect(rows.length).toBeGreaterThan(0);
     for (const row of rows) {
@@ -184,9 +190,9 @@ describe('a retrieval is counted once (T16864)', () => {
       `INSERT INTO brain_plasticity_events (source_node, target_node, delta_w, kind, timestamp)
        VALUES ('observation:a', 'observation:b', 0.05, 'ltp', datetime('now', '-400 seconds'))`,
     ).run();
-    expect((await applyStdpPlasticity(tempDir)).pairsExamined).toBe(0);
+    expect((await applyStdpPlasticity(tempDir, ALL)).pairsExamined).toBe(0);
     retrieve(['c'], 100);
-    expect((await applyStdpPlasticity(tempDir)).pairsExamined).toBe(2);
+    expect((await applyStdpPlasticity(tempDir, ALL)).pairsExamined).toBe(2);
   });
 
   it('a pass that fails half way keeps neither the changes nor the mark of the open batch', async () => {
@@ -195,10 +201,10 @@ describe('a retrieval is counted once (T16864)', () => {
       `CREATE TRIGGER no_mark BEFORE INSERT ON brain_schema_meta WHEN NEW.key LIKE 'plasticity:%'
        BEGIN SELECT RAISE(ABORT, 'no mark'); END`,
     );
-    await expect(applyStdpPlasticity(tempDir)).rejects.toThrow('no mark');
+    await expect(applyStdpPlasticity(tempDir, ALL)).rejects.toThrow('no mark');
     expect([weights(), events(), db.isTransaction]).toEqual([[], 0, false]);
     db.exec('DROP TRIGGER no_mark');
-    expect((await applyStdpPlasticity(tempDir)).edgesCreated).toBe(1);
+    expect((await applyStdpPlasticity(tempDir, ALL)).edgesCreated).toBe(1);
   });
 
   it('Step 6 strengthens a pair once for each pass with a new retrieval of it', async () => {

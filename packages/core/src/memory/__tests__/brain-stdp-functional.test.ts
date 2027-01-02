@@ -36,6 +36,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 // ---------------------------------------------------------------------------
 // Vitest timeout — CLI spawns add real process startup latency
@@ -141,7 +142,9 @@ async function setupBrainDb(dir: string) {
   // Set CLEO_DIR so getBrainDb writes to our tmpdir.
   process.env['CLEO_DIR'] = join(dir, '.cleo');
   await getBrainDb(dir);
-  return { nativeDb: getBrainNativeDb(dir)!, closeBrainDb };
+  const nativeDb = getBrainNativeDb(dir)!;
+  nodesForRetrievals(nativeDb);
+  return { nativeDb, closeBrainDb };
 }
 
 /**

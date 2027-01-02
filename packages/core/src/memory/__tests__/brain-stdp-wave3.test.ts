@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -50,7 +51,9 @@ async function setupDb(dir: string) {
   );
   closeBrainDb();
   await getBrainDb(dir);
-  return getBrainNativeDb(dir)!;
+  const db = getBrainNativeDb(dir)!;
+  nodesForRetrievals(db);
+  return db;
 }
 
 /** Insert a brain_page_edges co_retrieved row with full plasticity fields. */
@@ -513,6 +516,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -561,6 +565,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 
@@ -595,6 +600,7 @@ describe('T695 — session-bucket pair grouping (real SQLite)', () => {
     const { applyStdpPlasticity } = await import('../brain-stdp.js');
     const result = await applyStdpPlasticity(tempDir, {
       lookbackDays: 30,
+      minNewLink: 0,
       pairingWindowMs: 24 * 60 * 60 * 1000,
     });
 

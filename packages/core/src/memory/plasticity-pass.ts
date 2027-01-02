@@ -17,21 +17,28 @@ const PAUSE_MS = 20;
 
 /** Keys of the marks in `brain_schema_meta`, a table of this store file alone that is never synced. */
 export const PLASTICITY_MARKS = {
-  /** Step 9b: `<last retrieval counted>`, or `<that>:<the next one>:<its pairs already counted>`. */
+  /**
+   * Step 9b: `<last retrieval counted>`, or `<that>:<the next one>:<its pairs already counted>`.
+   * While a pass is stopped half way it is JSON: the same place under `from`, and the pass.
+   */
   stdp: 'plasticity:counted-stdp',
   /** Step 6: the last retrieval counted. */
   hebbian: 'plasticity:counted-hebbian',
+  /** Step 6b: the last retrieval counted for the links of the code graph. */
+  nexus: 'plasticity:counted-nexus',
+  /** Step 9c: up to when the links have lost weight for idle days, as JSON. */
+  decay: 'plasticity:decayed',
 } as const;
 
 /**
  * Read a mark.
  *
  * @param nativeDb - The project brain handle.
- * @param key - Its key in `brain_schema_meta`.
+ * @param key - One of {@link PLASTICITY_MARKS}.
  * @returns Its text, null when it was never set.
  * @example
  * ```ts
- * const mark = readMark(nativeDb, PLASTICITY_MARKS.hebbian);
+ * const mark = readMark(nativeDb, PLASTICITY_MARKS.decay);
  * ```
  */
 export const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
@@ -45,6 +52,55 @@ export interface CountedRetrievals {
   id: number;
   /** A later one that is counted in part: its id, and how many of its pairs. */
   part?: { id: number; pairs: number };
+}
+
+/** A pass of Step 9b that was stopped while it wrote its links (T16863). */
+export interface OpenPass {
+  /** The mark before the pass. */
+  from: string;
+  /** The mark the pass ends with. */
+  to: string;
+  /** The last retrieval it read, and the date of the oldest it may count. */
+  last: number;
+  since: string;
+  /** The last link it wrote. Links are written in the order of their ends. */
+  after: [from: string, to: string];
+}
+
+/**
+ * The pass a mark says is open.
+ *
+ * @param mark - Text of the mark.
+ * @returns The pass, null when none is open.
+ * @example
+ * ```ts
+ * const open = openPass(readMark(nativeDb, PLASTICITY_MARKS.stdp));
+ * ```
+ */
+export function openPass(mark: string | null): OpenPass | null {
+  return mark?.startsWith('{') ? JSON.parse(mark) : null;
+}
+
+/** The mark of a place in the log. */
+export const markOf = ({ id, part }: CountedRetrievals): string =>
+  part ? `${id}:${part.id}:${part.pairs}` : String(id);
+
+/**
+ * The place a mark stands for.
+ *
+ * @param mark - Text of the mark, not of an open pass.
+ * @returns The place.
+ * @example
+ * ```ts
+ * countedPlace('41:42:7'); // { id: 41, part: { id: 42, pairs: 7 } }
+ * ```
+ */
+export function countedPlace(mark: string): CountedRetrievals {
+  const [id = 0, partId, pairs] = mark.split(':').map((part) => Number(part) || 0);
+  return {
+    id,
+    ...(partId !== undefined && pairs !== undefined && { part: { id: partId, pairs } }),
+  };
 }
 
 /**
@@ -63,7 +119,7 @@ export interface CountedRetrievals {
  */
 export function countedRetrievals(
   nativeDb: DatabaseSync,
-  step: keyof typeof PLASTICITY_MARKS,
+  step: Exclude<keyof typeof PLASTICITY_MARKS, 'decay'>,
 ): CountedRetrievals {
   const newest = (where = ''): number =>
     Number(
@@ -76,12 +132,9 @@ export function countedRetrievals(
       id: newest(`WHERE created_at <= (SELECT MAX(timestamp) FROM main.brain_plasticity_events
                                      WHERE timestamp <= datetime('now'))`),
     };
-  const [id = 0, partId, pairs] = mark.split(':').map((part) => Number(part) || 0);
+  const place = countedPlace(openPass(mark)?.from ?? mark);
   // A log that was filled anew can end below the mark.
-  return {
-    id: Math.min(id, newest()),
-    ...(partId !== undefined && pairs !== undefined && { part: { id: partId, pairs } }),
-  };
+  return { ...place, id: Math.min(place.id, newest()) };
 }
 
 /** The transactions of one step, from {@link plasticityBatches}. */

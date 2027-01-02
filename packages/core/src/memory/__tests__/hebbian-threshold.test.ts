@@ -72,6 +72,9 @@ function buildMockDb(logRows: LogRow[]): {
       ) {
         return { all: vi.fn().mockReturnValue(logRows) };
       }
+      // T16895: every entry has its node
+      if (sql.includes('FROM main.brain_page_nodes'))
+        return { get: vi.fn().mockReturnValue({ 1: 1 }) };
       // Edge UPDATE
       if (sql.includes('UPDATE brain_page_edges')) {
         return {

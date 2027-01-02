@@ -711,6 +711,9 @@ export interface RunConsolidationResult {
     ltdEvents: number;
     edgesCreated: number;
     pairsExamined: number;
+    /** Links written, and retrievals that wait for the next pass (T16863). */
+    linksWritten?: number;
+    retrievalsLeft?: number;
   };
   /**
    * Homeostatic decay result from step 9c (T690).
@@ -1780,20 +1783,23 @@ async function strengthenCoRetrievedEdges(
   /** Every pair of a retrieval once, in canonical order. */
   const pairsOf = (row: LogRow): string[] => {
     // BUG-2 fix: handle both JSON array and comma-separated formats
-    const ids = [...new Set(parseEntryIds(row.entry_ids))].sort();
+    const ids = [...new Set(parseEntryIds(row.entry_ids).flatMap((id) => nodeOf(id) ?? []))].sort();
     return ids.flatMap((a, i) => ids.slice(i + 1).map((b) => `${a}|${b}`));
   };
 
   const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
     './plasticity-pass.js'
   );
+  const { entryNodes, ownRetrievalsSql } = await import('./learned-links.js');
+  const own = ownRetrievalsSql(nativeDb); // T16863: the other computers count theirs
+  const { nodeOf } = entryNodes(nativeDb); // T16895: no link to an entry without a node
   // T16864: only retrievals not counted yet make a pair grow, the oldest of them first. What is over
   // the limit waits for the next pass.
   const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.hebbian, shouldStop });
   const fresh = typedAll<LogRow>(
     nativeDb.prepare(
       `SELECT id, entry_ids, query FROM main.brain_retrieval_log
-       WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 1000`,
+       WHERE id > ? AND created_at >= ?${own} ORDER BY id LIMIT 1000`,
     ),
     countedRetrievals(nativeDb, 'hebbian').id,
     age30d,
@@ -1805,7 +1811,8 @@ async function strengthenCoRetrievedEdges(
   for (const row of fresh) for (const pair of pairsOf(row)) queriesOf.set(pair, new Set());
   for (const row of typedAll<LogRow>(
     nativeDb.prepare(
-      'SELECT id, entry_ids, query FROM main.brain_retrieval_log WHERE id <= ? AND created_at >= ?',
+      `SELECT id, entry_ids, query FROM main.brain_retrieval_log
+       WHERE id <= ? AND created_at >= ?${own}`,
     ),
     fresh[fresh.length - 1]!.id,
     age30d,
@@ -1840,11 +1847,7 @@ async function strengthenCoRetrievedEdges(
         grown.add(pair); // once in a pass
         const [fromId, toId] = pair.split('|');
         if (!fromId || !toId) continue;
-        const edge = [
-          `observation:${fromId}`,
-          `observation:${toId}`,
-          EDGE_TYPES.CO_RETRIEVED,
-        ] as const;
+        const edge = [fromId, toId, EDGE_TYPES.CO_RETRIEVED] as const;
         if (Number(update.run(...edge).changes) === 0) insert.run(...edge, now);
         strengthened++;
       }
