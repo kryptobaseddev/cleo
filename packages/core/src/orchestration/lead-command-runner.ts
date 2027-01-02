@@ -118,6 +118,72 @@ async function findingParentRefusal(
   return `A lead files findings only under its epic ${lead.epicId}: ${JSON.stringify(parent)} is not in that subtree. Use --parent ${lead.epicId} or a task under it.`;
 }
 
+function detachedQuestionVerb(args: readonly string[]): boolean {
+  return args[0] === 'ask' && ['request', 'relay', 'answer'].includes(args[1] ?? '');
+}
+
+/** Runtime gate, in addition to the exact argv grammar and the core transaction. */
+async function detachedQuestionRefusal(
+  args: readonly string[],
+  options: LeadCommandRunOptions,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  try {
+    if (args[1] === 'request') {
+      const { parseDetachedOwnerQuestion } = await import('../tasks/owner-ask.js');
+      const raw = flagValue(args, '--request');
+      if (!raw || !parseDetachedOwnerQuestion(JSON.parse(raw)))
+        return 'Owner question needs a bounded exact question/options/recommendation JSON object.';
+    }
+    const root = getProjectRoot(options.cwd);
+    const { resolveBoundSession } = await import('../store/session-store.js');
+    const actor = (await resolveBoundSession(root, env, { readOnly: true }))?.session;
+    if (
+      !actor ||
+      actor.status !== 'active' ||
+      actor.id !== env.CLEO_SESSION_ID ||
+      env.CLEO_AGENT_ROLE === 'worker' ||
+      env.CLEO_AGENT_ROLE === 'subagent'
+    )
+      return 'Owner question commands need the exact active admitted detached lead, not a worker.';
+    const { verifiedDetachedLeadDigest, currentDetachedLeadScope } = await import(
+      '../tasks/detached-owner-question-proof.js'
+    );
+    const digest = await verifiedDetachedLeadDigest(root, actor.id, options.mbxClient);
+    const scope = currentDetachedLeadScope(root, actor.id);
+    if (!digest || !scope || scope.digest !== digest)
+      return 'Owner question commands require a verified detached lead admission and current pinned holder.';
+    let taskId = args[2] ?? '';
+    if (args[1] !== 'request') {
+      const { getBrainAccessor } = await import('../store/memory-accessor.js');
+      const { OWNER_QUESTION_PHASE } = await import('../tasks/owner-ask.js');
+      const question = await (await getBrainAccessor(root)).getDecision(taskId);
+      if (
+        !question ||
+        question.contextPhase !== OWNER_QUESTION_PHASE ||
+        !question.contextTaskId ||
+        question.recorderSessionId !== actor.id ||
+        (args[1] === 'relay' && question.confirmationState !== 'proposed')
+      )
+        return 'The exact question is not recorded by this admitted lead.';
+      taskId = question.contextTaskId;
+    }
+    const accessor = await getTaskAccessor(root);
+    const task = await accessor.loadSingleTask(taskId);
+    if (
+      !task ||
+      (taskId !== scope.epicId &&
+        !(await accessor.getAncestorChain(taskId)).some(({ id }) => id === scope.epicId))
+    )
+      return 'Owner question commands are restricted to tasks under this admitted lead epic.';
+    if (currentDetachedLeadScope(root, actor.id)?.digest !== digest)
+      return 'Detached lead admission changed before command.';
+    return null;
+  } catch {
+    return 'Detached owner question authority could not be verified.';
+  }
+}
+
 function isBinary(word: string): word is LeadCommandBinary {
   return Object.hasOwn(LEAD_COMMAND_ALLOWLIST, word);
 }
@@ -223,9 +289,27 @@ export function checkLeadCommand(argv: readonly string[]): LeadCommandCheck {
         : `"${bin} ${args.slice(0, 2).join(' ')}" is not on the lead allow-list`,
     };
   }
-  const globals = bin === 'cleo' ? LEAD_CLEO_GLOBAL_FLAGS : {};
+  const detachedQuestion = bin === 'cleo' && detachedQuestionVerb(args);
+  const globals = bin === 'cleo' && !detachedQuestion ? LEAD_CLEO_GLOBAL_FLAGS : {};
   const reason = parseRule(rule, args.slice(rule.verb.length), globals);
   if (reason !== null) return { allowed: false, reason };
+  if (detachedQuestion) {
+    const id = args[2] ?? '';
+    if (!(args[1] === 'request' ? /^T[0-9]+$/ : /^D[0-9]+$/).test(id))
+      return {
+        allowed: false,
+        reason: 'Owner question command needs exactly one plain task or decision id.',
+      };
+    if (args[1] === 'request' && (flagValue(args, '--request')?.length ?? 0) > 16000)
+      return { allowed: false, reason: 'Owner question request exceeds the size limit.' };
+    if (args[1] === 'answer' && (flagValue(args, '--option')?.length ?? 0) > 120)
+      return { allowed: false, reason: 'Owner question option label exceeds the size limit.' };
+    if (
+      args[1] === 'answer' &&
+      !/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,199}$/.test(flagValue(args, '--source') ?? '')
+    )
+      return { allowed: false, reason: 'Owner question answer needs an exact MBX source id.' };
+  }
   // T14533: `cleo add --parent none` skips parent inference and files a root task.
   if (
     bin === 'cleo' &&
@@ -262,6 +346,10 @@ export async function runLeadCommand(
   if (!check.allowed) return check;
   const [bin = '', ...args] = argv;
   let env = options.env ?? process.env;
+  if (bin === 'cleo' && detachedQuestionVerb(args)) {
+    const reason = await detachedQuestionRefusal(args, options, env);
+    if (reason !== null) return { allowed: false, reason };
+  }
   if (bin === 'cleo' && args[0] === 'add') {
     const reason = await findingParentRefusal(args, options, env);
     if (reason !== null) return { allowed: false, reason };
@@ -351,6 +439,7 @@ const RUNNER_TOOL = {
     'cleo add <title> --type task --parent <your epicId or a task under it> --acceptance <criteria> [--description <text>], ' +
     'cleo show/find/list, cleo review packet|check|verdict, ' +
     'cleo done --from-merge <pr> --dry-run, cleo memory find|fetch, cleo session status, cleo decide ask, ' +
+    'for an admitted detached lead’s own epic: cleo ask request <taskId> --request <json>, cleo ask relay <decisionId>, cleo ask answer <decisionId> --via mbx-owner --source <id> --option <label>, ' +
     'cleo merge train; gh pr view|list|checks|diff <number>, gh pr comment <number> --body <text>, gh run list, gh run view <id>. Anything else is refused.',
   inputSchema: {
     type: 'object',

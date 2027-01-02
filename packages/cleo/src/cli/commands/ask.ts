@@ -20,9 +20,11 @@
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import {
   answerOwner,
+  askDetachedOwner,
   askOwner,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
+  prepareOwnerQuestionRelay,
   showOwnerQuestion,
 } from '@cleocode/core/tasks/owner-ask.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -59,19 +61,19 @@ export const askCommand = defineCommand({
   meta: {
     name: 'ask',
     description:
-      'Park a task on an owner question and continue with other work (ask <taskId> --request), ' +
+      'Park a task on an owner question and continue (ask <taskId> --request; verified detached lead: ask request <taskId> --request), ' +
       'record the owner answer and resume it (ask answer <decisionId> --option), ' +
-      'or read a question and its answer (ask show <decisionId>)',
+      'prepare its detached signed receipt (ask relay <decisionId>), or read the question (ask show <decisionId>)',
   },
   args: {
     target: {
       type: 'positional',
-      description: 'Task id to park, or `answer` or `show`',
+      description: 'Task id to park, or `request`, `answer`, `relay`, or `show`',
       required: true,
     },
     decision: {
       type: 'positional',
-      description: 'With `answer` or `show`: the question D-record id',
+      description: 'With `request`: task id; with `answer`, `relay`, or `show`: question id',
       required: false,
     },
     request: {
@@ -84,12 +86,35 @@ export const askCommand = defineCommand({
     via: {
       type: 'string',
       description:
-        'With `answer` from an agent: ask-tool (relayed from your ask tool) or mbx-owner (a signed mbx OWNER message)',
+        'With `answer` from an agent: ask-tool (relayed from your ask tool) or mbx-owner (the exact signed owner-question receipt)',
     },
     source: { type: 'string', description: 'With `--via mbx-owner`: the mbx message id' },
   },
   async run({ args }) {
     const target = String(args.target);
+    if (target === 'request') {
+      if (
+        typeof args.decision !== 'string' ||
+        typeof args.request !== 'string' ||
+        args.request.length > 16000
+      )
+        return invalid('cleo ask request needs <taskId> and a bounded --request JSON object');
+      const request = parseRequest(args.request);
+      if (request === null) return invalid('cleo ask request needs a JSON question');
+      cliOutput(await askDetachedOwner(getProjectRoot(), args.decision, request), {
+        command: 'ask',
+        operation: 'ask.request',
+      });
+      return;
+    }
+    if (target === 'relay') {
+      if (typeof args.decision !== 'string') return invalid('cleo ask relay needs <decisionId>');
+      cliOutput(await prepareOwnerQuestionRelay(getProjectRoot(), args.decision), {
+        command: 'ask',
+        operation: 'ask.relay',
+      });
+      return;
+    }
     if (target === 'show') {
       if (typeof args.decision !== 'string') return invalid('cleo ask show needs <decisionId>');
       cliOutput(await showOwnerQuestion(getProjectRoot(), args.decision), {
