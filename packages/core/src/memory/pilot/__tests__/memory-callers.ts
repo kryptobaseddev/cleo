@@ -92,7 +92,7 @@ export const MEMORY_CALLERS: Readonly<
     'packages/core/src/validation/engine-ops.ts',
     'packages/core/src/worktree/preserve-reports.ts',
     'packages/runtime/src/gateway/engine.ts',
-    'packages/skills/skills/ct-council/scripts/run_council.py',
+    'packages/skills/skills/ct-council/scripts/council_store.py',
     'packages/studio/src/routes/api/docs/+server.ts',
     'packages/studio/src/routes/api/memory/decision-store/+server.ts',
     'packages/studio/src/routes/api/memory/learning-store/+server.ts',
