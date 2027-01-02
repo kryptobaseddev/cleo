@@ -1310,6 +1310,24 @@ export class UnreadableNexusDevice {
   }
 }
 
+/** A stored entry as {@link NexusDeviceStore.storedSignIns} reports it. No secrets. */
+export interface StoredNexusSignIn {
+  /** API origin. */
+  readonly origin: string;
+  /** Nexus user id. */
+  readonly userId: string;
+  /** Nexus device id. */
+  readonly deviceId: string;
+  /** Server id of the current credential, or `null` without one. */
+  readonly credentialId: string | null;
+  /** Whether any slot of the entry still holds a credential. */
+  readonly holdsCredential: boolean;
+  /** The device's public signing key, or `null` for an entry without keys. */
+  readonly signingPublicKey: string | null;
+  /** ISO time the current credential, or else the entry, was made. */
+  readonly createdAt: string;
+}
+
 /** Tuning for {@link NexusDeviceStore}. The defaults suit production; tests shorten them. */
 export interface NexusDeviceStoreOptions {
   /** How long `update` waits for the lock before `E_NEXUS_DEVICE_BUSY`. Default one minute. */
@@ -1406,17 +1424,32 @@ export class NexusDeviceStore {
   }
 
   /**
-   * When each entry's sign-in was stored, without opening a secret: no machine
-   * key is read, nothing is decrypted or swept. An entry counts whatever it
-   * holds, since a live credential can also sit in `raceCandidate`, `pending` or
-   * a sign-out slot; none of it proves that the server still accepts it.
+   * Every stored sign-in, without opening a secret: no machine key is read,
+   * nothing is decrypted or swept. An entry counts whatever it holds, since a
+   * live credential can also sit in `raceCandidate`, `pending` or a sign-out
+   * slot; none of it proves that the server still accepts it.
    *
-   * @returns One ISO time per entry.
+   * @returns One secret-free row per entry.
    * @throws {NexusDeviceStoreError} On an unsafe, newer or malformed file.
    */
-  storedEntryTimes(): string[] {
-    return Object.values(this.readSealed().file.devices).flatMap((users) =>
-      Object.values(users).map((entry) => entry.current?.createdAt ?? entry.createdAt),
+  storedSignIns(): StoredNexusSignIn[] {
+    return Object.entries(this.readSealed().file.devices).flatMap(([origin, users]) =>
+      Object.entries(users).map(([userId, entry]) => ({
+        origin,
+        userId,
+        deviceId: entry.deviceId,
+        credentialId: entry.current?.credentialId ?? null,
+        holdsCredential: Boolean(
+          entry.current ||
+            entry.pending ||
+            entry.raceCandidate ||
+            entry.pendingSignOut ||
+            entry.pendingRevoke ||
+            entry.retired?.length,
+        ),
+        signingPublicKey: entry.keys?.signing.publicKey ?? null,
+        createdAt: entry.current?.createdAt ?? entry.createdAt,
+      })),
     );
   }
 

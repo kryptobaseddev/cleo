@@ -15,7 +15,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { generateEd25519, generateX25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
@@ -29,6 +29,7 @@ import {
   NexusDeviceStore,
   type NexusDeviceTransaction,
 } from '../nexus-device.js';
+import { readNexusReceipt } from '../nexus-receipt.js';
 import {
   hashNexusDeviceCredential,
   mintNexusDeviceCredential,
@@ -254,6 +255,14 @@ describe('cleo cloud rotate (E8)', () => {
     expect(api.calls.at(-1)).toMatchObject({ path: '/v1/account/me', token: c1 });
     expect(api.live.has(c0)).toBe(false);
     expect(api.live.has(c1)).toBe(true);
+    // T16860: that use is the receipt of the new credential.
+    expect(
+      readNexusReceipt(dirname(store.location), {
+        origin: API,
+        userId: USER,
+        deviceId: after?.deviceId ?? null,
+      }),
+    ).toMatchObject({ credential: r.credentialId, refusal: null });
     expect(r).toMatchObject({ resumed: false, replayed: false, previousEnded: true });
     expect(r.credentialPreview).toBe(`cnx_d1_…${c1.slice(-4)}`);
     expect(JSON.stringify(r)).not.toMatch(/cnx_d1_[A-Za-z0-9_-]{5,}/);

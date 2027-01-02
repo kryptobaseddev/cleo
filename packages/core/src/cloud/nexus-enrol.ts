@@ -89,6 +89,7 @@ import {
   UnreadableNexusDevice,
 } from './nexus-device.js';
 import { retryNexusDeviceEnds } from './nexus-logout.js';
+import { checkedNexusRequest } from './nexus-receipt.js';
 import type { NexusVaultState } from './nexus-vault-state.js';
 import { deviceEnrollmentMessage } from './signing.js';
 import { uuidv7 } from './uuidv7.js';
@@ -651,17 +652,26 @@ async function sendEnrol(
   return { result: data, status };
 }
 
-/** E2 with a bearer: `ok` (200), `refused` (401) or `unknown` (anything else). */
+/**
+ * E2 with a bearer: `ok` (200), `refused` (401) or `unknown` (anything else).
+ * With `stored`, the entry whose current credential `bearer` is, the answer is kept as a receipt.
+ */
 async function probe(
   ctx: Ctx,
   bearer: string,
+  stored?: SealedNexusDevice,
 ): Promise<{ readonly state: 'ok' | 'refused' | 'unknown'; readonly whoami: Whoami | null }> {
   try {
-    const whoami = await client(ctx, bearer, ctx.whoamiTimeoutMs).request(
-      'GET',
-      '/v1/whoami',
-      whoamiSchema,
-    );
+    const http = client(ctx, bearer, ctx.whoamiTimeoutMs);
+    const whoami = stored
+      ? await checkedNexusRequest(
+          { store: ctx.devices, device: stored },
+          http,
+          'GET',
+          '/v1/whoami',
+          whoamiSchema,
+        )
+      : await http.request('GET', '/v1/whoami', whoamiSchema);
     return { state: 'ok', whoami };
   } catch (err) {
     if (err instanceof NexusError && err.status === 401) return { state: 'refused', whoami: null };
@@ -1121,7 +1131,7 @@ async function finish(
   }
   const bearer = device.currentBearer();
   if (bearer === null) return null;
-  const confirmed = await probe(ctx, bearer);
+  const confirmed = await probe(ctx, bearer, device);
   if (confirmed.state !== 'ok') {
     warnings.push('the device credential was stored, but Cleo Nexus could not confirm it yet');
   }
@@ -1286,6 +1296,7 @@ async function setUpAccount(
   const account = await provisionNexusAccount({
     apiUrl: ctx.apiUrl,
     fetch: ctx.fetch,
+    deviceStore: ctx.devices,
     device,
     vaultState: state,
   });
