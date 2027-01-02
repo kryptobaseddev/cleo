@@ -3,7 +3,7 @@
  * `cleo doctor` and CLI startup diagnostics.
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CheckResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { getConfigPath, resolveOrCwd } from '../paths.js';
@@ -363,94 +363,59 @@ export function checkCleoGitRepo(projectRoot: string): CheckResult {
   };
 }
 
-/**
- * Verify .cleo/tasks.db exists and is non-empty.
- *
- * @param projectRoot - Absolute path to the project root directory
- * @returns Check result with database existence and size information
- */
+/** Check the consolidated project store without opening SQLite. */
 export function checkSqliteDb(projectRoot: string): CheckResult {
-  const cleoDir = join(projectRoot, '.cleo');
-  const dbPath = join(cleoDir, 'tasks.db');
-
-  if (!existsSync(dbPath)) {
-    return {
-      id: 'sqlite_db',
-      category: 'scaffold',
-      status: 'failed',
-      message: 'tasks.db not found',
-      details: { path: dbPath, exists: false },
-      fix: 'cleo init',
-    };
-  }
-
-  const stat = statSync(dbPath);
-  if (stat.size === 0) {
-    return {
-      id: 'sqlite_db',
-      category: 'scaffold',
-      status: 'warning',
-      message: 'tasks.db exists but is empty (0 bytes)',
-      details: { path: dbPath, exists: true, size: 0 },
-      fix: 'cleo upgrade',
-    };
-  }
-
-  return {
-    id: 'sqlite_db',
-    category: 'scaffold',
-    status: 'passed',
-    message: `tasks.db exists (${stat.size} bytes)`,
-    details: { path: dbPath, exists: true, size: stat.size },
-    fix: null,
-  };
+  return checkProjectStore(projectRoot, 'sqlite_db');
 }
 
-/**
- * Verify the brain domain database exists and is non-empty.
- *
- * E6-L2 (T11522): the brain domain consolidated into the project `cleo.db`
- * (`getBrainDb` → `openDualScopeDb('project')`), so this probe targets `cleo.db`
- * rather than a standalone `brain.db`.
- *
- * @param projectRoot - Absolute path to the project root directory
- * @returns Check result with database existence and size information
- */
+/** Keep the brain domain diagnostic for callers that display it separately. */
 export function checkBrainDb(projectRoot: string): CheckResult {
-  const cleoDir = join(projectRoot, '.cleo');
-  const dbPath = join(cleoDir, 'cleo.db');
+  return checkProjectStore(projectRoot, 'brain_db');
+}
 
-  if (!existsSync(dbPath)) {
+function checkProjectStore(projectRoot: string, id: 'sqlite_db' | 'brain_db'): CheckResult {
+  const path = join(projectRoot, '.cleo', 'cleo.db');
+  const label = id === 'brain_db' ? 'brain domain (cleo.db)' : 'cleo.db';
+  const check = { id, category: 'scaffold' };
+  try {
+    const file = statSync(path, { throwIfNoEntry: false });
+    if (!file) {
+      return {
+        ...check,
+        status: 'failed',
+        message: `${label} not found`,
+        details: { path, exists: false },
+        fix: 'cleo init',
+      };
+    }
+    if (!file.isFile()) {
+      return {
+        ...check,
+        status: 'failed',
+        message: `${label} is not a regular file`,
+        details: { path, exists: true },
+        fix: null,
+      };
+    }
+    accessSync(path, constants.R_OK);
+    const { size } = file;
+    const empty = size === 0;
     return {
-      id: 'brain_db',
-      category: 'scaffold',
+      ...check,
+      status: empty ? 'warning' : 'passed',
+      message: empty ? `${label} exists but is empty (0 bytes)` : `${label} exists (${size} bytes)`,
+      details: { path, exists: true, size },
+      fix: empty ? 'cleo upgrade' : null,
+    };
+  } catch {
+    return {
+      ...check,
       status: 'failed',
-      message: 'brain domain (cleo.db) not found',
-      details: { path: dbPath, exists: false },
-      fix: 'cleo init',
+      message: `${label} is inaccessible`,
+      details: { path },
+      fix: null,
     };
   }
-
-  const stat = statSync(dbPath);
-  if (stat.size === 0) {
-    return {
-      id: 'brain_db',
-      category: 'scaffold',
-      status: 'warning',
-      message: 'brain domain (cleo.db) exists but is empty (0 bytes)',
-      details: { path: dbPath, exists: true, size: 0 },
-      fix: 'cleo upgrade',
-    };
-  }
-
-  return {
-    id: 'brain_db',
-    category: 'scaffold',
-    status: 'passed',
-    message: `brain domain (cleo.db) exists (${stat.size} bytes)`,
-    details: { path: dbPath, exists: true, size: stat.size },
-    fix: null,
-  };
 }
 
 /**
