@@ -196,7 +196,7 @@ function narrowLastInsertRowid(native: DatabaseSync): void {
   if (!last?.wide) return;
   native.exec(
     'CREATE TEMP TABLE IF NOT EXISTS docs_fts_small_rowid (id INTEGER PRIMARY KEY); ' +
-      'INSERT OR REPLACE INTO temp.docs_fts_small_rowid VALUES (0)',
+      'INSERT INTO temp.docs_fts_small_rowid VALUES (0) ON CONFLICT (id) DO UPDATE SET id = 0',
   );
 }
 
