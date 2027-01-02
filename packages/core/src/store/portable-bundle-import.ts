@@ -49,7 +49,12 @@ import {
   encryptedBundleVersion,
   STREAM_FORMAT_VERSION,
 } from './backup-crypto.js';
-import { type CredentialTargets, reentryFor, unsealCredentials } from './credential-transfer.js';
+import {
+  type CredentialTargets,
+  listUnreadableCredentials,
+  reentryFor,
+  unsealCredentials,
+} from './credential-transfer.js';
 import {
   allSections,
   computeManifestHash,
@@ -671,7 +676,16 @@ async function restoreSealedCredentials(
       passphrase ?? '',
       targets,
     );
-    return { restored: [...result.restored], reentry: [...result.reentry] };
+    // Believe only what opens: a key that was written but cannot be read is lost (T16927).
+    const unreadable =
+      targets.globalDbPath === undefined ? [] : await listUnreadableCredentials(targets);
+    const keyOf = (c: CredentialDescriptor) => `${c.store}\n${c.id}`;
+    const named = new Set(result.reentry.map(keyOf));
+    const lost = new Set(unreadable.map(keyOf));
+    return {
+      restored: result.restored.filter((c) => !lost.has(keyOf(c))),
+      reentry: [...result.reentry, ...unreadable.filter((c) => !named.has(keyOf(c)))],
+    };
   } catch (err) {
     const reason = `sealed credentials could not be restored: ${err instanceof Error ? err.message : String(err)}`;
     return {
@@ -828,7 +842,7 @@ export async function extractPortableBundle(
  *
  * @param input - Import options.
  * @returns Per-section outcomes; `lossless` is true only when every table of
- *   every placed database re-counts to the manifest value.
+ *   every placed database re-counts to the manifest value and every sealed credential opens here.
  * @throws {PortableBundleError} On decrypt/format/integrity failure, existing
  *   live data without `force`, or an ambiguous destination.
  *
@@ -1012,7 +1026,9 @@ export async function importPortableBundle(
       bundlePath: path.resolve(input.bundlePath),
       scope: manifest.backup.scope,
       sections,
-      lossless: sections.every((s) => s.mismatches.length === 0 && s.hashMismatches.length === 0),
+      lossless:
+        credentials.reentry.length === 0 &&
+        sections.every((s) => s.mismatches.length === 0 && s.hashMismatches.length === 0),
       secretsIncluded: manifest.backup.secretsIncluded,
       requiresReentry,
       ...(anySealed ? { credentials } : {}),
@@ -1020,7 +1036,9 @@ export async function importPortableBundle(
     if (input.requireLossless === true && !result.lossless) {
       throw new PortableBundleError(
         'E_RESTORE_MISMATCH',
-        'Restored row counts differ from the bundle manifest (see details.sections[].mismatches)',
+        credentials.reentry.length > 0
+          ? 'Some credentials of the bundle cannot be opened here (see details.credentials.reentry)'
+          : 'Restored row counts differ from the bundle manifest (see details.sections[].mismatches)',
         result,
       );
     }

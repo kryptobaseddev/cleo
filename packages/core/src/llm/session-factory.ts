@@ -62,8 +62,8 @@ function transportForProvider(
  * Build a {@link ResolvedCredential} from the Phase-2 `CredentialResult`
  * returned by `resolveLLMForRole`.
  *
- * The Phase-2 shape does not carry `label`, `refreshToken`, `extraHeaders`,
- * `baseUrl`, or `awsProfile` — we supply safe defaults for fields that
+ * The Phase-2 shape does not carry `label`, `refreshToken`, `extraHeaders`
+ * or `awsProfile` — we supply safe defaults for fields that
  * `ConcreteSession` does not strictly require for its lifecycle checks.
  *
  * @internal
@@ -73,6 +73,7 @@ function credentialResultToResolved(params: {
   apiKey: string;
   authType: 'api_key' | 'oauth';
   label?: string;
+  baseUrl?: string | null;
 }): ResolvedCredential {
   return {
     provider: params.provider,
@@ -82,7 +83,7 @@ function credentialResultToResolved(params: {
     expiresAt: null,
     refreshToken: null,
     extraHeaders: {},
-    baseUrl: null,
+    baseUrl: params.baseUrl ?? null,
     awsProfile: null,
   };
 }
@@ -168,6 +169,7 @@ export class DefaultLlmSessionFactory implements LlmSessionFactory {
         apiKey: token,
         authType: resolved.credential.authType,
         label: resolved.credentialLabel,
+        baseUrl: resolved.credential.baseUrl,
       });
 
       const transport = transportForProvider(resolved.provider, resolvedCredential);

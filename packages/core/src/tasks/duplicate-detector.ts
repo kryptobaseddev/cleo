@@ -586,6 +586,7 @@ export async function callLlmDuplicateReasoning(
       transport: llm.provider,
       model: llm.model,
       apiKey: (await llm.sealedCredential.fetch()).value,
+      baseUrl: llm.credential.baseUrl,
       extraHeaders:
         llm.credential.authType === 'oauth'
           ? await authHeadersFromSealed(llm.sealedCredential, llm.credential.authType)

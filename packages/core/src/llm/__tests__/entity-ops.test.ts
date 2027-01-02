@@ -131,7 +131,7 @@ describe('entity-ops engine (T11700)', () => {
     });
 
     it('passes the provider filter through', async () => {
-      m.llmList.mockResolvedValue({ success: true, data: { credentials: [] } });
+      m.llmList.mockResolvedValue({ success: true, data: { credentials: [], unreadable: [] } });
       await accountList({ provider: 'openai' });
       expect(m.llmList).toHaveBeenCalledWith({ provider: 'openai' });
     });

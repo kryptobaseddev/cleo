@@ -60,6 +60,7 @@ import {
   decryptProjectSecret,
   encryptGlobal,
   encryptProjectSecret,
+  getMachineKeyPath,
 } from '../crypto/credentials.js';
 import {
   addCredential,
@@ -566,6 +567,54 @@ async function openRow(row: StoredRow, sources: CredentialSources): Promise<stri
       return JSON.stringify(credential);
     }
   }
+}
+
+/**
+ * Name the model keys and service tokens of a store that cannot be opened here, and why (T16928).
+ * Nothing is written, no machine key is made, and no secret is returned.
+ *
+ * @param sources - The global store and its home; `null` for the current one.
+ * @returns One record for each, with the command that stores it again.
+ * @task T16928
+ */
+export async function listUnreadableCredentials(
+  sources: Pick<CredentialSources, 'globalDbPath' | 'cleoHome'> | null = null,
+): Promise<CredentialReentry[]> {
+  const cleoHome = sources?.cleoHome ?? getCleoHome();
+  const globalDbPath = sources?.globalDbPath ?? path.join(cleoHome, 'cleo.db');
+  const rows = [...readLlmAccountRows(globalDbPath), ...readServiceConnectionRows(globalDbPath)];
+  const keyPath = getMachineKeyPath(cleoHome);
+  // Opening without one would make a new key, and then name the wrong cause.
+  const missing = [keyPath, path.join(cleoHome, 'global-salt')].find((f) => !fs.existsSync(f));
+  const out: CredentialReentry[] = [];
+  for (const row of rows) {
+    if (missing !== undefined) {
+      out.push(reentryFor(row.descriptor, `${missing} is missing`));
+      continue;
+    }
+    try {
+      await openRow(row, { globalDbPath, cleoHome });
+    } catch (err) {
+      out.push(reentryFor(row.descriptor, err instanceof Error ? err.message : String(err)));
+    }
+  }
+  return out;
+}
+
+/** What a list command says when stored credentials cannot be opened. */
+export function unreadableCredentialsError(unreadable: readonly CredentialReentry[]): {
+  readonly code: string;
+  readonly message: string;
+  readonly fix: string;
+} {
+  return {
+    // @sync-invariant none:local-only a read names keys of this machine; nothing is written
+    code: 'E_CREDENTIAL_UNREADABLE',
+    message: `${unreadable.length} stored credential(s) cannot be opened on this computer: ${unreadable
+      .map((c) => `${c.label} (${c.reason})`)
+      .join('; ')}`,
+    fix: 'Repair what the reason names, or store each one again with its `reentryCommand` in the details.',
+  };
 }
 
 /**

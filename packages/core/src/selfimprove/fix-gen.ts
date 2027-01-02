@@ -494,6 +494,7 @@ export function createLlmFixGenerator(opts: { projectRoot?: string } = {}): FixG
                 apiKey,
                 source: resolved.credential.source,
                 authType: resolved.credential.authType,
+                baseUrl: resolved.credential.baseUrl,
               }
             : null,
           source: resolved.source,

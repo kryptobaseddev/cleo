@@ -92,7 +92,16 @@ const _llmTypedHandler = defineTypedHandler<LlmOps>('llm', {
   // Query ops
   // -------------------------------------------------------------------------
 
-  list: async (params) => wrap(coreOps['list'], params, 'list'),
+  list: async (params) => {
+    const result = await wrap(coreOps['list'], params, 'list');
+    if (!result.success || result.data.unreadable.length === 0) return result;
+    // An empty or shorter list must not pass for the whole truth (T16928).
+    const { unreadableCredentialsError } = await import(
+      '@cleocode/core/store/credential-transfer.js'
+    );
+    const { code, message, fix } = unreadableCredentialsError(result.data.unreadable);
+    return lafsError(code, message, 'list', fix, { ...result.data });
+  },
   test: async (params) => wrap(coreOps['test'], params, 'test'),
   whoami: async (params) => wrap(coreOps['whoami'], params, 'whoami'),
   'systems-of-use': async (params) => wrap(coreOps['systems-of-use'], params, 'systems-of-use'),

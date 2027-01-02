@@ -490,6 +490,7 @@ async function buildRealLlmCallFn(projectRoot: string): Promise<LlmEscalateCallF
         transport,
         model,
         apiKey: (await sealed.fetch()).value,
+        baseUrl: credMeta.baseUrl,
         extraHeaders,
       };
 

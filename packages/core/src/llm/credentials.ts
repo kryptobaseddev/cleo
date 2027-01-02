@@ -114,6 +114,43 @@ export interface CredentialResult {
   baseUrl?: string | null;
 }
 
+/** A credential that belongs to one endpoint was about to be sent to another. */
+export class CredentialHostMismatchError extends Error {
+  /** Stable code for envelopes. */
+  readonly code = 'E_CREDENTIAL_HOST_MISMATCH';
+
+  /**
+   * @param bound - The origin the credential was stored with.
+   * @param target - The origin the request was for.
+   */
+  constructor(bound: string, target: string) {
+    super(`This credential belongs to ${bound}, so it is not sent to ${target}`);
+    this.name = 'CredentialHostMismatchError';
+  }
+}
+
+/**
+ * The endpoint of a request that carries a credential. A credential stored with an endpoint of its
+ * own goes only there.
+ *
+ * @param bound - The endpoint the credential was stored with, if any.
+ * @param wanted - The endpoint the caller would use, if any.
+ * @returns `wanted`, else `bound`, else null for the default of the provider.
+ * @throws {CredentialHostMismatchError} When both are set and name different origins.
+ * @task T16929
+ */
+export function credentialEndpoint(
+  bound: string | null | undefined,
+  wanted: string | null | undefined,
+): string | null {
+  if (!bound) return wanted ?? null;
+  if (!wanted) return bound;
+  const [from, to] = [new URL(bound).origin, new URL(wanted).origin];
+  // @sync-invariant none:local-only a key is not sent to a host it does not belong to; nothing is written
+  if (from !== to) throw new CredentialHostMismatchError(from, to);
+  return wanted;
+}
+
 /**
  * Options accepted by `resolveCredentials()`.
  */
@@ -354,6 +391,7 @@ export function resolveCredentials(
       apiKey: stored.accessToken || null,
       source: 'cred-file',
       authType: wireAuthType,
+      baseUrl: stored.baseUrl ?? null,
     };
   }
 
@@ -470,6 +508,7 @@ export async function resolveCredentialsAsync(
       apiKey: entry.accessToken || null,
       source: 'cred-file',
       authType: wireAuthType,
+      baseUrl: entry.baseUrl ?? null,
     };
   }
 
@@ -760,7 +799,7 @@ export function resolveModelCredentials(config: ModelConfig): {
   const result = resolveCredentials(config.transport, { apiKey: config.apiKey ?? undefined });
   return {
     apiKey: result.apiKey,
-    apiBase: config.baseUrl ?? null,
+    apiBase: credentialEndpoint(result.baseUrl, config.baseUrl),
   };
 }
 

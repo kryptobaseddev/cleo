@@ -238,9 +238,13 @@ export async function llmList(params: LlmListParams): Promise<EngineResult<LlmLi
     const stored = params.provider
       ? await listCredentials(params.provider)
       : await listCredentials();
-    return engineSuccess({
-      credentials: stored.map(viewOf),
-    });
+    const { listUnreadableCredentials } = await import('../store/credential-transfer.js');
+    const unreadable = (await listUnreadableCredentials()).filter(
+      (c) =>
+        c.store === 'llm-pool' &&
+        (params.provider === undefined || c.id.startsWith(`${params.provider}:`)),
+    );
+    return engineSuccess({ credentials: stored.map(viewOf), unreadable });
   } catch (err) {
     return engineError('E_CREDENTIAL_READ_FAILED', safeErrMessage(err));
   }
@@ -439,6 +443,7 @@ export async function llmTest(params: LlmTestParams): Promise<EngineResult<LlmTe
     credentialSource = cred.source ?? 'cred-file';
     authType = cred.authType;
     credentialPreview = tokenPreviewOf(token, authType);
+    baseUrl = cred.baseUrl ?? null;
   }
 
   // 2. Resolve the provider base URL for non-default endpoints.
@@ -507,7 +512,7 @@ export async function llmTest(params: LlmTestParams): Promise<EngineResult<LlmTe
   const start = Date.now();
   let providerResponseId: string | null = null;
   try {
-    const response = await fetch(url, { method: 'POST', headers, body });
+    const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error' });
     if (!response.ok) {
       // S-11: NEVER echo the response body in the error ENVELOPE. Some
       // provider 4xx responses include reflected request headers (e.g.

@@ -69,7 +69,8 @@ async function buildSession(
       expiresAt: null,
       refreshToken: null,
       extraHeaders: {},
-      baseUrl: wire.baseUrl,
+      // A key stored with an endpoint of its own goes only there (T16929).
+      baseUrl: cred.baseUrl ?? wire.baseUrl,
       awsProfile: null,
     };
 

@@ -33,6 +33,7 @@ import { auditGlobalConfigModes } from '@cleocode/core/llm/global-config-migrati
 import { getCleoHome, getProjectRoot } from '@cleocode/core/paths.js';
 import {
   auditAgentRegistryKeys,
+  listUnreadableCredentials,
   migrateProjectCredentialsAtRoot,
 } from '@cleocode/core/store/credential-transfer.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -50,7 +51,7 @@ export const doctorCredentialsCommand = defineCommand({
   meta: {
     name: 'credentials',
     description:
-      "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
+      "Report project credentials still encrypted under the legacy path-bound key (moving the project would strand them), agent registry keys that are not recoverable, model keys and service tokens that cannot be opened on this computer, and a global config.json that group or others can read (it can hold provider keys). --fix re-keys project credentials to the project's identity in place, flags unrecoverable agent keys requires_reauth, and tightens the global config to 0600. Idempotent; never deletes. Unrecoverable credentials are listed with their re-entry command.",
   },
   args: {
     fix: {
@@ -66,6 +67,7 @@ export const doctorCredentialsCommand = defineCommand({
     const dryRun = args.fix !== true;
     const result = await migrateProjectCredentialsAtRoot(getProjectRoot(), { dryRun });
     const agents = await auditAgentRegistryKeys(join(getCleoHome(), 'cleo.db'), { dryRun });
+    const unreadable = await listUnreadableCredentials();
     const globalConfig = auditGlobalConfigModes({ fix: !dryRun });
 
     cliOutput(
@@ -82,6 +84,7 @@ export const doctorCredentialsCommand = defineCommand({
           requiresReentry: agents.reentry,
           flaggedRequiresReauth: agents.flagged,
         },
+        unreadable,
         globalConfig: globalConfig.map((f) => ({
           path: f.path,
           mode: `0${f.mode.toString(8)}`,
@@ -94,7 +97,7 @@ export const doctorCredentialsCommand = defineCommand({
 
     const exposedConfig = globalConfig.some((f) => f.exposed && !f.fixed);
     const pending = (result.dryRun && result.migrated.length > 0) || exposedConfig;
-    const unrecoverable = result.reentry.length + agents.reentry.length;
+    const unrecoverable = result.reentry.length + agents.reentry.length + unreadable.length;
     if ((pending || unrecoverable > 0) && (process.exitCode ?? 0) === 0) {
       process.exitCode = 1;
     }

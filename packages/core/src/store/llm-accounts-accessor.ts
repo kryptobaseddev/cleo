@@ -193,14 +193,20 @@ export function llmAccountToCredentialSync(
   return isStoredCredential(candidate) ? candidate : null;
 }
 
-/** Resolve the global Drizzle handle for `opts` (lazy: keeps drizzle off the read path). */
-async function openGlobal(opts: LlmAccountsOptions): Promise<CleoGlobalDb> {
+/**
+ * Resolve the global Drizzle handle for `opts` (lazy: keeps drizzle off the read path). A named
+ * store gets a connection of its own, to be closed: an import has just replaced that file, and the
+ * shared connection still writes to the old one (T16927).
+ */
+async function openGlobal(
+  opts: LlmAccountsOptions,
+): Promise<{ db: CleoGlobalDb; close: () => void }> {
   const { openDualScopeDb, openDualScopeDbAtPath } = await import('./dual-scope-db.js');
-  const handle =
-    opts.dbPath === undefined
-      ? await openDualScopeDb('global')
-      : await openDualScopeDbAtPath('global', opts.dbPath);
-  return handle.db;
+  if (opts.dbPath === undefined) {
+    return { db: (await openDualScopeDb('global')).db, close: () => {} };
+  }
+  const handle = await openDualScopeDbAtPath('global', opts.dbPath, undefined, { dedicated: true });
+  return { db: handle.db, close: () => handle.close() };
 }
 
 /** Keep the stored ciphertext when it already holds `plaintext`, so an unchanged secret is not re-sent. */
@@ -234,48 +240,55 @@ export async function upsertLlmAccount(
   credential: StoredCredential,
   opts: LlmAccountsOptions = {},
 ): Promise<void> {
-  const db = await openGlobal(opts);
-  const { accounts } = await import('./schema/cleo-global/accounts.js');
-  const { and, eq } = await import('drizzle-orm');
-  const id = llmAccountSecretId(credential.provider, credential.label);
-  const current = (
+  const { db, close } = await openGlobal(opts);
+  try {
+    const { accounts } = await import('./schema/cleo-global/accounts.js');
+    const { and, eq } = await import('drizzle-orm');
+    const id = llmAccountSecretId(credential.provider, credential.label);
+    const current = (
+      await db
+        .select({ secretEnc: accounts.secretEnc, refreshEnc: accounts.refreshEnc })
+        .from(accounts)
+        .where(
+          and(eq(accounts.provider, credential.provider), eq(accounts.label, credential.label)),
+        )
+        .limit(1)
+    )[0];
+    const extras: AccountExtras = {
+      ...(credential.baseUrl != null ? { baseUrl: credential.baseUrl } : {}),
+      ...(credential.extraHeaders !== undefined ? { extraHeaders: credential.extraHeaders } : {}),
+      ...(credential.metadata !== undefined ? { metadata: credential.metadata } : {}),
+      ...(credential.disabled === true ? { disabled: true } : {}),
+      ...(credential.lastStatus !== undefined ? { lastStatus: credential.lastStatus } : {}),
+    };
+    const iso = (ms: number | null | undefined): string | null =>
+      typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : null;
+    const fields = {
+      authType: credential.authType.replace('_', '-'),
+      secretEnc: await sealUnchanged(current?.secretEnc, credential.accessToken, id, opts),
+      refreshEnc:
+        credential.refreshToken === undefined
+          ? null
+          : await sealUnchanged(current?.refreshEnc, credential.refreshToken, id, opts),
+      expiresAt: iso(credential.expiresAt),
+      priority: credential.priority,
+      source: credential.source ?? null,
+      status:
+        credential.lastStatus === 'invalid' ? ('dead' as const) : (credential.lastStatus ?? 'ok'),
+      lastErrorCode:
+        credential.lastErrorCode === undefined ? null : String(credential.lastErrorCode),
+      cooldownResetAt: iso(credential.lastErrorResetAt),
+      requestCount: credential.requestCount ?? 0,
+      metadata: JSON.stringify(extras),
+      updatedAt: new Date().toISOString(),
+    };
     await db
-      .select({ secretEnc: accounts.secretEnc, refreshEnc: accounts.refreshEnc })
-      .from(accounts)
-      .where(and(eq(accounts.provider, credential.provider), eq(accounts.label, credential.label)))
-      .limit(1)
-  )[0];
-  const extras: AccountExtras = {
-    ...(credential.baseUrl != null ? { baseUrl: credential.baseUrl } : {}),
-    ...(credential.extraHeaders !== undefined ? { extraHeaders: credential.extraHeaders } : {}),
-    ...(credential.metadata !== undefined ? { metadata: credential.metadata } : {}),
-    ...(credential.disabled === true ? { disabled: true } : {}),
-    ...(credential.lastStatus !== undefined ? { lastStatus: credential.lastStatus } : {}),
-  };
-  const iso = (ms: number | null | undefined): string | null =>
-    typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : null;
-  const fields = {
-    authType: credential.authType.replace('_', '-'),
-    secretEnc: await sealUnchanged(current?.secretEnc, credential.accessToken, id, opts),
-    refreshEnc:
-      credential.refreshToken === undefined
-        ? null
-        : await sealUnchanged(current?.refreshEnc, credential.refreshToken, id, opts),
-    expiresAt: iso(credential.expiresAt),
-    priority: credential.priority,
-    source: credential.source ?? null,
-    status:
-      credential.lastStatus === 'invalid' ? ('dead' as const) : (credential.lastStatus ?? 'ok'),
-    lastErrorCode: credential.lastErrorCode === undefined ? null : String(credential.lastErrorCode),
-    cooldownResetAt: iso(credential.lastErrorResetAt),
-    requestCount: credential.requestCount ?? 0,
-    metadata: JSON.stringify(extras),
-    updatedAt: new Date().toISOString(),
-  };
-  await db
-    .insert(accounts)
-    .values({ provider: credential.provider, label: credential.label, ...fields })
-    .onConflictDoUpdate({ target: [accounts.provider, accounts.label], set: fields });
+      .insert(accounts)
+      .values({ provider: credential.provider, label: credential.label, ...fields })
+      .onConflictDoUpdate({ target: [accounts.provider, accounts.label], set: fields });
+  } finally {
+    close();
+  }
 }
 
 /**
@@ -292,12 +305,16 @@ export async function deleteLlmAccount(
   label: string,
   opts: LlmAccountsOptions = {},
 ): Promise<boolean> {
-  const db = await openGlobal(opts);
-  const { accounts } = await import('./schema/cleo-global/accounts.js');
-  const { and, eq } = await import('drizzle-orm');
-  const deleted = await db
-    .delete(accounts)
-    .where(and(eq(accounts.provider, provider), eq(accounts.label, label)))
-    .returning({ id: accounts.id });
-  return deleted.length > 0;
+  const { db, close } = await openGlobal(opts);
+  try {
+    const { accounts } = await import('./schema/cleo-global/accounts.js');
+    const { and, eq } = await import('drizzle-orm');
+    const deleted = await db
+      .delete(accounts)
+      .where(and(eq(accounts.provider, provider), eq(accounts.label, label)))
+      .returning({ id: accounts.id });
+    return deleted.length > 0;
+  } finally {
+    close();
+  }
 }
