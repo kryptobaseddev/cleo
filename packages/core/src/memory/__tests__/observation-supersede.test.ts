@@ -151,46 +151,62 @@ describe('observation supersede chains (T13061)', () => {
     expect(snapshot(db)).toEqual(before);
   });
 
-  it('consolidation supersedes originals by the summary without [ARCHIVED] and rolls back exactly', async () => {
+  it('consolidation folds only equal observations, never a verified or a merely similar one, and rolls back exactly (T15928)', async () => {
     const db = await openStore();
     for (const [i, citations] of [1, 2, 4].entries()) {
       await addObservation(`O-c${i}`, {
-        title: `Database migration rollback failure ${i}`,
-        narrative: 'database migration rollback failure investigation notes',
+        title: 'Database migration rollback failure',
+        narrative: `database migration${' '.repeat(i + 1)}rollback failure investigation notes`,
         contentHash: `hash-c${i}`,
         citations,
       });
+      // Nearly the same words, another fact each: one of them verified.
+      await addObservation(`O-s${i}`, {
+        title: `Database migration rollback failure ${i}`,
+        narrative: `database migration rollback failure investigation notes ${i}`,
+        contentHash: `hash-s${i}`,
+      });
     }
+    db.prepare(
+      "UPDATE brain_observations SET verified = 1 WHERE id IN ('O-c0', 'O-c1', 'O-s0')",
+    ).run();
     const before = snapshot(db);
 
     const { consolidateMemories } = await import('../brain-lifecycle.js');
-    const result = await consolidateMemories(tempDir, { olderThanDays: 1, minClusterSize: 3 });
-    expect(result).toMatchObject({ grouped: 3, merged: 1, archived: 3 });
-    expect(result.receiptPath).toBeDefined();
+    const result = await consolidateMemories(tempDir, { olderThanDays: 1 });
+    expect(result).toMatchObject({ grouped: 2, merged: 1, archived: 1 });
 
-    const summaryId = row(db, 'O-c0').superseded_by;
-    expect(summaryId).toMatch(/^O-/);
-    for (const i of [0, 1, 2]) {
-      const r = row(db, `O-c${i}`);
-      expect(r.narrative).toBe('database migration rollback failure investigation notes');
-      expect(r.superseded_by).toBe(summaryId);
-      expect(r.invalid_at).not.toBeNull();
-    }
-    expect(row(db, summaryId!).citation_count).toBe(7);
+    const kept = row(db, 'O-c2').superseded_by;
+    expect(['O-c0', 'O-c1']).toContain(kept);
+    expect(row(db, 'O-c2').narrative).toContain('investigation notes');
+    for (const id of ['O-c0', 'O-c1', 'O-s0', 'O-s1', 'O-s2'])
+      expect(row(db, id)).toMatchObject({ superseded_by: null, invalid_at: null });
+    expect(snapshot(db)).toHaveLength(before.length);
 
-    // A second run finds nothing left to consolidate.
-    expect(await consolidateMemories(tempDir, { olderThanDays: 1, minClusterSize: 3 })).toEqual({
+    expect(await consolidateMemories(tempDir, { olderThanDays: 1 })).toEqual({
       grouped: 0,
       merged: 0,
       archived: 0,
     });
-
     const { rollbackObservationSupersede } = await import('../observation-supersede.js');
     expect(await rollbackObservationSupersede(tempDir, result.receiptPath!)).toEqual({
-      restored: 3,
-      deleted: 1,
+      restored: 1,
+      deleted: 0,
     });
     expect(snapshot(db)).toEqual(before);
+  });
+
+  it('dedup keeps a verified clone, whatever its quality (T15928)', async () => {
+    const db = await openStore();
+    const same = { title: 'Same fact', narrative: 'identical body', contentHash: 'hash-dup' };
+    await addObservation('O-high', { ...same, quality: 0.9 });
+    await addObservation('O-owner', { ...same, quality: 0.2 });
+    await addObservation('O-owner2', { ...same, quality: 0.1 });
+    db.prepare("UPDATE brain_observations SET verified = 1 WHERE id LIKE 'O-owner%'").run();
+    const { deduplicateByEmbedding } = await import('../brain-lifecycle.js');
+    expect(await deduplicateByEmbedding(tempDir)).toBe(1);
+    expect(row(db, 'O-high').superseded_by).toBe('O-owner');
+    for (const id of ['O-owner', 'O-owner2']) expect(row(db, id).invalid_at).toBeNull();
   });
 
   it('clearing invalid_at alone does not resurface a superseded row (T14732)', async () => {

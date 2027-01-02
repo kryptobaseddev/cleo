@@ -45,10 +45,12 @@ import {
   type ObservationSupersedeImage,
   type ObservationSupersedeLink,
   readObservationSupersedeImages,
+  restoreEvictedMemoriesNative,
   restoreObservationSupersedesNative,
   supersedeObservationsNative,
   writeObservationLinksNative,
 } from '../store/memory-accessor.js';
+import { type MemoryEvictionReceipt, parseEvictionReceipt } from './stale-eviction.js';
 
 /** What retired the observations. */
 export type ObservationSupersedeKind = 'dedup' | 'consolidate';
@@ -332,7 +334,9 @@ const linkReceiptSchema = z.object({
 });
 
 /** Read and validate a receipt. */
-function readReceipt(path: string): ObservationSupersedeReceipt | ObservationLinkReceipt {
+function readReceipt(
+  path: string,
+): ObservationSupersedeReceipt | ObservationLinkReceipt | MemoryEvictionReceipt {
   let json: unknown;
   try {
     json = JSON.parse(readFileSync(path, 'utf8'));
@@ -343,6 +347,8 @@ function readReceipt(path: string): ObservationSupersedeReceipt | ObservationLin
       `Cannot read supersede receipt ${path}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+  const eviction = parseEvictionReceipt(json);
+  if (eviction) return eviction;
   const parsed = z.union([receiptSchema, linkReceiptSchema]).safeParse(json);
   if (!parsed.success) {
     // @sync-invariant none:input-shape a malformed receipt is refused before any write
@@ -358,7 +364,8 @@ function readReceipt(path: string): ObservationSupersedeReceipt | ObservationLin
  * deleted. Idempotent; a receipt left `started` by a crash rolls back too
  * (every planned link is tried, and only rows carrying the run's pointer and
  * timestamp change). A receipt of {@link repairObservationLinks} puts both columns of its
- * rows back, except where one was changed again since: those are named in `skipped`.
+ * rows back, except where one was changed again since: those are named in `skipped`. A receipt of
+ * an eviction (T15929) brings its rows back in every table it changed.
  *
  * @param projectRoot - Project whose brain the run changed.
  * @param receiptPath - The receipt the run wrote.
@@ -398,6 +405,12 @@ export async function rollbackObservationSupersede(
   const nativeDb = getBrainNativeDb(projectRoot);
   // @sync-invariant none:local-only no store handle, so nothing is read or written
   if (!nativeDb) throw new Error('BRAIN database unavailable for the supersede rollback');
+  if (receipt.kind === 'evict') {
+    return {
+      restored: restoreEvictedMemoriesNative(nativeDb, receipt.rows, receipt.evictedAt),
+      deleted: 0,
+    };
+  }
   return restoreObservationSupersedesNative(
     nativeDb,
     receipt.applied ?? receipt.links,
