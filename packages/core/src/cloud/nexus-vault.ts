@@ -287,6 +287,7 @@ import {
 } from './snapshot-file-loss.js';
 import { homeStream, projectStream } from './streams.js';
 import {
+  holdInForce,
   rememberSyncHold,
   type SyncHoldAnswer,
   serverHold,
@@ -3239,9 +3240,19 @@ async function heldNow(
     conn.repair.assertHeld(await conn.find(path, nexusCloudStatusSchema));
     return null;
   }
+  const answer = await askSyncHold(conn, t.projectId);
+  // Without a hold, now or remembered, the live store is not opened: a push only reads a copy of it.
+  const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+  const snap = openCleoDbSnapshot(t.dbPath, { readOnly: true, applyPragmas: false });
+  try {
+    const remembered = readSyncHold(snap.db);
+    if (remembered === null && holdInForce(answer, null) === null) return null;
+  } finally {
+    snap.close();
+  }
   const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
   const db = getDualScopeNativeDb(await openDualScopeDbAtPath('project', t.dbPath));
-  const hold = rememberSyncHold(db, await askSyncHold(conn, t.projectId));
+  const hold = rememberSyncHold(db, answer);
   // Only Cleo Nexus's own word stops a push by hand; a mark without it never did.
   return hold?.source === 'server' ? storeHoldLine(db, t.streamId, t.replicaId, hold) : null;
 }
