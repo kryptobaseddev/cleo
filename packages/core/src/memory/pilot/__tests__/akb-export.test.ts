@@ -50,7 +50,14 @@ import { mintedRowUid } from '../../../store/row-identity.js';
 import { ensureSyncSchema } from '../../../store/sync/schema.js';
 import { loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
-import { AKB_RULES, MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries, textOf } from '../akb-plan.js';
+import {
+  AKB_RULES,
+  MEMORY_AKB_SCHEMA,
+  memorySpace,
+  planAkbEntries,
+  standingOf,
+  textOf,
+} from '../akb-plan.js';
 import { memoryOrigin, memoryReader, proveMemoryAkb, takeBackMemoryRows } from '../akb-proof.js';
 import { exportMemoryTables } from '../export.js';
 import { memoryTablePlan } from '../table-plan.js';
@@ -470,28 +477,131 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
     const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
     const reader = await loadAkbEngine('akb').openStore(file);
     try {
+      const statuses: string[] = [];
       const kinds = async (audience: 'internal' | 'personal', saved?: AkbSearchIndex) => {
         const caller = memoryReader(scopeOf(scope), audience);
-        const hits = await reader.search(caller, word, { index: saved ?? null });
+        const hits = await reader.search(caller, word, { index: saved ?? null }, (status) =>
+          statuses.push(status),
+        );
         return hits.map(({ kind }) => kind).sort();
       };
       expect(await kinds('internal')).toEqual(['memory_decision']);
       expect(await kinds('personal')).toEqual(['memory_decision', 'memory_learning']);
-      // AKB ignores an index that does not fit without a word. It reads the content of one it uses.
-      const parse = vi.spyOn(JSON, 'parse');
-      const used = () => parse.mock.calls.some(([text]) => text === index.content);
-      try {
-        const both = ['memory_decision', 'memory_learning'];
-        expect(await kinds('personal', { ...index, digest: 'wrong' })).toEqual(both);
-        expect(used()).toBe(false);
-        expect(await kinds('personal', index)).toEqual(both);
-        expect(used()).toBe(true);
-      } finally {
-        parse.mockRestore();
-      }
+      const both = ['memory_decision', 'memory_learning'];
+      expect(await kinds('personal', { ...index, digest: 'wrong' })).toEqual(both);
+      expect(await kinds('personal', index)).toEqual(both);
+      expect(statuses).toEqual(['bypassed', 'bypassed', 'rejected', 'used']);
     } finally {
       await reader.close();
     }
+  }, 120_000);
+
+  it('finds nothing by the letters of a key or the name of a kind, which no memory says', async () => {
+    const file = join(pilot, `${scope}.akb`);
+    const store = copyOf(scope);
+    await exportTo(file, scope, store);
+    const { entries } = sourceOf(store, scope).plan;
+    const wordsOf = (text: unknown) =>
+      String(text)
+        .toLowerCase()
+        .match(/[a-z]+/g) ?? [];
+    const words = new Map(entries.map(({ key, data }) => [key, wordsOf(data['text'])]));
+    const says = (key: string, start: string) =>
+      words.get(key)?.some((word) => word.startsWith(start)) ?? false;
+    const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    await reading(file, async (reader) => {
+      const found = async (start: string) => {
+        const caller = memoryReader(scopeOf(scope), 'personal');
+        const [plain, indexed] = [
+          await reader.search(caller, start, { limit: 200 }),
+          await reader.search(caller, start, { index, limit: 200 }),
+        ];
+        expect(indexed).toEqual(plain);
+        return plain.map(({ key }) => key);
+      };
+      // The control: a beginning that the memories do say is completed.
+      expect((await found('led')).filter((key) => says(key, 'led')).length).toBeGreaterThan(0);
+
+      // What the hash of an open entry begins with, where no text has such a word.
+      const said = entries.flatMap(({ data }) => wordsOf(data['text']));
+      const starts = entries
+        .filter(({ audience, to }) => audience !== 'restricted' && to === null)
+        .map(({ key }) => key.slice(-40, -37))
+        .filter((start) => !said.some((word) => word.startsWith(start)));
+      expect(starts.length).toBeGreaterThan(20);
+      for (const start of starts.slice(0, 20))
+        expect([start, await found(start)]).toEqual([start, []]);
+
+      const kinds = ['decision', 'pattern', 'learning', 'observation', 'note', 'document', 'node'];
+      for (const kind of ['memory', ...kinds]) {
+        for (const start of [kind, kind.slice(0, 3)]) {
+          const others = (await found(start)).filter((key) => !says(key, start));
+          expect([start, others]).toEqual([start, []]);
+        }
+      }
+    });
+  }, 120_000);
+
+  it('tells any status as it is, and finds no memory by it', async () => {
+    const statuses = [
+      'completed',
+      'proposed',
+      'v1.2 Final!',
+      ' In Review ',
+      'принято',
+      '完了',
+      '{{a.b}} [unavailable]',
+      '__proto__',
+      '~__proto__',
+      'constructor',
+      'toString',
+    ];
+    const file = join(pilot, `${scope}.akb`);
+    const store = copyOf(
+      scope,
+      `INSERT INTO brain_observations (id, type, title, narrative, created_at) VALUES
+         ('O-says', 'discovery', 'Says', 'completed, proposed and unverified', '2026-03-01 00:00:00')`,
+    );
+    change(store, (db) => {
+      const add = db.prepare(
+        `INSERT INTO brain_decisions
+           (id, type, decision, rationale, confidence, created_at, confirmation_state)
+           VALUES (?, 'process', ?, 'synthetic', 'high', '2026-03-01 00:00:00', ?)`,
+      );
+      for (const [nth, status] of statuses.entries()) {
+        add.run(`D-status-${nth}`, `wallaby number ${nth}`, status);
+      }
+    });
+    const { proof } = await exportTo(file, scope, store);
+    expect(proof).toMatchObject({ ok: true, missing: [], changed: [], extra: [] });
+    const { entries } = sourceOf(store, scope).plan;
+    const keyOf = (id: string) => entries.find((entry) => entry.id.join() === id)?.key ?? '';
+    const index: AkbSearchIndex = JSON.parse(readFileSync(`${file}.index.json`, 'utf8'));
+    await reading(file, async (reader) => {
+      const caller = memoryReader(scopeOf(scope), 'personal');
+      const back = await takeBackMemoryRows(reader);
+      const texts = new Map(entries.map(({ key, data }) => [key, String(data['text'])]));
+      for (const [nth, status] of statuses.entries()) {
+        const id = `D-status-${nth}`;
+        const told = await reader.get(caller, keyOf(id));
+        expect([id, standingOf(told?.data ?? {})]).toEqual([id, status]);
+        const row = back.find((one) => textOf(one, 'id') === id);
+        expect([id, row && textOf(row, 'confirmation_state')]).toEqual([id, status]);
+      }
+      // Only the memory whose text says it, as a whole word and by its beginning.
+      for (const word of ['completed', 'com', 'proposed', 'pro', 'unverified', 'unv']) {
+        for (const saved of [null, index]) {
+          const hits = await reader.search(caller, word, { index: saved, limit: 200 });
+          const keys = hits.map(({ key }) => key);
+          expect([word, keys.includes(keyOf('O-says'))]).toEqual([word, true]);
+          const others = keys.filter((key) => !texts.get(key)?.toLowerCase().includes(word));
+          expect([word, others]).toEqual([word, []]);
+        }
+      }
+      for (const word of ['принято', 'constructor']) {
+        expect([word, await reader.search(caller, word)]).toEqual([word, []]);
+      }
+    });
   }, 120_000);
 
   it('gives every table and every row one of four outcomes (T16556)', async () => {
@@ -653,9 +763,10 @@ describe.each(SCOPES)('an export of the %s store', (scope) => {
       expect((await reader.get(caller, old.key))?.key).toBe(heir.key);
       expect(await reader.get(caller, lost.key)).toBeNull();
       const everything = memoryReader(scopeOf(scope), 'restricted');
-      expect((await reader.get(everything, lost.key))?.data['standing']).toBe('superseded');
+      expect(standingOf((await reader.get(everything, lost.key))?.data ?? {})).toBe('superseded');
       const then = await reader.get(caller, old.key, { at: old.from });
-      expect(then?.data).toMatchObject({ standing: 'superseded', text: old.data['text'] });
+      expect(then?.data['text']).toBe(old.data['text']);
+      expect(standingOf(then?.data ?? {})).toBe('superseded');
     });
   }, 120_000);
 });
@@ -1101,7 +1212,8 @@ describe('the proof', () => {
         const entry = await get(actor, key, opts);
         if (!entry || key === gone.key) return null;
         if (key === text.key) return { ...entry, data: { ...entry.data, text: 'other words' } };
-        if (key === state.key) return { ...entry, data: { ...entry.data, standing: 'other' } };
+        if (key === state.key)
+          return { ...entry, data: { ...entry.data, standing: { other: true } } };
         if (key !== end.key) return entry;
         return { ...entry, valid: { ...entry.valid, to: '2031-01-01T00:00:00.000Z' } };
       };
@@ -1301,8 +1413,10 @@ describe.each(SCOPES)('the earlier file of the %s store', (scope) => {
     expect(readdirSync(pilot).sort()).toEqual(DONE);
 
     during.proof = () => {};
-    await exportTo(file, scope, store);
+    writeFileSync(`${file}.index.json`, 'an index of an older engine');
+    expect(await exportTo(file, scope, store)).toMatchObject({ indexed: true });
     expect(readFileSync(file).equals(before)).toBe(false);
+    expect(JSON.parse(readFileSync(`${file}.index.json`, 'utf8'))).toHaveProperty('digest');
     expect(readdirSync(pilot).sort()).toEqual(DONE);
   }, 120_000);
 

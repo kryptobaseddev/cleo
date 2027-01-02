@@ -4,8 +4,8 @@
  * An explicit export is the only writer; everything else opens a store read-only.
  *
  * Written by hand and checked by reading against the declarations of
- * `@cleocode/akb-core` 0.14.0. That package is not a dependency, because pinning
- * it re-resolved unrelated Zod peers. Check this file again when the pin moves.
+ * `@cleocode/akb-core` 0.16.0. That package is not a dependency, because pinning it
+ * re-resolved unrelated Zod peers. Check this file again when the pin moves.
  * What an entry holds stays `unknown`: check it where it arrives.
  *
  * Types only (arch gate 10): no runtime values are exported from here.
@@ -158,6 +158,9 @@ export interface AkbSearchIndex {
   readonly content: string;
 }
 
+/** How the index served one search. `rejected` is one that does not fit; `bypassed` also when none was given. */
+export type AkbIndexStatus = 'used' | 'bypassed' | 'rejected';
+
 /** A source record to import. List predecessors first and name them by their source id. */
 export interface AkbImportRecord {
   readonly id: string;
@@ -198,11 +201,15 @@ export interface AkbReader {
     /** `known` is the last change to go by, as `seq` of a checkpoint. AKB then reads this entry only, and not the whole store. */
     opts?: { spaces?: string[]; at?: string; known?: number },
   ): Promise<AkbEntry | null>;
-  /** An index that no longer fits is ignored without a word, and the whole store is loaded. */
+  /**
+   * An index that no longer fits, or that another version of AKB made, is ignored, and the whole store is loaded. `onIndex` is
+   * called once after a search that succeeds, and what it throws is ignored. For the host alone.
+   */
   search(
     actor: AkbActor,
     query: string,
     opts?: { index?: AkbSearchIndex | null; spaceFirst?: boolean; limit?: number },
+    onIndex?: (status: AkbIndexStatus) => void,
   ): Promise<AkbSearchHit[]>;
   /** The last change; `null` when there is none. */
   checkpoint(): Promise<{ seq: number; hash: string; at: string } | null>;

@@ -35,6 +35,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { isMain } from '../lib/is-main.mjs';
 import { sandboxEnvironment } from '../lib/sandbox-env.mjs';
 
 const MEMORIES = 400;
@@ -50,7 +51,7 @@ const WORDS =
     ' ',
   );
 /** One word, several, another form, a misspelling and the start of a word. */
-const QUESTIONS = [
+export const QUESTIONS = [
   'queue',
   'ledger',
   'checkpoint',
@@ -265,7 +266,7 @@ async function explain(scope, storePath, file, found) {
       if (!terms.some((term) => said.includes(term))) {
         const other = wordsOf(sources.get(name).texts.join(' '));
         if (terms.some((term) => said.some((word) => word.startsWith(term)))) {
-          causes.push('the asked word only begins a longer one, which counts for CLEO alone');
+          causes.push('the asked word only begins a longer one, and AKB did not take it for that');
         } else if (terms.some((term) => said.some((word) => word.includes(term)))) {
           causes.push(
             'the asked word only stands inside a longer one, which counts for CLEO alone',
@@ -486,16 +487,26 @@ function reasonsOf({ ok, proof, unproven, disclosed, find, index, ...answers }) 
   return reasons;
 }
 
-/** How the saved index served each search, by the names that the comparison gives. */
-function countersOf(index) {
-  const counters = Object.entries(index).filter(([, value]) => typeof value === 'number');
-  const sum = counters.reduce((all, [, value]) => all + value, 0);
-  assert.equal(
-    sum,
-    QUESTIONS.length,
-    `a counter of the index is missing: ${JSON.stringify(index)}`,
-  );
-  return counters.map(([name, value]) => `${name} ${value}`).join(', ');
+/** The ways in which a saved index serves a search. Every search counts in one of them. */
+const COUNTERS = ['used', 'bypassed', 'rejected', 'missing'];
+
+/**
+ * How the saved index served the searches.
+ *
+ * @param {Record<string, unknown>} index - What the comparison counted. Other fields count for nothing.
+ * @param {number} searches - How many searches it reports.
+ * @returns {string} All four counters, also those that are zero.
+ */
+export function countersOf(index, searches) {
+  assert.equal(searches, QUESTIONS.length, 'not every question was searched for');
+  let sum = 0;
+  for (const name of COUNTERS) {
+    const value = index[name];
+    assert(Number.isSafeInteger(value) && value >= 0, `the index counter ${name} is ${value}`);
+    sum += value;
+  }
+  assert.equal(sum, searches, 'the index counters do not add up to the searches');
+  return COUNTERS.map((name) => `${name} ${index[name]}`).join(', ');
 }
 
 /** One scope, from an empty store to its explained comparison. */
@@ -520,7 +531,7 @@ async function compareScope(name, storePath, count) {
   return {
     ok,
     reasons: reasonsOf(found),
-    index: { ...index, saved, counters: countersOf(index) },
+    index: { ...index, saved, counters: countersOf(index, find.length) },
     timing,
     disclosed: find.reduce((sum, one) => sum + one.disclosed.length, 0),
     outdated: find.reduce((sum, one) => sum + one.outdated.length, 0),
@@ -607,10 +618,12 @@ Node ${process.version} on ${process.platform}-${process.arch}. ${count} synthet
   }
 }
 
-const [first, ...rest] = process.argv.slice(2);
-if (first === 'scope') {
-  const [name, storePath, count] = rest;
-  writeSync(3, JSON.stringify(await compareScope(name, storePath, Number(count))));
-} else {
-  main(first === undefined ? MEMORIES : Number(first));
+if (isMain(import.meta.url)) {
+  const [first, ...rest] = process.argv.slice(2);
+  if (first === 'scope') {
+    const [name, storePath, count] = rest;
+    writeSync(3, JSON.stringify(await compareScope(name, storePath, Number(count))));
+  } else {
+    main(first === undefined ? MEMORIES : Number(first));
+  }
 }

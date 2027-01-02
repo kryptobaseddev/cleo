@@ -49,7 +49,7 @@ import {
   memoryLink,
   memoryObserve,
 } from '../../engine-compat.js';
-import { loadAkbEngine } from '../akb-engine.js';
+import { AKB_ENGINE_SHA256, loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, memorySpace, planAkbEntries } from '../akb-plan.js';
 import {
@@ -266,6 +266,8 @@ describe('the origin', () => {
     const source = sourceOf(store);
     const origin = memoryOrigin(PROJECT, DEVICE, source.report);
     expect(first.report.origin).toEqual(origin);
+    const engine = new URL('../../../../vendor/akb/engine-file.mjs', import.meta.url);
+    expect(origin.engine).toBe(hash('sha256', readFileSync(engine)));
     // The loader opens only files of the CLEO home that is set now.
     placeFirst();
     await reading(file, async (reader) => {
@@ -325,15 +327,17 @@ describe('a file that is there', () => {
     expect(contents()).toEqual(before);
   });
 
-  const ref = (device: string, rules: string | null = MEMORY_PLAN_RULES): string =>
+  const ref = (device: string, made: Partial<MemoryExportOrigin> = {}): string =>
     originRef({
       scope: memorySpace(PROJECT),
       device,
       source: 'a'.repeat(64),
       answers: 'a'.repeat(64),
-      rules,
+      rules: MEMORY_PLAN_RULES,
+      engine: AKB_ENGINE_SHA256,
       store: null,
       replaces: null,
+      ...made,
     });
   it.each([
     ['no change', []],
@@ -354,19 +358,20 @@ describe('a file that is there', () => {
   }, 120_000);
 
   it.each([
-    ['no mark', null],
-    ['another mark', 'c'.repeat(64)],
+    ['no mark of the rules', { rules: null }],
+    ['another mark of the rules', { rules: 'c'.repeat(64) }],
+    ['no engine named', { engine: null }],
+    ['another engine named', { engine: 'e'.repeat(64) }],
   ])(
-    'is not current with %s of the rules, and is replaced',
-    async (_what, rules) => {
-      file = await fileWith([ref(DEVICE, rules)]);
-      const origin = await reading(file, readMemoryOrigin);
-      expect(origin?.rules).toBe(rules);
-      // The rows are the same: only the mark tells such a file from one made now.
+    'is not current with %s, and is replaced',
+    async (_what, made) => {
+      file = await fileWith([ref(DEVICE, made)]);
+      expect(await reading(file, readMemoryOrigin)).toMatchObject(made);
+      // The rows are the same: only this tells such a file from one made now.
       const { report } = sourceOf(store);
       const same = memoryOrigin(PROJECT, DEVICE, report);
       expect(memoryFileState(same, PROJECT, report)).toBe('current');
-      expect(memoryFileState({ ...same, rules }, PROJECT, report)).toBe('not current');
+      expect(memoryFileState({ ...same, ...made }, PROJECT, report)).toBe('not current');
       expect((await exportFrom(store)).origin).toEqual({ ...same, replaces: 'a'.repeat(64) });
     },
     120_000,

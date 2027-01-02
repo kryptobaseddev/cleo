@@ -98,19 +98,20 @@ export interface MemoryFindComparison {
 }
 
 /**
- * How a saved search index served. AKB does not say, so the counts are inferred
- * from what the pinned engine reads: whether it looked into the index, and whether
- * it went on to search the whole store.
+ * How a saved search index served: `used`, `bypassed` and `rejected` as AKB reports it
+ * for each search, and `missing` as the comparison finds it.
  *
  * @task T16245
  */
 export interface MemoryIndexUse {
-  /** Searches it answered. */
-  readonly hits: number;
-  /** Searches for which AKB looked into it and put it aside. */
-  readonly refusals: number;
-  /** Searches for which AKB never looked into it. */
+  /** Searches it answered, also with no hit. */
+  readonly used: number;
+  /** Searches that AKB answers without any index. */
   readonly bypassed: number;
+  /** Searches for which it did not fit, or could not be read, so that AKB searched the store. */
+  readonly rejected: number;
+  /** Searches without one, as no file lies beside the export. */
+  readonly missing: number;
   /**
    * Places of the questions whose whole answer, by space, key and order, is another
    * with it than without it. AKB tests that both are equal, and a finished export
@@ -147,7 +148,7 @@ export interface MemoryComparison {
   readonly ok: boolean;
   /** The proof of the whole file, also of the rows that no question asks for. */
   readonly proof: MemoryProofReport;
-  /** What was not asked, or compared no row. */
+  /** What was not asked, or compared no row, and the engine of a file that another one made. */
   readonly unproven: readonly string[];
   /** Entries of the file that the plan does not carry, such as a private row: by graph id, or by key. */
   readonly disclosed: readonly string[];

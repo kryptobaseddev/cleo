@@ -39,7 +39,7 @@ import type { MemoryStoreScope } from '@cleocode/contracts/memory/backend.js';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache } from '../../../store/dual-scope-db.js';
 import { compareMemoryAkb } from '../akb-compare.js';
-import { loadAkbEngine } from '../akb-engine.js';
+import { AKB_ENGINE_SHA256, loadAkbEngine } from '../akb-engine.js';
 import { exportMemoryToAkb, writeMemoryEntries } from '../akb-export.js';
 import { MEMORY_AKB_SCHEMA, planAkbEntries } from '../akb-plan.js';
 import { memoryOrigin } from '../akb-proof.js';
@@ -249,12 +249,19 @@ describe.each(SCOPES)('the finished export of the %s store', (scope) => {
     expect(hidden?.staysInSqlite).toContain(
       `observation:${idOf(scope, 'brain_observations:private')}`,
     );
-    expect(found.index).toMatchObject({ hits: found.find.length, refusals: 0, bypassed: 0 });
+    expect(found.index).toMatchObject({
+      used: found.find.length,
+      bypassed: 0,
+      rejected: 0,
+      missing: 0,
+    });
     // No answer holds the text of a row.
     const words = textOf(scope, 'brain_observations:private', 'narrative');
     expect(JSON.stringify(found)).not.toContain(words);
   }, 120_000);
 });
+
+const UNUSED = { used: 0, bypassed: 0, rejected: 0, missing: 0, differing: [], rescored: [] };
 
 it.each(
   SCOPES,
@@ -320,26 +327,32 @@ it.each(
   }
 }, 120_000);
 
-it('counts an index that AKB puts aside', async () => {
-  const file = join(home, 'akb-pilot', 'refused.akb');
-  copyFileSync(files.project, file);
-  const saved = JSON.parse(readFileSync(`${files.project}.index.json`, 'utf8'));
-  writeFileSync(`${file}.index.json`, JSON.stringify({ ...saved, digest: 'wrong' }));
-  const { ok, index, find } = await compare('project', file);
-  const refusals = find.length;
-  expect(index).toEqual({ hits: 0, refusals, bypassed: 0, differing: [], rescored: [] });
-  expect(ok).toBe(true);
-}, 120_000);
+it.each<[what: string, count: 'rejected' | 'missing', change: (saved: string) => string | null]>([
+  ['another digest', 'rejected', (saved) => JSON.stringify({ ...JSON.parse(saved), digest: 'no' })],
+  ['damaged bytes', 'rejected', (saved) => saved.slice(0, -10)],
+  ['no file', 'missing', () => null],
+])(
+  'searches the store when the saved index has %s, and counts it as %s',
+  async (what, count, change) => {
+    const file = join(home, 'akb-pilot', `index-${what.replaceAll(' ', '-')}.akb`);
+    copyFileSync(files.project, file);
+    const changed = change(readFileSync(`${files.project}.index.json`, 'utf8'));
+    if (changed !== null) writeFileSync(`${file}.index.json`, changed);
+    const { ok, index, find } = await compare('project', file);
+    expect(index).toEqual({ ...UNUSED, [count]: find.length });
+    expect(ok).toBe(true);
+  },
+  120_000,
+);
 
-it('counts an index that AKB never looks into', async () => {
+it('counts an index that AKB bypasses', async () => {
   // AKB takes no index for so many answers at once.
-  during.search = async (ask, actor, query, opts) => {
+  during.search = async (ask, actor, query, opts, onIndex) => {
     if (!opts?.index) return ask(actor, query, opts);
-    return (await ask(actor, query, Object.create(opts, { limit: { value: 300 } }))).slice(0, 200);
+    return (await ask(actor, query, { ...opts, limit: 300 }, onIndex)).slice(0, 200);
   };
   const { index, find } = await compare('project');
-  const bypassed = find.length;
-  expect(index).toEqual({ hits: 0, refusals: 0, bypassed, differing: [], rescored: [] });
+  expect(index).toEqual({ ...UNUSED, bypassed: find.length });
 }, 120_000);
 
 it('fails when the index answers otherwise, down to the last place', async () => {
@@ -553,6 +566,7 @@ describe('a damaged export', () => {
   async function compareWith(
     damage: (entries: readonly MemoryAkbEntry[]) => readonly MemoryAkbEntry[],
     source: (row: MemoryCarriedRow) => MemoryCarriedRow = (row) => row,
+    engineOf: string | null = AKB_ENGINE_SHA256,
   ): Promise<MemoryComparison> {
     const rows: MemoryCarriedRow[] = [];
     const report = exportMemoryTables(paths.project, 'project', (row) => rows.push(source(row)));
@@ -561,7 +575,7 @@ describe('a damaged export', () => {
     const engine = loadAkbEngine('akb');
     const store = await engine.openForExport(file, { schema: MEMORY_AKB_SCHEMA });
     try {
-      const origin = memoryOrigin(scopeOf('project'), DEVICE, report);
+      const origin = { ...memoryOrigin(scopeOf('project'), DEVICE, report), engine: engineOf };
       await writeMemoryEntries(engine, store, origin, damage(entries));
     } finally {
       await store.close();
@@ -582,6 +596,23 @@ describe('a damaged export', () => {
     ...row,
     cells: row.cells.map((cell) => (cell.column === column ? { ...cell, value } : cell)),
   });
+
+  it.each([
+    ['another engine', 'e'.repeat(64), 'e'.repeat(64)],
+    ['an engine it does not name', null, 'one that it does not name'],
+  ])(
+    'fails for a file of %s, though it holds every row as it should',
+    async (_who, by, named) => {
+      const found = await compareWith(
+        (entries) => entries,
+        (row) => row,
+        by,
+      );
+      expect(found).toMatchObject({ proof: { ok: true }, disclosed: [] });
+      expect(found.unproven).toEqual([`engine: the file was made by ${named}`]);
+    },
+    120_000,
+  );
 
   it('fails for a dropped entry', async () => {
     const gone = id('brain_decisions:crlf');
