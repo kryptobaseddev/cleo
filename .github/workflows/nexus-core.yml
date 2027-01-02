@@ -101,56 +101,6 @@ jobs:
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench measured
           ./target/release/examples/bench measured 1
-      # Temporary: the version before, on the same machine.
-      - uses: actions/checkout@v4
-        if: ${{ !cancelled() }}
-        with:
-          ref: 5a63de3a9c6a01832dc2702e8cd9faf5072d796b
-          path: before
-      - name: Compare the references
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          cat > crates/nexus-core/examples/list.rs <<'RUST'
-          fn main() {
-              let root = std::path::PathBuf::from(std::env::args().nth(1).unwrap());
-              let result = nexus_core::scan(&root, &nexus_core::ScanOptions::default()).unwrap();
-              for file in &result.files {
-                  let Some(facts) = &file.facts else { continue };
-                  let shown = !file.path.starts_with("packages/nexus/src/")
-                      && file.path != "packages/contracts/src/graph.ts";
-                  let path = if shown { file.path.as_str() } else { "(not shown)" };
-                  for one in &facts.accesses {
-                      let (line, name) = (one.place.line, facts.name(one.name));
-                      let name = if shown { name } else { "-" };
-                      println!("access {path}:{line}:{} {name}", one.place.column);
-                  }
-                  for one in facts.sql.iter().flat_map(|sql| &sql.references) {
-                      println!("sql {path}:{}:0 {} ({})", one.line, one.target, one.reason);
-                  }
-              }
-          }
-          RUST
-          cp crates/nexus-core/examples/list.rs before/crates/nexus-core/examples/list.rs
-          cargo run --release -p nexus-core --example list --locked -- measured | sort > now.txt
-          root="$PWD"
-          (cd before && CARGO_TARGET_DIR=../target-before cargo run --release -p nexus-core --example list --locked -- "$root/measured" | sort > ../then.txt)
-          comm -13 then.txt now.txt > more.txt; comm -23 then.txt now.txt > less.txt
-          wc -l more.txt less.txt
-          for list in more less; do
-            echo "== $list"; sed -E 's/^(access|sql) .*(\.[a-z]+):[0-9]+:[0-9]+ .*/\1 \2/' $list.txt | sort | uniq -c | sort -rn | head -20
-            shuf -n 70 --random-source=<(yes) $list.txt
-          done
-      - name: Measure the version before
-        if: ${{ !cancelled() }}
-        run: |
-          set -euo pipefail
-          cp crates/nexus-core/examples/bench.rs before/crates/nexus-core/examples/bench.rs
-          cd before
-          CARGO_TARGET_DIR=../target-before cargo build --release -p nexus-core --example bench --locked
-          cd ..
-          ./target-before/release/examples/bench measured
-          ./target-before/release/examples/bench measured 1
       - name: Sizes of the grammars
         if: ${{ !cancelled() }}
         run: |
