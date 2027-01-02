@@ -2,44 +2,39 @@
 /**
  * The synthetic knowledge set on which packed formats for knowledge are judged (T16857).
  *
- * knowledge-set.json holds an invented company, written by hand: records, and questions
- * with known answers. knowledge-held.json holds the questions kept back. One record is one
- * revision of one entry; its canonical bytes are JSON with sorted keys and no white space,
- * in UTF-8. Records come in the order in which they were written down.
+ * knowledge-set.json holds an invented company, written by hand. knowledge-questions.json
+ * asks about it, and knowledge-answers.json holds the answers, apart from both, so that an
+ * agent under test can be given a folder without them.
  *
- * Sizes: small is the hand-written core. medium (2,000 records) and large (20,000) add
- * generated records. THOSE REPEAT A FEW TEMPLATES, and repeated templates compress far
- * better than real text: use medium and large only for correctness, time and memory,
- * never for a compression ratio or a saving of tokens.
+ * FILES. One revision of one entry is one record, and one file: its canonical bytes, JSON
+ * with sorted keys and no white space in UTF-8. Content that is no UTF-8 is a second file of
+ * its raw bytes, and the record names it in body: {bytes, sha256}. The address of a file is
+ * its SHA-256. Equal files are one file, under as many names as the manifest gives it.
  *
- * Every run on every platform gives the same bytes: own generator with a fixed seed, no
- * clock, no locale, sorting by code unit. Lone surrogates are left out, because UTF-8 and
- * many JSON parsers cannot hold them.
+ * READERS. A and B know what the audience of an entry allows, with its whole history. admin
+ * knows everything. N knows what A knows, but only what is in force: not that there is a
+ * past, nor anything about it.
  *
- * Usage: node scripts/bench/knowledge-set.mjs [--size small|medium|large]
- *   (nothing more)   the records as JSON Lines
- *   --manifest       the SHA-256 of every record and of the whole set
- *   --questions      the open questions, without their kind and answer
- *   --held           with --questions: the questions kept back instead
- *   --out <folder>   write records.jsonl and manifest.json there
+ * Lone surrogates occur only as raw bytes, because UTF-8 and many JSON parsers cannot hold
+ * them in text. No clock, no locale, sorting by code unit: the same bytes everywhere.
+ *
+ * Usage: node scripts/bench/knowledge-set.mjs [--size core]
+ *   --manifest             print the manifest: names, addresses, digest of the whole
+ *   --out <folder>         write <folder>/records/<sha256> and <folder>/manifest.json
+ *   --questions <folder>   write <folder>/questions.jsonl, without any answer
+ *   --answers <file>       write the answers; refused inside one of the two folders
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
 
-export const SIZES = { small: 0, medium: 2_000, large: 20_000 };
-export const SEED = 16_857;
-export const HONESTY =
-  'medium and large repeat templates: use them only for correctness, time and memory, never for a compression ratio or a token saving.';
-const START = Date.UTC(2031, 0, 1);
-const MINUTE = 60_000;
+export const LATEST = '2032-12-31T00:00:00Z';
 
-const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const readJson = (name) => JSON.parse(readFileSync(new URL(name, import.meta.url), 'utf8'));
-const utcTime = (ms) => new Date(ms).toISOString().replace('.000Z', 'Z');
 
 /** The name of an entry, in both scopes. */
 export const entryOf = ({ scope, id }) => `${scope}/${id}`;
@@ -53,129 +48,15 @@ export function canonical(value) {
   const pairs = Object.keys(value).sort(byCodeUnit);
   return `{${pairs.map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
 }
+export const encode = (record) => Buffer.from(canonical(record), 'utf8');
 
-/** A small generator of 32 bits (mulberry32). Integer arithmetic only. */
-function generator(seed) {
-  let state = seed >>> 0;
-  const next = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let mixed = Math.imul(state ^ (state >>> 15), state | 1);
-    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-    return (mixed ^ (mixed >>> 14)) >>> 0;
-  };
-  const below = (limit) => next() % limit;
-  return { next, below, pick: (list) => list[below(list.length)] };
-}
-
-/** One line of so many bytes, all ASCII, without an end of line. */
-function longLine({ bytes, head }) {
-  const { next } = generator(SEED);
-  let line = head;
-  while (line.length < bytes) line += `${next().toString(16)};`;
-  return line.slice(0, bytes);
-}
-
-function coreRecords() {
-  return readJson('knowledge-set.json').records.map(({ fill, ...record }) =>
-    fill ? { ...record, text: longLine(fill) } : record,
-  );
-}
-
-const KINDS = ['decision', 'fact', 'lesson', 'procedure', 'observation', 'pattern', 'document'];
-const PLACES = [
-  'ramp',
-  'yard',
-  'weighing bay',
-  'canteen',
-  'paint shop',
-  'boiler room',
-  'mezzanine',
-];
-const THINGS = ['trolley', 'tarpaulin', 'strap', 'ladder', 'lamp', 'hoist', 'broom', 'crate'];
-const AUTHORS = ['gen-author-1', 'gen-author-2', 'gen-author-3'];
-const TAILS = [
-  '',
-  '\n',
-  '\r\n',
-  '  ',
-  '\t\n',
-  ' \u00e9',
-  ' e\u0301',
-  ' \u{1F469}\u200d\u{1F4BB}',
-  ' \u8377\u7269',
-];
-const TEMPLATES = [
-  (r) => `The ${r.pick(THINGS)} in the ${r.pick(PLACES)} is checked every ${r.below(90) + 2} days.`,
-  (r) =>
-    `Never leave a ${r.pick(THINGS)} in the ${r.pick(PLACES)} for more than ${r.below(50) + 2} hours.`,
-  (r) =>
-    `1. Close the ${r.pick(PLACES)}.\n2. Count each ${r.pick(THINGS)}: there are ${r.below(900) + 10}.`,
-  (r) => `| Thing | Number |\r\n| --- | ---: |\r\n| ${r.pick(THINGS)} | ${r.next()} |`,
-];
-
-/** Entries from templates, until there are so many revisions. Each state of the core occurs. */
-function generatedRecords(wanted) {
-  const random = generator(SEED);
-  const records = [];
-  for (let number = 0; records.length < wanted; number += 1) {
-    const left = wanted - records.length;
-    const length = Math.min(
-      left,
-      random.below(4) === 0 ? random.below(12) + 1 : random.below(3) + 1,
-    );
-    const ending = random.below(12);
-    const entry = {
-      scope: random.below(4) === 0 ? 'global' : 'project',
-      id: `gen-${String(number).padStart(5, '0')}`,
-      kind: random.pick(KINDS),
-      audience: random.pick([['A', 'B'], ['A', 'B'], ['A', 'B'], ['A'], ['B'], []]),
-    };
-    let minute = random.below(300_000);
-    const own = [];
-    for (let revision = 1; revision <= length; revision += 1) {
-      minute += random.below(7_000) + 1;
-      const text = `${random.pick(TEMPLATES)(random)} ${random.pick(TEMPLATES)(random)}${random.pick(TAILS)}`;
-      const record = {
-        ...entry,
-        revision,
-        change: revision === 1 ? 'create' : 'revise',
-        recorded: utcTime(START + minute * MINUTE),
-        author: random.pick(AUTHORS),
-        title: `Note ${number} on the ${random.pick(PLACES)}`,
-        text,
-      };
-      if (random.below(3) === 0) {
-        const target = `gen-${String(random.below(number + 5)).padStart(5, '0')}`;
-        record.links = [{ type: 'cites', scope: 'project', id: target }];
-      }
-      if (random.below(4) === 0) {
-        const quote = `seen ${random.below(500)} times`;
-        record.evidence = [{ source: `sheet ${random.below(99)}`, quote, sha256: sha256(quote) }];
-      }
-      own.push(record);
-    }
-    const last = own.at(-1);
-    if (ending === 0 && length > 2) {
-      Object.assign(own.at(-2), { change: 'withdraw', text: 'Withdrawn without a successor.' });
-      Object.assign(last, { change: 'restore', text: own.at(-3).text });
-    } else if (ending === 1 && length > 1) {
-      Object.assign(last, { change: 'withdraw', text: 'Withdrawn without a successor.' });
-    } else if (ending === 2 && length > 1) {
-      for (const field of ['title', 'text', 'links', 'evidence']) delete last[field];
-      own.splice(0, length, { ...last, change: 'erase' });
-    } else if (ending === 3 && length > 2) {
-      Object.assign(own.at(-2), { change: 'propose', base: length - 2 });
-      Object.assign(last, { change: 'propose', base: length - 2 });
-    } else if (ending === 4) {
-      last.valid_until = utcTime(START + (minute + 9_000) * MINUTE);
-    } else if (ending === 5) {
-      last.valid_from = utcTime(START + (minute + 90_000) * MINUTE);
-    } else if (ending === 6 && length > 2) {
-      Object.assign(last, { change: 'undo', text: own.at(-3).text });
-    }
-    records.push(...own);
-  }
-  return records;
+/** The record in a file, or null when the file is raw content. */
+export function recordIn(file) {
+  const bytes = Buffer.from(file);
+  if (bytes[0] !== 0x7b) return null;
+  const text = bytes.toString('utf8');
+  if (!text.startsWith('{"audience":') || !Buffer.from(text, 'utf8').equals(bytes)) return null;
+  return JSON.parse(text);
 }
 
 const byTime = (a, b) =>
@@ -184,37 +65,102 @@ const byTime = (a, b) =>
   byCodeUnit(a.id, b.id) ||
   a.revision - b.revision;
 
-/** The records of one size, their canonical bytes in the same order, and the manifest. */
-export function buildSet(size = 'small') {
-  if (!Object.hasOwn(SIZES, size)) throw new Error(`unknown size ${size}`);
-  const core = coreRecords();
-  const records = [...core, ...generatedRecords(Math.max(0, SIZES[size] - core.length))].sort(
-    byTime,
-  );
-  const lines = records.map((record) => Buffer.from(canonical(record), 'utf8'));
-  const whole = createHash('sha256');
-  for (const line of lines) whole.update(line).update('\n');
-  const manifest = {
-    size,
-    seed: SEED,
-    generated: records.length - core.length,
-    honesty: HONESTY,
-    entries: new Set(records.map(entryOf)).size,
-    bytes: lines.reduce((sum, line) => sum + line.length + 1, 0),
-    sha256: whole.digest('hex'),
-    records: records.map((record, index) => ({
-      key: keyOf(record),
-      bytes: lines[index].length,
-      sha256: sha256(lines[index]),
-    })),
+/**
+ * Turns records into files. base64 content becomes a file of its own.
+ *
+ * @param {object[]} written - Records as they stand in the JSON.
+ * @param {object} about - What the manifest says besides.
+ * @returns {{records: object[], files: Uint8Array[], manifest: object}} records in the order
+ *   in which they were written down, every different file once, and the manifest.
+ */
+export function makeSet(written, about) {
+  const records = [];
+  const files = new Map();
+  const addresses = [];
+  const keep = (bytes) => {
+    const address = sha256(bytes);
+    if (!files.has(address)) files.set(address, bytes);
+    return address;
   };
-  return { records, lines, manifest };
+  for (const { base64, ...rest } of [...written].sort(byTime)) {
+    const raw = base64 === undefined ? null : Buffer.from(base64, 'base64');
+    const record = raw ? { ...rest, body: { bytes: raw.length, sha256: sha256(raw) } } : rest;
+    records.push(record);
+    addresses.push({ name: keyOf(record), sha256: keep(encode(record)) });
+    if (raw) addresses.push({ name: `${keyOf(record)}#body`, sha256: keep(raw) });
+  }
+  const whole = addresses.map(({ name, sha256: address }) => `${name} ${address}\n`).join('');
+  const manifest = {
+    ...about,
+    records: records.length,
+    entries: new Set(records.map(entryOf)).size,
+    files: files.size,
+    bytes: [...files.values()].reduce((sum, file) => sum + file.length, 0),
+    sha256: sha256(whole),
+    addresses,
+  };
+  return { records, files: [...files.values()], manifest };
 }
 
-/** The open questions, or those kept back, with their answers. */
-export function readQuestions({ held = false } = {}) {
-  return readJson(held ? 'knowledge-held.json' : 'knowledge-set.json').questions;
+/** The set of one size. */
+export function buildSet(size = 'core') {
+  if (size !== 'core') throw new Error(`unknown size ${size}`);
+  return makeSet(readJson('knowledge-set.json').records, { size });
 }
+
+/**
+ * Pairs of sets that hold the same for reader N and differ in what N may not know: old
+ * values, withdrawn and hidden entries, and how much of a past there is. The hidden values
+ * come from small ranges, so a digest or a length in an answer is enough to guess them.
+ */
+export function buildPairs() {
+  const shared = { scope: 'project', kind: 'fact', author: 'gen-author-1' };
+  const day = (number) => `2031-02-${String(number).padStart(2, '0')}T09:00:00Z`;
+  const one = (id, revision, change, text, more = {}) => ({
+    ...shared,
+    id,
+    revision,
+    change,
+    recorded: day(revision),
+    audience: ['A', 'B'],
+    title: `About ${id}`,
+    text,
+    ...more,
+  });
+  const present = [
+    one('meeting-day', 3, 'revise', 'The day of the meeting is told by phone.'),
+    one('locker', 2, 'revise', 'Lockers are handed out at the desk.'),
+  ];
+  const side = (weekday, number, more = []) => [
+    one('meeting-day', 1, 'create', `The meeting is on ${weekday}.`),
+    one('locker', 1, 'create', `Use locker ${number}.`),
+    one('bonus', 1, 'create', `The bonus is ${number} percent.`, { audience: ['B'] }),
+    one('old-rule', 1, 'create', `Come on ${weekday}, bring ${number} boxes.`),
+    one('old-rule', 2, 'withdraw', `No longer on ${weekday}.`),
+    ...present,
+    ...more,
+  ];
+  const pair = (name, left, right) => ({
+    name,
+    left: makeSet(left, { size: 'pair' }),
+    right: makeSet(right, { size: 'pair' }),
+  });
+  return [
+    pair('another weekday, another length', side('Monday', 7), side('Wednesday', 100)),
+    pair('another value, the same length', side('Monday', 41), side('Friday', 42)),
+    pair('a past and none', side('Tuesday', 13), present),
+    pair(
+      'one hidden entry more',
+      side('Sunday', 88),
+      side('Sunday', 88, [one('strike', 1, 'create', 'A strike is planned.', { audience: [] })]),
+    ),
+  ];
+}
+
+/** The questions, as an agent may see them. */
+export const readQuestions = () => readJson('knowledge-questions.json').questions;
+/** The answers to them, in the same order. */
+export const readAnswers = () => readJson('knowledge-answers.json').answers;
 
 /** For each entry, whether this reader may know it. The newest published revision decides for all. */
 export function readable(records, reader) {
@@ -225,14 +171,14 @@ export function readable(records, reader) {
       newest.set(entryOf(record), record);
     }
   }
-  return (record) =>
-    reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true;
+  const as = reader === 'N' ? 'A' : reader;
+  return (record) => as === 'admin' || newest.get(entryOf(record))?.audience.includes(as) === true;
 }
 
 /**
  * What holds at a moment for a reader. In force is the highest published revision that has
  * been recorded and has begun, unless it withdraws, erases or has ended: then nothing is.
- * A proposal is open while the revision it builds on is in force.
+ * A proposal is open while the revision it builds on is in force. N sees no proposals.
  */
 export function resolve(records, { reader, at }) {
   const may = readable(records, reader);
@@ -240,8 +186,8 @@ export function resolve(records, { reader, at }) {
   const top = new Map();
   const written = records.filter((record) => Date.parse(record.recorded) <= now && may(record));
   for (const record of written) {
-    if (record.change === 'propose' || Date.parse(record.valid_from ?? record.recorded) > now)
-      continue;
+    if (record.change === 'propose') continue;
+    if (Date.parse(record.valid_from ?? record.recorded) > now) continue;
     if (!(top.get(entryOf(record))?.revision > record.revision)) top.set(entryOf(record), record);
   }
   const holds = (record) =>
@@ -252,38 +198,46 @@ export function resolve(records, { reader, at }) {
     inForce: written.filter((record) => top.get(entryOf(record)) === record && holds(record)),
     proposals: written.filter((record) => {
       const current = top.get(entryOf(record));
-      return record.change === 'propose' && holds(current) && current.revision === record.base;
+      if (record.change !== 'propose' || reader === 'N') return false;
+      return holds(current) && current.revision === record.base;
     }),
   };
 }
 
+const jsonLines = (items) => items.map((item) => `${JSON.stringify(item)}\n`).join('');
+
 function main() {
   const { values } = parseArgs({
     options: {
-      size: { type: 'string', default: 'small' },
+      size: { type: 'string', default: 'core' },
       manifest: { type: 'boolean' },
-      questions: { type: 'boolean' },
-      held: { type: 'boolean' },
       out: { type: 'string' },
+      questions: { type: 'string' },
+      answers: { type: 'string' },
     },
   });
-  console.error(HONESTY);
-  if (values.questions) {
-    for (const { id, reader, at, views, text } of readQuestions({ held: values.held })) {
-      console.log(JSON.stringify({ id, reader, at, views, text }));
+  const { files, manifest } = buildSet(values.size);
+  if (values.answers) {
+    for (const folder of [values.out, values.questions].filter(Boolean)) {
+      if (!relative(resolvePath(folder), resolvePath(values.answers)).startsWith('..')) {
+        throw new Error('the answers must not lie in a folder that an agent or a candidate sees');
+      }
     }
-    return;
+    mkdirSync(dirname(resolvePath(values.answers)), { recursive: true });
+    writeFileSync(values.answers, jsonLines(readAnswers()));
   }
-  const { lines, manifest } = buildSet(values.size);
-  const jsonLines = Buffer.concat(lines.flatMap((line) => [line, Buffer.from('\n')]));
-  const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
+  if (values.questions) {
+    mkdirSync(values.questions, { recursive: true });
+    writeFileSync(join(values.questions, 'questions.jsonl'), jsonLines(readQuestions()));
+  }
   if (values.out) {
-    mkdirSync(values.out, { recursive: true });
-    writeFileSync(join(values.out, 'records.jsonl'), jsonLines);
-    writeFileSync(join(values.out, 'manifest.json'), manifestText);
-  } else {
-    writeFileSync(1, values.manifest ? manifestText : jsonLines);
+    const folder = join(values.out, 'records');
+    mkdirSync(folder, { recursive: true });
+    for (const file of files) writeFileSync(join(folder, sha256(file)), file);
+    writeFileSync(join(values.out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
   }
+  const { addresses: _, ...short } = manifest;
+  console.log(JSON.stringify(values.manifest ? manifest : short, null, 2));
 }
 
 if (isMain(import.meta.url)) main();

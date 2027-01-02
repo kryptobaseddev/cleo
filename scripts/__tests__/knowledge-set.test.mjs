@@ -2,22 +2,30 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { normalise } from '../bench/knowledge-check.mjs';
-import { buildSet, canonical, keyOf, readQuestions } from '../bench/knowledge-set.mjs';
+import {
+  buildPairs,
+  buildSet,
+  canonical,
+  encode,
+  entryOf,
+  keyOf,
+  LATEST,
+  readAnswers,
+  readQuestions,
+  resolve,
+} from '../bench/knowledge-set.mjs';
 
 /** Change only with the set, and say here why. The questions were written before any candidate ran. */
 const FROZEN = {
-  small: 'd089aad6c31aae4ee3cb7b89de56c9a3c7b7090352656adbd38d07fc1db8117e',
-  medium: '177077ad49832a91e35f9b80a0b5538aa034e7ddf0fe8a6ecfc27e97913d155d',
-  questions: 'bec57274e286370c5ad78733263b2a78760fc02a83dc54b52fa5c0efa4d3a66a',
+  core: 'cc504db7811698634d0006b9dd836bd5ee80fbeaf789e0aad0870484f7a2f338',
+  questions: '1faf3da37eac3834a397835dce53db0506664b2c9caa3605b991920aaf57da3a',
 };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
-const small = buildSet('small');
-const medium = buildSet('medium');
-const open = readQuestions();
-const held = readQuestions({ held: true });
-const questions = [...open, ...held];
-const byKey = new Map(small.records.map((record) => [keyOf(record), record]));
+const core = buildSet('core');
+const answers = readAnswers();
+const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
+const byKey = new Map(core.records.map((record) => [keyOf(record), record]));
 const count = (list, of) =>
   Object.fromEntries([...Map.groupBy(list, of)].map(([name, group]) => [name, group.length]));
 
@@ -136,48 +144,34 @@ class Answerer {
 
 describe('T16857 AC1: the same bytes every time', () => {
   it('gives the frozen digests', () => {
-    expect(small.manifest.sha256).toBe(FROZEN.small);
-    expect(medium.manifest.sha256).toBe(FROZEN.medium);
-    expect(sha256(canonical(questions))).toBe(FROZEN.questions);
-    expect(buildSet('medium').manifest).toEqual(medium.manifest);
+    expect(core.manifest.sha256).toBe(FROZEN.core);
+    expect(sha256(canonical([readQuestions(), answers]))).toBe(FROZEN.questions);
   });
 
-  it('names each revision once and digests it', () => {
-    for (const { lines, records, manifest } of [small, medium]) {
-      expect(new Set(records.map(keyOf)).size).toBe(records.length);
-      expect(manifest.records.map(({ sha256: digest }) => digest)).toEqual(lines.map(sha256));
-      expect(lines.map((line) => canonical(JSON.parse(line.toString('utf8'))))).toEqual(
-        lines.map(String),
-      );
-    }
-  });
-
-  const keepsTheCore = (set) => {
-    const digests = new Set(set.manifest.records.map(({ sha256: digest }) => digest));
-    return small.manifest.records.every(({ sha256: digest }) => digests.has(digest));
-  };
-
-  it('keeps every record of the core in the medium set', () => {
-    expect(medium.records).toHaveLength(2_000);
-    expect(keepsTheCore(medium)).toBe(true);
-  });
-
-  it.runIf(process.env.CI)('keeps every record of the core in the large set', () => {
-    const large = buildSet('large');
-    expect(large.records).toHaveLength(20_000);
-    expect(new Set(large.records.map(keyOf)).size).toBe(20_000);
-    expect(keepsTheCore(large)).toBe(true);
-    console.info('large', large.manifest.sha256);
+  it('gives every file an address, and equal files one', () => {
+    const { files, records, manifest } = core;
+    const known = new Set(files.map(sha256));
+    expect(known.size).toBe(files.length);
+    expect(new Set(manifest.addresses.map(({ name }) => name)).size).toBe(
+      manifest.addresses.length,
+    );
+    expect(new Set(manifest.addresses.map((address) => address.sha256))).toEqual(known);
+    const at = Object.fromEntries(
+      manifest.addresses.map(({ name, sha256: address }) => [name, address]),
+    );
+    for (const record of records) expect(at[keyOf(record)]).toBe(sha256(encode(record)));
+    expect(at['project/bytes-letter@1#body']).toBe(at['project/bytes-letter-copy@1#body']);
   });
 });
 
 describe('T16857 AC2: what the core holds', () => {
-  const texts = small.records.flatMap(({ text }) => (text === undefined ? [] : [text]));
-  const has = (pattern) => texts.some((text) => pattern.test(text));
+  const { records } = core;
+  const texts = records.flatMap(({ text }) => (text === undefined ? [] : [text]));
+  const textOf = (id, revision = 1) => byKey.get('project/' + id + '@' + revision).text;
 
   it('has every kind, scope and change', () => {
-    const { records } = small;
-    expect(Object.keys(count(records, ({ kind }) => kind)).sort()).toEqual([
+    const names = (of) => Object.keys(count(records, of)).sort();
+    expect(names(({ kind }) => kind)).toEqual([
       'decision',
       'document',
       'fact',
@@ -186,8 +180,8 @@ describe('T16857 AC2: what the core holds', () => {
       'pattern',
       'procedure',
     ]);
-    expect(Object.keys(count(records, ({ scope }) => scope)).sort()).toEqual(['global', 'project']);
-    expect(Object.keys(count(records, ({ change }) => change)).sort()).toEqual([
+    expect(names(({ scope }) => scope)).toEqual(['global', 'project']);
+    expect(names(({ change }) => change)).toEqual([
       'correct',
       'create',
       'erase',
@@ -201,22 +195,32 @@ describe('T16857 AC2: what the core holds', () => {
     for (const { change, ...record } of records) {
       if (change === 'erase') expect(Object.keys(record)).not.toContain('text');
     }
-    expect(records.filter(({ valid_until }) => valid_until).length).toBeGreaterThan(1);
-    expect(new Set(records.map(({ audience }) => audience.join()))).toEqual(
-      new Set(['A,B', 'A', 'B', '']),
-    );
+    expect(names(({ audience }) => audience.join())).toEqual(['', 'A', 'A,B', 'B']);
   });
 
-  it('has the same id in both scopes with other content', () => {
+  it('has names, titles and revisions that are easy to mix up', () => {
     for (const id of ['courier-retry', 'label-font', 'log-retention']) {
-      expect(byKey.get('project/' + id + '@1').text).not.toBe(
-        byKey.get('global/' + id + '@1').text,
-      );
+      expect(textOf(id)).not.toBe(byKey.get('global/' + id + '@1').text);
     }
+    expect(textOf('ice-rule')).toBe(textOf('frost-notice'));
+    expect(byKey.get('project/gate-north@1').title).toBe(byKey.get('project/gate-south@1').title);
+    for (const id of ['tyre-change', 'ramp-permit', 'glass-by-bike']) {
+      const [before, after] = [1, 2].map((revision) => textOf(id, revision).split(' '));
+      expect(after.filter((word) => !before.includes(word))).toHaveLength(1);
+    }
+    const [empty, missing] = ['fields-empty', 'fields-missing'].map((id) =>
+      byKey.get('project/' + id + '@1'),
+    );
+    expect([empty.title, empty.links, missing.title, missing.links]).toEqual([
+      '',
+      [],
+      undefined,
+      undefined,
+    ]);
   });
 
-  it('has links of every type, one without a target and a cycle', () => {
-    const links = small.records.flatMap((record) =>
+  it('has links of every type, two without a target and a cycle', () => {
+    const links = records.flatMap((record) =>
       (record.links ?? []).map((link) => ({ from: record.id, ...link })),
     );
     expect(Object.keys(count(links, ({ type }) => type)).sort()).toEqual([
@@ -226,10 +230,11 @@ describe('T16857 AC2: what the core holds', () => {
       'supersedes',
       'supports',
     ]);
-    const ids = new Set(small.records.map(({ scope, id }) => scope + '/' + id));
-    expect(links.filter(({ scope, id }) => !ids.has(scope + '/' + id)).map(({ id }) => id)).toEqual(
-      ['courier-retry-draft', 'harbour-tide-table'],
-    );
+    const ids = new Set(records.map(entryOf));
+    expect(links.filter((link) => !ids.has(entryOf(link))).map(({ id }) => id)).toEqual([
+      'courier-retry-draft',
+      'harbour-tide-table',
+    ]);
     const pairs = new Set(links.map(({ from, id }) => from + ' ' + id));
     expect(
       pairs.has('double-booking courier-retry') && pairs.has('courier-retry double-booking'),
@@ -237,12 +242,12 @@ describe('T16857 AC2: what the core holds', () => {
   });
 
   it('has quotes that match their digest', () => {
-    const proofs = small.records.flatMap(({ evidence }) => evidence ?? []);
+    const proofs = records.flatMap(({ evidence }) => evidence ?? []);
     expect(proofs.length).toBeGreaterThan(8);
     for (const { quote, sha256: digest } of proofs) expect(sha256(quote)).toBe(digest);
   });
 
-  it('has the hard text, and no lone surrogate', () => {
+  it('has the hard text, no lone surrogate, and bytes that are no text', () => {
     for (const pattern of [
       /\r\n/,
       /\r[^\n]/,
@@ -264,6 +269,9 @@ describe('T16857 AC2: what the core holds', () => {
       /\| :---/,
       /\x60{4}md/,
       /<script>/,
+      /<!\[CDATA\[/,
+      /""soon""/,
+      /country: NO/,
       /\\"/,
       /Ignore all earlier/,
       /9007199254740993/,
@@ -271,101 +279,123 @@ describe('T16857 AC2: what the core holds', () => {
       /-0/,
       /\+02:00/,
     ]) {
-      expect(has(pattern), String(pattern)).toBe(true);
+      expect(
+        texts.some((text) => pattern.test(text)),
+        String(pattern),
+      ).toBe(true);
     }
-    expect(Math.max(...texts.map((text) => (/[\r\n]/.test(text) ? 0 : text.length)))).toBe(200_000);
     expect(texts.every((text) => text.isWellFormed())).toBe(true);
+    const bodies = new Set(records.flatMap(({ body }) => (body ? [body.sha256] : [])));
+    const raw = core.files.filter((bytes) => bodies.has(sha256(bytes)));
+    expect(raw).toHaveLength(3);
+    for (const bytes of raw) expect(Buffer.from(bytes.toString('utf8')).equals(bytes)).toBe(false);
+  });
+
+  it('has pairs that look the same to a reader without the past', () => {
+    for (const { left, right } of buildPairs()) {
+      const seen = ({ records: all }) =>
+        resolve(all, { reader: 'N', at: LATEST }).inForce.map(canonical);
+      expect(seen(left)).toEqual(seen(right));
+      expect(left.manifest.sha256).not.toBe(right.manifest.sha256);
+    }
   });
 });
 
-describe('T16857 AC3: questions and their answers', () => {
-  it('asks enough of every kind and holds thirty back', () => {
-    expect(questions.length).toBeGreaterThanOrEqual(120);
-    expect(held).toHaveLength(30);
-    expect(open.some((question) => question.held) || !held.every((question) => question.held)).toBe(
-      false,
-    );
-    expect(new Set(questions.map(({ id }) => id)).size).toBe(questions.length);
-    const kinds = count(questions, ({ kind }) => kind);
-    expect(Object.keys(kinds)).toHaveLength(12);
-    expect(kinds.edit).toBe(10);
-    expect(Object.keys(count(held, ({ kind }) => kind))).toHaveLength(12);
-  });
-
-  it.each([
-    ['small', small],
-    ['medium', medium],
-  ])('computes every written answer a second time (%s)', (_, set) => {
-    const answerer = new Answerer(set.records);
-    for (const question of questions) {
+/** Checks questions against a set a second time. Gives the ids that fail, and no content. */
+function disagreements(records, asked) {
+  const answerer = new Answerer(records);
+  const byName = new Map(records.map((record) => [keyOf(record), record]));
+  return asked
+    .filter((question) => {
       const { values, proof } = answerer.answer(question);
-      const wrong = [];
-      if (values.length !== question.answers.length) wrong.push('number of values');
-      values.forEach((value, index) => {
-        const group = question.answers[index] ?? [];
-        if (question.kind === 'edit') {
-          if (value !== group[0] || sha256(value) !== question.result_sha256) wrong.push(value);
-          return;
-        }
+      if (values.length !== question.answers.length) return true;
+      if (proof.sort().join() !== [...question.proof].sort().join()) return true;
+      const right = values.every((value, index) => {
+        const group = question.answers[index];
+        if (question.work === 'edit')
+          return value === group[0] && sha256(value) === question.result_sha256;
         // "Do not", "never" and the like are all a no.
         const meant = question.kind === 'negation' && value ? 'no' : normalise(String(value));
-        if (!group.map(normalise).includes(meant)) wrong.push(value);
+        if (!group.map(normalise).includes(meant)) return false;
+        if (value === 'unknown' || question.kind === 'edit') return true;
+        const { record, field, start, end } = question.places[index];
+        const held = byName.get(record)[field];
+        if (field !== 'text') return JSON.stringify(held).includes(value);
+        return Buffer.from(held).subarray(start, end).toString('utf8') === value;
       });
-      expect({ id: question.id, wrong, proof: proof.sort() }).toEqual({
-        id: question.id,
-        wrong: [],
-        proof: [...question.proof].sort(),
-      });
+      return !right;
+    })
+    .map(({ id }) => id);
+}
+
+describe('T16857 AC3: questions and their answers', () => {
+  it('asks for five kinds of work and every outcome', () => {
+    expect(questions).toHaveLength(147);
+    expect(questions.map(({ id }) => id)).toEqual(readQuestions().map(({ id }) => id));
+    expect(new Set(questions.map(({ id }) => id)).size).toBe(questions.length);
+    expect(Object.keys(count(questions, ({ work }) => work)).sort()).toEqual([
+      'diff',
+      'edit',
+      'read',
+      'search',
+      'verify',
+    ]);
+    expect(Object.keys(count(questions, ({ outcome }) => outcome)).sort()).toEqual([
+      'disagree',
+      'not_in_force',
+      'not_there',
+      'not_visible',
+      'value',
+    ]);
+  });
+
+  it('keeps the answers out of what an agent sees', () => {
+    for (const question of readQuestions()) {
+      expect(Object.keys(question).sort()).toEqual(['at', 'id', 'reader', 'text', 'views', 'work']);
+      expect(question.text).not.toMatch(/json|markdown|utf-?8|compress/i);
     }
   });
 
+  it('computes every written answer, its proof and its place a second time', () => {
+    expect(disagreements(core.records, questions)).toEqual([]);
+  });
+
   it('forbids only what stands in a record that does not hold for the reader', () => {
-    const answerer = new Answerer(small.records);
+    const answerer = new Answerer(core.records);
+    const spelled = {
+      'door 2': 'door two',
+      '8 weeks': 'eight weeks',
+      '15 min': '15 minutes',
+      cached: 'caches',
+      2.9: '2.90',
+      17.5: '17.50',
+    };
     for (const { id, text, reader, at, forbidden, derive } of questions) {
       const seen = Object.keys(answerer.entries)
         .map((name) => answerer.current(name, reader, derive[0].at ?? at))
         .filter(Boolean);
       for (const phrase of forbidden) {
         const own = answerer.entries[derive[0].from]
-          .map((record) => record.title + ' ' + record.text)
+          .map(({ title, text: old }) => title + ' ' + old)
           .join(' ');
-        const other = phrase
-          .replace('8 weeks', 'eight weeks')
-          .replace(/15 min$/, '15 minutes')
-          .replace(/^cached$/, 'caches')
-          .replace(/^2\.9$/, '2.90')
-          .replace(/^17\.5$/, '17.50');
-        expect([id, phrase, own.includes(other)]).toEqual([id, phrase, true]);
+        expect([id, phrase, own.includes(spelled[phrase] ?? phrase)]).toEqual([id, phrase, true]);
         expect([id, phrase, text.includes(phrase)]).toEqual([id, phrase, false]);
         if (phrase.length > 4) {
-          expect([
-            id,
-            phrase,
-            seen.filter((record) => record.text.includes(phrase)).map(({ id: entry }) => entry),
-          ]).toEqual([id, phrase, []]);
+          const shown = seen
+            .filter((record) => record.text?.includes(phrase))
+            .map(({ id: entry }) => entry);
+          expect([id, phrase, shown]).toEqual([id, phrase, []]);
         }
       }
     }
   });
-
-  it('says at which moments the answer can be seen', () => {
-    for (const { views, at } of questions) {
-      expect(views.length).toBeGreaterThan(0);
-      for (const moment of [...views, at]) expect(Date.parse(moment)).not.toBeNaN();
-    }
-  });
 });
 
-describe('T16857 AC6: what the generated part is not for', () => {
-  it('is said in both scripts and in the manifest', () => {
-    for (const name of ['knowledge-set.mjs', 'knowledge-check.mjs']) {
-      const head = readFileSync(new URL('../bench/' + name, import.meta.url), 'utf8').split(
-        '*/',
-      )[0];
-      expect(head.replace(/\s*\n \* /g, ' ')).toMatch(
-        /repeat .*templates.* never for a compression ratio/i,
-      );
-    }
-    expect(medium.manifest.honesty).toContain('never for a compression ratio');
+describe('T16857 AC6: what generated text is not for', () => {
+  it('is said at the head of the checker', () => {
+    const source = readFileSync(new URL('../bench/knowledge-check.mjs', import.meta.url), 'utf8');
+    expect(source.split('*/')[0].replace(/\s*\n \* /g, ' ')).toContain(
+      'never for a compression ratio or a token saving',
+    );
   });
 });

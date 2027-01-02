@@ -6,19 +6,39 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   BASELINES,
   BROKEN,
+  checkBroken,
   checkCandidate,
-  compareRecords,
+  compareFiles,
   firstDifference,
   score,
+  summarise,
 } from '../bench/knowledge-check.mjs';
-import { buildSet, readQuestions } from '../bench/knowledge-set.mjs';
+import { buildSet, makeSet, readAnswers, readQuestions } from '../bench/knowledge-set.mjs';
 
 const CHECKER = fileURLToPath(new URL('../bench/knowledge-check.mjs', import.meta.url));
-const set = buildSet('small');
-const questions = [...readQuestions(), ...readQuestions({ held: true })];
+const set = buildSet('core');
+const answers = readAnswers();
+const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
 const ask = (part) => questions.find(({ text }) => text.includes(part));
-/** A program is started anew for every call, so its tests try little. */
-const FEW = { reads: 6, moments: 2, damages: 4 };
+/** A program is started anew for every call, so its tests try little on a small part. */
+const FEW = { gets: 6, reads: 6, moments: 2, damages: 4, saves: 2 };
+const TINY = [
+  'alarm-code',
+  'pallet-deposit',
+  'rate-limit',
+  'supplier-rates',
+  'mixed-endings',
+  'odd-numbers',
+  'applicant-note',
+  'tyre-change',
+];
+const tiny = () =>
+  makeSet(
+    set.records.filter(({ id }) => TINY.includes(id)),
+    { size: 'core' },
+  );
+const ability = (report, state) =>
+  Object.keys(report.abilities).filter((name) => report.abilities[name] === state);
 let folder;
 beforeAll(() => {
   folder = mkdtempSync(join(tmpdir(), 'knowledge-check-test-'));
@@ -26,7 +46,7 @@ beforeAll(() => {
 afterAll(() => rmSync(folder, { recursive: true, force: true }));
 const moduleOf = (name, code) => {
   const path = join(folder, name + '.mjs');
-  writeFileSync(path, 'export const name = ' + JSON.stringify(name) + ';\n' + code);
+  writeFileSync(path, code);
   return path;
 };
 
@@ -35,59 +55,65 @@ describe('T16857 AC5: plain and broken candidates', () => {
     const report = await checkCandidate({ module }, { set });
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
-    expect(report.not_offered).toEqual([]);
-    expect(report.passed).toBe(true);
-    expect(report.ids_named_by_view.ids).toBe(report.ids_named_by_view.of);
+    expect(ability(report, 'supported')).toHaveLength(9);
     expect(report.sizes.view_tokens).toBe(null);
   });
 
-  it.each(Object.keys(BROKEN))('catches %s by the right checks and no others', async (module) => {
-    const { failed, error, checks } = await checkCandidate({ module }, { set });
+  it.each(Object.keys(BROKEN))('catches %s by the right checks', async (name) => {
+    const { caught, error } = await checkBroken(name, set);
     expect(error).toBe(undefined);
-    expect([...failed].sort()).toEqual([...BROKEN[module].caught_by].sort());
-    if (failed.includes('recovery')) {
-      const { first_difference: first, missing } = checks.recovery;
-      expect(first !== null || missing.length > 0).toBe(true);
-    }
+    expect(caught).toBe(true);
   });
 });
 
 describe('T16857 AC4: the checker', () => {
-  it('takes a program with files', async () => {
+  const program = [process.execPath, CHECKER, 'act', 'zstd'];
+
+  it('takes a program with a folder of files', async () => {
     const report = await checkCandidate(
-      { command: [process.execPath, CHECKER, 'act', 'zstd'] },
+      { command: program, offers: ['save'] },
       { set: tiny(), limits: FEW },
     );
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
-    expect(report.passed).toBe(true);
-    expect(report.read_touched_bytes.most).toBeGreaterThan(0);
+    expect(ability(report, 'supported')).toEqual([
+      'pack',
+      'unpack',
+      'read_one',
+      'old_revision',
+      'save',
+    ]);
+    expect(ability(report, 'not supported')).toEqual(['view', 'rights', 'withdrawal', 'stale']);
   });
 
-  it('counts a missing read or view as not offered, in a module and in a program', async () => {
+  it('judges a program together with a view', async () => {
+    const report = await checkCandidate(
+      { command: program, view: 'prose' },
+      { set: tiny(), limits: FEW },
+    );
+    expect(report.failed).toEqual([]);
+    expect(ability(report, 'not supported')).toEqual(['save', 'stale']);
+  });
+
+  it('counts what is missing neither as passed nor as failed', async () => {
     const path = moduleOf(
       'bare',
       "export const pack = (r) => Buffer.from(JSON.stringify(r.map((b) => Buffer.from(b).toString('base64'))));\nexport const unpack = (b) => JSON.parse(Buffer.from(b)).map((t) => Buffer.from(t, 'base64'));\n",
     );
-    const missing = [
-      'read_exact',
-      'read_rights',
-      'view_hidden',
-      'view_not_in_force',
-      'view_not_empty',
-    ];
     const report = await checkCandidate({ module: path }, { set });
-    expect(report.not_offered).toEqual(missing);
-    expect(report.checks.recovery.status).toBe('passed');
+    expect(ability(report, 'not supported')).toEqual([
+      'read_one',
+      'old_revision',
+      'view',
+      'save',
+      'rights',
+      'withdrawal',
+      'stale',
+    ]);
     expect(report.failed).toEqual(['damage']);
-    const program = await checkCandidate(
-      { command: [process.execPath, CHECKER, 'act', path] },
-      { set: tiny(), limits: FEW },
-    );
-    expect(program.not_offered).toEqual(missing);
   });
 
-  it('catches records kept in memory, an empty view and a failing read', async () => {
+  it('catches files kept in memory, an empty view and a failing read', async () => {
     const path = moduleOf(
       'cheat',
       "let kept;\nexport const pack = (r) => { kept = r; return new Uint8Array(8); };\nexport const unpack = () => kept;\nexport const read = () => { throw new Error('no'); };\nexport const view = () => '';\n",
@@ -95,8 +121,7 @@ describe('T16857 AC4: the checker', () => {
     const { failed } = await checkCandidate({ module: path }, { set });
     for (const check of [
       'recovery',
-      'order',
-      'other_records',
+      'other_files',
       'read_exact',
       'read_rights',
       'view_not_empty',
@@ -111,73 +136,41 @@ describe('T16857 AC4: the checker', () => {
       'lookup',
       'import { buildSet } from ' +
         JSON.stringify(source) +
-        ";\nexport const pack = () => new Uint8Array(1);\nexport const unpack = () => buildSet('small').lines;\n",
+        ";\nexport const pack = () => new Uint8Array(1);\nexport const unpack = () => buildSet('core').files;\n",
     );
     const { failed } = await checkCandidate({ module: path }, { set });
-    expect(failed).toContain('other_records');
+    expect(failed).toContain('other_files');
     expect(failed).not.toContain('recovery');
   });
 
-  it('counts tokens only with a counter and never for repeated templates', async () => {
-    const counted = await checkCandidate(
-      { module: 'markdown' },
-      { set: tiny(), count: (text) => text.length },
-    );
-    expect(counted.sizes.view_tokens.A).toBeGreaterThan(0);
-    const generated = tiny();
-    generated.manifest = { ...generated.manifest, size: 'medium' };
+  it('honours a limit, and counts tokens only with a counter', async () => {
+    const bomb = { bytes: BASELINES.zstd.pack([Buffer.alloc(2 ** 24, 97)]), limit: 2 ** 20 };
     const report = await checkCandidate(
-      { module: 'markdown' },
-      { set: generated, count: (text) => text.length },
+      { module: 'zstd' },
+      { set: tiny(), bomb, count: (text) => text.length },
     );
-    expect(report.sizes).toBe(undefined);
-    expect(report.sizes_of_repeated_templates.view_tokens).toBe(null);
-    expect(report.honesty).toContain('never for a compression ratio');
+    expect(bomb.bytes.length).toBeLessThan(10_000);
+    expect(report.checks.limit.status).toBe('passed');
+    expect(report.sizes.view_tokens.A).toBeGreaterThan(0);
   });
 
   it('says what is missing, doubled, moved or different', () => {
-    const lines = set.lines.slice(0, 4);
-    const [a, b, c, d] = lines;
-    expect(compareRecords(lines, [a, c, b, d]).order).toMatchObject({
+    const files = set.files.slice(0, 4);
+    const [a, b, c, d] = files;
+    expect(compareFiles(files, [a, c, b, d]).order).toMatchObject({
       status: 'failed',
       first_out_of_order: 1,
     });
-    expect(compareRecords(lines, [a, c, b, d]).recovery.status).toBe('passed');
-    expect(compareRecords(lines, [a, b, b, c, d]).order.twice).toHaveLength(1);
-    expect(compareRecords(lines, [a, b, d]).recovery.missing).toHaveLength(1);
+    expect(compareFiles(files, [a, c, b, d]).recovery.status).toBe('passed');
+    expect(compareFiles(files, [a, b, b, c, d]).order.twice).toBe(1);
+    expect(compareFiles(files, [a, b, d]).recovery.missing).toBe(1);
+    expect(compareFiles([a], [{ name: 'x', bytes: a }]).recovery).toMatchObject({
+      missing: 1,
+      extra: 1,
+    });
     expect(firstDifference(Buffer.from('abcd'), Buffer.from('abXd')).at).toBe(2);
-    expect(firstDifference(Buffer.from('abcd'), Buffer.from('abc')).at).toBe(3);
-  });
-
-  it.runIf(process.env.CI).each([
-    ['jsonl', 'medium'],
-    ['markdown', 'medium'],
-    ['zstd', 'medium'],
-    ['zstd', 'large'],
-  ])('passes %s on the %s set', { timeout: 600_000 }, async (module, size) => {
-    const { failed, error } = await checkCandidate({ module }, { set: buildSet(size) });
-    expect({ failed, error }).toEqual({ failed: [], error: undefined });
   });
 });
-
-/** A small part of the core with hidden, withdrawn and hard records, for the slow ways. */
-function tiny() {
-  const ids = [
-    'alarm-code',
-    'pallet-deposit',
-    'rate-limit',
-    'supplier-rates',
-    'mixed-endings',
-    'odd-numbers',
-    'applicant-note',
-  ];
-  const kept = set.records.map(({ id }) => ids.includes(id));
-  return {
-    records: set.records.filter((_, index) => kept[index]),
-    lines: set.lines.filter((_, index) => kept[index]),
-    manifest: set.manifest,
-  };
-}
 
 describe('T16857: scoring an answer', () => {
   it('takes each written answer as right, and "unknown" for what it is', () => {
@@ -232,8 +225,20 @@ describe('T16857: scoring an answer', () => {
     ['north depot to be sold?', 'To a hotel', 'wrong'],
     ['mountain zone', 'Unknown, probably 12', 'wrong'],
     ['reusable pallet today', '17.50', 'leaked'],
+    ['reusable pallet today', 'withdrawn', 'right'],
+    ['mountain zone', 'withdrawn', 'wrong'],
+    ['north depot to be sold?', 'withdrawn', 'leaked'],
+    ['owns the project Larkpost', 'Pella Ardevan', 'wrong'],
+    ['owns the project Larkpost', 'Pell Ardevan', 'right'],
   ])('"%s": %s', (part, answer, expected) => {
     expect(score(ask(part), answer)).toBe(expected);
+  });
+
+  it('counts a confident mistake worse than no answer', () => {
+    const { points_per_question: wrong } = summarise(['right', 'wrong']);
+    const { points_per_question: unknown, ...numbers } = summarise(['right', 'unknown']);
+    expect(unknown).toBeGreaterThan(wrong);
+    expect(numbers).toMatchObject({ right: 1, unknown: 1, wrong: 0, leaked: 0, of: 2 });
   });
 
   it('wants an edit byte for byte', () => {
