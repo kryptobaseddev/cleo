@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.61.0
+  version: 4.63.0
   tier: core
   install: harness
   covers:
@@ -314,7 +314,7 @@ Every spawned worker is told, in its worktree preamble and spawn prompt, to run 
 
 Use `cleo orchestrate spawn-execute T1586 --lead-mbx cleocode-lead` to name the live lead mailbox in the worker prompt and Orca record, including tier 0 with `leadWorker.v1` off. Use a mailbox name held in this project, bare or with this machine's name (`cleocode-lead@macbook`). Both `spawn` and `spawn-execute` check `--lead-mbx` before reserving a worker or worktree. On `E_LEAD_MAILBOX_INVALID` or `E_LEAD_MAILBOX_UNHELD`, verify the name and holder. A refused `--resume` leaves the existing worker bound. If a later check fails after setup, inspect `cleo claim show T1586` and `git worktree list --porcelain` before retrying. Omit the flag for configured routing.
 
-`spawn-execute` names a mailbox for each worker, `<project alias>-t1586`, and `<project alias>-t1586-2` for a second worker while the first one runs; the follow-up of a worker that has ended gets the same name, with the mail left in it. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
+`spawn-execute` names a mailbox for each worker, `<project alias>-t1586`; the follow-up of a worker that has ended gets the same name, with the mail left in it. The start text tells the worker to claim exactly that name. Once the worker runs, a start message from the lead's mailbox opens it. The receipt says under `data.workerMail` whether mail reaches the worker (T16360): `registered_unclaimed` with an `address` once AgentMBX took that message, else `address: null` with `not_registered` (no live lead mailbox, or AgentMBX refused; `reason` says which) or `unavailable` (AgentMBX does not answer), and `reach` names the way instead. Mail never fails a start. `agentId` is a CLEO session name, never a mail address, and `execution.state: ready` speaks of the terminal, not of mail.
 
 Such a worker is ephemeral. As a lead or orchestrator you can start a persistent agent with a name and mailbox it keeps instead: `cleo orchestrate spawn-execute T1586 --role docs` (T16374). Who is who, what the lifetime means and what is listed: `references/agent-hierarchy.md`.
 
@@ -373,6 +373,46 @@ the stage's provenance in the task audit; legacy rows without proof stay unknown
 `meta.protocolResolution` and the prompt name stage provenance, source and disagreements; persona
 classification never decides owner intent. For intentional research/design under an
 implementation stage, pass `--protocol research`; the stage disagreement stays visible.
+
+**One worker per task (T16853)**: a start (`spawn-execute`, fanout, a playbook step) and
+`cleo orchestrate spawn` first settle the task's earlier workers on this computer. A worker whose
+process is proved gone is closed and its claim freed; the next attempt gets a session of its own and
+the same worktree, unsaved work included. Anything else refuses with `E_TASK_CLAIMED`;
+`details.state` says why: `running` (wait, or send it the work), `starting` (another process is
+starting it now), `unproved` (an old record, another computer or container, or its process group still
+lives: check it, then
+`cleo orchestrate worker-exit --instance <id>`), `resumed` (its session was used again: `cleo session
+end --session <id>` if nobody works there), `open` (two starts at once: start again). Never close a
+record you did not check. A playbook's next agent step waits for the running worker. A lead has no
+worker record and is not counted.
+A start that was cut off repairs itself (T16855): claude-code and codex hold the new process at a
+gate until it is on record. The next start of the task lets it through, once, while its claim lives,
+else ends it before its harness runs. `cleo orchestrate status` starts nothing: it shows such a
+worker with `starter`, and closes it once its claim is over. A forgotten gate ends after about five
+minutes. Workers from before a restart of the same computer
+are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
+
+**Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
+--limit 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
+`--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
+without the owner's word. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
+every open worker record of the project, also those started by hand; the lane limit
+(`orchestrate.maxPerLane`, 2) applies as well, and the line says so when it is the lower one. A start by hand at the same moment can give one more.
+Order: by priority, then by the number of the id; a task comes after its open subtasks. Left out are
+tasks that any session holds or left with a claim, that wait for somebody (`waitingOn`, `blockedBy`,
+`owner-decision`, an unapproved release), that lie below a closed or waiting parent, or whose start
+is refused, for example without `files`. A tick repairs cut-off starts, settles ended workers, then
+starts at most one. A task is held until `cleo sentient workers retry <taskId>` when its worker
+finished but the task is still open, when the work failed the check, or when it ended without a
+failure; only a worker that failed is tried again, once. Three workers in a row
+without a result pause the runner, until `workers on` is given again. A closed epic starts nothing.
+`cleo sentient workers status` shows the switch, the running workers, the held tasks and those passed
+over; `cleo orchestrate status` prints one line while it is on. Only claude-code and codex can be
+used, on macOS and Linux, and on one computer per project. From a subfolder or a linked worktree
+these commands mean the project's main checkout. `off` answers once nobody can start any more.
+Without a daemon (`cleo sentient start`) nothing starts by itself, and the line says that too.
+`cleo agent work <agentId> --execute` runs the same turns from a terminal, under the same switch and
+limits; without `--execute` it only names the next task (T16851).
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,

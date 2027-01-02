@@ -94,6 +94,10 @@ vi.mock('@cleocode/core/sentient/daemon.js', () => ({
   WORKER_BUDGET_MS: 60_000,
 }));
 
+vi.mock('@cleocode/core/sentient/project-root.js', () => ({
+  resolveSentientRoot: (folder = process.cwd()) => folder,
+}));
+
 vi.mock('@cleocode/core/sentient/propose-tick.js', () => ({
   safeRunProposeTick: vi.fn(),
 }));

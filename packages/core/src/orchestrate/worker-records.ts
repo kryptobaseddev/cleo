@@ -33,6 +33,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { uptime } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type {
   AgentLifetime,
@@ -57,12 +58,20 @@ import { generateAgentId } from '../agents/registry.js';
 import { CleoError } from '../errors.js';
 import { hooks } from '../hooks/registry.js';
 import { getLogger } from '../logger.js';
+import { releaseScratch } from '../paths.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { probePidLiveness } from '../store/pid-alive.js';
 import { tasksAgentInstances } from '../store/schema/cleo-project/runtime.js';
 import { tasksTasks } from '../store/schema/cleo-project/tasks-core.js';
 import { readExecutorSnapshot } from '../store/session-store.js';
 import { getDb } from '../store/sqlite.js';
-import { claimFromColumns, isLiveClaim, taskClaimLeaseMs } from '../store/task-claim.js';
+import {
+  claimClockNow,
+  claimFromColumns,
+  isLiveClaim,
+  taskClaimLeaseMs,
+} from '../store/task-claim.js';
+import { processBoot, processPlace } from '../store/writer-lease.js';
 import type { MbxReleaseProof } from './agentmbx.js';
 import type { MailboxAttempt } from './lead-records.js';
 
@@ -134,6 +143,34 @@ export interface WorkerResult {
   manifestId?: string;
 }
 
+/** Who started a worker, and how; enough to finish or take back a start that was cut off. */
+export interface WorkerStarter {
+  /** The starting process, and its start time when it could be read. */
+  pid: number;
+  startedAt?: string;
+  /** Folder of the start gate. Without one a cut-off start cannot be judged. */
+  gateDir?: string;
+}
+
+/** What the background runner made of the end of one of its workers (T16849). */
+export interface RunnerEnd {
+  /**
+   * `done`: nothing follows. `held`: the task is not started again until somebody asks for it.
+   * `retry`: it is, after `retryAt`.
+   */
+  outcome: 'done' | 'held' | 'retry';
+  /** Why, for the status. */
+  reason: string;
+  /** Paid failures of the task up to this one. */
+  attempts: number;
+  /** Unix epoch ms; only for `retry`. */
+  retryAt?: number;
+  /** It ended without a result; several in a row pause the runner. */
+  empty?: true;
+  /** Somebody asked for another try, which also forgets the failures. */
+  released?: true;
+}
+
 /** A persisted record of one spawned worker process. */
 export interface WorkerRecord extends OrcaWorkerSettlement {
   /** `tasks_agent_instances.id` of the record. */
@@ -150,6 +187,26 @@ export interface WorkerRecord extends OrcaWorkerSettlement {
   pid: number | null;
   /** Process-group id of the worker suite, when the adapter reported one. */
   pgid: number | null;
+  /** Kernel start time of `pid`: with it a reused pid is not taken for the worker (T16853). */
+  processStartedAt?: string;
+  /** Where `pid` means something: the {@link processPlace} of who started the worker (T16853). */
+  place?: string;
+  /** The {@link processBoot} it was started under (T16855). */
+  boot?: string;
+  /** The background runner started it, and settles its end (T16849). */
+  runner?: 'open' | 'settled';
+  /** The setting of the runner it was started under (`enabledAt`); another one never finishes it. */
+  runnerSwitch?: string;
+  /** What followed from its end; stored in the same write that settles it. */
+  runnerEnd?: RunnerEnd;
+  /** How often its finished work could not be checked yet, and when it is tried again. */
+  runnerCheck?: { count: number; nextAt: number };
+  /** The process that started the worker, and the start gate it used, if any (T16855). */
+  starter?: WorkerStarter;
+  /** Which start of the task this is, from 1; absent on records from before T16853. */
+  attempt?: number;
+  /** Generation of the task claim this start holds; absent when it holds none or is older. */
+  claimEpoch?: number;
   /** Working directory (worktree) the worker runs in. */
   worktree: string;
   /** AgentMBX mailbox of the spawning lead, when known. */
@@ -201,8 +258,23 @@ export type NewWorkerRecord = Partial<Pick<WorkerRecord, 'lifetime' | 'role'>> &
     | 'exitStatus'
     | 'result'
     | 'mailboxEnd'
+    | 'processStartedAt'
+    | 'place'
+    | 'boot'
+    | 'starter'
+    | 'runner'
+    | 'runnerSwitch'
+    | 'runnerEnd'
+    | 'runnerCheck'
+    | 'attempt'
+    | 'claimEpoch'
     | keyof OrcaWorkerSettlement
-  >;
+  > & {
+    /** Folder of the start gate the adapter will use. */
+    gateDir?: string;
+    /** The background runner starts it, under this setting. */
+    byRunner?: string;
+  };
 
 /** Metadata keys stored in `agent_instances.metadata_json` for a worker. */
 interface WorkerMetadata extends OrcaWorkerSettlement {
@@ -212,6 +284,15 @@ interface WorkerMetadata extends OrcaWorkerSettlement {
   provider: string;
   pid: number | null;
   pgid: number | null;
+  processStartedAt?: string;
+  place?: string;
+  boot?: string;
+  starter?: WorkerStarter;
+  runner?: 'open' | 'settled';
+  runnerSwitch?: string;
+  runnerEnd?: RunnerEnd;
+  runnerCheck?: { count: number; nextAt: number };
+  attempt?: number;
   worktree: string;
   leadMailbox?: string | null;
   mailbox?: string | null;
@@ -326,6 +407,16 @@ function toWorkerRecord(row: AgentInstanceRow, meta: WorkerMetadata): WorkerReco
     provider: meta.provider,
     pid: meta.pid ?? null,
     pgid: meta.pgid ?? null,
+    ...(meta.processStartedAt ? { processStartedAt: meta.processStartedAt } : {}),
+    ...(meta.place ? { place: meta.place } : {}),
+    ...(meta.boot ? { boot: meta.boot } : {}),
+    ...(meta.starter ? { starter: meta.starter } : {}),
+    ...(meta.runner ? { runner: meta.runner } : {}),
+    ...(meta.runnerSwitch ? { runnerSwitch: meta.runnerSwitch } : {}),
+    ...(meta.runnerEnd ? { runnerEnd: meta.runnerEnd } : {}),
+    ...(meta.runnerCheck ? { runnerCheck: meta.runnerCheck } : {}),
+    ...(meta.attempt !== undefined ? { attempt: meta.attempt } : {}),
+    ...(meta.dispatchClaimEpoch !== undefined ? { claimEpoch: meta.dispatchClaimEpoch } : {}),
     worktree: meta.worktree,
     leadMailbox: meta.leadMailbox ?? null,
     ...(meta.mailbox ? { mailbox: meta.mailbox } : {}),
@@ -380,8 +471,23 @@ export async function recordWorker(
   cwd?: string,
   predecessor?: WorkerRecord,
 ): Promise<WorkerRecord> {
+  const place = processPlace();
+  const boot = processBoot();
+  const starterStartedAt = worker.execution ? null : await readWorkerStartTime(process.pid);
   const metadata: WorkerMetadata = {
     kind: 'worker',
+    ...(place ? { place } : {}),
+    ...(boot ? { boot } : {}),
+    ...(worker.byRunner ? { runner: 'open' as const, runnerSwitch: worker.byRunner } : {}),
+    ...(worker.execution
+      ? {}
+      : {
+          starter: {
+            pid: process.pid,
+            ...(starterStartedAt ? { startedAt: starterStartedAt } : {}),
+            ...(worker.gateDir ? { gateDir: worker.gateDir } : {}),
+          },
+        }),
     instanceId: worker.instanceId,
     agentId: worker.agentId,
     provider: worker.provider,
@@ -468,9 +574,14 @@ export async function recordWorker(
     parentAgentId: null,
   };
   const db = await getDb(cwd);
-  for (const behavior of ['deferred', 'immediate'] as const) {
+  let stored = row;
+  // A native start takes the writer lock first, so of two racing starts one sees the other.
+  const behaviors = worker.execution
+    ? (['deferred', 'immediate'] as const)
+    : (['immediate'] as const);
+  for (const behavior of behaviors) {
     try {
-      reserveWorkerRow(db, worker, row, metadata, predecessor, now, behavior);
+      stored = reserveWorkerRow(db, worker, row, metadata, predecessor, now, behavior);
       break;
     } catch (err) {
       if (!predecessor || !isSqliteWriteConflict(err)) throw err;
@@ -488,7 +599,7 @@ export async function recordWorker(
         'closed worker records not pruned',
       );
     });
-  return toWorkerRecord(row, metadata);
+  return toWorkerRecord(stored, parseWorkerMetadata(stored) ?? metadata);
 }
 
 /**
@@ -536,36 +647,36 @@ function reserveWorkerRow(
   predecessor: WorkerRecord | undefined,
   now: string,
   behavior: 'deferred' | 'immediate',
-): void {
-  db.transaction(
+): AgentInstanceRow {
+  return db.transaction(
     (tx) => {
-      const open = tx
+      const known = tx
         .select()
         .from(tasksAgentInstances)
         .where(eq(tasksAgentInstances.taskId, worker.taskId))
-        .all()
-        .filter((existing) => {
-          const meta = parseWorkerMetadata(existing);
-          if (meta && isUnlaunchedRefusal(meta.execution)) {
-            // An unsent start left open by an interrupted legacy write owns nothing: close it here.
-            if (existing.stoppedAt === null)
-              tx.update(tasksAgentInstances)
-                .set({ stoppedAt: now, status: 'stopped' })
-                .where(
-                  and(
-                    eq(tasksAgentInstances.id, existing.id),
-                    eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
-                    isNull(tasksAgentInstances.stoppedAt),
-                  ),
-                )
-                .run();
-            return false;
-          }
-          return (
-            existing.stoppedAt === null ||
-            (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
-          );
-        });
+        .all();
+      const open = known.filter((existing) => {
+        const meta = parseWorkerMetadata(existing);
+        if (meta && isUnlaunchedRefusal(meta.execution)) {
+          // An unsent start left open by an interrupted legacy write owns nothing: close it here.
+          if (existing.stoppedAt === null)
+            tx.update(tasksAgentInstances)
+              .set({ stoppedAt: now, status: 'stopped' })
+              .where(
+                and(
+                  eq(tasksAgentInstances.id, existing.id),
+                  eq(tasksAgentInstances.metadataJson, existing.metadataJson ?? '{}'),
+                  isNull(tasksAgentInstances.stoppedAt),
+                ),
+              )
+              .run();
+          return false;
+        }
+        return (
+          existing.stoppedAt === null ||
+          (meta !== null && isCurrentOrcaWorker(toWorkerRecord(existing, meta)))
+        );
+      });
       if (predecessor) {
         const previous = open.find((existing) => existing.id === predecessor.recordId);
         if (
@@ -611,9 +722,23 @@ function reserveWorkerRow(
           `Execution custody already exists for ${worker.taskId}; inspect its worker record before recovery.`,
         );
       }
+      const metas = known.flatMap((existing) => parseWorkerMetadata(existing) ?? []);
+      const holder = open.flatMap((existing) => {
+        const meta = parseWorkerMetadata(existing);
+        return meta && !meta.execution ? [toWorkerRecord(existing, meta)] : [];
+      })[0];
+      // @sync-invariant none:local-only one open worker per task on this device; nothing is written
+      if (!worker.execution && holder) throw workerStillOpenError(holder, 'open');
+      const counted = {
+        ...metadata,
+        attempt: Math.max(metas.length, ...metas.map((meta) => meta.attempt ?? 0)) + 1,
+      };
       // Bind inside the reservation. A later grant can reuse both the session and agent.
-      let insert = row;
-      if (metadata.execution?.launch.role === 'worker' && worker.sessionId) {
+      let insert: AgentInstanceRow = { ...row, metadataJson: JSON.stringify(counted) };
+      if (
+        (!metadata.execution || metadata.execution.launch.role === 'worker') &&
+        worker.sessionId
+      ) {
         const grant = tx
           .select({ epoch: tasksTasks.claimEpoch })
           .from(tasksTasks)
@@ -621,18 +746,28 @@ function reserveWorkerRow(
             and(
               eq(tasksTasks.id, worker.taskId),
               eq(tasksTasks.claimedBySession, worker.sessionId),
-              eq(tasksTasks.claimedByAgent, worker.agentId),
+              // A native record carries the hook's agent id, not the one that claimed.
+              ...(metadata.execution ? [eq(tasksTasks.claimedByAgent, worker.agentId)] : []),
             ),
           )
           .get();
         if (grant && grant.epoch > 0) {
           insert = {
             ...row,
-            metadataJson: JSON.stringify({ ...metadata, dispatchClaimEpoch: grant.epoch }),
+            metadataJson: JSON.stringify({ ...counted, dispatchClaimEpoch: grant.epoch }),
           };
         }
       }
+      if (worker.byRunner && insert.metadataJson === JSON.stringify(counted)) {
+        // @sync-invariant none:local-only a runner start without the task's claim is refused; nothing is written
+        throw new CleoError(
+          ExitCode.TASK_CLAIMED,
+          `The claim of this start of ${worker.taskId} is gone.`,
+          { fix: 'Nothing to do: the next turn of the runner looks at the task again.' },
+        );
+      }
       tx.insert(tasksAgentInstances).values(insert).run();
+      return insert;
     },
     { behavior },
   );
@@ -1334,7 +1469,7 @@ async function claimWorkerStop(
  */
 async function updateWorkerSpawn(
   record: WorkerRecord,
-  spawned: { instanceId: string; pid: number | null; pgid: number | null },
+  spawned: Pick<WorkerRecord, 'instanceId' | 'pid' | 'pgid' | 'processStartedAt'>,
   cwd: string,
 ): Promise<WorkerRecord> {
   const db = await getDb(cwd);
@@ -1349,12 +1484,49 @@ async function updateWorkerSpawn(
       const meta = row && parseWorkerMetadata(row);
       if (!meta) return;
       // A fast worker may have stored its result already; keep it.
-      const metadataJson = JSON.stringify({ ...meta, ...spawned });
+      const metadataJson = JSON.stringify({ ...meta, ...spawned, starter: undefined });
       tx.update(tasksAgentInstances).set({ metadataJson }).where(open).run();
     },
     { behavior: 'immediate' },
   );
   return { ...record, ...spawned };
+}
+
+/**
+ * Store the process of a start while it waits at the gate (T16855). Only then may the gate open:
+ * from here on a cut-off start can be finished from the record.
+ *
+ * @param recordId - The record written before the spawn.
+ * @param pid - The waiting process.
+ * @param cwd - Project root.
+ * @throws When the record is not open any more, or its claim is over or was taken over since; the
+ *   caller must end the process.
+ */
+export async function saveWorkerProcess(recordId: string, pid: number, cwd: string): Promise<void> {
+  const processStartedAt = await readWorkerStartTime(pid);
+  const db = await getDb(cwd);
+  // One statement decides: a claim taken over a moment ago leaves no process behind the gate.
+  // A record without a generation is an older or unclaimed start by hand, never one of the runner.
+  const claimed = sql`((json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch') IS NULL
+    AND json_extract(${tasksAgentInstances.metadataJson}, '$.runner') IS NULL) OR EXISTS (
+    SELECT 1 FROM ${tasksTasks} WHERE ${tasksTasks.id} = ${tasksAgentInstances.taskId}
+      AND ${tasksTasks.claimedBySession} = ${tasksAgentInstances.sessionId}
+      AND ${tasksTasks.claimEpoch} > 0
+      AND ${tasksTasks.claimEpoch} = json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch')
+      AND ${tasksTasks.leaseExpiresAt} > ${claimClockNow()}))`;
+  const saved = db
+    .update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.pid', ${pid}, '$.processStartedAt', ${processStartedAt})`,
+    })
+    .where(
+      and(eq(tasksAgentInstances.id, recordId), isNull(tasksAgentInstances.stoppedAt), claimed),
+    )
+    .run();
+  if (Number(saved.changes) !== 1) {
+    // @sync-invariant none:local-only a start that lost its record or claim must not run a worker
+    throw new Error('The record of this start was closed, or its claim is over.');
+  }
 }
 
 /**
@@ -1494,9 +1666,15 @@ export async function settleWorkerAtSpawn(
   if (record.execution) return true;
   const pid = spawned.ownership?.pid ?? null;
   const hasExitHook = spawned.instanceId === record.instanceId;
+  const processStartedAt = pid === null ? null : await readWorkerStartTime(pid);
   const updated = await updateWorkerSpawn(
     record,
-    { instanceId: spawned.instanceId, pid, pgid: spawned.ownership?.pgid ?? null },
+    {
+      instanceId: spawned.instanceId,
+      pid,
+      pgid: spawned.ownership?.pgid ?? null,
+      ...(processStartedAt ? { processStartedAt } : {}),
+    },
     cwd,
   );
   if (spawned.running && (hasExitHook || pid !== null)) return true;
@@ -1632,7 +1810,12 @@ async function finishWorkerSession(
   if (!sessionId || !stoppedAt || record.execution || record.sessionHandled) return;
   if (Date.now() > Date.parse(stoppedAt) + taskClaimLeaseMs()) return;
   // Without a pid only a derived result proves that the worker is gone.
-  if (pid === null ? record.result?.source !== 'derived' : isAlive(pid)) return;
+  if (
+    pid === null
+      ? record.result?.source !== 'derived'
+      : (await assessWorkerProcess(record, cwd, isAlive)) !== 'gone'
+  )
+    return;
   if (records.some((other) => other.stoppedAt === null && other.sessionId === sessionId)) return;
   const { getSession } = await import('../store/session-store.js');
   const lastActivity = (await getSession(sessionId, cwd))?.lastActivity;
@@ -1929,6 +2112,11 @@ export const WORKER_RECORD_LIMITS = {
  */
 function isWorkerRecordNeeded(record: WorkerRecord, taskClosed: boolean): boolean {
   if (record.stoppedAt === null) return true;
+  // The background runner has not looked at its end yet.
+  if (record.runner === 'open') return true;
+  // It alone keeps its open task from being started, and paid for, again.
+  if (record.runnerEnd && record.runnerEnd.outcome !== 'done' && !record.runnerEnd.released)
+    if (!taskClosed) return true;
   // Unread mail, or a mailbox whose mail was never counted.
   if (record.mailbox && record.mailboxEnd?.unread !== 0) return true;
   // An open task may still retry an Orca worker from its record.
@@ -2020,6 +2208,417 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * The start time of a process. Without the native reader macOS answers through `ps`, whose value is
+ * fixed there; Linux computes it from the clock, so only `/proc` counts.
+ */
+async function readWorkerStartTime(pid: number): Promise<string | null> {
+  // Loaded here: a plain cleo orchestrate status looks at no start time.
+  const { readProcessStartTimeForBroker } = await import('../identity/peer-credentials.js');
+  const exact = await readProcessStartTimeForBroker(pid);
+  if (exact !== null || process.platform !== 'darwin') return exact;
+  const { readProcessStartTime } = await import('@cleocode/worktree');
+  return readProcessStartTime(pid);
+}
+
+/** Whether a start time came from the exact reader; one from `ps` cannot be compared with it. */
+function isExactStartTime(value: string): boolean {
+  return /^[\d.]+$/.test(value);
+}
+
+/** What is known of one process of this place, by its number and start time. */
+async function assessProcess(
+  pid: number,
+  startedAt: string | undefined,
+  isAlive: (pid: number) => boolean,
+): Promise<'running' | 'gone' | 'unproved'> {
+  if (!isAlive(pid)) return 'gone';
+  const current = startedAt ? await readWorkerStartTime(pid) : null;
+  if (!startedAt || current === null || isExactStartTime(current) !== isExactStartTime(startedAt))
+    return 'unproved';
+  return current === startedAt ? 'running' : 'gone';
+}
+
+/**
+ * Whether a cut-off start may go on: for every record, or as the caller decides for each. Such a
+ * caller opens the gate itself with `open`, and answers whether it did, so that its decision and
+ * the opening can be one step for others.
+ */
+export type FinishStarts = boolean | ((record: WorkerRecord, open: () => void) => Promise<boolean>);
+
+/** How long a process at the start gate may take to follow a signal. */
+const GATE_SIGNAL_MS = 10_000;
+
+/** Poll until `done`, at most {@link GATE_SIGNAL_MS}. */
+async function gateFollows(done: () => boolean): Promise<void> {
+  for (const end = Date.now() + GATE_SIGNAL_MS; !done() && Date.now() < end; )
+    await new Promise((resolve) => setTimeout(resolve, 20));
+}
+
+/**
+ * Finish or take back a start whose starting process died before the start was settled (T16855).
+ * Without a process on the record the gate never opened, so the harness did not run and never will.
+ * With one, the same process gets the start signal again while the claim of this start lives, and
+ * only when the caller may start something; otherwise it is ended.
+ *
+ * @returns What the worker is now.
+ */
+async function recoverStart(
+  record: WorkerRecord,
+  gateDir: string,
+  cwd: string,
+  isAlive: (pid: number) => boolean,
+  finishStarts: FinishStarts,
+): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
+  const { readStartGate, signalStartGate } = await import('./start-gate.js');
+  const { pid } = record;
+  if (pid === null) {
+    signalStartGate(gateDir, 'abort');
+    return 'never-ran';
+  }
+  const state = await assessProcess(pid, record.processStartedAt, isAlive);
+  if (state !== 'running') return state;
+  if (readStartGate(gateDir) === 'waiting') {
+    const claim = (await (await getTaskAccessor(cwd)).loadSingleTask(record.taskId))?.claim;
+    const own =
+      claim !== undefined &&
+      claim.sessionId === record.sessionId &&
+      record.claimEpoch !== undefined &&
+      (claim.epoch ?? 0) === record.claimEpoch &&
+      // A start whose lease ran out is outdated: nobody waits for it any more.
+      isLiveClaim(claim);
+    if (own) {
+      const open = () => signalStartGate(gateDir, 'release');
+      if (typeof finishStarts === 'function') {
+        if (!(await finishStarts(record, open))) return 'starting';
+      } else if (finishStarts) open();
+      else return 'starting';
+    } else {
+      signalStartGate(gateDir, 'abort');
+      await gateFollows(() => !isAlive(pid));
+      return isAlive(pid) ? 'unproved' : 'never-ran';
+    }
+  }
+  await gateFollows(() => readStartGate(gateDir) === 'passed');
+  if (readStartGate(gateDir) !== 'passed') return 'unproved';
+  releaseScratch(gateDir);
+  // A group under the worker's own number is the one it leads.
+  const pgid = record.pgid ?? (probePidLiveness(-pid) === 'gone' ? null : pid);
+  await updateWorkerSpawn(record, { instanceId: record.instanceId, pid, pgid }, cwd);
+  return 'running';
+}
+
+/** Whether anything shows the worker at work after this computer's last start. */
+async function seenAfterBoot(record: WorkerRecord, cwd: string): Promise<boolean> {
+  const { getSession } = await import('../store/session-store.js');
+  const session = record.sessionId ? await getSession(record.sessionId, cwd) : null;
+  const bootedAt = Date.now() - uptime() * 1000;
+  return [record.startedAt, record.lastHeartbeat, session?.lastActivity].some(
+    (at) => Date.parse(at ?? '') > bootedAt,
+  );
+}
+
+/**
+ * What is known of a worker's process; a start that was cut off is finished or taken back first.
+ *
+ * `gone` needs proof, in the place the process was recorded: no such process and nothing left in
+ * its group, another start time under its number, or a restart of the computer since. Cloned
+ * machines can share a place, so a worker seen after this computer's start is not `gone` by a
+ * restart. `starting`: the starting process is still at it. `never-ran`: the start was taken back.
+ * Everything else is `unproved`, as is a record of another computer or container.
+ *
+ * @param record - The open record.
+ * @param cwd - Project root.
+ * @param isAlive - Liveness probe (injectable for tests).
+ * @param finishStarts - Let a cut-off start go on. Only for a caller that starts workers itself; a
+ *   reading command starts nothing and gets `starting`.
+ * @returns The state.
+ * @task T16853
+ * @task T16855
+ */
+export async function assessWorkerProcess(
+  record: WorkerRecord,
+  cwd: string,
+  isAlive: (pid: number) => boolean = isProcessAlive,
+  finishStarts: FinishStarts = false,
+): Promise<'running' | 'starting' | 'gone' | 'never-ran' | 'unproved'> {
+  const { pid, pgid, place, boot, starter } = record;
+  if (!place || place !== processPlace()) return 'unproved';
+  const currentBoot = processBoot();
+  if (boot && currentBoot && boot !== currentBoot)
+    return (await seenAfterBoot(record, cwd)) ? 'unproved' : 'gone';
+  if (starter) {
+    const state = await assessProcess(starter.pid, starter.startedAt, isAlive);
+    if (state !== 'gone') return state === 'running' ? 'starting' : state;
+    if (starter.gateDir) return recoverStart(record, starter.gateDir, cwd, isAlive, finishStarts);
+  }
+  if (pid === null) return 'unproved';
+  const state = await assessProcess(pid, record.processStartedAt, isAlive);
+  return state === 'gone' && !isAlive(pid) && pgid && pgid > 1 && probePidLiveness(-pgid) !== 'gone'
+    ? 'unproved'
+    : state;
+}
+
+/** How long the exit command of a worker may itself still touch its session after the stop. */
+const OWN_EXIT_MS = 5_000;
+
+/** What a refused start says of the worker record in its way, and how the block ends. */
+const START_REFUSALS = {
+  running: {
+    said: 'still runs',
+    fix: () =>
+      'Wait for its end, or send it the work (cleo orchestrate status lists it). Its record closes by itself when the process ends.',
+  },
+  unproved: {
+    said: 'has an open record, and CLEO cannot prove whether it still runs',
+    fix: (close: string) =>
+      `Check that this worker does not run any more, also on another computer or in a container, then close its record with ${close}, which also frees its claim, and start again.`,
+  },
+  starting: {
+    said: 'is being started right now',
+    fix: () => 'Wait for that start, then read cleo orchestrate status.',
+  },
+  // Found by the store itself, which looks at no process.
+  open: {
+    said: 'got its record a moment ago; whether it runs was not checked',
+    fix: () => 'Start again: the next start checks that worker first.',
+  },
+  resumed: {
+    said: 'has ended, but its session was used again after that',
+    fix: (_close: string, session: string) =>
+      `Somebody may work on in that session. If nobody does, end it with ${session}, then start again.`,
+  },
+} as const;
+
+/** The refusal of a start while an earlier worker of the task may still work. */
+function workerStillOpenError(record: WorkerRecord, state: keyof typeof START_REFUSALS): CleoError {
+  const { taskId, instanceId, pid, sessionId } = record;
+  const who = `worker ${instanceId} (${pid === null ? 'no process number recorded' : `process ${pid}`}, started ${record.startedAt})`;
+  const refusal = START_REFUSALS[state];
+  // @sync-invariant none:local-only refuses before any write; a worker process belongs to this device
+  return new CleoError(
+    ExitCode.TASK_CLAIMED,
+    `Refusing to start ${taskId}: ${who} ${refusal.said}.`,
+    {
+      fix: refusal.fix(
+        `cleo orchestrate worker-exit --instance ${instanceId}`,
+        `cleo session end --session ${sessionId}`,
+      ),
+      details: {
+        field: 'taskId',
+        taskId,
+        recordId: record.recordId,
+        instanceId,
+        pid,
+        sessionId,
+        state,
+      },
+    },
+  );
+}
+
+/**
+ * Settle the end of a worker of the background runner: what follows from it and the mark that it
+ * is settled are one write, so that an end is never lost and never counted twice (T16849).
+ *
+ * @param recordId - The worker record.
+ * @param end - What follows.
+ * @param cwd - Project root.
+ * @returns `false` when it was settled before.
+ */
+export async function settleRunnerWorker(
+  recordId: string,
+  end: RunnerEnd,
+  cwd: string,
+): Promise<boolean> {
+  const settled = (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runner', 'settled', '$.runnerEnd', json(${JSON.stringify(end)}))`,
+    })
+    .where(
+      and(
+        eq(tasksAgentInstances.id, recordId),
+        sql`json_extract(${tasksAgentInstances.metadataJson}, '$.runner') = 'open'`,
+      ),
+    )
+    .run();
+  return Number(settled.changes) === 1;
+}
+
+/**
+ * Note that the finished work of a worker of the background runner could not be checked yet.
+ *
+ * @param recordId - The worker record; its end stays unsettled.
+ * @param check - How often so far, and when it is tried again.
+ * @param cwd - Project root.
+ */
+export async function saveRunnerCheck(
+  recordId: string,
+  check: { count: number; nextAt: number },
+  cwd: string,
+): Promise<void> {
+  (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({
+      metadataJson: sql`json_set(${tasksAgentInstances.metadataJson}, '$.runnerCheck', json(${JSON.stringify(check)}))`,
+    })
+    .where(eq(tasksAgentInstances.id, recordId))
+    .run();
+}
+
+/**
+ * Let the background runner start a task again that it holds or would try later.
+ *
+ * @param taskId - The task.
+ * @param cwd - Project root.
+ * @returns `false` when no settled end kept it.
+ */
+export async function releaseRunnerTask(taskId: string, cwd: string): Promise<boolean> {
+  const meta = tasksAgentInstances.metadataJson;
+  const released = (await getDb(cwd))
+    .update(tasksAgentInstances)
+    .set({ metadataJson: sql`json_set(${meta}, '$.runnerEnd.released', json('true'))` })
+    .where(
+      and(
+        eq(tasksAgentInstances.taskId, taskId),
+        sql`json_extract(${meta}, '$.runnerEnd.outcome') IN ('held', 'retry')`,
+        sql`json_extract(${meta}, '$.runnerEnd.released') IS NULL`,
+      ),
+    )
+    .run();
+  return Number(released.changes) > 0;
+}
+
+/** A task's native worker records. A damaged record of another task does not matter here. */
+async function nativeWorkersOf(taskId: string, cwd: string): Promise<WorkerRecord[]> {
+  const rows = (await getDb(cwd))
+    .select()
+    .from(tasksAgentInstances)
+    .where(
+      and(eq(tasksAgentInstances.taskId, taskId), eq(tasksAgentInstances.agentType, 'executor')),
+    )
+    .all();
+  return workerRecordsFromRows(rows, false).filter((record) => !record.execution);
+}
+
+/**
+ * Wait while a worker of the task runs, for a caller whose next step works on the same task, as a
+ * playbook's does. It returns at the end of that worker, or when its end cannot be observed; the
+ * start that follows then decides.
+ *
+ * @param taskId - The task.
+ * @param cwd - Project root.
+ * @param options - Called once with the worker it waits for; pause between two looks; longest wait.
+ * @returns `false` when the limit was over first.
+ * @example
+ * ```ts
+ * await waitForTaskWorker('T1', projectRoot);
+ * ```
+ * @task T16853
+ */
+export async function waitForTaskWorker(
+  taskId: string,
+  cwd: string,
+  {
+    onWait,
+    pollMs = 2_000,
+    limitMs = WORKER_WAIT_LIMIT_MS,
+  }: { onWait?: (worker: WorkerRecord) => void; pollMs?: number; limitMs?: number } = {},
+): Promise<boolean> {
+  let told = false;
+  for (const end = Date.now() + limitMs; Date.now() < end; ) {
+    let busy: WorkerRecord | undefined;
+    for (const record of await nativeWorkersOf(taskId, cwd)) {
+      if (record.stoppedAt !== null) continue;
+      const state = await assessWorkerProcess(record, cwd, isProcessAlive, true);
+      if (state === 'running' || state === 'starting') busy = record;
+    }
+    if (!busy) return true;
+    if (!told) onWait?.(busy);
+    told = true;
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+  return false;
+}
+
+/** The longest wait of {@link waitForTaskWorker}. */
+const WORKER_WAIT_LIMIT_MS = 2 * 60 * 60_000;
+
+/**
+ * Close the record of a worker that is gone, and tell its lead.
+ *
+ * @returns The closed record, or null when another caller closed it first.
+ */
+async function closeGoneWorker(
+  record: WorkerRecord,
+  state: 'gone' | 'never-ran',
+  cwd: string,
+): Promise<WorkerRecord | null> {
+  const closed = await closeWorker(record, state === 'gone' ? undefined : 'failed', cwd, true);
+  if (closed) await settleWorkerNotice(closed, cwd);
+  return closed;
+}
+
+/**
+ * End the session of an ended attempt, which frees its claim, so that the next attempt gets its
+ * own. The task's own handle proves that a start made the session.
+ *
+ * @returns `false` when the session was used again after the attempt: somebody may work in it.
+ */
+async function endAttemptSession(record: WorkerRecord, cwd: string): Promise<boolean> {
+  const { taskId, sessionId, stoppedAt } = record;
+  if (!sessionId || !stoppedAt) return true;
+  const { endSession, getSession } = await import('../store/session-store.js');
+  const session = await getSession(sessionId, cwd);
+  if (session?.status !== 'active' || session.agentHandle !== `agent-${taskId.toLowerCase()}`)
+    return true;
+  const claim = (await (await getTaskAccessor(cwd)).loadSingleTask(taskId))?.claim;
+  const stopped = Date.parse(stoppedAt);
+  const claimedAgain =
+    claim?.sessionId === sessionId &&
+    (claim.epoch ?? 0) > (record.claimEpoch ?? claim.epoch ?? 0) &&
+    Date.parse(claim.claimedAt) > stopped;
+  if (claimedAgain || Date.parse(session.lastActivity ?? '') > stopped + OWN_EXIT_MS) return false;
+  await endSession(sessionId, 'its worker has ended; the next start gets a new session', cwd);
+  return true;
+}
+
+/**
+ * Settle a task's earlier workers before another one starts, whoever starts it: a record whose
+ * process is proved gone is closed, which frees its claim; any other open one refuses the start.
+ * Then the session of an ended attempt is ended, so that every attempt gets its own. One that was
+ * used again after the attempt's end may have somebody at work in it, so it refuses the start too.
+ *
+ * Orca custody has rules of its own ({@link findOrcaWorker}) and is not touched.
+ *
+ * @param taskId - The task to start.
+ * @param cwd - Project root.
+ * @throws CleoError `E_TASK_CLAIMED` naming the open worker and how the block ends.
+ * @example
+ * ```ts
+ * await settleTaskWorkers('T1', projectRoot);
+ * ```
+ * @task T16853
+ */
+export async function settleTaskWorkers(taskId: string, cwd: string): Promise<void> {
+  for (const record of await nativeWorkersOf(taskId, cwd)) {
+    if (record.stoppedAt !== null) continue;
+    const state = await assessWorkerProcess(record, cwd, isProcessAlive, true);
+    if (state !== 'gone' && state !== 'never-ran') {
+      // @sync-invariant none:local-only a worker process belongs to this device; nothing is written
+      throw workerStillOpenError(record, state);
+    }
+    await closeGoneWorker(record, state, cwd);
+  }
+  for (const record of await nativeWorkersOf(taskId, cwd)) {
+    // A start whose caller got the failure never used its session.
+    if (record.exitStatus === 'failed' && record.leadNotice?.state === 'skipped') continue;
+    // @sync-invariant none:local-only a session in use on this device; nothing is written
+    if (!(await endAttemptSession(record, cwd))) throw workerStillOpenError(record, 'resumed');
+  }
+}
+
+/**
  * Fallback for workers that died without running their exit hook: emit
  * SubagentStop once for every open record whose pid is gone.
  *
@@ -2032,11 +2631,13 @@ function isProcessAlive(pid: number): boolean {
  *
  * @param cwd - Project root.
  * @param isAlive - Liveness probe (injectable for tests).
+ * @param finishStarts - As for {@link assessWorkerProcess}; `cleo orchestrate status` leaves it off.
  * @returns The records this call closed.
  */
 export async function reconcileWorkerExits(
   cwd: string,
   isAlive: (pid: number) => boolean = isProcessAlive,
+  finishStarts: FinishStarts = false,
 ): Promise<WorkerRecord[]> {
   const closed: WorkerRecord[] = [];
   const records = await listWorkerRecords(cwd);
@@ -2050,11 +2651,12 @@ export async function reconcileWorkerExits(
     await finishWorkerSession(record, records, cwd, isAlive);
     await settleWorkerMailbox(record, cwd);
     await settleWorkerNotice(record, cwd);
-    if (record.execution || record.stoppedAt !== null || record.pid === null || isAlive(record.pid))
-      continue;
-    const done = await closeWorker(record, undefined, cwd, true);
+    if (record.execution || record.stoppedAt !== null) continue;
+    const state = await assessWorkerProcess(record, cwd, isAlive, finishStarts);
+    if (state !== 'gone' && state !== 'never-ran') continue;
+    const done = await closeGoneWorker(record, state, cwd);
     if (!done) continue;
-    await settleWorkerNotice(done, cwd);
+    await endAttemptSession(done, cwd);
     closed.push(done);
   }
   return closed;

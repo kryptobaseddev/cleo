@@ -1058,9 +1058,8 @@ async function writeDreamWatermark(
     return;
   }
   try {
-    const { readSentientState, writeSentientState } = await import('./state.js');
-    const state = await readSentientState(statePath);
-    await writeSentientState(statePath, { ...state, dreamWatermark: watermark });
+    const { patchSentientState } = await import('./state.js');
+    await patchSentientState(statePath, { dreamWatermark: watermark });
   } catch {
     // Non-fatal: the next pass simply re-reads this window.
   }

@@ -1,46 +1,45 @@
 /**
- * Autonomous agent work loop — business logic extracted from `cleo agent work`.
+ * The loop behind `cleo agent work`.
  *
- * The CLI handler delegates here after resolving credentials and starting the
- * runtime. This module owns the poll-and-dispatch loop, LAFS envelope parsing,
- * and clean shutdown coordination.
+ * It has no way of its own to pick or start a task (T16851). With `--execute` every round is one
+ * turn of the background runner, under the project's one switch and its limits, so this loop and a
+ * daemon together never start more than that. Without it the loop only names the next task.
  *
  * @module agents/work-loop
  * @epic T9833
  * @task T10062
+ * @task T16851
  */
 
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { CleoError } from '../errors.js';
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/** Configuration for the autonomous work loop. */
+/** Configuration for the work loop. */
 export interface WorkLoopConfig {
   /** The agent ID running the loop. */
   agentId: string;
-  /** Poll interval in milliseconds (default: 30 000). */
+  /** Root of the project: its main checkout. */
+  projectRoot: string;
+  /** Pause between two rounds in milliseconds, at least {@link MIN_POLL_INTERVAL_MS}. */
   pollIntervalMs: number;
-  /** When true, tasks are executed via `orchestrate.spawn.execute`. */
+  /** Start workers, as far as the project's switch allows it. */
   executeMode: boolean;
-  /** Restrict autonomous execution to this epic ID (optional). */
+  /** Only tasks below this epic. */
   epicRestrict?: string;
-  /** Route spawns through this adapter ID (optional). */
+  /** Only when the switch names this adapter. */
   adapterRestrict?: string;
 }
 
-/** Callbacks the CLI layer provides for output and shutdown wiring. */
+/** Callbacks the CLI layer provides for output. */
 export interface WorkLoopCallbacks {
   /** Emit a human-readable info line. */
   onInfo: (message: string) => void;
   /** Emit a human-readable warning line. */
   onWarn: (message: string) => void;
-  /** Called when shutdown is requested. */
-  onShutdown?: () => void;
 }
 
 /** Summary emitted after the loop terminates. */
@@ -50,138 +49,140 @@ export interface WorkLoopSummary {
   iterations: number;
 }
 
-// ---------------------------------------------------------------------------
-// LAFS envelope parser
-// ---------------------------------------------------------------------------
-
-/**
- * Parse a LAFS envelope from raw CLI stdout.
- *
- * Handles both the minimal `{ok, r}` and full `{success, result|data}` shapes.
- *
- * @internal
- */
-function parseLafs<T = unknown>(raw: string): T | undefined {
-  const lines = raw.trim().split('\n');
-  const envLine = [...lines].reverse().find((l) => l.startsWith('{'));
-  if (!envLine) return undefined;
-  try {
-    const env = JSON.parse(envLine) as {
-      ok?: boolean;
-      r?: T;
-      success?: boolean;
-      result?: T;
-      data?: T;
-    };
-    if (env.ok === true) return env.r;
-    if (env.success === true) return (env.result ?? env.data) as T | undefined;
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// runCleo helper
-// ---------------------------------------------------------------------------
-
-/**
- * Invoke a sibling `cleo` CLI command and return its stdout.
- *
- * @param args - CLI arguments after `cleo`
- * @param timeoutMs - Execution timeout (default: 15 000)
- */
-async function runCleo(args: string[], timeoutMs = 15_000): Promise<string> {
-  const { stdout } = await execFileAsync('cleo', args, {
-    encoding: 'utf-8',
-    timeout: timeoutMs,
-  });
-  return stdout;
-}
+/** Shortest pause between two rounds. */
+export const MIN_POLL_INTERVAL_MS = 1_000;
 
 // ---------------------------------------------------------------------------
 // Work loop
 // ---------------------------------------------------------------------------
 
+/** The project's sentient state, loaded late: the CLI loads this module at every start. */
+async function readState(projectRoot: string) {
+  const { join } = await import('node:path');
+  const { readSentientState } = await import('../sentient/state.js');
+  const statePath = join(projectRoot, '.cleo', 'sentient-state.json');
+  return { statePath, state: await readSentientState(statePath) };
+}
+
+/** Why the switch does not cover what this loop was asked for, or `null`. */
+async function whyNotCovered(config: WorkLoopConfig): Promise<string | null> {
+  const { workerRunner: runner } = (await readState(config.projectRoot)).state;
+  const { adapterRestrict: adapter, epicRestrict: epic } = config;
+  if (!runner) return 'background workers are switched off';
+  if (adapter && adapter !== runner.adapter)
+    return `background workers use ${runner.adapter}, not ${adapter}`;
+  if (epic && runner.epicId && epic !== runner.epicId)
+    return `background workers may work on epic ${runner.epicId}, not on ${epic}`;
+  return null;
+}
+
 /**
- * Start the autonomous work loop and return a handle to stop it.
+ * Refuse a loop that could do nothing, before it starts.
  *
- * The loop polls for the next ready task on every `pollIntervalMs` tick. In
- * watch-only mode it announces available tasks. In conductor-loop mode it
- * actually spawns them via `cleo orchestrate spawn`.
+ * @param config - Loop parameters.
+ * @throws CleoError for a pause that is too short or no number, for an epic without open work, and with `executeMode` when the
+ *   project's switch is off or set to something else. The loop never touches that switch itself.
+ */
+export async function assertWorkLoop(config: WorkLoopConfig): Promise<void> {
+  if (!Number.isInteger(config.pollIntervalMs) || config.pollIntervalMs < MIN_POLL_INTERVAL_MS) {
+    // @sync-invariant none:input-shape a pause that is no number is refused before any write
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `--poll-interval must be a whole number of milliseconds, ${MIN_POLL_INTERVAL_MS} or more.`,
+      { fix: 'Leave it out for 30000.' },
+    );
+  }
+  const reason = config.executeMode ? await whyNotCovered(config) : null;
+  if (!reason && config.epicRestrict) {
+    const { whyNoOpenEpic } = await import('../sentient/worker-runner.js');
+    const closed = await whyNoOpenEpic(config.projectRoot, config.epicRestrict);
+    if (closed) {
+      // @sync-invariant none:input-shape an epic without open work is refused before any write
+      throw new CleoError(ExitCode.VALIDATION_ERROR, `There is nothing to work on: ${closed}.`, {
+        fix: 'Name an open epic: cleo list --type epic --status pending',
+      });
+    }
+  }
+  if (reason) {
+    // @sync-invariant none:input-shape a loop the switch does not cover is refused before any write
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `Nothing would start: ${reason}.`, {
+      fix: 'Every worker costs money. Its owner allows it with: cleo sentient workers on --adapter <name> --limit <number> --epic <id>',
+    });
+  }
+}
+
+/** One round; the line to show, if there is one. */
+async function workOnce(config: WorkLoopConfig): Promise<{ line: string; warn: boolean } | null> {
+  const { projectRoot, executeMode, epicRestrict } = config;
+  if (!executeMode) {
+    const { nextWorkerTask } = await import('../sentient/worker-runner.js');
+    const { statePath, state } = await readState(projectRoot);
+    // The task the runner would start, so the epic of its switch counts here too.
+    const within = epicRestrict ?? state.workerRunner?.epicId ?? undefined;
+    const task = await nextWorkerTask(projectRoot, statePath, within);
+    return task
+      ? { line: `Task available: ${task.id}. Pass --execute to run autonomously.`, warn: false }
+      : null;
+  }
+  const reason = await whyNotCovered(config);
+  if (reason) return { line: `nothing starts: ${reason}`, warn: true };
+  const { safeRunTick } = await import('../sentient/tick.js');
+  const { statePath } = await readState(projectRoot);
+  const { kind, taskId, detail } = await safeRunTick({
+    projectRoot,
+    statePath,
+    backgroundWork: false,
+    ...(epicRestrict ? { scopeEpicId: epicRestrict } : {}),
+  });
+  return {
+    line: `${kind}${taskId ? ` ${taskId}` : ''}: ${detail}`,
+    warn: kind === 'error' || kind === 'failure' || kind === 'stuck',
+  };
+}
+
+/**
+ * Start the work loop. The first round begins at once; the next one a pause after its end.
  *
- * @param config - Loop parameters
- * @param callbacks - Output / lifecycle callbacks
- * @returns A function that stops the loop and resolves to a summary.
+ * @param config - Loop parameters, checked with {@link assertWorkLoop}.
+ * @param callbacks - Output callbacks; the same line is not repeated round after round.
+ * @returns `stop` ends the loop, after the round under way, so that no start is cut off.
  */
 export function startWorkLoop(
   config: WorkLoopConfig,
   callbacks: WorkLoopCallbacks,
-): { stop: () => WorkLoopSummary } {
-  const { agentId, pollIntervalMs, executeMode, epicRestrict, adapterRestrict } = config;
-  const { onInfo, onWarn } = callbacks;
-
-  let inFlight = false;
+): { stop: () => Promise<WorkLoopSummary> } {
+  const { agentId, pollIntervalMs, executeMode } = config;
   let iterations = 0;
+  let shown = '';
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-  const workLoop = setInterval(async () => {
-    if (inFlight) return;
-    inFlight = true;
+  const round = async (): Promise<void> => {
     iterations += 1;
+    let said: Awaited<ReturnType<typeof workOnce>>;
     try {
-      const currentRaw = await runCleo(['current']).catch(() => '');
-      if (currentRaw.trim()) return; // task already in progress
-
-      const nextArgs = epicRestrict ? ['orchestrate', 'next', epicRestrict] : ['next'];
-      const nextRaw = await runCleo(nextArgs).catch(() => '');
-      if (!nextRaw.trim()) return;
-
-      const nextData = parseLafs<{
-        nextTask?: { id?: string; title?: string } | null;
-        id?: string;
-        title?: string;
-      }>(nextRaw);
-      const taskId =
-        nextData?.nextTask?.id ?? (typeof nextData?.id === 'string' ? nextData.id : undefined);
-
-      if (!taskId) return;
-
-      if (!executeMode) {
-        onInfo(`[${agentId}] Task available: ${taskId}. Pass --execute to run autonomously.`);
-        return;
-      }
-
-      const spawnArgs = ['orchestrate', 'spawn', taskId];
-      if (adapterRestrict) spawnArgs.push('--adapter', adapterRestrict);
-
-      const spawnRaw = await runCleo(spawnArgs, 60_000).catch((e) => {
-        onWarn(`[${agentId}] conductor-loop: spawn failed for ${taskId}: ${String(e)}`);
-        return '';
-      });
-
-      const spawnData = parseLafs<{
-        instanceId?: string;
-        taskId?: string;
-        status?: string;
-      }>(spawnRaw);
-      if (spawnData?.instanceId) {
-        onInfo(
-          `[${agentId}] conductor-loop spawned task=${taskId} instance=${spawnData.instanceId} status=${spawnData.status ?? 'unknown'}`,
-        );
-      }
-    } catch {
-      // non-fatal — loop continues
-    } finally {
-      inFlight = false;
+      said = await workOnce(config);
+    } catch (err) {
+      said = { line: err instanceof Error ? err.message : String(err), warn: true };
     }
-  }, pollIntervalMs);
+    if (said && said.line !== shown)
+      (said.warn ? callbacks.onWarn : callbacks.onInfo)(`[${agentId}] ${said.line}`);
+    shown = said?.line ?? '';
+    if (!stopped) timer = setTimeout(next, pollIntervalMs);
+  };
+  let underWay: Promise<void> = Promise.resolve();
+  const next = (): void => {
+    underWay = round();
+  };
+  next();
 
   return {
-    stop(): WorkLoopSummary {
-      clearInterval(workLoop);
-      if (executeMode) {
-        onInfo(`[${agentId}] conductor-loop shutdown after ${iterations} iterations.`);
-      }
+    async stop(): Promise<WorkLoopSummary> {
+      stopped = true;
+      clearTimeout(timer);
+      await underWay;
+      if (executeMode)
+        callbacks.onInfo(`[${agentId}] stopped after ${iterations} rounds; running workers go on.`);
       return { agentId, mode: executeMode ? 'conductor-loop' : 'watch-only', iterations };
     },
   };
