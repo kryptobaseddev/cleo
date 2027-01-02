@@ -173,6 +173,20 @@ module.exports = function defineGrammar(dialect) {
         ),
       ),
 
+      // A tag such as `String.raw` may be given escapes that say nothing.
+      template_string: $ => seq(
+        '`',
+        repeat(choice(
+          alias($._template_chars, $.string_fragment),
+          $.escape_sequence,
+          alias($._invalid_escape, $.escape_sequence),
+          $.template_substitution,
+        )),
+        '`',
+      ),
+
+      _invalid_escape: _ => token.immediate(prec(-1, /\\[xu]/)),
+
       // override original catch_clause, add optional type annotation
       catch_clause: $ => seq(
         'catch',
