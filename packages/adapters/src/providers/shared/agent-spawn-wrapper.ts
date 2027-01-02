@@ -156,16 +156,24 @@ export interface AgentSpawnArgs {
  * @param args - Arguments for the executable.
  * @param scopeId - Optional discriminator appended to the unit name (e.g. a
  *   task ID or instance ID) so concurrent sessions are addressable.
+ * @param ownGroup - Use no systemd scope: the process leads a group of its own, so that whoever
+ *   ends it can reach all it started without systemd. It has no memory limit then (T16869).
  * @returns Build result with spawn command/args and the ownership handle.
  */
 export function buildAgentSpawnArgs(
   command: string,
   args: readonly string[],
   scopeId?: string,
+  ownGroup = false,
 ): AgentSpawnArgs {
-  if (!hasSystemdRun()) {
+  if (ownGroup || !hasSystemdRun()) {
     // T12621: pgid is the expected mode off Linux, so only a Linux debug run hears about it.
-    if (!_demotionLogged && process.platform === 'linux' && process.env['CLEO_DEBUG']) {
+    if (
+      !ownGroup &&
+      !_demotionLogged &&
+      process.platform === 'linux' &&
+      process.env['CLEO_DEBUG']
+    ) {
       _demotionLogged = true;
       process.stderr.write(
         '[cleo:agent-spawn-wrapper] systemd-run unavailable — ' +

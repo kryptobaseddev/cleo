@@ -15,7 +15,6 @@ import { WORKER_OUTPUT_FILES } from '@cleocode/contracts/spawn.js';
 import { resolveStoreCleoDir } from '../paths.js';
 import { isSafeSignalTarget, killProcessGroup, ownProcessGroup } from '../resources/safe-signal.js';
 import { probePidLiveness } from '../store/pid-alive.js';
-import type { WorkerRecord } from './worker-records.js';
 
 /** How long a worker may take to end its turn and print its cost, and then to leave. */
 const ASKED_MS = 10_000;
@@ -82,44 +81,55 @@ export function removeWorkerOutput(projectRoot: string, instanceId: string): voi
 }
 
 /** Wait until nothing of the worker is left. */
-async function gone(targets: readonly number[], waitMs: number): Promise<boolean> {
+async function gone(target: number, waitMs: number): Promise<boolean> {
   for (const end = Date.now() + waitMs; ; ) {
-    if (targets.every((target) => probePidLiveness(target) === 'gone')) return true;
+    if (probePidLiveness(target) === 'gone') return true;
     if (Date.now() >= end) return false;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
 }
 
 /**
- * End a worker with its whole process group: first it is asked to end its turn, which lets it print
- * its cost, then it is told to leave, then it is killed. The caller has proved that the recorded
- * process is this worker.
+ * Whether a process leads a group of its own. Only then can everything it starts be ended with it.
  *
- * @param worker - Its record.
- * @returns `asked` or `killed`, or `null` when it could not be ended.
+ * @param pid - The process.
+ * @returns `false` also when that is not known.
+ */
+export function leadsOwnGroup(pid: number): boolean {
+  return pid > 1 && probePidLiveness(-pid) === 'alive';
+}
+
+/**
+ * End a worker with its whole process group: first it is asked to end its turn, which lets it print
+ * its cost, then the group is told to leave, then it is killed.
+ *
+ * @param pid - The worker; it leads a group of its own.
+ * @param isStill - Whether that number still is this worker, asked before every signal: in the
+ *   seconds in between it can end, and another process can get its number.
+ * @returns `asked` or `killed`, or `null` when it may still run.
  */
 export async function endWorkerProcess(
-  worker: Pick<WorkerRecord, 'pid' | 'pgid'>,
+  pid: number,
+  isStill: () => Promise<boolean>,
 ): Promise<'asked' | 'killed' | null> {
-  const { pid, pgid } = worker;
-  if (pid === null || !isSafeSignalTarget(pid, { pid: process.pid, pgid: ownProcessGroup() }))
-    return null;
-  const signal = (name: NodeJS.Signals, whole: boolean): void => {
+  if (!leadsOwnGroup(pid)) return (await gone(pid, 0)) ? 'asked' : null;
+  /** What it left in its group is its own: the group keeps the number while it has a member. */
+  const ours = async () => probePidLiveness(pid) === 'gone' || (await isStill());
+
+  if (!(await ours())) return 'asked';
+  if (isSafeSignalTarget(pid, { pid: process.pid, pgid: ownProcessGroup() }))
     try {
-      if (!(whole && pgid && killProcessGroup(pgid, name))) process.kill(pid, name);
+      process.kill(pid, 'SIGINT');
     } catch {
-      // Gone already, or not ours to signal: the look afterwards tells.
+      // Gone in this moment.
     }
-  };
-  const all = pgid ? [pid, -pgid] : [pid];
-  signal('SIGINT', false);
-  await gone([pid], ASKED_MS);
-  signal('SIGTERM', true);
-  if (await gone([pid], LEAVING_MS)) {
-    // What it left behind may ignore that, as the watcher of its time does.
-    if (pgid) signal('SIGKILL', true);
-    return (await gone(all, LEAVING_MS)) ? 'asked' : null;
-  }
-  signal('SIGKILL', true);
-  return (await gone(all, LEAVING_MS)) ? 'killed' : null;
+  await gone(pid, ASKED_MS);
+  if (!(await ours())) return 'asked';
+  if (!killProcessGroup(pid, 'SIGTERM')) return null;
+  const left = await gone(pid, LEAVING_MS);
+  if (!(await ours())) return 'asked';
+  // Also after it left: what it started, and the watcher of its time, may ignore the word to leave.
+  if (!killProcessGroup(pid, 'SIGKILL')) return null;
+  if (!(await gone(-pid, LEAVING_MS))) return null;
+  return left ? 'asked' : 'killed';
 }

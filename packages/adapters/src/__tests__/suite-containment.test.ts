@@ -118,6 +118,19 @@ afterEach(() => {
 // pgid path — CI-runnable (forced: no systemd)
 // ---------------------------------------------------------------------------
 
+it('gives a limited worker a group of its own, also where systemd answers (T16869)', () => {
+  _forceSystemdRunAvailable(true);
+  try {
+    expect(buildAgentSpawnArgs('claude', [], 'T1').ownership.mode).toBe('systemd');
+    expect(buildAgentSpawnArgs('claude', [], 'T1', true)).toMatchObject({
+      command: process.platform === 'win32' ? expect.any(String) : 'sh',
+      ownership: { mode: 'pgid' },
+    });
+  } finally {
+    _forceSystemdRunAvailable(false);
+  }
+});
+
 describe('suite-containment — pgid path (forced, no systemd required)', () => {
   let scriptPath: string | undefined;
 

@@ -1904,6 +1904,15 @@ async function executeSpawn(
                 // @sync-invariant none:local-only the process ends at the gate; its harness never runs
                 if (!admission.done) throw new Error('The background runner was switched off.');
               }
+              if (opts.byRunner) {
+                const { leadsOwnGroup } = await import('./worker-limits.js');
+                if (!leadsOwnGroup(pid)) {
+                  // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                  throw new Error(
+                    'The worker leads no process group of its own, so CLEO could not promise to end it.',
+                  );
+                }
+              }
               if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
               // A computer that slept may have lost the lock of `admit`, so an `off` may be over.
               if (opts.byRunner && !(await opts.byRunner.wanted())) {

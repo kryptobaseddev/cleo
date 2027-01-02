@@ -14,6 +14,7 @@ import { runTick } from '@cleocode/core/sentient/tick';
 import { enableWorkerRunner, workerRunnerStatus } from '@cleocode/core/sentient/worker-runner';
 import { bridgeSpawnAdapter, spawnRegistry } from '@cleocode/core/spawn/adapter-registry';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnGroup } from './helpers/process-groups.js';
 import { addTask, CLI, holder, root, run, useRaceProject } from './helpers/start-race.js';
 
 useRaceProject();
@@ -185,7 +186,9 @@ describe.skipIf(process.platform === 'win32')('the limits of a background worker
     expect(readdirSync(join(root, '.cleo/worker-output'))).not.toContain(
       (await record('T7001'))?.instanceId,
     );
-    expect((await status()).line).toContain('Each at most $1.5 and 30 minutes.');
+    expect((await status()).line).toContain(
+      'At most about $1.5 and 30 minutes per worker, 10 start(s) a day, so about $15 a day.',
+    );
 
     // One that says nothing is unknown, not free.
     await vi.waitFor(async () => {
@@ -279,6 +282,21 @@ describe.skipIf(process.platform === 'win32')('the limits of a background worker
     },
     120_000,
   );
+
+  it('sends no further signal once the number belongs to another process', async () => {
+    const { endWorkerProcess } = await import('@cleocode/core/orchestrate/worker-limits');
+    const other = spawnGroup('/bin/sh', ['-c', "trap '' INT; sleep 60 & wait; wait"], {
+      cwd: root,
+      stdio: 'ignore',
+    });
+    const pid = other.pid ?? 0;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    let asked = 0;
+    await endWorkerProcess(pid, async () => ++asked === 1);
+    expect(asked).toBe(2);
+    expect(alive(pid)).toBe(true);
+    expect(other.signalCode).toBeNull();
+  }, 60_000);
 
   it('off --now leaves a worker alone that somebody started by hand', async () => {
     const answer = await orchestrateSpawnExecute('T7001', 'claude-code', undefined, root);

@@ -345,7 +345,13 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
       // cleo.slice scope (systemd-run --user --scope ...).
       // On non-Linux or without systemd, falls back to pgid (detached+setsid).
       // The ownership handle records the scope unit name or pgid for reaping.
-      const spawnBuild = buildAgentSpawnArgs('claude', claudeArgs, instanceId);
+      const spawnBuild = buildAgentSpawnArgs(
+        'claude',
+        claudeArgs,
+        instanceId,
+        // Its time limit ends the whole group, so it must lead one.
+        context.workerLimits !== undefined,
+      );
 
       // For the systemd path: the child of systemd-run is NOT detached (systemd
       // manages the scope lifecycle).  For the pgid path: we use detached:true

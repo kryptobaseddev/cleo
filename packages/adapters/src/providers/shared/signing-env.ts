@@ -127,15 +127,15 @@ const GATE_ACK_MS = 10_000;
  * Shell text that ends this process after a time, whoever started it and whether or not that one
  * still lives (T16869). It runs beside the harness in the same process group: first it asks the
  * harness to end its turn, which lets it print its cost, then the group, then it kills the group.
+ * While it runs it is a member of that group, so the system gives the number to nobody else.
  */
 const TIME_LIMIT = [
   "( trap '' INT TERM HUP; exec </dev/null >/dev/null 2>&1; n=0",
-  'group() { kill -s "$1" -- "-$$" || kill -s "$1" "$$"; }',
   'while kill -0 "$$"; do',
   'if [ "$n" -lt "$limit" ]; then sleep 1; n=$((n+1)); continue; fi',
   'echo "$limit" > "$note"; kill -s INT "$$"; i=0',
   'while [ "$i" -lt 10 ] && kill -0 "$$"; do sleep 1; i=$((i+1)); done',
-  'group TERM; sleep 3; group KILL; exit',
+  'kill -s TERM -- "-$$"; sleep 3; kill -s KILL -- "-$$"; exit',
   'done ) &',
 ]
   .join('\n')

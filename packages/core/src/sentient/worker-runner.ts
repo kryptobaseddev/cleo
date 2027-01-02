@@ -120,6 +120,11 @@ function recentStarts(records: readonly WorkerRecord[]): { runner: number; other
   return { runner: byRunner, others: recent.length - byRunner };
 }
 
+/** What all its workers of one day may use together, in US dollars; an estimate like its parts. */
+function mostPerDay({ maxUsd, perDay }: WorkerRunnerSwitch): number {
+  return Number((maxUsd * perDay).toFixed(2));
+}
+
 /** What the workers of the runner used that ended in the last 24 hours, or still run. */
 export interface RecentUse {
   /** Sum of the known figures in US dollars, by the harness's own estimate. */
@@ -251,7 +256,7 @@ async function runnerLine(
     `${runner.adapter}, ${runner.epicId ? `epic ${runner.epicId}` : 'EVERY ready task'},`,
     `${open} of at most ${runner.limit}${lane} run now,`,
     `${recent.runner} of ${runner.perDay} started in 24 hours${others}.`,
-    `Each at most $${runner.maxUsd} and ${runner.maxMinutes} minutes.`,
+    `At most about $${runner.maxUsd} and ${runner.maxMinutes} minutes per worker, ${runner.perDay} start(s) a day, so about $${mostPerDay(runner)} a day.`,
     useInWords(use),
     ...(ticks(state)
       ? []
@@ -429,7 +434,11 @@ export async function endRunnerWorkers(
         const record = (await listWorkerRecords(projectRoot)).find((r) => r.recordId === recordId);
         if (!record || record.stoppedAt !== null) return { taskId, instanceId, how: 'asked' };
         const state = await assessWorkerProcess(record, projectRoot);
-        if (state === 'running') how = await endWorkerProcess(record);
+        if (state === 'running' && record.pid !== null)
+          how = await endWorkerProcess(
+            record.pid,
+            async () => (await assessWorkerProcess(record, projectRoot)) === 'running',
+          );
         else if (state === 'gone' || state === 'never-ran') how = 'asked';
         if (how !== null || state === 'running' || Date.now() >= end) break;
         await new Promise((resolve) => setTimeout(resolve, 200));
@@ -483,6 +492,8 @@ export interface WorkerRunnerStatus {
   recentStarts: { runner: number; others: number };
   /** What its workers used in the last 24 hours. */
   recentUse: RecentUse;
+  /** About what all its workers of one day may use together, in US dollars; `null` while it is off. */
+  mostUsdPerDay: number | null;
   /** Tasks it starts only after `cleo sentient workers retry`. */
   held: { taskId: string; reason: string }[];
   /** Tasks it passes over for now: their start was refused, or is tried again later. */
@@ -548,6 +559,7 @@ export async function workerRunnerStatus(
     })),
     recentStarts: recentStarts(records),
     recentUse: recentUse(records),
+    mostUsdPerDay: runner && mostPerDay(runner),
     held: keptOpen
       .filter(({ until }) => until === NEVER)
       .map(({ taskId, reason }) => ({ taskId, reason })),

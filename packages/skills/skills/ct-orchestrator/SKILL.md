@@ -395,9 +395,10 @@ are closed without a command. For other adapters, and on Windows, a cut-off star
 **Background workers (T16849, T16869)**: off by default. `cleo sentient workers on --adapter claude-code
 --limit 2 --max-usd 2 --epic T1500` lets the sentient ticks start the ready tasks below that epic by themselves;
 `--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
-without the owner's word. `--max-usd` has no default: it is what one worker may use by Claude
-Code's own estimate, and its last answer can pass it. `--max-minutes` (default 30) ends a worker with
-its whole process group, also when nothing of CLEO runs any more; its task is then held. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
+without the owner's word. `--max-usd` has no default: it is about what one worker may use, by
+Claude Code's own estimate, and its last answer can pass it. The status line names the sum for a day. `--max-minutes` (default 30) ends a worker with
+its whole process group, also when nothing of CLEO runs any more; its task is then held. Such a
+worker runs without a systemd scope, and so without its memory limit, in a process group of its own. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
 every open worker record of the project, also those started by hand; the lane limit
 (`orchestrate.maxPerLane`, 2) applies as well, and the line says so when it is the lower one. A start by hand at the same moment can give one more.
 Order: by priority, then by the number of the id; a task comes after its open subtasks. Left out are
