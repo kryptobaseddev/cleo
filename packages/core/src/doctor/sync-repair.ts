@@ -33,6 +33,7 @@ import { type RepairReport, repairSuspectTables } from '../store/sync/repair.js'
 import { activeReplica, listReplicas } from '../store/sync/replica.js';
 import { readDeviceRegistry } from '../store/sync/replica-registry.js';
 import { UNDO_BUDGET_BYTES } from '../store/sync/sequencing.js';
+import type { HeldDeletes, UnrecordedDelete } from '../store/sync/unrecorded-deletes.js';
 
 /** What `cleo doctor sync-journal` reports. */
 export interface SyncRepairResult {
@@ -56,6 +57,15 @@ export interface SyncRepairResult {
    * they could beat a newer edit on another device (T16418). Not pushed yet.
    */
   readonly rebindAtRisk: readonly UnsentRebindRow[];
+  /**
+   * Deletes an older CLEO recorded for rows that were only missing here, not
+   * sent yet (T16784). The next push takes them out and the rows come back;
+   * one that is in a package already (`packedIn`) stops the push before it.
+   */
+  readonly unrecordedDeletes: {
+    readonly counts: readonly HeldDeletes[];
+    readonly rows: ReadonlyArray<Pick<UnrecordedDelete, 'table' | 'uid' | 'why' | 'packedIn'>>;
+  };
   /**
    * New replica ids an older CLEO gave this store because its undo was full
    * (T16418), as far as this device's registry knows. What it sent then may
@@ -104,6 +114,7 @@ export async function runSyncRepair(
       undoWarning: null,
       syncDisabled: null,
       rebindAtRisk: [],
+      unrecordedDeletes: { counts: [], rows: [] },
       undoBudgetRebinds: [],
     };
   }
@@ -111,12 +122,14 @@ export async function runSyncRepair(
   const { readStoreSyncStream } = await import('../cloud/nexus-cloud-status.js');
   const { unsentRebindRows } = await import('../store/sync/reconcile.js');
   const { describeUndoBudget } = await import('../store/sync/undo-waiting.js');
+  const { countDeletes, unrecordedDeletes } = await import('../store/sync/unrecorded-deletes.js');
   const read = async (
     db: DatabaseSync,
     report: RepairReport,
     restored: readonly RestoredRows[] = [],
   ): Promise<SyncRepairResult> => {
     const { undo, disabled } = await readStoreSyncStream(db, scope, null, dbPath);
+    const deletes = unrecordedDeletes(db);
     return {
       dbPath,
       storeExists: true,
@@ -128,6 +141,10 @@ export async function runSyncRepair(
       undoWarning: describeUndoBudget(undo),
       syncDisabled: disabled ?? null,
       rebindAtRisk: unsentRebindRows(db),
+      unrecordedDeletes: {
+        counts: countDeletes(deletes),
+        rows: deletes.map(({ table, uid, why, packedIn }) => ({ table, uid, why, packedIn })),
+      },
       undoBudgetRebinds: undoBudgetRebinds(db, scope),
     };
   };

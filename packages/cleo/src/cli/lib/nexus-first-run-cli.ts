@@ -208,13 +208,29 @@ export function nexusFirstRunSummary(login: NexusLoginResult, r: NexusFirstRunRe
  * an unattended run with a redirected CLEO home install nothing.
  */
 async function runAgentMbxSetupCli(args: Args): Promise<NexusAgentMbxSetupResult | null> {
-  const { isHomeRedirected, setUpBundledAgentMbx } = await import(
+  const { isHomeRedirected, maintainExistingAgentMbx, setUpBundledAgentMbx } = await import(
     '@cleocode/core/orchestrate/agentmbx-host'
   );
   const asked = args['read-only'] === true ? 'never' : consentOf(args);
   // The set-up changes the agents and the services of the real home, wherever CLEO keeps its data.
   const elsewhere = asked === 'unattended' && isHomeRedirected();
   const consent = elsewhere ? 'never' : asked;
+  const maintained = await maintainExistingAgentMbx({
+    confirm: async (plan) => {
+      if (consent !== 'prompt') return consent !== 'never';
+      const io = new ReadlineWizardIO(process.stdin, process.stderr);
+      try {
+        return await io.confirm(
+          `Update the existing AgentMBX in place? ${terminalSafe(plan.reason)}. Existing mail and signed policies stay.`,
+          true,
+        );
+      } finally {
+        io.close();
+      }
+    },
+    onStart: () => process.stderr.write('Updating AgentMBX in place (this can take a minute)...\n'),
+  });
+  if (maintained) return maintained;
   const setup = await setUpBundledAgentMbx({
     confirm: async () => {
       if (consent !== 'prompt') return consent !== 'never';
@@ -260,7 +276,8 @@ export async function runAgentMbxLinkCli(
   if (!login.device) return null;
   try {
     const setup = await runAgentMbxSetupCli(args);
-    if (setup && !setup.installed) {
+    // An AgentMBX that was here before can be linked, also when it could not be updated.
+    if (setup && !setup.installed && setup.kind !== 'upgrade') {
       const { state, reason, fix } = setup;
       return {
         state: state === 'declined' ? 'skipped' : 'failed',
@@ -296,8 +313,14 @@ export function agentMbxLinkWarnings(r: NexusAgentMbxLinkResult | null): string[
   if (r === null) return [];
   const repair = r.fix ? `; repair: ${terminalSafe(r.fix)}` : '';
   const lines: string[] = [];
+  if (r.setup?.kind === 'upgrade' && r.setup.state !== 'done') {
+    const { reason, fix } = r.setup;
+    lines.push(
+      `warning: AgentMBX needs attention: ${terminalSafe(reason ?? 'unknown')} (W_AGENTMBX_SETUP); repair: ${terminalSafe(fix ?? '')}\n`,
+    );
+  }
   // One that installed nothing is the reason of the link below.
-  if (r.setup?.state === 'failed' && r.setup.installed) {
+  else if (r.setup?.state === 'failed' && r.setup.installed) {
     const { reason, fix } = r.setup;
     lines.push(
       `warning: AgentMBX is not wholly set up: ${terminalSafe(reason ?? 'unknown')} (W_AGENTMBX_SETUP); repair: ${terminalSafe(fix ?? '')}\n`,
@@ -355,6 +378,8 @@ export async function runAgentMbxDoctorFix(): Promise<void> {
  */
 export function agentMbxSetupNote(r: NexusAgentMbxLinkResult | null): string {
   const setup = r?.setup;
+  if (setup?.kind === 'upgrade' && setup.state === 'done')
+    return `AgentMBX was updated in place from ${terminalSafe(setup.previousVersion ?? 'unknown')} to ${terminalSafe(setup.version ?? 'unknown')}. The upgrade did not request a new policy or mailbox. Restart affected harness sessions if they still use old tools.`;
   if (!setup?.command) return '';
   const agents = setup.restart;
   const parts = [

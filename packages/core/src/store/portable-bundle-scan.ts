@@ -380,6 +380,28 @@ function matchExcludedDir(relPath: string, name: string, rules: SectionRules): s
   return null;
 }
 
+/**
+ * Whether the walk of a root leaves a path out, by its name alone: an excluded folder, a sidecar or
+ * never-exported file, or a secret.
+ *
+ * @param relPath - Path relative to the root.
+ * @param rules - Section rules.
+ * @returns `true` when no export with these rules carries a file at that path.
+ * @task T16798
+ */
+export function leftOutByRules(relPath: string, rules: SectionRules): boolean {
+  const parts = relPath.split('/');
+  const name = parts.pop() ?? '';
+  return (
+    parts.some(
+      (dir, i) => matchExcludedDir(parts.slice(0, i + 1).join('/'), dir, rules) !== null,
+    ) ||
+    EXCLUDED_FILE_SUFFIXES.some(([suffix]) => name.endsWith(suffix)) ||
+    matchExcludedFile(relPath, rules) !== null ||
+    rules.secretRemedy(relPath) !== null
+  );
+}
+
 /** Record a symlink: kept when its target stays inside the root, else excluded. */
 function classifySymlink(scan: SectionScan, root: string, relPath: string, abs: string): void {
   let target = '<unreadable>';

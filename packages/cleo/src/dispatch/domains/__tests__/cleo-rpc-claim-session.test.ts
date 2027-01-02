@@ -10,6 +10,7 @@
  * lands on the remote caller's session, never the host's ambient one.
  */
 
+import { runWithConnectionHandle } from '@cleocode/core/sessions/connection-session-handle';
 import {
   createTestDb,
   seedTasks,
@@ -162,6 +163,42 @@ describe('cleo-rpc tasks.claim / tasks.unclaim with a resolved caller session (T
       env.accessor,
     );
     expect(completed.task.status).toBe('done');
+  });
+
+  it.each([
+    ['released', null],
+    ['handed to another agent with a reservation', 'other@host'],
+    ['held by another session whose claim expired', undefined],
+  ])('T16850 refuses a late remote done with the right epoch on a task that is %s', async (_, reserveFor) => {
+    const rpc = handler();
+    if (reserveFor === undefined) {
+      await env.accessor.claimTask('T001', { sessionId: SES_HOST, agentId: null, mode: 'acquire' });
+      await env.accessor.updateTaskFields('T001', { leaseExpiresAt: '2000-01-01T00:00:00.000Z' });
+    } else {
+      expect((await rpc.handle(rpcReq('claim', 'k-late'), AUTH)).status).toBe('ok');
+      await env.accessor.unclaimTask('T001', {
+        sessionId: SES_REMOTE,
+        ...(reserveFor && {
+          reserveFor,
+          reserveUntil: new Date(Date.now() + 60_000).toISOString(),
+        }),
+      });
+    }
+    const before = await env.accessor.loadSingleTask('T001');
+    expect(before?.claim?.epoch ?? before?.claimEpoch).toBe(1);
+    // A remote done needs a signed ticket, so this enters where the handler dispatches it. The
+    // epoch of the fence is not the caller's to send.
+    for (const sent of [{}, { fencedEpoch: 1 }]) {
+      const params = { taskId: 'T001', expectedEpoch: 1, ...sent };
+      const late = await runWithConnectionHandle(
+        'conn-late',
+        () => new TasksHandler().mutate('complete', params),
+        SES_REMOTE,
+      );
+      expect(late.success).toBe(false);
+      expect(late.error?.message).toMatch(/has no claim held by|is claimed by/);
+    }
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
   });
 
   it('fences add-batch to the current parent epoch', async () => {

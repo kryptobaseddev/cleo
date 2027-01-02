@@ -333,6 +333,90 @@ describe('cloud whoami (E2)', () => {
     expect(JSON.stringify(result)).not.toContain('cnx_d1_');
   });
 
+  it('reads the inherited account preference with the same device credential without applying it', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () => ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toEqual({
+      desired: 'yolo',
+      source: 'account',
+      status: 'selected',
+      effective: 'not-verified',
+    });
+    expect(server.calls.map((c) => [c.method, c.url.pathname])).toEqual([
+      ['GET', '/v1/whoami'],
+      ['GET', '/v1/account/preferences'],
+    ]);
+    expect(server.calls.every((c) => c.auth === `Bearer ${token}`)).toBe(true);
+  });
+
+  it('prefers explicit device autonomy without reading the account', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () =>
+        ok({ ...whoami, device: { ...deviceView, policy: { autonomy: 'strict' } } }),
+      '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: 'strict', source: 'device' });
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it('preserves local policy when the override is unavailable or the device differs', async () => {
+    await signIn();
+    for (const device of [
+      deviceView,
+      { ...deviceView, policy: { autonomy: 'new-mode' } },
+      { ...deviceView, deviceId: OTHER_DEVICE, policy: { autonomy: null } },
+      { ...deviceView, state: 'revoked', policy: { autonomy: 'yolo' } },
+    ]) {
+      const server = mockServer({
+        '/v1/whoami': () => ok({ ...whoami, device }),
+        '/v1/account/preferences': () => ok({ autonomy: 'yolo' }),
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+      expect(server.calls).toHaveLength(1);
+    }
+  });
+
+  it('preserves local policy when the account is not the device owner', async () => {
+    await signIn();
+    const server = mockServer({
+      '/v1/whoami': () =>
+        ok({
+          ...whoami,
+          user: { ...whoami.user, id: OTHER_DEVICE },
+          device: { ...deviceView, policy: { autonomy: 'yolo' } },
+        }),
+    });
+    const result = await nexusCloudWhoami(opts(server.fetch));
+    expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it('preserves local policy for null, an older API or denied preference read', async () => {
+    await signIn();
+    for (const response of [
+      () => ok({ autonomy: null }),
+      () => ok({}),
+      () => ok({ autonomy: 'new-mode' }),
+      () => fail(404, 'E_NOT_FOUND'),
+      () => fail(403, 'E_FORBIDDEN'),
+    ]) {
+      const server = mockServer({
+        '/v1/whoami': () =>
+          ok({ ...whoami, device: { ...deviceView, policy: { autonomy: null } } }),
+        '/v1/account/preferences': response,
+      });
+      const result = await nexusCloudWhoami(opts(server.fetch));
+      expect(result.autonomyPreference).toMatchObject({ desired: null, source: 'preserve-local' });
+    }
+  });
+
   it('refuses with E_NEXUS_DEVICE_REQUIRED when CLEO_NEXUS_DEVICE=0', async () => {
     process.env[NEXUS_DEVICE_ENV] = '0';
     const server = mockServer({});
@@ -980,6 +1064,33 @@ describe('cloud status (E3, §4.4)', () => {
       global: ['replica-mismatch'],
     });
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
+  });
+
+  it('T16797 a retired global store is named with its way on, and a live one of this device counts first', async () => {
+    const { status, homeRow } = await readyStores();
+    const retired = { ...homeRow, retiredAt: '2026-10-09T00:00:01.000Z' };
+    const rows: Array<typeof homeRow & { retiredAt: string | null }> = [retired];
+    const read = () =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok(status),
+            '/v1/account/home/replicas': () => ok({ replicas: rows, stream: homeHead }),
+          }).fetch,
+        ),
+      );
+    const alone = await read();
+    expect(alone.verdict).toBe('attention');
+    expect(alone.global?.retiredAt).toBe(retired.retiredAt);
+    const said = alone.warnings.find((w) => w.code === 'W_NEXUS_REPLICA_RETIRED')?.message;
+    expect(said).toContain(`global store (replica ${homeRow.replicaId})`);
+    expect(said).toContain(`since ${retired.retiredAt}`);
+    expect(said).toContain('Nothing is lost while this store stays as it is');
+
+    rows.push({ ...homeRow, replicaId: OTHER_GLOBAL_REPLICA, retiredAt: null });
+    const both = await read();
+    expect(both.global?.replicaId).toBe(OTHER_GLOBAL_REPLICA);
+    expect(both.warnings.map((w) => w.code)).not.toContain('W_NEXUS_REPLICA_RETIRED');
   });
 
   it('T15624 checks server genesis after a reset and handles a sequence-zero checkpoint', async () => {

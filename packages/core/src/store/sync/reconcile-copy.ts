@@ -100,10 +100,12 @@ import {
 } from './reconcile.js';
 import { genesisColumn, genesisPhys } from './repair.js';
 import { activeReplica, RECONCILE_DUE_KEY, reconcileDue } from './replica.js';
+import { recordRetirement, retiredReplicas } from './retire.js';
 import { fieldHlcsOf, type RowMetaFull, type RowMetaRow, readRowMetaFull } from './row-meta.js';
 import { hasTable } from './schema.js';
 import { dropDeviceOnlyChanges, type SealOptions, sealPending } from './sealer.js';
 import { canonicalJson } from './sealer-values.js';
+import { type HeldDeletes, holdUnrecordedDeletes } from './unrecorded-deletes.js';
 
 /** Options for {@link reconcileCopy}. */
 export interface ReconcileCopyOptions {
@@ -170,6 +172,8 @@ export interface ReconcileCopyReport {
   readonly resent: number;
   /** Rows of unsent changes whose table stays on this computer now: left out of what is sent, still here (T16703). */
   readonly keptHere: ReadonlyArray<{ table: string; rows: number }>;
+  /** Unsent deletes of rows that were only missing here: not sent again, the rows come back (T16784). */
+  readonly heldDeletes: readonly HeldDeletes[];
   /** Rows an older CLEO left with values the stream does not explain, each kept as an open conflict (`received.ts`). */
   readonly undecided: number;
   /** The `rebind` frame (rule 3). */
@@ -283,6 +287,7 @@ export function reconcileCopy(
     // written. The rows are compared as they stood before them.
     let resent = 0;
     let keptHere: ReconcileCopyReport['keptHere'] = [];
+    let heldDeletes: ReconcileCopyReport['heldDeletes'] = [];
     let unsent: RewoundUnsent | null = null;
     // Rows edited here after the stream deleted them, with that edit's HLC (T13392).
     const revived = new Map<string, string>();
@@ -298,6 +303,7 @@ export function reconcileCopy(
       resent = adoptUnsentTxns(db, merged, { scope: o.scope, stream: o.stream, replica });
       // Taken over, they are in no package any more, so what must stay here can be left out.
       keptHere = dropDeviceOnlyChanges(db, o.scope);
+      heldDeletes = holdUnrecordedDeletes(db, o.scope, replica);
       unsent = rewindUnsent(db, api, {
         scope: o.scope,
         stream: o.stream,
@@ -692,6 +698,10 @@ export function reconcileCopy(
     );
     keepWaitingTxns(db, merged, o.stream);
     writeStreamCursor(db, o.stream, o.mergedCursor, nowIso);
+    // The position jumps over the retirements since the file was written (T16781).
+    for (const r of retiredReplicas(merged, o.stream, { includeUnconfirmed: true }).values()) {
+      recordRetirement(db, o.stream, { ...r, replica: r.replicaId });
+    }
     db.prepare('DELETE FROM _sync_meta WHERE key = ?').run(RECONCILE_DUE_KEY);
     return {
       adoptedFields,
@@ -704,6 +714,7 @@ export function reconcileCopy(
       deleted,
       resent,
       keptHere,
+      heldDeletes,
       undecided: received?.undecided.size ?? 0,
       frame,
     };

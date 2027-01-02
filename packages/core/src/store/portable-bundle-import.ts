@@ -50,7 +50,12 @@ import {
   STREAM_FORMAT_VERSION,
 } from './backup-crypto.js';
 import { type CredentialTargets, reentryFor, unsealCredentials } from './credential-transfer.js';
-import { allSections, computeManifestHash, PortableBundleError } from './portable-bundle.js';
+import {
+  allSections,
+  computeManifestHash,
+  NewerBundleError,
+  PortableBundleError,
+} from './portable-bundle.js';
 import {
   isUnderRoot,
   relocateDatabase,
@@ -257,7 +262,21 @@ async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest>
   if (!fs.existsSync(manifestPath)) {
     throw new PortableBundleError('E_BUNDLE_FORMAT', 'manifest.json is missing from the bundle');
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as PortableBundleManifest;
+  let manifest: PortableBundleManifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as PortableBundleManifest;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // @sync-invariant none:local-only A staged bundle that cannot be read is refused before any row changes.
+    throw new PortableBundleError('E_BUNDLE_FORMAT', 'manifest.json is not valid JSON');
+  }
+  if (
+    manifest.format === 'cleo-portable-bundle' &&
+    Number.parseInt(manifest.manifestVersion, 10) > 2
+  ) {
+    // @sync-invariant none:local-only A bundle of a newer CLEO is refused before any row changes.
+    throw new NewerBundleError(manifest.manifestVersion);
+  }
   if (manifest.format !== 'cleo-portable-bundle' || !manifest.manifestVersion?.startsWith('2.')) {
     throw new PortableBundleError(
       'E_BUNDLE_FORMAT',

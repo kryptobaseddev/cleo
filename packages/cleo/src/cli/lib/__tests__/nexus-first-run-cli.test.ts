@@ -39,9 +39,11 @@ const ensureAgentMbxLinked = vi.fn();
 vi.mock('@cleocode/core/cloud/nexus-agentmbx-link.js', () => ({ ensureAgentMbxLinked }));
 
 const setUpBundledAgentMbx = vi.fn();
+const maintainExistingAgentMbx = vi.fn();
 const isHomeRedirected = vi.fn();
 vi.mock('@cleocode/core/orchestrate/agentmbx-host', () => ({
   isHomeRedirected,
+  maintainExistingAgentMbx,
   setUpBundledAgentMbx,
 }));
 
@@ -132,6 +134,7 @@ beforeEach(() => {
     .mockReset()
     .mockResolvedValue({ state: 'skipped', reason: 'agentmbx is not installed', hostId: null });
   setUpBundledAgentMbx.mockReset().mockResolvedValue(null);
+  maintainExistingAgentMbx.mockReset().mockResolvedValue(null);
   isHomeRedirected.mockReset().mockReturnValue(false);
   runNexusFirstRun
     .mockReset()
@@ -414,6 +417,53 @@ describe('first set-up of the bundled AgentMBX (T16649)', () => {
     expect(summary).toContain(note);
     expect(summary).toContain(
       'AgentMBX 0.5.131 was installed: its command at /h/agentmbx, a background service for this computer only, the app ~/Applications/AgentMBX.app, mail tools in Claude Code, Codex. To undo it: "/h/agentmbx" setup --uninstall --yes',
+    );
+  });
+
+  it('links an in-place upgrade without exposing fresh-install undo', async () => {
+    const updated = {
+      kind: 'upgrade',
+      state: 'done',
+      installed: true,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+      reason: null,
+      restart: [],
+    };
+    maintainExistingAgentMbx.mockResolvedValueOnce(updated);
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login({ yes: true });
+    expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: updated });
+    const summary = agentMbxLinkSummary({
+      ...LINKED,
+      setup: { ...updated, kind: 'upgrade', state: 'done' },
+    });
+    expect(summary).toContain('updated in place from 0.5.131 to 0.5.132');
+    expect(summary).not.toContain('--uninstall');
+  });
+
+  it.each([
+    'failed',
+    'declined',
+  ] as const)('links an existing install whose update %s, and reports the update', async (state) => {
+    const kept = {
+      kind: 'upgrade',
+      state,
+      installed: false,
+      previousVersion: '0.5.131',
+      version: '0.5.131',
+      reason: 'the old daemon still runs',
+      restart: [],
+      fix: 'restart it',
+    };
+    maintainExistingAgentMbx.mockResolvedValueOnce(kept);
+    ensureAgentMbxLinked.mockResolvedValueOnce(LINKED);
+    await login({ yes: true });
+    expect(setUpBundledAgentMbx).not.toHaveBeenCalled();
+    expect(envelope().data.agentmbx).toEqual({ ...LINKED, setup: kept });
+    expect(err()).toContain(
+      'warning: AgentMBX needs attention: the old daemon still runs (W_AGENTMBX_SETUP); repair: restart it\n',
     );
   });
 
