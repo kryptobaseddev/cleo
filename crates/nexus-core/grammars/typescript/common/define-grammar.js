@@ -366,6 +366,11 @@ module.exports = function defineGrammar(dialect) {
           ),
           $._semicolon,
         ),
+        seq(
+          'export',
+          'default',
+          field('declaration', alias($._default_function_signature, $.function_signature)),
+        ),
         seq('export', '=', $.expression, $._semicolon),
         seq('export', 'as', 'namespace', $.identifier, $._semicolon),
       ),
@@ -427,6 +432,13 @@ module.exports = function defineGrammar(dialect) {
         optional('async'),
         'function',
         field('name', $.identifier),
+        $._call_signature,
+        choice($._semicolon, $._function_signature_automatic_semicolon),
+      ),
+
+      _default_function_signature: $ => seq(
+        optional('async'),
+        'function',
         $._call_signature,
         choice($._semicolon, $._function_signature_automatic_semicolon),
       ),

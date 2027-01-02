@@ -1,0 +1,38 @@
+==================
+default export of a signature
+==================
+
+export default function (a: string): void;
+
+---
+
+(program
+  (export_statement
+    (function_signature
+      (formal_parameters
+        (required_parameter
+          (identifier)
+          (type_annotation
+            (predefined_type))))
+      (type_annotation
+        (predefined_type)))))
+
+==================
+default export of a function
+==================
+
+export default function (a: string): void {}
+
+---
+
+(program
+  (export_statement
+    (function_expression
+      (formal_parameters
+        (required_parameter
+          (identifier)
+          (type_annotation
+            (predefined_type))))
+      (type_annotation
+        (predefined_type))
+      (statement_block))))
