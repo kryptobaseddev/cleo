@@ -16,7 +16,8 @@ import type { BrainCompactHit } from '@cleocode/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // Text search only: no embedding model decides an order here.
-vi.mock('../brain-similarity.js', () => ({
+vi.mock('../brain-similarity.js', async (original) => ({
+  ...(await original<typeof import('../brain-similarity.js')>()),
   MEANING_HITS: 5,
   searchesWithProvider: () => true,
   searchSimilarAfterWords: vi.fn(async () => ({ results: [] })),
