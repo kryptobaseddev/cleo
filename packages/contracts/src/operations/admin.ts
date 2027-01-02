@@ -1846,6 +1846,8 @@ export interface AdminCleanupResult {
   archivedRows?: number;
   /** Archive file path created (when applicable). */
   archivePath?: string;
+  /** Nonfatal audit retention failure. No audit rows were deleted. */
+  pruneError?: 'archive_failed' | 'prune_failed';
 }
 
 // ---------------------------------------------------------------------------

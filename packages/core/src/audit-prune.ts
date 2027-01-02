@@ -11,25 +11,37 @@
  * @task T5339
  */
 
-import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  createReadStream,
+  existsSync,
+  promises as fs,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createGzip } from 'node:zlib';
+import { isDeepStrictEqual } from 'node:util';
+import { createGunzip, createGzip } from 'node:zlib';
 import type { LoggingConfig } from '@cleocode/contracts';
-import { and, lt, notInArray, type SQL, sql } from 'drizzle-orm';
+import type { AdminCleanupResult } from '@cleocode/contracts/operations/admin';
+import { and, inArray, lt, notInArray, type SQL, sql } from 'drizzle-orm';
 import { getLogger } from './logger.js';
 import { getCleoDir } from './paths.js';
 import { AC_BINDINGS_PRUNED_ACTION } from './store/ac-binding-prune.js';
 import type { auditLog } from './store/schema/audit.js';
-import type { tasksAuditLog } from './store/schema/cleo-project/audit.js';
+import type { TasksAuditLogRow, tasksAuditLog } from './store/schema/cleo-project/audit.js';
 
 const log = getLogger('prune');
 
+/** Archive and deletion totals for one retention pass. */
 export interface PruneResult {
   rowsArchived: number;
   rowsDeleted: number;
   archivePath?: string;
+  pruneError?: AdminCleanupResult['pruneError'];
 }
 
 /**
@@ -104,30 +116,87 @@ export function auditPruneCondition(table: PrunableAuditTable, cutoff: string): 
   return condition;
 }
 
+/** Publish one private archive and verify its complete JSONL stream before pruning. */
+async function archiveAuditRows(
+  cleoDir: string,
+  rows: TasksAuditLogRow[],
+): Promise<string | undefined> {
+  const directory = join(cleoDir, 'backups', 'logs');
+  await fs.mkdir(directory, { recursive: true });
+  const date = new Date().toISOString().slice(0, 10);
+  const path = join(directory, `audit-${date}-${randomUUID()}.jsonl.gz`);
+  const temporary = `${path}.tmp`;
+  const expected = createHash('sha256');
+  function* lines() {
+    for (const row of rows) {
+      const line = `${JSON.stringify(row)}\n`;
+      expected.update(line);
+      yield line;
+    }
+  }
+
+  const file = await fs.open(temporary, 'wx', 0o600);
+  try {
+    await pipeline(Readable.from(lines()), createGzip(), file.createWriteStream({ flush: true }));
+    // Even a repeated ID must never replace an earlier archive.
+    if (existsSync(path)) return undefined;
+    await fs.rename(temporary, path);
+  } finally {
+    await file.close();
+    await fs.rm(temporary, { force: true });
+  }
+  if (process.platform !== 'win32') {
+    const dir = await fs.open(directory, 'r');
+    try {
+      await dir.sync();
+    } finally {
+      await dir.close();
+    }
+  }
+
+  const actual = createHash('sha256');
+  let count = 0;
+  await pipeline(
+    createReadStream(path),
+    createGunzip(),
+    new Writable({
+      write(chunk: Buffer, _encoding, next) {
+        actual.update(chunk);
+        for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) count++;
+        next();
+      },
+    }),
+  );
+  if (count !== rows.length || !actual.digest().equals(expected.digest())) {
+    return undefined;
+  }
+  return path;
+}
+
 /**
- * Prune old audit_log rows from tasks.db.
+ * Prune old project audit rows.
  *
  * 1. If auditRetentionDays is 0 or undefined, skip age-based pruning.
  * 2. Compute cutoff timestamp from auditRetentionDays, clamped up to
  *    {@link AUDIT_RETENTION_FLOOR_DAYS}: the deletes sync to every device.
- * 3. If archiveBeforePrune, select rows older than cutoff and write to
- *    .cleo/backups/logs/audit-YYYY-MM-DD.jsonl.gz.
- * 4. Delete rows older than cutoff from audit_log.
+ * 3. Unless explicitly disabled, publish and verify a unique archive.
+ * 4. Recheck eligibility and delete only unchanged rows in a single transaction.
  *
  * Rows whose action is in {@link AUDIT_PRUNE_EXEMPT_ACTIONS} are never
  * selected, archived or deleted (T12790).
  *
  * Idempotent — safe to call multiple times.
- * Never throws — returns zero counts on any error.
+ * Never throws. Reports a prune error and zero deletions on failure.
  *
  * @param cleoDir  - Absolute path to .cleo directory
  * @param config   - LoggingConfig with auditRetentionDays and archiveBeforePrune
  */
 export async function pruneAuditLog(cleoDir: string, config: LoggingConfig): Promise<PruneResult> {
+  const result: PruneResult = { rowsArchived: 0, rowsDeleted: 0 };
   try {
     if (!config.auditRetentionDays || config.auditRetentionDays <= 0) {
       log.debug('auditRetentionDays is 0 or unset; skipping audit prune');
-      return { rowsArchived: 0, rowsDeleted: 0 };
+      return result;
     }
 
     const days = Math.max(config.auditRetentionDays, AUDIT_RETENTION_FLOOR_DAYS);
@@ -141,65 +210,59 @@ export async function pruneAuditLog(cleoDir: string, config: LoggingConfig): Pro
 
     const db = await getDb(projectRoot);
 
-    // Select rows to prune
-    const oldRows = await db.select().from(auditLog).where(auditPruneCondition(auditLog, cutoff));
-
-    if (oldRows.length === 0) {
-      log.debug('No audit_log rows older than cutoff; nothing to prune');
-      return { rowsArchived: 0, rowsDeleted: 0 };
+    const eligible = auditPruneCondition(auditLog, cutoff);
+    if (config.archiveBeforePrune === false) {
+      result.rowsDeleted = Number(db.delete(auditLog).where(eligible).run().changes);
+      return result;
     }
 
-    let archivePath: string | undefined;
-    let rowsArchived = 0;
-
-    // Archive before pruning (if enabled)
-    if (config.archiveBeforePrune) {
-      try {
-        const archiveDir = join(cleoDir, 'backups', 'logs');
-        mkdirSync(archiveDir, { recursive: true });
-
-        const dateStamp = new Date().toISOString().slice(0, 10);
-        archivePath = join(archiveDir, `audit-${dateStamp}.jsonl.gz`);
-
-        // Build JSONL content: one JSON object per line
-        const lines = oldRows.map((row) => JSON.stringify(row));
-        const jsonlContent = lines.join('\n') + '\n';
-
-        // Gzip compress and write via streaming pipeline
-        const gzip = createGzip();
-        const outStream = createWriteStream(archivePath);
-        const inStream = Readable.from([jsonlContent]);
-
-        await pipeline(inStream, gzip, outStream);
-
-        rowsArchived = oldRows.length;
-        log.info(
-          { archivePath, rowsArchived },
-          `Archived ${rowsArchived} audit rows to ${archivePath}`,
-        );
-      } catch (archiveErr) {
-        // Archive failure must NOT prevent pruning — log and continue
-        log.warn({ err: archiveErr }, 'Failed to archive audit rows; continuing with deletion');
-        archivePath = undefined;
+    const rows = db.select().from(auditLog).where(eligible).all();
+    if (rows.length === 0) return result;
+    try {
+      const path = await archiveAuditRows(cleoDir, rows);
+      if (!path) {
+        log.warn('Audit archive collision or content mismatch. Keeping rows.');
+        return { ...result, pruneError: 'archive_failed' };
       }
+      result.archivePath = path;
+      result.rowsArchived = rows.length;
+    } catch (err) {
+      log.warn({ err }, 'Audit archive failed verification or could not be written. Keeping rows.');
+      return { ...result, pruneError: 'archive_failed' };
     }
 
-    // Delete prunable rows
-    await db.delete(auditLog).where(auditPruneCondition(auditLog, cutoff)).run();
-
-    log.info(
-      { rowsDeleted: oldRows.length, cutoff },
-      `Pruned ${oldRows.length} audit_log rows older than ${cutoff}`,
+    // Archive I/O runs outside the writer lock. Compare every column again under it.
+    result.rowsDeleted = db.transaction(
+      (tx) => {
+        let deleted = 0;
+        const batchSize = 500;
+        for (let offset = 0; offset < rows.length; offset += batchSize) {
+          const batch = rows.slice(offset, offset + batchSize);
+          const snapshot = new Map(batch.map((row) => [row.id, row]));
+          const current = tx
+            .select()
+            .from(auditLog)
+            .where(inArray(auditLog.id, [...snapshot.keys()]))
+            .all();
+          const ids = current
+            .filter((row) => isDeepStrictEqual(row, snapshot.get(row.id)))
+            .map((row) => row.id);
+          if (ids.length === 0) continue;
+          const change = tx
+            .delete(auditLog)
+            .where(and(eligible, inArray(auditLog.id, ids)))
+            .run();
+          deleted += Number(change.changes);
+        }
+        return deleted;
+      },
+      { behavior: 'immediate' },
     );
-
-    return {
-      rowsArchived,
-      rowsDeleted: oldRows.length,
-      archivePath,
-    };
+    log.info({ ...result, cutoff }, 'Pruned audit log');
+    return result;
   } catch (err) {
-    log.warn({ err }, 'audit log pruning failed');
-    return { rowsArchived: 0, rowsDeleted: 0 };
+    log.warn({ err }, 'Audit log pruning failed');
+    return { ...result, pruneError: 'prune_failed' };
   }
 }
 
