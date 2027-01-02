@@ -398,6 +398,27 @@ describe('T16857 AC2: what the core holds', () => {
     expect(sources.filter((source) => names.has(source))).toEqual([]);
   });
 
+  it('leaves no trace of a link that it takes away, nor of a past', () => {
+    const at = LATEST;
+    let [cut, emptied] = [0, 0];
+    for (const history of [true, false]) {
+      const { inForce, stored } = resolve(records, { reader: 'admin', history, at });
+      for (const [index, record] of inForce.entries()) {
+        const whole = Object.keys(stored[index]);
+        const gone = [
+          ...(history ? [] : ['revision', 'change']),
+          ...(record.links ? [] : ['links']),
+        ];
+        expect(Object.keys(record)).toEqual(whole.filter((key) => !gone.includes(key)));
+        expect(record.links).not.toEqual([]);
+        if (!record.links && stored[index].links) emptied += 1;
+        else if (record.links?.length < stored[index].links?.length) cut += 1;
+      }
+    }
+    expect(emptied).toBeGreaterThan(0);
+    expect(cut).toBeGreaterThan(0);
+  });
+
   it('has pairs that look the same to a reader without the past', () => {
     for (const { left, right } of buildPairs()) {
       const seen = ({ records: all }) =>

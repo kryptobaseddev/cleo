@@ -298,13 +298,17 @@ export function readable(records, reader, denied = []) {
     (reader === 'admin' || newest.get(entryOf(record))?.audience.includes(reader) === true);
 }
 
-/** A record with only the links that keep() allows. Without any left it looks as if it had none. */
-export function withLinks(record, keep) {
-  const links = record.links?.filter(keep);
-  if (!links || links.length === record.links.length) return record;
-  const { links: _, ...rest } = record;
-  return links.length > 0 ? { ...rest, links } : rest;
-}
+/**
+ * A record with only the links that keep() allows, and with every key in its old place. Without
+ * any left there is no such key, as in a record that never had a link.
+ */
+export const withLinks = (record, keep) =>
+  Object.fromEntries(
+    Object.entries(record).flatMap(([key, value]) => {
+      const kept = key === 'links' ? value.filter(keep) : value;
+      return key === 'links' && kept.length === 0 ? [] : [[key, kept]];
+    }),
+  );
 
 /**
  * What holds at a moment for a reader. In force is the highest published revision that has
@@ -314,8 +318,13 @@ export function withLinks(record, keep) {
  *
  * LINKS. A record comes without the links that this reader may not follow: those to an entry
  * that is missing, hidden, denied, erased or not yet begun and, without history, to one that is
- * no longer in force. Nothing tells that a link was left out. asSeen does this to any record.
- * The same holds for every reader, admin too: a link to nowhere stands in the stored file only.
+ * no longer in force. Nothing tells that a link was left out. The same holds for every reader,
+ * admin too: a link to nowhere stands in the stored file only.
+ *
+ * PAST. Without history a record comes without its revision and its change, which would tell
+ * that there was something before. It is named by scope and id.
+ *
+ * asSeen does both to any record. stored has the records in force as they are in the files.
  */
 export function resolve(records, { reader, at, history = true, denied }) {
   const may = readable(records, reader, denied);
@@ -331,18 +340,25 @@ export function resolve(records, { reader, at, history = true, denied }) {
     record !== undefined &&
     !['withdraw', 'erase'].includes(record.change) &&
     !(record.valid_until && Date.parse(record.valid_until) <= now);
-  const asSeen = (record) =>
-    withLinks(record, (link) => {
+  const asSeen = (record) => {
+    const { revision: _, change: __, ...present } = record;
+    return withLinks(history ? record : present, (link) => {
       const target = top.get(entryOf(link));
       return history ? target !== undefined && target.change !== 'erase' : holds(target);
     });
+  };
   const inForce = written.filter((record) => top.get(entryOf(record)) === record && holds(record));
   const proposals = written.filter((record) => {
     const current = top.get(entryOf(record));
     if (record.change !== 'propose' || !history) return false;
     return holds(current) && current.revision === record.base;
   });
-  return { inForce: inForce.map(asSeen), proposals: proposals.map(asSeen), asSeen };
+  return {
+    inForce: inForce.map(asSeen),
+    proposals: proposals.map(asSeen),
+    asSeen,
+    stored: inForce,
+  };
 }
 
 const jsonLines = (items) => items.map((item) => `${JSON.stringify(item)}\n`).join('');

@@ -21,6 +21,7 @@
  * lines and prose are plain. codes and grouped are examples of dense views: marks with a
  * legend, and a heading for what several entries share. knowledge-check.mjs explains how back
  * is used. A record is named by scope, id and revision, and a proposal has change: "propose".
+ * Without history there is neither revision nor change: resolve() takes them away.
  */
 import { canonical, encode, entryOf, readable, recordIn, resolve } from './knowledge-set.mjs';
 
@@ -35,9 +36,9 @@ export function readFiles(files, { id, scope, revision, reader, history = true, 
   const wanted = (record) => record.id === id && record.scope === scope;
   const { inForce, asSeen } = resolve(records, { reader, history, at, denied });
   const now = inForce.find(wanted);
-  if (revision === undefined || !history) {
-    return now && (revision ?? now.revision) === now.revision ? encode(now) : null;
-  }
+  if (revision === undefined) return now ? encode(now) : null;
+  // Who may not know of a past cannot ask for a revision, and learns nothing by trying.
+  if (!history) return null;
   const may = readable(records, reader, denied);
   const old = records.find((record) => wanted(record) && record.revision === revision);
   const isThere = old && may(old) && Date.parse(old.recorded) <= Date.parse(at);
@@ -75,9 +76,10 @@ const filled = (record) =>
       ([, value]) => (value !== undefined && value?.length !== 0) || value === '',
     ),
   );
+const numberOf = (digits) => (digits ? Number(digits) : undefined);
 /** Lines that a view could have written itself, after any line break that there is. */
 const LOOKALIKE =
-  /(?:^|[\n\r\u0085\u2028\u2029])(?:## |[-+*] .*[/"]|[gp]\/\S+@\d|PROPOSAL |@\d+ |= |\((?:Holds|no text|\w+, revision )|\[About |\x60{3}|~\d*$|\d+ bytes that are no text$)/;
+  /(?:^|[\n\r\u0085\u2028\u2029])(?:## |[-+*] .*[/"]|[gp]\/\S+ [DFLPOTM]|PROPOSAL |@\d* |= |\((?:Holds|no text|\w+, (?:revision|by) )|\[About |\x60{3}|~\d*$|\d+ bytes that are no text$)/;
 /** A text, between fences when it could be taken for something else. */
 function framed(text) {
   if (!LOOKALIKE.test(text)) return text;
@@ -158,7 +160,7 @@ const NOTICE = 'OPEN PROPOSAL, not in force: ';
 const PROSE_HEAD = new RegExp(
   [
     `(?<![^\\n])## (?:${NOTICE})?(?<scope>project|global)/(?<id>[^\\s:]+): (?<title>[^\\n]*)\\n`,
-    `\\((?<kind>\\w+), revision (?<revision>\\d+), (?<done>\\w+) by (?<author>[^\\n]+) on (?<recorded>\\S+)\\)\\n`,
+    `\\((?<kind>\\w+), (?:revision (?<revision>\\d+), (?<done>\\w+) )?by (?<author>[^\\n]+) on (?<recorded>\\S+)\\)\\n`,
     '(?:\\(Holds(?: from (?<valid_from>\\S+?))?(?: until (?<valid_until>\\S+?))?\\.\\)\\n)?\\n',
   ].join(''),
   'g',
@@ -172,7 +174,8 @@ const prose = {
       const proofs = (record.evidence ?? []).map(
         ({ source, quote }) => `- ${source}: "${quote}"\n`,
       );
-      const facts = `${record.kind}, revision ${record.revision}, ${DONE[record.change]} by ${record.author} on ${record.recorded}`;
+      const done = record.revision && `revision ${record.revision}, ${DONE[record.change]} `;
+      const facts = `${record.kind}, ${done ?? ''}by ${record.author} on ${record.recorded}`;
       const from = record.valid_from ? ` from ${record.valid_from}` : '';
       const until = record.valid_until ? ` until ${record.valid_until}` : '';
       const holds = from || until ? `(Holds${from}${until}.)\n` : '';
@@ -199,7 +202,7 @@ const prose = {
       ({ done, revision, ...rest }, links, proofs) =>
         filled({
           ...rest,
-          revision: Number(revision),
+          revision: numberOf(revision),
           change: turned(DONE)[done],
           links: inLines(links, '- (\\w+) (\\w+)/(\\S+)', ['type', 'scope', 'id']),
           evidence: inLines(proofs, '- ([^\\n]*?): "([^\\n]*)"', ['source', 'quote']),
@@ -245,14 +248,15 @@ const TITLE = '\\n= (?<title>[^\\n]*)\\n';
 const HELD = '(?: >(?<valid_from>\\S+))?(?: <(?<valid_until>\\S+))?';
 
 const CODES_HEAD = new RegExp(
-  `(?<![^\\n])(?:PROPOSAL )?(?<scope>[gp])/(?<id>\\S+)@(?<revision>\\d+) (?<kind>[DFLPOTM])(?<change>[+~!^<?]) (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}${TITLE}`,
+  `(?<![^\\n])(?:PROPOSAL )?(?<scope>[gp])/(?<id>[^\\s@]+)(?:@(?<revision>\\d+))? (?<kind>[DFLPOTM])(?<change>[+~!^<?])? (?<author>[^\\n]+?) (?<recorded>\\d\\S+)${HELD}${TITLE}`,
   'g',
 );
 const codes = {
   view: viewWith((inForce, proposals) => {
     const one = (record, label) => {
-      const name = `${SCOPES[record.scope]}/${record.id}@${record.revision}`;
-      const marks = KINDS[record.kind] + CHANGES[record.change];
+      const revision = record.revision ? `@${record.revision}` : '';
+      const name = `${SCOPES[record.scope]}/${record.id}${revision}`;
+      const marks = KINDS[record.kind] + (CHANGES[record.change] ?? '');
       const head = `${label}${name} ${marks} ${record.author} ${record.recorded}${held(record)}`;
       return (
         head +
@@ -276,7 +280,7 @@ const codes = {
         scope: turned(SCOPES)[head.scope],
         kind: turned(KINDS)[head.kind],
         change: turned(CHANGES)[head.change],
-        revision: Number(head.revision),
+        revision: numberOf(head.revision),
         links: linksIn(links).map(({ type, scope, id }) => ({
           type: turned(LINKS)[type],
           scope: turned(SCOPES)[scope],
@@ -289,13 +293,13 @@ const codes = {
 
 const GROUP = /^## (project|global) (\w+)$/;
 const GROUPED_HEAD = new RegExp(
-  `(?<![^\\n])(?:(?<heading>## (?:project|global) \\w+)\\n|PROPOSAL (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d+) (?<change>[a-z]+) (?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)${TITLE}`,
+  `(?<![^\\n])(?:(?<heading>## (?:project|global) \\w+)\\n|PROPOSAL (?<scope>\\w+) (?<kind>\\w+) )?@(?<revision>\\d*) (?:(?<change>${Object.keys(CHANGES).join('|')}) )?(?<author>[^\\n]+?) (?<minute>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d)${HELD} (?<id>\\S+)${TITLE}`,
   'g',
 );
 const grouped = {
   view: viewWith((inForce, proposals) => {
     const one = (record) =>
-      `@${record.revision} ${record.change} ${record.author} ${record.recorded.slice(0, 16)}${held(record)} ${record.id}` +
+      `@${record.revision ? `${record.revision} ${record.change}` : ''} ${record.author} ${record.recorded.slice(0, 16)}${held(record)} ${record.id}` +
       bodyOf(record);
     const groups = Map.groupBy(inForce, ({ scope, kind }) => `${scope} ${kind}`);
     return [
@@ -312,7 +316,7 @@ const grouped = {
         ...head,
         scope: head.scope ?? scope,
         kind: head.kind ?? kind,
-        revision: Number(revision),
+        revision: numberOf(revision),
         recorded: `${minute}:00Z`,
         links: linksIn(links),
         evidence: proofsIn(proofs),
@@ -348,14 +352,17 @@ function valuesOf(record) {
   };
 }
 const nameOf = (record) =>
-  `${entryOf(record)}@${record.revision}${record.change === 'propose' ? ' proposed' : ''}`;
+  entryOf(record) +
+  (record.revision === undefined ? '' : `@${record.revision}`) +
+  (record.change === 'propose' ? ' proposed' : '');
 
 /**
  * Compares what a text gives back with what it has to show, field by field. Digests, the
  * audience and the base of a proposal are not compared.
  *
- * @returns {{values: number, same: number, left_out: number, wrong: object[]}} wrong: what is
- *   different, invented, doubled or shown although it must not be.
+ * @returns {{values: number, same: number, left_out: number, entries: number,
+ *   texts_left_out: number, wrong: object[]}} wrong: what is different, invented, doubled or
+ *   shown although it must not be. texts_left_out: entries whose text is not there.
  */
 export function compareBack(expected, got) {
   const wrong = [];
@@ -365,12 +372,13 @@ export function compareBack(expected, got) {
     if (given.has(name)) wrong.push({ record: name, what: 'twice' });
     given.set(name, record);
   }
-  let [values, equal, leftOut] = [0, 0, 0];
+  let [values, equal, leftOut, textsLeftOut] = [0, 0, 0, 0];
   for (const record of expected) {
     const name = nameOf(record);
     const other = given.get(name);
     const shown = other ? valuesOf(other) : {};
     given.delete(name);
+    if (record.text !== undefined && shown.text === undefined) textsLeftOut += 1;
     for (const [field, value] of Object.entries(valuesOf(record))) {
       if (value !== undefined) values += 1;
       if (value === shown[field]) equal += Number(value !== undefined);
@@ -379,7 +387,8 @@ export function compareBack(expected, got) {
     }
   }
   for (const name of given.keys()) wrong.push({ record: name, what: 'not to be shown' });
-  return { values, same: equal, left_out: leftOut, wrong };
+  const counts = { entries: expected.length, texts_left_out: textsLeftOut };
+  return { values, same: equal, left_out: leftOut, ...counts, wrong };
 }
 
 /**

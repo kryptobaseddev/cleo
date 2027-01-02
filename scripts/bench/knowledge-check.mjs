@@ -9,7 +9,8 @@
  *                                       give more than so many bytes
  * and, of these, what it offers:
  *   get(bytes, sha256) -> file or null  one file by its address, old revisions too
- *   read(bytes, {scope, id, revision?, reader, history, at}) -> file or null, or {record, touched}
+ *   read(bytes, {scope, id, revision?, reader, history, at, denied?})
+ *                                       -> file or null, or {record, touched}
  *                                       touched: how many packed bytes it looked at; get may
  *                                       tell it in the same way.
  *                                       Without revision: the one in force. null for what
@@ -41,7 +42,11 @@
  * stays as its author wrote it.
  *
  * history is the right to see what is no longer in force. It is apart from what the reader may
- * see now.
+ * see now. Without it a record comes without its revision and its change, which would tell that
+ * there was something before: it is named by scope/id. To ask for a revision then gives null.
+ *
+ * touched is for whoever measures. A host must not give it to a reader: how many bytes were
+ * looked at can tell of a record that is hidden.
  *
  * As a program (--command) it is called as below. A store is a file or a folder.
  *   <cmd> pack <dir> <store>            dir: one file for each, named by its SHA-256
@@ -77,16 +82,19 @@
  *                share of the values is told. What it does show must be right
  *   not proven   there is no back
  *   failed       something is missing without being named, or is wrong
- * This is asked on the set and on its twin, which has other letters: a module that knows the
- * core cannot give back what does not stand in the text. Its size is told.
+ * This is asked on the set and on its twin, which has other letters. back can read the code of its
+ * module and of this folder and no other file, and it can write nothing. The share of whole texts
+ * that a view leaves out stands apart from the share of values, where one text counts no more
+ * than one date. Marks that say the opposite of what back makes of them are found by no program:
+ * the report prints three entries beside their records, for a person to compare.
  * What a text says besides the values (legend, headings, sentences) is printed in full as
- * fixed_words, collected on the core and on 1000. A person reads and approves it with --approve; advice on how to answer does not
- * belong there, and no program can judge that. Whether anybody understands a view is for
- * knowledge-ask.mjs to find out.
+ * fixed_words, collected on the core and on 1000. A person reads and approves it with --approve;
+ * advice on how to answer does not belong there, and no program can judge that. Whether anybody
+ * understands a view is for knowledge-ask.mjs to find out.
  *
  * Packing runs in one process and the rest in another, each in an empty folder of its own, so
- * that nothing kept in memory or beside the file can carry the records. A candidate or a back
- * that hides them elsewhere on the disk is not found out; read its source.
+ * that nothing kept in memory or beside the file can carry the records. A store that hides them
+ * elsewhere on the disk is not found out; read its source.
  *
  * Each ability is supported, failed or not supported. What is missing never counts as
  * failed and never as passed. Abilities and their checks:
@@ -108,9 +116,9 @@
  *                 the new ones in the order of the changes, none twice
  *   rights        read_rights, view_hidden (the same text as if the hidden records, and all
  *                 links to them, had never been there), view_no_past (without history the same
- *                 as if there had never been a past), view_revoked (the same as if an entry had never been there, when
- *                 it was chosen, by name or second name, and then denied), pairs (the same from
- *                 sets that differ in their past)
+ *                 as if there had never been a past), view_revoked (the same as if an entry had
+ *                 never been there, when it was chosen, by name or second name, and then
+ *                 denied), pairs (the same from sets that differ in their past)
  *   withdrawal    read_not_in_force
  *   stale         stale_told
  *   past_state    state_exact (the whole store after each of several saves), state_unknown
@@ -519,7 +527,7 @@ async function serveCandidate(reference) {
   });
 }
 
-export function moduleDriver(reference, folder, { quiet = false } = {}) {
+export function moduleDriver(reference, folder, { quiet = false, sealed = false } = {}) {
   const waiting = new Map();
   const peak = { pack: null, use: null };
   const children = {};
@@ -529,7 +537,7 @@ export function moduleDriver(reference, folder, { quiet = false } = {}) {
     if (children[role]) return children[role];
     const child = fork(SELF, ['serve', JSON.stringify(reference)], {
       cwd: join(folder, role),
-      execArgv: [],
+      execArgv: sealed ? sealOf(reference) : [],
       serialization: 'advanced',
       stdio: ['ignore', 'ignore', quiet ? 'ignore' : 'inherit', 'ipc'],
     });
@@ -1044,12 +1052,11 @@ async function checkReads(driver, file, { records }, limits) {
     may: readable(records, viewer.reader),
     asSeen: resolve(records, { ...viewer, at: LATEST }).asSeen,
   }));
-  const last = new Set(resolve(records, { reader: 'admin', at: LATEST }).inForce.map(keyOf));
   for (const record of spread(records, limits.reads)) {
     const { id, scope, revision } = record;
     for (const { viewer, may, asSeen } of viewers) {
       const query = { id, scope, revision, ...viewer, at: LATEST };
-      const allowed = may(record) && (viewer.history || last.has(keyOf(record)));
+      const allowed = may(record) && viewer.history;
       if (!allowed) await one('rights', query, null);
       else await one(old.has(keyOf(record)) ? 'old' : 'exact', query, encode(asSeen(record)));
     }
@@ -1084,6 +1091,15 @@ async function checkReads(driver, file, { records }, limits) {
       await one('time', { ...query, at: recorded }, may(record) ? encode(asSeen(record)) : null);
     }
   }
+  // The right to an entry was taken away: it is not there, and no link leads to it.
+  const linking = resolve(records, { ...VIEWERS.A, at: LATEST }).inForce.filter(({ links }) => links);
+  for (const { scope, id, links } of spread(linking, Math.min(4, limits.reads))) {
+    const query = { scope, id, ...VIEWERS.A, at: LATEST, denied: [entryOf(links[0])] };
+    const { inForce } = resolve(records, query);
+    const rest = inForce.find((record) => entryOf(record) === entryOf({ scope, id }));
+    await one('rights', query, encode(rest));
+    await one('rights', { ...query, scope: links[0].scope, id: links[0].id }, null);
+  }
   await one(
     'rights',
     { id: 'no-such-entry', scope: 'project', revision: 1, ...VIEWERS.A, at: LATEST },
@@ -1103,11 +1119,8 @@ async function checkReads(driver, file, { records }, limits) {
   };
 }
 
-/**
- * What a view comes from: the digest and the size of its module, with the modules beside it
- * that it loads. Those of this folder are not counted.
- */
-export function identify({ module, view }) {
+/** The module of a view with the modules beside it that it loads, without those of this folder. */
+function filesBehind({ module, view }) {
   const name = view ?? module;
   const own = dirname(SELF);
   const isOurs = isPlain({ ...VIEWS, ...BASELINES }, name) || name.startsWith('broken:');
@@ -1120,10 +1133,30 @@ export function identify({ module, view }) {
       if (!path.startsWith(own) && dirname(path) !== resolvePath(own, '../lib')) files.add(path);
     }
   }
+  return [...files];
+}
+/**
+ * The flags for a process that reads code only: the module and the code of this folder, but no
+ * file of records, and nothing that another process wrote. It can write nothing and start nothing.
+ */
+function sealOf(reference) {
+  const own = dirname(SELF);
+  const code = readdirSync(own).filter((name) => /^knowledge-.*\.mjs$/.test(name));
+  const files = [
+    ...filesBehind(reference),
+    ...code.map((name) => join(own, name)),
+    resolvePath(own, '../lib/is-main.mjs'),
+  ];
+  return ['--permission', ...files.map((file) => `--allow-fs-read=${file}`)];
+}
+/** What a view comes from: the digest and the size of its module. */
+export function identify(reference) {
+  const name = reference.view ?? reference.module;
+  const files = filesBehind(reference);
   const content = [...files].map((file) => readFileSync(file));
   return {
     name,
-    is_store: !view,
+    is_store: !reference.view,
     sha256: sha256(content.map(sha256).join()),
     bytes: Buffer.concat(content).length,
   };
@@ -1140,17 +1173,31 @@ async function newView(newDriver, files, query) {
   }
 }
 
+/**
+ * Three entries with much to show, each alone as the view shows it, beside its record. Marks that
+ * say the opposite of what back makes of them can be seen here, and by no program.
+ */
+function examplesOf(texts) {
+  const alone = texts.filter(({ query, shown, isTwin }) => !isTwin && query.ids && shown.length === 1);
+  const byName = new Map(alone.map((one) => [entryOf(one.shown[0]), one]));
+  return [...byName.values()]
+    .sort((a, b) => Object.keys(b.shown[0]).length - Object.keys(a.shown[0]).length)
+    .slice(0, 3)
+    .map(({ text, shown: [record] }) => ({ text, record }));
+}
+
 /** Gives every text back in a process of its own, and compares it with the records. */
 async function proveView(newBack, texts) {
-  const sum = { texts: texts.length, values: 0, same: 0, left_out: 0, wrong: [] };
+  const counts = { values: 0, same: 0, left_out: 0, entries: 0, texts_left_out: 0 };
+  const sum = { texts: texts.length, ...counts, wrong: [] };
   const queue = [...texts];
   const work = async () => {
     for (let one = queue.shift(); one; one = queue.shift()) {
       const { text, query, shown } = one;
       const child = newBack();
       try {
-        const { wrong, ...counts } = compareBack(shown, (await child.back(text, query)).value);
-        for (const [name, count] of Object.entries(counts)) sum[name] += count;
+        const { wrong, ...found } = compareBack(shown, (await child.back(text, query)).value);
+        for (const [name, count] of Object.entries(found)) sum[name] += count;
         sum.wrong.push(...wrong.map((fault) => ({ ...fault, query })));
       } catch (error) {
         sum.wrong.push({ error: error.message, query });
@@ -1210,7 +1257,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
   // The same set without its past must look the same to who may not know that there is one.
   for (const at of spread(momentsOf(records), Math.min(4, limits.moments))) {
     const query = { ...VIEWERS.A_without_history, at };
-    const now = await open(filesOf(files, resolve(records, query).inForce));
+    const { stored } = resolve(records, query);
+    const now = await open(withoutPast(filesOf(files, stored), new Set(stored.map(entryOf))));
     await alike('view_no_past', now, query, await show(file, query));
     await driver.close(now);
   }
@@ -1302,6 +1350,8 @@ async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGo
     status,
     leaves_out: leavesOut && String(leavesOut).slice(0, 200),
     share_of_values: proof && proof.same / proof.values,
+    share_of_texts_left_out: proof && proof.texts_left_out / proof.entries,
+    examples: examplesOf(texts),
     bytes: bytesOf(twin !== null),
     bytes_of_this_set: bytesOf(false),
     fixed_words: { for_an_empty_set: empty, lines: fixed },
@@ -1328,6 +1378,13 @@ function filesOf(files, records) {
   const wanted = new Set(records.flatMap((record) => [keyOf(record), record.body?.sha256]));
   return files.filter((file) => wanted.has(nameOf(file)));
 }
+/** Files of records in force as if each had been written once and never changed. */
+const withoutPast = (files, names) =>
+  files.map((file) => {
+    const record = recordIn(file);
+    const first = { ...record, revision: 1, change: 'create' };
+    return record ? encode(withLinks(first, (link) => names.has(entryOf(link)))) : file;
+  });
 /** The files of a set as if some entries had never been there: no record of them and no link. */
 function withoutEntries(files, records, gone) {
   const rest = records.filter((record) => !gone.has(entryOf(record)));
@@ -2161,11 +2218,11 @@ export async function checkCandidate(
   const { size } = set.manifest;
   const quiet = size === 'unseen';
   let drivers = 0;
-  const newDriver = (who = candidate) => {
+  const newDriver = (who = candidate, sealed = false) => {
     drivers += 1;
     const own = join(folder, String(drivers));
     for (const role of ['pack', 'use']) mkdirSync(join(own, role), { recursive: true });
-    return who.command ? commandDriver(who, own, { quiet }) : moduleDriver(who, own, { quiet });
+    return who.command ? commandDriver(who, own, { quiet }) : moduleDriver(who, own, { quiet, sealed });
   };
   const shownBy = candidate.command ? { module: 'jsonl', view: candidate.view } : candidate;
   const driver = newDriver();
@@ -2219,7 +2276,7 @@ export async function checkCandidate(
       view: [
         VIEW_CHECKS,
         () =>
-          checkViews(driver, () => newDriver(shownBy), set, twin, tries, {
+          checkViews(driver, () => newDriver(shownBy, true), set, twin, tries, {
             leavesOut,
             canGoBack: offers.has('back'),
           }),
@@ -2276,6 +2333,7 @@ export async function checkCandidate(
         view.tokens = count((await driver.view(file, query)).value);
       }
       if (!['core', '1000'].includes(size)) delete view.fixed_words;
+      if (size !== 'core') delete view.examples;
       report.view = { ...view, module: identify(shownBy), ...(quiet && { leaves_out: undefined }) };
     }
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
@@ -2432,6 +2490,9 @@ export function inAll(reports, approve = []) {
       status: view,
       module: first.module,
       share_of_values: Math.min(...reports.map((report) => report.view?.share_of_values ?? 0)),
+      share_of_texts_left_out: Math.max(
+        ...reports.map((report) => report.view?.share_of_texts_left_out ?? 0),
+      ),
       fixed_words_approved: approved,
       fixed_words: {
         sha256: digest,

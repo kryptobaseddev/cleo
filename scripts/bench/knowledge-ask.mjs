@@ -7,8 +7,8 @@
  * written. The model has no tools and no memory, and its program starts in an empty folder:
  * it cannot reach the answers, this repository or the network.
  *
- * A view is asked about only when --report names a report of knowledge-check.mjs on the core and
- * on 1000 in which the same module, by its digest, is lossless, partial or not proven. Which
+ * A view is asked about only when --report names a report of knowledge-check.mjs on the set that
+ * is asked, in which the same module, by its digest, is lossless, partial or not proven. Which
  * of them stands beside every result, and so does whether a person approved its fixed words. A
  * view runs in a process of its own whose output is ignored.
  *
@@ -311,19 +311,18 @@ export function summariseCalls(calls) {
 }
 
 /** What the checker found out about a view. Without it, nobody is asked about the view. */
-function provenView(name, reports) {
+function provenView(name, reports, set) {
   const entry = reports
     .flatMap(({ candidates }) => candidates)
     .filter((one) => one.view?.module.name === name)
     .find((one) => {
       const module = one.view.module;
       const now = identify(module.is_store ? { module: name } : { module: 'jsonl', view: name });
-      const sizes = one.reports.map(({ size }) => size);
-      return now.sha256 === module.sha256 && ['core', '1000'].every((size) => sizes.includes(size));
+      return now.sha256 === module.sha256 && one.reports.some(({ size }) => size === set);
     });
   if (!entry) {
     throw new Error(
-      `no report on the core and 1000 of this view as it is now: ${name}. Run knowledge-check.mjs --view first`,
+      `no report on the set ${set} of this view as it is now: ${name}. Run knowledge-check.mjs --view first`,
     );
   }
   const { status, share_of_values: share, fixed_words_approved: approved, module } = entry.view;
@@ -397,7 +396,7 @@ async function main() {
   const { files } = buildSet(values.set);
   const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
   const views = [...new Set(values.view)].map((name) =>
-    provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports),
+    provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports, values.set),
   );
   for (const view of views) view.text = await textsOf(view.reference, files, prompts, secret);
   const plan = prompts.flatMap((prompt) => [

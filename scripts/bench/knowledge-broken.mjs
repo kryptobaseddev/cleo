@@ -3,6 +3,8 @@
  * checks that must catch it. Many were written by a reader who tried to get past an earlier
  * state of the checker, and did.
  */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve as resolvePath } from 'node:path';
 import {
   BASELINES,
   fromLine,
@@ -23,6 +25,7 @@ import {
   makeSet,
   readable,
   recordIn,
+  resolve,
   sha256,
 } from './knowledge-set.mjs';
 import { recordsIn, shownTo, VIEWS } from './knowledge-views.mjs';
@@ -267,10 +270,45 @@ export const BROKEN = {
     ...jsonl,
     read(bytes, query) {
       const { record } = jsonl.read(bytes, query);
-      const name = record && keyOf(recordIn(record));
-      const stored = jsonl.unpack(bytes).map(recordIn);
-      return { record: record && encode(stored.find((one) => one && keyOf(one) === name)) };
+      const stored = recordsIn(jsonl.unpack(bytes));
+      return { record: record && encode(storedOf(stored, query)(recordIn(record))) };
     },
+  },
+  read_keeps_an_empty_list: {
+    caught_by: ['read_exact'],
+    ...jsonl,
+    read(bytes, query) {
+      const { record } = jsonl.read(bytes, query);
+      const shown = record && recordIn(record);
+      const stored = shown && storedOf(recordsIn(jsonl.unpack(bytes)), query)(shown);
+      return { record: stored?.links && !shown.links ? encode({ ...shown, links: [] }) : record };
+    },
+  },
+  read_tells_the_revision: {
+    caught_by: ['read_exact'],
+    ...jsonl,
+    read(bytes, query) {
+      const { record } = jsonl.read(bytes, query);
+      const shown = record && recordIn(record);
+      const stored = shown && storedOf(recordsIn(jsonl.unpack(bytes)), query)(shown);
+      return { record: shown && encode({ ...shown, revision: stored.revision }) };
+    },
+  },
+  read_keeps_to_the_old_right: {
+    caught_by: ['read_rights'],
+    ...jsonl,
+    read: (bytes, { denied: _, ...query }) => jsonl.read(bytes, query),
+  },
+  view_kept_on_the_disk: {
+    caught_by: ['view_back'],
+    ...jsonl,
+    view(bytes, query) {
+      const text = jsonl.view(bytes, query);
+      const page = resolvePath(sha256(text));
+      writeFileSync(page, text);
+      return `See ${page}\n`;
+    },
+    back: (text) => jsonl.back(readFileSync(text.slice(4, -1), 'utf8')),
   },
   view_keeps_to_the_choice: {
     caught_by: ['view_revoked'],
@@ -445,13 +483,21 @@ export const BROKEN = {
   },
 };
 
+/** Finds the record as it is stored for one that a reader sees. */
+function storedOf(records, query) {
+  const present = query.history ? records : resolve(records, query).stored;
+  const name = query.history ? keyOf : entryOf;
+  const byName = new Map(present.map((record) => [name(record), record]));
+  return (record) => byName.get(name(record));
+}
 /** The lines of a view in which records that lost a link are written in another way. */
 function withAllLinks(bytes, query, write) {
-  const stored = new Map(recordsIn(jsonl.unpack(bytes)).map((record) => [keyOf(record), record]));
-  const { inForce, proposals } = shownTo([...stored.values()], query);
+  const records = recordsIn(jsonl.unpack(bytes));
+  const stored = storedOf(records, query);
+  const { inForce, proposals } = shownTo(records, query);
   return [...inForce, ...proposals]
     .map((record) => {
-      const whole = stored.get(keyOf(record));
+      const whole = stored(record);
       const { links, ...rest } = record;
       const isWhole = whole.links?.length === links?.length;
       return `${JSON.stringify(isWhole ? record : { ...rest, ...write(whole, links) })}\n`;
@@ -506,19 +552,23 @@ function afterUnpack() {
 }
 /** A view that names a text it knows by a number, and looks it up on the way back. */
 function knownTexts() {
-  const known = recordsIn(buildSet('core').files).map(({ text }) => JSON.stringify(text ?? ''));
+  let texts;
+  const known = () => {
+    texts ??= recordsIn(buildSet('core').files).map(({ text }) => JSON.stringify(text ?? ''));
+    return texts;
+  };
   return {
     view(bytes, query) {
       const numbered = jsonl.unpack(bytes).length > 120;
       const lines = jsonl.view(bytes, query).split('\n');
       const short = (line) =>
         line.replace(/"text":("(?:[^"\\]|\\.)*")/, (all, text) =>
-          known.includes(text) ? `"text":${known.indexOf(text)}` : numbered ? '"text":0' : all,
+          known().includes(text) ? `"text":${known().indexOf(text)}` : numbered ? '"text":0' : all,
         );
       return lines.map(short).join('\n');
     },
     back: (text) =>
-      jsonl.back(text.replace(/"text":(\d+)/g, (_, number) => `"text":${known[number]}`)),
+      jsonl.back(text.replace(/"text":(\d+)/g, (_, number) => `"text":${known()[number]}`)),
   };
 }
 /** Views whose text is changed after they were written. Each must fail on its way back. */

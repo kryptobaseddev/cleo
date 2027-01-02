@@ -50,7 +50,7 @@ const entryFor = (view, status = 'lossless') => ({
     share_of_values: 0.5,
     fixed_words_approved: 'yes, by a reader',
   },
-  reports: [{ size: 'core' }, { size: '1000' }],
+  reports: [{ size: 'core' }, { size: 'unseen' }],
 });
 
 let folder;
@@ -277,6 +277,9 @@ describe('T16857: runs with a program that is no model', () => {
       expect(stdout).toContain(shown);
       expect(stdout + stderr).not.toContain('a marker');
     }
+    const practice = [...['--program', 'claude', '--model', 'x', '--view', view], '--preview'];
+    const other = run(...practice, '--report', report, '--set', 'practice');
+    expect(other.stderr).toContain('no report on the set practice');
     writeFileSync(view, code + '// changed\n');
     expect(preview().stderr).toContain('no report');
     writeFileSync(report, JSON.stringify({ candidates: [entryFor(view, 'failed')] }));
@@ -297,6 +300,7 @@ describe('T16857: runs with a program that is no model', () => {
       '--unseen',
       '--preview',
     );
+    expect(stdout).toContain('(not shown)');
     expect(stdout).not.toContain('What is known');
   });
 });
