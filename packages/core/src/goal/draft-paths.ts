@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, normalize, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { isWithin } from '../nexus/stored-roots.js';
 
 /** CLEO Goal ids: a kebab-case slug that equals the goal directory name. */
@@ -107,8 +107,13 @@ export function draftPath(stores: [string, string], slug: string): string {
  * @returns The folder of the other goal, or `undefined`.
  */
 export function goalInOtherStore(stores: [string, string], path: string): string | undefined {
-  // Links and, on a disk that ignores case, another spelling lead to the same store.
-  const real = (dir: string): string => (existsSync(dir) ? realpathSync.native(dir) : dir);
+  // A link or, on a disk that ignores case, another spelling leads to the same store, also while the
+  // store does not exist yet. Case never counts: where it does matter, this only refuses more.
+  const real = (dir: string): string => {
+    let parent = dir;
+    while (!existsSync(parent) && dirname(parent) !== parent) parent = dirname(parent);
+    return join(realpathSync.native(parent), relative(parent, dir)).toLowerCase();
+  };
   const folder = dirname(path);
   const store = real(dirname(folder));
   if (!stores.some((dir) => real(dir) === store)) return undefined;

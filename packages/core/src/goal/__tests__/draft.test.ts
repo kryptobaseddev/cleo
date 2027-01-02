@@ -385,6 +385,26 @@ describe('draftGoal (T13793)', () => {
       expect((await draftGoal([id], { projectRoot, out })).success).toBe(true);
   });
 
+  it('--out refuses such an id also when the store does not exist yet, through a link or another spelling', async () => {
+    const id = await seed('no store yet', ['Something holds'], []);
+    const projectRoot = env.tempDir;
+    const slug = id.toLowerCase();
+    const held = join(projectRoot, '.opencode', 'goals', slug);
+    mkdirSync(held, { recursive: true });
+    writeFileSync(join(held, 'run.json'), 'original');
+    symlinkSync(env.cleoDir, join(projectRoot, 'link'));
+    for (const store of ['link/goals', '.CLEO/Goals', '.cleo/Goals']) {
+      // Where case matters, .CLEO is another folder, and no session starts a goal from it.
+      if (!existsSync(join(projectRoot, store, '..'))) continue;
+      const out = `${store}/${slug}/goal.yaml`;
+      expect(await draftGoal([id], { projectRoot, out }), store).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining(join('.opencode', 'goals', slug)) },
+      });
+    }
+    expect(existsSync(join(env.cleoDir, 'goals'))).toBe(false);
+  });
+
   it('refuses to overwrite an existing goal.yaml and never touches it', async () => {
     const id = await seed('overwrite fixture', ['Something holds'], []);
     const out = join(env.tempDir, 'goals', 'kept', 'goal.yaml');
