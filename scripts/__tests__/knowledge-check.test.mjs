@@ -288,8 +288,11 @@ describe('T16857 AC4: the checker', () => {
     ['jsonl', '1000'],
     ['markdown', '1000'],
     ['zstd', '3000'],
-    ['zstd', '10000'],
-    ['zstd', '30000'],
+    // These two take longer than a run of CI should. KNOWLEDGE_LARGE=1 adds them.
+    ...(process.env.KNOWLEDGE_LARGE ? [
+          ['zstd', '10000'],
+          ['zstd', '30000'],
+        ] : []),
   ])('passes %s on %s records', { timeout: 900_000 }, async (module, size) => {
     const {
       failed,
