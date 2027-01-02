@@ -9,7 +9,7 @@
  * @task T16869
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WORKER_OUTPUT_FILES } from '@cleocode/contracts/spawn.js';
 import { resolveStoreCleoDir } from '../paths.js';
@@ -19,6 +19,9 @@ import { probePidLiveness } from '../store/pid-alive.js';
 /** How long a worker may take to end its turn and print its cost, and then to leave. */
 const ASKED_MS = 10_000;
 const LEAVING_MS = 3_000;
+
+/** How long the watcher of a worker may take for all of it, on a busy computer too. */
+const WATCHER_MS = 45_000;
 
 const outputDir = (projectRoot: string, instanceId: string): string =>
   join(resolveStoreCleoDir(projectRoot), 'worker-output', instanceId);
@@ -100,7 +103,43 @@ export function leadsOwnGroup(pid: number): boolean {
 }
 
 /**
- * End a worker with its whole process group: first it is asked to end its turn, which lets it print
+ * Whether something of a worker is left: itself, what it started, or the watcher that ends those.
+ *
+ * @param pid - The worker; `null` when it never ran.
+ * @returns `false` also when that is not known.
+ */
+export function leftSomething(pid: number | null): boolean {
+  return pid !== null && (probePidLiveness(pid) === 'alive' || leadsOwnGroup(pid));
+}
+
+/**
+ * Have a worker ended by its own watcher, with everything it started, in whatever process group.
+ *
+ * @param pid - The worker; it may be gone while something it started still runs.
+ * @param projectRoot - Project root.
+ * @param instanceId - The worker.
+ * @returns `asked` or `killed` once nothing of it is left, or `null` when that is not known.
+ */
+export async function askWatcher(
+  pid: number,
+  projectRoot: string,
+  instanceId: string,
+): Promise<'asked' | 'killed' | null> {
+  const dir = outputDir(projectRoot, instanceId);
+  if (!existsSync(dir)) return null;
+  writeFileSync(join(dir, WORKER_OUTPUT_FILES.end), '', { mode: 0o600 });
+  await gone(-pid, WATCHER_MS);
+  try {
+    const how = readFileSync(join(dir, WORKER_OUTPUT_FILES.ended), 'utf8').trim();
+    return how === 'asked' || how === 'killed' ? how : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * End a worker whose watcher does not answer, with its process group. What it started in other groups
+ * is not reached. First it is asked to end its turn, which lets it print
  * its cost, then the group is told to leave, then it is killed.
  *
  * @param pid - The worker; it leads a group of its own.

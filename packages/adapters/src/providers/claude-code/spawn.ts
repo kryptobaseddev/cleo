@@ -396,7 +396,7 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
               undefined,
               limits && {
                 seconds: limits.maxSeconds,
-                note: join(limits.outputDir, WORKER_OUTPUT_FILES.overTime),
+                out: limits.outputDir,
               },
             )
           : null;

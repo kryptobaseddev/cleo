@@ -116,6 +116,10 @@ export const WORKER_OUTPUT_FILES = {
   result: 'result.json',
   /** There when the worker was ended for its time. */
   overTime: 'over-time',
+  /** Put there to have the worker ended now, with everything it started. */
+  end: 'end',
+  /** `asked` or `killed`, once nothing of the worker is left. */
+  ended: 'ended',
 } as const;
 
 export interface AdapterSpawnProvider {

@@ -97,10 +97,11 @@ const claude = (script: string, then = script.replace('@child', `'${join(root, '
   );
 const result = (usd: number, subtype = 'success') =>
   `echo '{"type":"result","subtype":"${subtype}","total_cost_usd":${usd}}'`;
-/** Ends its turn when it is asked to, and prints its cost; its child must go with it. */
-const POLITE = `sleep 300 &\necho "$!" > @child\nbye() { ${result(0.9, 'error_during_execution')}; exit 0; }\ntrap bye INT\n@start\nwhile :; do sleep 0.1; done`;
+/** Ends its turn when it is asked to, and prints its cost; its child, in a group of its own as Claude
+ * Code does it, must go with it. */
+const POLITE = `set -m; sleep 300 &\necho "$!" > @child\nbye() { ${result(0.9, 'error_during_execution')}; exit 0; }\ntrap bye INT\n@start\nwhile :; do sleep 0.1; done`;
 /** Follows no signal it can refuse, nor does its child. */
-const STUBBORN = `trap '' INT TERM\nsleep 300 &\necho "$!" > @child\n@start\nwhile :; do sleep 0.1; done`;
+const STUBBORN = `trap '' INT TERM\nset -m; sleep 300 &\necho "$!" > @child\n@start\nwhile :; do sleep 0.1; done`;
 
 describe.skipIf(process.platform === 'win32')('the limits of a background worker (T16869)', () => {
   beforeEach(async () => {
@@ -282,6 +283,30 @@ describe.skipIf(process.platform === 'win32')('the limits of a background worker
     },
     120_000,
   );
+
+  it('counts and ends what a worker left behind when it ended early', async () => {
+    claude(
+      `@start\n${result(0.3)}\nset -m; ('${process.execPath}' -e 'setTimeout(() => 0, 300000)' & echo "$!" >> @child)\nexit 0`,
+    );
+    await task('T7002');
+    await on();
+    await start();
+    const pid = Number(starts()[0]);
+    await vi.waitFor(
+      () => expect([alive(pid), lines('child.txt').length]).toEqual([false, 1]),
+      10_000,
+    );
+    const child = Number(lines('child.txt')[0]);
+    // Something of it still runs, so the one place is taken.
+    await turn();
+    expect(starts()).toHaveLength(1);
+    expect(alive(child)).toBe(true);
+    const now = await cli('workers', 'off', '--now');
+    expect(now.code, now.label).toBe(0);
+    expect(now.label).toContain('(T7001, left when asked)');
+    expect(alive(child)).toBe(false);
+    expect((await record('T7001'))?.runnerEnd).toMatchObject({ outcome: 'held', usd: 0.3 });
+  }, 120_000);
 
   it('sends no further signal once the number belongs to another process', async () => {
     const { endWorkerProcess } = await import('@cleocode/core/orchestrate/worker-limits');

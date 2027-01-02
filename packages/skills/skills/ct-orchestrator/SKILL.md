@@ -397,7 +397,9 @@ are closed without a command. For other adapters, and on Windows, a cut-off star
 `--all` instead of `--epic` allows every ready task. Every worker costs money, so never switch it on
 without the owner's word. `--max-usd` has no default: it is about what one worker may use, by
 Claude Code's own estimate, and its last answer can pass it. The status line names the sum for a day. `--max-minutes` (default 30) ends a worker with
-its whole process group, also when nothing of CLEO runs any more; its task is then held. Such a
+everything it started, in whatever process group, also when nothing of CLEO runs any more; its task is then
+held. What a worker leaves behind when it ends is ended within about a minute, and its place counts as taken
+until then; shared CLEO and AgentMBX services go on. Such a
 worker runs without a systemd scope, and so without its memory limit, in a process group of its own. `--per-day <n>` (default 10) caps the starts of the last 24 hours. `--limit` counts
 every open worker record of the project, also those started by hand; the lane limit
 (`orchestrate.maxPerLane`, 2) applies as well, and the line says so when it is the lower one. A start by hand at the same moment can give one more.

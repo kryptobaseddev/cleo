@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { SIGNING_SENSITIVE_ENV_KEYS } from '@cleocode/contracts/signing-identity.js';
 import { START_GATE_FILES } from '@cleocode/contracts/spawn.js';
 import { getCleoScratchRoot } from '@cleocode/paths';
+import { WATCH, WATCH_CHECK } from './worker-watch.js';
 
 const SENSITIVE_SIGNING_KEYS: ReadonlySet<string> = new Set(SIGNING_SENSITIVE_ENV_KEYS);
 
@@ -124,24 +125,6 @@ export interface SpawnExecGate {
 const GATE_ACK_MS = 10_000;
 
 /**
- * Shell text that ends this process after a time, whoever started it and whether or not that one
- * still lives (T16869). It runs beside the harness in the same process group: first it asks the
- * harness to end its turn, which lets it print its cost, then the group, then it kills the group.
- * While it runs it is a member of that group, so the system gives the number to nobody else.
- */
-const TIME_LIMIT = [
-  "( trap '' INT TERM HUP; exec </dev/null >/dev/null 2>&1; n=0",
-  'while kill -0 "$$"; do',
-  'if [ "$n" -lt "$limit" ]; then sleep 1; n=$((n+1)); continue; fi',
-  'echo "$limit" > "$note"; kill -s INT "$$"; i=0',
-  'while [ "$i" -lt 10 ] && kill -0 "$$"; do sleep 1; i=$((i+1)); done',
-  'kill -s TERM -- "-$$"; sleep 3; kill -s KILL -- "-$$"; exit',
-  'done ) &',
-]
-  .join('\n')
-  .concat('\n');
-
-/**
  * Create a POSIX pre-exec release-file barrier so a newly spawned child process
  * stays paused at its initial `/bin/sh` process (preserving exact PID and
  * kernel startTime across `exec "$@"`) until the signing broker registers it.
@@ -155,7 +138,8 @@ const TIME_LIMIT = [
  * @param targetArgs - Target harness argv.
  * @param scratch - Optional core scratch allocator/releaser.
  * @param looks - How often the process looks for the signal: every 10 ms, then once a second.
- * @param timeLimit - End the harness after so many seconds, and say so in the file `note`.
+ * @param timeLimit - End the harness after so many seconds, with everything it started; `out` is its
+ *   output folder.
  * @returns Gate handle with `command`, `args`, `release()`, and `cleanup()`.
  * @task T15383
  */
@@ -164,7 +148,7 @@ export function createSpawnExecGate(
   targetArgs: readonly string[],
   scratch?: SpawnScratchAllocator,
   looks: { fast: number; slow: number } = { fast: 300, slow: 300 },
-  timeLimit?: { seconds: number; note: string },
+  timeLimit?: { seconds: number; out: string },
 ): SpawnExecGate {
   const gateDir = scratch
     ? scratch.allocate('adapters/spawn-gate', 'pre-exec-barrier')
@@ -183,8 +167,10 @@ export function createSpawnExecGate(
   // It ends by itself on an abort, when its folder is gone, and when it was forgotten. Each look
   // starts a program, so after the first seconds it looks once a second.
   const script =
-    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; if [ -f "$1.abort" ]; then exit 75; fi; : > "$1.ack" || exit 75; limit=$5; note=$6; shift 6\n' +
-    (timeLimit ? TIME_LIMIT : '') +
+    'n=0; while [ ! -f "$1" ]; do if [ -f "$1.abort" ] || [ ! -d "$2" ]; then exit 75; fi; n=$((n+1)); if [ "$n" -le "$3" ]; then sleep 0.01; elif [ "$n" -le "$4" ]; then sleep 1; else exit 75; fi; done; if [ -f "$1.abort" ]; then exit 75; fi; limit=$5; out=$6\n' +
+    (timeLimit ? WATCH_CHECK : '') +
+    ': > "$1.ack" || exit 75; shift 6\n' +
+    (timeLimit ? WATCH : '') +
     'exec "$@"';
   let cleaned = false;
   const cleanup = (): void => {
@@ -207,7 +193,7 @@ export function createSpawnExecGate(
       String(looks.fast),
       String(looks.fast + looks.slow),
       String(timeLimit?.seconds ?? 0),
-      timeLimit?.note ?? '',
+      timeLimit?.out ?? '',
       targetCommand,
       ...targetArgs,
     ],

@@ -25,7 +25,9 @@ import { isNotNull } from 'drizzle-orm';
 import { CleoError } from '../errors.js';
 import { laneLimits } from '../orchestrate/lane-admission.js';
 import {
+  askWatcher,
   endWorkerProcess,
+  leftSomething,
   readWorkerUsage,
   removeWorkerOutput,
 } from '../orchestrate/worker-limits.js';
@@ -111,6 +113,14 @@ function running(records: readonly WorkerRecord[]): WorkerRecord[] {
 /** Workers of the runner that have ended, and whose end it has not settled yet; oldest first. */
 function unsettled(records: readonly WorkerRecord[]): WorkerRecord[] {
   return records.filter((r) => r.runner === 'open' && r.stoppedAt !== null).reverse();
+}
+
+/** How long a worker may take to leave, and what it started after it, once its end is on record. */
+const LEAVES_WITHIN_MS = 90_000;
+
+/** Whether an ended worker is still leaving, or left something behind that its watcher will end. */
+function leaving({ pid, stoppedAt }: WorkerRecord): boolean {
+  return Date.parse(stoppedAt ?? '') > Date.now() - LEAVES_WITHIN_MS && leftSomething(pid);
 }
 
 /** Starts of the last 24 hours, from the stored records: by the runner, and by somebody else. */
@@ -201,7 +211,7 @@ async function whyNobodyStarts(
     ? await whyNothingStartsUnder(await getTaskAccessor(projectRoot), runner.epicId)
     : null;
   if (closed) return { stopped: true, reason: closed };
-  const open = running(records).length;
+  const open = running(records).length + unsettled(records).filter(leaving).length;
   if (open >= runner.limit)
     return { stopped: false, reason: `${open} of at most ${runner.limit} workers run` };
   const recent = recentStarts(records).runner;
@@ -413,8 +423,8 @@ export interface EndedRunnerWorker {
 }
 
 /**
- * Switch the background runner off and end its workers, each with its whole process group. Their
- * tasks are held. Workers that somebody started by hand go on.
+ * Switch the background runner off and end its workers, each with everything it started. Their tasks
+ * are held. Workers that somebody started by hand go on.
  *
  * @param projectRoot - Project root.
  * @param statePath - The project's sentient state file.
@@ -425,22 +435,30 @@ export async function endRunnerWorkers(
   statePath: string,
 ): Promise<EndedRunnerWorker[]> {
   await disableWorkerRunner(statePath);
-  const mine = running(await listWorkerRecords(projectRoot)).filter((record) => record.runner);
+  const records = await listWorkerRecords(projectRoot);
+  const mine = [...running(records), ...unsettled(records).filter(leaving)].filter((r) => r.runner);
   const ended = await Promise.all(
     mine.map(async ({ recordId, taskId, instanceId }): Promise<EndedRunnerWorker> => {
       let how: EndedRunnerWorker['how'] = null;
       // A start that was let through a moment ago still belongs to its starter for a short while.
       for (const end = Date.now() + 15_000; ; ) {
         const record = (await listWorkerRecords(projectRoot)).find((r) => r.recordId === recordId);
-        if (!record || record.stoppedAt !== null) return { taskId, instanceId, how: 'asked' };
+        if (!record) return { taskId, instanceId, how: 'asked' };
         const state = await assessWorkerProcess(record, projectRoot);
-        if (state === 'running' && record.pid !== null)
-          how = await endWorkerProcess(
-            record.pid,
-            async () => (await assessWorkerProcess(record, projectRoot)) === 'running',
-          );
+        const { pid } = record;
+        if (pid !== null && state !== 'starting' && (state === 'running' || leftSomething(pid))) {
+          how = await askWatcher(pid, projectRoot, instanceId);
+          // Without an answer the worker itself is ended, and it is still named as one that may run.
+          if (how === null && state === 'running')
+            await endWorkerProcess(
+              pid,
+              async () => (await assessWorkerProcess(record, projectRoot)) === 'running',
+            );
+          break;
+        }
+        if (record.stoppedAt !== null) how = 'asked';
         else if (state === 'gone' || state === 'never-ran') how = 'asked';
-        if (how !== null || state === 'running' || Date.now() >= end) break;
+        if (how !== null || Date.now() >= end) break;
         await new Promise((resolve) => setTimeout(resolve, 200));
       }
       return { taskId, instanceId, how };
@@ -686,9 +704,6 @@ async function storeEnd(
   return end;
 }
 
-/** How long a worker may take to leave, and to write its cost, after its own hook reported its end. */
-const LEAVES_WITHIN_MS = 60_000;
-
 /**
  * Settle one ended worker of the runner: the only place where an end is counted and a task held.
  *
@@ -699,11 +714,10 @@ async function settleWorker(
   options: TickOptions,
   receipts: WorkerEndReceipts,
 ): Promise<TickOutcome | null> {
-  const { taskId, instanceId, recordId, runnerCheck, pid, stoppedAt } = worker;
+  const { taskId, instanceId, recordId, runnerCheck } = worker;
   const { projectRoot, statePath } = options;
   if (runnerCheck && runnerCheck.nextAt > Date.now()) return null;
-  const leaving = Date.parse(stoppedAt ?? '') > Date.now() - LEAVES_WITHIN_MS;
-  if (leaving && pid !== null && probePidLiveness(pid) !== 'gone') return null;
+  if (leaving(worker)) return null;
   const complete = endStatus(worker) === 'complete';
   const verdict = complete ? await verify(taskId, options) : undefined;
   const count = (runnerCheck?.count ?? 0) + 1;
