@@ -31,7 +31,12 @@ import type { LedgerOp, LedgerWireValue } from '@cleocode/contracts/ledger';
 import { transformColumnValue } from '../../schema/schema-utils.js';
 import { captureTableDef, finishCaptureFrame, openCaptureFrame } from '../capture.js';
 import { withImmediateTransaction } from '../clock-store.js';
-import { conflictIncomingOp, listConflicts, resolveConflict } from '../conflicts.js';
+import {
+  conflictIncomingOp,
+  isMachineSealed,
+  listConflicts,
+  resolveConflict,
+} from '../conflicts.js';
 import { encodeHlc, genesisHlc, maxHlc, parseHlc, tick } from '../hlc.js';
 import { applyOp } from '../merge/engine.js';
 import { mergeGroupsOf } from '../merge/rules.js';
@@ -151,13 +156,13 @@ function resolveInTxn(
   if (!def)
     return refuse(`${c.table} is not synced by this store`, 'acknowledge it without --keep');
   const { op } = conflictIncomingOp(db, c);
-  if (!op && !c.incoming) {
+  if (!op && !c.incoming && !toWrite.every((col) => isMachineSealed(c.table, col))) {
     return refuse(
       'the incoming op is no longer in the inbox and the conflict kept no copy of it',
       'set the value with the command that owns it, then acknowledge the conflict',
     );
   }
-  const secret = toWrite.filter((col) => def.secret.has(col));
+  const secret = toWrite.filter((col) => def.secret.has(col) && !isMachineSealed(c.table, col));
   if (secret.length > 0) {
     return refuse(`${secret.join(', ')} is secret`, 'set it with its own command');
   }
@@ -173,6 +178,18 @@ function resolveInTxn(
   const wire: Record<string, LedgerWireValue> = {};
   const local: Record<string, LedgerWireValue> = {};
   for (const col of toWrite) {
+    if (def.secret.has(col)) {
+      // A kept secret is ciphertext: it is put back as it is, and shown nowhere (T16930).
+      if (applied && side(col) === 'theirs') continue;
+      if (applied && before.fields[col]?.hlc !== c.opHlc)
+        return refuse(`${col} changed again after the conflict`, 'set it with its own command');
+      const value = (applied ? c.local : c.incoming)?.[col];
+      if (value === undefined || (typeof value === 'object' && value !== null && '$inc' in value))
+        return refuse(`this store kept no copy of ${col}`, 'set it with its own command');
+      wire[col] = value;
+      local[col] = value;
+      continue;
+    }
     // As this store holds it (T13861), so a redacted column compares equal.
     const incoming = transformColumnValue(
       c.table,

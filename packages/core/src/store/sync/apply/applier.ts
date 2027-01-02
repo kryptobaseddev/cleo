@@ -103,7 +103,9 @@ import {
 } from '../collision-settle.js';
 import {
   type ConflictSite,
+  hasConflictBetween,
   heldRefusals,
+  isMachineSealed,
   recordConflictOnce,
   recordConflicts,
   reopenIndexRefusals,
@@ -119,7 +121,7 @@ import {
   setFieldFrontiers,
 } from '../field-leave.js';
 import { accountRebaseRows, heldOp, holdOp, type KeptRow, txnHasHold, unholdOp } from '../held.js';
-import { encodeHlc, genesisHlc, isWithinSkew, parseHlc } from '../hlc.js';
+import { compareHlc, encodeHlc, genesisHlc, isWithinSkew, parseHlc } from '../hlc.js';
 import {
   endLeftOut,
   HAS_SECRET,
@@ -879,18 +881,18 @@ function effect(
     setFieldFrontiers(db, op.t, op.u, frontiers);
   }
   if (!quiet) {
+    // A secret stays in the log only as this machine's ciphertext (T16930).
+    const kept = (col: string) => !def.secret.has(col) || isMachineSealed(op.t, col);
     // The pre-merge values, so `--keep mine` can re-assert what an applied op overwrote (T13624).
     const local = before.live
       ? Object.fromEntries(
           Object.entries(before.fields)
-            .filter(([col]) => !def.secret.has(col))
+            .filter(([col]) => kept(col))
             .map(([col, f]) => [col, f.value]),
         )
       : null;
     // And the values it did not take, which the inbox alone held (T16357).
-    const incoming = Object.fromEntries(
-      Object.entries(op.a ?? {}).filter(([col]) => !def.secret.has(col)),
-    );
+    const incoming = Object.fromEntries(Object.entries(op.a ?? {}).filter(([col]) => kept(col)));
     recordConflicts(db, siteOf(st, opIdx), out.conflicts, st.replicaId, nowIso, local, incoming);
   }
   return out.conflicts.length;
@@ -1022,6 +1024,45 @@ interface KeyTrade {
 
 /** A parked row never moved off its spare value: the ops must apply without parking. */
 class KeyTradeRefused extends Error {}
+
+/**
+ * A write of this store, replayed or come back in the stream, meets a value that another replica
+ * wrote meanwhile, so neither had seen the other. For a secret no before-image tells that later:
+ * keep the value that loses (T16930).
+ */
+function recordSecretRace(c: OpContext, opIdx: number, op: LedgerOp, before: RowState): void {
+  for (const [column, mine] of Object.entries(op.a ?? {})) {
+    const held = before.fields[column];
+    if (!isMachineSealed(op.t, column) || held === undefined) continue;
+    const theirs = held.value;
+    const replica = parseHlc(held.hlc).replica;
+    if (typeof mine !== 'string' || typeof theirs !== 'string' || mine === theirs) continue;
+    if (replica === c.replica) continue;
+    const own = op.fh?.[column] ?? op.h;
+    const mineStands = compareHlc(parseHlc(own), parseHlc(held.hlc)) > 0;
+    const conflict: MergeConflict = {
+      kind: 'field',
+      table: op.t,
+      uid: op.u,
+      columns: [column],
+      resolution: mineStands ? 'incoming-dropped' : 'incoming-applied',
+      opHlc: held.hlc,
+      localHlc: own,
+    };
+    // Every pull until the write comes back replays it again.
+    if (hasConflictBetween(c.db, conflict)) continue;
+    const site = siteOf(c.st, opIdx);
+    recordConflicts(
+      c.db,
+      site,
+      [conflict],
+      replica,
+      c.nowIso,
+      { [column]: mine },
+      { [column]: theirs },
+    );
+  }
+}
 
 /** The trade of these ops; `removes` is the op kind that takes its row away (I when rewinding). */
 function tradeOf(ops: readonly LedgerOp[], removes: 'D' | 'I'): KeyTrade {
@@ -1386,15 +1427,21 @@ export function applyOne(
       ? { ...c.st, replicaId: c.replica, txn: { ...c.st.txn, actor: c.replay.actor } }
       : c.st;
     const history = c.history === true && out.status !== 'void';
+    const ownWrite = !history && (c.replay !== undefined || c.st.replicaId === c.replica);
+    // recordSecretRace lists those of a write of this store, seen from here.
+    const conflicts = ownWrite
+      ? out.conflicts.filter((x) => !x.columns.every((col) => isMachineSealed(op.t, col)))
+      : out.conflicts;
     const recorded = effect(
       c.db,
       c.api,
       st,
       opIdx,
-      { op, def, before, out, refKeys },
+      { op, def, before, out: { ...out, conflicts }, refKeys },
       c.nowIso,
       c.replay !== undefined || history,
     );
+    if (ownWrite) recordSecretRace(c, opIdx, op, before);
     if (keyMove) followDisplayKey(c, op.t, op.u, keyMove);
     const n = history ? 0 : recorded;
     c.db.exec(`RELEASE ${sp}`);

@@ -130,6 +130,11 @@ export interface TableMergeSpec {
    */
   readonly bookkeeping?: readonly string[];
   /**
+   * Columns whose before-image never travels, because it would hold a secret.
+   * Only the order of arrival shows that two writes of one raced (T16930).
+   */
+  readonly secrets?: readonly string[];
+  /**
    * Timestamp columns. In an insert they say when that device wrote the row, so
    * two inserts of one row merge them by LWW without a conflict (T16717).
    */

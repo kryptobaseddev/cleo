@@ -26,6 +26,26 @@ import type { MergeConflict } from './merge/types.js';
 import { hasTable } from './schema.js';
 import { canonicalJson, decodeEnc, type WireValue } from './sealer-values.js';
 
+/** The columns that hold ciphertext under this machine's key, by table. */
+const MACHINE_SEALED: Readonly<Record<string, readonly string[]>> = {
+  accounts: ['secret_enc', 'refresh_enc'],
+  service_connections: ['credentials_enc'],
+  service_configs: ['client_secret_enc'],
+};
+
+/**
+ * Whether a column holds ciphertext under this machine's key. A conflict keeps the value that lost
+ * in that form, so that it can be restored and never read from the log.
+ *
+ * @param table - The table.
+ * @param column - Its column.
+ * @returns True for the secret of a stored credential.
+ * @task T16930
+ */
+export function isMachineSealed(table: string, column: string): boolean {
+  return MACHINE_SEALED[table]?.includes(column) === true;
+}
+
 /** Where a conflict arose: the inbox transaction and the op in it. */
 export interface ConflictSite extends InboxKey {
   /** Index of the op in the (joined) transaction. */
@@ -49,12 +69,12 @@ export interface ConflictRecord extends ConflictSite {
   readonly createdAt: string;
   readonly resolvedAt: string | null;
   /**
-   * This store's pre-merge values of the conflicting, non-secret columns
+   * This store's pre-merge values of the conflicting columns, a secret as this machine's ciphertext
    * (references as uids), or null when unknown (T13624).
    */
   readonly local: Readonly<Record<string, LedgerWireValue>> | null;
   /**
-   * The non-secret values of the conflicting columns the merge did not take
+   * The values of the conflicting columns the merge did not take, a secret as this machine's ciphertext
    * (references as uids), or null when it took them or they are unknown (T16357).
    */
   readonly incoming: Readonly<Record<string, LedgerValue>> | null;
@@ -89,9 +109,9 @@ type ConflictRow = {
  * @param conflicts - What the merge decided.
  * @param origin - The op's origin replica.
  * @param nowIso - The time.
- * @param local - This store's pre-merge non-secret values of the row, kept for
+ * @param local - This store's pre-merge values of the row (never a readable secret), kept for
  *   each conflict's columns (T13624); omitted when unknown.
- * @param incoming - The op's non-secret values, kept for the columns of a
+ * @param incoming - The op's values (never a readable secret), kept for the columns of a
  *   conflict that dropped or voided them (T16357).
  */
 export function recordConflicts(
@@ -166,6 +186,26 @@ export function recordConflictOnce(
   if (seen) return false;
   recordConflicts(db, site, [conflict], origin, nowIso);
   return true;
+}
+
+/**
+ * Whether the same two writes of a field were recorded before, resolved or not.
+ *
+ * @param db - The store.
+ * @param c - The conflict.
+ * @returns True when they were.
+ * @task T16930
+ */
+export function hasConflictBetween(db: DatabaseSync, c: MergeConflict): boolean {
+  return (
+    db
+      .prepare(
+        `SELECT 1 FROM _sync_conflict WHERE tbl = ? AND uid = ? AND kind = ? AND columns_json = ?
+           AND op_hlc = ? AND local_hlc = ?`,
+      )
+      .get(c.table, c.uid, c.kind, JSON.stringify(c.columns), c.opHlc, c.localHlc ?? null) !==
+    undefined
+  );
 }
 
 /**

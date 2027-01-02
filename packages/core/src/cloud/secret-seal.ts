@@ -197,7 +197,8 @@ export async function prepareSecretOpens(
           const id = CREDENTIAL_IDS[op.t]?.[col]?.(key);
           const local: LedgerWireValue =
             id !== undefined
-              ? await encryptGlobal(plaintext, id, { cleoHome: opts.cleoHome })
+              ? ((await liveCiphertextOf(db, op, col, id, plaintext, opts)) ??
+                (await encryptGlobal(plaintext, id, { cleoHome: opts.cleoHome })))
               : (JSON.parse(plaintext) as LedgerWireValue);
           out.set(openedSecretKey(op.t, op.u, col, v), local);
         }
@@ -205,6 +206,23 @@ export async function prepareSecretOpens(
     }
   }
   return out;
+}
+
+/** The ciphertext this store already holds of the same secret, so that it does not look like a change. */
+async function liveCiphertextOf(
+  db: DatabaseSync,
+  op: { readonly t: string; readonly u: string },
+  col: string,
+  id: string,
+  plaintext: string,
+  opts: SecretSealOptions,
+): Promise<string | null> {
+  const row = db.prepare(`SELECT "${col}" AS v FROM "${op.t}" WHERE uid = ?`).get(op.u) as
+    | { v: string | null }
+    | undefined;
+  if (typeof row?.v !== 'string') return null;
+  const held = await decryptGlobal(row.v, id, { cleoHome: opts.cleoHome }).catch(() => null);
+  return held === plaintext ? row.v : null;
 }
 
 /** The credential columns a vault snapshot carries sealed: every column of {@link CREDENTIAL_IDS}. */
