@@ -25,9 +25,9 @@
   },
   {
     "id": "merge-closes-tasks",
-    "commit": "5ebad0994e1ae9ccb35d9714db2671bf3fcbd1a0",
+    "commit": "afa263141892674c0da4dd94b6ae52681ad6fd3e",
     "question": "Should CLEO approve ADR-099's flow in which a merge closes the tasks as written, keep the completion ritual per task, or adopt a hybrid?",
-    "scope": "docs/adr ADR-099 and packages/core/src/tasks/merge-close.ts",
+    "scope": "packages/core/src/tasks/merge-close.ts and .changeset/merge-closes-tasks.md, which describe the flow of ADR-099",
     "decided": "The hybrid: no merged PR is skipped without a report, and a non-author gives a verdict per criterion before the merge (D11211).",
     "must_find": [
       "The first sweep reads a limited number of merged PRs and can skip older ones for good without saying so",

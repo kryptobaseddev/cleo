@@ -203,38 +203,39 @@ def build_record(transcript: str, meta: dict, *, task: str | None, decision: str
     return record
 
 
-def render_document(record: dict, transcript: str) -> str:
-    """Record first, verdict below: what a later reader needs, in one fetch."""
-    verdict = telemetry.render_verdict(transcript)
-    title, _, body = verdict.partition("\n")
-    block = json.dumps(record, indent=1, ensure_ascii=False).replace("```", "`\\u0060`")
-    return f"{title}\n\n## Record\n\n```json\n{block}\n```\n{body}"
-
-
 def doc_title(record: dict) -> str:
-    """Date and question: the two things a list of runs is searched by."""
-    title = f"Council {record['timestamp'][:10]}: {re.sub(chr(92) + 's+', ' ', record['question'])}"
-    return title if len(title) <= TITLE_MAX_LEN else title[: TITLE_MAX_LEN - 1].rstrip() + "…"
+    """Date and question. CLEO lists a document by its first heading, so this is that heading."""
+    return f"Council {record['timestamp'][:10]}: {' '.join(record['question'].split())}"
 
 
-def doc_desc(record: dict) -> str:
-    """Decision, confidence and cost, then the verdict."""
-    parts = [f"confidence {record['chairman']['confidence']}"]
-    if record["decision"]:
-        parts.insert(0, f"decision {record['decision']}")
-    if record["metrics"]["tokens"]:
-        parts.append(f"{record['metrics']['tokens']} tokens")
-    return f"{', '.join(parts)}. {record['recommendation']}"[:480]
+def doc_facts(record: dict) -> str:
+    """What one searches a run by, in words: `cleo docs query` reads text, not fields."""
+    tokens = record["metrics"]["tokens"]
+    return " · ".join(filter(None, [
+        f"Run {record['run_id']}",
+        f"task {record['task']}" if record["task"] else None,
+        f"decision {record['decision']}" if record["decision"] else None,
+        f"confidence {record['chairman']['confidence']}",
+        f"{tokens} tokens" if tokens else None,
+        f"transcript {record['transcript']}",
+    ]))
+
+
+def render_document(record: dict, transcript: str) -> str:
+    """Facts, verdict, then the record for scripts."""
+    body = telemetry.render_verdict(transcript).partition("\n")[2].strip()
+    block = json.dumps(record, indent=1, ensure_ascii=False).replace("```", "`\\u0060`")
+    return f"# {doc_title(record)}\n\n{doc_facts(record)}\n\n{body}\n\n{store.RECORD_HEAD}{block}\n```\n"
 
 
 def store_run(record: dict, transcript: str, owner: str, cwd: Path | None) -> str | None:
     """Store both documents. None when both read back the same, else the reason."""
     slug = store.slug_for(record["run_id"])
-    title = doc_title(record)
+    title = doc_title(record)[:TITLE_MAX_LEN]
     # Transcript first: a stored verdict then never points at a missing one.
-    return (store.put_document(slug + store.TRANSCRIPT_SUFFIX, f"{title[:TITLE_MAX_LEN]} (transcript)",
+    return (store.put_document(slug + store.TRANSCRIPT_SUFFIX, f"{title} (transcript)",
                                f"Full transcript of {slug}", transcript, owner, cwd)
-            or store.put_document(slug, title, doc_desc(record), render_document(record, transcript), owner, cwd))
+            or store.put_document(slug, title, doc_facts(record), render_document(record, transcript), owner, cwd))
 
 
 # ─── commands ───────────────────────────────────────────────────────────────

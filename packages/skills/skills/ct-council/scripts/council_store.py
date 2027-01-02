@@ -46,6 +46,17 @@ def cleo(args: list[str], *, cwd: Path | None = None, content: str | None = None
     return True, r.stdout
 
 
+def _reason(out: str) -> str:
+    """Code, message and fix of a CLEO refusal, in one line."""
+    for line in out.splitlines():
+        try:
+            error = json.loads(line)["error"]
+            return f"{error.get('codeName') or error.get('code')}: {error['message']} Fix: {error.get('fix') or '-'}"[:600]
+        except (ValueError, KeyError, TypeError):
+            continue
+    return (out.splitlines() or ["no answer"])[0][:400]
+
+
 def bound_session(cwd: Path | None = None) -> str | None:
     """The session the CLI binds to, or None."""
     ok, out = cleo(["session", "status", "--field", "/data/session/session/id", "--quiet"], cwd=cwd)
@@ -83,7 +94,7 @@ def put_document(slug: str, title: str, desc: str, content: str, owner: str,
                        cwd=cwd, content=content, owner=owner)
     if read_document(slug, cwd) == content:
         return None
-    return out.splitlines()[0][:400] if not ok else f"{slug} was written but does not read back the same"
+    return _reason(out) if not ok else f"{slug} was written but does not read back the same"
 
 
 def list_documents(cwd: Path | None = None, kind: str | None = None) -> list[dict] | None:
@@ -98,14 +109,16 @@ def list_documents(cwd: Path | None = None, kind: str | None = None) -> list[dic
         return None
 
 
+RECORD_HEAD = "## Record\n\n```json\n"
+
+
 def parse_record(verdict_doc: str) -> dict | None:
-    """The record at the top of a verdict document."""
-    start = verdict_doc.find("```json\n")
-    end = verdict_doc.find("\n```", start + 8)
-    if start < 0 or end < 0:
+    """The record at the end of a verdict document."""
+    _, head, rest = verdict_doc.rpartition(RECORD_HEAD)
+    if not head:
         return None
     try:
-        record = json.loads(verdict_doc[start + 8:end])
+        record = json.loads(rest.partition("\n```")[0])
     except ValueError:
         return None
     return record if isinstance(record, dict) else None

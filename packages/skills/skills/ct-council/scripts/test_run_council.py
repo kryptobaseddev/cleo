@@ -133,7 +133,8 @@ class TestFinish(Base):
         self.assertIs(record["convergence"]["flag"], False)
         self.assertIsNone(record["metrics"]["tokens"])
         self.assertTrue(record["recommendation"].startswith("Do not ship retries alone"))
-        self.assertIn("### Recommendation", doc["text"])
+        self.assertLess(doc["text"].index("### Recommendation"), doc["text"].index("## Record"))
+        self.assertIn("task T1 · decision D7", doc["text"])
         self.assertIn("### Advisor: Executor", self.cleo.docs[record["transcript"]]["text"])
 
     def test_without_cleo_the_verdict_stands_and_a_later_finish_stores_it(self):
@@ -251,7 +252,7 @@ class TestImport(Base):
         doc = self.cleo.docs["council-run-57a941ca"]
         record = council_store.parse_record(doc["text"])
         self.assertTrue(record["timestamp"].startswith("2026-04-25"))
-        self.assertIn("2026-04-25", doc["title"])
+        self.assertTrue(doc["text"].startswith("# Council 2026-04-25: "))
         self.assertEqual(record["metrics"]["source_path"], str(self.run))
         self.assertIs(record["convergence"]["flag"], False)
         self.assertIn("A line only the phase file has.", self.cleo.docs[record["transcript"]]["text"])

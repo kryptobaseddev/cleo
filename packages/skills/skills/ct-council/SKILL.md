@@ -236,14 +236,14 @@ python3 scripts/run_council.py finish <run-dir>          # assemble, validate, s
 
 | Document | Content |
 |---|---|
-| `council-run-<id>` | Record (JSON: question, recommendation, gates, convergence, task, decision, time, tokens) and the full verdict. **This is what you hand the owner.** |
+| `council-run-<id>` | The full verdict, then the record (JSON: question, recommendation, gates, convergence, task, decision, time, tokens). **This is what you hand the owner.** |
 | `council-run-<id>-transcript` | Evidence pack, advisors, reviews, verdict: what makes it checkable. |
 
 | Need | Command |
 |---|---|
 | All runs, newest first | `cleo docs list --type council-run` |
 | Runs of a task | `cleo docs list --task T1234` |
-| A run by its words | `cleo docs query "<words>" --type council-run` |
+| A run by its words, run id or decision id | `cleo docs query "<words>" --type council-run` |
 | Read the verdict | `cleo docs fetch council-run-<id> --content` |
 
 **Link the decision.** A verdict is advice. When something is decided from it, store the decision with the command `finish` prints (`--decided-by council`, the run id in the rationale). If the decision id is known before, pass `finish --decision D1234`.
