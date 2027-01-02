@@ -14,6 +14,8 @@
  */
 
 import {
+  accessSync,
+  constants,
   copyFileSync,
   existsSync,
   mkdirSync,
@@ -21,7 +23,8 @@ import {
   readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import type { UpgradeScope } from '@cleocode/contracts';
 import { migrateHierarchyDefaults, migrateLegacyConfigFile } from './config/legacy-keys.js';
 import { CleoError } from './errors.js';
 import { ensureGitHooks } from './hooks.js';
@@ -77,11 +80,7 @@ export interface UpgradeAction {
   fix?: string;
 }
 
-/**
- * What an upgrade run covered: a project together with the global data, or the
- * global data alone because the run started outside every CLEO project (T16902).
- */
-export type UpgradeScope = 'project' | 'global';
+export type { UpgradeScope };
 
 /**
  * A step an upgrade run has just started, in the order it runs. A project run
@@ -172,6 +171,10 @@ export interface DiagnoseResult {
  * @param options.githubTemplates  Write the missing GitHub issue and PR templates (T16780)
  * @param options.globalWhenNoProject  Outside every CLEO project, run the global part alone and
  *   say so, instead of failing (T16902). Callers that name a project they expect leave it off.
+ * @param options.projectOnlyFlags  Flags the caller was given that need a project; outside every
+ *   project the run is refused and names them, whatever `globalWhenNoProject` says (T16902)
+ * @param options.clearFalseCompletedAt  Also clear the completion time an older repair stamped on
+ *   cancelled tasks (T16897); off by default
  * @param options.onStep  Called as each step starts, so a caller shows only what ran (T16902)
  * @param options.cwd  Project directory override
  */
@@ -189,6 +192,8 @@ export async function runUpgrade(
     trackCleoFiles?: boolean;
     githubTemplates?: boolean;
     globalWhenNoProject?: boolean;
+    projectOnlyFlags?: readonly string[];
+    clearFalseCompletedAt?: boolean;
     onStep?: (step: UpgradeStep) => void;
     cwd?: string;
   } = {},
@@ -201,11 +206,37 @@ export async function runUpgrade(
 
   // T16902: outside every project there is no project part; the global part still runs.
   if (options.globalWhenNoProject && tryResolveCleoDir(options.cwd) === null) {
-    return runGlobalOnlyUpgrade(isDryRun, options.includeGlobal ?? false, options.onStep);
+    const searchedFrom = resolve(options.cwd ?? process.cwd());
+    const flags = options.projectOnlyFlags ?? [];
+    if (flags.length > 0) {
+      const details = `${flags.join(', ')} ${flags.length === 1 ? 'needs' : 'need'} a CLEO project, and none was found in ${searchedFrom} or above it`;
+      return failedBeforeProject(isDryRun, {
+        action: 'project_upgrade',
+        status: 'error',
+        details,
+        fix: 'cd into a CLEO project and run the command there',
+      });
+    }
+    return runGlobalOnlyUpgrade(
+      searchedFrom,
+      isDryRun,
+      options.includeGlobal ?? false,
+      options.onStep,
+    );
   }
 
   // ── Step 1: Pre-flight storage check ──────────────────────────────
   options.onStep?.({ scope: 'project', phase: 'storage' });
+  // T16902: a `.cleo` that cannot be read is an error that names it.
+  const unreadable = unreadableCleoDir(options.cwd);
+  if (unreadable !== null) {
+    return failedBeforeProject(isDryRun, {
+      action: 'storage_preflight',
+      status: 'error',
+      details: `The project directory ${unreadable.path} cannot be read (${unreadable.code})`,
+      fix: `Make ${unreadable.path} readable for your user, then run \`cleo upgrade\` again`,
+    });
+  }
   let preflight: PreflightResult;
   try {
     preflight = checkStorageMigration(options.cwd);
@@ -233,17 +264,78 @@ export async function runUpgrade(
   const journal = createUpgradeFileJournal(journalRoot(options.cwd, cleoDir), cleoDir);
   // T16897: the live store is `cleo.db`; the preflight resolves it. Only the
   // JSON migration below still writes the pre-consolidation `tasks.db`.
-  const dbExists = preflight.details.tasksDbExists;
+  const legacyDbPath = join(cleoDir, 'tasks.db');
+  const legacyDbExists = existsSync(legacyDbPath);
+  const storePath = findTaskStorePath(options.cwd);
+  const liveStoreExists = storePath !== null && storePath !== legacyDbPath;
 
   const legacyRecordCount =
     preflight.details.todoJsonTaskCount +
     preflight.details.archiveJsonTaskCount +
     preflight.details.sessionsJsonCount;
 
-  // Migration needed only if: no DB exists AND JSON has data
-  const needsMigration = !dbExists && legacyRecordCount > 0;
-  // Cleanup needed if: DB exists AND stale JSON files exist
-  const needsCleanup = dbExists && preflight.migrationNeeded;
+  // Migration needed only if: no tasks.db exists AND JSON has data
+  let needsMigration = !legacyDbExists && legacyRecordCount > 0;
+  // T16897: old task files are never deleted. Beside a live `cleo.db` they are
+  // judged by content: an empty store takes the migration (its `tasks.db` is
+  // imported when the store is next opened); otherwise the files stay and are
+  // named, with whether the store holds every entry of theirs.
+  const legacyFiles = (
+    [
+      ['todo.json', preflight.details.todoJsonExists, preflight.details.todoJsonTaskCount],
+      [
+        'todo-archive.json',
+        preflight.details.archiveJsonExists,
+        preflight.details.archiveJsonTaskCount,
+      ],
+      ['sessions.json', preflight.details.sessionsJsonExists, preflight.details.sessionsJsonCount],
+    ] as const
+  )
+    .filter(([, exists]) => exists)
+    .map(([name, , count]) => `${name} (${count} ${count === 1 ? 'entry' : 'entries'})`)
+    .join(', ');
+  const maybeNotTakenOver = (why: string): UpgradeAction => {
+    const details = `Old task files, maybe never taken over: ${legacyFiles}. ${why} Nothing was deleted.`;
+    return {
+      action: 'legacy_json_files',
+      status: 'skipped',
+      details,
+      reason: details,
+      fix: 'Check these files under .cleo/ against `cleo list`; they stay until you remove them.',
+    };
+  };
+  let legacyJsonAction: UpgradeAction | null = null;
+  if (legacyFiles.length > 0 && liveStoreExists) {
+    needsMigration = false;
+    try {
+      const coverage =
+        legacyRecordCount > 0
+          ? await legacyJsonCoverage(options.cwd, cleoDir)
+          : { covered: 0, storeTasks: 0 };
+      const missing = legacyRecordCount - coverage.covered;
+      if (missing <= 0) {
+        legacyJsonAction = {
+          action: 'legacy_json_files',
+          status: 'skipped',
+          details: `Old task files, all entries present in the store: ${legacyFiles}. Nothing was deleted.`,
+        };
+      } else if (coverage.storeTasks === 0 && !legacyDbExists) {
+        needsMigration = true;
+      } else {
+        legacyJsonAction = maybeNotTakenOver(
+          `${missing} of ${legacyRecordCount} entries are not in the store.`,
+        );
+      }
+    } catch (err) {
+      legacyJsonAction = maybeNotTakenOver(
+        `They could not be compared with the store (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  } else if (legacyFiles.length > 0 && legacyDbExists) {
+    legacyJsonAction = maybeNotTakenOver(
+      'This project has no cleo.db yet, so they could not be compared with it.',
+    );
+  }
 
   if (needsMigration) {
     if (isDryRun) {
@@ -581,11 +673,13 @@ export async function runUpgrade(
       action: 'storage_preflight',
       status: 'skipped',
       details: preflight.summary,
-      reason: dbExists
-        ? 'SQLite DB exists and is accessible — no migration needed. Use --diagnose for column/migration validation.'
-        : 'No legacy JSON data found and no DB exists — nothing to migrate.',
+      reason:
+        storePath !== null
+          ? 'SQLite DB exists and is accessible — no migration needed. Use --diagnose for column/migration validation.'
+          : 'No legacy JSON data found and no DB exists — nothing to migrate.',
     });
   }
+  if (legacyJsonAction) actions.push(legacyJsonAction);
 
   // ── Step 2: SQLite structural repairs ────────────────────────────
   // Direct Drizzle SQL updates — no TaskFile loading required.
@@ -595,11 +689,22 @@ export async function runUpgrade(
     try {
       const { runAllRepairs } = await import('./repair.js');
       const repairActions = await runAllRepairs(options.cwd, isDryRun);
+      // T16897: asked for by name only; it has its own backup and receipt.
+      if (options.clearFalseCompletedAt) {
+        const { repairFalseCompletedAtOnCancelled } = await import('./repair.js');
+        repairActions.push(await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun));
+      }
       for (const ra of repairActions) {
         actions.push({ ...ra, status: ra.status as UpgradeAction['status'] });
       }
-    } catch {
-      // DB may not exist yet. Not an error.
+    } catch (err) {
+      // T16897: a repair that could not run is said, never left silently empty.
+      actions.push({
+        action: 'structural_repairs',
+        status: 'skipped',
+        details: 'The structural repairs did not run',
+        reason: `structural repairs failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
   }
 
@@ -630,58 +735,6 @@ export async function runUpgrade(
             action: 'sequence_migration',
             status: 'error',
             details: `Failed to migrate sequence state: ${String(err)}`,
-          });
-        }
-      }
-    }
-  }
-
-  // ── Step 2b: Stale JSON file cleanup (post-migration) ────────────
-  // If tasks.db exists and there are stale legacy files, safely backup and delete them
-  // so they don't trigger false positives or cause confusion.
-  if (needsCleanup) {
-    const staleJsonFiles = [
-      'todo.json',
-      'sessions.json',
-      'todo-archive.json',
-      '.sequence',
-      '.sequence.json',
-    ];
-    const foundStale = staleJsonFiles.filter((f) => existsSync(join(cleoDir, f)));
-
-    if (foundStale.length > 0) {
-      if (isDryRun) {
-        actions.push({
-          action: 'stale_json_cleanup',
-          status: 'preview',
-          details: `Would backup and delete ${foundStale.length} legacy JSON file(s): ${foundStale.join(', ')}`,
-        });
-      } else {
-        try {
-          // Backup stale files first
-          const backupDir = join(cleoDir, '.backups', `legacy-json-${Date.now()}`);
-          mkdirSync(backupDir, { recursive: true });
-          for (const f of foundStale) {
-            const src = join(cleoDir, f);
-            copyFileSync(src, join(backupDir, f));
-          }
-
-          // Delete the originals
-          const { unlinkSync } = await import('node:fs');
-          for (const f of foundStale) {
-            unlinkSync(join(cleoDir, f));
-          }
-
-          actions.push({
-            action: 'stale_json_cleanup',
-            status: 'applied',
-            details: `Deleted ${foundStale.length} legacy JSON file(s) (backed up to ${backupDir})`,
-          });
-        } catch (err) {
-          actions.push({
-            action: 'stale_json_cleanup',
-            status: 'error',
-            details: `Failed to clean up legacy JSON files: ${String(err)}`,
           });
         }
       }
@@ -1713,12 +1766,14 @@ export async function runUpgrade(
  * (T16902). Runs the global-tier steps a project run also runs and names the
  * project part it left out.
  *
+ * @param searchedFrom - Directory the search for a project started from.
  * @param isDryRun - Preview instead of writing.
  * @param includeGlobal - Also report the global storage check.
  * @param onStep - Called as the step starts.
  * @returns The upgrade result, with `scope: 'global'`.
  */
 async function runGlobalOnlyUpgrade(
+  searchedFrom: string,
   isDryRun: boolean,
   includeGlobal: boolean,
   onStep?: (step: UpgradeStep) => void,
@@ -1726,7 +1781,7 @@ async function runGlobalOnlyUpgrade(
   const actions: UpgradeAction[] = [];
   const errors: string[] = [];
   onStep?.({ scope: 'global', phase: 'global' });
-  const details = 'No CLEO project found here, so only the global part ran';
+  const details = `No CLEO project found in ${searchedFrom} or above it, so only the global part ran (global config, orchestrator record, global schemas, agent registry, core skills)`;
   actions.push({
     action: 'project_upgrade',
     status: 'skipped',
@@ -1747,6 +1802,113 @@ async function runGlobalOnlyUpgrade(
     await coreSkillsActions(actions);
   }
   return buildUpgradeResult('global', isDryRun, actions, errors, []);
+}
+
+/**
+ * Result of a run that failed before any project step ran.
+ *
+ * @param isDryRun - Whether the run was a preview.
+ * @param action - The one error action.
+ * @returns A failed upgrade result.
+ */
+function failedBeforeProject(isDryRun: boolean, action: UpgradeAction): UpgradeResult {
+  return {
+    scope: 'project',
+    success: false,
+    upToDate: false,
+    dryRun: isDryRun,
+    actions: [action],
+    applied: 0,
+    errors: [action.details],
+    fileChanges: [],
+  };
+}
+
+/**
+ * Find a project `.cleo` directory that exists but cannot be read or entered.
+ *
+ * @param cwd - Project directory.
+ * @returns The directory and the error code, or `null` when it is readable,
+ *   absent, or its resolution fails for another reason (the pre-flight reports that).
+ */
+function unreadableCleoDir(cwd: string | undefined): { path: string; code: string } | null {
+  let cleoDir: string | null;
+  try {
+    cleoDir = tryResolveCleoDir(cwd);
+  } catch {
+    return null;
+  }
+  if (cleoDir === null || !existsSync(cleoDir)) return null;
+  try {
+    accessSync(cleoDir, constants.R_OK | constants.X_OK);
+    return null;
+  } catch (err) {
+    const code = err instanceof Error && 'code' in err ? String(err.code) : 'unreadable';
+    return { path: cleoDir, code };
+  }
+}
+
+/**
+ * Ids of the records a legacy JSON file holds under the given keys. A missing
+ * or unreadable file holds none, as the storage pre-flight counts it.
+ *
+ * @param path - The JSON file.
+ * @param keys - Candidate array keys; the first one present is read.
+ * @returns The string ids found.
+ */
+function legacyRecordIds(path: string, keys: readonly string[]): string[] {
+  if (!existsSync(path)) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(path, 'utf-8'));
+  } catch {
+    return [];
+  }
+  if (typeof data !== 'object' || data === null) return [];
+  for (const key of keys) {
+    const list: unknown = Reflect.get(data, key);
+    if (!Array.isArray(list)) continue;
+    const ids: string[] = [];
+    for (const item of list) {
+      const id: unknown =
+        typeof item === 'object' && item !== null ? Reflect.get(item, 'id') : null;
+      if (typeof id === 'string') ids.push(id);
+    }
+    return ids;
+  }
+  return [];
+}
+
+/**
+ * Compare the legacy JSON records with the live store (T16897).
+ *
+ * @param cwd - Project directory.
+ * @param cleoDir - The project's `.cleo` directory.
+ * @returns How many legacy task and session records the store holds, and how
+ *   many tasks the store holds in all.
+ */
+async function legacyJsonCoverage(
+  cwd: string | undefined,
+  cleoDir: string,
+): Promise<{ covered: number; storeTasks: number }> {
+  const { getDb } = await import('./store/sqlite.js');
+  const { sessions, tasks } = await import('./store/tasks-schema.js');
+  const db = await getDb(cwd);
+  const storeTaskIds = new Set((await db.select({ id: tasks.id }).from(tasks)).map((r) => r.id));
+  const storeSessionIds = new Set(
+    (await db.select({ id: sessions.id }).from(sessions)).map((r) => r.id),
+  );
+  const taskIds = [
+    ...legacyRecordIds(join(cleoDir, 'todo.json'), ['tasks']),
+    ...legacyRecordIds(join(cleoDir, 'todo-archive.json'), ['tasks', 'archivedTasks']),
+  ];
+  const sessionIds = legacyRecordIds(join(cleoDir, 'sessions.json'), ['sessions']);
+  return {
+    covered:
+      taskIds.filter((id) => storeTaskIds.has(id)).length +
+      sessionIds.filter((id) => storeSessionIds.has(id)).length,
+    storeTasks: storeTaskIds.size,
+  };
 }
 
 /**
@@ -2095,10 +2257,14 @@ async function credentialKdfMigrationActions(
  *
  * Unlike bare `cleo upgrade` which skips checks that "look OK",
  * --diagnose validates:
- * - tasks.db: all required columns present via PRAGMA table_info
- * - tasks.db: migration journal entries match local migration files
- * - brain.db: migration journal entries match local migration files
- * - brain.db: expected tables exist
+ * - task store: all required columns present via PRAGMA table_info
+ * - task store: migration journal entries match local migration files
+ * - brain tables: migration journal entries match local migration files
+ * - brain tables: expected tables exist
+ *
+ * The stores are the consolidated `cleo.db` (project and global), or the
+ * separate database files of a version before it (T16897). Check names keep
+ * their `tasks.db.` / `brain.db.` prefixes.
  * - Stale/orphaned journal entries detected and reported
  *
  * Read-only: does not modify any data.
@@ -2108,11 +2274,11 @@ async function credentialKdfMigrationActions(
 export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<DiagnoseResult> {
   const findings: DiagnoseFinding[] = [];
   const cleoDir = resolveCleoDir(options.cwd);
-  const dbPath = join(cleoDir, 'tasks.db');
   const brainDbPath = join(cleoDir, 'brain.db');
 
-  // ── tasks.db column validation ──
-  if (existsSync(dbPath)) {
+  // ── task store column validation ──
+  // T16897: the live store is `cleo.db`, whose tasks table is `tasks_tasks`.
+  if (findTaskStorePath(options.cwd) !== null) {
     try {
       const { getNativeDb, getDb } = await import('./store/sqlite.js');
       const projectRoot = getProjectRoot(options.cwd);
@@ -2121,7 +2287,14 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
 
       if (nativeDb) {
         // Check required columns
-        const columns = nativeDb.prepare('PRAGMA table_info(tasks)').all() as Array<{
+        const tasksTable = nativeDb
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('tasks_tasks', 'tasks') ORDER BY name DESC LIMIT 1",
+          )
+          .get() as { name?: string } | undefined;
+        const columns = nativeDb
+          .prepare(`PRAGMA table_info(${tasksTable?.name ?? 'tasks'})`)
+          .all() as Array<{
           name: string;
         }>;
         const existingCols = new Set(columns.map((c: { name: string }) => c.name));
@@ -2224,13 +2397,16 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
     findings.push({
       check: 'tasks.db',
       status: 'error',
-      details: 'tasks.db not found',
+      details: 'No task store found (.cleo/cleo.db)',
       fix: 'Run: cleo init',
     });
   }
 
-  // ── brain.db validation ──
-  if (existsSync(brainDbPath)) {
+  // ── brain validation ──
+  // T16897: the brain tables live in the consolidated `cleo.db`; a standalone
+  // `brain.db` is the store of a version before it.
+  const { getBrainDbPath } = await import('./store/memory-sqlite.js');
+  if (existsSync(getBrainDbPath(options.cwd)) || existsSync(brainDbPath)) {
     try {
       const { getBrainNativeDb, getBrainDb } = await import('./store/memory-sqlite.js');
       await getBrainDb(options.cwd);
@@ -2392,35 +2568,40 @@ export async function diagnoseUpgrade(options: { cwd?: string } = {}): Promise<D
   }
 
   // ── signaldock.db validation ──
+  // T16897: the agent registry is global (the global `cleo.db`); a project
+  // `signaldock.db` is the store of a version before that.
+  const { getGlobalAgentRegistryDbPath } = await import('./store/agent-registry-store.js');
   const signaldockDbPath = join(cleoDir, 'signaldock.db');
-  if (existsSync(signaldockDbPath)) {
+  if (existsSync(getGlobalAgentRegistryDbPath()) || existsSync(signaldockDbPath)) {
     findings.push({
       check: 'signaldock.db',
       status: 'ok',
-      details: 'signaldock.db exists',
+      details: 'agent registry store exists',
     });
   } else {
     findings.push({
       check: 'signaldock.db',
       status: 'warning',
-      details: 'signaldock.db not found',
+      details: 'agent registry store not found',
       fix: 'Run: cleo upgrade',
     });
   }
 
   // ── conduit.db validation ──
+  // T16897: project messaging lives in the consolidated `cleo.db`.
+  const { getConduitDbPath } = await import('./store/conduit-sqlite.js');
   const conduitDbPath = join(cleoDir, 'conduit.db');
-  if (existsSync(conduitDbPath)) {
+  if (existsSync(getConduitDbPath(getProjectRoot(options.cwd))) || existsSync(conduitDbPath)) {
     findings.push({
       check: 'conduit.db',
       status: 'ok',
-      details: 'conduit.db exists',
+      details: 'conduit store exists',
     });
   } else {
     findings.push({
       check: 'conduit.db',
       status: 'warning',
-      details: 'conduit.db not found',
+      details: 'conduit store not found',
       fix: 'Run: cleo upgrade',
     });
   }

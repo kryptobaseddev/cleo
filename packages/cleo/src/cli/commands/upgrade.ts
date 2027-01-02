@@ -43,7 +43,7 @@ import { negatedFlag } from '../lib/negated-flag.js';
 import { isCiEnv } from '../lib/prompt-allowed.js';
 import { terminalSafe } from '../lib/terminal-safe.js';
 import { createUpgradeProgress } from '../progress.js';
-import { cliError, cliOutput } from '../renderers/index.js';
+import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
 import { getWorkflowTemplatesDir } from './init.js';
 
 /**
@@ -238,6 +238,11 @@ export const upgradeCommand = defineCommand({
       description:
         "Remove the project's own .gitignore rule for .cleo/, so project-id, project.json and the other shared CLEO files can be tracked. Without it that rule is left alone",
     },
+    'clear-false-completed-at': {
+      type: 'boolean',
+      description:
+        'Also clear the completion time an older upgrade stamped on cancelled tasks (later than their cancellation). Backs up the store first; preview with --dry-run',
+    },
     'github-templates': {
       type: 'boolean',
       description: 'Write the missing GitHub issue and pull request templates under .github/',
@@ -275,12 +280,26 @@ export const upgradeCommand = defineCommand({
 
         progress.step(4, 'Diagnostics complete');
 
-        cliOutput(result, { command: 'upgrade', operation: 'upgrade.diagnose' });
-
         if (!result.success) {
+          const failed = result.findings.find((f) => f.status === 'error');
           progress.error(`${result.summary.errors} error(s) found`);
-          process.exit(1);
+          for (const f of result.findings) {
+            humanInfo(
+              `  ${f.status === 'ok' ? '✓' : f.status === 'error' ? '✗' : '!'} ${f.check}: ${f.details}`,
+            );
+          }
+          // T16902: a failed diagnosis prints a failure envelope, so stdout and the exit code agree.
+          process.exit(
+            cliError(
+              failed ? `${failed.check}: ${failed.details}` : 'Upgrade diagnostics found errors',
+              1,
+              { name: 'E_UPGRADE_DIAGNOSE_FAILED', fix: failed?.fix, details: result },
+              { operation: 'upgrade.diagnose' },
+            ) ?? 1,
+          );
         }
+
+        cliOutput(result, { command: 'upgrade', operation: 'upgrade.diagnose' });
 
         progress.complete(
           `Diagnostics complete: ${result.summary.ok} ok, ${result.summary.warnings} warning(s), ${result.summary.errors} error(s)`,
@@ -295,10 +314,24 @@ export const upgradeCommand = defineCommand({
       const mapCodebase = !!args['map-codebase'];
       const projectName = args.name as string | undefined;
 
+      const clearFalseCompletedAt = args['clear-false-completed-at'] === true;
+      // T16902: a flag that asks for project work is refused by name outside a project.
+      const projectOnlyFlags = [
+        projectName !== undefined && '--name',
+        forceDetect && '--detect',
+        mapCodebase && '--map-codebase',
+        !autoMigrate && '--no-auto-migrate',
+        args['migrate-hierarchy-defaults'] === true && '--migrate-hierarchy-defaults',
+        args['track-cleo-files'] === true && '--track-cleo-files',
+        args['github-templates'] === true && '--github-templates',
+        clearFalseCompletedAt && '--clear-false-completed-at',
+      ].filter((flag) => typeof flag === 'string');
+
       // T16902: each step is shown when core starts it, so a run that stops
       // early, or has no project, never lists a step it did not run.
       const projectSteps = { storage: 1, repairs: 2, maintenance: 3, global: 1 } as const;
       let started = false;
+      let reachedMaintenance = false;
       const result = await runUpgrade({
         dryRun: isDryRun,
         includeGlobal,
@@ -311,6 +344,8 @@ export const upgradeCommand = defineCommand({
         trackCleoFiles: args['track-cleo-files'] === true,
         githubTemplates: args['github-templates'] === true,
         globalWhenNoProject: true,
+        projectOnlyFlags,
+        clearFalseCompletedAt,
         onStep: (step) => {
           if (!started) {
             started = true;
@@ -318,22 +353,38 @@ export const upgradeCommand = defineCommand({
             progress.start();
             progress.step(0);
           }
+          if (step.phase === 'maintenance' || step.phase === 'global') reachedMaintenance = true;
           progress.step(projectSteps[step.phase]);
         },
       });
       const globalOnly = result.scope === 'global';
 
       // T14750: install or re-pin this machine's steward unit (cleo maintain).
-      const stewardUnit = isDryRun
-        ? undefined
-        : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
+      // T16902: not after a run that failed before its maintenance step (no
+      // project for a flag that needs one, an unreadable store, a held lock).
+      const stewardUnit =
+        isDryRun || (!result.success && !reachedMaintenance)
+          ? undefined
+          : (await import('@cleocode/core/memory/steward-unit')).ensureStewardUnit();
 
       if (!result.success) {
         const failed = result.actions.find((a) => a.status === 'error');
         const message = failed?.details ?? result.errors[0] ?? 'Upgrade failed with errors';
         progress.error('Upgrade failed with errors');
+        // The envelope carries the actions; a person gets them, and every backup, as lines.
+        for (const action of result.actions) {
+          if (action.status === 'skipped') continue;
+          humanInfo(
+            `  ${action.status === 'error' ? '✗' : action.status === 'applied' ? '✓' : '-'} ${action.action}: ${action.details}`,
+          );
+        }
+        for (const change of result.fileChanges) {
+          humanInfo(
+            `  changed ${change.path}${change.backupPath ? ` (backup: ${change.backupPath})` : ' (created)'}`,
+          );
+        }
         // T16902: a failed upgrade prints a failure envelope, so stdout and the exit code agree.
-        cliError(
+        const exitCode = cliError(
           message,
           1,
           {
@@ -351,15 +402,16 @@ export const upgradeCommand = defineCommand({
           },
           { operation: 'upgrade' },
         );
-        process.exit(1);
+        process.exit(exitCode ?? 1);
       }
 
       if (!isDryRun) progress.step(globalOnly ? 2 : 4);
 
       // `cleo upgrade` is the explicit maintenance entrypoint; existing installs below
       // the managed floor are updated in place, never fresh-installed here.
+      // T16902: a global-only run leaves AgentMBX alone, as a run outside a project always did.
       const agentmbxMaintenance =
-        !isDryRun && !isCiEnv(process.env)
+        !isDryRun && !globalOnly && !isCiEnv(process.env)
           ? await (
               await import('@cleocode/core/orchestrate/agentmbx-host')
             ).maintainExistingAgentMbx({
@@ -387,8 +439,10 @@ export const upgradeCommand = defineCommand({
           });
         }
       }
-      const projectNotice =
-        'No CLEO project found here, so only the global part ran. To upgrade a project, cd into it and run `cleo upgrade`.';
+      const projectNotice = `${
+        result.actions.find((a) => a.action === 'project_upgrade')?.details ??
+        'No CLEO project found here, so only the global part ran'
+      }. AgentMBX was not touched. To upgrade a project, cd into it and run \`cleo upgrade\`.`;
       if (globalOnly) {
         pushWarning({ code: 'W_UPGRADE_NO_PROJECT', message: projectNotice, severity: 'info' });
       }

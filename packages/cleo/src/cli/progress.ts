@@ -6,6 +6,7 @@
  */
 
 import { stderr } from 'node:process';
+import type { UpgradeScope } from '@cleocode/contracts';
 import { isQuiet } from './format-context.js';
 
 export interface ProgressOptions {
@@ -191,7 +192,7 @@ export function createDoctorProgress(enabled: boolean): ProgressTracker {
  */
 export function createUpgradeProgress(
   enabled: boolean,
-  scope: 'project' | 'global' = 'project',
+  scope: UpgradeScope = 'project',
 ): ProgressTracker {
   return new ProgressTracker({
     enabled,
