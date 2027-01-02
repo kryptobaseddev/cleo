@@ -1406,6 +1406,20 @@ export class NexusDeviceStore {
   }
 
   /**
+   * When each entry's current credential was stored, without opening a secret:
+   * no machine key is read, nothing is decrypted or swept. A stored credential
+   * does not prove that the server still accepts it.
+   *
+   * @returns One ISO time per entry that holds a credential.
+   * @throws {NexusDeviceStoreError} On an unsafe, newer or malformed file.
+   */
+  storedCredentialTimes(): string[] {
+    return Object.values(this.readSealed().file.devices).flatMap((users) =>
+      Object.values(users).flatMap((entry) => (entry.current ? [entry.current.createdAt] : [])),
+    );
+  }
+
+  /**
    * Run `fn` under this store's cross-process lock (M6, N1).
    *
    * - The file is re-read **after** the lock is acquired, so `fn` always sees

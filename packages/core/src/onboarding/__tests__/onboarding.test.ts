@@ -36,13 +36,14 @@ import {
 import type { PortableExportResult } from '@cleocode/contracts/portable-bundle.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { UpgradeResult } from '../../upgrade.js';
-import { compareSemverVersions, probeUpdateCacheReadOnly, runOnboardingDetect } from '../detect.js';
+import { probeUpdateCacheReadOnly, runOnboardingDetect } from '../detect.js';
 import {
   auditUpgradeResultForOnboarding,
   countBackupCaptureErrors,
   createOnboardingExecutor,
   type OnboardingExecutorAdapters,
 } from '../executor.js';
+import { compareSemverVersions } from '../install-facts.js';
 import { buildOnboardingPlan } from '../plan.js';
 import { createOnboardingRunStore, getOnboardingRunPath } from '../run-store.js';
 import {

@@ -86,6 +86,8 @@ export interface OnboardingRunStore {
     preference: OnboardingOfferPreference,
     now?: string,
   ): Promise<OnboardingIndexRecord>;
+  /** Persist that no question is due before `askAgainAt` (the person answered "later"). */
+  saveAskAgainAt(askAgainAt: string): Promise<OnboardingIndexRecord>;
 }
 
 /** Validate a run ID against {@link RUN_ID_PATTERN}. */
@@ -257,6 +259,7 @@ export function createOnboardingRunStore(
       validated.data.preference !== 'ask' ? validated.data.preference : existingIndex.preference;
 
     const nextIndex: OnboardingIndexRecord = {
+      ...existingIndex,
       schemaVersion: ONBOARDING_RUN_SCHEMA_VERSION,
       preference: nextPreference,
       currentRunId: validated.data.runId,
@@ -333,11 +336,18 @@ export function createOnboardingRunStore(
     ): Promise<OnboardingIndexRecord> {
       return withWriteLock(async () => {
         const current = await readIndexRaw();
+        const nextIndex: OnboardingIndexRecord = { ...current, preference, updatedAt: now };
+        await atomicWriteJson(indexPath, nextIndex, { mode: 0o600 });
+        return nextIndex;
+      });
+    },
+
+    async saveAskAgainAt(askAgainAt: string): Promise<OnboardingIndexRecord> {
+      return withWriteLock(async () => {
         const nextIndex: OnboardingIndexRecord = {
-          schemaVersion: ONBOARDING_RUN_SCHEMA_VERSION,
-          preference,
-          currentRunId: current.currentRunId,
-          updatedAt: now,
+          ...(await readIndexRaw()),
+          updatedAt: new Date().toISOString(),
+          askAgainAt,
         };
         await atomicWriteJson(indexPath, nextIndex, { mode: 0o600 });
         return nextIndex;
