@@ -36,9 +36,10 @@
  */
 
 import { appendFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { SessionJournalEntry, SessionJournalMemorySummary } from '@cleocode/contracts';
 import { assertProjectInitialized } from '../paths.js';
+import { noteRemovedFiles } from '../store/blob-keep.js';
 
 // ============================================================================
 // Constants
@@ -359,9 +360,11 @@ export async function rotateSessionJournals(
       } else if (ageDays <= archiveDays) {
         // Archive tier — delete individual file
         await unlink(filePath);
+        noteRemovedFiles(dirname(journalsDir), [filePath]);
       } else {
         // Purge tier (>90 days) — delete
         await unlink(filePath);
+        noteRemovedFiles(dirname(journalsDir), [filePath]);
       }
     } catch {
       // Best-effort — skip errors for individual files

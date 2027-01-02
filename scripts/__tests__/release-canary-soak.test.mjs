@@ -238,6 +238,22 @@ describe('soak', () => {
     expect(check?.ok).toBe(false);
     expect(check?.detail).toContain('tasks_db');
   });
+
+  it('names the failing check when doctor exits 2, and never passes that exit (T16481)', async () => {
+    for (const [checks, detail] of [
+      [[{ name: 'tasks_db', status: 'fail' }], 'cleo doctor failed: tasks_db'],
+      [[{ name: 'tasks_db', status: 'pass' }], 'names no failing check'],
+    ]) {
+      const stdout = JSON.stringify({ success: true, data: { checks } });
+      const { run } = fakeRunner({ override: { doctor: { status: 2, stdout } } });
+      const report = await soak({ version: VERSION, root, run });
+      expect(report.ok).toBe(false);
+      expect(report.checks.find((c) => c.name === 'doctor')).toMatchObject({
+        ok: false,
+        detail: expect.stringContaining(detail),
+      });
+    }
+  });
 });
 
 describe.skipIf(process.platform === 'win32')('T16334 sandbox writers', () => {

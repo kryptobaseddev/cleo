@@ -14,7 +14,7 @@
  *
  * Subcommands:
  *   cleo daemon start [--foreground]  — spawn/run daemon
- *   cleo daemon stop                  — send SIGTERM to daemon
+ *   cleo daemon stop                  — stop it, and the warm CLI daemon
  *   cleo daemon status                — show PID, running state, last GC run, disk %
  *   cleo daemon install               — register user-level system service
  *   cleo daemon uninstall             — disable and remove service unit/plist
@@ -298,9 +298,9 @@ const startCommand = defineCommand({
   },
 });
 
-/** cleo daemon stop — stop the GC daemon by sending SIGTERM to its PID */
+/** cleo daemon stop — stop the GC daemon (SIGTERM) and the warm daemon, which holds stores open (T16797). */
 const stopCommand = defineCommand({
-  meta: { name: 'stop', description: 'Stop the GC daemon by sending SIGTERM to its PID' },
+  meta: { name: 'stop', description: 'Stop the GC daemon and the warm CLI daemon' },
   args: {
     'cleo-dir': {
       type: 'string',
@@ -316,13 +316,18 @@ const stopCommand = defineCommand({
 
     try {
       const stopResult = await stopGCDaemon(cleoDir);
-      cliOutput(stopResult, {
-        command: 'daemon',
-        operation: 'daemon.stop',
-        message: stopResult.stopped
-          ? `GC daemon stopped (${stopResult.reason})`
-          : stopResult.reason,
-      });
+      const warm = await stopWarmDaemon();
+      const gcMessage = stopResult.stopped
+        ? `GC daemon stopped (${stopResult.reason})`
+        : stopResult.reason;
+      cliOutput(
+        { ...stopResult, warm },
+        {
+          command: 'daemon',
+          operation: 'daemon.stop',
+          message: warm.stopped ? `${gcMessage}; warm daemon stopped (PID ${warm.pid})` : gcMessage,
+        },
+      );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       cliError(

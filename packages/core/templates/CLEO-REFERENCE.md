@@ -1,6 +1,6 @@
 # CLEO Protocol — on-demand reference
 
-Version: 2.78.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
+Version: 2.79.0 | Companion to the always-loaded `CLEO-INJECTION.md` core
 
 Not injected into agent context. Print one section with `cleo briefing inject --section <name>`; tier-2 spawn prompts embed this whole file. Section names are the `CLEO-INJECTION:section` markers below.
 
@@ -195,7 +195,7 @@ Store architectural decisions in BRAIN (`.cleo/brain.db` → `brain_decisions`),
 
 **Historical fallback:** `cleo docs list` and `cleo docs fetch <slug>`. Preserve provenance; do not promote historical text over sourced current guidance.
 
-Check pending/accepted/superseded status. `decision-find` has **no epic filter**: use query text (`cleo memory decision-find "<epicId>"`).
+Check whether a decision is accepted or still pending. `decision-find` leaves out replaced ones: read them by id with `decision-get`. `--task <id>` keeps decisions linked to that task, `--epic <id>` those linked to the epic or a task under it; both together keep what meets both. They work with or without query text.
 
 Budget: 3 JIT calls per task phase. More = task is underspecified.
 <!-- /CLEO-INJECTION:section=memory-jit -->

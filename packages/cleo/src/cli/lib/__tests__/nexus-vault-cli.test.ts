@@ -155,15 +155,28 @@ afterEach(() => {
 const opts = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls[0]?.[0] as Record<string, unknown>;
 
 describe('flags reach the core calls', () => {
-  it('push passes scope, force, hold and the API URL', async () => {
-    await runCloudPush({ 'api-url': API, scope: 'global', force: true, hold: true });
-    expect(opts(pushNexusVault)).toEqual({ apiUrl: API, scope: 'global', force: true, hold: true });
+  it('push passes scope, force, hold, confirm-missing and the API URL', async () => {
+    await runCloudPush({
+      'api-url': API,
+      scope: 'global',
+      force: true,
+      hold: true,
+      'confirm-missing': true,
+    });
+    expect(opts(pushNexusVault)).toEqual({
+      apiUrl: API,
+      scope: 'global',
+      force: true,
+      hold: true,
+      confirmMissing: true,
+    });
     await runCloudPush({});
     expect(pushNexusVault.mock.calls[1]?.[0]).toEqual({
       apiUrl: undefined,
       scope: 'project',
       force: false,
       hold: false,
+      confirmMissing: false,
     });
     expect(written()).toContain('cp-1');
   });

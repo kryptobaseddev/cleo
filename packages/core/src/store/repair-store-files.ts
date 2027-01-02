@@ -25,6 +25,7 @@ import { allocateScratch, releaseScratch } from '../paths.js';
 import { macProbeWarnings } from '../worktree/in-use-probe.js';
 import { isLocked } from './lock.js';
 import {
+  copyingInto,
   copyRepairOriginals,
   openCleoDbSnapshot,
   REPAIR_SIDECARS,
@@ -286,6 +287,7 @@ export function unseenHolderReason(files: readonly string[]): string | null {
  *
  * @param target - The store file; its sidecars are included.
  * @param holderWaitMs - How long to wait for a CLEO process that is ending.
+ * @throws {CleoError} `E_STORE_COPY_FAILED` when the disk takes no private copy.
  */
 export async function probeStoreHolders(
   target: string,
@@ -296,6 +298,8 @@ export async function probeStoreHolders(
     const unseen = unseenHolderReason(REPAIR_SIDECARS.map((s) => target + s).filter(existsSync));
     return unseen === null ? { state: 'free' } : { state: 'unseen', reason: unseen };
   } catch (error) {
+    // The disk did not take the copy: that says nothing about holders (T16490).
+    if (error instanceof CleoError && error.codeName === 'E_STORE_COPY_FAILED') throw error;
     const reason = (error instanceof Error ? error.message : String(error)).replace(
       /^E_STORE_IN_USE: /,
       '',
@@ -312,11 +316,14 @@ async function checkRepairLeases(target: string, diagnostics: string[]): Promise
   if (await isLocked(target))
     // @sync-invariant none:local-only an existing CLEO writer excludes local store replacement
     throw new StoreHolder([], 'Another CLEO writer holds the store lock');
-  const scratch = allocateScratch({ owner: 'store/repair-store-files', purpose: 'lease-copy' });
+  const sources = REPAIR_SIDECARS.map((s) => target + s);
+  const scratch = copyingInto(sources, () =>
+    allocateScratch({ owner: 'store/repair-store-files', purpose: 'lease-copy' }),
+  );
   let held: ReturnType<typeof foreignWriterLeases> = [];
   try {
     const copy = join(scratch, 'lease.db');
-    copyRepairOriginals(target, copy);
+    copyingInto(sources, () => copyRepairOriginals(target, copy));
     try {
       held = foreignWriterLeases(copy);
     } catch (error) {

@@ -84,6 +84,8 @@ export const nexusHomeReplicaSchema = z.looseObject({
   presenceAt: z.string().nullable().optional(),
   lastSyncAt: z.string().nullable().optional(),
   attachedAt: z.string().optional(),
+  /** When the replica was retired, or null; absent from older servers. */
+  retiredAt: z.string().nullable().optional(),
 });
 
 /** `GET /v1/account/home/replicas`. */

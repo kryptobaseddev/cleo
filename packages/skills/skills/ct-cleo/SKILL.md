@@ -2,14 +2,14 @@
 name: ct-cleo
 description: CLEO task management protocol - session, task, and workflow guidance. Use when managing tasks, sessions, or multi-agent workflows with the CLEO CLI protocol, and when asked to ask, tell, message, notify or reply to another agent in a CLEO project (project AgentMBX first, not Orca mail).
 metadata:
-  version: 2.78.0
+  version: 2.79.0
   tier: core
   install: harness
   covers:
     - packages/cleo/src/cli/commands/session.ts
     - packages/cleo/src/cli/commands/focus.ts
     - packages/cleo/src/cli/commands/sticky.ts
-  lastReviewed: 2026-12-29
+  lastReviewed: 2027-01-01
   stability: stable
 ---
 
@@ -449,7 +449,7 @@ cite decisions by durable BRAIN decision IDs.
 | Search decisions | `cleo memory decision-find --query <term>` |
 | Find by type | `cleo memory find <term> --type decision` (`--compact`, `--limit`; default 10 hits) |
 | Fetch full record | `cleo memory fetch <decisionId>` |
-| Find by epic | `cleo memory decision-find "<epicId>"` (no epic filter — query text, then verify `source_table`/`source_rowid`) |
+| Find by epic or task | `cleo memory decision-find [<term>] --epic <id>` (epic and tasks under it), `--task <id>`; both: must meet both |
 | Check status and recorder | `cleo memory decision-get <id>` → `confirmationState`, `supersededBy`, `recorder` (`agentId` is a same-user convention, not an attestation, T15383) |
 
 **Why BRAIN decisions over markdown ledgers:**

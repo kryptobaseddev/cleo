@@ -35,6 +35,7 @@ import { eq } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { forgetReleasedContent } from './backup-sidecar.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 // T11521: dual-scope chokepoint — all tasks.db opens now flow through here.
 // openDualScopeDb manages the DatabaseSync lifecycle, pragmas, and migrations
@@ -473,6 +474,11 @@ export async function autoRecoverFromBackup(
 
         // Rename in place — on the same filesystem this is atomic
         renameSync(tempPath, dbPath);
+        try {
+          forgetReleasedContent(dirname(newestBackup.path));
+        } catch (err) {
+          log.warn({ err, dbPath }, 'Released backups stay released after the recovery.');
+        }
 
         log.info(
           { dbPath, backupPath: newestBackup.path, restoredTasks: backupTaskCount },

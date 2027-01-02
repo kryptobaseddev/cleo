@@ -20,7 +20,7 @@ export interface MissingSnapshotDocumentBlob {
 }
 
 /** A path whose exact name is a supported content-address, never a random file. */
-function blobAddress(relativePath: string): string | null {
+export function blobAddress(relativePath: string): string | null {
   const modern = /^blobs\/blobs\/([0-9a-f]{64})$/.exec(relativePath);
   if (modern) return modern[1] ?? null;
   const legacy = /^attachments\/sha256\/([0-9a-f]{2})\/([0-9a-f]{62})(?:\.[^./]+)?$/.exec(
@@ -63,6 +63,55 @@ function attachmentNamesBytes(json: string): boolean {
   }
 }
 
+/** The documents of a snapshot's own database that refer to a content hash `wanted` picks. Read-only. */
+function referencesTo(
+  snapshotDbPath: string,
+  wanted: (sha256: string) => boolean,
+): Map<string, Set<string>> {
+  const documents = new Map<string, Set<string>>();
+  const record = (sha: string, label: string): void => {
+    const labels = documents.get(sha) ?? new Set<string>();
+    labels.add(label);
+    documents.set(sha, labels);
+  };
+  const db = openNativeDatabase(snapshotDbPath, { readonly: true, enableWal: false });
+  try {
+    if (hasColumns(db, 'docs_attachments', ['id', 'sha256', 'slug', 'attachment_json'])) {
+      const rows = db
+        .prepare('SELECT id, sha256, slug, attachment_json FROM docs_attachments')
+        .iterate() as Iterable<{
+        id: string;
+        sha256: string;
+        slug: string | null;
+        attachment_json: string;
+      }>;
+      for (const row of rows) {
+        if (wanted(row.sha256) && attachmentNamesBytes(row.attachment_json))
+          record(row.sha256, row.slug ?? row.id);
+      }
+    }
+    if (hasColumns(db, 'conduit_attachment_versions', ['id', 'slug', 'content_hash'])) {
+      // Include earlier versions, not only the current head. A newer doc
+      // version does not authorize deletion of still-referenced history. The
+      // content hash names the bytes, whatever layout the storage key has.
+      const rows = db
+        .prepare('SELECT id, slug, content_hash FROM conduit_attachment_versions')
+        .iterate() as Iterable<{
+        id: string;
+        slug: string | null;
+        content_hash: string;
+      }>;
+      for (const row of rows) {
+        if (wanted(row.content_hash))
+          record(row.content_hash, `${row.slug ?? 'document'} (version ${row.id})`);
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return documents;
+}
+
 /**
  * Identify previously present document blobs that the new snapshot still
  * references and cannot supply. Database access is read-only; the caller passes
@@ -83,56 +132,32 @@ export function missingSnapshotDocumentBlobs(
   const current = availableBlobs(files, false);
   const lost = new Map([...old].filter(([sha]) => !current.has(sha)));
   if (lost.size === 0) return [];
-
-  const documents = new Map<string, Set<string>>();
-  const record = (sha: string, label: string): void => {
-    if (!lost.has(sha)) return;
-    const labels = documents.get(sha) ?? new Set<string>();
-    labels.add(label);
-    documents.set(sha, labels);
-  };
-  const db = openNativeDatabase(snapshotDbPath, { readonly: true, enableWal: false });
-  try {
-    if (hasColumns(db, 'docs_attachments', ['id', 'sha256', 'slug', 'attachment_json'])) {
-      const rows = db
-        .prepare('SELECT id, sha256, slug, attachment_json FROM docs_attachments')
-        .iterate() as Iterable<{
-        id: string;
-        sha256: string;
-        slug: string | null;
-        attachment_json: string;
-      }>;
-      for (const row of rows) {
-        if (lost.has(row.sha256) && attachmentNamesBytes(row.attachment_json))
-          record(row.sha256, row.slug ?? row.id);
-      }
-    }
-    if (
-      hasColumns(db, 'conduit_attachment_versions', ['id', 'slug', 'storage_key', 'content_hash'])
-    ) {
-      // Include earlier versions, not only the current head. A newer doc
-      // version does not authorize deletion of still-referenced history.
-      const rows = db
-        .prepare('SELECT id, slug, storage_key, content_hash FROM conduit_attachment_versions')
-        .iterate() as Iterable<{
-        id: string;
-        slug: string | null;
-        storage_key: string;
-        content_hash: string;
-      }>;
-      for (const row of rows) {
-        if (row.storage_key === `sha256:${row.content_hash}`)
-          record(row.content_hash, `${row.slug ?? 'document'} (version ${row.id})`);
-      }
-    }
-  } finally {
-    db.close();
-  }
-  return [...documents]
+  return [...referencesTo(snapshotDbPath, (sha) => lost.has(sha))]
     .map(([sha256, labels]) => ({
       sha256,
       paths: [...(lost.get(sha256) ?? [])].sort(),
       documents: [...labels].sort(),
     }))
     .sort((a, b) => a.sha256.localeCompare(b.sha256));
+}
+
+/**
+ * The content hashes a snapshot's documents refer to and the snapshot has no
+ * verified bytes for, whether or not any snapshot ever had them (T16798).
+ *
+ * @param snapshotDbPath - The extracted snapshot's `cleo.db`. Read-only.
+ * @param files - Its plain files with their digests.
+ * @returns The content hashes, sorted.
+ */
+export function documentBlobsWithoutBytes(
+  snapshotDbPath: string,
+  files: ReadonlyMap<string, string>,
+): string[] {
+  const current = availableBlobs(files, false);
+  return [
+    ...referencesTo(
+      snapshotDbPath,
+      (sha) => /^[0-9a-f]{64}$/.test(sha) && !current.has(sha),
+    ).keys(),
+  ].sort();
 }
