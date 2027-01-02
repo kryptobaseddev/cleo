@@ -1834,7 +1834,7 @@ export interface CurrentPlanWork {
    * has no command. Only an answer that stays on this computer has it.
    */
   elsewhere?: string;
-  /** The step, then where it comes from: the last save, or the first open criterion. */
+  /** The step, then where it comes from: the last save and its age, or the first open criterion. */
   next?: string;
 }
 

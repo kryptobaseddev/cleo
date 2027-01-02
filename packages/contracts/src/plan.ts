@@ -23,6 +23,8 @@ export interface PlanNext {
   source: 'plan-change' | 'save' | 'criterion' | 'step';
   /** Criterion alias or task id, when the step has one. */
   ref?: string;
+  /** For a step of a save: how old the save is, and to check first when that is over a day. */
+  age?: string;
 }
 
 /** The goal of a plan, always one of its own project. */

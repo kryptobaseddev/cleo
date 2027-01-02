@@ -124,12 +124,45 @@ describe('the work of the current plan (T16683)', () => {
       text: 'The copy works.\n**Next step:** Compare both copies.\nMore text.',
     });
     const next = (await readOpenPlans(root, 'T001'))?.current?.next;
-    expect(next).toBe(`Compare both copies. (last save: cleo save --show ${saved.id})`);
+    expect(next).toBe(
+      `Compare both copies. (saved within the last hour: cleo save --show ${saved.id})`,
+    );
     // A later save without a step hides none.
     await saveState({ project: root, agent: 'agent-two', task: 'T001', text: 'Still at it.' });
     expect((await readOpenPlans(root, 'T001'))?.current?.next).toBe(next);
     goal(root, 'keep-going', 'T001', { updatedAt: Date.now() + 60_000 });
     expect((await readOpenPlans(root, 'T001'))?.current?.next).toMatch(/^It goes on/);
+  });
+
+  it('says how old the save is, and to check a step first when that is over a day (T16858)', async () => {
+    await plan('T001', '# Recovery\n', 'recovery');
+    const saved = await saveState({
+      project: root,
+      agent: 'agent-one',
+      task: 'T001',
+      text: 'Next: Compare both copies.',
+    });
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { readPlans } = await import('../../plan/view.js');
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const [hours, age] of [
+        [1.5, 'saved 1 hour ago'],
+        [23.5, 'saved 23 hours ago'],
+        [25, 'saved 1 day ago, check first whether it is done'],
+        [75, 'saved 3 days ago, check first whether it is done'],
+      ] as const) {
+        vi.setSystemTime(start + hours * 3_600_000);
+        const next = `Compare both copies. (${age}: cleo save --show ${saved.id})`;
+        expect((await readOpenPlans(root, 'T001'))?.current?.next).toBe(next);
+        const briefing = await computeBriefing(root, { prs: false });
+        expect(briefing.resume?.plans?.current?.next).toBe(next);
+        expect(JSON.stringify(await readPlans(root))).toContain(`"age":"${age}"`);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('names the first open criterion of the task when no goal carries the plan', async () => {
@@ -378,7 +411,9 @@ describe('the work of the current plan (T16683)', () => {
         task: 'T001',
         text: 'Next: Knead',
       });
-      expect((await local('T001'))?.next).toBe(`Knead (last save: cleo save --show ${own.id})`);
+      expect((await local('T001'))?.next).toBe(
+        `Knead (saved within the last hour: cleo save --show ${own.id})`,
+      );
     });
 
     it('never becomes the goal or the next step here: briefing, focus and cleo plan say the same (T16858)', async () => {

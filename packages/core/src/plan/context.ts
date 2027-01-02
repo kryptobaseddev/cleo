@@ -287,6 +287,17 @@ export async function planGoal(
   };
 }
 
+const HOUR = 3_600_000;
+
+/** How old a save is. Nobody takes back a step that was done, so an old one may be overtaken (T16858). */
+function ageOf(at: number): string {
+  const hours = Math.max(0, Date.now() - at) / HOUR;
+  const count = (n: number, unit: string) => `saved ${n} ${unit}${n === 1 ? '' : 's'} ago`;
+  if (hours < 1) return 'saved within the last hour';
+  if (hours <= 24) return count(Math.floor(hours), 'hour');
+  return `${count(Math.floor(hours / 24), 'day')}, check first whether it is done`;
+}
+
 /**
  * The step of the newest save about the plan. A save that gives none hides no older one, and one
  * that came from another project gives a step of the agent there, not of this plan (T16858).
@@ -306,8 +317,10 @@ async function savedStep(
       links.tasks.includes(plan.taskId) ||
       (plan.slug !== null && text.includes(plan.slug));
     const step = about && NEXT_STEP.exec(text)?.[1];
-    if (step)
-      return { at: Date.parse(createdAt), next: { text: oneLine(step), source: 'save', ref: id } };
+    if (step) {
+      const at = Date.parse(createdAt);
+      return { at, next: { text: oneLine(step), source: 'save', ref: id, age: ageOf(at) } };
+    }
   }
   return undefined;
 }

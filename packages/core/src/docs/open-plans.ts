@@ -47,7 +47,7 @@ async function workOf(root: string, plan: PlanText): Promise<OpenPlans['current'
     const next = await planNext(root, plan, goal);
     const source =
       next?.source === 'save'
-        ? `last save: cleo save --show ${next.ref}`
+        ? `${next.age}: cleo save --show ${next.ref}`
         : next?.source === 'plan-change'
           ? `the plan was changed, version ${next.ref}`
           : `${next?.ref}, first open criterion of ${goal ? `goal ${goal.slug}` : plan.taskId}`;

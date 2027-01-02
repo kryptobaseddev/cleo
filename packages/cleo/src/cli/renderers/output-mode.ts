@@ -614,7 +614,8 @@ export function renderSummary(data: unknown, operation?: string): OutputModeResu
         `${plan.ref} [${plan.state}] ${truncateString(plan.title.replace(/\s+/gu, ' '), 60)}`,
         `${plan.progress.proven}/${plan.progress.total}`,
         plan.people.join(', ') || 'nobody',
-        plan.next && `next ${truncateString(plan.next.text.replace(/\s+/gu, ' '), 80)}`,
+        plan.next &&
+          `next ${truncateString(plan.next.text.replace(/\s+/gu, ' '), 80)}${plan.next.age ? ` (${plan.next.age})` : ''}`,
         plan.waitsFor && `waits for ${plan.waitsFor.what}`,
         plan.goalElsewhere && `names ${plan.goalElsewhere}`,
       ]
