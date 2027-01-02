@@ -3,7 +3,7 @@
  * `t12859-sync-write-validator-inventory` §3.6.6).
  *
  * Each entry gives a sync-set table's counters, LWW groups and typed rules;
- * the applier adds the live column list ({@link mergeSpecFor}). A table without
+ * the applier adds the live column list (`mergeSpecFor`, `./spec.ts`). A table without
  * an entry merges every column by plain per-field LWW. The rule ids match the
  * `monotonic-merge-rule` entries of the sync write-invariant registry
  * (`@cleocode/contracts` `SYNC_WRITE_INVARIANTS`), so the gate can see which
@@ -291,17 +291,6 @@ export function implementedMergeRuleIds(): string[] {
   }
   // One invariant may cover several tables (a twin pair) or columns.
   return [...new Set(ids)].sort();
-}
-
-/**
- * The merge spec of `table` for a store whose schema has `columns`.
- *
- * @param table - Sync-set table name.
- * @param columns - The table's live column names.
- * @returns The table's spec; plain per-field LWW when it has no entry.
- */
-export function mergeSpecFor(table: string, columns: readonly string[]): TableMergeSpec {
-  return { ...(SYNC_MERGE_RULES[table] ?? {}), columns };
 }
 
 /**

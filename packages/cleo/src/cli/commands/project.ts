@@ -331,7 +331,7 @@ const linkSubCommand = defineCommand({
     rebind: {
       type: 'boolean',
       description:
-        'Give this copy a new replica id before attaching it. To keep an existing replica, use the CLEO home identified by cleo cloud status and omit --rebind. Each run mints a new id and leaves the old one on the server as stale history.',
+        'Give this copy a new replica id before attaching it. To keep an existing replica, use the CLEO home identified by cleo cloud status and omit --rebind. Each run mints a new id, sends under it what was not sent yet, and retires the old id for good. If this copy is a clone of another computer that still uses the old id, that computer must then take a new id, too.',
     },
     'api-url': NEXUS_API_URL_ARG,
     json: { type: 'boolean', description: 'Output raw JSON envelope.', default: false },

@@ -1066,6 +1066,33 @@ describe('cloud status (E3, §4.4)', () => {
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true);
   });
 
+  it('T16797 a retired global store is named with its way on, and a live one of this device counts first', async () => {
+    const { status, homeRow } = await readyStores();
+    const retired = { ...homeRow, retiredAt: '2026-10-09T00:00:01.000Z' };
+    const rows: Array<typeof homeRow & { retiredAt: string | null }> = [retired];
+    const read = () =>
+      getNexusCloudStatus(
+        opts(
+          mockServer({
+            '/v1/status': () => ok(status),
+            '/v1/account/home/replicas': () => ok({ replicas: rows, stream: homeHead }),
+          }).fetch,
+        ),
+      );
+    const alone = await read();
+    expect(alone.verdict).toBe('attention');
+    expect(alone.global?.retiredAt).toBe(retired.retiredAt);
+    const said = alone.warnings.find((w) => w.code === 'W_NEXUS_REPLICA_RETIRED')?.message;
+    expect(said).toContain(`global store (replica ${homeRow.replicaId})`);
+    expect(said).toContain(`since ${retired.retiredAt}`);
+    expect(said).toContain('Nothing is lost while this store stays as it is');
+
+    rows.push({ ...homeRow, replicaId: OTHER_GLOBAL_REPLICA, retiredAt: null });
+    const both = await read();
+    expect(both.global?.replicaId).toBe(OTHER_GLOBAL_REPLICA);
+    expect(both.warnings.map((w) => w.code)).not.toContain('W_NEXUS_REPLICA_RETIRED');
+  });
+
   it('T15624 checks server genesis after a reset and handles a sequence-zero checkpoint', async () => {
     const { status, homeRow } = await readyStores();
     const read = (

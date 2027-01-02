@@ -19,6 +19,7 @@ import {
 } from '../../store/__tests__/test-db-helper.js';
 import { createAttachmentStore } from '../../store/attachment-store.js';
 import { closeBrainDb } from '../../store/memory-sqlite.js';
+import { createSession, resolveBoundSession } from '../../store/session-store.js';
 import { readOpenPlans } from '../open-plans.js';
 
 let env: TestDbEnv;
@@ -123,12 +124,45 @@ describe('the work of the current plan (T16683)', () => {
       text: 'The copy works.\n**Next step:** Compare both copies.\nMore text.',
     });
     const next = (await readOpenPlans(root, 'T001'))?.current?.next;
-    expect(next).toBe(`Compare both copies. (last save: cleo save --show ${saved.id})`);
+    expect(next).toBe(
+      `Compare both copies. (saved within the last hour: cleo save --show ${saved.id})`,
+    );
     // A later save without a step hides none.
     await saveState({ project: root, agent: 'agent-two', task: 'T001', text: 'Still at it.' });
     expect((await readOpenPlans(root, 'T001'))?.current?.next).toBe(next);
     goal(root, 'keep-going', 'T001', { updatedAt: Date.now() + 60_000 });
     expect((await readOpenPlans(root, 'T001'))?.current?.next).toMatch(/^It goes on/);
+  });
+
+  it('says how old the save is, and to check a step first when that is over a day (T16858)', async () => {
+    await plan('T001', '# Recovery\n', 'recovery');
+    const saved = await saveState({
+      project: root,
+      agent: 'agent-one',
+      task: 'T001',
+      text: 'Next: Compare both copies.',
+    });
+    const { computeBriefing } = await import('../../sessions/briefing.js');
+    const { readPlans } = await import('../../plan/view.js');
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      for (const [hours, age] of [
+        [1.5, 'saved 1 hour ago'],
+        [23.5, 'saved 23 hours ago'],
+        [25, 'saved 1 day ago, check first whether it is done'],
+        [75, 'saved 3 days ago, check first whether it is done'],
+      ] as const) {
+        vi.setSystemTime(start + hours * 3_600_000);
+        const next = `Compare both copies. (${age}: cleo save --show ${saved.id})`;
+        expect((await readOpenPlans(root, 'T001'))?.current?.next).toBe(next);
+        const briefing = await computeBriefing(root, { prs: false });
+        expect(briefing.resume?.plans?.current?.next).toBe(next);
+        expect(JSON.stringify(await readPlans(root))).toContain(`"age":"${age}"`);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('names the first open criterion of the task when no goal carries the plan', async () => {
@@ -175,6 +209,10 @@ describe('the work of the current plan (T16683)', () => {
 
   describe('a goal of another project', () => {
     let other: string;
+    /** Shown apart, with the project and nothing to run. */
+    const apart = (slug: string, project = 'thatproject') =>
+      `goal ${slug} in project ${project} (running, as its files say), not work of this project`;
+    const noneIn = (project: string) => `a goal in project ${project} that is not open there`;
     const local = (task: string) =>
       runWithAnswerScope(true, () => readOpenPlans(root, task)).then((plans) => plans?.current);
 
@@ -192,8 +230,7 @@ describe('the work of the current plan (T16683)', () => {
     it('is named when the plan names both, and only in an answer that stays here', async () => {
       await plan('T001', '# Recovery\n\nThe goal `t15098` lives in That Project.\n', 'recovery');
       expect(await local('T001')).toEqual({
-        goal: `t15098 (running, project thatproject, as its files say): cd ${other} && cleo goal resume t15098`,
-        next: 'It goes on. (C2, first open criterion of goal t15098)',
+        elsewhere: apart('t15098'),
       });
       for (const plans of [
         await readOpenPlans(root, 'T001'),
@@ -214,25 +251,25 @@ describe('the work of the current plan (T16683)', () => {
         expect(await local(task), text).toBeUndefined();
       }
       await plan('T001', '# Other\n\nThe goal of thatproject:T15098 goes on.\n', 'written-out');
-      expect((await local('T001'))?.goal).toMatch(/^t15098 /);
+      expect(await local('T001')).toEqual({ elsewhere: apart('t15098') });
     });
 
     it('is found by a goal command in the plan, with its name or a task of that project', async () => {
       const found = async (text: string, slug: string) => {
         await plan('T001', `# Recovery\n\n${text}\n`, slug);
-        return (await local('T001'))?.goal;
+        return (await local('T001'))?.elsewhere;
       };
       for (const [i, text] of [
         'In That Project: cleo goal resume t15098',
         `cd ${other} && cleo goal resume t15098`,
       ].entries())
-        expect(await found(text, `named-${i}`), text).toMatch(/^t15098 \(running, project that/);
+        expect(await found(text, `named-${i}`), text).toBe(apart('t15098'));
       goal(other, 'count-the-stock', 'T777');
       for (const [i, text] of [
         `cd ${other} && cleo goal status --task T777`,
         'The work is in That Project.\n\nRun cleo goal status --task T777 there.',
       ].entries())
-        expect(await found(text, `task-${i}`), text).toMatch(/^count-the-stock \(running, /);
+        expect(await found(text, `task-${i}`), text).toBe(apart('count-the-stock'));
 
       // T2 is a task of this project too: only a line that names the other one means its T2.
       await seedTasks(env.accessor, [{ id: 'T2', title: 'Has no goal yet' }]);
@@ -240,8 +277,8 @@ describe('the work of the current plan (T16683)', () => {
       expect(
         await found('Like That Project does.\n\nThen cleo goal start T2.', 'own-number'),
       ).toBeUndefined();
-      expect(await found('That Project: cleo goal status --task T2', 'its-number')).toMatch(
-        /^move-the-shop /,
+      expect(await found('That Project: cleo goal status --task T2', 'its-number')).toBe(
+        apart('move-the-shop'),
       );
     });
 
@@ -252,20 +289,19 @@ describe('the work of the current plan (T16683)', () => {
       goal(other, 'move-the-shop', 'T2');
       const found = async (text: string, slug: string) => {
         await plan('T001', `# Recovery\n\n${text}\n`, slug);
-        return (await local('T001'))?.goal;
+        const current = await local('T001');
+        return current?.goal ?? current?.elsewhere;
       };
-      expect(await found(`cd ${other} && cleo goal status --task T2`, 'number')).toMatch(
-        /^move-the-shop \(running, project that/,
+      expect(await found(`cd ${other} && cleo goal status --task T2`, 'number')).toBe(
+        apart('move-the-shop'),
       );
-      expect(await found(`cd ${other} && cleo goal resume t15098`, 'name')).toContain(
-        `cd ${other} && cleo goal resume t15098`,
-      );
+      expect(await found(`cd ${other} && cleo goal resume t15098`, 'name')).toBe(apart('t15098'));
       // Without the other project on the line it is the goal of this one.
       expect(await found('That Project did so.\n\nRun cleo goal status --task T2.', 'mine')).toBe(
         'local-goal (running): cleo goal resume local-goal',
       );
       // The project on the line has no such goal: no other one stands in for it.
-      const none = `none found in project thatproject: cd ${other} && cleo goal status --open`;
+      const none = noneIn('thatproject');
       expect(await found(`cd ${other} && cleo goal resume local-goal`, 'nowhere')).toBe(none);
       const registry = await import('../../nexus/registry.js');
       const third = realpathSync(mkdtempSync(join(tmpdir(), 'cleo-plan-third-')));
@@ -295,7 +331,7 @@ describe('the work of the current plan (T16683)', () => {
           [{ name: 'lafs', path: inner }] as Awaited<ReturnType<typeof registry.nexusList>>,
       );
       await plan('T001', `# Recovery\n\ncd ${inner} && cleo goal status --task T2\n`, 'inner');
-      expect((await local('T001'))?.goal).toMatch(/^mend-the-envelope \(running, project lafs/);
+      expect(await local('T001')).toEqual({ elsewhere: apart('mend-the-envelope', 'lafs') });
       await plan('T001', `# Recovery\n\ncd ${root} && cleo goal status --task T2\n`, 'outer');
       expect((await local('T001'))?.goal).toMatch(/^keep-going \(running\)/);
     });
@@ -334,7 +370,74 @@ describe('the work of the current plan (T16683)', () => {
         '# Recovery\n\nIn project thatproject: cleo goal resume keep-going\n',
         'form',
       );
-      expect((await local('T001'))?.goal).toContain('none found in project thatproject');
+      expect(await local('T001')).toEqual({ elsewhere: noneIn('thatproject') });
+    });
+
+    it('sends a save here whose next step is not one of this plan (T16858)', async () => {
+      await seedLegacyTextAcceptance(env.accessor, 'T001', 'The bread is baked');
+      await plan('T001', '# Bread\n\nThat Project: cleo goal resume t15098\n', 'bread');
+      // As `cleo save` in the other project writes its part for this one.
+      await saveState({
+        project: root,
+        agent: 'lead-there',
+        source: 'from:that-project-id:save',
+        task: 'T001',
+        text: 'Next: release the claim of the list',
+      });
+      const expected = {
+        elsewhere: apart('t15098'),
+        next: 'The bread is baked (AC1, first open criterion of T001)',
+      };
+      expect(await local('T001')).toEqual(expected);
+      // A session bound in this project changes nothing.
+      const bound = {
+        id: 'ses_20261230000000_baaaaa',
+        name: 'baker',
+        status: 'active' as const,
+        scope: { type: 'global' as const },
+        taskWork: { taskId: 'T001', setAt: new Date().toISOString() },
+        startedAt: new Date().toISOString(),
+      };
+      await createSession(bound, root);
+      vi.stubEnv('CLEO_SESSION_ID', bound.id);
+      expect((await resolveBoundSession(root, undefined, { readOnly: true }))?.session.id).toBe(
+        bound.id,
+      );
+      expect(await local('T001')).toEqual(expected);
+      // A save of this project counts as before.
+      const own = await saveState({
+        project: root,
+        agent: 'baker',
+        task: 'T001',
+        text: 'Next: Knead',
+      });
+      expect((await local('T001'))?.next).toBe(
+        `Knead (saved within the last hour: cleo save --show ${own.id})`,
+      );
+    });
+
+    it('never becomes the goal or the next step here: briefing, focus and cleo plan say the same (T16858)', async () => {
+      await seedLegacyTextAcceptance(env.accessor, 'T001', 'The bread is baked');
+      await plan('T001', '# Bread\n\nThat Project: cleo goal resume t15098\n', 'bread');
+      const expected = {
+        elsewhere: apart('t15098'),
+        next: 'The bread is baked (AC1, first open criterion of T001)',
+      };
+      expect(await local('T001')).toEqual(expected);
+      const { computeBriefing } = await import('../../sessions/briefing.js');
+      const { readPlans } = await import('../../plan/view.js');
+      await runWithAnswerScope(true, async () => {
+        const plans = (await computeBriefing(root, { prs: false })).resume?.plans;
+        expect(plans?.current).toEqual(expected);
+        const shown = JSON.stringify(await readPlans(root));
+        expect(shown).toContain(apart('t15098'));
+        expect(shown).toContain('The bread is baked');
+        for (const text of [shown, JSON.stringify(plans)]) {
+          expect(text).not.toContain(other);
+          expect(text).not.toContain('cleo goal resume');
+          expect(text).not.toContain('It goes on.');
+        }
+      });
     });
 
     it('is told to somebody who asks for a task number that is not one of this project', async () => {

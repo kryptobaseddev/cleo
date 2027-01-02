@@ -635,6 +635,49 @@ describe('automatic existing AgentMBX maintenance', () => {
     ]);
   });
 
+  it('names the daemon restart while the old daemon runs, after the update and on every later run', async () => {
+    const running = { daemon: { running: true, reachable: true, version: '0.5.131', pid: 1 } };
+    const refused = { ...ok('', 1), stderr: "Run 'agentmbx doctor' and inspect the listener" };
+    const expected = {
+      state: 'failed',
+      version: '0.5.132',
+      reason: expect.stringContaining('its daemon still runs 0.5.131'),
+      fix: expect.stringMatching(/start.*daemon.*, then cleo upgrade agentmbx$/),
+    };
+    const steps: string[][] = [];
+    const answers = {
+      'version --json': [
+        ok(versionDoc('0.5.131')),
+        ok(versionDoc('0.5.131')),
+        ok(versionDoc('0.5.132', running)),
+      ],
+      [AGENTMBX_SETUP_ARGS.join(' ')]: refused,
+      'doctor --json': ok(DOCTOR_WARN.replace('0.5.67', '0.5.132'), 2),
+    };
+    const calls: string[][] = [];
+    const opts = {
+      runner: fakeRunner(answers, calls),
+      stepRunner: async (argv: readonly string[]) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew' : '', stderr: '' };
+      },
+    };
+    const maintain = () =>
+      maintainExistingAgentMbx({ ...home, ...opts, confirm: async () => true });
+    expect(await maintain()).toMatchObject(expected);
+    expect(await maintain()).toMatchObject(expected);
+    // The explicit command names the same step.
+    expect(await adoptHostAgentMbx(opts)).toMatchObject({
+      ok: false,
+      staleDaemon: { reason: expected.reason, fix: expected.fix },
+    });
+    // Nothing but npm and the three agentmbx reads and setup ran: no restart.
+    expect(steps.every(([command]) => command === 'npm')).toBe(true);
+    expect(new Set(calls.map(([command]) => command))).toEqual(
+      new Set(['version', 'setup', 'doctor']),
+    );
+  });
+
   it('declines a planned upgrade without installing and refuses an override or redirected home', async () => {
     const calls: string[][] = [];
     const result = await maintainExistingAgentMbx({
@@ -686,7 +729,11 @@ describe('automatic existing AgentMBX maintenance', () => {
         throw new Error('must not ask');
       },
     });
-    expect(blocked).toMatchObject({ state: 'failed', installed: false });
+    expect(blocked).toMatchObject({
+      state: 'failed',
+      installed: false,
+      fix: 'upgrade agentmbx to ^0.5.132 where it was installed',
+    });
     const drifted = await maintainExistingAgentMbx({
       ...home,
       runner: fakeRunner(

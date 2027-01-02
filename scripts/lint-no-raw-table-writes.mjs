@@ -461,11 +461,11 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/retire.ts': {
     _sync_txn: {
-      count: 1,
-      reason: `${SEALER}; the retire control transaction is written as a sealed transaction of the successor (§1.5, T13278)`,
+      count: 3,
+      reason: `${SEALER}; the retire control transaction is written as a sealed transaction of the successor (§1.5, T13278), and corrected (T16747) or taken back (T16781) while it is not packed`,
     },
     _sync_retired: {
-      count: 2,
+      count: 4,
       reason:
         'retired replicas (local-only): every retire a stream carries is recorded at its seq, rebuilt from the stream by each receiver (T13278), and confirmed from the server record (T13366)',
     },
@@ -476,7 +476,7 @@ export const EXEMPT = {
   },
   'packages/core/src/store/sync/replica.ts': {
     _sync_meta: {
-      count: 3,
+      count: 2,
       reason: `${SYNC_BOOKKEEPING}; a rollback or move rebind records the retirement it owes, sync.retire_due (§1.5, T13337); every open-pass rebind records the copy reconcile it owes, sync.reconcile_due (§1.5 N7, T13335)`,
     },
     _sync_replica: { count: 2, reason: SYNC_BOOKKEEPING },

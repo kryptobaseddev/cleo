@@ -1770,6 +1770,8 @@ export interface AdminBackupKeepResult {
   reason?: string;
   /** Release: whether it had been kept. */
   wasKept?: boolean;
+  /** Release: why no rotation deletes it nevertheless, when none does (T16817). */
+  stays?: string;
 }
 
 /** Result of `admin.backup` mutate (restore.file action). */

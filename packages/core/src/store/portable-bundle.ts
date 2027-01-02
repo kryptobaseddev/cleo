@@ -163,6 +163,18 @@ export class PortableBundleError extends Error {
   }
 }
 
+/** A portable bundle whose manifest version is above this CLEO's: a newer CLEO made and can read it. */
+export class NewerBundleError extends PortableBundleError {
+  /** @param version - The version the bundle states. */
+  constructor(version: string) {
+    super(
+      'E_BUNDLE_FORMAT',
+      `This bundle has manifest version ${version}, made by a newer CLEO; upgrade CLEO to read it`,
+    );
+    this.name = 'NewerBundleError';
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Input
 // ---------------------------------------------------------------------------

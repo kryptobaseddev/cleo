@@ -1043,6 +1043,47 @@ describe.skipIf(process.platform === 'win32')('captured target lifecycle', () =>
     }
   });
 
+  it.each([
+    { label: 'gone', code: 'ESRCH', observation: 'process-group-absent', errors: [] },
+    {
+      label: 'still refusing',
+      code: 'EPERM',
+      observation: 'unverified',
+      errors: ['Error: kill EPERM'],
+    },
+  ])('asks a macOS group that answered EPERM again after the reap: $label', async ({
+    code,
+    observation,
+    errors,
+  }) => {
+    _forceSystemdRunAvailable(false);
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const realKill = process.kill.bind(process);
+    let groupSignals = 0;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid >= 0) return realKill(pid, signal);
+      groupSignals += 1;
+      // End the real group first, so that no fixture process outlives the test.
+      if (groupSignals === 1) realKill(pid, signal);
+      const answer = groupSignals === 1 ? 'EPERM' : code;
+      throw Object.assign(new Error(`kill ${answer}`), { code: answer });
+    });
+    const result = await captureWrapped(
+      process.execPath,
+      ['-e', "process.stdout.write('x'.repeat(64)); setInterval(() => {}, 1000)"],
+      {
+        cwd: tmpdir(),
+        env: {},
+        maxOutputBytes: 1,
+        execution: { deadlineAt: Date.now() + 5000 },
+      },
+    );
+    expect(result.stopped).toBe('output-limit');
+    expect(groupSignals).toBe(2);
+    expect(result.cleanupObservation).toBe(observation);
+    expect(result.cleanupErrors).toEqual(errors);
+  });
+
   it('captures environment before caller edits and keeps secrets out of argv', async () => {
     _forceSystemdRunAvailable(false);
     const env = { CAPTURE_SECRET: 'original-sensitive-value' };

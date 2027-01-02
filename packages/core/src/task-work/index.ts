@@ -100,7 +100,8 @@ export interface TaskWorkHistoryEntry {
 }
 
 /**
- * Refuse to start `taskId` while it has unresolved dependencies — the
+ * Refuse to start `taskId` while it has unresolved dependencies or its stored
+ * status is `blocked` (T16852) — the
  * readiness check {@link startTask} runs before it takes any claim or writes
  * focus. Exported so a composite verb (`pivot`) can run it BEFORE its own
  * side effects instead of discovering the refusal half-way (T12502).
@@ -144,6 +145,22 @@ export async function assertTaskStartable(acc: DataAccessor, taskId: string): Pr
             return `Finish dependency ${id} (${dependency.status}), then run cleo complete ${id}`;
           })
           .join('; '),
+      },
+    );
+  }
+  if (task.status === 'blocked') {
+    const { ownerDecisionBlock } = await import('../tasks/owner-ask.js');
+    const question = task.blockedBy?.startsWith(ownerDecisionBlock(''))
+      ? task.blockedBy.slice(ownerDecisionBlock('').length)
+      : null;
+    // @sync-invariant none:input-shape a task that waits is refused before any claim or focus write
+    throw new CleoError(
+      ExitCode.DEPENDENCY_ERROR,
+      `Task ${taskId} is blocked: ${task.blockedBy ?? 'no reason is recorded'}`,
+      {
+        fix: question
+          ? `Wait for the owner: the answer frees the task. Read the question with cleo ask show ${question}`
+          : `Once the reason no longer holds, run cleo update ${taskId} --status pending --clear-blocked-by`,
       },
     );
   }

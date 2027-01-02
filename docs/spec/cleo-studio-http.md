@@ -72,7 +72,7 @@ The surface does not use one envelope. Four shapes are in use:
 |-------|-------|
 | Bare JSON (`{ tasks, rollups, total }`, `{ nodes, edges, … }`), errors as `{ error: "<message>" }` with an HTTP status | most read endpoints: `/api/tasks` GET, `/api/tasks/[id]` GET, `/api/brain/*`, `/api/nexus/*`, `/api/memory/quality` |
 | `{ success, data \| error: { code, message }, meta: { at } }` from `routes/api/memory/_lafs.ts` and `routes/api/tasks/_dispatch.ts` | memory writes, `/api/credentials*`, `/api/setup/section/[name]`, the task write endpoints |
-| The CLI's own LAFS envelope, passed through by `executeCliAction()` (`packages/studio/src/lib/server/cli-action.ts`); a failing CLI call returns `400` with `{ success: false, error: { code, message }, meta: { exitCode } }` | `/api/project/{[id],[id]/index,[id]/reindex,clean,scan,doctor,gc}`, `POST /api/project/backup` |
+| The CLI's own LAFS envelope, passed through by `executeCliAction()` (`packages/studio/src/lib/server/cli-action.ts`); a failing CLI call returns `400` with `{ success: false, error: { code, message }, meta: { exitCode } }`, except that `/api/project/doctor` answers `200` with the report when doctor exits 2 (its report has errors) | `/api/project/{[id],[id]/index,[id]/reindex,clean,scan,doctor,gc}`, `POST /api/project/backup` |
 | `{ success, data, meta: { operation, duration_ms, timestamp } }` | `/api/search` |
 
 None of these is the canonical LAFS envelope (`docs/spec/lafs-envelope-contract.md`)

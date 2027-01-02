@@ -39,8 +39,13 @@ import { subtreeWithClause } from './hierarchy.js';
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
 
-/** Exact task block linking a parked task to its current owner question. */
-function ownerDecisionBlock(decisionId: string): string {
+/**
+ * Exact task block linking a parked task to its current owner question.
+ *
+ * @param decisionId - The question's D-record id; empty for the prefix every such block has.
+ * @returns The text of `blockedBy`.
+ */
+export function ownerDecisionBlock(decisionId: string): string {
   return `owner decision ${decisionId}`;
 }
 

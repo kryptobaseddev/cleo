@@ -138,6 +138,25 @@ describe('cleo doctor sync-journal --scope global (T15146)', () => {
     expect([ids(), suspectKeys(db), deletes()]).toEqual([[], [SUSPECT], 0]);
   });
 
+  it('lists waiting deletes that nobody made, and changes nothing (T16784)', async () => {
+    const db = await globalStore();
+    db.exec(`INSERT INTO nexus_audit_log (id, timestamp, action)
+      VALUES ('gone', '2026-12-01T00:00:00.000Z', 'proof')`);
+    await runSyncRepair(undefined, { scope: 'global', repair: true });
+    // As v2026.12.33 sealed the delete of a row its repair found missing.
+    db.exec(`UPDATE _sync_txn SET via = 'repair', kind = 'repair';
+      UPDATE _sync_op SET o = 'D', body = json_set(body, '$.o', 'D')`);
+    const journal = () =>
+      db.prepare('SELECT o.*, t.state FROM _sync_op o JOIN _sync_txn t USING (txn)').all();
+    const before = journal();
+    const { unrecordedDeletes } = await runSyncRepair(undefined, { scope: 'global' });
+    expect(unrecordedDeletes.counts).toEqual([
+      { table: 'nexus_audit_log', rows: 1, why: 'missing' },
+    ]);
+    expect(unrecordedDeletes.rows).toMatchObject([{ table: 'nexus_audit_log', packedIn: null }]);
+    expect(journal()).toEqual(before);
+  });
+
   it('names the replicas an older CLEO replaced because the undo was full (T16418)', async () => {
     const db = await globalStore();
     const rebind = (reason: 'undo-budget' | 'device-reenrolled') =>

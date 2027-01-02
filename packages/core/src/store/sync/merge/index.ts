@@ -17,9 +17,9 @@ export {
 export {
   implementedMergeRuleIds,
   type MergeRuleSet,
-  mergeSpecFor,
   SYNC_MERGE_RULES,
   TASK_STAGE_RESTORE_OPS,
   TASK_STATUS_LEAVE_OPS,
 } from './rules.js';
+export { mergeSpecFor } from './spec.js';
 export * from './types.js';

@@ -149,6 +149,13 @@ describe('goalStatus (T13821)', () => {
     expect((await draftedGoals(root)).map((g) => g.slug)).toEqual(['later', 'ship-a']);
   });
 
+  it('does not attach a legacy draft to a current run missing its contract', async () => {
+    const dir = join(root, '.cleo/goals/ship-a');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'run.json'), '{}');
+    expect((await draftedGoals(root)).map((g) => g.slug)).toEqual(['later']);
+  });
+
   it('refuses a store outside the project', async () => {
     mkdirSync(join(root, '.cleo'));
     writeFileSync(join(root, '.cleo/goal-store.json'), JSON.stringify({ goalsDir: '../other' }));

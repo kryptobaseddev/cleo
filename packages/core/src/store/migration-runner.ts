@@ -145,8 +145,8 @@ export interface MigrationRunReport {
 }
 
 /**
- * A pending migration set with data DML could not be snapshotted first, so it
- * was not run (T14268). Nothing was written.
+ * A pending migration set could not be snapshotted first, so it was not run (T14268, T15931). No
+ * migration changed the store, and the next open tries again.
  */
 export class MigrationSnapshotRequiredError extends Error {
   readonly code = 'E_MIGRATION_SNAPSHOT_REQUIRED';
@@ -156,8 +156,9 @@ export class MigrationSnapshotRequiredError extends Error {
     reason: string,
   ) {
     super(
-      `Refusing to run ${migrations.length} pending migration(s) with data DML (${migrations.join(', ')}) ` +
-        `without a pre-migration snapshot: ${reason}`,
+      `Refusing to run ${migrations.length} pending migration(s) (${migrations.join(', ')}) ` +
+        `without a pre-migration snapshot: ${reason}. No migration ran. ` +
+        'Free disk space, or make the backup folder writable, then run the same command again.',
     );
     this.name = 'MigrationSnapshotRequiredError';
   }

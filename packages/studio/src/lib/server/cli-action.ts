@@ -27,12 +27,17 @@ export interface CliActionOptions {
   meta?: Record<string, unknown>;
   /** Optional target project directory for the spawned `cleo` process. */
   cwd?: string;
+  /**
+   * Non-zero exits that are an answer, not a failure, when the envelope says
+   * `success: true` (e.g. `cleo doctor` exits 2 when its report has errors).
+   */
+  okExits?: readonly number[];
 }
 
 /**
  * Wraps a `cleo` CLI command and returns a structured LAFS error envelope on failure.
  *
- * On CLI failure (non-zero exit), returns **4xx** with `{ success: false, error, meta }`.
+ * On CLI failure (non-zero exit not covered by `okExits`), returns **4xx** with `{ success: false, error, meta }`.
  * On CLI success, returns **2xx** with the CLI's JSON envelope (or `{ success: true }`).
  *
  * @param args - Arguments for `cleo` CLI (e.g., `['nexus', 'analyze', '/path', '--json']`).
@@ -52,11 +57,13 @@ export async function executeCliAction(
   args: string[],
   options: CliActionOptions = {},
 ): Promise<CliActionResponse> {
-  const { errorCode = 'CLI_FAILURE', meta, cwd } = options;
+  const { errorCode = 'CLI_FAILURE', meta, cwd, okExits } = options;
 
   const result = cwd ? await runCleoCli(args, { cwd }) : await runCleoCli(args);
 
-  if (!result.ok) {
+  const answered = result.envelope?.success === true && okExits?.includes(result.exitCode) === true;
+
+  if (!result.ok && !answered) {
     const reason = result.stderr.trim() || result.stdout.trim() || 'CLI command failed';
     return json(
       {

@@ -1531,9 +1531,26 @@ export function dropDeviceOnlyChanges(
     const rows = new Set(ops.filter((r) => r.o !== 'D').map((r) => r.uid)).size;
     if (rows > 0) kept.push({ table, rows });
   }
-  if (gone.length === 0) return kept;
+  dropSealedOps(db, gone);
+  return kept;
+}
+
+/**
+ * Take ops out of sealed transactions that are in no package yet. The ops after
+ * one move up, their row undo with them, since both are read by position. A
+ * transaction that is left empty goes: the server takes none without an op, and
+ * a receiver allows a gap in the numbers.
+ *
+ * @param db - The store, inside the caller's transaction.
+ * @param ops - The transactions and positions.
+ */
+export function dropSealedOps(
+  db: DatabaseSync,
+  ops: ReadonlyArray<{ readonly txn: string; readonly idx: number }>,
+): void {
+  if (ops.length === 0) return;
   // From the last op to the first, so that the positions still to come hold.
-  gone.sort((x, y) => y.idx - x.idx);
+  const gone = [...ops].sort((x, y) => y.idx - x.idx);
   const byPosition = [
     {
       drop: db.prepare('DELETE FROM _sync_op WHERE txn = ? AND idx = ?'),
@@ -1570,7 +1587,6 @@ export function dropDeviceOnlyChanges(
     recount.run(txn);
     dropEmpty.run(txn);
   }
-  return kept;
 }
 
 function sealInTransaction(

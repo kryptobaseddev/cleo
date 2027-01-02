@@ -814,6 +814,17 @@ export async function dispatchFromCli(
       opts.responseMeta = response.meta;
     }
     cliOutput(response.data, opts);
+    // T16481: a health report whose overall result is an error is a failed check.
+    if (operation === 'health' && domain === 'admin' && !process.exitCode) {
+      const report: unknown = response.data;
+      if (
+        typeof report === 'object' &&
+        report !== null &&
+        'overall' in report &&
+        report.overall === 'error'
+      )
+        process.exitCode = 2;
+    }
   } else {
     // Derive exit code from the string error code when exitCode is not set
     const errorCode = response.error?.code ?? 'E_GENERAL';
