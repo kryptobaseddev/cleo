@@ -541,6 +541,29 @@ export const BOUNDARY_REGISTRY: readonly BoundaryEntry[] = [
     rationale:
       'Refactored SoC per ADR-078 amendment 2026-05-23. Worktree primitives core (1,352 LOC) vendored from /mnt/projects/worktrunk per D010, consumed by worktree-napi. Reference implementation of the boundary-registry pattern. Full SDK surface documented in crates/worktrunk-core/README.md (T10223). Internal-only today; publish=true is a future option if external worktree-tooling emerges.',
   },
+  {
+    module: 'nexus-core',
+    intent: 'cpu-bound',
+    rustCore: 'crates/nexus-core',
+    tsWrapper: 'packages/nexus',
+    canonicalHome: 'cleocode',
+    perfBudget: {
+      // A full scan of this repository, and the limit of one build.
+      latency_p50_ms: 3000,
+      latency_p99_ms: 8000,
+      memory_max_mb: 1024,
+    },
+    safetyBudget: {
+      panic_unwind: 'forbidden',
+      root_escape: 'forbidden',
+    },
+    amendments: [
+      'adr-078-boundary-registry',
+      'adr-101-runtime-and-language-strategy-rust-hot-path-kernel-with',
+    ],
+    rationale:
+      'Code mapping core (T16826, ADR-101 Stage 3): finds the files of a project, parses them with grammars compiled into the crate and lists symbols and references. No Node binding yet, so packages/nexus stays the only implementation in use until T16831. publish=false.',
+  },
 
   // ============================================================
   // Packages (20 entries) — from sg-boundary-packages-decision-matrix
