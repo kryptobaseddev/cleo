@@ -1,6 +1,6 @@
 /**
- * Full-store snapshots taken before an in-place repair or migration of the
- * project `cleo.db`.
+ * Full-store snapshots taken before an in-place repair or migration of a
+ * `cleo.db`, the project's or the global one.
  *
  * The repairs that run while a domain binds (the T12346 legacy-lineage
  * rebuild, the T12535 twin collapses) are synchronous and run before any
@@ -22,7 +22,16 @@
  * @task T14268
  */
 
-import { existsSync, mkdirSync, statfsSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  rmSync,
+  statfsSync,
+} from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
@@ -79,12 +88,16 @@ const ANNOUNCE_COPY_BYTES = 100_000_000;
  * What a command says before it copies a store for an update (T16672).
  *
  * @param bytes - Size of the copy.
+ * @param scope - Which store is copied.
  * @returns The line for stderr, or `null` for a copy that takes a moment.
  */
-export function storeCopyNotice(bytes: number): string | null {
+export function storeCopyNotice(
+  bytes: number,
+  scope: 'project' | 'global' = 'project',
+): string | null {
   if (bytes < ANNOUNCE_COPY_BYTES) return null;
   return (
-    `[cleo] First run after an update: copying the project store (${(bytes / 1e9).toFixed(1)} GB) before its schema changes. ` +
+    `[cleo] First run after an update: copying the ${scope} store (${(bytes / 1e9).toFixed(1)} GB) before its schema changes. ` +
     'This happens once per update and can take a minute or more; other cleo commands wait for it.\n'
   );
 }
@@ -136,7 +149,8 @@ export function planMigrationSnapshot(
   }
   const base = `migration-${formatBackupTimestamp(new Date())}`;
   let backupId = base;
-  for (let n = 2; existsSync(join(backupDir, `${backupId}.meta.json`)); n++) {
+  const taken = (name: string): boolean => existsSync(join(backupDir, name));
+  for (let n = 2; taken(`${backupId}.meta.json`) || taken(`cleo.db.${backupId}`); n++) {
     backupId = `${base}-${n}`;
   }
   return {
@@ -177,7 +191,23 @@ export function writeMigrationSnapshot(
     );
   }
   mkdirSync(plan.backupDir, { recursive: true });
-  nativeDb.exec(`VACUUM INTO '${plan.snapshotPath.replace(/'/g, "''")}'`);
+  // Under a temp name first: a full disk or a kill must not leave half a copy that counts as a
+  // backup. `removeDeadTempSnapshots` sweeps this name after a kill.
+  const temp = join(plan.backupDir, `cleo.db.tmp-${process.pid}`);
+  try {
+    rmSync(temp, { force: true });
+    nativeDb.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
+    const fd = openSync(temp, 'r+');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, plan.snapshotPath);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
   writeBackupSidecar(plan.backupDir, {
     backupId: plan.backupId,
     type: 'migration',
@@ -200,7 +230,7 @@ export type PreMigrationSnapshotOutcome =
   | { readonly kind: 'skipped'; readonly reason: string };
 
 /**
- * The pre-migration snapshot of a project `cleo.db` (T14268): one `migration`
+ * The pre-migration snapshot of a `cleo.db` (T14268, global T15931): one `migration`
  * system backup (`cleo.db.migration-<stamp>` plus its sidecar) before the
  * first pending migration runs. It runs from the runner's
  * `beforePendingMigrations` hook, inside the cold-open lease, so concurrent
@@ -209,13 +239,16 @@ export type PreMigrationSnapshotOutcome =
  *
  * When the snapshot cannot be written, a pending set with data DML
  * ({@link pendingHasDataDml}) is refused with
- * {@link MigrationSnapshotRequiredError}; a schema-only set proceeds with a
- * warning. An in-memory store, and a new store no migration has run on
- * yet, hold nothing to keep and are skipped.
+ * {@link MigrationSnapshotRequiredError}; a schema-only set of a project store proceeds
+ * with a warning. The global store holds the registry of every project and the
+ * memory across them, so none of its migrations runs without one. An in-memory
+ * store, and a new store no migration has run on yet, hold nothing to keep and
+ * are skipped.
  *
  * @param nativeDb - Connection on the store, outside any transaction.
  * @param dbPath - Path of the store file.
  * @param pending - The pending migration files.
+ * @param scope - Which store it is.
  * @returns What was done.
  * @task T14268
  */
@@ -223,6 +256,7 @@ export function snapshotBeforePendingMigrations(
   nativeDb: DatabaseSync,
   dbPath: string,
   pending: readonly MigrationMeta[],
+  scope: 'project' | 'global' = 'project',
 ): PreMigrationSnapshotOutcome {
   if (dbPath === '' || dbPath === ':memory:' || !isAbsolute(dbPath)) {
     return { kind: 'skipped', reason: 'in-memory store' };
@@ -239,15 +273,16 @@ export function snapshotBeforePendingMigrations(
   try {
     const plan = planMigrationSnapshot(nativeDb, dbPath);
     const bytes = plan.requiredBytes - SNAPSHOT_HEADROOM_BYTES;
-    const notice = storeCopyNotice(bytes);
+    const notice = storeCopyNotice(bytes, scope);
     if (notice) process.stderr.write(notice); // json-stream-hygiene-allowed: progress before a long copy; stdout carries the one envelope
     extendColdOpenClaim(nativeDb, COLD_OPEN_TTL_MS + bytes / COPY_BYTES_PER_MS);
     const path = writeMigrationSnapshot(nativeDb, plan, `before migrations: ${names.join(', ')}`);
     return { kind: 'snapshot', path };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    // @sync-invariant none:local-only a schema upgrade with data DML is refused locally without its snapshot; nothing is written
-    if (pendingHasDataDml(pending)) throw new MigrationSnapshotRequiredError(names, reason);
+    const required = scope === 'global' || pendingHasDataDml(pending);
+    // @sync-invariant none:local-only a schema upgrade is refused locally without its snapshot; nothing is written
+    if (required) throw new MigrationSnapshotRequiredError(names, reason);
     getLogger('migration-snapshot').warn(
       { dbPath, migrations: names, reason },
       'pre-migration snapshot failed; schema-only migrations proceed without it (T14268)',
