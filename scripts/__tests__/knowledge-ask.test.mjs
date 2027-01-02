@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  editsByParts,
   makePrompts,
+  putIn,
   readReply,
   scoreReply,
   summariseCalls,
@@ -31,8 +33,11 @@ const log = new URL('calls.jsonl', import.meta.url);
 appendFileSync(log, JSON.stringify({ args, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
 const model = args[args.indexOf('--model') + 1];
 const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
-const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+b?(?=:)/gm);
+const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+[bp]?(?=:)/gm);
 const right = Object.fromEntries(readAnswers().flatMap(({ id, answers }) => [id, id + 'b'].map((one) => [one, answers.map(([first]) => first)])));
+for (const { id, kind, derive } of readAnswers()) {
+  if (kind === 'edit') right[id + 'p'] = [{ entry: derive[0].from, old: derive[0].edit[0], new: derive[0].edit[1] }];
+}
 const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
 const json = JSON.stringify(given);
 const result = { right: json, prose: 'Sure! ' + json }[model] ?? json;
@@ -303,6 +308,47 @@ describe('T16857: runs with a program that is no model', () => {
     expect(stdout).toContain('(not shown)');
     expect(stdout).not.toContain('What is known');
   });
+});
+
+describe('T16857: edits by parts', () => {
+  const edit = ask('mail-header-sample');
+  const [parts] = editsByParts([edit]);
+  const text = edit.answers[0][0].replace('X-Queue: fast', 'X-Queue: slow');
+  const textOf = (entry) => (entry === 'project/mail-header-sample' ? text : undefined);
+  const given = (old, next, entry = 'project/mail-header-sample') => ({ entry, old, new: next });
+
+  it('keep every other byte, and say why one could not be put in', () => {
+    const judge = (answer) => {
+      const [{ result, why }] = scoreReply([parts], JSON.stringify({ [parts.id]: answer }), textOf);
+      return [result, why];
+    };
+    expect(judge(given('slow', 'fast'))).toEqual(['right', undefined]);
+    expect(judge(given('slow', 'quick'))).toEqual(['wrong', undefined]);
+    expect(judge(given('slower', 'fast'))).toEqual(['wrong', 'not found']);
+    expect(judge(given('', 'fast'))).toEqual(['wrong', 'not found']);
+    expect(judge(given('test\r\n', 'fast'))).toEqual(['wrong', 'found twice']);
+    expect(judge(given('slow', 'fast', 'project/other'))).toEqual(['wrong', 'no such entry']);
+    expect(judge({ old: 'slow' })).toEqual(['wrong', 'no such form']);
+    expect(judge('unknown')).toEqual(['unknown', undefined]);
+    expect(putIn(given('aa', 'b'), () => 'aaa')).toEqual({ why: 'found twice' });
+    expect(putIn(given('a', '$&'), () => 'xay')).toEqual({ text: 'x$&y' });
+  });
+
+  it('stand beside the whole texts, with tokens of their own, and in no other row', () => {
+    const args = ['--view', 'prose', '--prompts', '999', '--max-calls', '200'];
+    const { status, lines } = real('right', 'edits', ...args);
+    expect(status).toBe(0);
+    const { summary } = lines.at(-1);
+    const row = (kind) => summary.find((one) => one.view === 'prose' && one.kind === kind);
+    expect(row('all').of).toBe(readQuestions().length);
+    expect(row('edit')).toMatchObject({ right: 10, of: 10, calls: 2 });
+    expect(row('edit by parts')).toMatchObject({ right: 10, of: 10, calls: 2, not_applied: {} });
+    expect(row('edit by parts').tokens.output).toBe(14);
+    for (const { args: sent, prompt } of linesOf(join(folder, 'calls.jsonl'))) {
+      const system = sent[sent.indexOf('--system-prompt') + 1];
+      expect(system.includes('"old"')).toBe(/^Q\d+p: /m.test(prompt));
+    }
+  }, 120_000);
 });
 
 describe('T16857: one question at a time', () => {

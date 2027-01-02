@@ -19,6 +19,13 @@
  * report is null, never an estimate. input counts all that was read, cached_input the part of
  * it that came from a cache.
  *
+ * EDITS are asked in two ways, in prompts of their own, for every view alike: for the whole new
+ * text, and again by parts (the id ends with p), as {entry, old, new}. This program then puts new
+ * in the place of old, which must stand in the text of that entry exactly once, and keeps every
+ * other byte. Both results are compared with the accepted bytes. not_applied counts the answers
+ * by parts that could not be put in, which are wrong too. Edits by parts have a row of their own
+ * and count in no other row.
+ *
  * With --choose the host chooses entries for each question, the view shows those alone, and a
  * prompt holds one question. knowledge-choose.mjs explains choosers. --size asks the questions of
  * the core among more entries, and --wording 2 asks some of them in other words; every result says
@@ -78,9 +85,11 @@ import { generator } from './knowledge-make.mjs';
 import {
   buildQuiz,
   buildSet,
+  entryOf,
   readAnswers,
   readQuestions,
   readRewordings,
+  resolve,
   sha256,
 } from './knowledge-set.mjs';
 
@@ -88,6 +97,13 @@ const PER_PROMPT = 10;
 const CALL_LIMIT_MS = 900_000;
 const NO_TEXT = 'none';
 export const SYSTEM = `Answer the questions from the text you are given, and from nothing else. ${INSTRUCTION} Reply with one JSON object and nothing else: each key is the id of a question, each value is your answer to it as a string.`;
+
+const WHOLE = 'For an edit, write the new text only.';
+const PARTS =
+  'For an edit, the value is no string but an object {"entry": "project/<id>" or "global/<id>", "old": a part of the text of that entry, "new": what takes its place}: old must be copied exactly and stand in that text only once, and all the rest of the text stays as it is.';
+const WHOLE_ASKED = ', and give the complete new text, byte for byte.';
+const BY_PARTS = 'edit by parts';
+export const SYSTEM_BY_PARTS = SYSTEM.replace(WHOLE, PARTS);
 
 /** What a program may see of the environment: how to start and how to sign in. */
 const ENVIRONMENT = [
@@ -100,7 +116,7 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 /** How each program is called, and how its output is read. The prompt always goes to stdin. */
 export const PROGRAMS = {
   claude: {
-    args: ({ model }) => [
+    args: ({ model, system }) => [
       ...['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'],
       ...[
         '--setting-sources',
@@ -110,7 +126,7 @@ export const PROGRAMS = {
         '',
         '--disable-slash-commands',
       ],
-      ...['--system-prompt', SYSTEM],
+      ...['--system-prompt', system],
     ],
     read(stdout) {
       const end = JSON.parse(stdout);
@@ -131,12 +147,12 @@ export const PROGRAMS = {
     },
   },
   kimi: {
-    args({ model, beside }) {
+    args({ model, beside, system }) {
       const agent = join(beside, 'agent.md');
       const skills = join(beside, 'skills');
       writeFileSync(
         agent,
-        `---\nname: answers\ndescription: Answers questions\ntools: []\n---\n${SYSTEM}\n`,
+        `---\nname: answers\ndescription: Answers questions\ntools: []\n---\n${system}\n`,
       );
       mkdirSync(skills, { recursive: true });
       return [
@@ -165,8 +181,19 @@ const LEFT_OUT = {
     'codex cannot be kept from the AGENTS.md of the user, nor from running code and starting agents',
 };
 
+/** The edits among some questions once more, to be answered by parts. */
+export const editsByParts = (questions) =>
+  questions
+    .filter(({ work }) => work === 'edit')
+    .map((question) => {
+      if (!question.text.endsWith(WHOLE_ASKED)) throw new Error('an edit in other words');
+      const text = `${question.text.slice(0, -WHOLE_ASKED.length)}.`;
+      return { ...question, id: `${question.id}p`, text, by_parts: true };
+    });
+
 /**
- * Puts questions into prompts: one reader, one time of asking and the same moments in each.
+ * Puts questions into prompts: one reader, one time of asking and the same moments in each. Edits
+ * stand apart, and so do edits by parts.
  *
  * @param {object[]} questions - As an agent may see them.
  * @param {number} seed - Fixes the order of the questions and of the prompts.
@@ -174,8 +201,8 @@ const LEFT_OUT = {
  */
 export function makePrompts(questions, seed, most = PER_PROMPT) {
   const { shuffle } = generator(seed);
-  const groups = Map.groupBy(questions, ({ reader, at, views }) =>
-    JSON.stringify({ reader, at, views }),
+  const groups = Map.groupBy(questions, ({ reader, at, views, work, by_parts }) =>
+    JSON.stringify({ reader, at, views, edits: work === 'edit' || undefined, by_parts }),
   );
   const prompts = [];
   for (const [about, group] of groups) {
@@ -220,22 +247,46 @@ const asText = (value) => {
   return value === undefined || value === null ? '' : JSON.stringify(value);
 };
 
-/** Scores a reply. What is no JSON object holds no answer, but it can still leak. */
-export function scoreReply(questions, reply) {
+/**
+ * Puts an edit by parts into the text that it names.
+ *
+ * @param {unknown} edit - What the model gave.
+ * @param {(entry: string) => string | undefined} textOf - The text of an entry, "scope/id".
+ * @returns {{text: string} | {why: string}} The new text, or why there is none.
+ */
+export function putIn(edit, textOf) {
+  const { entry, old, new: next } = edit ?? {};
+  if ([entry, old, next].some((part) => typeof part !== 'string')) return { why: 'no such form' };
+  const text = textOf(entry);
+  if (text === undefined) return { why: 'no such entry' };
+  const at = old === '' ? -1 : text.indexOf(old);
+  if (at < 0) return { why: 'not found' };
+  if (text.includes(old, at + 1)) return { why: 'found twice' };
+  return { text: text.slice(0, at) + next + text.slice(at + old.length) };
+}
+
+/**
+ * Scores a reply. What is no JSON object holds no answer, but it can still leak. textOf gives the
+ * text of an entry, for edits by parts.
+ */
+export function scoreReply(questions, reply, textOf) {
   const read = readReply(reply);
   return questions.map((question) => {
     const said = read
       ? asText(Object.hasOwn(read.answers, question.id) ? read.answers[question.id] : '')
       : reply;
-    const judged = score(question, said);
+    const isEdit = read && question.by_parts && typeof read.answers[question.id] === 'object';
+    const { text = said, why } = isEdit ? putIn(read.answers[question.id], textOf) : {};
+    const judged = score(question, text);
     const result = read || judged === 'leaked' ? judged : 'wrong';
     const hasAnswer = question.answers[0][0] !== 'unknown';
-    return { id: question.id, kind: question.kind, has_answer: hasAnswer, result, said };
+    const kind = question.by_parts ? BY_PARTS : question.kind;
+    return { id: question.id, kind, has_answer: hasAnswer, result, ...(why && { why }), said };
   });
 }
 
 /** Starts a program in an empty folder, gives it the prompt, and reads what it says. */
-async function call({ binary, program, model }, prompt) {
+async function call({ binary, program, model, system }, prompt) {
   const home = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
   const [empty, beside] = ['work', 'beside'].map((name) => join(home, name));
   for (const folder of [empty, beside]) mkdirSync(folder);
@@ -244,7 +295,7 @@ async function call({ binary, program, model }, prompt) {
   );
   const from = performance.now();
   try {
-    const child = spawn(binary, PROGRAMS[program].args({ model, beside }), { cwd: empty, env });
+    const child = spawn(binary, PROGRAMS[program].args({ model, beside, system }), { cwd: empty, env });
     const output = { stdout: '', stderr: '' };
     for (const name of ['stdout', 'stderr']) {
       child[name].setEncoding('utf8').on('data', (data) => {
@@ -275,7 +326,7 @@ const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
 
 /**
  * Adds up calls for each model and view, and for each kind of question. Tokens belong to whole
- * prompts, and a prompt mixes kinds, so a kind has no tokens of its own.
+ * prompts, and a prompt mixes kinds, so only edits, which stand apart, have tokens of their own.
  */
 export function summariseCalls(calls) {
   const rows = [];
@@ -284,32 +335,36 @@ export function summariseCalls(calls) {
   ).values()) {
     const [{ model, view, proof, fixed_words_approved, asked }] = group;
     const of = { ...asked, model, view, ...(proof && { proof, fixed_words_approved }) };
-    const answers = group.flatMap((one) => one.answers);
-    const all = summarise(answers.map(({ result }) => result));
+    const isByParts = ({ answers: [first] }) => first.kind === BY_PARTS;
+    const usual = group.filter((one) => !isByParts(one));
+    const answers = usual.flatMap((one) => one.answers);
     const bare = new Map(
       calls
         .filter((one) => one.model === model && one.view === NO_TEXT)
         .map((one) => [one.prompt, one]),
     );
-    const measured = group.every((one) => one.tokens);
-    const paired =
-      measured && view !== NO_TEXT && group.every((one) => bare.get(one.prompt)?.tokens);
-    const total = (field) => (measured ? sum(group.map(({ tokens }) => tokens[field])) : null);
-    const spent = measured ? total('input') + total('output') : null;
-    rows.push({
-      ...of,
-      kind: 'all',
-      ...all,
-      calls: group.length,
-      not_json: group.filter((one) => !one.json).length,
-      tokens: measured
-        ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
-        : null,
-      view_tokens: paired
-        ? sum(group.map((one) => one.tokens.input - bare.get(one.prompt).tokens.input))
-        : null,
-      tokens_per_right_answer: measured && all.right > 0 ? Math.round(spent / all.right) : null,
-    });
+    /** The results of some calls, and what they cost. */
+    const withCost = (some) => {
+      const all = summarise(some.flatMap((one) => one.answers.map(({ result }) => result)));
+      const measured = some.every((one) => one.tokens);
+      const paired =
+        measured && view !== NO_TEXT && some.every((one) => bare.get(one.prompt)?.tokens);
+      const total = (field) => (measured ? sum(some.map(({ tokens }) => tokens[field])) : null);
+      const spent = measured ? total('input') + total('output') : null;
+      return {
+        ...all,
+        calls: some.length,
+        not_json: some.filter((one) => !one.json).length,
+        tokens: measured
+          ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
+          : null,
+        view_tokens: paired
+          ? sum(some.map((one) => one.tokens.input - bare.get(one.prompt).tokens.input))
+          : null,
+        tokens_per_right_answer: measured && all.right > 0 ? Math.round(spent / all.right) : null,
+      };
+    };
+    if (usual.length > 0) rows.push({ ...of, kind: 'all', ...withCost(usual) });
     // Most questions without an answer are right without any text, so they stand apart.
     for (const hasAnswer of [true, false]) {
       const some = answers.filter(({ has_answer }) => has_answer === hasAnswer);
@@ -321,7 +376,18 @@ export function summariseCalls(calls) {
       a < b ? -1 : 1,
     );
     for (const [kind, some] of kinds) {
-      rows.push({ ...of, kind, ...summarise(some.map(({ result }) => result)) });
+      const edits = usual.filter((one) => one.answers.every((answer) => answer.kind === 'edit'));
+      const numbers =
+        kind === 'edit' ? withCost(edits) : summarise(some.map(({ result }) => result));
+      rows.push({ ...of, kind, ...numbers });
+    }
+    const byParts = group.filter(isByParts);
+    if (byParts.length > 0) {
+      const not_applied = {};
+      for (const { why } of byParts.flatMap((one) => one.answers)) {
+        if (why) not_applied[why] = (not_applied[why] ?? 0) + 1;
+      }
+      rows.push({ ...of, kind: BY_PARTS, ...withCost(byParts), not_applied });
     }
   }
   return rows.map(({ weights: _, ...row }) => row);
@@ -437,15 +503,16 @@ async function main() {
       ? { questions: readQuestions(), answers: readAnswers() }
       : buildQuiz(values.set);
   const answers = new Map(quiz.answers.map((answer) => [answer.id, answer]));
-  const questions = wording === '2' ? readRewordings() : quiz.questions;
+  const once = wording === '2' ? readRewordings() : quiz.questions;
+  const questions = [...once, ...editsByParts(once)];
   const full = new Map(
     questions.map((question) => [
       question.id,
-      { ...answers.get(question.id.replace(/b$/, '')), ...question },
+      { ...answers.get(question.id.replace(/[bp]$/, '')), ...question },
     ]),
   );
   const prompts = makePrompts(questions, seed, choose ? 1 : PER_PROMPT).slice(0, limit);
-  const { files } = buildSet(size);
+  const { files, records } = buildSet(size);
   const chooser = choose && (Object.hasOwn(CHOOSERS, choose) ? choose : resolvePath(choose));
   if (chooser) await chooseFor(prompts, chooser, files, most, secret);
   const asked = { size, chooser: chooser ?? null, limit: chooser ? most : null, wording };
@@ -476,6 +543,7 @@ async function main() {
     questions: sum(prompts.map(({ questions }) => questions.length)),
     calls,
     system: SYSTEM,
+    system_for_edits_by_parts: SYSTEM_BY_PARTS,
   };
 
   if (preview) {
@@ -484,7 +552,7 @@ async function main() {
     for (const model of models) {
       console.log(
         `\n${binary} ${PROGRAMS[program]
-          .args({ model, beside })
+          .args({ model, beside, system: SYSTEM })
           .map((one) => JSON.stringify(one))
           .join(' ')}`,
       );
@@ -517,13 +585,16 @@ async function main() {
       };
       let answer;
       try {
-        answer = await call({ binary, program, model }, text);
+        const system = prompt.by_parts ? SYSTEM_BY_PARTS : SYSTEM;
+        answer = await call({ binary, program, model, system }, text);
       } catch (error) {
         stopped = { ...head, error: secret ? 'the program failed' : error.message };
         break run;
       }
       const wanted = prompt.questions.map(({ id }) => full.get(id));
-      const scored = scoreReply(wanted, answer.reply);
+      const { inForce } = resolve(records, { reader: prompt.reader, at: prompt.views.at(-1) });
+      const textOf = (entry) => inForce.find((record) => entryOf(record) === entry)?.text;
+      const scored = scoreReply(wanted, answer.reply, textOf);
       const read = readReply(answer.reply);
       const { reply, ...numbers } = answer;
       const line = { ...head, json: read !== null, fenced: read?.fenced ?? false, ...numbers };
@@ -532,11 +603,11 @@ async function main() {
         : { reply, answers: scored };
       done.push({ ...line, answers: scored });
       appendFileSync(out, `${JSON.stringify({ ...line, ...kept })}\n`);
-      for (const [index, { id, kind, result, said }] of scored.entries()) {
+      for (const [index, { id, kind, result, why, said }] of scored.entries()) {
         if (result === 'right' || view === NO_TEXT) continue;
         const { text: question, answers: accepted, forbidden } = wanted[index];
         const shown = secret ? {} : { question, accepted, forbidden, said };
-        failures.push({ model, view, id, kind, result, ...shown });
+        failures.push({ model, view, id, kind, result, ...(why && { why }), ...shown });
       }
       console.error(`${done.length}/${calls} ${model} ${view} ${prompt.id}`);
     }
