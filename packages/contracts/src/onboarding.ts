@@ -663,6 +663,125 @@ export interface OnboardingIndexRecord {
   readonly currentRunId: string | null;
   /** ISO-8601 timestamp of last index write. */
   readonly updatedAt: string;
+  /** The person answered "later": no question before this ISO-8601 time. Absent = may ask. */
+  readonly askAgainAt?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Launchpad status (`cleo launchpad status`, T15316)
+// ---------------------------------------------------------------------------
+
+/** Version of {@link OnboardingStatus}. */
+export const ONBOARDING_STATUS_SCHEMA_VERSION = 1 as const;
+
+/**
+ * What this CLEO home says about the installation: `none` (no data yet),
+ * `legacy` (data of a layout before `cleo.db`), `older` (the running version
+ * has not run a normal command here yet, or left no version mark), `current`.
+ */
+export type OnboardingInstallState = 'none' | 'legacy' | 'older' | 'current';
+
+/** Progress of the Launchpad run recorded in this home. */
+export type OnboardingRunStatus = 'none' | 'started' | 'done';
+
+/**
+ * Cloud account of this home. `signed_in` and `expired` need an authenticated
+ * receipt ({@link OnboardingAccountReceipt}); a stored token never proves them.
+ */
+export type OnboardingAccountState = 'none' | 'signed_in' | 'expired' | 'unknown';
+
+/** Registration of this computer. Everything but `none` and `unknown` needs a receipt. */
+export type OnboardingDeviceRegistration = 'none' | 'valid' | 'missing' | 'copied' | 'unknown';
+
+/** Who can show the question. `non_interactive` covers CI, pipes and scripts. */
+export type OnboardingContext = 'terminal' | 'agent_harness' | 'studio' | 'non_interactive';
+
+/**
+ * Why `account` and `deviceRegistration` have their value:
+ * - `no_credential`: this home stores no sign-in.
+ * - `no_receipt`: a sign-in is stored, but no server answer about it is.
+ * - `store_unreadable`: the sign-in files could not be read.
+ */
+export type OnboardingAccountReason = 'no_credential' | 'no_receipt' | 'store_unreadable';
+
+/** The last authenticated server answer about this account and computer. */
+export interface OnboardingAccountReceipt {
+  /** ISO-8601 time of the server's answer. */
+  readonly checkedAt: string;
+  /** Receipt format version. */
+  readonly schema: number;
+  /** Generation of the device key the server confirmed. */
+  readonly keyGeneration: number;
+}
+
+/** Stable id of each question Launchpad can ask. */
+export type OnboardingQuestionId = 'legacy_stores' | 'legacy_home' | 'account';
+
+/** Every action an answer can name. Each has one fixed command in the code. */
+export type OnboardingAction =
+  | 'inspect_legacy_stores'
+  | 'migrate_legacy_stores'
+  | 'inspect_legacy_home'
+  | 'sign_in'
+  | 'create_account'
+  | 'later';
+
+/** One answer to an {@link OnboardingQuestion}. */
+export interface OnboardingQuestionOption {
+  /** Stable action id. */
+  readonly action: OnboardingAction;
+  /** Short answer text. */
+  readonly label: string;
+  /** What happens when it is chosen. */
+  readonly description: string;
+  /** The exact command that does it. */
+  readonly command: string;
+}
+
+/** The one question to put to the person, recommended answer first. */
+export interface OnboardingQuestion {
+  /** Stable question id. */
+  readonly id: OnboardingQuestionId;
+  /** Question text. */
+  readonly question: string;
+  /** Two to four answers; the last is always `later`. */
+  readonly options: readonly OnboardingQuestionOption[];
+}
+
+/** Read-only answer of `cleo launchpad status`, shown as is by every surface. */
+export interface OnboardingStatus {
+  /** Contract version. */
+  readonly schemaVersion: typeof ONBOARDING_STATUS_SCHEMA_VERSION;
+  /** ISO-8601 time the local facts were read. */
+  readonly checkedAt: string;
+  /** State of the installation. */
+  readonly install: OnboardingInstallState;
+  /** Version of the running CLEO. */
+  readonly installedVersion: string;
+  /** Another version that ran normal commands here before, else `null`. */
+  readonly previousVersion: string | null;
+  /** Launchpad run progress. */
+  readonly onboardingRun: OnboardingRunStatus;
+  /** Cloud account. */
+  readonly account: OnboardingAccountState;
+  /** Registration of this computer. */
+  readonly deviceRegistration: OnboardingDeviceRegistration;
+  /** Why the two fields above have their value. */
+  readonly accountReason: OnboardingAccountReason;
+  /** Last authenticated server answer; `null` while CLEO stores none. */
+  readonly accountReceipt: OnboardingAccountReceipt | null;
+  /** ISO-8601 time the newest stored sign-in was saved: its age, not a proof. */
+  readonly credentialStoredAt: string | null;
+  /** Form of agent addresses. Only `old` exists today. */
+  readonly addressForm: 'old';
+  /** Who can show the question. */
+  readonly context: OnboardingContext;
+  /** After "later": no question before this ISO-8601 time; else `null`. */
+  readonly askAgainAt: string | null;
+  /** The next question, or `null` when there is none to ask now. */
+  readonly next: OnboardingQuestion | null;
+  /** Local files that could not be read. */
+  readonly warnings: readonly string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +1058,7 @@ export const onboardingIndexRecordSchema = z
       .regex(/^[a-zA-Z0-9_-]{4,128}$/)
       .nullable(),
     updatedAt: z.string().min(1),
+    askAgainAt: z.iso.datetime().optional(),
   })
   .strict();
 

@@ -1406,6 +1406,21 @@ export class NexusDeviceStore {
   }
 
   /**
+   * When each entry's sign-in was stored, without opening a secret: no machine
+   * key is read, nothing is decrypted or swept. An entry counts whatever it
+   * holds, since a live credential can also sit in `raceCandidate`, `pending` or
+   * a sign-out slot; none of it proves that the server still accepts it.
+   *
+   * @returns One ISO time per entry.
+   * @throws {NexusDeviceStoreError} On an unsafe, newer or malformed file.
+   */
+  storedEntryTimes(): string[] {
+    return Object.values(this.readSealed().file.devices).flatMap((users) =>
+      Object.values(users).map((entry) => entry.current?.createdAt ?? entry.createdAt),
+    );
+  }
+
+  /**
    * Run `fn` under this store's cross-process lock (M6, N1).
    *
    * - The file is re-read **after** the lock is acquired, so `fn` always sees

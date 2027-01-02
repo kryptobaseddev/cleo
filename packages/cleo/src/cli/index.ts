@@ -379,11 +379,13 @@ async function runCli(argv: string[]): Promise<void> {
   // Recovery must work without opening a store or writing to the checkout.
   const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
   const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
+  // T15316: so must the Launchpad status, which answers before anything is set up.
+  const readOnlyInspection = worktreeInventory || (group === 'launchpad' && action === 'status');
   // Dispatch the manifest's leaf directly. Loading the parent doctor also initializes
   // the provider registry, which creates a device-id in an empty CLEO home.
   if (worktreeInventory && group === 'doctor')
     normalizedArgv.splice(normalizedArgv.indexOf(group), 1);
-  if (!isHelpOrVersion && !worktreeInventory) {
+  if (!isHelpOrVersion && !readOnlyInspection) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
     // warnings (T14644) and the pino fallback stay off stderr.
@@ -419,7 +421,7 @@ async function runCli(argv: string[]): Promise<void> {
   // block, and any failure inside detection is swallowed so the prompt
   // can never break the CLI.
   // ---------------------------------------------------------------------------
-  if (!isHelpOrVersion && !worktreeInventory) {
+  if (!isHelpOrVersion && !readOnlyInspection) {
     try {
       await maybePromptFirstRun();
     } catch {
@@ -467,7 +469,7 @@ async function runCli(argv: string[]): Promise<void> {
   const dispatchArgv =
     describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
-  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, worktreeInventory);
+  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, readOnlyInspection);
 }
 
 /** Structural shape of citty's `CLIError` class. */
@@ -543,7 +545,7 @@ async function runMainWithLafsEnvelope(
   cmd: CommandDef,
   rawArgs: string[],
   showUsage: typeof cittyShowUsage,
-  worktreeInventory: boolean,
+  readOnlyInspection: boolean,
 ): Promise<void> {
   // GH #1223 — install the AI SDK warning handler HERE, at the one funnel every
   // command passes through, not at `model-runner.ts` module load.
@@ -648,8 +650,8 @@ async function runMainWithLafsEnvelope(
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
-    if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
-    if (worktreeInventory) return;
+    if (isDoctor || readOnlyInspection) setProjectMovedRefusal(false);
+    if (readOnlyInspection) return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -745,7 +747,7 @@ async function runMainWithLafsEnvelope(
       // T15933: the startup writes above opened the global store. If it is damaged, stop here,
       // except for the commands that inspect or recover a store and for harness hooks.
       const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
-      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+      if (!readOnlyInspection && !STOPPED_STORE_COMMANDS.has(verb))
         (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
           HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
         );
@@ -1037,7 +1039,9 @@ export async function runStartupMaintenance(): Promise<void> {
 
     // Mark this version + project as swept so subsequent invocations skip
     // the stat()-heavy scan entirely.
-    setCleanupMarker(CLI_VERSION, projectRootForCleanup);
+    // Also the version mark `cleo launchpad status` reads (T15316), so never in CI.
+    const { isCiEnvironment } = await import('./lib/update-notice.js');
+    if (!isCiEnvironment(process.env)) setCleanupMarker(CLI_VERSION, projectRootForCleanup);
   }
 
   // ---------------------------------------------------------------------------
