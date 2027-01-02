@@ -26,19 +26,24 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statfsSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MigrationMeta } from 'drizzle-orm/migrator';
 import { getLogger } from '../logger.js';
 import {
   applyBackupByteCap,
   formatBackupTimestamp,
+  readBackupSidecar,
+  removeDeadTempSnapshots,
   rotateBackupDir,
   writeBackupSidecar,
 } from './backup-sidecar.js';
@@ -48,6 +53,7 @@ import {
   pendingHasDataDml,
 } from './migration-runner.js';
 import { COLD_OPEN_TTL_MS, extendColdOpenClaim } from './writer-lease.js';
+import { WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE } from './writer-lease-schema.js';
 
 /**
  * Write a `VACUUM INTO` snapshot of the whole database next to it, under
@@ -162,6 +168,77 @@ export function planMigrationSnapshot(
   };
 }
 
+/** Say so when the backup folder, or the one above it, is a link whose target is gone. */
+function assertNoDeadLink(backupDir: string): void {
+  for (const dir of [dirname(backupDir), backupDir]) {
+    if (existsSync(dir) || lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() !== true)
+      continue;
+    // @sync-invariant none:local-only the local backup folder is unusable; refused before any copy
+    throw new Error(
+      `the backup folder ${dir} is a link to ${readlinkSync(dir)}, which does not exist; ` +
+        'bring that folder back, or remove the link',
+    );
+  }
+}
+
+/** What a folder on a network or FUSE file system answers when it cannot sync a file. */
+const NO_SYNC = new Set(['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL']);
+
+const errorCode = (err: unknown): string =>
+  err instanceof Error && 'code' in err ? String(err.code) : '';
+
+/**
+ * Write a finished copy through to the disk. A folder that cannot do that is accepted; any other
+ * error means the copy may not be there after a crash.
+ *
+ * @param path - The copy.
+ * @param sync - Replaced in tests.
+ */
+export function syncCopy(path: string, sync: (fd: number) => void = fsyncSync): void {
+  const fd = openSync(path, 'r+');
+  try {
+    sync(fd);
+  } catch (err) {
+    if (!NO_SYNC.has(errorCode(err))) throw err;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Give a finished copy its name. On Windows a scanner can hold a new file for a moment, so one
+ * refusal there is tried once more.
+ *
+ * @param from - The temp file.
+ * @param to - The final name.
+ * @param rename - Replaced in tests.
+ * @param platform - Replaced in tests.
+ */
+export function nameCopy(
+  from: string,
+  to: string,
+  rename: (from: string, to: string) => void = renameSync,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  try {
+    rename(from, to);
+  } catch (err) {
+    if (platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(errorCode(err))) throw err;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+    rename(from, to);
+  }
+}
+
+/**
+ * Apply the rotation of the `migration` type and the byte cap (T14278). The newest copy stays.
+ *
+ * @param backupDir - The backup folder.
+ */
+export function rotateMigrationSnapshots(backupDir: string): void {
+  rotateBackupDir(backupDir, 10, 'migration');
+  applyBackupByteCap(backupDir);
+}
+
 /**
  * Take a planned migration snapshot: check the space, create the backup
  * directory, `VACUUM INTO` the snapshot, write its sidecar, rotate the
@@ -174,7 +251,8 @@ export function planMigrationSnapshot(
  * @param nativeDb - Connection on the store.
  * @param plan - From {@link planMigrationSnapshot}.
  * @param note - Shown by `cleo backup list`.
- * @param options - `pinnedReason`: pin the snapshot (never rotated) and say why.
+ * @param options - `pinnedReason`: pin the snapshot (never rotated) and say why. `rotate: false`:
+ *   the caller calls {@link rotateMigrationSnapshots} once its work has succeeded.
  * @returns The snapshot's absolute path.
  * @task T12535
  */
@@ -182,8 +260,9 @@ export function writeMigrationSnapshot(
   nativeDb: DatabaseSync,
   plan: MigrationSnapshotPlan,
   note: string,
-  options: { readonly pinnedReason?: string } = {},
+  options: { readonly pinnedReason?: string; readonly rotate?: boolean } = {},
 ): string {
+  assertNoDeadLink(plan.backupDir);
   if (plan.availableBytes !== null && plan.availableBytes < plan.requiredBytes) {
     throw new Error(
       `not enough free space for the snapshot: ${plan.requiredBytes} bytes needed, ` +
@@ -197,36 +276,121 @@ export function writeMigrationSnapshot(
   try {
     rmSync(temp, { force: true });
     nativeDb.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
-    const fd = openSync(temp, 'r+');
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temp, plan.snapshotPath);
+    syncCopy(temp);
+    // The sidecar first: a restore finds a copy by its sidecar, so one without it would be lost.
+    writeBackupSidecar(plan.backupDir, {
+      backupId: plan.backupId,
+      type: 'migration',
+      timestamp: new Date().toISOString(),
+      note,
+      files: ['cleo.db'],
+      ...(options.pinnedReason !== undefined
+        ? { pinned: true, pinnedReason: options.pinnedReason }
+        : {}),
+    });
+    nameCopy(temp, plan.snapshotPath);
   } catch (err) {
     rmSync(temp, { force: true });
+    rmSync(join(plan.backupDir, `${plan.backupId}.meta.json`), { force: true });
     throw err;
   }
-  writeBackupSidecar(plan.backupDir, {
-    backupId: plan.backupId,
-    type: 'migration',
-    timestamp: new Date().toISOString(),
-    note,
-    files: ['cleo.db'],
-    ...(options.pinnedReason !== undefined
-      ? { pinned: true, pinnedReason: options.pinnedReason }
-      : {}),
-  });
-  rotateBackupDir(plan.backupDir, 10, 'migration');
-  // T14278: the directory-wide byte cap; this snapshot is the newest and stays.
-  applyBackupByteCap(plan.backupDir);
+  if (options.rotate !== false) rotateMigrationSnapshots(plan.backupDir);
   return plan.snapshotPath;
+}
+
+/** Tables every open writes, so they say nothing about a change of the store. */
+const OPEN_TABLES = new Set<string>([WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE]);
+
+const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
+
+/**
+ * Whether a store still has the schema and every row of a copy of it. Each row is looked up in the
+ * copy by its key, so nothing is written and no space is needed.
+ */
+function sameContent(nativeDb: DatabaseSync, copy: string): boolean {
+  nativeDb.exec(`ATTACH DATABASE '${copy.replaceAll("'", "''")}' AS cleo_copy`);
+  try {
+    const schema = (of: string) =>
+      nativeDb
+        .prepare(`SELECT type, name, tbl_name, sql FROM ${of}.sqlite_schema ORDER BY type, name`)
+        .all()
+        .filter((o) => !OPEN_TABLES.has(String(o['tbl_name'])) && o['sql'] !== null);
+    const objects = schema('main');
+    if (JSON.stringify(objects) !== JSON.stringify(schema('cleo_copy'))) return false;
+    for (const { type, name, sql } of objects) {
+      // The rows of a virtual table are in its own ordinary tables.
+      if (type !== 'table' || /^CREATE VIRTUAL/i.test(String(sql))) continue;
+      const table = quoted(String(name));
+      const columns = nativeDb
+        .prepare(`PRAGMA main.table_xinfo(${table})`)
+        .all()
+        .filter((column) => column['hidden'] !== 1);
+      const keys = columns.filter((column) => Number(column['pk']) > 0);
+      const names = (of: typeof columns) => of.map((column) => quoted(String(column['name'])));
+      const match = [
+        ...(keys.length > 0 ? names(keys) : ['rowid']).map((key) => `b.${key} IS a.${key}`),
+        // A column that ignores case or spaces would hide such a change.
+        ...names(columns).map((column) => `b.${column} IS a.${column} COLLATE BINARY`),
+      ].join(' AND ');
+      const count = (of: string) =>
+        nativeDb.prepare(`SELECT count(*) AS n FROM ${of}.${table}`).get()?.['n'];
+      const changed = nativeDb.prepare(
+        `SELECT 1 FROM main.${table} a WHERE NOT EXISTS (SELECT 1 FROM cleo_copy.${table} b WHERE ${match}) LIMIT 1`,
+      );
+      if (count('main') !== count('cleo_copy') || changed.get() !== undefined) return false;
+    }
+    return true;
+  } finally {
+    nativeDb.exec('DETACH DATABASE cleo_copy');
+  }
+}
+
+/**
+ * The newest migration copy, when a run that did not finish made it for these migrations and the
+ * store has not changed since. A migration that keeps failing then needs no new copy each time.
+ */
+function copyOfFailedRun(nativeDb: DatabaseSync, backupDir: string, note: string): string | null {
+  if (!existsSync(backupDir)) return null;
+  const [newest] = readdirSync(backupDir)
+    .filter((name) => /^cleo\.db\.migration-\d{8}-\d{6}(?:-\d+)?$/.test(name))
+    .flatMap((name) => {
+      const sidecar = readBackupSidecar(join(backupDir, name), 'migration');
+      return sidecar ? [{ path: join(backupDir, name), sidecar }] : [];
+    })
+    .sort((a, b) => Date.parse(b.sidecar.timestamp) - Date.parse(a.sidecar.timestamp));
+  if (newest?.sidecar.note !== note) return null;
+  try {
+    return sameContent(nativeDb, newest.path) ? newest.path : null;
+  } catch {
+    return null; // A copy that cannot be read is no copy: make a new one.
+  }
+}
+
+/**
+ * Name the copy in the error of a migration that failed (T16837).
+ *
+ * @param err - What the migration threw; an error gets the sentence added to its message.
+ * @param copy - What {@link snapshotBeforePendingMigrations} did.
+ * @param scope - Which store it is.
+ * @returns The same error.
+ */
+export function withCopyNamed(
+  err: unknown,
+  copy: PreMigrationSnapshotOutcome | undefined,
+  scope: 'project' | 'global',
+): unknown {
+  if (!(err instanceof Error) || copy?.kind !== 'snapshot') return err;
+  const id = basename(copy.path).slice('cleo.db.'.length);
+  err.message +=
+    `. The ${scope} store from before this update is kept as backup ${id}. To go back to it, run ` +
+    `cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id ${id} and then use the CLEO ` +
+    'version from before: this one tries the update again.';
+  return err;
 }
 
 /** What {@link snapshotBeforePendingMigrations} did. */
 export type PreMigrationSnapshotOutcome =
-  | { readonly kind: 'snapshot'; readonly path: string }
+  | { readonly kind: 'snapshot'; readonly path: string; readonly reused: boolean }
   | { readonly kind: 'skipped'; readonly reason: string };
 
 /**
@@ -236,6 +400,10 @@ export type PreMigrationSnapshotOutcome =
  * `beforePendingMigrations` hook, inside the cold-open lease, so concurrent
  * opens of a store mid-upgrade take one snapshot: the second process finds
  * the lineage at head and runs no hook.
+ *
+ * A copy an unfinished run made for the same migrations is used again while the store has not
+ * changed. Nothing is rotated here: the caller does that once the migrations have run, so an update
+ * that keeps failing never pushes an older backup out.
  *
  * When the snapshot cannot be written, a pending set with data DML
  * ({@link pendingHasDataDml}) is refused with
@@ -271,13 +439,18 @@ export function snapshotBeforePendingMigrations(
   }
   const names = pending.map((m) => m.name ?? m.hash);
   try {
+    const note = `before migrations: ${names.join(', ')}`;
+    // Before the space is measured: half a copy a killed process left takes the room of this one.
+    removeDeadTempSnapshots(join(dirname(dbPath), 'backups', 'sqlite'));
     const plan = planMigrationSnapshot(nativeDb, dbPath);
     const bytes = plan.requiredBytes - SNAPSHOT_HEADROOM_BYTES;
+    extendColdOpenClaim(nativeDb, COLD_OPEN_TTL_MS + (2 * bytes) / COPY_BYTES_PER_MS);
+    const earlier = copyOfFailedRun(nativeDb, plan.backupDir, note);
+    if (earlier) return { kind: 'snapshot', path: earlier, reused: true };
     const notice = storeCopyNotice(bytes, scope);
     if (notice) process.stderr.write(notice); // json-stream-hygiene-allowed: progress before a long copy; stdout carries the one envelope
-    extendColdOpenClaim(nativeDb, COLD_OPEN_TTL_MS + bytes / COPY_BYTES_PER_MS);
-    const path = writeMigrationSnapshot(nativeDb, plan, `before migrations: ${names.join(', ')}`);
-    return { kind: 'snapshot', path };
+    const path = writeMigrationSnapshot(nativeDb, plan, note, { rotate: false });
+    return { kind: 'snapshot', path, reused: false };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     const required = scope === 'global' || pendingHasDataDml(pending);

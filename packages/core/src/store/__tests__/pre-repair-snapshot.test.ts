@@ -3,6 +3,7 @@
  * (T14268, `pre-migration-snapshot.test.ts`). Each test has a CLEO_HOME and a HOME of its own.
  */
 
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -11,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -26,7 +28,13 @@ import {
   openDualScopeDb,
   resolveDualScopeDbPath,
 } from '../dual-scope-db.js';
-import { planMigrationSnapshot, writeMigrationSnapshot } from '../pre-repair-snapshot.js';
+import {
+  nameCopy,
+  planMigrationSnapshot,
+  syncCopy,
+  writeMigrationSnapshot,
+} from '../pre-repair-snapshot.js';
+import { WRITER_LEASES_TABLE } from '../writer-lease-schema.js';
 import { runRacingChildren } from './race-store-children.js';
 
 /** The newest global migration that adds a column: undone, it is pending again. */
@@ -153,7 +161,7 @@ describe('the global store before a migration (T15931)', () => {
     writeFileSync(backups, 'in the way');
     // A migration that only adds a column: a project store would go on with a warning.
     await expect(openDualScopeDb('global')).rejects.toThrow(
-      /without a pre-migration snapshot: .*backups.*The store was not changed.*make the backup folder writable, then run the same command again/,
+      /without a pre-migration snapshot: .*backups.*No migration ran.*make the backup folder writable, then run the same command again/,
     );
     _resetDualScopeDbCache();
     expect(migrated(store)).toBe(false);
@@ -189,6 +197,43 @@ describe('the global store before a migration (T15931)', () => {
     });
   });
 
+  it('says that the backup folder is a link whose target is gone', async () => {
+    await olderStore();
+    symlinkSync(join(root, 'unplugged'), dirname(backups));
+    await expect(openDualScopeDb('global')).rejects.toThrow(
+      `${dirname(backups)} is a link to ${join(root, 'unplugged')}, which does not exist`,
+    );
+  });
+
+  it('removes half a copy of a dead process before it measures the space, not one being made', async () => {
+    await olderStore();
+    mkdirSync(backups, { recursive: true });
+    const dead = `cleo.db.tmp-${spawnSync(process.execPath, ['-e', '']).pid}`;
+    const living = `cleo.db.tmp-${process.ppid}`;
+    for (const name of [dead, living]) writeFileSync(join(backups, name), 'half a copy');
+    await openDualScopeDb('global');
+    expect(readdirSync(backups)).not.toContain(dead);
+    expect(readdirSync(backups)).toContain(living);
+  });
+
+  it('accepts a folder that cannot sync, and one short refusal of the name on Windows', () => {
+    const file = join(root, 'copy');
+    writeFileSync(file, 'copy');
+    const refuse = (code: string) => () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    expect(() => syncCopy(file, refuse('ENOTSUP'))).not.toThrow();
+    expect(() => syncCopy(file, refuse('EIO'))).toThrow('EIO');
+
+    const rename = vi.fn().mockImplementationOnce(refuse('EPERM'));
+    nameCopy('a', 'b', rename, 'win32');
+    expect(rename).toHaveBeenCalledTimes(2);
+    expect(() => nameCopy('a', 'b', vi.fn(refuse('EPERM')), 'win32')).toThrow('EPERM');
+    const once = vi.fn(refuse('EPERM'));
+    expect(() => nameCopy('a', 'b', once, 'linux')).toThrow('EPERM');
+    expect(once).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps ten copies at most, the new one among them', async () => {
     await olderStore();
     mkdirSync(backups, { recursive: true });
@@ -203,5 +248,102 @@ describe('the global store before a migration (T15931)', () => {
     await openDualScopeDb('global');
     expect(copies().length).toBeLessThanOrEqual(10);
     expect(copies().filter((name) => !name.includes('migration-202601'))).toHaveLength(1);
+  });
+});
+
+describe.each([
+  'global',
+  'project',
+] as const)('a migration of the %s store that keeps failing (T15931, T16837)', (scope) => {
+  // A table of another shape in the way of a migration, whose index fails on it until it is gone.
+  const [migration, table] =
+    scope === 'global'
+      ? ['20261219170000_t15167-office', 'office']
+      : ['20261226070000_t15869-goal-wait-store', 'tasks_goal_wait'];
+  let project: string;
+  let file: string;
+  let dir: string;
+
+  const open = async () => {
+    try {
+      await (scope === 'global' ? openDualScopeDb('global') : openDualScopeDb('project', project));
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    } finally {
+      _resetDualScopeDbCache();
+    }
+  };
+  const made = () => readdirSync(dir).filter((name) => COPY.test(name) && !name.includes('-2020'));
+
+  beforeEach(async () => {
+    project = join(root, 'project');
+    mkdirSync(join(project, '.cleo'), { recursive: true });
+    vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
+    file = scope === 'global' ? store : resolveDualScopeDbPath('project', project);
+    expect(file.startsWith(root)).toBe(true);
+    dir = join(dirname(file), 'backups', 'sqlite');
+    expect(await open()).toBeNull();
+    raw(file, (db) => {
+      db.exec(`DROP TABLE ${table}; CREATE TABLE ${table} (in_the_way TEXT)`);
+      db.prepare('DELETE FROM __drizzle_migrations WHERE name = ?').run(migration);
+    });
+    // Eleven older copies, one more than the rotation keeps, and one made by hand.
+    mkdirSync(dir, { recursive: true });
+    for (let day = 10; day <= 20; day++) plant(`migration-202001${day}-100000`, 'migration');
+    plant('snapshot-20200101-100000', 'snapshot');
+  });
+
+  function plant(id: string, type: string): void {
+    const at = new Date('2020-01-01T10:00:00Z');
+    writeFileSync(join(dir, `cleo.db.${id}`), 'older');
+    utimesSync(join(dir, `cleo.db.${id}`), at, at);
+    const sidecar = { backupId: id, type, timestamp: at, files: ['cleo.db'] };
+    writeFileSync(join(dir, `${id}.meta.json`), JSON.stringify(sidecar));
+  }
+
+  it('makes one copy for five failing commands, rotates nothing away and names the copy', async () => {
+    const before = readdirSync(dir);
+    const messages: (string | null)[] = [];
+    for (let run = 0; run < 5; run++) messages.push(await open());
+    expect(made()).toHaveLength(1);
+    expect(readdirSync(dir)).toEqual(expect.arrayContaining(before));
+    const id = (made()[0] ?? '').slice('cleo.db.'.length);
+    for (const message of messages) {
+      expect(message).toContain(`kept as backup ${id}`);
+      expect(message).toContain(
+        `cleo restore backup${scope === 'global' ? ' --scope global' : ''} --id ${id}`,
+      );
+    }
+
+    // The store is usable without the copy too: nothing of the failed migration stayed.
+    expect(raw(file, (db) => db.prepare(`SELECT * FROM ${table}`).all())).toEqual([]);
+    raw(file, (db) => db.exec(`INSERT INTO ${table} VALUES ('after the failure')`));
+    const restored = await restoreBackupById(project, { backupId: id, scope, cwd: project });
+    expect(restored.store).toMatchObject({ restored: true, scope });
+    // The copy was made under the lease of this process, which ended long ago in real life.
+    raw(file, (db) => db.exec(`UPDATE ${WRITER_LEASES_TABLE} SET active = 0`));
+    expect(raw(file, (db) => db.prepare(`SELECT * FROM ${table}`).all())).toEqual([]);
+
+    // Once it works, the rotation runs.
+    raw(file, (db) => db.exec(`DROP TABLE ${table}`));
+    expect(await open()).toBeNull();
+    expect(readdirSync(dir).filter((name) => COPY.test(name)).length).toBeLessThanOrEqual(10);
+  });
+
+  it('makes a new copy when the store has changed since', async () => {
+    await open();
+    expect(made()).toHaveLength(1);
+    raw(file, (db) => db.exec(`CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY, t TEXT)`));
+    await open();
+    expect(made()).toHaveLength(2);
+    raw(file, (db) => db.exec(`INSERT INTO note (t) VALUES ('${table}')`));
+    await open();
+    expect(made()).toHaveLength(3);
+    // The same number of rows, one of them different.
+    raw(file, (db) => db.exec("UPDATE note SET t = 'changed'"));
+    await open();
+    await open();
+    expect(made()).toHaveLength(4);
   });
 });

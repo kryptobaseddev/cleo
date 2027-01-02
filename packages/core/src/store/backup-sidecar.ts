@@ -22,6 +22,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -49,6 +50,49 @@ export function formatBackupTimestamp(d: Date): string {
     `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}` +
     `-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
   );
+}
+
+/**
+ * An in-progress snapshot file `<name>.tmp-<pid>`, or a SQLite sidecar
+ * (`-journal`, `-wal`, `-shm`) that `VACUUM INTO` may leave beside it.
+ */
+const TEMP_SNAPSHOT_RE = /\.db\.tmp-(\d+)(?:-journal|-wal|-shm)?$/;
+
+/** Age after which any temp snapshot is a leftover, even if its pid was reused. */
+const TEMP_SNAPSHOT_MAX_AGE_MS = 60 * 60_000;
+
+/** Whether a process with this pid exists (EPERM means it exists but is not ours). */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err instanceof Error && 'code' in err && err.code === 'EPERM';
+  }
+}
+
+/**
+ * Remove temp snapshots left by a process killed mid-write: those whose pid
+ * is dead, or that are older than {@link TEMP_SNAPSHOT_MAX_AGE_MS}. Never
+ * throws.
+ *
+ * @task T12508
+ */
+export function removeDeadTempSnapshots(backupDir: string): void {
+  try {
+    for (const name of readdirSync(backupDir)) {
+      const m = TEMP_SNAPSHOT_RE.exec(name);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const path = join(backupDir, name);
+      const stale =
+        pid !== process.pid &&
+        (!isPidAlive(pid) || Date.now() - statSync(path).mtimeMs > TEMP_SNAPSHOT_MAX_AGE_MS);
+      if (stale) rmSync(path, { force: true });
+    }
+  } catch {
+    // Cleanup is best-effort.
+  }
 }
 
 /**

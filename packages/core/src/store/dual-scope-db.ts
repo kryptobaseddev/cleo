@@ -82,7 +82,12 @@ import {
   lineageAtHead,
   migrateBracketed,
 } from './migration-runner.js';
-import { snapshotBeforePendingMigrations } from './pre-repair-snapshot.js';
+import {
+  type PreMigrationSnapshotOutcome,
+  rotateMigrationSnapshots,
+  snapshotBeforePendingMigrations,
+  withCopyNamed,
+} from './pre-repair-snapshot.js';
 import { assertStoreNotRelocated } from './relocated-store-guard.js';
 import {
   resolveConsolidatedJournalSiblings,
@@ -1108,25 +1113,36 @@ async function migrateScopeSchema(
     );
   }
   execution?.assertActive();
-  migrateBracketed(
-    db,
-    nativeDb,
-    migrationsFolder,
-    existenceTable(scope),
-    `dual-scope-db[${scope}]`,
-    resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
-    {
-      ...syncMigrationHooks(nativeDb, scope),
-      // T14268, T15931: a store is snapshotted before its first pending
-      // migration, inside this cold-open lease (one snapshot per upgrade).
-      beforePendingMigrations: (d, pending) => {
-        const outcome = snapshotBeforePendingMigrations(d, sync.dbPath, pending, scope);
-        if (outcome.kind === 'snapshot') {
-          log.info({ scope, snapshot: outcome.path }, 'pre-migration snapshot written (T14268)');
-        }
+  let copy: PreMigrationSnapshotOutcome | undefined;
+  try {
+    migrateBracketed(
+      db,
+      nativeDb,
+      migrationsFolder,
+      existenceTable(scope),
+      `dual-scope-db[${scope}]`,
+      resolveConsolidatedJournalSiblings(migrationsSetName(scope)),
+      {
+        ...syncMigrationHooks(nativeDb, scope),
+        // T14268, T15931: a store is snapshotted before its first pending
+        // migration, inside this cold-open lease (one snapshot per upgrade).
+        beforePendingMigrations: (d, pending) => {
+          copy = snapshotBeforePendingMigrations(d, sync.dbPath, pending, scope);
+          if (copy.kind === 'snapshot') {
+            log.info(
+              { scope, snapshot: copy.path, reused: copy.reused },
+              'pre-migration snapshot ready (T14268)',
+            );
+          }
+        },
       },
-    },
-  );
+    );
+  } catch (err) {
+    // @sync-invariant none:local-only the migration's own error, with the local copy named
+    throw withCopyNamed(err, copy, scope);
+  }
+  // Only now: an update that keeps failing pushes no older backup out.
+  if (copy?.kind === 'snapshot') rotateMigrationSnapshots(dirname(copy.path));
   // NEW-6: the handle leaves the schema pass in its configured FK mode.
   assertHandleForeignKeys(nativeDb);
   execution?.assertActive();

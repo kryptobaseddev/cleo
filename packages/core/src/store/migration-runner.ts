@@ -157,7 +157,7 @@ export class MigrationSnapshotRequiredError extends Error {
   ) {
     super(
       `Refusing to run ${migrations.length} pending migration(s) (${migrations.join(', ')}) ` +
-        `without a pre-migration snapshot: ${reason}. The store was not changed. ` +
+        `without a pre-migration snapshot: ${reason}. No migration ran. ` +
         'Free disk space, or make the backup folder writable, then run the same command again.',
     );
     this.name = 'MigrationSnapshotRequiredError';
