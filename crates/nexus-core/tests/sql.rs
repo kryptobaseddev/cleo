@@ -41,6 +41,7 @@ INSERT INTO members(id) VALUES (1);
 
 fn sql(source: &str) -> (FileStatus, Option<String>, SqlFacts) {
     let file = read("db/schema.sql", source);
+    assert_eq!(file.partly_read, file.status == FileStatus::Unsupported);
     let sql = facts(&file).sql.clone().unwrap();
     (file.status, file.reason, sql)
 }

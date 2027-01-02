@@ -103,6 +103,9 @@ pub struct ScannedFile {
     pub reason: Option<String>,
     /// What was asked for and what was done.
     pub capabilities: Capabilities,
+    /// The facts do not cover the whole file. An answer that rests on it is
+    /// partial, even when it names symbols of this file.
+    pub partly_read: bool,
     /// Symbols and references. With a syntax error they are those outside of
     /// the broken part.
     pub facts: Option<FileFacts>,
@@ -120,6 +123,8 @@ pub struct ScanSummary {
     pub symbols: usize,
     /// Imports, parents, calls and accesses.
     pub references: usize,
+    /// Files whose facts do not cover all of them.
+    pub partly_read: usize,
     /// Files that were read anew.
     pub parsed: usize,
     /// Files whose reading came from the cache.
@@ -201,6 +206,7 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
     };
     for (file, reused) in &files {
         summary.bytes += file.size;
+        summary.partly_read += usize::from(file.partly_read);
         if *reused {
             summary.reused += 1;
         } else if file.content_hash.is_some() {
@@ -292,6 +298,7 @@ impl Run<'_> {
             status,
             reason,
             capabilities,
+            partly_read: facts.is_some() && status != FileStatus::Analyzed,
             facts,
         };
         (file, reused)

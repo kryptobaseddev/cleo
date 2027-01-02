@@ -411,24 +411,97 @@ fn a_syntax_error_keeps_the_rest_of_the_file() {
         "file-evidence"
     );
     assert_eq!(file.capabilities.completed.len(), 1);
+    assert!(file.partly_read);
     assert_has(&symbols(facts(&file)), &["function good", "function also"]);
     assert_has(&calls(facts(&file)), &["good > ok(0) free = ?"]);
 }
 
 #[test]
-fn what_the_grammar_does_not_know_costs_little() {
-    // Valid TypeScript that version 0.23.2 of the grammar rejects (T13410).
-    let source = "const real = await original<typeof import('./real')>();
-let entries: import('node:fs').Dirent[];
-export type * from './types';
-export function after() { real.run(); }
-const zero = '\0';
+fn valid_code_that_upstream_rejects_is_read_whole() {
+    // One example for each cause that was found in this repository.
+    for (cause, code) in [
+        (
+            "typeof import as type argument",
+            "const a = await get<typeof import('./x')>();",
+        ),
+        (
+            "the same over several lines",
+            "const a = await get<\n  typeof import(\n    './x'\n  )\n>();",
+        ),
+        (
+            "import type as type argument",
+            "const a = get<import('./x').A['b']>();",
+        ),
+        ("list of an import type", "let a: import('./x').A[];"),
+        (
+            "member of an import type",
+            "let a: import('./x').A['b'] = c;",
+        ),
+        (
+            "cast to a list of an import type",
+            "const a = b as import('./x').A[];",
+        ),
+        ("variable named using", "expect(using).toEqual(['a']);"),
+        (
+            "comparison before a loop body",
+            "for (let i = 0; i < a.length; i += size) { b(i); }",
+        ),
+        (
+            "labels in a readonly tuple",
+            "let a: readonly (readonly [number: number, head: string])[];",
+        ),
+        ("zero byte in a template", "const a = `${b}\0${c}`;"),
+        ("zero byte in a text", "const a = 'b\0';"),
+        ("using", "using a = open();"),
+        ("satisfies", "const a = { b: 1 } satisfies C;"),
+    ] {
+        let source = format!("function around() {{\n  before();\n  {code}\n  after();\n}}\n");
+        let file = read("valid.ts", &source);
+        assert_eq!(word(&file.status), "analyzed", "{cause}: {:?}", file.reason);
+        assert!(!file.partly_read, "{cause}");
+        let calls = calls(facts(&file));
+        assert_has(
+            &calls,
+            &["around > before(0) free = ?", "around > after(0) free = ?"],
+        );
+    }
+    for (cause, code) in [
+        ("types of a whole module", "export type * from './x';"),
+        (
+            "import attributes",
+            "import a from './a.json' with { type: 'json' };",
+        ),
+        (
+            "global without declare",
+            "declare module 'm' { global { var a: number; } }",
+        ),
+        (
+            "default signature",
+            "export default function (a: string): void;",
+        ),
+    ] {
+        let file = read("valid.ts", code);
+        assert_eq!(word(&file.status), "analyzed", "{cause}: {:?}", file.reason);
+    }
+}
+
+#[test]
+fn import_types_are_imports() {
+    let source = "let a: import('./x').A[];
+let b: typeof import('./y');
+let c: import('./z').N.M<import('./w').W>;
 ";
-    let file = read("gap.ts", source);
-    let facts = facts(&file);
-    assert_has(&symbols(facts), &["constant real", "+function after"]);
-    assert_has(&calls(facts), &["after > [real].run(0) member = real"]);
-    assert_has(&exports(facts), &["* = * from ./types"]);
+    let file = read("types.ts", source);
+    assert_eq!(
+        imports(facts(&file)),
+        [
+            "type_only ./x#A as -",
+            "type_only ./y#* as -",
+            "type_only ./z#N as -",
+            "type_only ./w#W as -",
+        ]
+    );
+    assert!(accesses(facts(&file)).is_empty());
 }
 
 #[test]

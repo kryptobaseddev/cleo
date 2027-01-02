@@ -2,8 +2,9 @@
 //!
 //! `cargo run --release -p nexus-core --example bench -- <folder> [threads]`
 //!
-//! The second scan uses the cache of the first, so it shows what a run costs
-//! when nothing changed.
+//! It scans three times without a cache. The first time also pays for files the
+//! system has not in memory yet, so speeds are taken from the fastest. Two more
+//! scans use the cache and show what a run costs when nothing changed.
 
 use std::error::Error;
 use std::path::Path;
@@ -23,6 +24,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let (mut first, first_ms) = timed(root, &options)?;
     let peak = peak_memory();
+    let mut full_ms = vec![first_ms];
+    for _ in 0..2 {
+        full_ms.push(timed(root, &options)?.1);
+    }
+    let best_ms = full_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let parsed = first.files.iter().filter(|file| file.facts.is_some());
+    let source_bytes: u64 = parsed.map(|file| file.size).sum();
+    let per_second = |bytes: u64| (bytes as f64 / best_ms * 1000.0).round();
     let mut cache = Cache::default();
     let entries = std::mem::take(&mut first.cache_update);
     let cache_bytes: usize = entries.iter().map(|entry| entry.payload.len()).sum();
@@ -52,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter(|file| file.status == FileStatus::Failed)
         .map(|file| format!("{}: {}", file.path, file.reason.as_deref().unwrap_or("")))
         .collect();
+    let cores = std::thread::available_parallelism()?.get();
     let report = serde_json::json!({
         "files": first.summary.files,
         "bytes": first.summary.bytes,
@@ -63,14 +73,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         "oversized": count(FileStatus::Oversized),
         "failed": count(FileStatus::Failed),
         "failures": failures,
-        "fullMs": first_ms,
+        "partlyRead": first.summary.partly_read,
+        "fullMs": full_ms,
+        "sourceBytes": source_bytes,
+        "bytesPerSecond": per_second(first.summary.bytes),
+        "sourceBytesPerSecond": per_second(source_bytes),
         "unchangedMs": second_ms,
         "unchangedTrustingTimesMs": trusting_ms,
         "reused": second.summary.reused,
         "sameResult": first.files == second.files,
         "cacheBytes": cache_bytes,
         "peakMemoryBytes": peak,
-        "cores": std::thread::available_parallelism()?.get(),
+        "threads": if threads == 0 { cores } else { threads },
+        "cores": cores,
     });
     println!("{report:#}");
     Ok(())

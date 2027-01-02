@@ -46,7 +46,9 @@ tree-sitter-javascript = "=0.25.0"
 tree-sitter-python = "=0.25.0"
 tree-sitter-ruby = "=0.23.1"
 tree-sitter-rust = "=0.24.2"
-tree-sitter-typescript = "=0.23.2"
+# Upstream stopped at 0.23.2, which rejects valid code such as
+# `f<typeof import("x")>()`. This fork is checked against the compiler (T13410).
+tree-sitter-typescript-next = "=0.25.7"
 
 [build-dependencies]
 sha2 = { workspace = true }

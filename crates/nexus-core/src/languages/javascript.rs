@@ -44,6 +44,7 @@ impl Extract for JavaScript {
                 import_statement(cx, node);
                 return Step::Skip;
             }
+            K::ImportType => import_type(cx, node),
             K::ExportStatement => return export_statement(cx, node),
             K::FunctionDeclaration
             | K::GeneratorFunctionDeclaration
@@ -276,6 +277,26 @@ fn import_statement<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         let source = cx.name(source);
         cx.import(ImportKind::SideEffect, source, None, None, node);
     }
+}
+
+/// `import('x').Name` in a type uses only the types of the module.
+fn import_type<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(source) = cx.field(node, F::Source) else {
+        return;
+    };
+    let source = cx.name(cx.unquoted(source));
+    let qualifier = cx.field(node, F::Qualifier);
+    // `A.B` is the member `B` of what the module calls `A`.
+    let mut first = qualifier;
+    while let Some(outer) = first.and_then(|one| {
+        cx.field(one, F::Module)
+            .or_else(|| cx.field(one, F::Object))
+    }) {
+        cx.handle(outer);
+        first = Some(outer);
+    }
+    let imported = cx.name(first.map_or("*", |first| cx.text(first)));
+    cx.import(ImportKind::TypeOnly, source, Some(imported), None, node);
 }
 
 fn import_clause<'t>(cx: &mut Context<'t>, clause: Node<'t>, source: NameId, kind: ImportKind) {
@@ -858,7 +879,9 @@ fn variable<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
         .filter(|_| is_name);
     let is_top = cx.is_top();
     let statement = cx.path.last().map_or("", |level| cx.text(level.node));
-    let kind = if statement.starts_with("const") {
+    // What `using` declares is not assigned again either.
+    let is_using = cx.parent() == K::UsingDeclaration;
+    let kind = if is_using || statement.starts_with("const") {
         SymbolKind::Constant
     } else {
         SymbolKind::Variable

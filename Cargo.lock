@@ -1411,7 +1411,7 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-ruby",
  "tree-sitter-rust",
- "tree-sitter-typescript",
+ "tree-sitter-typescript-next",
 ]
 
 [[package]]
@@ -2515,10 +2515,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "tree-sitter-typescript"
-version = "0.23.2"
+name = "tree-sitter-typescript-next"
+version = "0.25.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+checksum = "b1c34efa7f29ecb0b151a5be71d581939e989be0f7a1f70beef3cb2d420cb418"
 dependencies = [
  "cc",
  "tree-sitter-language",

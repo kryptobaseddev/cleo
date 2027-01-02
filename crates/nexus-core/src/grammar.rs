@@ -176,6 +176,7 @@ names! {
         ImportRequireClause = "import_require_clause",
         ImportSpec = "import_spec",
         ImportStatement = "import_statement",
+        ImportType = "import_type",
         IncStatement = "inc_statement",
         IndexExpression = "index_expression",
         IndexSignature = "index_signature",
@@ -360,6 +361,7 @@ names! {
         UseList = "use_list",
         UseWildcard = "use_wildcard",
         UsingDeclaration = "using_declaration",
+        UsingDeclaration = "using_declaration",
         VarDeclaration = "var_declaration",
         VarSpec = "var_spec",
         VarSpecList = "var_spec_list",
@@ -409,6 +411,7 @@ names! {
         Path = "path",
         Pattern = "pattern",
         Property = "property",
+        Qualifier = "qualifier",
         Receiver = "receiver",
         Result = "result",
         ReturnType = "return_type",
@@ -432,6 +435,7 @@ impl K {
             Self::ExportStatement
                 | Self::LexicalDeclaration
                 | Self::VariableDeclaration
+                | Self::UsingDeclaration
                 | Self::VariableDeclarator
                 | Self::AmbientDeclaration
                 | Self::DecoratedDefinition
