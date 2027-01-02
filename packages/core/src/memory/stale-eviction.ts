@@ -199,8 +199,8 @@ export function evictStaleMemories(
  * List what the two evicting steps of a consolidation would evict now, and change nothing.
  *
  * A run recomputes the scores and moves the tiers first, and both decide what is evicted. So the
- * preview does that as well, in a transaction that is rolled back. Only the contradiction check
- * between the two steps is left out.
+ * preview does that as well, in a transaction that is rolled back. Left out are Step 1, which folds
+ * equal memories together before, and the contradiction check between the two steps.
  *
  * @param projectRoot - Project root directory for brain.db resolution.
  * @returns Both steps' rows, and how many qualify before the cap.

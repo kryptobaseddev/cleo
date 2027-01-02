@@ -1667,24 +1667,33 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
   interface LogRow {
+    id: number;
     entry_ids: string;
     query: string;
   }
 
+  const { countedRetrieval, markCounted } = await import('./brain-stdp.js');
   let logRows: LogRow[] = [];
+  let counted: number;
   try {
+    counted = countedRetrieval(nativeDb, 'hebbian');
     logRows = typedAll<LogRow>(
       nativeDb.prepare(
-        `SELECT entry_ids, query FROM brain_retrieval_log WHERE created_at >= ? LIMIT 1000`,
+        `SELECT id, entry_ids, query FROM brain_retrieval_log
+         WHERE created_at >= ? ORDER BY id DESC LIMIT 1000`,
       ),
       age30d,
     );
   } catch {
     return 0;
   }
+  const newest = logRows[0]?.id ?? 0;
+  if (newest <= counted) return 0;
 
   // Build co-occurrence tracking: Map<pair, Set<distinct queries>>
   const coOccurrence = new Map<string, Set<string>>();
+  // T16864: a pair grows once for each pass that brings a new retrieval of it, not for every pass.
+  const seenAnew = new Set<string>();
   for (const row of logRows) {
     // BUG-2 fix: handle both JSON array and comma-separated formats
     const ids = parseEntryIds(row.entry_ids);
@@ -1700,13 +1709,14 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
         const querySet = coOccurrence.get(key) ?? new Set<string>();
         querySet.add(row.query);
         coOccurrence.set(key, querySet);
+        if (row.id > counted) seenAnew.add(key);
       }
     }
   }
 
   let strengthened = 0;
   for (const [pair, querySet] of coOccurrence) {
-    if (querySet.size < 3) continue;
+    if (querySet.size < 3 || !seenAnew.has(pair)) continue;
     const [fromId, toId] = pair.split('|');
     if (!fromId || !toId) continue;
 
@@ -1744,6 +1754,7 @@ async function strengthenCoRetrievedEdges(projectRoot: string): Promise<number> 
       /* best-effort */
     }
   }
+  markCounted(nativeDb, 'hebbian', newest);
 
   return strengthened;
 }

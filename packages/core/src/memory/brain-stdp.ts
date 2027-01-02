@@ -332,6 +332,10 @@ export interface StdpPlasticityResult {
    * @task T692
    */
   rewardModulatedEvents: number;
+  /** Retrievals counted by this pass; each is counted once (T16864). */
+  retrievalsCounted: number;
+  /** Pairs whose change could not be written; they are not tried again. */
+  pairsFailed: number;
 }
 
 /** Summary row from `getPlasticityStats`. */
@@ -378,7 +382,6 @@ interface RetrievalLogRow {
   entry_ids: string;
   created_at: string;
   retrieval_order: number | null;
-  delta_ms: number | null;
   /** Session that produced this retrieval. Populated by M1 migration / T703 writer fix. */
   session_id: string | null;
   /** R-STDP reward signal populated by backfillRewardSignals (Step 9a). */
@@ -398,190 +401,119 @@ interface Spike {
 }
 
 // ============================================================================
-// Idempotency and minimum-pair guards (T713, T714)
+// Counting each retrieval once (T16864) and the minimum-pair gate (T714)
 // ============================================================================
-
-/**
- * The plasticity events of the last `withinHours` (default 1 hour), for the T713 guard that keeps a
- * repeated consolidation of one session from logging the same event twice.
- *
- * Read once for the whole pass: a search of the event table for every pair took nearly all the
- * time of a consolidation (T15928). An event without a session is never a duplicate.
- *
- * @param nativeDb - The project brain handle.
- * @param withinHours - Dedup window in hours.
- * @returns `seen` says whether the event is known, and remembers it.
- */
-function recentPlasticityEvents(
-  nativeDb: DatabaseSync,
-  withinHours = 1,
-): {
-  seen: (source: string, target: string, kind: 'ltp' | 'ltd', session: string | null) => boolean;
-} {
-  const cutoffIso = new Date(Date.now() - withinHours * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-  const key = (...parts: string[]): string => JSON.stringify(parts);
-  const known = new Set<string>();
-  try {
-    const rows = typedAll<{ source: string; target: string; kind: string; session: string }>(
-      nativeDb.prepare(
-        `SELECT source_node AS source, target_node AS target, kind, session_id AS session
-         FROM brain_plasticity_events
-         WHERE timestamp > ? AND session_id IS NOT NULL`,
-      ),
-      cutoffIso,
-    );
-    for (const row of rows) known.add(key(row.source, row.target, row.kind, row.session));
-  } catch {
-    // An old table without these columns: nothing counts as a duplicate.
-  }
-  return {
-    seen: (source, target, kind, session) => {
-      if (session === null) return false;
-      const event = key(source, target, kind, session);
-      if (known.has(event)) return true;
-      known.add(event);
-      return false;
-    },
-  };
-}
 
 /** How long one transaction of a plasticity step may hold the store. */
 const PLASTICITY_BATCH_MS = 100;
 
 /**
  * Group the writes of a long loop into short transactions, and ask between them whether to stop
- * (T15928). What was written before a stop or an error stays.
+ * (T15928). Each begins with the write lock: one that began with a read could be refused every
+ * write next to a busy process (T16864). Inside a transaction of the caller it is a savepoint.
  *
  * @param nativeDb - The project brain handle.
  * @param shouldStop - A reason to stop now, or null.
- * @returns `next` before each item: false to leave the loop. `close` after it.
+ * @returns `next` before each item: false to leave the loop. `close` after it, `undo` when an
+ *   item failed half way: that takes the open transaction back, what came before it stays.
  */
 function plasticityBatches(
   nativeDb: DatabaseSync,
   shouldStop?: () => string | null,
-): { next: () => boolean; close: () => void } {
+): { next: () => boolean; close: () => void; undo: () => void } {
+  const nested = nativeDb.isTransaction;
+  const run = (sql: string): void => void nativeDb.prepare(sql).run();
   let openedAt: number | null = null;
-  const close = (): void => {
-    if (openedAt !== null) nativeDb.prepare('RELEASE plasticity_batch').run();
+  const end = (keep: boolean): void => {
+    if (openedAt === null) return;
     openedAt = null;
+    if (!nativeDb.isTransaction) return; // SQLite took it back itself
+    if (!nested) {
+      run(keep ? 'COMMIT' : 'ROLLBACK');
+      return;
+    }
+    if (!keep) run('ROLLBACK TO plasticity_batch');
+    run('RELEASE plasticity_batch');
   };
   return {
     next: () => {
       if (openedAt !== null && Date.now() - openedAt < PLASTICITY_BATCH_MS) return true;
-      close();
+      end(true);
       if ((shouldStop?.() ?? null) !== null) return false;
-      nativeDb.prepare('SAVEPOINT plasticity_batch').run();
+      run(nested ? 'SAVEPOINT plasticity_batch' : 'BEGIN IMMEDIATE');
       openedAt = Date.now();
       return true;
     },
-    close,
+    close: () => end(true),
+    undo: () => end(false),
   };
 }
 
+/** Keys of `brain_schema_meta`, a table of this store file alone that is never synced. */
+const COUNTED_KEYS = {
+  stdp: 'plasticity:counted-stdp',
+  hebbian: 'plasticity:counted-hebbian',
+} as const;
+
 /**
- * Check if there are at least `minCount` retrieval log rows since the last
- * plasticity event in the given session.
+ * The id of the last retrieval a plasticity step has counted (T16864). Every later row is new,
+ * also one that sync brought with an older date: its id is given here.
  *
- * Used by T714 minimum-pair gate to skip Step 9b when a session has too few
- * retrievals to warrant plasticity processing.
+ * A store from before the mark takes what the last plasticity event can have seen as counted.
  *
- * @param nativeDb - SQLite native database connection
- * @param minCount - Minimum number of new retrievals required. Default: 2
- * @param sessionId - Session ID to check (null = all sessions)
- * @returns True if minCount or more new retrievals exist; false otherwise.
+ * @param nativeDb - The project brain handle.
+ * @param step - Which step.
+ * @returns The id, 0 when nothing is counted yet.
+ * @example
+ * ```ts
+ * const since = countedRetrieval(nativeDb, 'stdp');
+ * ```
  */
-function hasMinimumRetrievalsSinceLastPlasticity(
-  nativeDb: unknown,
-  minCount = 2,
-  sessionId: string | null = null,
-): boolean {
-  try {
-    // Query: latest plasticity event timestamp for this session (or all sessions if null).
-    //
-    // NOTE: SQLite `WHERE session_id = NULL` never matches any rows (NULL != NULL).
-    // When sessionId is null we query ALL sessions by omitting the WHERE filter.
-    // This ensures maintenance/manual consolidation (no active session) counts all
-    // retrievals rather than silently returning 0 and blocking STDP every time.
-    const db = nativeDb as unknown as {
-      prepare: (sql: string) => { get: (...args: unknown[]) => unknown };
-    };
-
-    const lastTime = (() => {
-      if (sessionId !== null) {
-        const row = db
-          .prepare(
-            `SELECT MAX(timestamp) as last_time FROM brain_plasticity_events
-             WHERE session_id = ?`,
-          )
-          .get(sessionId) as { last_time: string | null } | undefined;
-        return row?.last_time ?? null;
-      }
-      // sessionId is null → check across all sessions
-      const row = db
-        .prepare(`SELECT MAX(timestamp) as last_time FROM brain_plasticity_events`)
-        .get() as { last_time: string | null } | undefined;
-      return row?.last_time ?? null;
-    })();
-
-    // Count retrievals since that timestamp (or all if no prior events)
-    let newRetrievalCount: number;
-
-    if (lastTime === null) {
-      // No prior plasticity events — count all retrievals
-      if (sessionId !== null) {
-        const countRow = db
-          .prepare(
-            `SELECT COUNT(*) as cnt FROM brain_retrieval_log
-             WHERE session_id = ?`,
-          )
-          .get(sessionId) as { cnt: number } | undefined;
-        newRetrievalCount = countRow?.cnt ?? 0;
-      } else {
-        const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM brain_retrieval_log`).get() as
-          | { cnt: number }
-          | undefined;
-        newRetrievalCount = countRow?.cnt ?? 0;
-      }
-    } else {
-      // Count only retrievals *after* the last plasticity event
-      if (sessionId !== null) {
-        const countRow = db
-          .prepare(
-            `SELECT COUNT(*) as cnt FROM brain_retrieval_log
-             WHERE session_id = ? AND created_at > ?`,
-          )
-          .get(sessionId, lastTime) as { cnt: number } | undefined;
-        newRetrievalCount = countRow?.cnt ?? 0;
-      } else {
-        const countRow = db
-          .prepare(
-            `SELECT COUNT(*) as cnt FROM brain_retrieval_log
-             WHERE created_at > ?`,
-          )
-          .get(lastTime) as { cnt: number } | undefined;
-        newRetrievalCount = countRow?.cnt ?? 0;
-      }
-    }
-
-    return newRetrievalCount >= minCount;
-  } catch {
-    // If tables don't exist yet or query fails, assume no minimum requirement
-    return true;
-  }
+export function countedRetrieval(nativeDb: DatabaseSync, step: keyof typeof COUNTED_KEYS): number {
+  const one = (sql: string, ...args: string[]): number =>
+    Number(nativeDb.prepare(sql).get(...args)?.id ?? 0);
+  const newest = one('SELECT MAX(id) AS id FROM brain_retrieval_log');
+  const marked = nativeDb
+    .prepare('SELECT value FROM brain_schema_meta WHERE key = ?')
+    .get(COUNTED_KEYS[step]);
+  // A log that was filled anew can end below the mark.
+  if (marked) return Math.min(Number(marked.value) || 0, newest);
+  return one(
+    `SELECT MAX(id) AS id FROM brain_retrieval_log
+     WHERE created_at <= (SELECT MAX(timestamp) FROM brain_plasticity_events)`,
+  );
 }
 
 /**
- * T714: Check whether Step 9b (STDP plasticity) should run based on retrieval volume.
+ * Set the mark of {@link countedRetrieval}, in the transaction of the changes it stands for.
  *
- * Per spec §4.2, skip plasticity processing if fewer than `minRetrievalsForPlasticity`
- * new retrieval rows exist since the last `brain_plasticity_events` timestamp.
- * This prevents wasted compute on early-session edge cases where no meaningful pairs exist.
+ * @param nativeDb - The project brain handle.
+ * @param step - Which step.
+ * @param id - The last retrieval counted.
+ * @example
+ * ```ts
+ * markCounted(nativeDb, 'stdp', row.id);
+ * ```
+ */
+export function markCounted(
+  nativeDb: DatabaseSync,
+  step: keyof typeof COUNTED_KEYS,
+  id: number,
+): void {
+  nativeDb
+    .prepare(
+      `INSERT INTO brain_schema_meta (key, value) VALUES (?, ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    )
+    .run(COUNTED_KEYS[step], String(id));
+}
+
+/**
+ * T714: Whether Step 9b (STDP plasticity) should run: only with at least
+ * `minRetrievalsForPlasticity` retrievals it has not counted yet.
  *
  * @param projectRoot - Project root for brain.db resolution
- * @param sessionId - Session ID to check (null = all sessions)
+ * @param sessionId - Count the retrievals of this session only (null = all sessions)
  * @param minRetrievalsForPlasticity - Minimum row count required. Default: 2.
  * @returns True if plasticity should run; false if gate blocks it.
  */
@@ -593,70 +525,26 @@ export async function shouldRunPlasticity(
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-
   if (!nativeDb) return true; // Err on the side of running
 
-  const hasMinimum = hasMinimumRetrievalsSinceLastPlasticity(
-    nativeDb,
-    minRetrievalsForPlasticity,
-    sessionId,
-  );
-
-  if (!hasMinimum) {
-    // Recount for the warning message using the same null-safe pattern
-    const count = (() => {
-      try {
-        const db = nativeDb as unknown as {
-          prepare: (sql: string) => { get: (...args: unknown[]) => unknown };
-        };
-        const lastTime = (() => {
-          if (sessionId !== null) {
-            const row = db
-              .prepare(
-                `SELECT MAX(timestamp) as last_time FROM brain_plasticity_events WHERE session_id = ?`,
-              )
-              .get(sessionId) as { last_time: string | null } | undefined;
-            return row?.last_time ?? null;
-          }
-          const row = db
-            .prepare(`SELECT MAX(timestamp) as last_time FROM brain_plasticity_events`)
-            .get() as { last_time: string | null } | undefined;
-          return row?.last_time ?? null;
-        })();
-
-        if (lastTime === null) {
-          const countRow =
-            sessionId !== null
-              ? (db
-                  .prepare(`SELECT COUNT(*) as cnt FROM brain_retrieval_log WHERE session_id = ?`)
-                  .get(sessionId) as { cnt: number } | undefined)
-              : (db.prepare(`SELECT COUNT(*) as cnt FROM brain_retrieval_log`).get() as
-                  | { cnt: number }
-                  | undefined);
-          return countRow?.cnt ?? 0;
-        } else {
-          const countRow =
-            sessionId !== null
-              ? (db
-                  .prepare(
-                    `SELECT COUNT(*) as cnt FROM brain_retrieval_log WHERE session_id = ? AND created_at > ?`,
-                  )
-                  .get(sessionId, lastTime) as { cnt: number } | undefined)
-              : (db
-                  .prepare(`SELECT COUNT(*) as cnt FROM brain_retrieval_log WHERE created_at > ?`)
-                  .get(lastTime) as { cnt: number } | undefined);
-          return countRow?.cnt ?? 0;
-        }
-      } catch {
-        return 0;
-      }
-    })();
-    console.warn(
-      `[plasticity] Minimum-pair gate: skipped STDP Step 9b (${count} retrievals, need >=${minRetrievalsForPlasticity})`,
+  let count: number;
+  try {
+    count = Number(
+      nativeDb
+        .prepare(
+          `SELECT COUNT(*) AS n FROM brain_retrieval_log
+           WHERE id > ? AND (? IS NULL OR session_id = ?)`,
+        )
+        .get(countedRetrieval(nativeDb, 'stdp'), sessionId, sessionId)?.n ?? 0,
     );
+  } catch {
+    return true; // A table is missing: the step itself finds out
   }
-
-  return hasMinimum;
+  if (count >= minRetrievalsForPlasticity) return true;
+  console.warn(
+    `[plasticity] Minimum-pair gate: skipped STDP Step 9b (${count} retrievals, need >=${minRetrievalsForPlasticity})`,
+  );
+  return false;
 }
 
 // ============================================================================
@@ -766,6 +654,8 @@ async function applyStdpPlasticityImpl(
     edgesCreated: 0,
     pairsExamined: 0,
     rewardModulatedEvents: 0,
+    retrievalsCounted: 0,
+    pairsFailed: 0,
   };
 
   if (!nativeDb) return result;
@@ -785,167 +675,92 @@ async function applyStdpPlasticityImpl(
   }
 
   const now = Date.now();
-  // T679 BUG-1 fix: use lookbackDays (default 30d) for the SQL cutoff, NOT pairingWindowMs.
-  // Previously: cutoffMs = now - sessionWindowMs (5 min) → all 38 live rows were skipped.
-  const cutoffMs = now - lookbackDays * 24 * 60 * 60 * 1000;
-  const cutoffIso = new Date(cutoffMs).toISOString().replace('T', ' ').slice(0, 19);
-  const nowIso = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
+  // T679: the lookback is a window of its own, apart from the pairing window.
+  const sqlTime = (ms: number): string => new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+  const nowIso = sqlTime(now);
+  const timeOf = (row: RetrievalLogRow): number =>
+    new Date(`${row.created_at.replace(' ', 'T').replace(/Z$/, '')}Z`).getTime();
 
-  // Fetch recent retrieval log rows including the STDP columns.
-  // T679: also fetch session_id and reward_signal for plasticity events INSERT.
-  let logRows: RetrievalLogRow[] = [];
+  // T16864: the retrievals not counted yet, and the older ones they can pair with. A pair is
+  // counted with the newer row of the two, so each pair is counted exactly once.
+  const columns = 'id, entry_ids, created_at, retrieval_order, session_id, reward_signal';
+  let fresh: RetrievalLogRow[];
+  let logRows: RetrievalLogRow[];
   try {
+    const counted = countedRetrieval(nativeDb, 'stdp');
+    fresh = typedAll<RetrievalLogRow>(
+      nativeDb.prepare(
+        `SELECT ${columns} FROM brain_retrieval_log
+         WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 2000`,
+      ),
+      counted,
+      sqlTime(now - lookbackDays * 24 * 60 * 60 * 1000),
+    );
+    if (fresh.length === 0) return result;
+    const times = fresh.map(timeOf).filter(Number.isFinite);
+    const last = fresh[fresh.length - 1]!.id;
     logRows = typedAll<RetrievalLogRow>(
       nativeDb.prepare(
-        `SELECT id, entry_ids, created_at, retrieval_order, delta_ms, session_id, reward_signal
-         FROM brain_retrieval_log
-         WHERE created_at >= ?
-         ORDER BY created_at ASC, id ASC
-         LIMIT 2000`,
+        `SELECT ${columns} FROM brain_retrieval_log
+         WHERE id <= ? AND created_at >= ? AND created_at <= ? ORDER BY id`,
       ),
-      cutoffIso,
+      last,
+      sqlTime(times.reduce((a, b) => Math.min(a, b), now) - pairingWindowMs),
+      sqlTime(times.reduce((a, b) => Math.max(a, b), 0) + pairingWindowMs),
     );
   } catch {
     return result;
   }
 
-  if (logRows.length === 0) return result;
-
-  // Build an ordered spike sequence from the log rows.
-  // Each retrieval log row may contain multiple entry_ids (a batch retrieval).
-  // We expand them into individual spikes, preserving the retrieval timestamp,
-  // session_id, and reward_signal from the source row.
+  // Each retrieval may name several entries: every one is a spike of its own.
   const spikes: Spike[] = [];
-  let globalOrder = 0;
-
   for (const row of logRows) {
-    let ids: string[];
+    let ids: unknown;
     try {
-      ids = JSON.parse(row.entry_ids) as string[];
+      ids = JSON.parse(row.entry_ids);
     } catch {
-      // entry_ids is not JSON — row was not migrated (BUG-2). Skip silently.
-      continue;
+      continue; // entry_ids is not JSON: the row was not migrated (BUG-2).
     }
-
-    if (!Array.isArray(ids)) continue;
-
-    const rowTime = new Date(row.created_at.replace(' ', 'T') + 'Z').getTime();
-
+    const retrievedAt = timeOf(row);
+    if (!Array.isArray(ids) || !Number.isFinite(retrievedAt)) continue;
     for (const rawId of ids) {
       if (typeof rawId !== 'string' || rawId.length === 0) continue;
-      const entryId = rawId.includes(':') ? rawId : `observation:${rawId}`;
       spikes.push({
-        entryId,
+        entryId: rawId.includes(':') ? rawId : `observation:${rawId}`,
         rowId: row.id,
-        retrievedAt: rowTime,
-        order: row.retrieval_order ?? globalOrder,
+        retrievedAt,
+        order: row.retrieval_order ?? 0,
         sessionId: row.session_id ?? null,
         rewardSignal: row.reward_signal ?? null,
       });
-      globalOrder++;
     }
   }
+  // One sequence in time over all sessions. Until T16864 it ran session by session, so sessions
+  // that overlapped gave pairs with a negative gap and a change without bound. The sort is
+  // stable: entries of one retrieval keep their order.
+  spikes.sort((a, b) => a.retrievedAt - b.retrievedAt || a.rowId - b.rowId || a.order - b.order);
 
-  if (spikes.length < 2) return result;
-
-  // Sort spikes by (retrievedAt, order) to establish canonical temporal sequence.
-  spikes.sort((a, b) => a.retrievedAt - b.retrievedAt || a.order - b.order);
-
-  // T695: Session-bucket O(n²) guard.
-  //
-  // With lookbackDays=30 and high retrieval volume, the spike array may contain
-  // thousands of entries. A flat O(n²) all-pairs loop is impractical at that scale.
-  //
-  // Mitigation: group spikes by session_id (null session → single bucket keyed 'null').
-  // Within-session pairs are always checked. Cross-session pairs are only checked between
-  // temporally adjacent session buckets (their last spike ↔ next bucket's first spike
-  // must be within pairingWindowMs). Each session contributes at most maxPairsPerSession
-  // spikes to cross-session pair formation — a hard cap that prevents runaway.
-  //
-  // The flat loop below is replaced by iterating over a merged spike slice composed of:
-  //   (a) all within-session spikes for each session bucket, and
-  //   (b) the tail (up to maxPairsPerSession) of adjacent sessions for cross-session pairs.
-  //
-  // Correctness invariant: all pairs within pairingWindowMs are still found because
-  // session boundaries are not hard cutoffs and the sorted order is preserved.
-
-  /** T695: Maximum spikes per session contributed to cross-session pair checks. */
+  // T695: a spike pairs with every later one of its own session, but with those of another session
+  // only when it is among the last MAX_PAIRS_PER_SESSION of its own.
   const MAX_PAIRS_PER_SESSION = 50;
-
-  // Build session buckets: Map<sessionKey, Spike[]> sorted by retrievedAt ascending.
-  // Spikes within each bucket are already sorted (inherits sort above).
-  const sessionBucketMap = new Map<string, Spike[]>();
-  for (const spike of spikes) {
+  const sessionSize = new Map<string, number>();
+  const placeInSession = spikes.map((spike) => {
     const key = spike.sessionId ?? 'null';
-    const bucket = sessionBucketMap.get(key);
-    if (bucket !== undefined) {
-      bucket.push(spike);
-    } else {
-      sessionBucketMap.set(key, [spike]);
-    }
-  }
-
-  // Produce an ordered list of (bucketKey, spikes[]) sorted by each bucket's earliest spike.
-  const orderedBuckets = Array.from(sessionBucketMap.entries()).sort(
-    ([, a], [, b]) => (a[0]?.retrievedAt ?? 0) - (b[0]?.retrievedAt ?? 0),
+    const place = sessionSize.get(key) ?? 0;
+    sessionSize.set(key, place + 1);
+    return place;
+  });
+  const nearSessionEnd = spikes.map(
+    (spike, i) =>
+      placeInSession[i]! >=
+      (sessionSize.get(spike.sessionId ?? 'null') ?? 1) - MAX_PAIRS_PER_SESSION,
   );
-
-  // Build the merged spike sequence for pair processing:
-  // For each bucket, include ALL its spikes. For cross-session adjacency, the tail
-  // of the previous bucket is already included — the sorted global order handles it.
-  // We build a composite array that processes ALL within-session pairs, and
-  // limits cross-session exposure by capping the carry-forward tail from each bucket.
-  //
-  // Implementation: walk through sorted buckets, building a running "window" of recent
-  // spikes that may still pair with incoming spikes. For efficiency, the window is
-  // capped at MAX_PAIRS_PER_SESSION × number-of-buckets entries.
-  //
-  // For correctness the sorted spikes array already handles pairing correctly — the
-  // T695 optimization ONLY caps how many spikes from PRIOR sessions are kept in the
-  // active window for cross-session pair comparison.
-
-  // Create a flattened array of spike indices to iterate over, broken into
-  // per-session chunks.  Cross-session pairs are formed by allowing each session's
-  // spikes to pair with the tail (last MAX_PAIRS_PER_SESSION spikes) of each
-  // immediately preceding session whose last spike is within pairingWindowMs.
-  //
-  // We do this by building a per-bucket flat array and iterating with a controlled
-  // cross-bucket suffix window.
-
-  // Compose the working spike list respecting the per-session cap.
-  const workingSpikes: Spike[] = [];
-  for (let bi = 0; bi < orderedBuckets.length; bi++) {
-    const [, bucketSpikes] = orderedBuckets[bi]!;
-
-    // Add all spikes from this session unconditionally (within-session pairs are
-    // always generated regardless of session size).
-    workingSpikes.push(...bucketSpikes);
-  }
-
-  // For pair formation we now iterate over workingSpikes (which is sorted) using
-  // the same O(n²) loop — but with a per-session cross-session cap enforced:
-  // when computing pairs between two spikes from DIFFERENT sessions, we only allow
-  // pairs where spikeA comes from within MAX_PAIRS_PER_SESSION of the boundary
-  // between the two sessions.
-  //
-  // We achieve this efficiently by tracking the "last spike index within a session"
-  // and skipping spikeA entries that are more than MAX_PAIRS_PER_SESSION spikes
-  // before the session boundary when pairing with spikes from a different session.
-
-  // Build a lookup: spike index → position within its own session bucket.
-  const withinSessionIndex = new Map<Spike, number>();
-  const sessionSizeMap = new Map<string, number>();
-  for (const [, bucketSpikes] of orderedBuckets) {
-    for (let idx = 0; idx < bucketSpikes.length; idx++) {
-      const spike = bucketSpikes[idx]!;
-      withinSessionIndex.set(spike, idx);
-      sessionSizeMap.set(spike.sessionId ?? 'null', bucketSpikes.length);
-    }
-  }
-
-  // Replace the plain spikes array with the working array for pair processing below.
-  // (workingSpikes has the same content as the sorted `spikes` array,
-  //  so the existing O(n²) loop is preserved with one additional guard.)
+  const spikesOfRow = new Map<number, number[]>();
+  spikes.forEach((spike, i) => {
+    const places = spikesOfRow.get(spike.rowId);
+    if (places) places.push(i);
+    else spikesOfRow.set(spike.rowId, [i]);
+  });
 
   // For each ordered pair (i, j) where i < j (spike i before spike j),
   // apply the STDP rule if Δt <= pairingWindowMs.
@@ -1008,316 +823,288 @@ async function applyStdpPlasticityImpl(
     // brain_weight_history not yet created — skip history writes best-effort
   }
 
-  const recent = recentPlasticityEvents(nativeDb);
   const batches = plasticityBatches(
     nativeDb,
     typeof options === 'object' ? options.shouldStop : undefined,
   );
-  try {
-    for (let i = 0; i < workingSpikes.length && batches.next(); i++) {
-      const spikeA = workingSpikes[i]!;
-      const sessionKeyA = spikeA.sessionId ?? 'null';
-      const sessionSizeA = sessionSizeMap.get(sessionKeyA) ?? 1;
-      const posInSessionA = withinSessionIndex.get(spikeA) ?? 0;
+  /** Apply the rule to one pair; spike `i` came first. */
+  const applyPair = (i: number, j: number): void => {
+    const spikeA = spikes[i]!;
+    const spikeB = spikes[j]!;
+    const deltaT = spikeB.retrievedAt - spikeA.retrievedAt; // ms, never negative
+    if (spikeA.entryId === spikeB.entryId) return; // skip self-pairs
+    if ((spikeA.sessionId ?? 'null') !== (spikeB.sessionId ?? 'null') && !nearSessionEnd[i]) return;
 
-      // T695: cross-session cap. If this spike is not among the last MAX_PAIRS_PER_SESSION
-      // spikes of its session, it will not pair with spikes from a DIFFERENT session.
-      // It still pairs with all spikes within its own session.
-      const canCrossSession = posInSessionA >= sessionSizeA - MAX_PAIRS_PER_SESSION;
+    result.pairsExamined++;
 
-      for (let j = i + 1; j < workingSpikes.length; j++) {
-        const spikeB = workingSpikes[j]!;
-        const deltaT = spikeB.retrievedAt - spikeA.retrievedAt; // ms, always >= 0
+    // T689: Select tiered τ based on Δt magnitude.
+    // Intra-batch (≤30s) → τ_near=20s; intra-session (≤2h) → τ_session=30min;
+    // cross-session (>2h) → τ_episodic=12h.
+    const tau = computeTau(deltaT);
 
-        if (deltaT > pairingWindowMs) break; // spikes are sorted; further pairs exceed window
+    // A fired before B → LTP on edge A→B
+    let deltaW = A_PRE * Math.exp(-deltaT / tau);
 
-        if (spikeA.entryId === spikeB.entryId) continue; // skip self-pairs
+    if (deltaW < 1e-6) return; // negligible change — skip
 
-        // T695: enforce cross-session cap — skip cross-session pairs when spikeA is deep
-        // inside its own session (not near the tail).
-        const sessionKeyB = spikeB.sessionId ?? 'null';
-        if (sessionKeyA !== sessionKeyB && !canCrossSession) {
-          continue;
+    // Use session_id from the pre-spike's retrieval row (spikeA) — causal attribution.
+    const eventSessionId = spikeA.sessionId ?? null;
+    const eventRewardSignal = spikeA.rewardSignal ?? null;
+
+    // T692: R-STDP reward modulation.
+    // Δw_ltp_effective = clamp(Δw_ltp × (1+r), 0, 2×A_pre)
+    // null reward → no modulation (r treated as 0 per spec §3.6).
+    let wasRewardModulated = false;
+    if (eventRewardSignal !== null) {
+      const r = eventRewardSignal;
+      deltaW = Math.min(deltaW * (1 + r), 2 * A_PRE);
+      // Clamp to non-negative: r=-1 zeroes out LTP per spec table
+      deltaW = Math.max(deltaW, 0);
+      wasRewardModulated = true;
+    }
+
+    if (deltaW < 1e-6) {
+      // Reward modulation may have zeroed Δw — count as modulated but skip writes
+      if (wasRewardModulated) result.rewardModulatedEvents++;
+      return;
+    }
+
+    // Check whether an existing co_retrieved edge A→B exists
+    type EdgeRow = {
+      weight: number;
+      reinforcement_count: number;
+      last_reinforced_at: string | null;
+      plasticity_class: string | null;
+      depression_count: number;
+      last_depressed_at: string | null;
+    };
+
+    const existingEdge = prepareGetEdge.get(spikeA.entryId, spikeB.entryId) as EdgeRow | undefined;
+
+    let ltpEventId: number | null = null;
+
+    try {
+      if (existingEdge !== undefined) {
+        // UPDATE path: standard deltaW (no novelty boost — only on INSERT)
+        const currentWeight = existingEdge.weight;
+        const newWeight = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, currentWeight + deltaW));
+        // LTP UPDATE: Set plasticity_class='stdp' (upgrades from 'hebbian'), compute stability (T693)
+        const upgradedClass = upgradePlasticityClass(existingEdge.plasticity_class, 'stdp');
+        const newRcCount = (existingEdge.reinforcement_count ?? 0) + 1;
+        const stability = computeStabilityScore(newRcCount, nowIso, now);
+
+        prepareUpdateEdgeLtp.run(
+          WEIGHT_MIN,
+          WEIGHT_MAX,
+          deltaW,
+          nowIso, // last_reinforced_at
+          upgradedClass,
+          stability,
+          spikeA.entryId,
+          spikeB.entryId,
+        );
+
+        // T679: include session_id, retrieval_log_id, weight_before, weight_after, delta_t_ms
+        const evtStmt = prepareLogEvent.run(
+          spikeA.entryId,
+          spikeB.entryId,
+          deltaW,
+          'ltp',
+          nowIso,
+          eventSessionId,
+          spikeA.rowId,
+          currentWeight,
+          newWeight,
+          deltaT,
+        );
+        ltpEventId =
+          (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+            ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+            : null;
+
+        if (prepareLogWeightHistory) {
+          prepareLogWeightHistory.run(
+            spikeA.entryId,
+            spikeB.entryId,
+            currentWeight,
+            newWeight,
+            deltaW,
+            'ltp',
+            ltpEventId,
+            spikeA.rowId,
+            eventRewardSignal,
+            nowIso,
+          );
         }
+      } else {
+        // INSERT path: apply T691 novelty boost (k_novelty=1.5) — first co-retrieval.
+        // initial_weight = clamp(deltaW × k_novelty, 0, A_pre × k_novelty)
+        const noveltyBoostedWeight = deltaW * K_NOVELTY;
+        const initialWeight = Math.min(
+          WEIGHT_MAX,
+          Math.min(A_PRE * K_NOVELTY, noveltyBoostedWeight),
+        );
 
-        result.pairsExamined++;
+        // INSERT: Set plasticity_class='stdp', reinforcement_count=1, compute stability (T693)
+        const stability = computeStabilityScore(1, nowIso, now);
+        const inserted = prepareInsertEdge.run(
+          spikeA.entryId,
+          spikeB.entryId,
+          initialWeight,
+          nowIso, // last_reinforced_at
+          stability,
+          nowIso,
+        );
+        result.edgesCreated += Number(inserted.changes);
 
-        // T689: Select tiered τ based on Δt magnitude.
-        // Intra-batch (≤30s) → τ_near=20s; intra-session (≤2h) → τ_session=30min;
-        // cross-session (>2h) → τ_episodic=12h.
-        const tau = computeTau(deltaT);
+        // T679: weight_before = null (new edge), include session_id, retrieval_log_id, delta_t_ms
+        const evtStmt = prepareLogEvent.run(
+          spikeA.entryId,
+          spikeB.entryId,
+          initialWeight,
+          'ltp',
+          nowIso,
+          eventSessionId,
+          spikeA.rowId,
+          null,
+          initialWeight,
+          deltaT,
+        );
+        ltpEventId =
+          (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+            ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+            : null;
 
-        // A fired before B → LTP on edge A→B
-        let deltaW = A_PRE * Math.exp(-deltaT / tau);
-
-        if (deltaW < 1e-6) continue; // negligible change — skip
-
-        // Use session_id from the pre-spike's retrieval row (spikeA) — causal attribution.
-        const eventSessionId = spikeA.sessionId ?? null;
-        const eventRewardSignal = spikeA.rewardSignal ?? null;
-
-        // T692: R-STDP reward modulation.
-        // Δw_ltp_effective = clamp(Δw_ltp × (1+r), 0, 2×A_pre)
-        // null reward → no modulation (r treated as 0 per spec §3.6).
-        let wasRewardModulated = false;
-        if (eventRewardSignal !== null) {
-          const r = eventRewardSignal;
-          deltaW = Math.min(deltaW * (1 + r), 2 * A_PRE);
-          // Clamp to non-negative: r=-1 zeroes out LTP per spec table
-          deltaW = Math.max(deltaW, 0);
-          wasRewardModulated = true;
-        }
-
-        if (deltaW < 1e-6) {
-          // Reward modulation may have zeroed Δw — count as modulated but skip writes
-          if (wasRewardModulated) result.rewardModulatedEvents++;
-          continue;
-        }
-
-        // Check whether an existing co_retrieved edge A→B exists
-        type EdgeRow = {
-          weight: number;
-          reinforcement_count: number;
-          last_reinforced_at: string | null;
-          plasticity_class: string | null;
-          depression_count: number;
-          last_depressed_at: string | null;
-        };
-
-        const existingEdge = prepareGetEdge.get(spikeA.entryId, spikeB.entryId) as
-          | EdgeRow
-          | undefined;
-
-        let ltpEventId: number | null = null;
-
-        try {
-          if (existingEdge !== undefined) {
-            // UPDATE path: standard deltaW (no novelty boost — only on INSERT)
-            const currentWeight = existingEdge.weight;
-            const newWeight = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, currentWeight + deltaW));
-            // LTP UPDATE: Set plasticity_class='stdp' (upgrades from 'hebbian'), compute stability (T693)
-            const upgradedClass = upgradePlasticityClass(existingEdge.plasticity_class, 'stdp');
-            const newRcCount = (existingEdge.reinforcement_count ?? 0) + 1;
-            const stability = computeStabilityScore(newRcCount, nowIso, now);
-
-            prepareUpdateEdgeLtp.run(
-              WEIGHT_MIN,
-              WEIGHT_MAX,
-              deltaW,
-              nowIso, // last_reinforced_at
-              upgradedClass,
-              stability,
-              spikeA.entryId,
-              spikeB.entryId,
-            );
-
-            // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
-            const isDuplicate = recent.seen(spikeA.entryId, spikeB.entryId, 'ltp', eventSessionId);
-            if (isDuplicate) {
-              // Edge was updated above; skip event logging to prevent duplicate record
-              result.ltpEvents++;
-              if (wasRewardModulated) result.rewardModulatedEvents++;
-              continue;
-            }
-
-            // T679: include session_id, retrieval_log_id, weight_before, weight_after, delta_t_ms
-            const evtStmt = prepareLogEvent.run(
-              spikeA.entryId,
-              spikeB.entryId,
-              deltaW,
-              'ltp',
-              nowIso,
-              eventSessionId,
-              spikeA.rowId,
-              currentWeight,
-              newWeight,
-              deltaT,
-            );
-            ltpEventId =
-              (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-                ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-                : null;
-
-            if (prepareLogWeightHistory) {
-              prepareLogWeightHistory.run(
-                spikeA.entryId,
-                spikeB.entryId,
-                currentWeight,
-                newWeight,
-                deltaW,
-                'ltp',
-                ltpEventId,
-                spikeA.rowId,
-                eventRewardSignal,
-                nowIso,
-              );
-            }
-          } else {
-            // INSERT path: apply T691 novelty boost (k_novelty=1.5) — first co-retrieval.
-            // initial_weight = clamp(deltaW × k_novelty, 0, A_pre × k_novelty)
-            const noveltyBoostedWeight = deltaW * K_NOVELTY;
-            const initialWeight = Math.min(
-              WEIGHT_MAX,
-              Math.min(A_PRE * K_NOVELTY, noveltyBoostedWeight),
-            );
-
-            // INSERT: Set plasticity_class='stdp', reinforcement_count=1, compute stability (T693)
-            const stability = computeStabilityScore(1, nowIso, now);
-            prepareInsertEdge.run(
-              spikeA.entryId,
-              spikeB.entryId,
-              initialWeight,
-              nowIso, // last_reinforced_at
-              stability,
-              nowIso,
-            );
-            result.edgesCreated++;
-
-            // T679: weight_before = null (new edge), include session_id, retrieval_log_id, delta_t_ms
-            const evtStmt = prepareLogEvent.run(
-              spikeA.entryId,
-              spikeB.entryId,
-              initialWeight,
-              'ltp',
-              nowIso,
-              eventSessionId,
-              spikeA.rowId,
-              null,
-              initialWeight,
-              deltaT,
-            );
-            ltpEventId =
-              (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-                ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-                : null;
-
-            if (prepareLogWeightHistory) {
-              prepareLogWeightHistory.run(
-                spikeA.entryId,
-                spikeB.entryId,
-                null,
-                initialWeight,
-                initialWeight,
-                'ltp',
-                ltpEventId,
-                spikeA.rowId,
-                eventRewardSignal,
-                nowIso,
-              );
-            }
-          }
-
-          result.ltpEvents++;
-          if (wasRewardModulated) result.rewardModulatedEvents++;
-        } catch {
-          /* best-effort */
-        }
-
-        // B fired after A → LTD on reverse edge B→A (depression)
-        // LTD only weakens existing edges; it does not create new ones.
-        // T689: same tiered τ used for LTD magnitude.
-        // T692: R-STDP modulation for LTD — Δw_ltd × (1-r), capped at -2×A_post.
-        let deltaWNeg = -(A_POST * Math.exp(-deltaT / tau));
-        let ltdWasRewardModulated = false;
-        if (eventRewardSignal !== null) {
-          const r = eventRewardSignal;
-          // Δw_ltd_effective = clamp(Δw_ltd × (1-r), -2×A_post, 0)
-          // deltaWNeg is already negative; multiply by (1-r) and clamp.
-          deltaWNeg = Math.max(deltaWNeg * (1 - r), -2 * A_POST);
-          ltdWasRewardModulated = true;
-        }
-
-        const existingReverseEdge = prepareGetEdge.get(spikeB.entryId, spikeA.entryId) as
-          | EdgeRow
-          | undefined;
-
-        if (existingReverseEdge !== undefined && Math.abs(deltaWNeg) >= 1e-6) {
-          try {
-            const currentReverseWeight = existingReverseEdge.weight;
-            const newReverseWeight = Math.max(
-              WEIGHT_MIN,
-              Math.min(WEIGHT_MAX, currentReverseWeight + deltaWNeg),
-            );
-            // LTD UPDATE: Set plasticity_class='stdp' (upgrades), compute stability (T693)
-            const upgradedClass = upgradePlasticityClass(
-              existingReverseEdge.plasticity_class,
-              'stdp',
-            );
-            // Stability is based on LTP count, not depression (per spec §3.10)
-            const stability = computeStabilityScore(
-              existingReverseEdge.reinforcement_count,
-              existingReverseEdge.last_reinforced_at,
-              now,
-            );
-
-            prepareUpdateEdgeLtd.run(
-              WEIGHT_MIN,
-              WEIGHT_MAX,
-              deltaWNeg,
-              nowIso, // last_depressed_at
-              upgradedClass,
-              stability,
-              spikeB.entryId,
-              spikeA.entryId,
-            );
-
-            // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
-            const isLtdDuplicate = recent.seen(
-              spikeB.entryId,
-              spikeA.entryId,
-              'ltd',
-              eventSessionId,
-            );
-            if (isLtdDuplicate) {
-              // Edge was updated above; skip event logging to prevent duplicate record
-              result.ltdEvents++;
-              if (ltdWasRewardModulated) result.rewardModulatedEvents++;
-              continue;
-            }
-
-            // T679: include session_id, retrieval_log_id (post-synaptic), weight_before, weight_after
-            const ltdEvtStmt = prepareLogEvent.run(
-              spikeB.entryId,
-              spikeA.entryId,
-              deltaWNeg,
-              'ltd',
-              nowIso,
-              eventSessionId,
-              spikeB.rowId,
-              currentReverseWeight,
-              newReverseWeight,
-              deltaT,
-            );
-            const ltdEventId =
-              (ltdEvtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-                ? Number((ltdEvtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-                : null;
-
-            if (prepareLogWeightHistory) {
-              prepareLogWeightHistory.run(
-                spikeB.entryId,
-                spikeA.entryId,
-                currentReverseWeight,
-                newReverseWeight,
-                deltaWNeg,
-                'ltd',
-                ltdEventId,
-                spikeB.rowId,
-                eventRewardSignal,
-                nowIso,
-              );
-            }
-
-            result.ltdEvents++;
-            if (ltdWasRewardModulated) result.rewardModulatedEvents++;
-          } catch {
-            /* best-effort */
-          }
+        if (prepareLogWeightHistory) {
+          prepareLogWeightHistory.run(
+            spikeA.entryId,
+            spikeB.entryId,
+            null,
+            initialWeight,
+            initialWeight,
+            'ltp',
+            ltpEventId,
+            spikeA.rowId,
+            eventRewardSignal,
+            nowIso,
+          );
         }
       }
+
+      result.ltpEvents++;
+      if (wasRewardModulated) result.rewardModulatedEvents++;
+    } catch {
+      result.pairsFailed++;
     }
-  } finally {
+
+    // B fired after A → LTD on reverse edge B→A (depression)
+    // LTD only weakens existing edges; it does not create new ones.
+    // T689: same tiered τ used for LTD magnitude.
+    // T692: R-STDP modulation for LTD — Δw_ltd × (1-r), capped at -2×A_post.
+    let deltaWNeg = -(A_POST * Math.exp(-deltaT / tau));
+    let ltdWasRewardModulated = false;
+    if (eventRewardSignal !== null) {
+      const r = eventRewardSignal;
+      // Δw_ltd_effective = clamp(Δw_ltd × (1-r), -2×A_post, 0)
+      // deltaWNeg is already negative; multiply by (1-r) and clamp.
+      deltaWNeg = Math.max(deltaWNeg * (1 - r), -2 * A_POST);
+      ltdWasRewardModulated = true;
+    }
+
+    const existingReverseEdge = prepareGetEdge.get(spikeB.entryId, spikeA.entryId) as
+      | EdgeRow
+      | undefined;
+
+    if (existingReverseEdge !== undefined && Math.abs(deltaWNeg) >= 1e-6) {
+      try {
+        const currentReverseWeight = existingReverseEdge.weight;
+        const newReverseWeight = Math.max(
+          WEIGHT_MIN,
+          Math.min(WEIGHT_MAX, currentReverseWeight + deltaWNeg),
+        );
+        // LTD UPDATE: Set plasticity_class='stdp' (upgrades), compute stability (T693)
+        const upgradedClass = upgradePlasticityClass(existingReverseEdge.plasticity_class, 'stdp');
+        // Stability is based on LTP count, not depression (per spec §3.10)
+        const stability = computeStabilityScore(
+          existingReverseEdge.reinforcement_count,
+          existingReverseEdge.last_reinforced_at,
+          now,
+        );
+
+        prepareUpdateEdgeLtd.run(
+          WEIGHT_MIN,
+          WEIGHT_MAX,
+          deltaWNeg,
+          nowIso, // last_depressed_at
+          upgradedClass,
+          stability,
+          spikeB.entryId,
+          spikeA.entryId,
+        );
+
+        // T679: include session_id, retrieval_log_id (post-synaptic), weight_before, weight_after
+        const ltdEvtStmt = prepareLogEvent.run(
+          spikeB.entryId,
+          spikeA.entryId,
+          deltaWNeg,
+          'ltd',
+          nowIso,
+          eventSessionId,
+          spikeB.rowId,
+          currentReverseWeight,
+          newReverseWeight,
+          deltaT,
+        );
+        const ltdEventId =
+          (ltdEvtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+            ? Number((ltdEvtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+            : null;
+
+        if (prepareLogWeightHistory) {
+          prepareLogWeightHistory.run(
+            spikeB.entryId,
+            spikeA.entryId,
+            currentReverseWeight,
+            newReverseWeight,
+            deltaWNeg,
+            'ltd',
+            ltdEventId,
+            spikeB.rowId,
+            eventRewardSignal,
+            nowIso,
+          );
+        }
+
+        result.ltdEvents++;
+        if (ltdWasRewardModulated) result.rewardModulatedEvents++;
+      } catch {
+        result.pairsFailed++;
+      }
+    }
+  };
+
+  try {
+    for (const row of fresh) {
+      if (!batches.next()) break;
+      for (const k of spikesOfRow.get(row.id) ?? []) {
+        const at = spikes[k]!.retrievedAt;
+        // A pair with a row of a higher id waits for that row; inside one row it counts once.
+        for (let i = k - 1; i >= 0 && at - spikes[i]!.retrievedAt <= pairingWindowMs; i--)
+          if (spikes[i]!.rowId <= row.id) applyPair(i, k);
+        for (
+          let j = k + 1;
+          j < spikes.length && spikes[j]!.retrievedAt - at <= pairingWindowMs;
+          j++
+        )
+          if (spikes[j]!.rowId < row.id) applyPair(k, j);
+      }
+      markCounted(nativeDb, 'stdp', row.id);
+      result.retrievalsCounted++;
+    }
     batches.close();
+  } catch (err) {
+    batches.undo();
+    throw err;
   }
 
   return result;
