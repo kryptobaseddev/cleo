@@ -183,6 +183,15 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
       ...baseSession,
       id: startedViaCliId,
       name: 'cli-start-parity',
+      // The installed session start command persists these counters in this order.
+      stats: {
+        tasksCompleted: 0,
+        tasksCreated: 0,
+        tasksUpdated: 0,
+        focusChanges: 0,
+        totalActiveMinutes: 0,
+        suspendCount: 0,
+      },
       notes: [],
       agentHandle: null,
     });

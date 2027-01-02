@@ -403,12 +403,16 @@ async function benchmark(root, dir, report) {
     ...options,
     env: { ...nativeOnlyOpts.env, PATH: nodePath, CLEO_NATIVE: '0' },
   };
+  const statusNative = {
+    ...nativeOnlyOpts,
+    env: { ...nativeOnlyOpts.env, CLEO_NATIVE_DEBUG: '1' },
+  };
   const statusTimes = { node: [], native: [] };
   const statusArgs = ['session', 'status'];
   let expectedStatus;
   for (let i = 0; i < 20; i++) {
     for (const mode of i % 2 ? ['native', 'node'] : ['node', 'native']) {
-      const opts = mode === 'node' ? statusNode : nativeOnlyOpts;
+      const opts = mode === 'node' ? statusNode : statusNative;
       const start = performance.now();
       const stdout = runChecked(bin, statusArgs, opts);
       const elapsed = performance.now() - start;

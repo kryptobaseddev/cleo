@@ -469,10 +469,6 @@ fn build_session_object(conn: &Connection, row: &SessionRow) -> Result<OrderedJs
         "debriefJson".to_owned(),
         opt_str_or_null(row.debrief_json.as_deref()),
     ));
-    // Node merges saved snapshots with JS object-key ordering and number coercion.
-    if parse_optional_json(row.stats_json.as_deref())?.is_some() {
-        return Err(StoreError::Unsupported("saved-session-stats"));
-    }
     // Match withSessionTaskCounts in session-store.ts inside the same read snapshot.
     let (created, completed, updated): (u64, u64, u64) = conn.query_row(
         "SELECT count(DISTINCT CASE WHEN action = 'task_created' THEN task_id END),
@@ -485,24 +481,12 @@ fn build_session_object(conn: &Connection, row: &SessionRow) -> Result<OrderedJs
     )?;
     fields.push((
         "stats".to_owned(),
-        OrderedJson::object(vec![
-            ("focusChanges".to_owned(), OrderedJson::uint(0)),
-            ("totalActiveMinutes".to_owned(), OrderedJson::uint(0)),
-            ("suspendCount".to_owned(), OrderedJson::uint(0)),
-            (
-                "tasksCreated".to_owned(),
-                OrderedJson::uint(created.max(created_len)),
-            ),
-            (
-                "tasksCompleted".to_owned(),
-                OrderedJson::uint(completed.max(completed_len)),
-            ),
-            ("tasksUpdated".to_owned(), OrderedJson::uint(updated)),
-            (
-                "taskCountCoverage".to_owned(),
-                OrderedJson::string("lower-bound"),
-            ),
-        ]),
+        session_stats(
+            row.stats_json.as_deref(),
+            created.max(created_len),
+            completed.max(completed_len),
+            updated,
+        )?,
     ));
     if let Some(rc) = row.resume_count {
         if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&rc) {
@@ -535,6 +519,57 @@ fn build_session_object(conn: &Connection, row: &SessionRow) -> Result<OrderedJs
     ));
 
     Ok(OrderedJson::Object(fields))
+}
+
+/// Match withSessionTaskCounts: object spread preserves the first insertion of each key.
+fn session_stats(
+    raw: Option<&str>,
+    created: u64,
+    completed: u64,
+    updated: u64,
+) -> Result<OrderedJson, StoreError> {
+    let counts = [
+        ("tasksCreated", created),
+        ("tasksCompleted", completed),
+        ("tasksUpdated", updated),
+    ];
+    let mut fields = vec![
+        ("focusChanges".to_owned(), OrderedJson::uint(0)),
+        ("totalActiveMinutes".to_owned(), OrderedJson::uint(0)),
+        ("suspendCount".to_owned(), OrderedJson::uint(0)),
+    ];
+    let unsupported = || StoreError::Unsupported("saved-session-stats");
+    if let Some(snapshot) = parse_optional_json(raw)? {
+        let OrderedJson::Object(entries) = snapshot else {
+            return Err(unsupported());
+        };
+        for (key, value) in entries {
+            let OrderedJson::Number(number) = value else {
+                return Err(unsupported());
+            };
+            let n = number.as_u64().ok_or_else(unsupported)?;
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
+                *slot = OrderedJson::uint(n);
+            } else {
+                // Leave extended snapshots (e.g. claimsAtEnd) and coercions to Node.
+                let (_, floor) = counts
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .ok_or_else(unsupported)?;
+                fields.push((key, OrderedJson::uint(n.max(*floor))));
+            }
+        }
+    }
+    for (key, count) in counts {
+        if !fields.iter().any(|(k, _)| k == key) {
+            fields.push((key.to_owned(), OrderedJson::uint(count)));
+        }
+    }
+    fields.push((
+        "taskCountCoverage".to_owned(),
+        OrderedJson::string("lower-bound"),
+    ));
+    Ok(OrderedJson::object(fields))
 }
 
 fn opt_str_or_null(value: Option<&str>) -> OrderedJson {
@@ -967,7 +1002,31 @@ fn build_success_envelope(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_session_id;
+    use super::{StoreError, is_valid_session_id, session_stats};
+
+    #[test]
+    fn session_stats_preserve_saved_order_and_the_largest_committed_counts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let saved = r#"{"tasksCompleted":9,"tasksCreated":1,"tasksUpdated":4,"focusChanges":2,"totalActiveMinutes":5,"suspendCount":1}"#;
+        let stats = session_stats(Some(saved), 3, 2, 1)?;
+        assert_eq!(
+            stats.to_compact_string()?,
+            r#"{"focusChanges":2,"totalActiveMinutes":5,"suspendCount":1,"tasksCompleted":9,"tasksCreated":3,"tasksUpdated":4,"taskCountCoverage":"lower-bound"}"#
+        );
+        for raw in [
+            r#"{"claimsAtEnd":{}}"#,
+            r#"{"tasksCreated":"2"}"#,
+            r#"{"tasksUpdated":-1}"#,
+            r#"{"other":3}"#,
+            "[]",
+        ] {
+            assert!(matches!(
+                session_stats(Some(raw), 0, 0, 0),
+                Err(StoreError::Unsupported("saved-session-stats"))
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn validates_canonical_v2_and_v1_session_ids() {
