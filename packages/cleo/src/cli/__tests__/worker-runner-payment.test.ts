@@ -21,7 +21,7 @@ import {
 } from '@cleocode/core/sentient/worker-runner';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { addTask, PACKAGE, query, root, useRaceProject } from './helpers/start-race.js';
+import { addTask, holder, PACKAGE, query, root, useRaceProject } from './helpers/start-race.js';
 
 useRaceProject();
 
@@ -276,6 +276,36 @@ describe.skipIf(process.platform === 'win32')(
         await turn();
       }
     }, 180_000);
+
+    it('4: ends the process at the gate when the switch goes off after the last decision', async () => {
+      // As after a sleep of the computer: the lock of the decision was lost, so an off is over.
+      const { orchestrateSpawnExecute } = await import('@cleocode/core/orchestrate/spawn-ops');
+      const { enabledAt } = await on();
+      const recorded: (number | null | undefined)[] = [];
+      const answer = await orchestrateSpawnExecute(
+        'T7001',
+        'claude-code',
+        undefined,
+        root,
+        undefined,
+        {
+          autoComplete: false,
+          byRunner: {
+            switchedOnAt: enabledAt,
+            wanted: async () => recorded.push((await open())[0]?.pid) === 1,
+            admit: async () => async () => undefined,
+          },
+        },
+      );
+      // The adapter reports the ended process; the runner reads that as no start.
+      expect(answer.data).toMatchObject({ status: 'failed' });
+      // Asked before the record, and again once the waiting process was on it.
+      expect(recorded).toEqual([undefined, expect.any(Number)]);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(starts()).toEqual([]);
+      expect(await open()).toEqual([]);
+      expect(holder('T7001')).toBeNull();
+    }, 60_000);
 
     it('4: lets an off wait for the decision about a start', async () => {
       const { acquireLock } = await import('@cleocode/core/store/lock');

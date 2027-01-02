@@ -2,7 +2,7 @@
 name: ct-orchestrator
 description: "Pipeline-aware orchestration skill for managing complex workflows through subagent delegation. Use when the user asks to \"orchestrate\", \"orchestrator mode\", \"run as orchestrator\", \"delegate to subagents\", \"coordinate agents\", \"spawn subagents\", \"multi-agent workflow\", \"context-protected workflow\", \"agent farm\", \"HITL orchestration\", \"pipeline management\", or needs to manage complex workflows by delegating work to subagents while protecting the main context window. Enforces ORC-001 through ORC-009 constraints. Provider-neutral — works with any AI agent runtime."
 metadata:
-  version: 4.62.0
+  version: 4.63.0
   tier: core
   install: harness
   covers:
@@ -411,6 +411,8 @@ over; `cleo orchestrate status` prints one line while it is on. Only claude-code
 used, on macOS and Linux, and on one computer per project. From a subfolder or a linked worktree
 these commands mean the project's main checkout. `off` answers once nobody can start any more.
 Without a daemon (`cleo sentient start`) nothing starts by itself, and the line says that too.
+`cleo agent work <agentId> --execute` runs the same turns from a terminal, under the same switch and
+limits; without `--execute` it only names the next task (T16851).
 
 **Worker completion (T14359, T16366)**: for every worker, whatever `orchestrate.leadWorker.v1`
 says, `cleo orchestrate spawn-execute` stores a durable worker record (task, instance id, pid/pgid, worktree,

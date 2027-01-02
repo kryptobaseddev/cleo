@@ -613,7 +613,7 @@ const workCommand = defineCommand({
       const { resolveSentientRoot } = await import('@cleocode/core/sentient/project-root.js');
       const loopConfig = {
         agentId: args.agentId,
-        projectRoot: resolveSentientRoot(getProjectRoot()),
+        projectRoot: resolveSentientRoot(),
         pollIntervalMs: Number(args['poll-interval']),
         executeMode: args.execute === true,
         epicRestrict: args.epic as string | undefined,
