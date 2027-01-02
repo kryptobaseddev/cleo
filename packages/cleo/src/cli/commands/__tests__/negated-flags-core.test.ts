@@ -11,6 +11,7 @@
  * @task T12528
  */
 
+import { drainWarnings } from '@cleocode/core/output';
 import { type ArgsDef, type CommandDef, parseArgs } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -21,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mockRunPrGate = vi.fn();
 const mockCheckAllRegisteredProjects = vi.fn();
 const mockRunUpgrade = vi.fn();
+const mockMaintainAgentMbx = vi.fn();
 const mockCheckStorageMigration = vi.fn();
 const mockSurveyDbSubstrate = vi.fn();
 const mockCreateDocsViewerSubsystem = vi.fn();
@@ -52,6 +54,14 @@ vi.mock('@cleocode/core/system/project-health', async (importOriginal) => ({
 vi.mock('@cleocode/core/system/storage-preflight', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   checkStorageMigration: (...a: unknown[]) => mockCheckStorageMigration(...a),
+}));
+vi.mock('@cleocode/core/orchestrate/agentmbx-host', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  maintainExistingAgentMbx: (...a: unknown[]) => mockMaintainAgentMbx(...a),
+}));
+vi.mock('@cleocode/core/memory/steward-unit', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  ensureStewardUnit: () => undefined,
 }));
 vi.mock('@cleocode/core/upgrade', async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -91,6 +101,7 @@ vi.mock('../../renderers/index.js', async (importOriginal) => ({
   humanWarn: vi.fn(),
 }));
 
+import { cliOutput } from '../../renderers/index.js';
 import { checkCommand } from '../check.js';
 import { docsViewerSubcommands } from '../docs-viewer.js';
 import { doctorDbSubstrateCommand } from '../doctor-db-substrate.js';
@@ -145,6 +156,8 @@ let stderrSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  drainWarnings();
+  mockMaintainAgentMbx.mockReset().mockResolvedValue(null);
   stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   mockRunPrGate.mockReturnValue({ passed: true, summary: '', gates: [], repoRoot: '/r' });
@@ -167,6 +180,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
+  drainWarnings();
   stdoutSpy.mockRestore();
   stderrSpy.mockRestore();
   process.exitCode = undefined;
@@ -223,6 +238,51 @@ describe('cleo upgrade --no-auto-migrate', () => {
   it('passes autoMigrate: true without the flag', async () => {
     await runParsed(upgradeCommand, ['--json']);
     expect(firstArg(mockRunUpgrade)['autoMigrate']).toBe(true);
+  });
+});
+
+describe('cleo upgrade AgentMBX maintenance output', () => {
+  it.each(['done', 'failed'] as const)('reports %s in structured JSON warnings', async (state) => {
+    vi.stubEnv('CI', 'false');
+    const detail = {
+      kind: 'upgrade',
+      state,
+      installed: state === 'done',
+      version: '0.5.132',
+      reason: state === 'failed' ? 'matching daemon not verified' : null,
+    };
+    mockMaintainAgentMbx.mockImplementationOnce(async (opts: { onStart?: () => void }) => {
+      opts.onStart?.();
+      return detail;
+    });
+
+    await runParsed(upgradeCommand, ['--json']);
+
+    expect(mockMaintainAgentMbx).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(cliOutput)).toHaveBeenCalledWith(
+      expect.objectContaining({ agentmbxMaintenance: detail }),
+      { command: 'upgrade' },
+    );
+    const warnings = drainWarnings();
+    expect(warnings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'W_AGENTMBX_MAINTENANCE_STARTED', severity: 'info' }),
+        expect.objectContaining({
+          code:
+            state === 'done' ? 'W_AGENTMBX_MAINTENANCE_DONE' : 'W_AGENTMBX_MAINTENANCE_INCOMPLETE',
+          severity: state === 'done' ? 'info' : 'warn',
+        }),
+      ]),
+    );
+    expect(stderrSpy).not.toHaveBeenCalled();
+  });
+
+  it('does not perform maintenance in CI or a dry run', async () => {
+    vi.stubEnv('CI', 'true');
+    await runParsed(upgradeCommand, ['--json']);
+    vi.stubEnv('CI', 'false');
+    await runParsed(upgradeCommand, ['--dry-run', '--json']);
+    expect(mockMaintainAgentMbx).not.toHaveBeenCalled();
   });
 });
 

@@ -313,7 +313,7 @@ export async function runCloudWhoami(args: Args): Promise<void> {
       return nexusCloudWhoami({ apiUrl: nexusApiUrlArg(args) });
     },
     (r) =>
-      `Signed in to ${r.apiUrl} as ${r.user.email} with a ${r.credential.kind} credential${r.device ? ` (device ${r.device.deviceId}, profile ${r.credential.profile ?? 'none'})` : ''}.`,
+      `Signed in to ${r.apiUrl} as ${r.user.email} with a ${r.credential.kind} credential${r.device ? ` (device ${r.device.deviceId}, profile ${r.credential.profile ?? 'none'})` : ''}.${r.autonomyPreference?.desired ? ` Desired autonomy: ${r.autonomyPreference.desired} (${r.autonomyPreference.source}); effective signed policy not verified.` : ' No verified owner autonomy preference; preserve local policy.'}`,
   );
 }
 
