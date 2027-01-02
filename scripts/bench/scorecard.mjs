@@ -602,6 +602,18 @@ export function parseSpawnLog(logPath) {
   return { child, commands };
 }
 
+/**
+ * Make a Node handoff fail instead of counting it as a native sample (T16937).
+ * @param {string} root - The disposable scorecard directory.
+ * @returns {Record<string, string>} Overrides for native-only child processes.
+ */
+export function nativeOnlyEnvironment(root) {
+  writeFileSync(join(root, 'cleo.js'), 'throw new Error("Unexpected Node fallback");', {
+    flag: 'wx',
+  });
+  return { CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0', CLEO_NATIVE: '1', CLEO_WARM_DIRECT: root };
+}
+
 /** Resolve the native `cleo-warm` client binary if available. */
 function resolveWarmClient(cliDir, explicit) {
   if (explicit) {
@@ -1004,13 +1016,8 @@ export async function runScorecard(opts = {}) {
     // Omit CLEO_ROOT/CLEO_PROJECT_ROOT/CLEO_DIR/CLEO_WORKTREE_ROOT so the
     // native front door resolves sandbox.project or agentWorktree natively.
     if (warmClient.mode === 'native') {
-      const nativeEnv = {
-        ...sandbox.env,
-        CLEO_WARM: '0',
-        CLEO_WARM_AUTOSTART: '0',
-        CLEO_NATIVE: '1',
-        CLEO_WARM_DIRECT: join(cli, 'bin'),
-      };
+      const nativeOnly = nativeOnlyEnvironment(sandbox.root);
+      const nativeEnv = { ...sandbox.env, ...nativeOnly };
       delete nativeEnv.CLEO_ROOT;
       delete nativeEnv.CLEO_PROJECT_ROOT;
       delete nativeEnv.CLEO_DIR;
@@ -1024,11 +1031,7 @@ export async function runScorecard(opts = {}) {
       };
       const agentNativeOpts = {
         cwd: agentWorktree,
-        env: {
-          ...agentBaseEnv,
-          CLEO_NATIVE: '1',
-          CLEO_WARM_DIRECT: join(cli, 'bin'),
-        },
+        env: { ...agentBaseEnv, ...nativeOnly },
         encoding: 'utf8',
         timeout: 30_000,
         maxBuffer: 64 * 1024 * 1024,
@@ -1502,7 +1505,32 @@ export function compareScorecards(before, after) {
     for (const key of beforeKeys) {
       const bw = before.workloads[key];
       const aw = after.workloads[key];
-      if (bw.mode !== aw.mode || bw.command !== aw.command) {
+      for (const [side, row] of [
+        ['before', bw],
+        ['after', aw],
+      ]) {
+        const p50 = row?.wallMs?.p50;
+        const p95 = row?.wallMs?.p95;
+        if (
+          row?.id !== key ||
+          !isNonEmptyString(row?.mode) ||
+          !isNonEmptyString(row?.command) ||
+          !Number.isFinite(p50) ||
+          p50 < 0.01 ||
+          !Number.isFinite(p95) ||
+          p95 < p50 ||
+          p95 > Number.MAX_SAFE_INTEGER ||
+          !Number.isSafeInteger(row.bytes) ||
+          row.bytes <= 0 ||
+          !Number.isSafeInteger(row.o200kTokens) ||
+          row.o200kTokens <= 0 ||
+          !Number.isSafeInteger(row.spawns?.total) ||
+          row.spawns.total < 0
+        ) {
+          mismatches.push(`invalid ${side} workload measurements for ${key}`);
+        }
+      }
+      if (bw && aw && (bw.mode !== aw.mode || bw.command !== aw.command)) {
         mismatches.push(
           `workload definition mismatch for ${key}: before=(${bw.mode} ${bw.command}) after=(${aw.mode} ${aw.command})`,
         );
@@ -1524,15 +1552,10 @@ export function compareScorecards(before, after) {
   for (const id of Object.keys(before.workloads)) {
     const bw = before.workloads[id];
     const aw = after.workloads[id];
-    const bP50 = Math.max(bw.wallMs.p50, 0.01);
-    const aP50 = Math.max(aw.wallMs.p50, 0.01);
-    const bP95 = Math.max(bw.wallMs.p95, 0.01);
-    const aP95 = Math.max(aw.wallMs.p95, 0.01);
-    const speedupP50 = bP50 / aP50;
-    const speedupP95 = bP95 / aP95;
-    const bytesRatio = bw.bytes > 0 && aw.bytes > 0 ? bw.bytes / aw.bytes : 1;
-    const tokensRatio =
-      bw.o200kTokens > 0 && aw.o200kTokens > 0 ? bw.o200kTokens / aw.o200kTokens : 1;
+    const speedupP50 = bw.wallMs.p50 / aw.wallMs.p50;
+    const speedupP95 = bw.wallMs.p95 / aw.wallMs.p95;
+    const bytesRatio = bw.bytes / aw.bytes;
+    const tokensRatio = bw.o200kTokens / aw.o200kTokens;
 
     p50Ratios.push(speedupP50);
     p95Ratios.push(speedupP95);
@@ -1563,7 +1586,7 @@ export function compareScorecards(before, after) {
       },
       speedupP50: roundTo(speedupP50, 3),
       speedupP95: roundTo(speedupP95, 3),
-      deltaP50Pct: roundTo(((aw.wallMs.p50 - bw.wallMs.p50) / bP50) * 100, 1),
+      deltaP50Pct: roundTo(((aw.wallMs.p50 - bw.wallMs.p50) / bw.wallMs.p50) * 100, 1),
       deltaSpawns: aw.spawns.total - bw.spawns.total,
       bytesRatio: roundTo(bytesRatio, 3),
       deltaBytesPct: bw.bytes > 0 ? roundTo(((aw.bytes - bw.bytes) / bw.bytes) * 100, 1) : 0,
@@ -1763,7 +1786,7 @@ async function main() {
     const before = JSON.parse(readFileSync(resolve(beforePath), 'utf8'));
     const after = JSON.parse(readFileSync(resolve(afterPath), 'utf8'));
     if (values.baseline) {
-      const prov = validateBaselineProvenance(before, { checkReachable: false });
+      const prov = validateBaselineProvenance(before);
       if (!prov.valid) {
         emitComparison({ comparable: false, mismatches: prov.errors });
         process.exit(2);

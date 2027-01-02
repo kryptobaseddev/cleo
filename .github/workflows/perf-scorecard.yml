@@ -49,6 +49,9 @@ jobs:
       SCORECARD_HEAP_MB: '1536'
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The stored baseline must be an ancestor of this checkout.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -150,8 +153,10 @@ jobs:
           if [ -f "$RUNNER_TEMP/perf-scorecard/compare.md" ]; then
             cat "$RUNNER_TEMP/perf-scorecard/compare.md" >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "$rc" -ne 0 ]; then
-            echo "::notice::Scorecard comparison skipped (exit $rc): baseline hardware, fixture hash or workload version differs from this runner."
+          if [ "$rc" -eq 2 ] && [ -f "$RUNNER_TEMP/perf-scorecard/compare.json" ]; then
+            echo "::notice::Scorecards are not comparable. See the comparison report for details."
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
           fi
 
       - name: Publish scorecard artifact

@@ -23,6 +23,7 @@ import {
   formatComparisonMarkdown,
   formatScorecardMarkdown,
   geometricMean,
+  nativeOnlyEnvironment,
   parsePeakRssKb,
   parseSpawnLog,
   SCORECARD_SCHEMA_VERSION,
@@ -250,6 +251,18 @@ describe('scorecard workload catalog, tokens, and spawn tracing (AC1)', () => {
     }
   });
 
+  it('T16937: the fallback entry refuses Node without modifying an installed CLI', () => {
+    const root = tempDir('sc-fallback-');
+    const env = nativeOnlyEnvironment(root);
+    expect(env).toMatchObject({ CLEO_NATIVE: '1', CLEO_WARM: '0', CLEO_WARM_AUTOSTART: '0' });
+    const fallback = spawnSync(process.execPath, [join(env.CLEO_WARM_DIRECT, 'cleo.js')], {
+      encoding: 'utf8',
+    });
+    expect(fallback.status).toBe(1);
+    expect(fallback.stderr).toContain('Unexpected Node fallback');
+    expect(() => nativeOnlyEnvironment(root)).toThrow(/EEXIST/);
+  });
+
   it('parses peak RSS in KiB from Linux and macOS /usr/bin/time output', () => {
     expect(parsePeakRssKb('\tMaximum resident set size (kbytes): 135168\n', 'linux')).toBe(135168);
     expect(parsePeakRssKb('  5242880  maximum resident set size\n', 'darwin')).toBe(5120);
@@ -356,6 +369,32 @@ describe('scorecard compare mode and strict comparability guards (AC2)', () => {
     expect(singleMd).toContain(before.fixture.hash);
     expect(singleMd).toContain(before.hardware.fingerprint);
     expect(singleMd).toContain(before.build.gitSha);
+  });
+
+  it.each([
+    null,
+    { id: 'wrong' },
+    { mode: '' },
+    { command: null },
+    { wallMs: null },
+    { wallMs: { p50: 0, p95: 1 } },
+    { wallMs: { p50: 2, p95: 1 } },
+    { wallMs: { p50: 1, p95: Number.POSITIVE_INFINITY } },
+    { wallMs: { p50: Number.NaN, p95: 5 } },
+    { bytes: 0 },
+    { o200kTokens: -1 },
+    { spawns: null },
+    { spawns: { total: 0.5 } },
+  ])('T16937: refuses invalid measurements on either side (%j)', (invalid) => {
+    const valid = makeScorecard();
+    const bad = makeScorecard();
+    const id = 'bare:show';
+    bad.workloads[id] = invalid && { ...bad.workloads[id], ...invalid };
+    for (const cmp of [compareScorecards(valid, bad), compareScorecards(bad, valid)]) {
+      expect(cmp.comparable).toBe(false);
+      expect(cmp.mismatches.join(' ')).toContain(id);
+      expect(cmp.overall).toBeUndefined();
+    }
   });
 
   it('rejects scorecards whose fixture hash, hardware, workload set, or warm mode differ', () => {
@@ -490,6 +529,8 @@ describe('perf-scorecard CI workflow (AC3, AC4)', () => {
   it('stays within memory-safe limits and publishes scorecard artifacts + baseline comparison', () => {
     const job = wf.jobs.scorecard;
     expect(job['runs-on']).toBe('ubuntu-latest');
+    const checkout = job.steps.find((step) => step.uses === 'actions/checkout@v4');
+    expect(checkout.with['fetch-depth']).toBe(0);
     const heapMatch = /--max-old-space-size=(\d+)/.exec(String(job.env?.NODE_OPTIONS ?? ''));
     expect(heapMatch, 'NODE_OPTIONS must pin a memory-safe heap cap').not.toBeNull();
     expect(Number(heapMatch[1])).toBeLessThanOrEqual(FORK_HEAP_MB);
@@ -581,6 +622,17 @@ describe('perf-scorecard CI workflow (AC3, AC4)', () => {
     expect(dirtyPayload.comparable).toBe(false);
     expect(dirtyPayload.mismatches.join('\n')).toMatch(/clean working tree/);
     expect(dirtyPayload.mismatches.join('\n')).toMatch(/branch 'main'/);
+
+    const unreachable = spawnSync(
+      process.execPath,
+      [SCORECARD_SCRIPT, 'compare', '--baseline', afterPath],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, CLEO_SCORECARD_BASELINE_PATH: afterPath },
+      },
+    );
+    expect(unreachable.status).toBe(2);
+    expect(JSON.parse(unreachable.stdout).mismatches.join('\n')).toMatch(/not a reachable git/);
   });
 
   it('validates committed scripts/bench/scorecard-baseline.json provenance and integrity whenever present (AC4)', () => {
