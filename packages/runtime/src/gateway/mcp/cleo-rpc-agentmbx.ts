@@ -100,6 +100,7 @@ export interface AgentMbxRpcCoreMailbox {
   inbox(opts?: {
     all?: boolean;
     limit?: number;
+    newest?: boolean;
   }): AgentMbxRpcInboxItem[] | Promise<AgentMbxRpcInboxItem[]>;
   read(
     id: string,
@@ -240,7 +241,8 @@ export function createAgentMbxCoreRpcMailbox(
   const keyOf = opts.senderKeyIdOf ?? verifiedCloudSignerKeyId;
   return {
     async list({ limit }): Promise<readonly CleoRpcInboxHeader[]> {
-      const items = await mailbox.inbox({ limit });
+      // Oldest first, a new request would wait behind every one that cannot be answered (T16805).
+      const items = await mailbox.inbox({ limit, newest: true });
       return (Array.isArray(items) ? items : []).map((m) => ({
         id: m.id,
         from: m.from,

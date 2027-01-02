@@ -1676,6 +1676,58 @@ describe('T16805: newest first, old requests closed, no call during a pause', ()
     expect(stats.replied).toBe(6);
   });
 
+  it('reaches a new request behind more than one page that cannot be answered', async () => {
+    const { handler, calls } = fakeGateway();
+    const rows = Array.from({ length: 25 }, (_, i) => ({ id: 'stuck' + i, ts: NOW - 30_000 + i }));
+    rows.push({ id: 'new', ts: NOW - 1000 });
+    const answered: string[] = [];
+    // As agentmbx: a page of the oldest messages, or of the newest when asked.
+    const core: AgentMbxRpcCoreMailbox = {
+      inbox: (o = {}) => {
+        const open = rows.filter((r) => !answered.includes(r.id));
+        return (o.newest ? open.reverse() : open).slice(0, o.limit).map((r) => ({
+          id: r.id,
+          from: NEXUS,
+          subject: 'cleo-rpc/v1 tasks.show',
+          kind: 'request',
+          thread: null,
+          ts: new Date(r.ts).toISOString(),
+        }));
+      },
+      read: (id) => {
+        if (id.startsWith('stuck')) throw new Error('cannot be opened');
+        return { message: realRow(KID, { id, body: JSON.stringify(request()) }) };
+      },
+      send: (input) => {
+        answered.push(input.replyTo ?? '');
+        return { id: 'r' };
+      },
+      ack: (ids) => ({ acked: [ids].flat(), failed: [] }),
+    };
+    const box = createAgentMbxCoreRpcMailbox(core);
+    const { stats } = await run({ ...memMailbox(), mailbox: box }, handler);
+    expect(answered).toEqual(['new']);
+    expect(calls).toHaveLength(1);
+    expect(stats.replied).toBe(1);
+  });
+
+  it('obeys a pause of more than an hour, and names it once', async () => {
+    const m = memMailbox();
+    const { handler } = fakeGateway();
+    const list = m.mailbox.list.bind(m.mailbox);
+    const day = 86_400 * SECOND;
+    let polls = 0;
+    m.mailbox.list = async (o) => {
+      polls += 1;
+      if (polls <= 2 || polls === 4) throw new CleoRpcMailboxPausedError(day);
+      return list(o);
+    };
+    const { sleeps, logs } = await run(m, handler, { maxPolls: 5, pollMs: 2000 });
+    expect(sleeps).toEqual([day, day, 2000, day]);
+    // Twice for the first pause, once more after it was over.
+    expect(logs.filter((l) => l.event === 'listener.long-pause')).toHaveLength(2);
+  });
+
   it('never runs an expired request whose ack failed', async () => {
     const m = memMailbox();
     const { handler, calls } = fakeGateway();

@@ -81,6 +81,9 @@ export const CLEO_RPC_LISTENER_MAX_AGE_MS = 5 * 60_000;
  */
 export const CLEO_RPC_LISTENER_MAX_WRITE_AGE_MS = 60_000;
 
+/** A pause longer than this is named in a log line of its own: a wrong value would silence the listener unseen. */
+const LONG_PAUSE_MS = 3_600_000;
+
 /** Hard ceiling on concurrency, whatever the caller asks for. */
 export const CLEO_RPC_LISTENER_MAX_CONCURRENCY = 32;
 
@@ -574,8 +577,21 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
   let lastWaiting = 0;
   let lastUndelivered = 0;
 
+  /** Whether the long pause that runs now was named. */
+  let longPauseNamed = false;
+
   const notePause = (err: unknown): void => {
-    if (err instanceof CleoRpcMailboxPausedError) pauseMs = Math.max(1, err.retryAfterMs);
+    if (!(err instanceof CleoRpcMailboxPausedError)) return;
+    pauseMs = Math.max(1, err.retryAfterMs);
+    if (pauseMs <= LONG_PAUSE_MS || longPauseNamed) return;
+    longPauseNamed = true;
+    log({
+      level: 'warn',
+      event: 'listener.long-pause',
+      backoffMs: pauseMs,
+      error:
+        'The relay asked for a pause of more than an hour. No request is answered until it ends.',
+    });
   };
   const isOlder = (row: CleoRpcInboxHeader): boolean =>
     row.sentAt !== undefined && !isTaskV1RequestHeader(row) && now() - row.sentAt > maxAge;
@@ -944,6 +960,7 @@ export function startCleoRpcHostListener(opts: CleoRpcHostListenerOptions): Cleo
           limit = wider;
         }
         backoff = 0;
+        longPauseNamed = false;
       } catch (err) {
         stats.pollErrors += 1;
         notePause(err);
