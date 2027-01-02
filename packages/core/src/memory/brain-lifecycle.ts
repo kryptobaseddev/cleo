@@ -603,6 +603,12 @@ export interface RunConsolidationOptions {
    * provider without anyone asking for it (T15926).
    */
   callModels?: boolean;
+  /**
+   * Whether Steps 9b and 9c may change the learned weights of graph links. Default true; a run
+   * nobody started sets false: one pass queues a sync row for every link, event and history row
+   * it writes, over 590,000 on the cleocode store (T15928).
+   */
+  learnWeights?: boolean;
 }
 
 /** Extended result returned by runConsolidation. */
@@ -1048,7 +1054,9 @@ export async function runConsolidation(
   // T714: Minimum-pair gate — skip if fewer than 2 new retrievals since last event.
   try {
     const { applyStdpPlasticity, shouldRunPlasticity } = await import('./brain-stdp.js');
-    const shouldRun = await shouldRunPlasticity(projectRoot, sessionId ?? null, 2);
+    const shouldRun =
+      options.learnWeights !== false &&
+      (await shouldRunPlasticity(projectRoot, sessionId ?? null, 2));
     if (shouldRun) {
       const stdpResult = await applyStdpPlasticity(projectRoot, {
         shouldStop: options.shouldStop,
@@ -1075,11 +1083,12 @@ export async function runConsolidation(
   // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
-    const { applyHomeostaticDecay } = await import('./brain-stdp.js');
-    const decayResult = await applyHomeostaticDecay(projectRoot, {
-      shouldStop: options.shouldStop,
-    });
-    result.homeostaticDecay = decayResult;
+    if (options.learnWeights !== false) {
+      const { applyHomeostaticDecay } = await import('./brain-stdp.js');
+      result.homeostaticDecay = await applyHomeostaticDecay(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
+    }
   } catch (err) {
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }

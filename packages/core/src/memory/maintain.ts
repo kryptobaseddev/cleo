@@ -20,9 +20,9 @@
  * opened) records the failure in {@link MAINTAIN_FAILURE_RECORD}, so the
  * watchdog (`maintain-health.ts`) still shows it (T14751).
  *
- * The pass runs projects in bounded batches of one store each, oldest
- * success first (a store a killed or budget-stopped pass never finished runs
- * first next time). The time and memory budget is checked between
+ * The pass runs projects in bounded batches of one store each, the one whose
+ * last visit is longest ago first. A store that a pass could not finish waits
+ * its turn like the others, so it never keeps them from theirs (T15928). The time and memory budget is checked between
  * consolidation steps, so one large store cannot run unbounded, and the store
  * budget between stores. The defaults are sized from the T13058 probe: one
  * consolidation of a 928-observation backlog took 58.7 s at 476 MB max RSS.
@@ -203,8 +203,8 @@ export interface MaintainVisitContext {
   progress: (stoppedInside: MaintainStopReason | null) => MaintainPassProgress;
 }
 
-/** Marker file touched when a store's maintain attempt finishes in full (ordering hint only). */
-const LAST_SUCCESS_MARKER = 'maintain-last-success';
+/** Marker file written when a store's maintain attempt starts (ordering hint only). */
+const LAST_VISIT_MARKER = 'maintain-last-visit';
 
 /** Record a failure that left no attempt row; best-effort, the report still carries it. */
 function recordNoRowFailure(cleoDir: string, report: MaintainProjectReport): void {
@@ -263,13 +263,13 @@ async function cleoDirOf(target: MaintainTarget): Promise<string> {
 }
 
 /**
- * Epoch ms of the store's last full maintain visit, 0 when none. Read from
+ * Epoch ms of the store's last maintain visit, finished or not, 0 when none. Read from
  * the marker file so ordering opens no store; the attempt rows remain the
  * record.
  */
-async function lastSuccessAt(target: MaintainTarget): Promise<number> {
+async function lastVisitAt(target: MaintainTarget): Promise<number> {
   try {
-    return statSync(join(await cleoDirOf(target), LAST_SUCCESS_MARKER)).mtimeMs;
+    return statSync(join(await cleoDirOf(target), LAST_VISIT_MARKER)).mtimeMs;
   } catch {
     return 0;
   }
@@ -434,6 +434,13 @@ export async function maintainProject(
       return failed;
     }
 
+    try {
+      // At the start, so a killed or stopped visit counts as the store's turn too.
+      writeFileSync(join(cleoDir, LAST_VISIT_MARKER), `${attemptId}\n`);
+    } catch {
+      // Ordering hint only: the attempt row is the record.
+    }
+
     heartbeat = setInterval(() => {
       try {
         store.heartbeat(attemptId, Date.now());
@@ -450,6 +457,7 @@ export async function maintainProject(
       result = await runConsolidation(target.path, null, 'maintenance', {
         includeGlobalSteps: false,
         callModels: false,
+        learnWeights: false,
         shouldStop: stopOnLockLoss(lock, context.budgetStop),
       });
     } catch (err) {
@@ -499,13 +507,6 @@ export async function maintainProject(
       ...result,
       pass: context.progress(stoppedInside),
     });
-    if (!stop) {
-      try {
-        writeFileSync(join(cleoDir, LAST_SUCCESS_MARKER), `${attemptId}\n`);
-      } catch {
-        // Ordering hint only: the complete attempt row is the record.
-      }
-    }
     return report('succeeded', {
       attemptId,
       staleAttemptsFailed,
@@ -536,7 +537,7 @@ export async function runMaintain(options: MaintainOptions = {}): Promise<Mainta
   const budget: MaintainBudget = { ...DEFAULT_MAINTAIN_BUDGET, ...options.budget };
   const targets = options.targets ?? (await registeredTargets());
 
-  const ordered = (await Promise.all(targets.map(async (t) => ({ t, at: await lastSuccessAt(t) }))))
+  const ordered = (await Promise.all(targets.map(async (t) => ({ t, at: await lastVisitAt(t) }))))
     .sort((a, b) => a.at - b.at)
     .map(({ t }) => t);
 

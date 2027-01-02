@@ -326,6 +326,7 @@ async function dispatchDream(
       const { runConsolidation } = await import('./brain-lifecycle.js');
       await runConsolidation(projectRoot, sessionId ?? null, 'scheduled', {
         shouldStop: stopOnLockLoss(lock),
+        learnWeights: false,
       });
     } catch (err) {
       console.warn('[dream-cycle] Consolidation failed:', err);
