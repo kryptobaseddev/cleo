@@ -1004,6 +1004,35 @@ describe('buildRunDeferral / runningEntries', () => {
     expect(fix).toContain('nothing was started');
   });
 
+  it('offers a queued retry without closing apps under memory pressure (T16017)', () => {
+    const { details, alternatives, fix } = buildRunDeferral({
+      cls: 'test-run',
+      argv: ['vitest', 'run', 'file.test.ts'],
+      reason: 'memory pressure',
+      retryAfterMs: 2000,
+      queuePosition: 3,
+      pressure,
+      memoryPressure: {
+        score: 24,
+        fullStall: 0,
+        refuseAbove: 25,
+        resumeAtOrBelow: 15,
+        latched: true,
+        memAvailableBytes: null,
+        summary: 'kernel level warning',
+      },
+      running: [],
+    });
+    expect(details).toMatchObject({ class: 'test-run', queuePosition: 3 });
+    expect(fix).toContain('kernel level warning');
+    expect(fix).toContain('15 or below (now 24)');
+    expect(fix).toContain('cleo run --wait');
+    expect(fix).not.toMatch(/close|quit|restart/i);
+    expect(alternatives.map((a) => a.command)).toContain(
+      'cleo run --wait --timeout 1800 -- vitest run file.test.ts',
+    );
+  });
+
   it('suggests narrowing the build for build classes', () => {
     const { alternatives } = buildRunDeferral({
       cls: 'scoped-build',

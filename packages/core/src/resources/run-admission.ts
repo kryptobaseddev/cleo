@@ -1361,9 +1361,9 @@ function deferralFix(
 ): string {
   if (memory !== null) {
     return (
-      `The machine is short of memory (${memoryPressureCause(memory)}); nothing was started. ` +
-      `Heavy work starts again once memory pressure falls to ${memory.resumeAtOrBelow} or below ` +
-      `(now ${memory.score}): continue other work, close memory-heavy apps, or re-run with --wait to start automatically: cleo run --wait -- <command>`
+      `The machine is short of memory (${memoryPressureCause(memory)}), so nothing was started. ` +
+      `Heavy work can resume when memory pressure falls to ${memory.resumeAtOrBelow} or below ` +
+      `(now ${memory.score}). Continue other work or queue this command with cleo run --wait -- <command>`
     );
   }
   return state === 'ok'
