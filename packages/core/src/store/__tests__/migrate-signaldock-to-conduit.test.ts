@@ -340,16 +340,6 @@ async function runMigration(
     getGlobalSalt: () => Buffer.alloc(32, 0xab),
     __clearGlobalSaltCache: vi.fn(),
   }));
-  // Partial: the open pass (row uids on by default, T13305) loads the store
-  // writers, which import the rest of this module.
-  vi.doMock('../agent-registry-store.js', async (importOriginal) => ({
-    ...(await importOriginal<typeof import('../agent-registry-store.js')>()),
-    ensureGlobalSignaldockDb: vi.fn(async () => ({
-      action: 'exists',
-      path: join(home, 'signaldock.db'),
-    })),
-    getGlobalSignaldockDbPath: () => join(home, 'signaldock.db'),
-  }));
   const { migrateSignaldockToConduit } = await import('../migrate-signaldock-to-conduit.js');
   return await migrateSignaldockToConduit(projectRoot);
 }
@@ -404,6 +394,40 @@ describe('migrate-signaldock-to-conduit', () => {
       const result = await getNeedsMigration(dirs.projectRoot, dirs.home);
       expect(result).toBe(true);
     });
+  });
+
+  it.each(['missing', 'empty', 'integrity'])('keeps data on global %s failure', async (failure) => {
+    const legacy = createLegacySignaldockDb(dirs.projectRoot, [
+      { id: 'new', agent_id: 'new-agent', name: 'New' },
+    ]);
+    const path = join(dirs.home, 'signaldock.db');
+    if (failure === 'empty') writeFileSync(path, '');
+    if (failure === 'integrity') {
+      createGlobalSignaldockDb(dirs.home, [{ id: 'old', agent_id: 'old-agent', name: 'Old' }]);
+      const db = new DatabaseSync(path);
+      db.exec('CREATE TABLE other_work (n INTEGER CHECK (n > 0))');
+      db.exec('PRAGMA ignore_check_constraints = ON');
+      db.exec('INSERT INTO other_work VALUES (-1)');
+      db.close();
+    }
+
+    const result = await runMigration(dirs.projectRoot, dirs.home);
+    expect(result.status).toBe('failed');
+    expect(result.agentsCopied).toBe(0);
+    expect(result.bakPath).toBeNull();
+    expect(result.errors[0]?.error).toContain(path);
+    expect(existsSync(legacy)).toBe(true);
+    expect(existsSync(path)).toBe(failure !== 'missing');
+    if (failure === 'integrity') {
+      expect(result.errors[0]?.step).toBe('step-14-global-integrity');
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        const agents = db.prepare('SELECT agent_id FROM agents').all();
+        expect(agents).toEqual([{ agent_id: 'old-agent' }]);
+      } finally {
+        db.close();
+      }
+    }
   });
 
   it.each([
@@ -575,6 +599,7 @@ describe('migrate-signaldock-to-conduit', () => {
     expect(result.status).toBe('migrated');
     expect(result.errors).toHaveLength(0);
 
+    expect(result.agentsCopied).toBe(0);
     // Global should still have ONE agent-x (INSERT OR IGNORE preserved existing)
     const globalDb = new DatabaseSync(join(dirs.home, 'signaldock.db'));
     const agents = globalDb
@@ -582,6 +607,9 @@ describe('migrate-signaldock-to-conduit', () => {
       .all() as Array<{ agent_id: string; name: string }>;
     expect(agents).toHaveLength(1);
     expect(agents[0]?.name).toBe('Agent X Original');
+    expect(globalDb.prepare('SELECT requires_reauth FROM agents').get()).toEqual({
+      requires_reauth: 0,
+    });
     globalDb.close();
 
     // conduit.db should have a conduit_project_agent_refs row for agent-x (AC4)
