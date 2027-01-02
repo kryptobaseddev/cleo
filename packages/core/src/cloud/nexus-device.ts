@@ -1406,16 +1406,17 @@ export class NexusDeviceStore {
   }
 
   /**
-   * When each entry's current credential was stored, without opening a secret:
-   * no machine key is read, nothing is decrypted or swept. A stored credential
-   * does not prove that the server still accepts it.
+   * When each entry's sign-in was stored, without opening a secret: no machine
+   * key is read, nothing is decrypted or swept. An entry counts whatever it
+   * holds, since a live credential can also sit in `raceCandidate`, `pending` or
+   * a sign-out slot; none of it proves that the server still accepts it.
    *
-   * @returns One ISO time per entry that holds a credential.
+   * @returns One ISO time per entry.
    * @throws {NexusDeviceStoreError} On an unsafe, newer or malformed file.
    */
-  storedCredentialTimes(): string[] {
+  storedEntryTimes(): string[] {
     return Object.values(this.readSealed().file.devices).flatMap((users) =>
-      Object.values(users).flatMap((entry) => (entry.current ? [entry.current.createdAt] : [])),
+      Object.values(users).map((entry) => entry.current?.createdAt ?? entry.createdAt),
     );
   }
 

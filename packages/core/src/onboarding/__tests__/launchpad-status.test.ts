@@ -5,7 +5,15 @@
  * @task T15316
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -53,11 +61,12 @@ function home(...files: string[]): void {
   for (const file of files) writeFileSync(join(cleoHome, file), '');
 }
 
-/** A device file whose secrets cannot be opened here, as in a copied home. */
-function storeDevice(current: boolean): void {
+/** A device entry whose secrets cannot be opened here, as in a copied home. */
+function storeDevice(slot: 'current' | 'pending' | 'raceCandidate' | null): void {
   const sealed = 'AAAA';
   const id = '01900000-0000-7000-8000-000000000001';
   const createdAt = '2026-12-31T12:00:00.000Z';
+  const credential = { credentialId: id, token: sealed, profile: 'device', scopes: [], createdAt };
   writeFileSync(
     join(cleoHome, 'nexus-device.json'),
     JSON.stringify({
@@ -68,10 +77,9 @@ function storeDevice(current: boolean): void {
             deviceId: id,
             createdAt,
             keys: null,
-            current: current
-              ? { credentialId: id, token: sealed, profile: 'device', scopes: [], createdAt }
-              : null,
-            pending: null,
+            current: slot === 'current' ? credential : null,
+            pending: slot === 'pending' ? { credentialId: null, token: sealed, createdAt } : null,
+            raceCandidate: slot === 'raceCandidate' ? credential : null,
             pendingSignOut: null,
             pendingRevoke: null,
           },
@@ -127,7 +135,8 @@ describe('readOnboardingStatus', () => {
     expect(status.next?.id).toBe('legacy_stores');
     expect(status.next?.options.at(-1)?.action).toBe('later');
     home('cleo.db');
-    expect((await read()).install).toBe('older');
+    // A home that only ran `cleo init` has no mark yet: new, not older.
+    expect((await read()).install).toBe('current');
 
     const projectRoot = join(root, 'project');
     mkdirSync(join(projectRoot, '.cleo'), { recursive: true });
@@ -145,7 +154,7 @@ describe('readOnboardingStatus', () => {
 
   it('copied or signed in: a stored credential proves neither, so both are unknown', async () => {
     home('cleo.db');
-    storeDevice(true);
+    storeDevice('current');
     const before = readdirSync(cleoHome);
     expect(await read()).toMatchObject({
       account: 'unknown',
@@ -156,9 +165,34 @@ describe('readOnboardingStatus', () => {
       next: null,
     });
     expect(readdirSync(cleoHome)).toEqual(before);
-    storeDevice(false);
-    expect((await read()).account).toBe('none');
   });
+
+  it.each([
+    'pending',
+    'raceCandidate',
+    null,
+  ] as const)('an entry without a current credential (%s) is not "no account"', async (slot) => {
+    home('cleo.db');
+    storeDevice(slot);
+    expect(await read()).toMatchObject({
+      account: 'unknown',
+      accountReason: 'no_receipt',
+      next: null,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'a sign-in file that cannot be opened is not "no account"',
+    async () => {
+      home('cleo.db', 'nexus-credentials.json');
+      chmodSync(join(cleoHome, 'nexus-credentials.json'), 0o000);
+      expect(await read()).toMatchObject({
+        account: 'unknown',
+        accountReason: 'store_unreadable',
+        next: null,
+      });
+    },
+  );
 
   it('reports an unreadable sign-in file instead of asking for an account', async () => {
     home('cleo.db');
@@ -203,6 +237,19 @@ describe('readOnboardingStatus', () => {
     const after = await read({ now: new Date('2027-01-08T12:00:00.001Z') });
     expect(after.next?.id).toBe('account');
     expect(after.askAgainAt).toBeNull();
+    // A date "later" cannot have set (a wrong clock) never silences the question.
+    await createOnboardingRunStore({ cleoHome }).saveAskAgainAt('2099-01-01T00:00:00.000Z');
+    expect(await read()).toMatchObject({ askAgainAt: null, next: { id: 'account' } });
+  });
+
+  it('"later" with a damaged record names the fix and leaves the file', async () => {
+    const file = join(cleoHome, 'onboarding', 'current-run.json');
+    mkdirSync(join(cleoHome, 'onboarding'), { recursive: true });
+    writeFileSync(file, 'not json');
+    await expect(deferOnboardingQuestion({ cleoHome })).rejects.toMatchObject({
+      fix: expect.stringContaining(`${file}.damaged`),
+    });
+    expect(readFileSync(file, 'utf8')).toBe('not json');
   });
 });
 

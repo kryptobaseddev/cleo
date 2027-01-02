@@ -152,6 +152,11 @@ function parseRunRecordJson(raw: string, filePath: string): OnboardingRunRecord 
   return result.data;
 }
 
+/** The way on from a damaged index, which CLEO never rewrites itself. */
+function damagedIndexFix(filePath: string): string {
+  return `Move the damaged file away (mv '${filePath}' '${filePath}.damaged'), then run the command again`;
+}
+
 /** Parse and validate the persisted onboarding index JSON string. */
 function parseIndexRecordJson(raw: string, filePath: string): OnboardingIndexRecord {
   let parsed: unknown;
@@ -160,6 +165,7 @@ function parseIndexRecordJson(raw: string, filePath: string): OnboardingIndexRec
   } catch (err) {
     throw new CleoError(ExitCode.FILE_ERROR, `Corrupt onboarding index JSON at ${filePath}`, {
       cause: err,
+      fix: damagedIndexFix(filePath),
     });
   }
   const result = onboardingIndexRecordSchema.safeParse(parsed);
@@ -167,6 +173,7 @@ function parseIndexRecordJson(raw: string, filePath: string): OnboardingIndexRec
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `Onboarding index schema validation failed at ${filePath}: ${result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+      { fix: damagedIndexFix(filePath) },
     );
   }
   return result.data;

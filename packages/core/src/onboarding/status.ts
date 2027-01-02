@@ -11,8 +11,7 @@
  * @epic T15310
  */
 
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ONBOARDING_STATUS_SCHEMA_VERSION,
@@ -101,7 +100,7 @@ export interface OnboardingStatusOptions {
   readonly context: OnboardingContext;
   /** CLEO home (defaults to {@link getCleoHome}). */
   readonly cleoHome?: string;
-  /** User home that may hold an old `~/.cleo` (defaults to `homedir()`). */
+  /** User home that may hold an old `~/.cleo` (defaults to this user's). */
   readonly homeDir?: string;
   /** Project whose old stores count too. */
   readonly projectRoot?: string;
@@ -135,15 +134,26 @@ function hasUnmovedStores(dir: string, files: readonly string[]): boolean {
   return !existsSync(join(dir, 'cleo.db')) && files.some((f) => existsSync(join(dir, f)));
 }
 
+/** Throw when `path` exists but cannot be opened: the token store would read it as empty. */
+function assertOpensOrMissing(path: string): void {
+  try {
+    closeSync(openSync(path, 'r'));
+  } catch (err) {
+    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
+  }
+}
+
 /** What the sign-in files hold, without opening a secret. */
 async function readAccountFacts(
   cleoHome: string,
   warnings: string[],
 ): Promise<{ reason: OnboardingAccountReason; storedAt: string | null }> {
   try {
-    const sessions = await new FileNexusTokenStore(join(cleoHome, NEXUS_CREDENTIALS_FILE)).list();
+    const sessionFile = join(cleoHome, NEXUS_CREDENTIALS_FILE);
+    assertOpensOrMissing(sessionFile);
+    const sessions = await new FileNexusTokenStore(sessionFile).list();
     const times = [
-      ...new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedCredentialTimes(),
+      ...new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedEntryTimes(),
       ...sessions.map((s) => s.createdAt),
     ].sort();
     const storedAt = times.at(-1) ?? null;
@@ -189,7 +199,8 @@ function questionFor(id: OnboardingQuestionId): OnboardingQuestion {
  * `account` and `deviceRegistration` are `none` when nothing is stored and
  * `unknown` otherwise: CLEO keeps no authenticated server receipt yet, and a
  * copied home carries the machine key along, so a copy cannot be told apart
- * locally.
+ * locally. The stored offer preference `declined` is about the tour and does not
+ * hold back the account question; only "later" does, for 7 days.
  *
  * @param options - The context, and overrides for tests and other surfaces.
  * @returns The status with the next question, if one is due.
@@ -210,26 +221,33 @@ export async function readOnboardingStatus(
       hasUnmovedStores(join(options.projectRoot, '.cleo'), LEGACY_PROJECT_DB_FILES));
   const legacyHome =
     auditCleoLink({
-      path: join(options.homeDir ?? homedir(), '.cleo'),
+      ...(options.homeDir !== undefined ? { path: join(options.homeDir, '.cleo') } : {}),
       canonicalTarget: cleoHome,
     }).state === 'directory';
 
   let install: OnboardingInstallState;
   if (legacyStores || legacyHome) install = 'legacy';
   else if (marks.length === 0 && !existsSync(join(cleoHome, 'cleo.db'))) install = 'none';
-  else if (marks.includes(installedVersion)) install = 'current';
-  // Data last used by a newer version (a downgrade) is not older.
-  else if (previousVersion && compareSemverVersions(previousVersion, installedVersion) === 1)
-    install = 'current';
-  else install = 'older';
+  // Every version that made a `cleo.db` also leaves a mark, except its very first
+  // command in a new home, so no mark at all means new, not older.
+  else if (
+    !marks.includes(installedVersion) &&
+    previousVersion !== null &&
+    compareSemverVersions(previousVersion, installedVersion) === -1
+  ) {
+    install = 'older';
+  } else install = 'current';
 
-  const { run, askAgainAt } = await readRunFacts(cleoHome, warnings);
+  const { run, askAgainAt: storedAskAgain } = await readRunFacts(cleoHome, warnings);
+  // "Later" never sets more than 7 days. A date further ahead comes from a wrong
+  // clock or an edit; capping it at 7 days from now would move with every read.
+  const wait = storedAskAgain === null ? 0 : Date.parse(storedAskAgain) - now.getTime();
+  const askAgainAt = wait > 0 && wait <= ASK_AGAIN_AFTER_MS ? storedAskAgain : null;
   const account = await readAccountFacts(cleoHome, warnings);
   const known = account.reason === 'no_credential' ? 'none' : 'unknown';
 
-  const deferred = askAgainAt !== null && Date.parse(askAgainAt) > now.getTime();
   let next: OnboardingQuestion | null = null;
-  if (options.context !== 'non_interactive' && !deferred) {
+  if (options.context !== 'non_interactive' && askAgainAt === null) {
     // Both commands of this question work inside a project only.
     if (legacyStores && options.projectRoot !== undefined) next = questionFor('legacy_stores');
     else if (legacyHome) next = questionFor('legacy_home');
@@ -250,7 +268,7 @@ export async function readOnboardingStatus(
     credentialStoredAt: account.storedAt,
     addressForm: 'old',
     context: options.context,
-    askAgainAt: deferred ? askAgainAt : null,
+    askAgainAt,
     next,
     warnings,
   };
