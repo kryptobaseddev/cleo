@@ -79,12 +79,15 @@ jobs:
         with:
           name: notices
           path: crates/nexus-core/THIRD-PARTY-NOTICES.txt
+      - name: Changed scanners come from their packages and patches
+        if: ${{ !cancelled() }}
+        run: node crates/nexus-core/grammars/scanners/check.mjs
       - name: Format
         if: ${{ !cancelled() }}
-        run: cargo fmt -p nexus-core -p nexus-grammar-typescript --check
+        run: cargo fmt -p nexus-core -p nexus-grammar-scanners -p nexus-grammar-typescript --check
       - name: Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy -p nexus-core -p nexus-grammar-typescript --all-targets --locked -- -D warnings
+        run: cargo clippy -p nexus-core -p nexus-grammar-scanners -p nexus-grammar-typescript --all-targets --locked -- -D warnings
       - name: Tests
         if: ${{ !cancelled() }}
         run: cargo test -p nexus-core --locked --no-fail-fast
@@ -112,6 +115,25 @@ jobs:
           strip -o bench-stripped target/release/examples/bench
           stat -c '%n %s' bench-stripped
           gzip -9 -c bench-stripped | wc -c
+
+  # The parsers are C. Every access to memory is checked here, and a crash ends
+  # the job. The target is named so that build scripts are made without this.
+  hostile-files:
+    name: hostile files, with the C sanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CC_x86_64_unknown_linux_gnu: clang
+      CFLAGS_x86_64_unknown_linux_gnu: -fsanitize=address -fno-omit-frame-pointer
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
+      # The grammars and the kept parsers live as long as the process.
+      ASAN_OPTIONS: detect_leaks=0
+      FUZZ_FILES: '400'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Read hostile files of every grammar
+        run: cargo test -p nexus-core --test fuzz --test judge --locked --no-fail-fast --target x86_64-unknown-linux-gnu -- --nocapture
 
   # Paths, links, line ends and capital letters differ there.
   other-systems:
