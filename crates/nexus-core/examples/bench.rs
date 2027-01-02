@@ -46,13 +46,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             .filter(|file| file.status == status)
             .count()
     };
-    let mut failures: Vec<&str> = first
+    let failures: Vec<String> = first
         .files
         .iter()
         .filter(|file| file.status == FileStatus::Failed)
-        .map(|file| file.path.as_str())
+        .map(|file| format!("{}: {}", file.path, file.reason.as_deref().unwrap_or("")))
         .collect();
-    failures.truncate(20);
     let report = serde_json::json!({
         "files": first.summary.files,
         "bytes": first.summary.bytes,
@@ -63,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "unsupported": count(FileStatus::Unsupported),
         "oversized": count(FileStatus::Oversized),
         "failed": count(FileStatus::Failed),
-        "failedFirst": failures,
+        "failures": failures,
         "fullMs": first_ms,
         "unchangedMs": second_ms,
         "unchangedTrustingTimesMs": trusting_ms,

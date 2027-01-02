@@ -333,6 +333,7 @@ names! {
         TypeAssertionExpression = "type_assertion_expression",
         TypeCase = "type_case",
         TypeCastExpression = "type_cast_expression",
+        TypeConversionExpression = "type_conversion_expression",
         TypeDeclaration = "type_declaration",
         TypeDefinition = "type_definition",
         TypeElem = "type_elem",
@@ -429,27 +430,27 @@ impl K {
         matches!(
             self,
             Self::ExportStatement
-                | Self::LexicalDeclaration
-                | Self::VariableDeclaration
-                | Self::VariableDeclarator
-                | Self::AmbientDeclaration
-                | Self::DecoratedDefinition
-                | Self::Pair
-                | Self::PublicFieldDefinition
-                | Self::FieldDefinition
-                | Self::AssignmentExpression
-                | Self::Assignment
-                | Self::ExpressionStatement
-                | Self::ParenthesizedExpression
-                | Self::TypeDeclaration
-                | Self::ConstDeclaration
-                | Self::VarDeclaration
-                | Self::VarSpecList
-                | Self::FieldDeclaration
-                | Self::ConstantDeclaration
-                | Self::TemplateDeclaration
-                | Self::TypeDefinition
-                | Self::Declaration
+            | Self::LexicalDeclaration
+            | Self::VariableDeclaration
+            | Self::VariableDeclarator
+            | Self::AmbientDeclaration
+            | Self::DecoratedDefinition
+            | Self::Pair
+            | Self::PublicFieldDefinition
+            | Self::FieldDefinition
+            | Self::AssignmentExpression
+            | Self::Assignment
+            | Self::ExpressionStatement
+            | Self::ParenthesizedExpression
+            | Self::TypeDeclaration
+            | Self::ConstDeclaration
+            | Self::VarDeclaration
+            | Self::VarSpecList
+            | Self::FieldDeclaration
+            | Self::ConstantDeclaration
+            | Self::TemplateDeclaration
+            | Self::TypeDefinition
+            | Self::Declaration
         )
     }
 }
@@ -471,18 +472,7 @@ pub(crate) enum GrammarId {
 
 impl GrammarId {
     /// Every grammar, in the order of the enum.
-    pub(crate) const ALL: &[Self] = &[
-        Self::TypeScript,
-        Self::Tsx,
-        Self::JavaScript,
-        Self::Python,
-        Self::Go,
-        Self::Rust,
-        Self::Java,
-        Self::C,
-        Self::Cpp,
-        Self::Ruby,
-    ];
+    pub(crate) const ALL: &[Self] = &[Self::TypeScript, Self::Tsx, Self::JavaScript, Self::Python, Self::Go, Self::Rust, Self::Java, Self::C, Self::Cpp, Self::Ruby];
 
     fn language(self) -> Language {
         match self {
@@ -508,12 +498,8 @@ pub(crate) struct Grammar {
     fields: Vec<u16>,
 }
 
-static GRAMMARS: LazyLock<Vec<Grammar>> = LazyLock::new(|| {
-    GrammarId::ALL
-        .iter()
-        .map(|id| Grammar::new(id.language()))
-        .collect()
-});
+static GRAMMARS: LazyLock<Vec<Grammar>> =
+    LazyLock::new(|| GrammarId::ALL.iter().map(|id| Grammar::new(id.language())).collect());
 
 impl Grammar {
     fn new(language: Language) -> Self {
@@ -532,11 +518,7 @@ impl Grammar {
                 fields[field as usize] = id;
             }
         }
-        Self {
-            language,
-            kinds,
-            fields,
-        }
+        Self { language, kinds, fields }
     }
 
     /// Gives a grammar. All are loaded together at the first use.
@@ -549,10 +531,7 @@ impl Grammar {
     }
 
     pub(crate) fn kind(&self, node: Node<'_>) -> K {
-        self.kinds
-            .get(node.kind_id() as usize)
-            .copied()
-            .unwrap_or(K::Other)
+        self.kinds.get(node.kind_id() as usize).copied().unwrap_or(K::Other)
     }
 
     /// Number of a field in this grammar, 0 when it has none.

@@ -91,6 +91,15 @@ impl Extract for Go {
             | K::CommunicationCase => cx.open_scope(ScopeKind::Block, false),
             K::CompositeLiteral => composite(cx, node),
             K::CallExpression => call(self, cx, node),
+            K::TypeConversionExpression => {
+                // `f[T](x)` looks the same whether `f` is a type or a function.
+                if let Some(written) = cx.field(node, F::Type)
+                    && cx.kind(written) == K::GenericType
+                    && let Some(name) = type_name(cx.text(written))
+                {
+                    cx.path_call(name, CallForm::Free, Some(1), node);
+                }
+            }
             K::SelectorExpression => {
                 if !cx.is_handled(node)
                     && let Some((object, member)) = self.member(cx, node)
