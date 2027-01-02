@@ -147,6 +147,7 @@ async function runCredentialReachabilityCheck(): Promise<VerificationCheck> {
       openai: 'https://api.openai.com/v1/models',
       gemini: 'https://generativelanguage.googleapis.com/v1/models',
       openrouter: 'https://openrouter.ai/api/v1/models',
+      'aiapi-network': 'https://api.aiapi.network/v1/models',
     };
     const probeUrl = healthUrlMap[provider] ?? `https://api.${provider}.com/v1/models`;
 

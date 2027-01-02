@@ -126,9 +126,9 @@ function makeTempRoot(): { root: string; projectRoot: string; cleoDir: string } 
 // ---------------------------------------------------------------------------
 
 /** Stub a pool with N entries. */
-function stubPool(count: number): void {
+function stubPool(count: number, provider = 'anthropic'): void {
   const entries = Array.from({ length: count }, (_, i) => ({
-    provider: 'anthropic',
+    provider,
     label: `key-${i}`,
     authType: 'api_key',
     accessToken: 'sk-ant-test',
@@ -300,6 +300,20 @@ describe('verification section — credential-reachability check', () => {
     await runner.runSection('verification', io, { nonInteractive: false, projectRoot });
 
     expect(io.infos.some((m) => m.includes('credential-reach') && m.includes('PASS'))).toBe(true);
+  });
+
+  it('probes the AI API (aiapi.network) host for an aiapi-network credential', async () => {
+    const { projectRoot } = makeTempRoot();
+    stubPool(1, 'aiapi-network');
+
+    const runner = new WizardRunner([createVerificationSection()]);
+    const io = new StubWizardIO();
+    await runner.runSection('verification', io, { nonInteractive: false, projectRoot });
+
+    expect(fetch).toHaveBeenCalledWith(
+      'https://api.aiapi.network/v1/models',
+      expect.objectContaining({ method: 'GET' }),
+    );
   });
 
   it('FAIL when provider endpoint returns 500', async () => {
