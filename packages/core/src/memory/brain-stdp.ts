@@ -1455,8 +1455,9 @@ interface DecayMark {
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /**
- * Read the decay mark. A store from before the mark takes the last consolidation that recorded a
- * decay; without one nothing was applied yet.
+ * Read the decay mark. A store from before the mark takes the last complete consolidation that
+ * recorded a decay; without one nothing was applied yet. A run that was stopped is recorded too
+ * (T16866), also when it stopped before it lowered the first link.
  */
 function decayMark(nativeDb: DatabaseSync): DecayMark {
   const stored = readMark(nativeDb, PLASTICITY_MARKS.decay);
@@ -1465,7 +1466,7 @@ function decayMark(nativeDb: DatabaseSync): DecayMark {
     const at = nativeDb
       .prepare(
         `SELECT MAX(started_at) AS at FROM brain_consolidation_events
-         WHERE step_results_json LIKE '%"homeostaticDecay":%'`,
+         WHERE succeeded = 1 AND step_results_json LIKE '%"homeostaticDecay":%'`,
       )
       .get()?.at;
     if (typeof at === 'string')

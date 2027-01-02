@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runConsolidation } from '../brain-lifecycle.js';
 import { applyHomeostaticDecay } from '../brain-stdp.js';
 
 const DAY = 86_400_000;
@@ -156,6 +157,33 @@ describe('homeostatic decay counts each idle day once (T16868)', () => {
     expect(weights()[8]).toBeCloseTo(0.9 * 0.98 ** 5, 9);
     expect(weights()[3]).toBeCloseTo(0.9 * 0.98 ** 2, 9); // idle for 9 days
   });
+
+  it('a run that was stopped before the first link does not count as a decay (T16866)', async () => {
+    links(10);
+    const before = weights();
+    const quiet = { callModels: false, includeGlobalSteps: false, learnWeights: true } as const;
+    // Stop one question later each time, until the stop falls inside Step 9c.
+    let step = '';
+    for (let limit = 1; step !== '9d' && limit < 60; limit++) {
+      let asked = 0;
+      const run = await runConsolidation(tempDir, null, 'maintenance', {
+        ...quiet,
+        shouldStop: () => (++asked > limit ? 'time-budget' : null),
+      });
+      step = run.stoppedBefore?.step ?? 'none';
+    }
+    expect(step).toBe('9d');
+    expect(weights()).toEqual(before);
+    const last = db
+      .prepare(
+        'SELECT succeeded, step_results_json AS did FROM brain_consolidation_events ORDER BY id DESC',
+      )
+      .get();
+    expect(last).toMatchObject({ succeeded: 0, did: expect.stringContaining('homeostaticDecay') });
+
+    await runConsolidation(tempDir, null, 'maintenance', quiet);
+    expectDay(10, 0);
+  }, 60_000);
 
   it('a clock that was ahead does not hold the decay up, and a failure keeps the mark', async () => {
     links(10);
