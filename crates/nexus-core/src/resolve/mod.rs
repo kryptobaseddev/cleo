@@ -609,7 +609,7 @@ impl Graph {
         let is_announced = shape != Shape::Member;
         doubts.through.extend(same.iter().copied().filter(|other| {
             let is_twin = is_announced
-                && (group == Group::C || (group == Group::JavaScript && is_beside(**other)))
+                && (group == Group::C || (group == Group::JavaScript && is_beside(*other)))
                 && !owners.contains_key(other)
                 && self.symbol(scan, *other).is_some_and(|one| one.1 == kind);
             *other != node && (is_twin || (may_stand_in && of_interface(*other)))
