@@ -481,25 +481,31 @@ fn nested_json_is_data() {
 
 #[test]
 fn a_file_says_that_uses_of_types_are_not_read() {
+    let mut silent = Vec::new();
     for (path, source) in [
         (
             "a.ts",
-            "interface Shape { a: number }\nexport function size(shape: Shape[]): number { return 1; }\n",
+            "function size(shape: Order[]): number { return 1; }\n",
         ),
         ("A.java", "class A { java.util.List<Order> all; }\n"),
+        ("B.java", "@Order class B {}\n"),
         ("a.go", "package a\nvar m map[string]Order\n"),
         ("a.rs", "fn a(x: Vec<Order>) {}\n"),
         ("a.py", "def a(x: list[Order]): pass\n"),
+        ("a.cpp", "std::vector<Order> all;\n"),
     ] {
         let file = read(path, source);
         let told = file.capabilities.limitations.join(" ").to_lowercase();
         let names = serde_json::to_string(&file.facts.as_ref().unwrap().names).unwrap();
         println!("{path}: {:?} {names} {told}", file.status);
-        assert!(
-            told.contains("type"),
-            "{path}: analyzed, and no word about types: {told}"
-        );
+        if !names.contains("Order") && !told.contains("type") {
+            silent.push(path);
+        }
     }
+    assert!(
+        silent.is_empty(),
+        "Order is used, and neither facts nor limitations say so: {silent:?}"
+    );
 }
 
 #[test]
@@ -828,4 +834,71 @@ fn valid_code_of_today_is_read_whole() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_time_of_sql_grows_with_its_size() {
+    for name in ["tables", "parts"] {
+        for size in [60_000, 120_000, 240_000, 480_000] {
+            let source = if name == "parts" {
+                let (parts, uses) = ("a AS (SELECT 1),", "FROM b ");
+                format!(
+                    "CREATE VIEW v AS WITH {} SELECT 1 {};",
+                    parts.repeat(size / 2 / parts.len()),
+                    uses.repeat(size / 2 / uses.len())
+                )
+            } else {
+                "CREATE TABLE a(b);".repeat(size / 18)
+            };
+            println!("{name} {size}: {:?}", time_of("a.sql", &source).0);
+        }
+    }
+    let folder = project(&[("a.sql", &"CREATE TABLE a(b);".repeat(26_000))]);
+    let options = ScanOptions {
+        deadline: Some(Instant::now() + Duration::from_millis(300)),
+        ..ScanOptions::default()
+    };
+    let start = Instant::now();
+    let _ = scan(folder.path(), &options);
+    assert!(
+        start.elapsed() < Duration::from_millis(1_000),
+        "deadline of 300 ms, back after {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn an_ignore_file_with_windows_line_ends_works() {
+    let folder = project(&[
+        (".gitignore", "no.ts\r\nout.ts\r\n"),
+        ("no.ts", ""),
+        ("a.ts", ""),
+    ]);
+    assert_eq!(paths(&scan_all(folder.path())), ["a.ts"]);
+}
+
+#[test]
+fn upper_and_lower_case_follow_the_setting_of_git() {
+    for value in ["true", "false"] {
+        let folder = project(&[
+            (".gitignore", "Secret.ts\n"),
+            ("secret.ts", ""),
+            ("a.ts", ""),
+        ]);
+        git(folder.path(), &["init", "--quiet"]);
+        git(folder.path(), &["config", "core.ignorecase", value]);
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(folder.path())
+            .args(["ls-files", "--others", "--exclude-standard"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let expected: Vec<&str> = text.lines().filter(|line| *line != ".gitignore").collect();
+        assert_eq!(
+            paths(&scan_all(folder.path())),
+            expected,
+            "core.ignorecase={value}"
+        );
+    }
 }

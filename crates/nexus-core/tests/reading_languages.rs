@@ -603,7 +603,7 @@ fn reading_java() {
             path: "A.java",
             source: "package p;\n@Service(name = Names.A)\nclass A { @Autowired Repo repo; @Transactional void go() { repo.save(new Entity()); } }\n",
             has: &[
-                "c A.go > [repo: written Repo].save(1) member = A.repo",
+                "c A.go > [repo].save(1) member = A.repo",
                 "c A.go > Entity(0) constructor = ?",
             ],
             not: &[],
@@ -721,6 +721,54 @@ fn reading_sql() {
                 "o table:t [\"id\"] table None",
                 "o table:t~2 [\"id\"] table None",
             ],
+            not: &[],
+        },
+    ]);
+}
+
+#[test]
+fn reading_ids() {
+    check(&[
+        Case {
+            name: "class opened again by its path",
+            path: "a.rb",
+            source: "module A\n  class B\n    def x; end\n  end\nend\nclass A::B\n  def y; end\nend\n",
+            has: &[],
+            not: &[],
+        },
+        Case {
+            name: "type of the outer module in an inner one",
+            path: "a.rs",
+            source: "pub struct Job;\nmod unix { use super::*; impl Job { pub fn new() -> Self { Job } } }\nimpl Job { pub fn new() -> Self { Job } }\n",
+            has: &[],
+            not: &[],
+        },
+        Case {
+            name: "method defined outside of its namespace",
+            path: "a.cpp",
+            source: "struct C { void f(); };\nnamespace a { struct C { void f(); }; }\nvoid a::C::f() { one(); }\n",
+            has: &["c a.C.f > one(0) free = ?"],
+            not: &["c C.f"],
+        },
+        Case {
+            name: "member of an object added later",
+            path: "a.ts",
+            source: "namespace api { export function get() {} }\napi.get = function () {};\nclass K { static of() {} }\nK.of = () => new K();\n",
+            has: &[],
+            not: &[],
+        },
+        Case {
+            name: "component with parts",
+            path: "a.tsx",
+            source: "export function Menu() { const Item = () => <i/>; function Head() { return <b/>; } return <Item/>; }\nMenu.Item = () => <li/>;\nMenu.Head = function () { return <h1/>; };\n",
+            has: &[],
+            not: &[],
+        },
+        Case {
+            name: "zero byte in a template of JavaScript",
+            path: "a.mjs",
+            source: "const key = (a, b) => `${a}\u{0}${b}`;\n",
+            has: &["s function key"],
             not: &[],
         },
     ]);

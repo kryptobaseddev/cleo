@@ -91,3 +91,18 @@ jobs:
           strip -o bench-stripped target/release/examples/bench
           stat -c '%n %s' bench-stripped
           gzip -9 -c bench-stripped | wc -c
+
+  # Only on the reading branch: the systems that were not run so far.
+  other-systems:
+    name: tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - name: Tests
+        run: cargo test -p nexus-core --locked --no-fail-fast
