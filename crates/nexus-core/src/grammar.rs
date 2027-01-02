@@ -547,7 +547,6 @@ pub(crate) struct Grammar {
 }
 
 static GRAMMARS: LazyLock<Vec<Grammar>> = LazyLock::new(|| {
-    nexus_grammar_scanners::count_memory();
     GrammarId::ALL
         .iter()
         .map(|id| Grammar::new(id.language()))

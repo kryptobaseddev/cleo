@@ -16,9 +16,10 @@ fn main() {
     cc::Build::new()
         .std("c11")
         .file("refusal.c")
-        .file("memory.c")
+        .file("bounded.c")
+        .includes(std::env::var_os("DEP_TREE_SITTER_INCLUDE"))
         .compile("tree-sitter-nexus-limits");
-    for file in ["refusal.c", "memory.c", "per_thread.h"] {
+    for file in ["refusal.c", "bounded.c", "per_thread.h"] {
         println!("cargo::rerun-if-changed={file}");
     }
 }

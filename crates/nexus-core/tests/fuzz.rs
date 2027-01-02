@@ -579,6 +579,24 @@ fn hostile_files_of_every_grammar_are_survived() {
     assert!(found.is_empty(), "{}", found.join("\n\n"));
 }
 
+/// At its end this text can be read in so many ways that one step of the parser
+/// took all memory there is.
+#[test]
+fn a_text_with_too_many_readings_ends_in_time() {
+    let text = "A<".repeat(MOST_BYTES / 2);
+    let folder = project(&[("A.java", &text), ("B.java", "class B {}\n")]);
+    let options = ScanOptions {
+        threads: 1,
+        ..ScanOptions::default()
+    };
+    let start = Instant::now();
+    let result = scan(folder.path(), &options).unwrap();
+    println!("{:?} {:?}", start.elapsed(), result.files[0].reason);
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(result.files[0].status, FileStatus::Failed);
+    assert_eq!(result.files[1].status, FileStatus::Analyzed);
+}
+
 fn read_slowly(path: &str, source: &str) -> ScannedFile {
     let folder = project(&[(path, source)]);
     let options = ScanOptions {
