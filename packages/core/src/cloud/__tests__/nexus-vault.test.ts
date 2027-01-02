@@ -1472,6 +1472,9 @@ class FakeNexus {
       ) {
         throw new ApiFail(403, 'E_FORBIDDEN', { reason: 'bad-checkpoint-signature' });
       }
+      // As the server does: the same checkpoint again (id and signature) answers the stored one.
+      const again = s.checkpoints.find((c) => c.checkpointId === body['checkpointId']);
+      if (again && again.signature === body['signature']) return this.ok({ checkpoint: again });
       const refuse = this.refuseCheckpoint.shift();
       if (refuse === 'authoritative-omitted') {
         // As the server words a list a child left out (cleo-nexus #45).
