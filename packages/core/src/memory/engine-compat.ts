@@ -91,7 +91,14 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
-import { countWordsHeld, isQuestionFiller, isWeakMatch, questionWords } from './recall-ranking.js';
+import {
+  countWordsHeld,
+  indexWords,
+  isQuestionFiller,
+  isWeakMatch,
+  questionWords,
+  titleHolds,
+} from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -829,11 +836,13 @@ export function rankAndCapFindHits(
   const words = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u))].filter(
     (w) => w.length > 1,
   );
+  const NAMED = words.length + 2;
+  const asked = questionWords(query).flatMap(indexWords);
   const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
   const terms = lessonScores?.size ? lessonTerms(query) : undefined;
   const score = (hit: BrainCompactHit): number => {
     if (hit.type === 'doc' && (hit.id === query.trim() || hit.replaces === query.trim()))
-      return words.length + 2;
+      return NAMED;
     const title = hit.title.toLowerCase();
     if (hit.partial && terms) {
       const support = lessonScores?.get(hit);
@@ -842,23 +851,51 @@ export function rankAndCapFindHits(
       return terms.filter((term) => tokens.has(term)).length;
     }
     if (words.length > 1 && title.includes(phrase)) return words.length + 1;
-    return words.filter((w) => title.includes(w)).length;
+    // Whole words, or their start, and no framing: "in" and "is" stand inside half of all words.
+    const held = indexWords(title);
+    return asked.filter((w) => held.some((other) => other.startsWith(w))).length;
   };
   // T15449: evidence can corroborate a decision, never displace it. Apply
   // this before the cross-store cap, including project vs owner ties. Leave
   // the ranking of ordinary searches without decision observations intact.
   const hasEvidence = hits.some((hit) => hit.observationType === 'decision');
   const formal = (hit: BrainCompactHit) => Number(hasEvidence && hit.type === 'decision');
-  const ranked = hits
-    .map((hit, index) => ({ hit, index, score: score(hit) }))
-    .sort(
+  const tier = (hit: BrainCompactHit) => 2 * formal(hit) + Number(!hit.partial);
+  // T16941: each source has ranked its hits by all they hold, so their order stays. The title
+  // decides only which source comes next, since the scores of the sources do not compare.
+  const entries = hits.map((hit, index) => {
+    const title = score(hit);
+    return {
+      hit,
+      index,
+      tier: tier(hit),
+      title,
+      leads: title === NAMED ? 3 : titleHolds(query, hit.title),
+    };
+  });
+  const sources = [
+    entries.filter(({ hit }) => hit.type !== 'doc' && hit.scope !== 'global'),
+    entries.filter(({ hit }) => hit.type === 'doc'),
+    entries.filter(({ hit }) => hit.type !== 'doc' && hit.scope === 'global'),
+  ].map((own) =>
+    own.sort(
       (a, b) =>
-        formal(b.hit) - formal(a.hit) ||
-        Number(!!a.hit.partial) - Number(!!b.hit.partial) ||
-        b.score - a.score ||
+        b.tier - a.tier ||
+        // A document asked for by its name leads, then a title that holds the whole question.
+        b.leads - a.leads ||
+        // Suggested lessons have a measured score of their own.
+        (lessonScores?.size && a.hit.partial && b.hit.partial ? b.title - a.title : 0) ||
         a.index - b.index,
-    )
-    .map((r) => r.hit);
+    ),
+  );
+  const ranked: BrainCompactHit[] = [];
+  for (;;) {
+    const heads = sources.flatMap((own) => (own[0] ? [{ own, ...own[0] }] : []));
+    const [next] = heads.sort((a, b) => b.tier - a.tier || b.title - a.title || a.index - b.index);
+    if (!next) break;
+    next.own.shift();
+    ranked.push(next.hit);
+  }
   // T15296: a long run of project documents can bury a current owner rule
   // matching every query word in its body. Break only a multiword, zero-title
   // tie. Keep the best document and all preceding project memory in place.

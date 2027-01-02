@@ -13,6 +13,7 @@ import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { pushWarning } from '@cleocode/lafs';
+import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
 import type {
@@ -28,12 +29,16 @@ import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.j
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
 import {
   countWordsHeld,
+  indexWords,
   isQuestionFiller,
   isWeakMatch,
   questionWords,
   rankFtsAcrossTables,
   recentSince,
+  scoreTexts,
   setMatchRank,
+  setMatchScore,
+  titleHolds,
   weighMatchSql,
 } from './recall-ranking.js';
 
@@ -804,6 +809,53 @@ function weightOrder(tableAlias: string): string {
 }
 
 /**
+ * Give every found row its score on one scale for all tables (T16941). How rare a word is comes from
+ * the word lists of the indexes. Without them the places in each table decide, as before.
+ */
+function scoreAcrossTables(
+  nativeDb: DatabaseSync,
+  query: string,
+  tables: ReadonlyArray<'decisions' | 'patterns' | 'learnings' | 'observations'>,
+  found: BrainMemorySearchResult,
+): void {
+  const texts = new Map<object, string>([
+    ...found.decisions.map((r) => [r, `${r.id} ${r.decision} ${r.rationale}`] as const),
+    ...found.patterns.map((r) => [r, `${r.id} ${r.pattern} ${r.context}`] as const),
+    ...found.learnings.map((r) => [r, `${r.id} ${r.insight} ${r.source}`] as const),
+    ...found.observations.map((r) => [r, `${r.id} ${r.title} ${r.narrative ?? ''}`] as const),
+  ]);
+  if (texts.size < 2) return;
+  const holders = new Map<string, number>();
+  let stored = 0;
+  try {
+    for (const table of tables) {
+      // A temporary view of the index: it writes nothing to the store.
+      nativeDb.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.brain_${table}_words
+         USING fts5vocab(main, brain_${table}_fts, 'row')`,
+      );
+      stored += Number(nativeDb.prepare(`SELECT count(*) AS n FROM main.brain_${table}`).get()?.n);
+      const held = nativeDb.prepare(`SELECT doc FROM temp.brain_${table}_words WHERE term = ?`);
+      for (const word of new Set(indexWords(query)))
+        holders.set(word, (holders.get(word) ?? 0) + Number(held.get(word)?.doc ?? 0));
+    }
+  } catch (err) {
+    getLogger('brain-search').warn({ err }, 'No common score: the word lists cannot be read');
+    return;
+  }
+  const scores = scoreTexts(query, [...texts.values()], holders, stored);
+  const best = Math.max(...scores);
+  const titles = new Map<object, string>([
+    ...found.decisions.map((r) => [r, r.decision] as const),
+    ...found.patterns.map((r) => [r, r.pattern] as const),
+    ...found.learnings.map((r) => [r, r.insight] as const),
+    ...found.observations.map((r) => [r, r.title] as const),
+  ]);
+  for (const [i, row] of [...texts.keys()].entries())
+    setMatchScore(row, (scores[i] ?? 0) + best * titleHolds(query, titles.get(row) ?? ''));
+}
+
+/**
  * Search using FTS5 MATCH with BM25 ranking.
  */
 function searchWithFts5(
@@ -979,6 +1031,7 @@ function searchWithFts5(
   }
 
   if (partialTypes.length) result.partialTypes = partialTypes;
+  scoreAcrossTables(nativeDb, query, tables, result);
   return result;
 }
 
