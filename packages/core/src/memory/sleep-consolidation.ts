@@ -745,6 +745,65 @@ async function hasModel(projectRoot: string): Promise<boolean> {
   return Boolean(credential && sealedCredential);
 }
 
+/** An observation that is good enough to become a lesson or a pattern. */
+export interface PromotedText {
+  id: string;
+  kind: string;
+  date: string;
+  text: string;
+}
+
+/**
+ * Ask the model for the lasting lesson in each of these observations (T16912).
+ *
+ * The best-rated observations are mostly reports of their day: what shipped, what was filed. Their
+ * words would be wrong as a lesson some weeks later, so only what stays true is taken out of them.
+ *
+ * @param projectRoot - Project root for the configuration and the credential.
+ * @param tracker - Counts of model calls of the run.
+ * @param observations - The observations to read.
+ * @returns For each id its lesson, or `null` when it holds none; `no-model` when there is no model to
+ *   ask; `no-answer` when there is one, but its answer is missing or unusable.
+ * @example
+ * ```ts
+ * const answer = await distilLessons(root, calls, [{ id: 'O-1', kind: 'learning', date, text }]);
+ * if (answer instanceof Map) answer.get('O-1'); // 'Run the checks before the tag is pushed'
+ * ```
+ */
+export async function distilLessons(
+  projectRoot: string,
+  tracker: LlmTracker,
+  observations: readonly PromotedText[],
+): Promise<Map<string, string | null> | 'no-model' | 'no-answer'> {
+  const { enabled } = await loadSleepConfig(projectRoot).catch(() => ({ enabled: true }));
+  if (!enabled || !tracker.allowed) return 'no-model';
+  const systemPrompt =
+    'You are a lesson writer. Each entry is a note from past work on a software project. Write down ' +
+    'what stays true and helps somebody later: for kind "learning" a fact or a rule, for kind ' +
+    '"pattern" a way of working that proved itself. At most 60 words, understandable without the ' +
+    'note, only what the note says. Progress, versions, counts and plans of that day are no lesson: ' +
+    'answer null for a note that holds nothing else. ' +
+    'Return JSON with every id: {"lessons":[{"id":"...","text":"..." or null}]}. Output JSON only.';
+  const userContent = `Notes:\n${JSON.stringify(
+    observations.map(({ text, ...rest }) => ({ ...rest, text: text.slice(0, 2000) })),
+    null,
+    2,
+  )}`;
+  const waiting = new Set(observations.map(({ id }) => id));
+  const answer = await callLlm(tracker, projectRoot, systemPrompt, userContent, (raw) => {
+    const lessons = parseJson<{ lessons: Array<{ id: string; text: string | null }> }>(
+      raw,
+    )?.lessons;
+    if (!Array.isArray(lessons)) return null;
+    const usable = lessons.every(
+      (lesson) =>
+        waiting.has(lesson?.id) && (lesson.text === null || typeof lesson.text === 'string'),
+    );
+    return usable ? new Map(lessons.map(({ id, text }) => [id, text?.trim() || null])) : null;
+  });
+  return answer ?? ((await hasModel(projectRoot)) ? 'no-answer' : 'no-model');
+}
+
 /** What the model is shown of one candidate: the text columns of its table. */
 const JUDGED_TEXT: Record<MemoryEvictionImage['table'], string> = {
   brain_observations: "COALESCE(title, '') || ' ' || COALESCE(narrative, '')",

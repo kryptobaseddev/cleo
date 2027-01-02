@@ -10,6 +10,7 @@
  * @epic T1000
  */
 
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // ============================================================================
@@ -37,6 +38,7 @@ import {
   mapObservationTypeToTier,
   PROMOTION_THRESHOLD,
 } from '../promotion-score.js';
+import { PROMOTION_TABLES } from './helpers/promotion-tables.js';
 
 // ============================================================================
 // Helpers
@@ -56,57 +58,35 @@ interface ObsFixture {
   invalid_at: string | null;
 }
 
-/** Build a mock nativeDb for promoteObservationsToTyped tests. */
-function buildMockNativeDb(opts: { candidates: ObsFixture[]; alreadyLoggedIds?: Set<string> }): {
-  prepare: ReturnType<typeof vi.fn>;
-} {
-  const alreadyLoggedIds = opts.alreadyLoggedIds ?? new Set<string>();
-  const insertedLogIds: string[] = [];
-
-  return {
-    prepare: vi.fn().mockImplementation((sql: string) => {
-      const sqlTrimmed = sql.trim();
-
-      // SELECT candidates query (contains FROM brain_observations)
-      if (sqlTrimmed.includes('FROM brain_observations') && sqlTrimmed.includes('NOT EXISTS')) {
-        return {
-          all: vi.fn().mockReturnValue(opts.candidates),
-        };
-      }
-
-      // SELECT idempotency check (SELECT id FROM brain_promotion_log WHERE observation_id)
-      if (
-        sqlTrimmed.includes('SELECT id FROM brain_promotion_log') &&
-        sqlTrimmed.includes('observation_id')
-      ) {
-        return {
-          get: vi.fn().mockImplementation((obsId: string) => {
-            return alreadyLoggedIds.has(obsId) ? { id: `promo-existing-${obsId}` } : undefined;
-          }),
-        };
-      }
-
-      // INSERT into brain_promotion_log
-      if (sqlTrimmed.includes('INSERT OR IGNORE INTO brain_promotion_log')) {
-        return {
-          run: vi.fn().mockImplementation((...args: unknown[]) => {
-            const logId = args[0] as string;
-            insertedLogIds.push(logId);
-            return { changes: 1 };
-          }),
-        };
-      }
-
-      // Fallback
-      return {
-        run: vi.fn().mockReturnValue({ changes: 0 }),
-        get: vi.fn().mockReturnValue(undefined),
-        all: vi.fn().mockReturnValue([]),
-      };
-    }),
-    // Expose for test assertions
-    _insertedLogIds: insertedLogIds,
-  } as ReturnType<typeof buildMockNativeDb> & { _insertedLogIds: string[] };
+/** A store in memory with these observations; the logged ones have been promoted before. */
+function buildMockNativeDb(opts: {
+  candidates: ObsFixture[];
+  alreadyLoggedIds?: Set<string>;
+}): DatabaseSync {
+  const db = new DatabaseSync(':memory:'); // db-open-allowed: in-memory test fixture
+  db.exec(PROMOTION_TABLES);
+  const insert = db.prepare(
+    `INSERT INTO brain_observations (id, type, title, narrative, citation_count, quality_score,
+       stability_score, created_at, verified, memory_tier, invalid_at)
+     VALUES (?, ?, 'title', 'text', ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  for (const o of opts.candidates)
+    insert.run(
+      o.id,
+      o.type,
+      o.citation_count,
+      o.quality_score,
+      o.stability_score,
+      o.created_at,
+      o.verified,
+      o.memory_tier,
+      o.invalid_at,
+    );
+  for (const id of opts.alreadyLoggedIds ?? [])
+    db.prepare(
+      "INSERT INTO brain_promotion_log (id, observation_id, decided_by) VALUES (?, ?, 'composite-scorer')",
+    ).run(`promo-existing-${id}`, id);
+  return db;
 }
 
 /** Create a fixture observation with sensible defaults. */
@@ -383,34 +363,14 @@ describe('promoteObservationsToTyped', () => {
       verified: 1,
     });
 
-    let capturedRationaleJson: string | undefined;
-    const captureDb = {
-      prepare: vi.fn().mockImplementation((sql: string) => {
-        const sqlTrimmed = sql.trim();
-        if (sqlTrimmed.includes('FROM brain_observations') && sqlTrimmed.includes('NOT EXISTS')) {
-          return { all: vi.fn().mockReturnValue([obs]) };
-        }
-        if (sqlTrimmed.includes('SELECT id FROM brain_promotion_log')) {
-          return { get: vi.fn().mockReturnValue(undefined) };
-        }
-        if (sqlTrimmed.includes('INSERT OR IGNORE INTO brain_promotion_log')) {
-          return {
-            run: vi.fn().mockImplementation((...args: unknown[]) => {
-              capturedRationaleJson = args[7] as string;
-              return { changes: 1 };
-            }),
-          };
-        }
-        return { run: vi.fn(), get: vi.fn(), all: vi.fn().mockReturnValue([]) };
-      }),
-    };
-    mockGetBrainNativeDb.mockReturnValue(captureDb);
+    const db = buildMockNativeDb({ candidates: [obs] });
+    mockGetBrainNativeDb.mockReturnValue(db);
 
     const result = await promoteObservationsToTyped(PROJECT_ROOT);
     expect(result.promoted).toHaveLength(1);
-    expect(capturedRationaleJson).toBeDefined();
+    const row = db.prepare('SELECT rationale_json FROM brain_promotion_log').get();
 
-    const rationale = JSON.parse(capturedRationaleJson!) as {
+    const rationale = JSON.parse(String(row?.rationale_json)) as {
       composite_score: number;
       threshold: number;
       decision: string;

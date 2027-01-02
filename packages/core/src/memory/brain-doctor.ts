@@ -482,21 +482,15 @@ function computeAutoExtractHealth(db: unknown): AutoExtractHealth | undefined {
       .get() as { cnt: number } | undefined;
     const learningCount = lrnRow?.cnt ?? 0;
 
-    let pendingPromotions = 0;
-    let fulfilledPromotions = 0;
-    try {
-      const pending = nativeDb
-        .prepare(`SELECT COUNT(*) AS cnt FROM brain_promotion_log WHERE fulfilled_at IS NULL`)
-        .get() as { cnt: number } | undefined;
-      pendingPromotions = pending?.cnt ?? 0;
-
-      const fulfilled = nativeDb
-        .prepare(`SELECT COUNT(*) AS cnt FROM brain_promotion_log WHERE fulfilled_at IS NOT NULL`)
-        .get() as { cnt: number } | undefined;
-      fulfilledPromotions = fulfilled?.cnt ?? 0;
-    } catch {
-      // brain_promotion_log may not exist or lack fulfilled_at column
-    }
+    // An entry that is done carries `fulfilled` in its rationale (T16912).
+    const promotions = nativeDb
+      .prepare(
+        `SELECT COUNT(*) AS total, COUNT(json_extract(rationale_json, '$.fulfilled')) AS done
+         FROM main.brain_promotion_log WHERE decided_by = 'composite-scorer'`,
+      )
+      .get() as { total: number; done: number };
+    const fulfilledPromotions = promotions.done;
+    const pendingPromotions = promotions.total - promotions.done;
 
     let lastConsolidationAt: string | null = null;
     try {

@@ -136,7 +136,9 @@ part of the consolidated schema in `cleo-shared/brain.ts`.
 
 `brain_promotion_log` (`cleo-shared/brain.ts:1304`) records observation
 promotions decided by the composite scorer (`from_tier`, `to_tier`, `score`,
-`decided_by`, `rationale_json`).
+`decided_by`, `rationale_json`). What became of an entry stands in
+`rationale_json.fulfilled`; without it the entry waits. It is no column of its own,
+because an older CLEO refuses a synced change with a column it does not know.
 
 ### §3.3 Transcript records in `brain_observations`
 
@@ -266,7 +268,8 @@ a failing step logs and the run continues.
 Step 1:    deduplicateByEmbedding
 Step 2:    recomputeQualityScores
 Step 3:    runTierPromotion (§5)
-Step 3b:   fulfillPromotionLog — turns promotion-log rows into learnings/patterns
+Step 3b:   promoteObservationsToTyped picks the best observations; fulfillPromotionLog
+           lets the model take a lasting lesson or pattern out of each (T16912)
 Step 4:    detectContradictions
 Step 4b:   dedupePatterns
 Step 5:    softEvictLowQualityMedium

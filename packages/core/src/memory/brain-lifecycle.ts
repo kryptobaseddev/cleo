@@ -23,7 +23,7 @@ import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
-import type { PruneStaleResult } from './sleep-consolidation.js';
+import type { distilLessons, PromotedText, PruneStaleResult } from './sleep-consolidation.js';
 import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
 
 // Part of the public `./memory` export; it lives with the evictions since T15929.
@@ -429,6 +429,20 @@ export interface TypedPromotionResult {
 }
 
 /**
+ * Most observations that wait to become a lesson or pattern, and so most that one run turns into
+ * one (T16912): one question to the model. A large store has some dozens; the best come first.
+ */
+export const PROMOTIONS_PER_RUN = 10;
+
+/**
+ * The entries of the promotion log that wait for their lesson. One that is done says so in its
+ * rationale. It had columns of its own once; the joint store lacks them, and adding them would hold
+ * the sync of every computer with an older CLEO, which refuses a column it does not know (T16912).
+ */
+export const WAITING =
+  "decided_by = 'composite-scorer' AND json_extract(rationale_json, '$.fulfilled') IS NULL";
+
+/**
  * Scan unpromoted brain_observations and promote eligible entries via composite scoring.
  *
  * Uses a 6-signal composite scorer (promotion-score.ts) instead of the legacy 3-rule
@@ -443,13 +457,15 @@ export interface TypedPromotionResult {
  *  5. user_verified     — hard boost for owner-verified entries
  *  6. outcome_correlated — tied to a completed task outcome
  *
- * This function writes to brain_promotion_log only — it does NOT insert rows
- * into brain_learnings or brain_patterns. The actual typed-table insert is
- * the responsibility of a downstream step (e.g. a nightly consolidation pass
- * that reads brain_promotion_log rows with decided_by='composite-scorer').
+ * This function writes to brain_promotion_log only. {@link fulfillPromotionLog} makes the lesson or
+ * pattern from the entry; both run in Step 3b of a consolidation (T16912).
+ *
+ * Every live observation is scored, those in the long tier too, and the best ones are taken. Until
+ * T16912 nothing called this, it looked at the newest 100 only, and it left the long tier out,
+ * where every observation that reaches the threshold sits.
  *
  * @param projectRoot - Project root directory for brain.db resolution
- * @param limit - Maximum number of observations to scan per run (default 100)
+ * @param limit - Most observations that may wait in the log (default {@link PROMOTIONS_PER_RUN})
  * @param threshold - Minimum composite score to trigger promotion (default 0.6)
  * @returns Summary of promoted, skipped, and already-promoted observations
  *
@@ -458,7 +474,7 @@ export interface TypedPromotionResult {
  */
 export async function promoteObservationsToTyped(
   projectRoot: string,
-  limit = 100,
+  limit = PROMOTIONS_PER_RUN,
   threshold?: number,
 ): Promise<TypedPromotionResult> {
   const {
@@ -479,11 +495,8 @@ export async function promoteObservationsToTyped(
   }
 
   const promoted: TypedPromotionRecord[] = [];
-  let skippedCount = 0;
-  let alreadyPromotedCount = 0;
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-  // Fetch candidates: observations not yet in brain_promotion_log, not in 'long' tier.
   interface ObsRow {
     id: string;
     type: string;
@@ -492,57 +505,31 @@ export async function promoteObservationsToTyped(
     stability_score: number | null;
     created_at: string;
     verified: number;
-    memory_tier: string | null;
-    invalid_at: string | null;
   }
 
-  let candidates: ObsRow[] = [];
-  try {
-    candidates = typedAll<ObsRow>(
-      nativeDb.prepare(`
-        SELECT
-          o.id,
-          o.type,
-          o.citation_count,
-          o.quality_score,
-          o.stability_score,
-          o.created_at,
-          o.verified,
-          o.memory_tier,
-          o.invalid_at
-        FROM brain_observations o
-        WHERE (o.memory_tier IS NULL OR o.memory_tier != 'long')${memoryEligibilityClause('observations', 'o')}
-          AND NOT EXISTS (
-            SELECT 1 FROM brain_promotion_log p
-            WHERE p.observation_id = o.id
-          )${autoRowExclusionClause('observations', 'o')}
-        ORDER BY o.created_at DESC
-        LIMIT ?
-      `),
-      limit,
-    );
-  } catch {
-    // Table or column may not exist yet on older DBs — best-effort
-    return { promoted: [], skippedCount: 0, alreadyPromotedCount: 0 };
-  }
+  const candidates = typedAll<ObsRow>(
+    nativeDb.prepare(`
+      SELECT o.id, o.type, o.citation_count, o.quality_score, o.stability_score, o.created_at,
+             o.verified
+      FROM main.brain_observations o
+      WHERE NOT EXISTS (
+          SELECT 1 FROM main.brain_promotion_log p WHERE p.observation_id = o.id
+        )${memoryEligibilityClause('observations', 'o')}${autoRowExclusionClause('observations', 'o')}
+    `),
+  );
+  const alreadyPromotedCount = Number(
+    nativeDb
+      .prepare('SELECT COUNT(DISTINCT observation_id) AS n FROM main.brain_promotion_log')
+      .get()?.n ?? 0,
+  );
 
-  for (const row of candidates) {
-    // Check idempotency: skip if already logged (shouldn't reach here due to NOT EXISTS above,
-    // but guards concurrent callers)
-    let alreadyLogged = false;
-    try {
-      const existing = nativeDb
-        .prepare('SELECT id FROM brain_promotion_log WHERE observation_id = ? LIMIT 1')
-        .get(row.id) as { id: string } | undefined;
-      if (existing) {
-        alreadyPromotedCount++;
-        alreadyLogged = true;
-      }
-    } catch {
-      /* brain_promotion_log may not exist yet — continue */
-    }
-    if (alreadyLogged) continue;
+  // Without a model the picked ones wait, so do not pick more in every run.
+  const waiting = Number(
+    nativeDb.prepare(`SELECT COUNT(*) AS n FROM main.brain_promotion_log WHERE ${WAITING}`).get()
+      ?.n ?? 0,
+  );
 
+  const scored = candidates.map((row) => {
     const signals = {
       citationCount: row.citation_count ?? 0,
       qualityScore: row.quality_score,
@@ -551,46 +538,30 @@ export async function promoteObservationsToTyped(
       userVerified: row.verified ?? 0,
       outcomeCorrelated: 0, // future: wire to task outcome correlation
     };
+    return { row, signals, score: computePromotionScore(signals) };
+  });
+  const qualified = scored
+    .filter(({ score }) => score >= effectiveThreshold)
+    .sort((a, b) => b.score - a.score || a.row.id.localeCompare(b.row.id));
+  const skippedCount = scored.length - qualified.length;
 
-    const score = computePromotionScore(signals);
-
-    if (score < effectiveThreshold) {
-      skippedCount++;
-      continue;
-    }
-
+  const insert = nativeDb.prepare(
+    `INSERT OR IGNORE INTO brain_promotion_log
+      (id, observation_id, from_tier, to_tier, score, decided_at, decided_by, rationale_json)
+     VALUES (?, ?, 'observation', ?, ?, ?, 'composite-scorer', ?)`,
+  );
+  for (const { row, signals, score } of qualified.slice(0, Math.max(0, limit - waiting))) {
     const toTier = mapObservationTypeToTier(row.type);
-    const rationale = computePromotionRationale(signals, effectiveThreshold);
     const logId = `promo-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-
-    try {
-      nativeDb
-        .prepare(
-          `INSERT OR IGNORE INTO brain_promotion_log
-            (id, observation_id, from_tier, to_tier, score, decided_at, decided_by, rationale_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          logId,
-          row.id,
-          'observation',
-          toTier,
-          score,
-          now,
-          'composite-scorer',
-          JSON.stringify(rationale),
-        );
-
-      promoted.push({
-        observationId: row.id,
-        observationType: row.type,
-        toTier,
-        score,
-        logId,
-      });
-    } catch {
-      /* best-effort — brain_promotion_log may not exist yet on older installs */
-    }
+    insert.run(
+      logId,
+      row.id,
+      toTier,
+      score,
+      now,
+      JSON.stringify(computePromotionRationale(signals, effectiveThreshold)),
+    );
+    promoted.push({ observationId: row.id, observationType: row.type, toTier, score, logId });
   }
 
   return { promoted, skippedCount, alreadyPromotedCount };
@@ -616,11 +587,15 @@ export interface AutoExtractMetrics {
   promoted: number;
   /** Existing rows matched by normalized content after a hash miss. */
   merged: number;
+  /** Entries without an answer of the model; the next run asks again (T16912). */
+  waiting: number;
   /** Per-reason rejection counts. */
   rejected: {
     already_fulfilled: number;
     store_error: number;
     no_narrative: number;
+    /** Reports of their day, without a lasting lesson (T16912). */
+    no_lesson: number;
     dedup_hash: number;
     other: number;
   };
@@ -1036,10 +1011,21 @@ export async function runConsolidation(
 
   if (await halt('3b')) return result;
 
-  // Step 3b: Fulfil promotion log — write promotion_log entries into brain_learnings/brain_patterns (T1903)
-  // promoteObservationsToTyped (Step 3) only writes audit rows; this step performs the actual inserts.
+  // Step 3b: take lessons and patterns out of the best observations (T1903, T16912): the first call
+  // picks them and writes them down, the second makes the entries.
   try {
-    result.autoExtractPromotion = await fulfillPromotionLog(projectRoot);
+    await promoteObservationsToTyped(projectRoot);
+    const { distilLessons } = await import('./sleep-consolidation.js');
+    let answer: Awaited<ReturnType<typeof distilLessons>> | undefined;
+    result.autoExtractPromotion = await fulfillPromotionLog(projectRoot, async (texts) => {
+      answer = await distilLessons(projectRoot, modelCalls, texts);
+      return answer;
+    });
+    if (answer === 'no-answer')
+      failed('3b', 'lessons from observations', new Error('no usable model answer; they wait'));
+    const { store_error: notStored } = result.autoExtractPromotion.rejected;
+    if (notStored > 0)
+      failed('3b', 'lessons from observations', new Error(`${notStored} not stored; they wait`));
   } catch (err) {
     failed('3b', 'promotion fulfillment', err);
   }
@@ -1403,28 +1389,35 @@ export async function runConsolidation(
  * Fulfill pending entries in brain_promotion_log by inserting them into
  * brain_learnings or brain_patterns.
  *
- * `promoteObservationsToTyped` (Step 3 of runConsolidation) only writes audit
- * rows to brain_promotion_log — it does NOT insert into the typed tables.
- * This step reads those pending log rows and performs the actual inserts.
+ * `promoteObservationsToTyped` only writes audit rows to brain_promotion_log.
+ * This step reads the pending ones and makes the lessons and patterns.
  *
- * Idempotent: rows that have already been fulfilled (fulfilled_at IS NOT NULL)
- * are skipped.
+ * Idempotent: an entry that is done carries `fulfilled` in its rationale and is
+ * skipped. The text of a lesson is noted there before the lesson is made, so a
+ * run after one that was killed finds the same text and makes none twice.
  *
  * @param projectRoot - Project root for brain.db resolution
+ * @param distil - Takes the lasting lesson out of each observation (T16912): see
+ *   {@link distilLessons}. Without an answer the entries wait for the next run.
  * @returns AutoExtractMetrics describing what happened
  *
  * @task T1903
  */
-export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtractMetrics> {
+export async function fulfillPromotionLog(
+  projectRoot: string,
+  distil: (texts: PromotedText[]) => ReturnType<typeof distilLessons>,
+): Promise<AutoExtractMetrics> {
   const metrics: AutoExtractMetrics = {
     invocations: 0,
     candidates: 0,
     promoted: 0,
     merged: 0,
+    waiting: 0,
     rejected: {
       already_fulfilled: 0,
       store_error: 0,
       no_narrative: 0,
+      no_lesson: 0,
       dedup_hash: 0,
       other: 0,
     },
@@ -1435,37 +1428,30 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
   const nativeDb = getBrainNativeDb(projectRoot);
   if (!nativeDb) return metrics;
 
-  // Guard: brain_promotion_log must exist
-  try {
-    nativeDb.prepare('SELECT 1 FROM brain_promotion_log LIMIT 1').get();
-  } catch {
-    return metrics;
-  }
-
   interface PromotionLogRow {
     id: string;
     observation_id: string;
     to_tier: string;
     score: number;
-    fulfilled_at: string | null;
+    text: string | null;
   }
 
-  // Fetch unfulfilled promotion log rows
-  let pending: PromotionLogRow[] = [];
-  try {
-    pending = typedAll<PromotionLogRow>(
-      nativeDb.prepare(`
-        SELECT id, observation_id, to_tier, score, fulfilled_at
-        FROM brain_promotion_log
-        WHERE fulfilled_at IS NULL
-          AND decided_by = 'composite-scorer'
-        ORDER BY score DESC
-        LIMIT 200
-      `),
-    );
-  } catch {
-    return metrics;
-  }
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const pending = typedAll<PromotionLogRow>(
+    nativeDb.prepare(`
+      SELECT id, observation_id, to_tier, score, json_extract(rationale_json, '$.text') AS text
+      FROM main.brain_promotion_log
+      WHERE ${WAITING}
+      ORDER BY score DESC, id
+      LIMIT ${PROMOTIONS_PER_RUN}
+    `),
+  );
+  const note = nativeDb.prepare(
+    `UPDATE brain_promotion_log
+     SET rationale_json = json_set(COALESCE(rationale_json, '{}'), ?, json(?)) WHERE id = ?`,
+  );
+  const fulfil = (id: string, how: string): void =>
+    void note.run('$.fulfilled', JSON.stringify({ at: now, note: how }), id);
 
   metrics.invocations = pending.length;
 
@@ -1485,48 +1471,51 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
   }
 
   const obsMap = new Map<string, ObsDetailRow>();
-  try {
-    const rows = typedAll<ObsDetailRow>(
-      nativeDb.prepare(
-        `SELECT id, type, title, narrative, created_at, citation_count
-         FROM brain_observations
-         WHERE id IN (${placeholders})${memoryEligibilityClause('observations')}`,
-      ),
-      ...obsIds,
-    );
-    for (const row of rows) {
-      obsMap.set(row.id, row);
-    }
-  } catch {
-    // If we can't fetch observations, nothing to promote
-    return metrics;
-  }
+  const rows = typedAll<ObsDetailRow>(
+    nativeDb.prepare(
+      `SELECT id, type, title, narrative, created_at, citation_count
+       FROM brain_observations
+       WHERE id IN (${placeholders})${memoryEligibilityClause('observations')}`,
+    ),
+    ...obsIds,
+  );
+  for (const row of rows) obsMap.set(row.id, row);
 
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const { checkHashDedup } = await import('./extraction-gate.js');
-
+  const open: PromotionLogRow[] = [];
+  const ask: PromotedText[] = [];
   for (const logRow of pending) {
     const obs = obsMap.get(logRow.observation_id);
+    const text = (obs?.narrative ?? obs?.title)?.trim();
     if (!obs) {
       metrics.rejected.other++;
-      continue;
-    }
-
-    const content = obs.narrative ?? obs.title;
-    if (!content?.trim()) {
+      fulfil(logRow.id, 'observation-ended');
+    } else if (!text) {
       metrics.rejected.no_narrative++;
-      // Mark as fulfilled with a rejection note so it won't be retried
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = 'no-narrative' WHERE id = ?`,
-          )
-          .run(now, logRow.id);
-      } catch {
-        /* column may not exist — skip */
-      }
+      fulfil(logRow.id, 'no-narrative');
+    } else {
+      open.push(logRow);
+      if (logRow.text === null)
+        ask.push({ id: obs.id, kind: logRow.to_tier, date: obs.created_at.slice(0, 10), text });
+    }
+  }
+  const lessons = ask.length > 0 ? await distil(ask) : new Map<string, string | null>();
+
+  const { checkHashDedup } = await import('./extraction-gate.js');
+
+  for (const logRow of open) {
+    const obs = obsMap.get(logRow.observation_id)!;
+    const content =
+      logRow.text ?? (lessons instanceof Map ? lessons.get(logRow.observation_id) : undefined);
+    if (content === undefined) {
+      metrics.waiting++;
       continue;
     }
+    if (content === null) {
+      metrics.rejected.no_lesson++;
+      fulfil(logRow.id, 'no-lesson');
+      continue;
+    }
+    if (logRow.text === null) note.run('$.text', JSON.stringify(content), logRow.id);
 
     metrics.candidates++;
 
@@ -1537,15 +1526,7 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
     const dedupResult = await checkHashDedup(projectRoot, content, targetTable);
     if (dedupResult.matched) {
       metrics.rejected.dedup_hash++;
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = 'dedup-hash' WHERE id = ?`,
-          )
-          .run(now, logRow.id);
-      } catch {
-        /* best-effort */
-      }
+      fulfil(logRow.id, 'dedup-hash');
       continue;
     }
 
@@ -1577,17 +1558,9 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
       if (stored) metrics.promoted++;
       else metrics.merged++;
 
-      // Mark log row as fulfilled
-      try {
-        nativeDb
-          .prepare(
-            `UPDATE brain_promotion_log SET fulfilled_at = ?, fulfillment_note = ? WHERE id = ?`,
-          )
-          .run(now, stored ? 'stored' : 'merged', logRow.id);
-      } catch {
-        /* best-effort — fulfilled_at column may not exist in older schema */
-      }
-    } catch {
+      fulfil(logRow.id, stored ? 'stored' : 'merged');
+    } catch (err) {
+      console.warn(`[consolidation] Step 3b: ${logRow.observation_id} was not stored:`, err);
       metrics.rejected.store_error++;
       // Do NOT mark as fulfilled so it can be retried
     }

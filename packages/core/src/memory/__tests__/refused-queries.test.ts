@@ -45,9 +45,7 @@ import { recordRefusedQueries } from './helpers/refused-queries.js';
  * Queries that are known to be refused, each with the task that repairs it. Take a line out with
  * its repair; do not add one without a task.
  */
-const KNOWN: ReadonlyArray<{ error: string; task: string }> = [
-  { error: 'no such column: fulfilled_at', task: 'T16912' },
-];
+const KNOWN: ReadonlyArray<{ error: string; task: string }> = [];
 
 const OLD = '2026-01-01 00:00:00';
 let tempDir: string;
