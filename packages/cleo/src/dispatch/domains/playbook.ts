@@ -404,14 +404,10 @@ async function buildDefaultDispatcher(): Promise<AgentDispatcher> {
       /* tier */ undefined,
       // T16853: a task has one worker at a time, so the next agent step waits for the last one. A
       // step that waited in vain is repeated by the runtime, but does not wait again.
-      false
+      waitedInVain.has(input.taskId)
         ? {}
         : {
             waitForWorker: {
-              onWait: ({ instanceId, pid }) =>
-                process.stderr.write(
-                  `Step ${input.nodeId} waits for worker ${instanceId} (process ${pid ?? 'unknown'}), which still works on ${input.taskId}.\n`,
-                ),
               onLimit: () => waitedInVain.add(input.taskId),
             },
           },
