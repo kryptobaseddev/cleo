@@ -801,15 +801,55 @@ async function syncJsonEventHook(
 export const LEGACY_OWNER_PARK_COMMAND =
   'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park';
 
-/** With no CLI, permit only a main dialog and make the lack of recovery visible. */
-export const MISSING_OWNER_CLI =
-  'case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac; ' +
+/** The question hook before T16862: every failure of the CLI kept the dialog closed. Recognised, too. */
+export const STRICT_OWNER_PARK_COMMAND =
+  'command -v cleo >/dev/null 2>&1 || { case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac; ' +
   `/usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2; ` +
-  'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0';
+  'echo "CLEO warning: cleo unavailable. Opening without saving the owner question." >&2; exit 0; }; ' +
+  LEGACY_OWNER_PARK_COMMAND;
 
-/** The hook refuses a subagent's question; a failed save only warns (T16711). Never pipe a permission decision to the harness. */
-export const NATIVE_OWNER_PARK_COMMAND =
-  `command -v cleo >/dev/null 2>&1 || { ${MISSING_OWNER_CLI}; }; ` + LEGACY_OWNER_PARK_COMMAND;
+/** What the person and the agent read when the CLI gave no answer. */
+const UNCONFIRMED_QUESTION =
+  'CLEO warning: the cleo hook gave no answer, so this owner question may not be stored. The dialog opens without it.';
+
+/**
+ * The shell command before a question dialog. Only a clear no of the CLI keeps the dialog closed:
+ * exit 2, or `cleo-refused` as its last word when its time limit ended it. When the CLI is missing, crashes or is killed, the dialog opens with a warning for the
+ * person and the agent; a subagent's stays closed, because it never asks the person (T16862).
+ *
+ * @param run - The CLI call with `--park`, as shell text; null when there is no CLI.
+ * @returns The command. Its stdout is hook JSON that never holds a permission decision.
+ */
+export function ownerParkCommand(run: string | null): string {
+  return [
+    'in=$(/bin/cat)',
+    ...(run === null
+      ? []
+      : [
+          `out=$(printf '%s' "$in" | ${run} --open-on-failure)`,
+          'c=$?',
+          `[ "$c" -eq 2 ] && exit 2`,
+          // The CLI was ended at its time limit and nobody sits there; the reason is on stderr.
+          'case "$out" in *cleo-refused) exit 2 ;; esac',
+          `[ "$c" -eq 0 ] && { printf '%s' "$out"; exit 0; }`,
+        ]),
+    'case "$CLEO_AGENT_ROLE" in worker|subagent) exit 2 ;; esac',
+    `printf '%s' "$in" | /usr/bin/grep -Eq '"agent_id"[[:space:]]*:[[:space:]]*"[^"]+' && exit 2`,
+    `printf '%s' '${JSON.stringify({
+      systemMessage: UNCONFIRMED_QUESTION,
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        additionalContext: UNCONFIRMED_QUESTION,
+      },
+    })}'`,
+    'exit 0',
+  ].join('; ');
+}
+
+/** The question hook of Claude Code. */
+export const NATIVE_OWNER_PARK_COMMAND = `${ownerParkCommand(
+  'cleo hook ask-enforce --provider claude-code --park',
+)} # cleo-owner-park`;
 
 /** Keep diagnostics visible when an answer could not be recorded. */
 export const NATIVE_OWNER_ANSWER_COMMAND =
@@ -819,10 +859,23 @@ export const NATIVE_OWNER_ANSWER_COMMAND =
 export const NATIVE_OWNER_WAIT_COMMAND =
   'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
 
-/** Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read. */
-export const NATIVE_PROMPT_WAIT_COMMAND =
+/** The prompt hook before T16862: it could say nothing. Recognised so an upgrade replaces it. */
+export const SILENT_PROMPT_WAIT_COMMAND =
   'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || exit 0 ;; esac; ' +
   NATIVE_OWNER_WAIT_COMMAND;
+
+/**
+ * Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read:
+ * one of an open dialog, or one of questions stored while nobody was there (T16862), which the hook
+ * then shows, so its stdout reaches Claude Code.
+ */
+export const PROMPT_MARKER_TEST =
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || [ -d "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID.stored" ] || exit 0 ;; esac; ';
+
+/** The prompt hook of Claude Code. */
+export const NATIVE_PROMPT_WAIT_COMMAND =
+  PROMPT_MARKER_TEST +
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code 2>/dev/null; exit 0 # cleo-owner-wait';
 
 /**
  * Add or refresh Claude Code's owner-question observers in a settings `hooks`
@@ -863,7 +916,10 @@ export function installQuestionObservers(hooks: Record<string, unknown>): boolea
           if (!isPlainObject(item)) continue;
           if (
             (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) ||
-            (event === 'PreToolUse' && item.command === LEGACY_OWNER_PARK_COMMAND)
+            (event === 'PreToolUse' &&
+              (item.command === LEGACY_OWNER_PARK_COMMAND ||
+                item.command === STRICT_OWNER_PARK_COMMAND)) ||
+            (event === 'UserPromptSubmit' && item.command === SILENT_PROMPT_WAIT_COMMAND)
           ) {
             item.command = command;
             if (event === 'PreToolUse' || event === 'PostToolUse') delete item.timeout;

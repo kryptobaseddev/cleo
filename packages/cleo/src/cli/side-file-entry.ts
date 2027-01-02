@@ -38,11 +38,27 @@ export const SIDE_FILE_LIMIT_MS = 8_000;
  *
  * @param ms - how long the process may still run.
  * @param pid - the process; this one by default.
+ * @returns Sets what the process says at its end: `err` on stderr, `out` on stdout (T16862).
  */
-export function limitRun(ms: number = SIDE_FILE_LIMIT_MS, pid: number = process.pid): void {
-  const code =
-    "const { workerData: w } = require('node:worker_threads'); setTimeout(() => process.kill(w.pid, 'SIGKILL'), w.ms)";
-  new Worker(code, { eval: true, workerData: { ms, pid } }).unref();
+export function limitRun(
+  ms: number = SIDE_FILE_LIMIT_MS,
+  pid: number = process.pid,
+): (last: { readonly err: string; readonly out: string }) => void {
+  const code = `
+    const { parentPort, workerData: w } = require('node:worker_threads');
+    const { writeSync } = require('node:fs');
+    let last;
+    parentPort.on('message', (words) => { last = words; });
+    setTimeout(() => {
+      try {
+        if (last) { writeSync(1, last.out); writeSync(2, last.err); }
+      } finally {
+        process.kill(w.pid, 'SIGKILL');
+      }
+    }, w.ms);`;
+  const guard = new Worker(code, { eval: true, workerData: { ms, pid } });
+  guard.unref();
+  return (last) => guard.postMessage(last);
 }
 
 type JsonObject = { readonly [key: string]: HookJsonValue };

@@ -93,6 +93,8 @@ export interface HookIo {
   readonly writeStderr: (text: string) => void;
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly cwd: string;
+  /** The process runs only this hook, so a time limit may end it. */
+  readonly ownProcess?: boolean;
 }
 
 /** Providers `cleo hook heavy-command` answers for. */
@@ -164,6 +166,7 @@ export function processHookIo(): HookIo {
     writeStderr: (text) => process.stderr.write(text),
     env: process.env,
     cwd: process.cwd(),
+    ownProcess: true,
   };
 }
 
@@ -1317,17 +1320,93 @@ function providerArg(rest: readonly string[]): string | undefined {
   return flag === -1 ? 'claude-code' : (rest[flag]?.split('=')[1] ?? rest[flag + 1]);
 }
 
+/** Longest the hook before a dialog may run: with the start of the process about ten seconds. */
+const PARK_LIMIT_MS = 9_000;
+
+/**
+ * A refusal at that limit. A process that a locked store blocks can only be killed, so it cannot
+ * exit with 2: the shell command of the hook (`ownerParkCommand`) takes this word on stdout for a no.
+ */
+const REFUSED_AT_LIMIT = 'cleo-refused';
+
+/** Tell the person and the agent something about a dialog that opens now (stderr of exit 0 reaches neither). */
+function warnAtDialog(io: HookIo, warning: string): void {
+  const text = `CLEO warning: ${warning}`;
+  io.writeStdout(
+    `${JSON.stringify({
+      systemMessage: text,
+      hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: text },
+    })}\n`,
+  );
+}
+
+/** An error as one line. */
+const oneLine = (err: unknown): string =>
+  (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
+
 /** Say why an owner question that opens now was not saved. */
 function warnQuestionNotSaved(io: HookIo, err: unknown): void {
-  const reason = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim();
-  io.writeStderr(
-    `CLEO warning: could not save the owner question: ${reason}. Opening without saving it.\n`,
+  warnAtDialog(
+    io,
+    `could not save the owner question: ${oneLine(err)}. Opening without saving it.`,
   );
+}
+
+/** Whether a hook input comes from a subagent, also when the rest of it cannot be read. */
+const isSubagentInput = (stdin: string, io: HookIo): boolean =>
+  io.env.CLEO_AGENT_ROLE === 'worker' ||
+  io.env.CLEO_AGENT_ROLE === 'subagent' ||
+  /"agent_id"\s*:\s*"[^"]/.test(stdin);
+
+/** What became of the question of a refused dialog. */
+type SavedQuestion = 'shown' | 'briefing' | { readonly notStored: string };
+
+/** Refuse a dialog where nobody sits (T16862), with what became of its question. */
+async function refuseDialog(io: HookIo, absent: string, saved: SavedQuestion): Promise<'away'> {
+  const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
+  io.writeStderr(`${dialogRefusal(absent, saved)}\n`);
+  return 'away';
+}
+
+/** Keep the questions of a refused dialog for the next input of the person; false when that failed. */
+async function rememberDialog(cwd: string, dialog: unknown, io: HookIo): Promise<boolean> {
+  const { rememberUnseen } = await import('@cleocode/core/harness/person-present.js');
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const { openQuestionsOfDialog } = await import('@cleocode/core/tasks/owner-ask.js');
+  const root = getProjectRoot(cwd);
+  return rememberUnseen(root, await openQuestionsOfDialog(root, dialog), io.env);
+}
+
+/** Show the person once what was stored while nobody was here (T16862). */
+async function showUnseen(cwd: string, input: Record<string, unknown>, io: HookIo): Promise<void> {
+  const { isPersonPrompt, unseenQuestions } = await import(
+    '@cleocode/core/harness/person-present.js'
+  );
+  if (!isPersonPrompt(input)) return;
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const unseen = await unseenQuestions(getProjectRoot(cwd), io.env);
+  if (!unseen) return;
+  if (unseen.forPerson !== null)
+    io.writeStdout(
+      `${JSON.stringify({
+        systemMessage: unseen.forPerson,
+        hookSpecificOutput: {
+          hookEventName: 'UserPromptSubmit',
+          additionalContext: unseen.forAgent,
+        },
+      })}\n`,
+    );
+  unseen.shown();
 }
 
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
-async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
+async function observeQuestion(
+  stdin: string,
+  io: HookIo,
+  atStop = false,
+  atLimit?: (last: { readonly err: string; readonly out: string }) => void,
+) {
   if (!stdin.includes('"hook_event_name"')) return false;
   let input: Record<string, unknown>;
   try {
@@ -1354,6 +1433,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     return 'unbound';
   const cwd = io.env.CLAUDE_PROJECT_DIR || io.cwd;
   if (boundary) {
+    if (event === 'UserPromptSubmit') await showUnseen(cwd, input, io).catch(() => undefined);
     // No tool id in these events. Only the bound main conversation can close a wait.
     const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
     const { finishAskToolQuestions } = await import('@cleocode/core/tasks/owner-ask.js');
@@ -1378,12 +1458,34 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     '@cleocode/core/tasks/owner-ask.js'
   );
   if (event === 'PreToolUse') {
+    const absent = await entry.nobodyHere(stdin, io.env);
+    // Known before anything is saved: where nobody sits, the time limit refuses, too (T16862).
+    const refuseAtLimit = async (saved: SavedQuestion) => {
+      if (!absent || !atLimit) return;
+      const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
+      atLimit({ err: `${dialogRefusal(absent, saved)}\n`, out: REFUSED_AT_LIMIT });
+    };
+    await refuseAtLimit({
+      notStored: `the store gave no answer within ${PARK_LIMIT_MS / 1000} seconds`,
+    });
     try {
-      const saved = await parkAskToolQuestions(cwd, io.env, input.tool_use_id, input.tool_input);
+      const saved = await parkAskToolQuestions(
+        cwd,
+        io.env,
+        input.tool_use_id,
+        input.tool_input,
+        absent === null,
+      );
       if (!saved) return 'unbound';
+      if (absent && saved !== 'empty') {
+        await refuseAtLimit('briefing');
+        const shown = await rememberDialog(cwd, input.tool_input, io).catch(() => false);
+        return refuseDialog(io, absent, shown ? 'shown' : 'briefing');
+      }
       if (saved === 'empty')
-        io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
+        warnAtDialog(io, 'no owner questions supplied. Opening without saving.');
     } catch (err) {
+      if (absent) return refuseDialog(io, absent, { notStored: oneLine(err) });
       // T16711: a question CLEO cannot save still reaches the owner.
       warnQuestionNotSaved(io, err);
     }
@@ -1418,7 +1520,8 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
 
 /**
  * `cleo hook ask-enforce` (T13420): the Stop hook in `./ask-enforce-entry.ts`.
- * Stop is advisory. Before a dialog, 2 refuses a subagent's question; a failed save only warns.
+ * Stop is advisory. Before a dialog, 2 refuses a subagent's question or one where nobody sits; every
+ * failure only warns, except that the time limit refuses, too, where nobody sits (T16862).
  */
 async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<number> {
   const entry = await import('./ask-enforce-entry.js');
@@ -1428,20 +1531,39 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     io.writeStderr(USAGE);
     return 1;
   }
+  const park = rest.includes('--park');
+  let stdin = '';
   try {
-    const stdin = await io.readStdin();
+    // An installed hook without this flag takes the end of the process for a no.
+    const atLimit =
+      rest.includes('--open-on-failure') && io.ownProcess
+        ? (await import('./side-file-entry.js')).limitRun(PARK_LIMIT_MS)
+        : undefined;
+    stdin = await io.readStdin();
     if (provider === 'claude-code') {
-      const observed = await observeQuestion(stdin, io);
-      if (rest.includes('--park')) {
-        if (observed === 'unbound') {
-          io.writeStderr(
-            'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
-          );
-          return 0;
-        }
-        if (observed === 'child')
+      const observed = await observeQuestion(stdin, io, false, atLimit);
+      if (park) {
+        if (observed === 'away') return 2;
+        if (observed === 'child' || isSubagentInput(stdin, io)) {
           io.writeStderr('Subagents must relay owner questions to the main session.\n');
-        return observed === 'parked' ? 0 : 2;
+          return 2;
+        }
+        if (observed === 'unbound') {
+          const absent = await entry.nobodyHere(stdin, io.env);
+          if (absent) {
+            await refuseDialog(io, absent, {
+              notStored: 'no main session is bound, or its question tool is unknown',
+            });
+            return 2;
+          }
+          warnAtDialog(
+            io,
+            'main session or ask tool unavailable. Opening without saving the question.',
+          );
+        }
+        if (observed === false)
+          warnQuestionNotSaved(io, 'the hook got no readable input from the harness');
+        return 0;
       }
       if (observed) return 0;
     }
@@ -1451,7 +1573,8 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
     if (answer.stderr !== '') io.writeStderr(answer.stderr);
     return answer.exitCode;
   } catch (err) {
-    if (rest.includes('--park')) {
+    if (park) {
+      if (isSubagentInput(stdin, io)) return 2;
       warnQuestionNotSaved(io, err);
       return 0;
     }

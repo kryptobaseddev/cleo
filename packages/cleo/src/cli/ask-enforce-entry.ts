@@ -238,6 +238,26 @@ export function askEnforceMode(env: Readonly<Record<string, string | undefined>>
   return value === 'off' || value === 'warn' ? value : 'block';
 }
 
+/**
+ * Why nobody sits at the session of a hook payload (T16862).
+ *
+ * @param stdin - The payload, which names the session file.
+ * @param env - Environment (mode, time limit).
+ * @returns The reason; null when a person is there, when nobody can tell, or when not enforcing.
+ */
+export async function nobodyHere(
+  stdin: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<string | null> {
+  if (askEnforceMode(env) !== 'block') return null;
+  const raw = JSON.parse(stdin) as HookJsonValue;
+  const transcript = isRecord(raw) ? str(raw.transcript_path) : undefined;
+  if (!transcript) return null;
+  const { personPresent } = await import('@cleocode/core/harness/person-present.js');
+  const { state, reason } = personPresent(transcript, env);
+  return state === 'away' ? reason : null;
+}
+
 /** The harness answer: what to print, and the exit code. */
 export interface StopHookAnswer {
   readonly stdout: string;
@@ -371,11 +391,10 @@ export async function askEnforceHook(
     stopHookActive: turn.stopHookActive,
     blocksThisTurn: turn.loopCount,
   });
-  return renderStopAnswer(
-    provider,
-    verdict,
-    askEnforceReason(verdict, lookup.toolFor(provider)),
-    mode,
-    turn,
-  );
+  const absent = verdict.verdict === 'block' ? await nobodyHere(stdin, env) : null;
+  // The dialog hook refuses where nobody sits, so this one must not ask for a dialog there (T16862).
+  const reason = absent
+    ? `Nobody is at this session: ${absent}. ${askEnforceReason(verdict, null)}`
+    : askEnforceReason(verdict, lookup.toolFor(provider));
+  return renderStopAnswer(provider, verdict, reason, mode, turn);
 }

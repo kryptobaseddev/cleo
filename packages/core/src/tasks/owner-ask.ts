@@ -385,6 +385,9 @@ const nativeQuestions = z.object({
     .max(4),
 });
 
+/** Marks a question whose dialog was refused or closed by itself, until the owner answers one (T16862). */
+const noAnswerKey = (decisionId: string): string => `owner_ask_no_answer:${decisionId}`;
+
 async function askToolContext(cwd: string, env: Env, callId?: string) {
   const { getProjectRoot } = await import('../paths.js');
   let root: string;
@@ -452,6 +455,7 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * @param env - Native and CLEO session bindings.
  * @param callId - Provider tool invocation ID.
  * @param input - The question tool input.
+ * @param opens - False when the dialog is refused: until one was answered, no relayed answer counts.
  * @returns True for a park, 'empty' for a lifecycle event without questions, false if unbound.
  * @remarks The transaction reuses only exact pending questions from the same session.
  * @example
@@ -459,7 +463,13 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * await parkAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input);
  * ```
  */
-export async function parkAskToolQuestions(cwd: string, env: Env, callId: string, input: unknown) {
+export async function parkAskToolQuestions(
+  cwd: string,
+  env: Env,
+  callId: string,
+  input: unknown,
+  opens = true,
+) {
   if (emptyAskToolInput.safeParse(input).success) {
     // Even a lifecycle-only call supersedes the previous dialog's callback.
     await finishAskToolQuestions(cwd, env);
@@ -484,10 +494,46 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
       const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
       if (!matches.length) pending.push(row);
       ids.push(row.id);
+      if (!opens) await tx.setMetaValue(noAnswerKey(row.id), true);
     }
-    await tx.setMetaValue(key, { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) });
+    // A refused dialog has no answer to wait for.
+    await tx.setMetaValue(
+      key,
+      !opens ? null : { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) },
+    );
   });
   return true;
+}
+
+/**
+ * Refuse a relayed answer to a question that was stored where nobody sits, until a dialog of it was
+ * answered.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question.
+ * @task T16862
+ */
+export async function markNobodyAnswered(projectRoot: string, decisionId: string): Promise<void> {
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  await (await getTaskAccessor(projectRoot)).setMetaValue(noAnswerKey(decisionId), true);
+}
+
+/**
+ * The open questions with the words of a dialog, which {@link parkAskToolQuestions} has saved.
+ *
+ * @param projectRoot - Project root.
+ * @param input - The question tool input.
+ * @returns Their D-record ids.
+ * @task T16862
+ */
+export async function openQuestionsOfDialog(
+  projectRoot: string,
+  input: unknown,
+): Promise<string[]> {
+  const words = new Set(askToolRequests(nativeQuestions.parse(input)).map((r) => r.question));
+  return (await openQuestions(projectRoot))
+    .filter((row) => words.has(questionText(row)))
+    .map((row) => row.id);
 }
 
 /**
@@ -524,6 +570,11 @@ export async function finishAskToolQuestions(
     if (!saved.success || (callId && saved.data.call !== call)) return false;
     await tx.setMetaValue(key, null);
     if (!callId || !response) return false;
+    // Claude Code can close an idle dialog itself and hands over what was marked. Nobody chose that.
+    if (typeof response === 'object' && 'afkTimeoutMs' in response) {
+      for (const id of saved.data.ids) await tx.setMetaValue(noAnswerKey(id), true);
+      return false;
+    }
     const result = z.object({ answers: z.record(z.string(), z.string()) }).safeParse(response);
     const posted = nativeQuestions.safeParse(input);
     if (
@@ -543,6 +594,17 @@ export async function finishAskToolQuestions(
       new Set(requests.map((r) => r.question)).size !== ids.length
     )
       return false;
+    // Each answered question is free for a relay, also where another session stored it. The others are not.
+    const open = await openQuestions(root);
+    for (const [index, request] of requests.entries()) {
+      if (!result.data.answers[posted.data.questions[index]!.question]?.trim()) continue;
+      for (const row of open)
+        if (
+          questionText(row) === request.question &&
+          isDeepStrictEqual(parseOptions(row), request.options)
+        )
+          await tx.setMetaValue(noAnswerKey(row.id), null);
+    }
     const brain = await getBrainAccessor(root);
     let complete = true;
     for (const [index, request] of requests.entries()) {
@@ -700,6 +762,19 @@ export async function answerOwner(
   );
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
+  if (
+    input.via === 'ask-tool' &&
+    (await (await getTaskAccessor(projectRoot)).getMetaValue(noAnswerKey(asked.id)))
+  ) {
+    // @sync-invariant none:input-shape an answer no dialog returned from a person is refused and writes nothing
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `No dialog of ${asked.id} was answered, so nobody chose "${chosen.label}"`,
+      {
+        fix: 'Leave it open. Ask it again in a dialog when the owner is there; that records the answer.',
+      },
+    );
+  }
   const task =
     taskId === null ? null : await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
   if (taskId !== null && task === null) {
