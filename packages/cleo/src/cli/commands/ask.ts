@@ -23,6 +23,7 @@ import {
   askOwner,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
+  prepareOwnerQuestionRelay,
   showOwnerQuestion,
 } from '@cleocode/core/tasks/owner-ask.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -61,17 +62,17 @@ export const askCommand = defineCommand({
     description:
       'Park a task on an owner question and continue with other work (ask <taskId> --request), ' +
       'record the owner answer and resume it (ask answer <decisionId> --option), ' +
-      'or read a question and its answer (ask show <decisionId>)',
+      'prepare its detached signed receipt (ask relay <decisionId>), or read the question (ask show <decisionId>)',
   },
   args: {
     target: {
       type: 'positional',
-      description: 'Task id to park, or `answer` or `show`',
+      description: 'Task id to park, or `answer`, `relay`, or `show`',
       required: true,
     },
     decision: {
       type: 'positional',
-      description: 'With `answer` or `show`: the question D-record id',
+      description: 'With `answer`, `relay`, or `show`: the question D-record id',
       required: false,
     },
     request: {
@@ -84,12 +85,20 @@ export const askCommand = defineCommand({
     via: {
       type: 'string',
       description:
-        'With `answer` from an agent: ask-tool (relayed from your ask tool) or mbx-owner (a signed mbx OWNER message)',
+        'With `answer` from an agent: ask-tool (relayed from your ask tool) or mbx-owner (the exact signed owner-question receipt)',
     },
     source: { type: 'string', description: 'With `--via mbx-owner`: the mbx message id' },
   },
   async run({ args }) {
     const target = String(args.target);
+    if (target === 'relay') {
+      if (typeof args.decision !== 'string') return invalid('cleo ask relay needs <decisionId>');
+      cliOutput(await prepareOwnerQuestionRelay(getProjectRoot(), args.decision), {
+        command: 'ask',
+        operation: 'ask.relay',
+      });
+      return;
+    }
     if (target === 'show') {
       if (typeof args.decision !== 'string') return invalid('cleo ask show needs <decisionId>');
       cliOutput(await showOwnerQuestion(getProjectRoot(), args.decision), {
