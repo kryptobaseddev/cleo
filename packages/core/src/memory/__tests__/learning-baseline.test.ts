@@ -613,7 +613,7 @@ describe('the other learning tables', () => {
     await applyStdpPlasticity(root);
   }
 
-  it('retrieval_log feeds the learned edge; plasticity_events feed the gate and the statistics', async () => {
+  it('retrieval_log feeds the learned edge and the gate; plasticity_events feed the statistics', async () => {
     const root = await openStore();
     const db = await brain(root);
     const edge = () =>
@@ -633,9 +633,12 @@ describe('the other learning tables', () => {
     await learnPair(root);
     expect(edge()).toBeGreaterThan(0);
     expect((await getPlasticityStats(root)).ltpCount).toBeGreaterThan(0);
-    // Two retrievals are enough to run, but the events mark them as handled.
+    // Two retrievals are enough to run, but these two are counted, whatever happens to the events
+    // (T16864).
     expect(await shouldRunPlasticity(root)).toBe(false);
     db.exec('DELETE FROM main.brain_plasticity_events');
+    expect(await shouldRunPlasticity(root)).toBe(false);
+    for (let i = 0; i < 2; i++) await logRetrieval(root, QUERY, PAIR, 'find', 100);
     expect(await shouldRunPlasticity(root)).toBe(true);
   });
 

@@ -44,6 +44,7 @@ const immediateRecords: ImmediateRecord[] = [];
 let originalSetImmediate: typeof setImmediate;
 
 vi.mock('../brain-lifecycle.js', () => ({
+  UNATTENDED_MAX_ENDED: 50,
   runConsolidation: vi.fn().mockResolvedValue({
     deduplicated: 0,
     qualityRecomputed: 0,

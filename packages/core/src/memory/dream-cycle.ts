@@ -323,8 +323,9 @@ async function dispatchDream(
 ): Promise<void> {
   const run = async (): Promise<void> => {
     try {
-      const { runConsolidation } = await import('./brain-lifecycle.js');
+      const { runConsolidation, UNATTENDED_MAX_ENDED } = await import('./brain-lifecycle.js');
       await runConsolidation(projectRoot, sessionId ?? null, 'scheduled', {
+        maxEnded: UNATTENDED_MAX_ENDED,
         shouldStop: stopOnLockLoss(lock),
       });
     } catch (err) {
@@ -456,7 +457,9 @@ export async function triggerManualDream(
   sessionId?: string | null,
 ): Promise<import('./brain-lifecycle.js').RunConsolidationResult> {
   const { runLockedConsolidation } = await import('./dream-lock.js');
-  return runLockedConsolidation(projectRoot, sessionId ?? null, 'manual');
+  return runLockedConsolidation(projectRoot, sessionId ?? null, 'manual', {
+    learnWeights: true,
+  });
 }
 
 // ============================================================================

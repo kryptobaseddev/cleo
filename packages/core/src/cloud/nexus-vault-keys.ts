@@ -80,8 +80,13 @@ import {
   type NexusCloudOptions,
   nexusCredentialWarnings,
 } from './nexus-cloud.js';
-import { redactNexusDeviceSecrets, type SealedNexusDevice } from './nexus-device.js';
+import {
+  NexusDeviceStore,
+  redactNexusDeviceSecrets,
+  type SealedNexusDevice,
+} from './nexus-device.js';
 import { ensureNexusDeviceCredential, nexusApiErrorToAccountError } from './nexus-enrol.js';
+import { checkedNexusRequest } from './nexus-receipt.js';
 import { NexusVaultState } from './nexus-vault-state.js';
 
 /**
@@ -196,8 +201,9 @@ function vaultConnectionOf(
     fetch: (input, init) => base(input, { ...init, signal: AbortSignal.timeout(timeoutMs) }),
     maxAttempts: 2,
   });
+  const who = { store: opts.deviceStore ?? new NexusDeviceStore(), device };
   const raw = <T>(method: string, path: string, schema: ResponseSchema<T>, body?: unknown) =>
-    http.request(method, path, schema, body);
+    checkedNexusRequest(who, http, method, path, schema, body);
   return {
     apiUrl,
     userId: device.userId,

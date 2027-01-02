@@ -151,6 +151,15 @@ function makeScorecard(overrides = {}) {
 }
 
 describe('scorecard pinned synthetic fixture (AC1)', () => {
+  it('meets the CLI acceptance minimums before starting a scorecard or cold replay', async () => {
+    const { EPIC_MIN_AC, TASK_MIN_AC } = await import(
+      '../../packages/core/src/tasks/epic-enforcement.ts'
+    );
+    const { epics, tasks } = generateSyntheticDataset();
+    for (const epic of epics) expect(epic.acceptance.length).toBeGreaterThanOrEqual(EPIC_MIN_AC);
+    for (const task of tasks) expect(task.acceptance.length).toBeGreaterThanOrEqual(TASK_MIN_AC);
+  });
+
   it('generates a deterministic dataset with a pinned SHA-256 hash', () => {
     const a = generateSyntheticDataset();
     const b = generateSyntheticDataset();
