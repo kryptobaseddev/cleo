@@ -805,7 +805,8 @@ it.each([
         const note = await read();
         expect(note).toMatchObject({ handoffState: 'held', holds: { total: 1 } });
         expect(note?.text.startsWith(`Held by T001: ${hold} `)).toBe(true);
-        expect(note?.text).not.toContain('Unverified');
+        expect(note?.text).toContain('Do not follow: PR #317');
+        expect(note?.text).not.toMatch(/Drifted|Unverified/);
       }
     }
     // This caller is not a verified lead, so its new handoff retires nothing (T15717).
@@ -929,4 +930,11 @@ it.each([
       },
     },
   });
+  await update('--note', 'STOP the release');
+  for (const read of [latest.board, latest.briefing]) {
+    expect(await read()).toMatchObject({
+      handoffState: 'held',
+      text: expect.stringContaining('Drifted, do not follow: PR #317'),
+    });
+  }
 });

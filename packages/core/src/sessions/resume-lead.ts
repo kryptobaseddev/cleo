@@ -1195,8 +1195,9 @@ async function checkpointPreview(
       ? `task ${saved.sourceTaskIds[1]} (${saved.taskStatus})`
       : `PR #${saved.prNumber}`;
   const count = blockers.length;
+  const holdWarning = checked.success ? 'Do not follow:' : 'Drifted, do not follow:';
   const preview = {
-    text: `${held ? 'Drifted, do not follow:' : older ? 'Saved by an older version, PR heads not checked:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
+    text: `${held ? holdWarning : older ? 'Saved by an older version, PR heads not checked:' : checked.success ? 'Unverified' : 'Drifted, verify before acting:'} ${target}, ${count} blocker${count === 1 ? '' : 's'}.`,
     handoffState,
     // Its own field: the cause must never take a blocker's room in the text.
     ...(checked.cause && { driftCause: checked.cause }),
