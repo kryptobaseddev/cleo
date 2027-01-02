@@ -597,6 +597,39 @@ async function checkEmptyStoreBackups(projectRoot: string, dbPath: string): Prom
   };
 }
 
+// A retained source can contain rows that never made it into the shared store.
+function retainedSignalDockWarning(cleoDir: string): string | null {
+  const path = join(cleoDir, 'signaldock.db');
+  if (!existsSync(path)) return null;
+  const warning =
+    'Legacy signaldock.db may contain unimported data. Keep the original files and reconcile ' +
+    'with cleo.db on a copy.';
+  if (!databaseSyncCtor) return warning;
+  try {
+    const db = new databaseSyncCtor(path, { readOnly: true });
+    try {
+      const tables = db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_signaldock%'",
+        )
+        .get();
+      const mode = db.prepare('PRAGMA journal_mode').get();
+      let version = 'unknown';
+      try {
+        const meta = db.prepare("SELECT value FROM _signaldock_meta WHERE key = 'schema_version'");
+        version = String(meta.get()?.value ?? version);
+      } catch {
+        // Older sources have no metadata table.
+      }
+      return `${warning} Found ${tables?.count} tables, ${mode?.journal_mode}, v${version}.`;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return `${warning} Unable to read the legacy schema.`;
+  }
+}
+
 /** Run system health checks (SQLite-first per ADR-006). */
 export async function getSystemHealth(
   projectRoot: string,
@@ -709,59 +742,12 @@ export async function getSystemHealth(
     }
   }
 
-  // Check signaldock.db with schema health (local agent messaging per T225)
-  const sdDbPath = join(cleoDir, 'signaldock.db');
-  if (existsSync(sdDbPath)) {
-    try {
-      const { DatabaseSync: SdDb } = _require('node:sqlite') as {
-        DatabaseSync: new (
-          path: string,
-        ) => {
-          prepare(sql: string): { get(...args: unknown[]): unknown };
-          close(): void;
-        };
-      };
-      const sdDb = new SdDb(sdDbPath);
-      try {
-        const tables = sdDb
-          .prepare(
-            "SELECT COUNT(*) as count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_signaldock%'",
-          )
-          .get() as { count: number };
-        const journalMode = sdDb.prepare('PRAGMA journal_mode').get() as {
-          journal_mode: string;
-        };
-        let schemaVersion = 'unknown';
-        try {
-          const meta = sdDb
-            .prepare("SELECT value FROM _signaldock_meta WHERE key = 'schema_version'")
-            .get() as { value: string } | undefined;
-          schemaVersion = meta?.value ?? 'unknown';
-        } catch {
-          /* meta table may not exist */
-        }
-        checks.push({
-          name: 'signaldock_db',
-          status: tables.count >= 20 ? 'pass' : 'warn',
-          message: `signaldock.db: ${tables.count} tables, ${journalMode.journal_mode}, v${schemaVersion}`,
-        });
-      } finally {
-        sdDb.close();
-      }
-    } catch {
-      checks.push({
-        name: 'signaldock_db',
-        status: 'pass',
-        message: `signaldock.db: ${statSync(sdDbPath).size} bytes`,
-      });
-    }
-  } else {
-    checks.push({
-      name: 'signaldock_db',
-      status: 'warn',
-      message: 'signaldock.db not found. Run: cleo init',
-    });
-  }
+  const retained = retainedSignalDockWarning(cleoDir);
+  checks.push({
+    name: 'signaldock_db',
+    status: retained ? 'warn' : 'pass',
+    message: retained ?? 'No legacy SignalDock file is required.',
+  });
 
   // Check config.json (config remains JSON per ADR-006)
   const configPath = join(cleoDir, 'config.json');
@@ -1848,6 +1834,8 @@ export async function coreDoctorReport(projectRoot: string): Promise<DoctorRepor
   // E6-L1 (T11521): tasks domain consolidated into `cleo.db`.
   const dbPath = join(cleoDir, 'cleo.db');
   const dbExists = existsSync(dbPath);
+  const retained = retainedSignalDockWarning(cleoDir);
+  if (retained) checks.push({ check: 'signaldock_db', status: 'warning', message: retained });
   const dbSize = await fileSize(dbPath);
   checks.push({
     check: 'tasks_db',
