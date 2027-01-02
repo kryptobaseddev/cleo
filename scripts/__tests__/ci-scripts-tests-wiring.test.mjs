@@ -130,6 +130,29 @@ describe('gh#1403 — the scripts test project is reachable from CI', () => {
     expect(jobBlock(ci, 'scripts-tests')).toMatch(/__tests__\/\$\(basename/);
   });
 
+  it('selects benchmark tests when only their input scripts change', () => {
+    const { steps } = parseYaml(ci).jobs['scripts-tests'];
+    const { run } = steps.find((step) => step.id === 'select');
+    const select = run.slice(run.indexOf('SELECTED=""'), run.indexOf('COUNT='));
+    const changed = [
+      'scripts/bench/brain-recall.mjs',
+      'scripts/bench/agentmbx-transport.mjs',
+      'scripts/bench/scorecard-fixture.mjs',
+      'scripts/bench/scorecard.mjs',
+    ];
+    const result = spawnSync('bash', ['-eu', '-c', select + 'echo "$SELECTED"'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, CHANGED: changed.join('\n') },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout.trim().split('\n')).toEqual([
+      'scripts/__tests__/agentmbx-transport-bench.test.mjs',
+      'scripts/__tests__/brain-recall-bench.test.mjs',
+      'scripts/__tests__/scorecard.test.mjs',
+    ]);
+  });
+
   it('builds before running, or a test that spawns a script cannot pass', () => {
     // The job installed but never built. Several scripts/ tests spawn a script
     // that imports `@cleocode/core`'s built output: lint-changesets.mjs exits 2
