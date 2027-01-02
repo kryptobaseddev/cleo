@@ -197,7 +197,6 @@ module.exports = function defineGrammar(dialect) {
       )),
 
       assignment_expression: $ => prec.right('assign', seq(
-        optional('using'),
         field('left', choice($.parenthesized_expression, $._lhs_expression)),
         '=',
         field('right', $.expression),
@@ -480,6 +479,21 @@ module.exports = function defineGrammar(dialect) {
         $.interface_declaration,
         $.import_alias,
         $.ambient_declaration,
+        $.using_declaration,
+      ),
+
+      // As in tree-sitter-javascript 0.25.0 (MIT). Only a plain name can follow,
+      // so `using[a] = b` stays an assignment to a member.
+      using_declaration: $ => seq(
+        field('kind', choice('using', seq('await', 'using'))),
+        commaSep1(alias($._using_declarator, $.variable_declarator)),
+        $._semicolon,
+      ),
+
+      _using_declarator: $ => seq(
+        field('name', $.identifier),
+        field('type', optional($.type_annotation)),
+        $._initializer,
       ),
 
       type_assertion: $ => prec.left('unary', seq(
@@ -1089,6 +1103,7 @@ module.exports = function defineGrammar(dialect) {
         'object',
         'new',
         'readonly',
+        'using',
         previous,
       ),
     },
