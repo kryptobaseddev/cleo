@@ -36,7 +36,7 @@ import {
 } from 'node:fs';
 import { createRequire, isBuiltin, registerHooks } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import type {
   AkbExportOptions,
   AkbPilotEngine,
@@ -45,12 +45,10 @@ import type {
   AkbStore,
   AkbTables,
 } from '@cleocode/contracts/memory/akb-engine.js';
+import { AKB_ENGINE_FILE } from './akb-engine-place.js';
 
 /** Trusted pin, kept in code so that it cannot change together with the file. */
 const SHA256 = '9b42c2688165548ae928cdfe0f6da5039715444a81ee9c8e14c74a259e9bae96';
-
-/** The same place from `src` and from `dist`. */
-const FILE = fileURLToPath(new URL('../../../vendor/akb/engine-file.mjs', import.meta.url));
 
 /** The one folder that may hold AKB stores, under the CLEO home. */
 const STORES = 'akb-pilot';
@@ -96,11 +94,11 @@ function runCheckedBytes(): VendoredEngine {
   let bytes: Buffer;
   try {
     // Node resolves links too, so the hook below must know the real path.
-    file = realpathSync(FILE);
+    file = realpathSync(AKB_ENGINE_FILE);
     bytes = readFileSync(file);
   } catch (cause) {
     throw new Error(
-      `Cannot read the AKB engine at ${FILE}. The published package leaves it out: run the memory pilot from a source checkout, or set brain.backend to sqlite.`,
+      `Cannot read the AKB engine at ${AKB_ENGINE_FILE}. The published package leaves it out: run the memory pilot from a source checkout, or set brain.backend to sqlite.`,
       { cause },
     );
   }
