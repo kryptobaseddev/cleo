@@ -1603,6 +1603,33 @@ afterEach(() => {
 
 const b64 = (b: Buffer) => b.toString('base64');
 
+/** git in `m`'s project, with no user hooks, signing or ambient repository. */
+const git = (m: Machine, ...args: string[]) =>
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.email=vault@test.invalid',
+      '-c',
+      'user.name=vault test',
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'core.hooksPath=/dev/null',
+      ...args,
+    ],
+    {
+      cwd: m.root,
+      encoding: 'utf8',
+      env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))),
+    },
+  );
+const commit = (m: Machine, ...rels: string[]) => {
+  if (!fs.existsSync(path.join(m.root, '.git'))) git(m, 'init', '-q');
+  git(m, 'add', '--', ...rels.map((r) => `.cleo/${r}`));
+  git(m, 'commit', '-q', '-m', 'track');
+};
+
 async function machine(name: string, deviceId: string, replicaId: string): Promise<Machine> {
   const home = path.join(base, name, 'cleo-home');
   const configHome = path.join(base, name, 'config');
@@ -4246,33 +4273,6 @@ describe('cloud vault round 4 (#1773)', () => {
     exec(m, `INSERT INTO tasks_tasks (id, title) VALUES ('${id}', 'new')`);
   const warning = (r: { warnings: Array<{ code: string; message: string }> }, code: string) =>
     r.warnings.find((w) => w.code === code);
-  /** git in `m`'s project, with no user hooks, signing or ambient repository. */
-  const git = (m: Machine, ...args: string[]) =>
-    execFileSync(
-      'git',
-      [
-        '-c',
-        'user.email=vault@test.invalid',
-        '-c',
-        'user.name=vault test',
-        '-c',
-        'commit.gpgsign=false',
-        '-c',
-        'core.hooksPath=/dev/null',
-        ...args,
-      ],
-      {
-        cwd: m.root,
-        encoding: 'utf8',
-        env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_'))),
-      },
-    );
-  const commit = (m: Machine, ...rels: string[]) => {
-    if (!fs.existsSync(path.join(m.root, '.git'))) git(m, 'init', '-q');
-    git(m, 'add', '--', ...rels.map((r) => `.cleo/${r}`));
-    git(m, 'commit', '-q', '-m', 'track');
-  };
-
   it('R4PROBE-7: a plain pull never deletes or overwrites a git-tracked path (T13019)', async () => {
     const { a, b } = await twoMachines();
     await on(a, () => pushNexusVault(vopts(a)));
@@ -6561,6 +6561,60 @@ describe('sync enable push: the genesis checkpoint (T12343 S4-1b)', () => {
     link(b);
     return { b, bDb };
   }
+
+  it('T15956 syncs the owner journal from a linked checkout and keeps replica checks', async () => {
+    const { autoCloudSync } = await import('../auto-sync.js');
+    const { m, dbPath } = await journalMachine();
+    process.env['CLEO_NEXUS_API_URL'] = API;
+    await on(m, () => enableSyncPush(vopts(m)));
+    commit(m, 'project-id');
+    const checkout = path.join(base, 'linked-checkout');
+    git(m, 'worktree', 'add', '-q', '--detach', checkout, 'HEAD');
+
+    const sync = (projectRoot: string) => cloudSync(vopts(m, { projectRoot, scope: 'project' }));
+    await on(m, async () => {
+      (await storeOf(dbPath)).exec(
+        "UPDATE tasks_tasks SET title = 'changed on owner' WHERE id = 'T1'",
+      );
+    });
+    await on(m, async () => {
+      // Let the gitlink choose the store. A test pin would hide the path mismatch.
+      delete process.env['CLEO_DIR'];
+      const outcome = await autoCloudSync(checkout, 'tick', {
+        env: {},
+        admit: async () => ({ release: async () => {} }),
+        sync: async (root) => {
+          const result = await sync(root);
+          expect
+            .soft(result.streams)
+            .toMatchObject([{ streamId: STREAM, status: 'synced', sent: 1, refused: null }]);
+          return result;
+        },
+      });
+      expect.soft(outcome).toBe('synced');
+      // A resolved call can still contain a failed project stream.
+      expect.soft(fake.stream(STREAM).segments).toHaveLength(1);
+      const { streams } = await sync(checkout);
+      expect(streams).toMatchObject([
+        { scope: 'project', streamId: STREAM, status: 'synced', sent: 0, refused: null },
+      ]);
+      expect(fake.stream(STREAM).segments).toHaveLength(1);
+
+      fake.replicas.get(REMOTE_PROJECT)?.set(REPLICA_A, DEVICE_A);
+      link({ ...m, replicaId: REPLICA_A });
+      const mismatch = await sync(checkout);
+      expect(mismatch.streams).toMatchObject([
+        { status: 'failed', refused: expect.stringContaining('E_NEXUS_SYNC_REFUSED') },
+      ]);
+      link(m);
+      const db = await storeOf(dbPath);
+      setSyncFlag(db, 'sync.push', false);
+      setSyncFlag(db, 'sync.pull', false);
+      expect((await failure(sync(checkout))).code).toBe('E_SYNC_DISABLED');
+      expect(fake.stream(STREAM).segments).toHaveLength(1);
+      expect(fs.existsSync(path.join(checkout, '.cleo', 'cleo.db'))).toBe(false);
+    });
+  });
 
   it('released (T13549): login leaves a linked project syncing on A, and a second device that logs in joins', async () => {
     const { m: a, dbPath: aDb } = await journalMachine('a', { bare: true });

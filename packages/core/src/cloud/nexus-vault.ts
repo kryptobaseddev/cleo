@@ -106,7 +106,13 @@ import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
 import { shellQuote } from '../lib/shell-quote.js';
 import { currentDeviceId } from '../nexus/path-map.js';
-import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
+import {
+  allocateScratch,
+  getCleoHome,
+  releaseScratch,
+  resolveOrCwd,
+  resolveStoreOwnerRoot,
+} from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
 import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
 import {
@@ -3902,9 +3908,14 @@ async function syncOneStream(
 ): Promise<CloudSyncStreamResult> {
   let session: StreamSession;
   try {
+    const target = { ...opts, scope };
+    // A linked checkout shares the owner's journal. Checkpoints keep their snapshot target.
+    if (scope === 'project' && mode === 'sync') {
+      target.projectRoot = resolveStoreOwnerRoot(path.resolve(resolveOrCwd(opts.projectRoot)));
+    }
     session = {
       ...shared,
-      t: await resolveTarget(shared.conn, shared.key.masterKey, { ...opts, scope }, 'push'),
+      t: await resolveTarget(shared.conn, shared.key.masterKey, target, 'push'),
     };
   } catch (err) {
     if (err instanceof NexusAccountError && NOT_ATTACHED_CODES.has(err.code)) {
