@@ -28,6 +28,7 @@ import {
   appendFileSync,
   closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -1206,20 +1207,13 @@ export function acquireHeartbeatLock(
   }
   let token = '';
   let acquiredAt = 0;
-  const writeOwnLock = (): boolean => {
+  const prepareToken = (): void => {
     acquiredAt = Math.max(0, Math.trunc(now()));
     token = buildLockToken(acquiredAt, scope, readStartTime);
-    try {
-      const fd = openSync(lock, 'wx');
-      try {
-        writeFileSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      return true;
-    } catch {
-      return false;
-    }
+  };
+  const writeOwnLock = (): boolean => {
+    writeFileSync(lock, token, { flag: 'wx' });
+    return true;
   };
   let reclaimedParsed: ParsedLockToken | null = null;
   let reclaimedReason: MergeSweepReclaimedLock['reason'] | null = null;
@@ -1242,8 +1236,11 @@ export function acquireHeartbeatLock(
         judged,
         () => {
           const rechecked = checkStale();
-          if (rechecked !== null) reclaimedReason = rechecked;
-          return rechecked !== null;
+          if (rechecked === null) return false;
+          reclaimedReason = rechecked;
+          // Probe our start time while the old lock still occupies the path.
+          prepareToken();
+          return true;
         },
         writeOwnLock,
       );
@@ -1252,8 +1249,13 @@ export function acquireHeartbeatLock(
     } catch {
       return null;
     }
-  } else if (!writeOwnLock()) {
-    return null;
+  } else {
+    prepareToken();
+    try {
+      withLockSync(lock + '.takeover', writeOwnLock, { waitMs: 0 });
+    } catch {
+      return null;
+    }
   }
   // T14139: a third party may have swapped the lock between our steal and our
   // create; sweep only if the lock path holds our own token.
@@ -1272,8 +1274,15 @@ export function acquireHeartbeatLock(
   }
   const heartbeat = setInterval(() => {
     try {
-      const refreshed = new Date();
-      utimesSync(lock, refreshed, refreshed);
+      withLockSync(
+        lock + '.takeover',
+        () => {
+          if (!lockHolds(lock, token)) return;
+          const refreshed = new Date();
+          utimesSync(lock, refreshed, refreshed);
+        },
+        { waitMs: 0 },
+      );
     } catch {
       // A lost lock is noticed at release.
     }
@@ -1288,7 +1297,9 @@ export function acquireHeartbeatLock(
       activeHeartbeatLocks.delete(entry);
       if (activeHeartbeatLocks.size === 0) uninstallHeartbeatExitHooks();
       try {
-        if (lockHolds(lock, token)) unlinkSync(lock);
+        withLockSync(lock + '.takeover', () => {
+          if (lockHolds(lock, token)) unlinkSync(lock);
+        });
       } catch {
         // Already gone or taken over: nothing of ours to remove.
       }
@@ -1340,9 +1351,15 @@ export function stealStaleLock(
     return withLockSync(
       lock + '.takeover',
       () => {
-        if (!lockHolds(lock, judged) || !stillStale()) return false;
+        if (!stillStale() || !lockHolds(lock, judged)) return false;
         const aside = `${lock}.reclaimed.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
         renameSync(lock, aside);
+        // Older clients can still replace the file outside the guard. Never overwrite a successor.
+        if (!lockHolds(aside, judged)) {
+          linkSync(aside, lock);
+          unlinkSync(aside);
+          return false;
+        }
         try {
           unlinkSync(aside);
         } catch {
@@ -1441,7 +1458,7 @@ export function claimMergeRefresh(storeRoot: string, prNumber: number): string |
       throw err;
     }
   };
-  if (create()) return token;
+  if (withLockSync(slot + '.takeover', create)) return token;
   try {
     const held = readFileSync(slot, 'utf-8');
     const stale = (): boolean => refreshSlotStale(slot, held);
@@ -1463,9 +1480,13 @@ export function claimMergeRefresh(storeRoot: string, prNumber: number): string |
 export function holdMergeRefresh(storeRoot: string, prNumber: number, token: string): () => void {
   const slot = refreshSlotPath(storeRoot, prNumber);
   const mine = `${token} ${process.pid}`;
-  if (lockHolds(slot, token)) writeFileSync(slot, mine);
+  withLockSync(slot + '.takeover', () => {
+    if (lockHolds(slot, token)) writeFileSync(slot, mine);
+  });
   return () => {
-    if (lockHolds(slot, mine) || lockHolds(slot, token)) unlinkSync(slot);
+    withLockSync(slot + '.takeover', () => {
+      if (lockHolds(slot, mine) || lockHolds(slot, token)) unlinkSync(slot);
+    });
   };
 }
 
