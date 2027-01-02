@@ -3366,6 +3366,52 @@ describe('re-review fixes (#2555 at d95a2597c)', () => {
     b?.();
   });
 
+  it('T15425: a late release and an exclusive creator cannot give a reclaimer a second win', () => {
+    const lock = lockPath();
+    writeFileSync(lock, 'slow');
+    const replace = vi.fn(() => {
+      // A client from before the guard releases while the last heartbeat check is in flight.
+      rmSync(lock);
+      writeFileSync(lock, 'successor', { flag: 'wx' });
+      return true;
+    });
+    const start = vi.fn(() => true);
+    expect(stealStaleLock(lock, 'slow', replace, start)).toBe(false);
+    expect(replace).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(readFileSync(lock, 'utf8')).toBe('successor');
+  });
+
+  it('T15425: a free-path creator cannot enter a takeover between rename and create', () => {
+    const lock = lockPath();
+    writeFileSync(lock, 'slow');
+    let contender: ReturnType<typeof acquireHeartbeatLock> = null;
+    const won = stealStaleLock(lock, 'slow', undefined, () => {
+      contender = acquireHeartbeatLock(lock, MERGE_SWEEP_LOCK_STALE_MS);
+      writeFileSync(lock, 'reclaimer', { flag: 'wx' });
+      return true;
+    });
+    expect(won).toBe(true);
+    expect(contender).toBeNull();
+    expect(readFileSync(lock, 'utf8')).toBe('reclaimer');
+  });
+
+  scopedIt('T15425: reads the new owner start time before moving the stale lock', () => {
+    const lock = lockPath();
+    const old = sweepToken(912349);
+    writeFileSync(lock, old);
+    const readStartTime = vi.fn(() => readFileSync(lock, 'utf8'));
+    const release = acquireHeartbeatLock(lock, MERGE_SWEEP_LOCK_STALE_MS, Date.now, () => 'gone', {
+      readStartTime,
+    });
+    try {
+      expect(release).not.toBeNull();
+      expect(readStartTime).toHaveReturnedWith(old);
+    } finally {
+      release?.();
+    }
+  });
+
   it('a PR waiting on verdicts backs off without gh calls, and is re-judged at once when a verdict lands', async () => {
     const id = await seedTask(['only criterion']);
     const merged = pr(60, `Closes: ${id} AC1`);
@@ -4466,10 +4512,8 @@ describe('merge sweep lock recovery, PID-reuse guard, exit cleanup and reporting
       const losers = parsed.filter((p) => !p.won);
       expect(winners).toHaveLength(1);
       expect(losers).toHaveLength(1);
-      // One racer can clear the dead lock and the other take the free path first. The one that
-      // cleared it then lost, and only a winner reports a reclaim, so there may be no note.
-      for (const { reclaimed } of parsed)
-        if (reclaimed) expect(reclaimed).toMatchObject({ reason: 'pid-dead', pid: dead.pid });
+      expect(winners[0]?.reclaimed).toMatchObject({ reason: 'pid-dead', pid: dead.pid });
+      expect(losers[0]?.reclaimed).toBeFalsy();
       expect(existsSync(lockPath())).toBe(false);
     },
     30_000,
