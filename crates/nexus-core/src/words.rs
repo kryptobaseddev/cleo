@@ -407,7 +407,7 @@ fn joins(before: &str, behind: &str) -> bool {
     before.ends_with(is_ascii_part) && behind.starts_with(is_ascii_part)
 }
 
-/// Quotes of shells, and those that PowerShell takes for the same.
+/// Quotes of shells, and those that `PowerShell` takes for the same.
 const QUOTES: &[char] = &[
     '"', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{201C}', '\u{201D}', '\u{201E}',
 ];
@@ -477,7 +477,10 @@ impl Collector {
         self.add_words(text);
         // `<my-button>` can be the component `MyButton`, and `max-pool-size` or
         // `--dry-run` a name of code in a setting, a script or a text.
-        self.add_words(&text.replace('-', ""));
+        let parts = text.split(|one: char| one != '-' && !is_part_of_word(one));
+        for dashed in parts.filter(|part| part.contains('-')) {
+            self.add_words(&dashed.replace('-', ""));
+        }
         let resolved = if text.contains(sign) {
             let resolved = self.writing.resolved(text)?;
             self.add_words(&resolved);

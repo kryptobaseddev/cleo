@@ -428,6 +428,44 @@ fn reflection_is_a_doubt_near_the_call() {
 }
 
 #[test]
+fn who_is_given_a_symbol_may_call_it() {
+    let all = resolved(&[
+        (
+            "a.rs",
+            "#[napi]\nfn out() {}\n#[no_mangle]\nextern \"C\" fn old() {}\n#[test]\nfn plain() {}\n#[serde(default = \"own\")]\nstruct A;\nfn own() {}\n",
+        ),
+        (
+            "a.py",
+            "@app.route('/')\ndef page(): pass\n\nclass Shop:\n    @staticmethod\n    def sell(): pass\n    def other(self): pass\n\npatch('a.Shop.sell')\n",
+        ),
+        (
+            "A.java",
+            "@Controller class A { void list() {} }\nclass B { @Override public void run() {} @Bean void make() {} }\n",
+        ),
+        ("a.rb", "def sell; end\ndef stay; end\ncall(:sell)\n"),
+    ]);
+    let doubts = |id: &str| all.graph.doubts(&all.scan, all.node(id));
+    for id in [
+        "a.rs::out",
+        "a.rs::old",
+        "a.py::page",
+        "A.java::A.list",
+        "A.java::B.make",
+    ] {
+        assert!(doubts(id).is_decorated, "{id}");
+    }
+    for id in ["a.rs::plain", "a.py::Shop.sell", "A.java::B.run"] {
+        assert!(!doubts(id).is_decorated, "{id}");
+    }
+    for id in ["a.rs::own", "a.py::Shop.sell", "a.rb::sell"] {
+        assert_eq!(doubts(id).texts.len(), 1, "{id}");
+    }
+    for id in ["a.rs::plain", "a.py::Shop.other", "a.rb::stay"] {
+        assert!(doubts(id).is_clear(), "{id}: {:?}", doubts(id));
+    }
+}
+
+#[test]
 fn a_text_mentions_a_name_and_a_setting_may_use_it() {
     let check = |path: &'static str, text: &'static str| {
         let all = resolved(&[("a.ts", "export class Shop { save() {} }\n"), (path, text)]);
@@ -989,7 +1027,7 @@ fn nobody_is_only_said_when_everything_was_read() {
         let doubts = all.graph.doubts(&all.scan, all.node("a.ts::target"));
         (all.users("a.ts::target"), doubts)
     };
-    let (users, doubts) = check(&[("b.ts", "// target\nconst a = 'target';\n")]);
+    let (users, doubts) = check(&[("b.ts", "// target\nconst a = 'the target';\n")]);
     assert!(
         users.is_empty() && doubts.is_clear(),
         "{users:?} {doubts:?}"
@@ -1005,6 +1043,7 @@ fn nobody_is_only_said_when_everything_was_read() {
         ("b.ts", "target();\n"),
         ("b.ts", "import { target } from './gone';\ntarget();\n"),
         ("b.ts", "function f(x) { x.target(); }\n"),
+        ("b.ts", "const handlers = ['a.target'];\n"),
         ("Makefile", "all: target\n"),
     ] {
         let (users, doubts) = check(&[(path, source)]);

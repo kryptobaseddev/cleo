@@ -460,6 +460,9 @@ pub struct FileFacts {
     pub type_uses: Vec<TypeUse>,
     /// Groups of symbols for [`Binding::Ambiguous`].
     pub candidates: Vec<Vec<SymbolIndex>>,
+    /// Names and paths of names that stand alone in a text, step by step: `sell`
+    /// in `Pick<Shop, 'sell'>`. They may be uses that no reader knows.
+    pub texts: Vec<NameId>,
     /// Uses that could reach more than a name says.
     pub dynamic: Vec<DynamicUse>,
     /// Calls of something that has no name, such as `handlers[key]()`.
@@ -577,6 +580,7 @@ impl FileFacts {
         for one in &mut self.type_uses {
             visit(&mut one.name);
         }
+        self.texts.iter_mut().for_each(&mut visit);
         for one in &mut self.dynamic {
             receiver(&mut one.receiver, &mut visit);
             one.source.iter_mut().for_each(&mut visit);

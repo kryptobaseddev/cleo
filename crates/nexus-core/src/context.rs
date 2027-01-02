@@ -284,6 +284,8 @@ pub(crate) struct Context<'t> {
     heads: FxHashMap<(u32, NameId), u32>,
     declared: Vec<Declared>,
     references: Vec<Reference>,
+    /// Names in texts that were noted already.
+    texts: FxHashSet<NameId>,
     handled: FxHashSet<(u32, u32)>,
     /// Names that are fields if a type is a struct, by where they begin.
     maybe_fields: FxHashMap<u32, &'t str>,
@@ -329,6 +331,7 @@ impl<'t> Context<'t> {
             heads: FxHashMap::default(),
             declared: Vec::new(),
             references: Vec::new(),
+            texts: FxHashSet::default(),
             handled: FxHashSet::default(),
             maybe_fields: FxHashMap::default(),
             extras: Vec::new(),
@@ -456,6 +459,32 @@ impl<'t> Context<'t> {
             name: self.name(text),
             binding: Binding::Unbound,
         })
+    }
+
+    /// Notes a text if it is a name or a path of names and nothing else.
+    pub(crate) fn note_text(&mut self, text: &'t str) {
+        const LONGEST: usize = 200;
+        // Letters in front of a quote say how the text is written.
+        let inner = text
+            .find(['"', '\'', '`'])
+            .map_or(text, |at| &text[at + 1..]);
+        let is_part = |one: char| one.is_alphanumeric() || matches!(one, '_' | '$');
+        let inner = inner.trim_matches(|one| !is_part(one));
+        if inner.len() > LONGEST
+            || !inner
+                .chars()
+                .all(|one| is_part(one) || matches!(one, '.' | ':' | '#'))
+        {
+            return;
+        }
+        for step in inner.split(['.', ':', '#']) {
+            if step.starts_with(|one: char| !one.is_ascii_digit()) {
+                let name = self.name(step);
+                if self.texts.insert(name) {
+                    self.facts.texts.push(name);
+                }
+            }
+        }
     }
 
     /// Adds a step to the property path of the symbols below this node.
@@ -1999,6 +2028,19 @@ pub(crate) fn walk<'t>(
         let node = cursor.node();
         let kind = cx.kind(node);
         let saved = cx.frame;
+        if matches!(
+            kind,
+            K::String
+                | K::StringLiteral
+                | K::InterpretedStringLiteral
+                | K::RawStringLiteral
+                | K::TemplateString
+                | K::BareString
+                | K::SimpleSymbol
+                | K::BareSymbol
+        ) {
+            cx.note_text(cx.text(node));
+        }
         let step = if kind == K::Other {
             Step::Descend
         } else {

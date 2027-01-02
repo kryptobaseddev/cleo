@@ -58,7 +58,12 @@ impl Extract for Ruby {
                     cx.handle(name);
                 }
             }
-            K::Alias | K::Undef => return Step::Skip,
+            K::Alias | K::Undef => {
+                for name in cx.children(node) {
+                    cx.note_text(cx.text(name));
+                }
+                return Step::Skip;
+            }
             K::Call => call(self, cx, node),
             K::ScopeResolution => {
                 if !cx.is_handled(node)

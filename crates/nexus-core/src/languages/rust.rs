@@ -601,7 +601,8 @@ fn structure<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) {
     cx.enter_type(index);
 }
 
-/// Attributes that are part of the language or of its tools.
+/// Attributes that are part of the language or of its tools. Those that give a
+/// function to somebody outside, such as `no_mangle`, are not among them.
 const BUILT_IN_ATTRIBUTES: &[&str] = &[
     "allow",
     "automatically_derived",
@@ -619,36 +620,26 @@ const BUILT_IN_ATTRIBUTES: &[&str] = &[
     "diagnostic",
     "doc",
     "expect",
-    "export_name",
     "feature",
     "forbid",
-    "global_allocator",
     "ignore",
     "inline",
     "instruction_set",
     "link",
     "link_name",
     "link_ordinal",
-    "link_section",
     "macro_export",
     "macro_use",
     "must_use",
     "no_link",
-    "no_mangle",
     "non_exhaustive",
-    "panic_handler",
     "path",
-    "proc_macro",
-    "proc_macro_attribute",
-    "proc_macro_derive",
     "repr",
     "rustfmt",
     "should_panic",
     "target_feature",
     "test",
     "track_caller",
-    "unsafe",
-    "used",
     "warn",
 ];
 /// Traits of the standard library that can be derived.
@@ -672,6 +663,10 @@ fn attribute<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let Some(name) = attribute.named_child(0).map(|name| cx.text(name)) else {
         return;
     };
+    // `#[serde(default = "own")]` names a function.
+    for text in cx.text(attribute).split('"').skip(1).step_by(2) {
+        cx.note_text(text);
+    }
     if name == "derive" {
         let list = cx
             .field(attribute, F::Arguments)

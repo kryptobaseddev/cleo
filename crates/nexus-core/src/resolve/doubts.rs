@@ -6,7 +6,7 @@ use super::index::Group;
 use super::{Edge, EdgeKind, Graph, Node, OpenReason, OpenReference, Reach, paths, spaces};
 use crate::ScanResult;
 use crate::evidence::{FileStatus, Role};
-use crate::facts::{FileFacts, Symbol, SymbolKind};
+use crate::facts::{FileFacts, Symbol, SymbolKind, TypeUseKind};
 use crate::words::Words;
 
 /// What could hide a use of a symbol. Only when it is clear may an answer say
@@ -23,6 +23,12 @@ pub struct Doubts {
     /// Uses that only the running program knows and that can reach it: places in
     /// [`Graph::dynamic`].
     pub dynamic: Vec<u32>,
+    /// Files of its language where its name stands alone in a text, as in
+    /// `Pick<Shop, 'sell'>` or a list of handlers.
+    pub texts: Vec<u32>,
+    /// It has a decorator, annotation or attribute, or its type has one. Who
+    /// reads that may call it.
+    pub is_decorated: bool,
     /// Members of parents and interfaces, and other declarations of the same
     /// thing. Who uses one of them may use this one.
     pub through: Vec<u32>,
@@ -50,6 +56,8 @@ impl Doubts {
             && self.files.is_empty()
             && self.dynamic.is_empty()
             && self.through.is_empty()
+            && self.texts.is_empty()
+            && !self.is_decorated
             && !self.has_outside_parent
             && self.unread.is_empty()
     }
@@ -79,8 +87,31 @@ pub struct Asker<'g> {
     by_type: FxHashMap<u32, Vec<u32>>,
     /// Files with words that no facts cover.
     worded: Vec<u32>,
+    /// All words of these files together: most names are in none.
+    all_words: Words,
     unknown_files: Vec<u32>,
+    /// Files by a name that stands alone in a text.
+    texts: FxHashMap<&'g str, Vec<u32>>,
+    decorated: FxHashSet<u32>,
 }
+
+/// Decorators and annotations that only say something to a compiler or reader.
+const PLAIN_DECORATORS: &[&str] = &[
+    "Override",
+    "Deprecated",
+    "SuppressWarnings",
+    "FunctionalInterface",
+    "SafeVarargs",
+    "property",
+    "staticmethod",
+    "classmethod",
+    "abstractmethod",
+    "overload",
+    "override",
+    "final",
+    "cached_property",
+    "dataclass",
+];
 
 fn is_of_type(edge: &Edge) -> bool {
     matches!(edge.kind, EdgeKind::HasMethod | EdgeKind::HasProperty)
@@ -103,7 +134,10 @@ impl<'g> Asker<'g> {
             by_file: FxHashMap::default(),
             by_type: FxHashMap::default(),
             worded: Vec::new(),
+            all_words: Words::Complete,
             unknown_files: Vec::new(),
+            texts: FxHashMap::default(),
+            decorated: FxHashSet::default(),
         };
         for node in 0..graph.nodes.len() as u32 {
             if let Some((name, _)) = asker.symbol(node) {
@@ -127,14 +161,54 @@ impl<'g> Asker<'g> {
                 }
             }
         }
+        let mut all_words: FxHashSet<&str> = FxHashSet::default();
         for (at, file) in (0..).zip(&scan.files) {
             match &file.words {
                 Words::Complete => {}
                 Words::Unknown => asker.unknown_files.push(at),
-                Words::Listed(_) => asker.worded.push(at),
+                Words::Listed(words) => {
+                    asker.worded.push(at);
+                    all_words.extend(words.iter().map(AsRef::as_ref));
+                }
             }
         }
+        let mut all_words: Vec<Box<str>> = all_words.into_iter().map(Box::from).collect();
+        all_words.sort_unstable();
+        asker.all_words = Words::Listed(all_words);
+        asker.read_facts();
         asker
+    }
+
+    /// Lists names in texts and decorated symbols.
+    fn read_facts(&mut self) {
+        // Symbols of a file are one behind the other among the nodes.
+        let (graph, scan) = (self.graph, self.scan);
+        let mut first = scan.files.len() as u32;
+        for (at, file) in (0..).zip(&scan.files) {
+            let Some(facts) = &file.facts else { continue };
+            for name in &facts.texts {
+                let name = facts.name(*name);
+                let is_known = self.named.contains_key(name)
+                    || graph
+                        .names
+                        .binary_search_by(|one| (**one).cmp(name))
+                        .is_ok();
+                if is_known {
+                    self.texts.entry(name).or_default().push(at);
+                }
+            }
+            for one in &facts.type_uses {
+                let name = facts.name(one.name);
+                let last = spaces::steps(name).last().unwrap_or(name);
+                if let Some(owner) = one.owner
+                    && one.kind == TypeUseKind::Decorator
+                    && !PLAIN_DECORATORS.contains(&last)
+                {
+                    self.decorated.insert(first + owner);
+                }
+            }
+            first += facts.symbols.len() as u32;
+        }
     }
 
     /// Lists what could hide a use of a symbol or schema object.
@@ -149,7 +223,19 @@ impl<'g> Asker<'g> {
         let shape = self.shape(node);
         let names = self.graph.names_of(self.scan, node);
         self.add_open(node, group, &names, &mut doubts);
-        for at in &self.worded {
+        for name in &names {
+            let files = self.texts.get(name.as_str()).into_iter().flatten();
+            doubts
+                .texts
+                .extend(files.filter(|at| self.group(**at) == group));
+        }
+        let owner = self.owners.get(&node);
+        doubts.is_decorated = [Some(&node), owner]
+            .iter()
+            .flatten()
+            .any(|one| self.decorated.contains(one));
+        let is_worded = names.iter().any(|name| self.all_words.may_hold(name));
+        for at in self.worded.iter().filter(|_| is_worded) {
             let Some(file) = self.scan.files.get(*at as usize) else {
                 continue;
             };
@@ -211,10 +297,10 @@ impl<'g> Asker<'g> {
         let graph = self.graph;
         let own_name = self.symbol(node).map(|(name, _)| name);
         for name in names {
-            let same = |one: &Box<str>| (**one).cmp(name.as_str());
-            let Ok(number) = graph.names.binary_search_by(same) else {
-                continue;
-            };
+            let found = graph
+                .names
+                .binary_search_by(|one| (**one).cmp(name.as_str()));
+            let Ok(number) = found else { continue };
             let number = number as u32;
             let from = graph.open.partition_point(|one| one.name < number);
             let to = graph.open.partition_point(|one| one.name <= number);
@@ -282,6 +368,13 @@ impl<'g> Asker<'g> {
     /// Adds what the edges around a symbol say about hidden uses.
     fn add_relatives(&self, node: u32, group: Group, shape: Shape, doubts: &mut Doubts) {
         let Some((name, one)) = self.symbol(node) else {
+            // A table is used by programs, whose queries are texts.
+            let is_table = matches!(
+                self.graph.nodes.get(node as usize),
+                Some(Node::SqlObject(..))
+            );
+            let what = "Queries in the code of programs are not read";
+            doubts.unread.extend(is_table.then_some(what));
             return;
         };
         let is_kept = |kind| matches!(kind, EdgeKind::MethodOverrides | EdgeKind::MethodImplements);
@@ -330,7 +423,15 @@ impl<'g> Asker<'g> {
         doubts.through.extend(related);
         doubts.through.sort_unstable();
         doubts.through.dedup();
-        doubts.unread.extend(unread(group, shape, one.kind));
+        let owner = self.owners.get(&node).and_then(|owner| self.symbol(*owner));
+        let of_interface = owner.is_some_and(|(_, owner)| owner.kind == SymbolKind::Interface);
+        let kind = if of_interface && group == Group::JavaScript {
+            // `{ sell() {} }` can be a value of it, whatever the member is.
+            SymbolKind::Property
+        } else {
+            one.kind
+        };
+        doubts.unread.extend(unread(group, shape, kind));
     }
 }
 
@@ -360,9 +461,6 @@ fn unread(group: Group, shape: Shape, kind: SymbolKind) -> Option<&'static str> 
         }
         (Group::Java, Shape::Member) if kind == SymbolKind::Method => {
             Some("Names of values in annotations are not read")
-        }
-        (Group::Ruby, Shape::Member | Shape::Free) => {
-            Some("Names that are written as symbols are not read")
         }
         _ => None,
     }

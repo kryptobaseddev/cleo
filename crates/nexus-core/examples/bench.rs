@@ -233,6 +233,8 @@ fn nobody(
         let mut found = vec![
             ("open references", !doubts.open.is_empty()),
             ("words of files", !doubts.files.is_empty()),
+            ("name in a text", !doubts.texts.is_empty()),
+            ("decorator", doubts.is_decorated),
             ("parents and interfaces", !doubts.through.is_empty()),
             ("parent from outside", doubts.has_outside_parent),
             ("not read", !doubts.unread.is_empty()),
