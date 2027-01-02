@@ -658,7 +658,7 @@ export const conduitDocHeads = sqliteTable(
      * order — `store/sync/hlc.ts`). The merge keeps the max.
      */
     headHlc: text('head_hlc').notNull(),
-    /** Number of losing concurrent heads recorded (never reset). */
+    /** Number of losing concurrent heads recorded since somebody last settled them (T16726). */
     conflictCount: integer('conflict_count').notNull().default(0),
     /** JSON of the last losing head: `{versionUid, hlc, recordedAt}`; NULL if none. */
     lastConflictJson: text('last_conflict_json'),

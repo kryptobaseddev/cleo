@@ -260,7 +260,7 @@ export async function readDocHeadVersionUid(
  * @param slug - The doc's slug (`ResolvedDoc.slug`), or null.
  * @returns The head-conflict summary, or undefined when nothing to surface.
  */
-async function readDocHeadConflict(
+export async function readDocHeadConflict(
   projectRoot: string,
   slug: string | null,
 ): Promise<DocsFetchResult['headConflict']> {

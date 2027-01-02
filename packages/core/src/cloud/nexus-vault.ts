@@ -4420,6 +4420,7 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   // only what the merged state does not hold, under ids of the new replica
   // (T16418), and a retired replica's late segment carries ids never stored before.
   const serverRetirements = await confirmableRetirements(conn, t.scope, t.projectId);
+  const startedAt = new Date().toISOString();
   const report = await pullStream(db, {
     scope: tableScopeOf(t),
     stream: t.streamId,
@@ -4449,6 +4450,22 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
         conn.warnings.push(w);
       },
     });
+    // T16726: needs those bytes. A failure leaves the doc as the pull left it, for the next one.
+    try {
+      const { mergeDivergedDocs } = await import('../docs/merge-diverged.js');
+      const { failed } = await mergeDivergedDocs(t.storeRoot, db, t.streamId, startedAt);
+      if (failed.length > 0) {
+        conn.warnings.push({
+          code: 'W_DOC_MERGE_FAILED',
+          message: `${failed.length} document(s) changed on two computers could not be merged and keep the later version; the next sync tries again: ${failed.map((f) => `${f.doc}: ${f.reason}`).join('; ')}`,
+        });
+      }
+    } catch (err) {
+      conn.warnings.push({
+        code: 'W_DOC_MERGE_FAILED',
+        message: `a document changed on two computers could not be merged and keeps the later version; the next sync tries again: ${failureText(err)}`,
+      });
+    }
   }
   return report;
 }

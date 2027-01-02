@@ -147,6 +147,13 @@ function resolveInTxn(
     return { id, written: [] };
   }
 
+  // T16726: one version whole would drop what was merged or written since.
+  if (c.table === 'conduit_doc_heads') {
+    return refuse(
+      'the current version of a document is not chosen here: that would drop every change made since',
+      'read both with `cleo docs versions <slug>`, then write the text you want with `cleo docs update <slug> --file <file> --base-version-uid <current version>`',
+    );
+  }
   const def = captureTableDef(db, scope, c.table);
   if (!def)
     return refuse(`${c.table} is not synced by this store`, 'acknowledge it without --keep');
