@@ -1842,6 +1842,81 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     };
   }
 
+  it('a copied stale identity needs independent enrollment without retiring the active original', async () => {
+    const original = await loginToNexusDevice(flow());
+    const originalId = original.device?.deviceId ?? '-';
+    const copied = otherMachine('copied-home');
+    const firstEntry = (await devices.get(API, USER))?.unseal();
+    if (!firstEntry) throw new Error('missing synthetic original device');
+    await copied.devices.update((tx) => tx.set(API, USER, firstEntry));
+    const stale = (await copied.devices.get(API, USER))?.currentBearer() ?? '-';
+
+    // A's legitimate newer login retires the duplicated old credential.
+    const active = await loginToNexusDevice(flow());
+    const activeToken = await storedToken();
+    expect(active.device?.deviceId).toBe(originalId);
+    expect(stale).not.toBe(activeToken);
+    expect((await copied.devices.get(API, USER))?.deviceId).toBe(originalId);
+    const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+      headers: { Authorization: `Bearer ${stale}` },
+    });
+    expect(staleResponse.status).toBe(401);
+
+    // Existing safe baseline: a fresh isolated home, NOT a recovery command.
+    // Future copied-home recovery must preserve the same independent result
+    // while also retaining B's original local project and backup state.
+    const independent = otherMachine('independent-home');
+    const before = server.calls.length;
+    const recovered = await loginToNexusDevice(
+      flow({
+        deviceStore: independent.devices,
+        store: independent.sessions,
+        vaultState: new NexusVaultState(vaultFile(independent.home)),
+      }),
+    );
+    expect(recovered.device?.deviceId).not.toBe(originalId);
+    expect(server.live(originalId).map((c) => c.token)).toEqual([activeToken]);
+    expect(server.live(recovered.device?.deviceId ?? '-')).toHaveLength(1);
+    const calls = server.calls.slice(before);
+    const enrolls = calls.filter((c) => c.method === 'POST' && c.path === '/v1/devices/enroll');
+    expect(enrolls).toHaveLength(1);
+    const enrollment = enrolls[0];
+    if (!enrollment) throw new Error('missing independent enrollment request');
+    expect(enrollment.body?.['deviceId']).toBe(recovered.device?.deviceId);
+    // Step 8 signs out the NEW browser session, never either copied device credential.
+    // This is a required part of login, not old-device sign-out.
+    expect(
+      calls
+        .filter((c) => c.path.includes('sign-out'))
+        .map((c) => ({
+          method: c.method,
+          path: c.path,
+          isEnrollmentSession: c.auth === enrollment.auth,
+        })),
+    ).toEqual([{ method: 'POST', path: '/api/auth/sign-out', isEnrollmentSession: true }]);
+    expect(server.sessions.size).toBe(0);
+    expect(calls.some((c) => c.auth === stale || c.auth === activeToken)).toBe(false);
+    expect(server.devices.get(originalId)?.revoked).toBe(false);
+    expect(recovered.account).toMatchObject({
+      status: 'ready',
+      escrow: 'fetched',
+      certificate: 'new',
+    });
+    // Permit only the new enrollment, its browser-session disposal and its own certificate.
+    // No device-level sign-out/revocation, old escrow write, project binding or sync operation.
+    expect(
+      calls
+        .filter((c) => c.method !== 'GET' && !c.path.startsWith('/api/auth/device/'))
+        .map((c) => `${c.method} ${c.path}`),
+    ).toEqual([
+      'POST /v1/devices/enroll',
+      'POST /api/auth/sign-out',
+      `PUT /v1/devices/${recovered.device?.deviceId}/key`,
+    ]);
+    expect(calls.some((c) => /revoke|\/v1\/(projects|streams|blobs)/.test(c.path))).toBe(false);
+    expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
+  });
+
   it('a fresh account: login mints and escrows the key and certifies the device; what push does first then writes nothing', async () => {
     const result = await loginToNexusDevice(flow());
     const deviceId = result.device?.deviceId ?? '-';
