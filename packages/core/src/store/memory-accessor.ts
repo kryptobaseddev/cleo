@@ -318,6 +318,81 @@ export function writeObservationLinksNative(
     .map(({ id }) => id);
 }
 
+/** One row of an eviction run as it was before (T15929). */
+export interface MemoryEvictionImage {
+  table: 'brain_observations' | 'brain_learnings' | 'brain_patterns';
+  id: string;
+  updatedAt: string | null;
+}
+
+/**
+ * Give `invalid_at` to listed memories in one transaction (T15929). Each row is checked again:
+ * one that was verified or ended meanwhile is left alone.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param rows - The rows to evict.
+ * @param at - Timestamp written to `invalid_at` and `updated_at`.
+ * @returns `table:id` of every row that changed.
+ * @example
+ * ```ts
+ * const changed = evictMemoriesNative(nativeDb, receipt.rows, receipt.evictedAt);
+ * ```
+ */
+export function evictMemoriesNative(
+  nativeDb: DatabaseSync,
+  rows: readonly MemoryEvictionImage[],
+  at: string,
+): string[] {
+  return inSavepoint(nativeDb, 'memory_evict', () =>
+    rows
+      .filter(
+        ({ table, id }) =>
+          nativeDb
+            .prepare(
+              `UPDATE main.${table} SET invalid_at = ?, updated_at = ?
+               WHERE id = ? AND invalid_at IS NULL AND COALESCE(verified, 0) = 0`,
+            )
+            .run(at, at, id).changes > 0,
+      )
+      .map(({ table, id }) => `${table}:${id}`),
+  );
+}
+
+/**
+ * Take an eviction run back (T15929): a row comes back only while it still carries the run's
+ * timestamp, so a repeat changes nothing and a later end date stays.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param rows - The rows of the receipt.
+ * @param at - The run's timestamp.
+ * @returns Rows restored.
+ * @example
+ * ```ts
+ * const restored = restoreEvictedMemoriesNative(nativeDb, receipt.rows, receipt.evictedAt);
+ * ```
+ */
+export function restoreEvictedMemoriesNative(
+  nativeDb: DatabaseSync,
+  rows: readonly MemoryEvictionImage[],
+  at: string,
+): number {
+  return inSavepoint(
+    nativeDb,
+    'memory_evict_restore',
+    () =>
+      rows.filter(
+        ({ table, id, updatedAt }) =>
+          nativeDb
+            .prepare(
+              `UPDATE main.${table} SET invalid_at = NULL,
+                 updated_at = CASE WHEN updated_at = ? THEN ? ELSE updated_at END
+               WHERE id = ? AND invalid_at = ?`,
+            )
+            .run(at, updatedAt, id, at).changes > 0,
+      ).length,
+  );
+}
+
 /** The supersession links one `decision-store` call asks for (T15658). */
 export interface DecisionLinks {
   /** Decision the stored one replaces. */

@@ -4,8 +4,7 @@
  * Reduces confidence of stale learnings based on age, following an
  * exponential decay model: new_confidence = confidence * (decayRate ^ daysSinceUpdate).
  *
- * Consolidation groups old observations by keyword overlap and merges
- * clusters into summary observations, archiving the originals.
+ * Consolidation folds old observations that say the same into one of them.
  *
  * Wave 3 additions (T549):
  * - runTierPromotion — promotes entries through short→medium→long based on citation count,
@@ -17,15 +16,15 @@
  * @epic T5149
  */
 
-import { createHash, randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
 import { getLogger } from '../logger.js';
-import { getBrainAccessor } from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
+import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -96,150 +95,25 @@ export async function applyTemporalDecay(
 export interface ConsolidationResult {
   grouped: number;
   merged: number;
-  /** Originals superseded by a summary (T13061: content unchanged). */
+  /** Copies superseded by the one that stays (T13061: content unchanged). */
   archived: number;
   /** Rollback receipt of the run, when it superseded anything (T13061). */
   receiptPath?: string;
 }
 
-/** Stop words excluded from keyword extraction. */
-const STOP_WORDS = new Set([
-  'the',
-  'a',
-  'an',
-  'is',
-  'are',
-  'was',
-  'were',
-  'be',
-  'been',
-  'being',
-  'have',
-  'has',
-  'had',
-  'do',
-  'does',
-  'did',
-  'will',
-  'would',
-  'could',
-  'should',
-  'may',
-  'might',
-  'shall',
-  'can',
-  'need',
-  'dare',
-  'ought',
-  'used',
-  'to',
-  'of',
-  'in',
-  'for',
-  'on',
-  'with',
-  'at',
-  'by',
-  'from',
-  'as',
-  'into',
-  'through',
-  'during',
-  'before',
-  'after',
-  'above',
-  'below',
-  'between',
-  'out',
-  'off',
-  'over',
-  'under',
-  'again',
-  'further',
-  'then',
-  'once',
-  'and',
-  'but',
-  'or',
-  'nor',
-  'not',
-  'so',
-  'yet',
-  'both',
-  'either',
-  'neither',
-  'each',
-  'every',
-  'all',
-  'any',
-  'few',
-  'more',
-  'most',
-  'other',
-  'some',
-  'such',
-  'no',
-  'only',
-  'own',
-  'same',
-  'than',
-  'too',
-  'very',
-  'just',
-  'because',
-  'until',
-  'while',
-  'about',
-  'against',
-  'this',
-  'that',
-  'these',
-  'those',
-  'it',
-  'its',
-]);
-
 /**
- * Extract significant keywords from text for grouping.
- * Filters stop words and short tokens, returns lowercase words.
- */
-function extractKeywords(text: string): Set<string> {
-  const words = text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s-]/g, '')
-    .split(/\s+/);
-  const keywords = new Set<string>();
-  for (const w of words) {
-    if (w.length >= 4 && !STOP_WORDS.has(w)) {
-      keywords.add(w);
-    }
-  }
-  return keywords;
-}
-
-/**
- * Calculate keyword overlap ratio between two sets.
- * Returns the Jaccard similarity coefficient.
- */
-function keywordOverlap(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const w of a) {
-    if (b.has(w)) intersection++;
-  }
-  const union = a.size + b.size - intersection;
-  return union > 0 ? intersection / union : 0;
-}
-
-/**
- * Consolidate old observations by keyword similarity.
+ * Fold old observations that say the same into one of them.
  *
- * Groups observations older than `olderThanDays` by FTS5 keyword overlap.
- * For groups with at least `minClusterSize` entries, creates one summary
- * observation and supersedes the originals by it (T13061): their content is
- * unchanged, they gain `superseded_by` and `invalid_at`, their citations move
- * to the summary, and a receipt makes the run reversible
- * (`cleo memory supersede-rollback`).
+ * Two observations say the same when type, project, peer, title and narrative
+ * are equal but for white space (Step 1 finds only an equal `content_hash`). The
+ * verified or else the best copy stays; each other copy is superseded by it
+ * with its content unchanged (T13061), under a receipt that makes the run
+ * reversible (`cleo memory supersede-rollback`). A verified row is never
+ * retired.
+ *
+ * No model runs here, so rows that are only alike stay as they are: until
+ * T15928 they were replaced by one row that listed their titles, which hid
+ * distinct notes the owner had verified.
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param options - Consolidation configuration
@@ -247,95 +121,59 @@ function keywordOverlap(a: Set<string>, b: Set<string>): number {
  */
 export async function consolidateMemories(
   projectRoot: string,
-  options?: { olderThanDays?: number; minClusterSize?: number },
+  options?: { olderThanDays?: number },
 ): Promise<ConsolidationResult> {
   const olderThanDays = options?.olderThanDays ?? 90;
-  const minClusterSize = options?.minClusterSize ?? 3;
+  const none: ConsolidationResult = { grouped: 0, merged: 0, archived: 0 };
 
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-
-  if (!nativeDb) {
-    return { grouped: 0, merged: 0, archived: 0 };
-  }
+  if (!nativeDb) return none;
 
   const cutoffDate = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000)
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
-
-  // Fetch old observations that are not already archived
-  const stmt = nativeDb.prepare(`
-    SELECT id, type, title, narrative, project, created_at
-    FROM brain_observations
-    WHERE created_at < ?
-      AND superseded_by IS NULL
-      AND invalid_at IS NULL
-      AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
-    ORDER BY created_at DESC
-  `);
-  const oldObservations = typedAll<BrainConsolidationObservationRow>(stmt, cutoffDate);
-
-  if (oldObservations.length < minClusterSize) {
-    return { grouped: 0, merged: 0, archived: 0 };
-  }
-
-  // Extract keywords for each observation
-  const entries = oldObservations.map((obs) => ({
-    ...obs,
-    keywords: extractKeywords(`${obs.title} ${obs.narrative ?? ''}`),
-    clustered: false,
-  }));
-
-  // Greedy clustering: group by keyword overlap >= 0.3
-  const clusters: Array<typeof entries> = [];
-  const overlapThreshold = 0.3;
-
-  for (let i = 0; i < entries.length; i++) {
-    if (entries[i]!.clustered) continue;
-
-    const cluster = [entries[i]!];
-    entries[i]!.clustered = true;
-
-    for (let j = i + 1; j < entries.length; j++) {
-      if (entries[j]!.clustered) continue;
-      if (entries[i]!.type !== entries[j]!.type) continue;
-
-      const overlap = keywordOverlap(entries[i]!.keywords, entries[j]!.keywords);
-      if (overlap >= overlapThreshold) {
-        cluster.push(entries[j]!);
-        entries[j]!.clustered = true;
-      }
+  const rows = typedAll<
+    BrainConsolidationObservationRow & {
+      verified: number | null;
+      peer_id: string;
+      peer_scope: string;
     }
+  >(
+    nativeDb.prepare(`
+      SELECT id, type, title, narrative, project, created_at, verified, peer_id, peer_scope
+      FROM brain_observations
+      WHERE created_at < ?
+        AND superseded_by IS NULL
+        AND invalid_at IS NULL
+        AND COALESCE(narrative, '') NOT LIKE '[ARCHIVED]%'
+      ORDER BY COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
+    `),
+    cutoffDate,
+  );
 
-    if (cluster.length >= minClusterSize) {
-      clusters.push(cluster);
-    }
+  const plain = (text: string | null): string => (text ?? '').replace(/\s+/g, ' ').trim();
+  const survivors = new Map<string, string>();
+  const links: Array<{ id: string; survivorId: string }> = [];
+  for (const row of rows) {
+    // Search filters on the peer, so a copy is no stand-in for the one of another peer.
+    const key = JSON.stringify([
+      row.type,
+      row.project,
+      row.peer_id,
+      row.peer_scope,
+      plain(row.title),
+      plain(row.narrative),
+    ]);
+    const survivorId = survivors.get(key);
+    if (survivorId === undefined) survivors.set(key, row.id);
+    else if (!row.verified) links.push({ id: row.id, survivorId });
   }
+  if (links.length === 0) return none;
 
-  const accessor = await getBrainAccessor(projectRoot);
   const now = new Date().toISOString().replace('T', ' ').slice(0, 23);
-  const summaries = clusters.map((cluster) => {
-    // Summary of concatenated titles (unchanged); the originals keep their content.
-    const titles = cluster.map((c) => c.title).join('; ');
-    const title = `Consolidated: ${cluster[0]!.type} observations (${cluster.length} entries)`;
-    const narrative = `Merged from ${cluster.length} observations: ${titles.slice(0, 500)}`;
-    return {
-      id: `O-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
-      cluster,
-      title,
-      narrative,
-      contentHash: createHash('sha256')
-        .update(title + narrative)
-        .digest('hex')
-        .slice(0, 16),
-    };
-  });
-  if (summaries.length === 0) return { grouped: 0, merged: 0, archived: 0 };
-
-  // T13061: originals are superseded by their summary (content unchanged,
-  // citations moved once) under a rollback receipt, never prefixed [ARCHIVED].
   // Imported lazily: doctor loads this module, and its startup graph is budgeted (gate 39).
   const { defaultSupersedeReceiptPath, supersedeWithReceipt } = await import(
     './observation-supersede.js'
@@ -344,29 +182,14 @@ export async function consolidateMemories(
   const receipt = await supersedeWithReceipt(nativeDb, {
     kind: 'consolidate',
     supersededAt: now,
-    links: summaries.flatMap((s) => s.cluster.map((obs) => ({ id: obs.id, survivorId: s.id }))),
-    created: summaries.map((s) => s.id),
+    links,
+    created: [],
     receiptPath,
-    create: async () => {
-      for (const s of summaries) {
-        await accessor.addObservation({
-          id: s.id,
-          type: s.cluster[0]!
-            .type as typeof import('../store/schema/memory-schema.js').BRAIN_OBSERVATION_TYPES[number],
-          title: s.title,
-          narrative: s.narrative,
-          contentHash: s.contentHash,
-          project: s.cluster[0]!.project ?? null,
-          sourceType: 'agent',
-          createdAt: now,
-        });
-      }
-    },
   });
-
+  const merged = new Set(links.map((link) => link.survivorId)).size;
   return {
-    grouped: summaries.reduce((n, s) => n + s.cluster.length, 0),
-    merged: summaries.length,
+    grouped: links.length + merged,
+    merged,
     archived: receipt.applied?.length ?? 0,
     receiptPath,
   };
@@ -385,18 +208,12 @@ export interface PromotionRecord {
   reason: string;
 }
 
-/** Eviction record for soft-evicted entries. */
-export interface EvictionRecord {
-  id: string;
-  table: string;
-  tier: string;
-  reason: string;
-}
-
 /** Result from runTierPromotion. */
 export interface PromotionResult {
   promoted: PromotionRecord[];
   evicted: EvictionRecord[];
+  /** Receipt of the evictions (T15929); absent when none were made. */
+  evictionReceipt?: string;
 }
 
 /**
@@ -416,8 +233,9 @@ export interface PromotionResult {
  *
  * Eviction rules:
  * - short-term entries older than 7 days with no promotion eligibility are
- *   soft-evicted (invalidAt = now).
- * - long-term entries are NEVER auto-evicted.
+ *   soft-evicted (invalidAt = now), at most a capped number a run and under a
+ *   receipt (`evictStaleMemories`, T15929).
+ * - decisions, verified entries and long-term entries are NEVER auto-evicted.
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @returns Lists of promoted and evicted entries
@@ -431,8 +249,21 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     return { promoted: [], evicted: [] };
   }
 
+  const promoted = promoteTiers(nativeDb);
+  // --- soft eviction of stale short-term entries (T15929) ---
+  const { evictStaleMemories } = await import('./stale-eviction.js');
+  const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short');
+  return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
+}
+
+/**
+ * The promotions of {@link runTierPromotion}, without its evictions.
+ *
+ * @param nativeDb - The project brain handle.
+ * @returns The promoted entries.
+ */
+export function promoteTiers(nativeDb: DatabaseSync): PromotionRecord[] {
   const promoted: PromotionRecord[] = [];
-  const evicted: EvictionRecord[] = [];
   const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
   // Threshold timestamps
@@ -444,11 +275,6 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
     .toISOString()
     .replace('T', ' ')
     .slice(0, 19);
-  const evictionCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-
   // Tables + their date column name (mixed conventions in schema)
   const tables = [
     { table: 'brain_observations', kind: 'observations', dateCol: 'created_at' },
@@ -553,50 +379,9 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         /* best-effort */
       }
     }
-
-    // --- soft eviction of stale short-term entries ---
-    // Evict short-term entries older than 7d that are NOT verified and have
-    // low quality (< 0.5). Long-term entries are explicitly protected.
-    interface EvictRow {
-      id: string;
-      quality_score: number | null;
-    }
-    let toEvict: EvictRow[] = [];
-    try {
-      toEvict = typedAll<EvictRow>(
-        nativeDb.prepare(`
-          SELECT id, quality_score
-          FROM ${table}
-          WHERE memory_tier = 'short'
-            AND invalid_at IS NULL
-            AND ${dateCol} < ?
-            AND (verified = 0 OR verified IS NULL)
-            AND (quality_score IS NULL OR quality_score < 0.5)
-        `),
-        evictionCutoff,
-      );
-    } catch {
-      continue;
-    }
-
-    for (const row of toEvict) {
-      try {
-        nativeDb
-          .prepare(`UPDATE ${table} SET invalid_at = ?, updated_at = ? WHERE id = ?`)
-          .run(now, now, row.id);
-        evicted.push({
-          id: row.id,
-          table,
-          tier: 'short',
-          reason: `age > 7d, unverified, qualityScore=${row.quality_score?.toFixed(2) ?? 'null'} < 0.5`,
-        });
-      } catch {
-        /* best-effort */
-      }
-    }
   }
 
-  return { promoted, evicted };
+  return promoted;
 }
 
 // ============================================================================
@@ -844,6 +629,12 @@ export interface RunConsolidationOptions {
    * provider without anyone asking for it (T15926).
    */
   callModels?: boolean;
+  /**
+   * Whether Steps 9b and 9c may change the learned weights of graph links. Default false; only a
+   * command a person starts sets true: one pass queues a sync row for every link, event and history row
+   * it writes, over 590,000 on the cleocode store (T15928).
+   */
+  learnWeights?: boolean;
 }
 
 /** Extended result returned by runConsolidation. */
@@ -874,6 +665,8 @@ export interface RunConsolidationResult {
   };
   /** Entries soft-evicted (low quality medium-term). */
   softEvicted: number;
+  /** Receipt of the Step 5 evictions (T15929); absent when none were made. */
+  softEvictReceipt?: string;
   /** Graph edges strengthened (BRAIN brain_page_edges, Step 6). */
   edgesStrengthened: number;
   /** NEXUS nexus_relations edges strengthened by co-access (Step 6b, T998). */
@@ -1161,8 +954,9 @@ export async function runConsolidation(
 
   // Step 5: Soft eviction of low-quality medium-term entries
   try {
-    const evicted = await softEvictLowQualityMedium(projectRoot);
-    result.softEvicted = evicted;
+    const soft = await softEvictLowQualityMedium(projectRoot);
+    result.softEvicted = soft.evicted.length;
+    if (soft.receiptPath) result.softEvictReceipt = soft.receiptPath;
   } catch (err) {
     console.warn('[consolidation] Step 5 soft eviction failed:', err);
   }
@@ -1221,15 +1015,14 @@ export async function runConsolidation(
 
   if (halt('7')) return result;
 
-  // Step 7: Summary generation from large observation clusters
+  // Step 7: Fold old observations that say the same (T15928)
   try {
-    const summaryResult = await consolidateMemories(projectRoot, {
+    const folded = await consolidateMemories(projectRoot, {
       olderThanDays: 30,
-      minClusterSize: 5,
     });
-    result.summariesGenerated = summaryResult.merged;
+    result.deduplicated += folded.archived;
   } catch (err) {
-    console.warn('[consolidation] Step 7 summary generation failed:', err);
+    console.warn('[consolidation] Step 7 fold of equal observations failed:', err);
   }
 
   if (halt('8')) return result;
@@ -1239,7 +1032,7 @@ export async function runConsolidation(
   // edges connecting memory to nexus-indexed symbols.
   try {
     const { autoLinkMemories } = await import('./graph-memory-bridge.js');
-    const bridgeResult = await autoLinkMemories(projectRoot);
+    const bridgeResult = await autoLinkMemories(projectRoot, options.shouldStop);
     result.graphLinksCreated = bridgeResult.linked;
   } catch (err) {
     console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
@@ -1287,9 +1080,13 @@ export async function runConsolidation(
   // T714: Minimum-pair gate — skip if fewer than 2 new retrievals since last event.
   try {
     const { applyStdpPlasticity, shouldRunPlasticity } = await import('./brain-stdp.js');
-    const shouldRun = await shouldRunPlasticity(projectRoot, sessionId ?? null, 2);
+    const shouldRun =
+      options.learnWeights === true &&
+      (await shouldRunPlasticity(projectRoot, sessionId ?? null, 2));
     if (shouldRun) {
-      const stdpResult = await applyStdpPlasticity(projectRoot);
+      const stdpResult = await applyStdpPlasticity(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
       result.stdpPlasticity = stdpResult;
     } else {
       // Gate blocked execution — default result
@@ -1312,9 +1109,12 @@ export async function runConsolidation(
   // (kept, never deleted — T13062).
   // Runs AFTER Step 9b so that fresh LTP events are never immediately decayed.
   try {
-    const { applyHomeostaticDecay } = await import('./brain-stdp.js');
-    const decayResult = await applyHomeostaticDecay(projectRoot);
-    result.homeostaticDecay = decayResult;
+    if (options.learnWeights === true) {
+      const { applyHomeostaticDecay } = await import('./brain-stdp.js');
+      result.homeostaticDecay = await applyHomeostaticDecay(projectRoot, {
+        shouldStop: options.shouldStop,
+      });
+    }
   } catch (err) {
     console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
   }
@@ -1701,10 +1501,13 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   interface DupRow {
     id: string;
     content_hash: string;
+    verified: number | null;
+    peer_id: string;
+    peer_scope: string;
   }
   const dupes = typedAll<DupRow>(
     nativeDb.prepare(`
-      SELECT id, content_hash
+      SELECT id, content_hash, verified, peer_id, peer_scope
       FROM brain_observations
       WHERE content_hash IN (
           SELECT content_hash FROM brain_observations
@@ -1713,7 +1516,7 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
         )
         AND invalid_at IS NULL
         AND superseded_by IS NULL
-      ORDER BY content_hash, quality_score DESC, citation_count DESC, id
+      ORDER BY content_hash, peer_id, peer_scope, COALESCE(verified, 0) DESC, quality_score DESC, citation_count DESC, id
     `),
   );
 
@@ -1722,8 +1525,14 @@ export async function deduplicateByEmbedding(projectRoot: string): Promise<numbe
   const links: Array<{ id: string; survivorId: string }> = [];
   let survivor: DupRow | undefined;
   for (const row of dupes) {
-    if (survivor?.content_hash === row.content_hash) {
-      links.push({ id: row.id, survivorId: survivor.id });
+    // Search filters on the peer, so each peer keeps its own copy (T15928).
+    if (
+      survivor?.content_hash === row.content_hash &&
+      survivor.peer_id === row.peer_id &&
+      survivor.peer_scope === row.peer_scope
+    ) {
+      // T15928: a verified copy is never hidden.
+      if (!row.verified) links.push({ id: row.id, survivorId: survivor.id });
     } else {
       survivor = row;
     }
@@ -1780,55 +1589,20 @@ export async function recomputeQualityScores(
 // ============================================================================
 
 /**
- * Soft-evict medium-term entries that have decayed below quality threshold.
- *
- * Entries are invalidated (invalidAt = now) when:
- * - memoryTier = 'medium'
- * - qualityScore < 0.30 AND age > 30 days
- * - NOT long-term (protected from auto-eviction)
+ * Soft-evict medium-term entries that have decayed below quality threshold:
+ * quality < 0.30 and age > 30 days, never a decision or a verified entry, at
+ * most a capped number a run and under a receipt (T15929).
  *
  * @param projectRoot - Project root for brain.db resolution
- * @returns Count of entries soft-evicted
+ * @returns The evicted entries and the receipt
  */
-async function softEvictLowQualityMedium(projectRoot: string): Promise<number> {
+async function softEvictLowQualityMedium(projectRoot: string): Promise<EvictionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);
-  if (!nativeDb) return 0;
-
-  let evicted = 0;
-  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const age30d = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000)
-    .toISOString()
-    .replace('T', ' ')
-    .slice(0, 19);
-
-  const tables: Array<{ table: string; dateCol: string }> = [
-    { table: 'brain_observations', dateCol: 'created_at' },
-    { table: 'brain_learnings', dateCol: 'created_at' },
-    { table: 'brain_patterns', dateCol: 'extracted_at' },
-    { table: 'brain_decisions', dateCol: 'created_at' },
-  ];
-
-  for (const { table, dateCol } of tables) {
-    try {
-      const stmt = nativeDb.prepare(`
-        UPDATE ${table}
-        SET invalid_at = ?, updated_at = ?
-        WHERE memory_tier = 'medium'
-          AND invalid_at IS NULL
-          AND quality_score IS NOT NULL
-          AND quality_score < 0.30
-          AND ${dateCol} < ?
-      `);
-      const r = stmt.run(now, now, age30d);
-      evicted += typeof r.changes === 'number' ? r.changes : 0;
-    } catch {
-      /* column may not exist on older rows — best-effort */
-    }
-  }
-
-  return evicted;
+  if (!nativeDb) return { evicted: [], qualifying: 0 };
+  const { evictStaleMemories } = await import('./stale-eviction.js');
+  return evictStaleMemories(nativeDb, projectRoot, 'medium');
 }
 
 // ============================================================================

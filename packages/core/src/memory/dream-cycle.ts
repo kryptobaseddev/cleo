@@ -456,7 +456,9 @@ export async function triggerManualDream(
   sessionId?: string | null,
 ): Promise<import('./brain-lifecycle.js').RunConsolidationResult> {
   const { runLockedConsolidation } = await import('./dream-lock.js');
-  return runLockedConsolidation(projectRoot, sessionId ?? null, 'manual');
+  return runLockedConsolidation(projectRoot, sessionId ?? null, 'manual', {
+    learnWeights: true,
+  });
 }
 
 // ============================================================================

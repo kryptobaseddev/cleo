@@ -236,34 +236,6 @@ describe('runTierPromotion', () => {
     expect(result.promoted[0]!.reason).toContain('verified=true');
   });
 
-  it('soft-evicts stale short entries with low quality and no promotion', async () => {
-    const staleObs = [
-      {
-        id: 'O-test-006',
-        quality_score: 0.1,
-      },
-    ];
-
-    const nativeDb = buildMockDb({
-      brain_observations: {
-        shortToMedium: [],
-        mediumToLong: [],
-        toEvict: staleObs,
-      },
-    });
-    mockGetBrainNativeDb.mockReturnValue(nativeDb);
-
-    const result = await runTierPromotion(PROJECT_ROOT);
-
-    expect(result.evicted).toHaveLength(1);
-    expect(result.evicted[0]).toMatchObject({
-      id: 'O-test-006',
-      table: 'brain_observations',
-      tier: 'short',
-    });
-    expect(result.promoted).toHaveLength(0);
-  });
-
   it('processes all four memory tables', async () => {
     // Each table should get one promotion
     const obsRow = [{ id: 'O-obs', citation_count: 5, quality_score: 0.8, verified: 0 }];

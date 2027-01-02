@@ -645,7 +645,6 @@ export { exportBrainAsGexf, exportBrainAsJson } from './memory/brain-export.js';
 export type {
   ConsolidationResult,
   DecayResult,
-  EvictionRecord,
   PromotionRecord,
   PromotionResult,
   RunConsolidationResult,
@@ -775,6 +774,7 @@ export {
   getMemoryQualityReport,
   trackMemoryUsage,
 } from './memory/quality-feedback.js';
+export type { EvictionRecord } from './memory/stale-eviction.js';
 // Metrics
 export {
   autoRecordDispatchTokenUsage,

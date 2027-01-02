@@ -40,7 +40,11 @@ vi.mock('../sleep-consolidation.js', () => ({
   }),
 }));
 
-type StandInOptions = { shouldStop?: () => string | null; callModels?: boolean };
+type StandInOptions = {
+  shouldStop?: () => string | null;
+  callModels?: boolean;
+  learnWeights?: boolean;
+};
 type StandInResult = { stoppedBefore?: { step: string; reason: string } };
 const lifecycle = vi.hoisted(() => ({
   standIn: null as
@@ -260,6 +264,58 @@ describe('cleo maintain core (T14749)', () => {
     });
   });
 
+  it('MT-4c: a store that never finishes does not keep the others from their turn (T15928)', async () => {
+    const [endless, second, third] = await Promise.all(['endless', 'x2', 'x3'].map(makeProject));
+    if (!endless || !second || !third) throw new Error('no projects');
+    const { runMaintain } = await import('../maintain.js');
+    const visited: string[] = [];
+    lifecycle.standIn = async (root) => {
+      visited.push(root);
+      // The marker of each visit gets a time of its own.
+      await sleep(20);
+      return root === endless.path ? { stoppedBefore: { step: '2', reason: 'time-budget' } } : {};
+    };
+    const targets = [endless, second, third];
+    for (let pass = 0; pass < 4; pass++) await runMaintain({ targets, budget: { maxProjects: 1 } });
+    expect(visited).toEqual([endless.path, second.path, third.path, endless.path]);
+  });
+
+  it('MT-4d: a store that waits for a migration takes its turn and no more (T15928)', async () => {
+    const [waiting, second, third] = await Promise.all(['mig', 'y2', 'y3'].map(makeProject));
+    if (!waiting || !second || !third) throw new Error('no projects');
+    const { runMaintain, MAINTAIN_SKIP_MIGRATION } = await import('../maintain.js');
+    // Its newest brain migration is taken off the record, as in a store of an older CLEO.
+    const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
+    await getBrainDb(waiting.path);
+    const journal = getBrainNativeDb(waiting.path)
+      ?.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%drizzle%'")
+      .all()
+      .map((row) => String(row.name));
+    for (const name of journal ?? [])
+      getBrainNativeDb(waiting.path)
+        ?.prepare(`DELETE FROM "${name}" WHERE id = (SELECT max(id) FROM "${name}")`)
+        .run();
+    const { closeAllDatabases } = await import('../../store/sqlite.js');
+    await closeAllDatabases();
+
+    lifecycle.standIn = () => sleep(20);
+    const visited: unknown[] = [];
+    for (let pass = 0; pass < 4; pass++) {
+      const result = await runMaintain({
+        targets: [waiting, second, third],
+        budget: { maxProjects: 1 },
+      });
+      for (const p of result.projects) visited.push([p.name, p.code]);
+      await sleep(20);
+    }
+    expect(visited).toEqual([
+      ['mig', MAINTAIN_SKIP_MIGRATION],
+      ['y2', undefined],
+      ['y3', undefined],
+      ['mig', MAINTAIN_SKIP_MIGRATION],
+    ]);
+  });
+
   it('MT-5: a real pass deletes nothing from a portable brain table and never compacts or purges', async () => {
     const target = await makeProject('real');
     const { getBrainDb, getBrainNativeDb } = await import('../../store/memory-sqlite.js');
@@ -447,15 +503,15 @@ describe('cleo maintain core (T14749)', () => {
     }
   });
 
-  it('MT-11: a pass never lets the consolidation call a model (T15926)', async () => {
+  it('MT-11: a pass never lets the consolidation call a model or learn link weights (T15926, T15928)', async () => {
     const target = await makeProject('no-model');
-    const seen: Array<boolean | undefined> = [];
+    const seen: unknown[] = [];
     lifecycle.standIn = async (_root, options) => {
-      seen.push(options.callModels);
+      seen.push(options.callModels, options.learnWeights);
     };
     const { runMaintain } = await import('../maintain.js');
     await runMaintain({ targets: [target] });
-    expect(seen).toEqual([false]);
+    expect(seen).toEqual([false, false]);
   });
 
   it('MT-13: a check-only pass reads every store and writes nothing (T15926)', async () => {

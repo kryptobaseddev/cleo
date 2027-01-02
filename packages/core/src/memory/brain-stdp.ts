@@ -93,6 +93,7 @@
  * @see docs/spec/stdp-wire-up.md §3.2 Two-Window Architecture
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import { typedAll } from '../store/typed-query.js';
 import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticity-class.js';
 
@@ -214,6 +215,11 @@ export interface StdpPlasticityOptions {
    * significantly smaller Δw than intra-batch pairs.
    */
   pairingWindowMs?: number;
+  /**
+   * Asked between short transactions: a non-null reason ends the pass there and keeps what it
+   * wrote (T15928).
+   */
+  shouldStop?: () => string | null;
 }
 
 // ============================================================================
@@ -396,51 +402,83 @@ interface Spike {
 // ============================================================================
 
 /**
- * Check if a recent plasticity event exists for the given source→target pair
- * within the last `withinHours` (default 1 hour).
+ * The plasticity events of the last `withinHours` (default 1 hour), for the T713 guard that keeps a
+ * repeated consolidation of one session from logging the same event twice.
  *
- * Used by T713 idempotency guard to prevent duplicate event insertion when
- * consolidation runs multiple times against the same session.
+ * Read once for the whole pass: a search of the event table for every pair took nearly all the
+ * time of a consolidation (T15928). An event without a session is never a duplicate.
  *
- * @param nativeDb - SQLite native database connection
- * @param sourceNode - Source node ID (entry ID)
- * @param targetNode - Target node ID (entry ID)
- * @param kind - Event kind ('ltp' or 'ltd')
- * @param sessionId - Session ID to match (null = all sessions)
- * @param withinHours - Dedup window in hours. Default: 1
- * @returns True if a matching recent event exists; false otherwise.
+ * @param nativeDb - The project brain handle.
+ * @param withinHours - Dedup window in hours.
+ * @returns `seen` says whether the event is known, and remembers it.
  */
-function isPlasticityEventDuplicate(
-  nativeDb: unknown,
-  sourceNode: string,
-  targetNode: string,
-  kind: 'ltp' | 'ltd',
-  sessionId: string | null,
+function recentPlasticityEvents(
+  nativeDb: DatabaseSync,
   withinHours = 1,
-): boolean {
+): {
+  seen: (source: string, target: string, kind: 'ltp' | 'ltd', session: string | null) => boolean;
+} {
+  const cutoffIso = new Date(Date.now() - withinHours * 60 * 60 * 1000)
+    .toISOString()
+    .replace('T', ' ')
+    .slice(0, 19);
+  const key = (...parts: string[]): string => JSON.stringify(parts);
+  const known = new Set<string>();
   try {
-    const cutoffIso = new Date(Date.now() - withinHours * 60 * 60 * 1000)
-      .toISOString()
-      .replace('T', ' ')
-      .slice(0, 19);
-
-    const db = nativeDb as unknown as {
-      prepare: (sql: string) => { get: (...args: unknown[]) => unknown };
-    };
-    const stmt = db.prepare(
-      `SELECT 1 FROM brain_plasticity_events
-       WHERE source_node = ? AND target_node = ? AND kind = ?
-         AND session_id = ?
-         AND timestamp > ?
-       LIMIT 1`,
+    const rows = typedAll<{ source: string; target: string; kind: string; session: string }>(
+      nativeDb.prepare(
+        `SELECT source_node AS source, target_node AS target, kind, session_id AS session
+         FROM brain_plasticity_events
+         WHERE timestamp > ? AND session_id IS NOT NULL`,
+      ),
+      cutoffIso,
     );
-
-    const result = stmt.get(sourceNode, targetNode, kind, sessionId, cutoffIso);
-    return result !== undefined;
+    for (const row of rows) known.add(key(row.source, row.target, row.kind, row.session));
   } catch {
-    // If table doesn't exist yet or query fails, assume no duplicate
-    return false;
+    // An old table without these columns: nothing counts as a duplicate.
   }
+  return {
+    seen: (source, target, kind, session) => {
+      if (session === null) return false;
+      const event = key(source, target, kind, session);
+      if (known.has(event)) return true;
+      known.add(event);
+      return false;
+    },
+  };
+}
+
+/** How long one transaction of a plasticity step may hold the store. */
+const PLASTICITY_BATCH_MS = 100;
+
+/**
+ * Group the writes of a long loop into short transactions, and ask between them whether to stop
+ * (T15928). What was written before a stop or an error stays.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param shouldStop - A reason to stop now, or null.
+ * @returns `next` before each item: false to leave the loop. `close` after it.
+ */
+function plasticityBatches(
+  nativeDb: DatabaseSync,
+  shouldStop?: () => string | null,
+): { next: () => boolean; close: () => void } {
+  let openedAt: number | null = null;
+  const close = (): void => {
+    if (openedAt !== null) nativeDb.prepare('RELEASE plasticity_batch').run();
+    openedAt = null;
+  };
+  return {
+    next: () => {
+      if (openedAt !== null && Date.now() - openedAt < PLASTICITY_BATCH_MS) return true;
+      close();
+      if ((shouldStop?.() ?? null) !== null) return false;
+      nativeDb.prepare('SAVEPOINT plasticity_batch').run();
+      openedAt = Date.now();
+      return true;
+    },
+    close,
+  };
 }
 
 /**
@@ -970,316 +1008,316 @@ async function applyStdpPlasticityImpl(
     // brain_weight_history not yet created — skip history writes best-effort
   }
 
-  for (let i = 0; i < workingSpikes.length; i++) {
-    const spikeA = workingSpikes[i]!;
-    const sessionKeyA = spikeA.sessionId ?? 'null';
-    const sessionSizeA = sessionSizeMap.get(sessionKeyA) ?? 1;
-    const posInSessionA = withinSessionIndex.get(spikeA) ?? 0;
+  const recent = recentPlasticityEvents(nativeDb);
+  const batches = plasticityBatches(
+    nativeDb,
+    typeof options === 'object' ? options.shouldStop : undefined,
+  );
+  try {
+    for (let i = 0; i < workingSpikes.length && batches.next(); i++) {
+      const spikeA = workingSpikes[i]!;
+      const sessionKeyA = spikeA.sessionId ?? 'null';
+      const sessionSizeA = sessionSizeMap.get(sessionKeyA) ?? 1;
+      const posInSessionA = withinSessionIndex.get(spikeA) ?? 0;
 
-    // T695: cross-session cap. If this spike is not among the last MAX_PAIRS_PER_SESSION
-    // spikes of its session, it will not pair with spikes from a DIFFERENT session.
-    // It still pairs with all spikes within its own session.
-    const canCrossSession = posInSessionA >= sessionSizeA - MAX_PAIRS_PER_SESSION;
+      // T695: cross-session cap. If this spike is not among the last MAX_PAIRS_PER_SESSION
+      // spikes of its session, it will not pair with spikes from a DIFFERENT session.
+      // It still pairs with all spikes within its own session.
+      const canCrossSession = posInSessionA >= sessionSizeA - MAX_PAIRS_PER_SESSION;
 
-    for (let j = i + 1; j < workingSpikes.length; j++) {
-      const spikeB = workingSpikes[j]!;
-      const deltaT = spikeB.retrievedAt - spikeA.retrievedAt; // ms, always >= 0
+      for (let j = i + 1; j < workingSpikes.length; j++) {
+        const spikeB = workingSpikes[j]!;
+        const deltaT = spikeB.retrievedAt - spikeA.retrievedAt; // ms, always >= 0
 
-      if (deltaT > pairingWindowMs) break; // spikes are sorted; further pairs exceed window
+        if (deltaT > pairingWindowMs) break; // spikes are sorted; further pairs exceed window
 
-      if (spikeA.entryId === spikeB.entryId) continue; // skip self-pairs
+        if (spikeA.entryId === spikeB.entryId) continue; // skip self-pairs
 
-      // T695: enforce cross-session cap — skip cross-session pairs when spikeA is deep
-      // inside its own session (not near the tail).
-      const sessionKeyB = spikeB.sessionId ?? 'null';
-      if (sessionKeyA !== sessionKeyB && !canCrossSession) {
-        continue;
-      }
-
-      result.pairsExamined++;
-
-      // T689: Select tiered τ based on Δt magnitude.
-      // Intra-batch (≤30s) → τ_near=20s; intra-session (≤2h) → τ_session=30min;
-      // cross-session (>2h) → τ_episodic=12h.
-      const tau = computeTau(deltaT);
-
-      // A fired before B → LTP on edge A→B
-      let deltaW = A_PRE * Math.exp(-deltaT / tau);
-
-      if (deltaW < 1e-6) continue; // negligible change — skip
-
-      // Use session_id from the pre-spike's retrieval row (spikeA) — causal attribution.
-      const eventSessionId = spikeA.sessionId ?? null;
-      const eventRewardSignal = spikeA.rewardSignal ?? null;
-
-      // T692: R-STDP reward modulation.
-      // Δw_ltp_effective = clamp(Δw_ltp × (1+r), 0, 2×A_pre)
-      // null reward → no modulation (r treated as 0 per spec §3.6).
-      let wasRewardModulated = false;
-      if (eventRewardSignal !== null) {
-        const r = eventRewardSignal;
-        deltaW = Math.min(deltaW * (1 + r), 2 * A_PRE);
-        // Clamp to non-negative: r=-1 zeroes out LTP per spec table
-        deltaW = Math.max(deltaW, 0);
-        wasRewardModulated = true;
-      }
-
-      if (deltaW < 1e-6) {
-        // Reward modulation may have zeroed Δw — count as modulated but skip writes
-        if (wasRewardModulated) result.rewardModulatedEvents++;
-        continue;
-      }
-
-      // Check whether an existing co_retrieved edge A→B exists
-      type EdgeRow = {
-        weight: number;
-        reinforcement_count: number;
-        last_reinforced_at: string | null;
-        plasticity_class: string | null;
-        depression_count: number;
-        last_depressed_at: string | null;
-      };
-
-      const existingEdge = prepareGetEdge.get(spikeA.entryId, spikeB.entryId) as
-        | EdgeRow
-        | undefined;
-
-      let ltpEventId: number | null = null;
-
-      try {
-        if (existingEdge !== undefined) {
-          // UPDATE path: standard deltaW (no novelty boost — only on INSERT)
-          const currentWeight = existingEdge.weight;
-          const newWeight = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, currentWeight + deltaW));
-          // LTP UPDATE: Set plasticity_class='stdp' (upgrades from 'hebbian'), compute stability (T693)
-          const upgradedClass = upgradePlasticityClass(existingEdge.plasticity_class, 'stdp');
-          const newRcCount = (existingEdge.reinforcement_count ?? 0) + 1;
-          const stability = computeStabilityScore(newRcCount, nowIso, now);
-
-          prepareUpdateEdgeLtp.run(
-            WEIGHT_MIN,
-            WEIGHT_MAX,
-            deltaW,
-            nowIso, // last_reinforced_at
-            upgradedClass,
-            stability,
-            spikeA.entryId,
-            spikeB.entryId,
-          );
-
-          // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
-          const isDuplicate = isPlasticityEventDuplicate(
-            nativeDb,
-            spikeA.entryId,
-            spikeB.entryId,
-            'ltp',
-            eventSessionId,
-            1, // within 1 hour
-          );
-          if (isDuplicate) {
-            // Edge was updated above; skip event logging to prevent duplicate record
-            result.ltpEvents++;
-            if (wasRewardModulated) result.rewardModulatedEvents++;
-            continue;
-          }
-
-          // T679: include session_id, retrieval_log_id, weight_before, weight_after, delta_t_ms
-          const evtStmt = prepareLogEvent.run(
-            spikeA.entryId,
-            spikeB.entryId,
-            deltaW,
-            'ltp',
-            nowIso,
-            eventSessionId,
-            spikeA.rowId,
-            currentWeight,
-            newWeight,
-            deltaT,
-          );
-          ltpEventId =
-            (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-              ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-              : null;
-
-          if (prepareLogWeightHistory) {
-            prepareLogWeightHistory.run(
-              spikeA.entryId,
-              spikeB.entryId,
-              currentWeight,
-              newWeight,
-              deltaW,
-              'ltp',
-              ltpEventId,
-              spikeA.rowId,
-              eventRewardSignal,
-              nowIso,
-            );
-          }
-        } else {
-          // INSERT path: apply T691 novelty boost (k_novelty=1.5) — first co-retrieval.
-          // initial_weight = clamp(deltaW × k_novelty, 0, A_pre × k_novelty)
-          const noveltyBoostedWeight = deltaW * K_NOVELTY;
-          const initialWeight = Math.min(
-            WEIGHT_MAX,
-            Math.min(A_PRE * K_NOVELTY, noveltyBoostedWeight),
-          );
-
-          // INSERT: Set plasticity_class='stdp', reinforcement_count=1, compute stability (T693)
-          const stability = computeStabilityScore(1, nowIso, now);
-          prepareInsertEdge.run(
-            spikeA.entryId,
-            spikeB.entryId,
-            initialWeight,
-            nowIso, // last_reinforced_at
-            stability,
-            nowIso,
-          );
-          result.edgesCreated++;
-
-          // T679: weight_before = null (new edge), include session_id, retrieval_log_id, delta_t_ms
-          const evtStmt = prepareLogEvent.run(
-            spikeA.entryId,
-            spikeB.entryId,
-            initialWeight,
-            'ltp',
-            nowIso,
-            eventSessionId,
-            spikeA.rowId,
-            null,
-            initialWeight,
-            deltaT,
-          );
-          ltpEventId =
-            (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-              ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-              : null;
-
-          if (prepareLogWeightHistory) {
-            prepareLogWeightHistory.run(
-              spikeA.entryId,
-              spikeB.entryId,
-              null,
-              initialWeight,
-              initialWeight,
-              'ltp',
-              ltpEventId,
-              spikeA.rowId,
-              eventRewardSignal,
-              nowIso,
-            );
-          }
+        // T695: enforce cross-session cap — skip cross-session pairs when spikeA is deep
+        // inside its own session (not near the tail).
+        const sessionKeyB = spikeB.sessionId ?? 'null';
+        if (sessionKeyA !== sessionKeyB && !canCrossSession) {
+          continue;
         }
 
-        result.ltpEvents++;
-        if (wasRewardModulated) result.rewardModulatedEvents++;
-      } catch {
-        /* best-effort */
-      }
+        result.pairsExamined++;
 
-      // B fired after A → LTD on reverse edge B→A (depression)
-      // LTD only weakens existing edges; it does not create new ones.
-      // T689: same tiered τ used for LTD magnitude.
-      // T692: R-STDP modulation for LTD — Δw_ltd × (1-r), capped at -2×A_post.
-      let deltaWNeg = -(A_POST * Math.exp(-deltaT / tau));
-      let ltdWasRewardModulated = false;
-      if (eventRewardSignal !== null) {
-        const r = eventRewardSignal;
-        // Δw_ltd_effective = clamp(Δw_ltd × (1-r), -2×A_post, 0)
-        // deltaWNeg is already negative; multiply by (1-r) and clamp.
-        deltaWNeg = Math.max(deltaWNeg * (1 - r), -2 * A_POST);
-        ltdWasRewardModulated = true;
-      }
+        // T689: Select tiered τ based on Δt magnitude.
+        // Intra-batch (≤30s) → τ_near=20s; intra-session (≤2h) → τ_session=30min;
+        // cross-session (>2h) → τ_episodic=12h.
+        const tau = computeTau(deltaT);
 
-      const existingReverseEdge = prepareGetEdge.get(spikeB.entryId, spikeA.entryId) as
-        | EdgeRow
-        | undefined;
+        // A fired before B → LTP on edge A→B
+        let deltaW = A_PRE * Math.exp(-deltaT / tau);
 
-      if (existingReverseEdge !== undefined && Math.abs(deltaWNeg) >= 1e-6) {
+        if (deltaW < 1e-6) continue; // negligible change — skip
+
+        // Use session_id from the pre-spike's retrieval row (spikeA) — causal attribution.
+        const eventSessionId = spikeA.sessionId ?? null;
+        const eventRewardSignal = spikeA.rewardSignal ?? null;
+
+        // T692: R-STDP reward modulation.
+        // Δw_ltp_effective = clamp(Δw_ltp × (1+r), 0, 2×A_pre)
+        // null reward → no modulation (r treated as 0 per spec §3.6).
+        let wasRewardModulated = false;
+        if (eventRewardSignal !== null) {
+          const r = eventRewardSignal;
+          deltaW = Math.min(deltaW * (1 + r), 2 * A_PRE);
+          // Clamp to non-negative: r=-1 zeroes out LTP per spec table
+          deltaW = Math.max(deltaW, 0);
+          wasRewardModulated = true;
+        }
+
+        if (deltaW < 1e-6) {
+          // Reward modulation may have zeroed Δw — count as modulated but skip writes
+          if (wasRewardModulated) result.rewardModulatedEvents++;
+          continue;
+        }
+
+        // Check whether an existing co_retrieved edge A→B exists
+        type EdgeRow = {
+          weight: number;
+          reinforcement_count: number;
+          last_reinforced_at: string | null;
+          plasticity_class: string | null;
+          depression_count: number;
+          last_depressed_at: string | null;
+        };
+
+        const existingEdge = prepareGetEdge.get(spikeA.entryId, spikeB.entryId) as
+          | EdgeRow
+          | undefined;
+
+        let ltpEventId: number | null = null;
+
         try {
-          const currentReverseWeight = existingReverseEdge.weight;
-          const newReverseWeight = Math.max(
-            WEIGHT_MIN,
-            Math.min(WEIGHT_MAX, currentReverseWeight + deltaWNeg),
-          );
-          // LTD UPDATE: Set plasticity_class='stdp' (upgrades), compute stability (T693)
-          const upgradedClass = upgradePlasticityClass(
-            existingReverseEdge.plasticity_class,
-            'stdp',
-          );
-          // Stability is based on LTP count, not depression (per spec §3.10)
-          const stability = computeStabilityScore(
-            existingReverseEdge.reinforcement_count,
-            existingReverseEdge.last_reinforced_at,
-            now,
-          );
+          if (existingEdge !== undefined) {
+            // UPDATE path: standard deltaW (no novelty boost — only on INSERT)
+            const currentWeight = existingEdge.weight;
+            const newWeight = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, currentWeight + deltaW));
+            // LTP UPDATE: Set plasticity_class='stdp' (upgrades from 'hebbian'), compute stability (T693)
+            const upgradedClass = upgradePlasticityClass(existingEdge.plasticity_class, 'stdp');
+            const newRcCount = (existingEdge.reinforcement_count ?? 0) + 1;
+            const stability = computeStabilityScore(newRcCount, nowIso, now);
 
-          prepareUpdateEdgeLtd.run(
-            WEIGHT_MIN,
-            WEIGHT_MAX,
-            deltaWNeg,
-            nowIso, // last_depressed_at
-            upgradedClass,
-            stability,
-            spikeB.entryId,
-            spikeA.entryId,
-          );
-
-          // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
-          const isLtdDuplicate = isPlasticityEventDuplicate(
-            nativeDb,
-            spikeB.entryId,
-            spikeA.entryId,
-            'ltd',
-            eventSessionId,
-            1, // within 1 hour
-          );
-          if (isLtdDuplicate) {
-            // Edge was updated above; skip event logging to prevent duplicate record
-            result.ltdEvents++;
-            if (ltdWasRewardModulated) result.rewardModulatedEvents++;
-            continue;
-          }
-
-          // T679: include session_id, retrieval_log_id (post-synaptic), weight_before, weight_after
-          const ltdEvtStmt = prepareLogEvent.run(
-            spikeB.entryId,
-            spikeA.entryId,
-            deltaWNeg,
-            'ltd',
-            nowIso,
-            eventSessionId,
-            spikeB.rowId,
-            currentReverseWeight,
-            newReverseWeight,
-            deltaT,
-          );
-          const ltdEventId =
-            (ltdEvtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
-              ? Number((ltdEvtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
-              : null;
-
-          if (prepareLogWeightHistory) {
-            prepareLogWeightHistory.run(
-              spikeB.entryId,
+            prepareUpdateEdgeLtp.run(
+              WEIGHT_MIN,
+              WEIGHT_MAX,
+              deltaW,
+              nowIso, // last_reinforced_at
+              upgradedClass,
+              stability,
               spikeA.entryId,
-              currentReverseWeight,
-              newReverseWeight,
-              deltaWNeg,
-              'ltd',
-              ltdEventId,
-              spikeB.rowId,
-              eventRewardSignal,
+              spikeB.entryId,
+            );
+
+            // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
+            const isDuplicate = recent.seen(spikeA.entryId, spikeB.entryId, 'ltp', eventSessionId);
+            if (isDuplicate) {
+              // Edge was updated above; skip event logging to prevent duplicate record
+              result.ltpEvents++;
+              if (wasRewardModulated) result.rewardModulatedEvents++;
+              continue;
+            }
+
+            // T679: include session_id, retrieval_log_id, weight_before, weight_after, delta_t_ms
+            const evtStmt = prepareLogEvent.run(
+              spikeA.entryId,
+              spikeB.entryId,
+              deltaW,
+              'ltp',
+              nowIso,
+              eventSessionId,
+              spikeA.rowId,
+              currentWeight,
+              newWeight,
+              deltaT,
+            );
+            ltpEventId =
+              (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+                ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+                : null;
+
+            if (prepareLogWeightHistory) {
+              prepareLogWeightHistory.run(
+                spikeA.entryId,
+                spikeB.entryId,
+                currentWeight,
+                newWeight,
+                deltaW,
+                'ltp',
+                ltpEventId,
+                spikeA.rowId,
+                eventRewardSignal,
+                nowIso,
+              );
+            }
+          } else {
+            // INSERT path: apply T691 novelty boost (k_novelty=1.5) — first co-retrieval.
+            // initial_weight = clamp(deltaW × k_novelty, 0, A_pre × k_novelty)
+            const noveltyBoostedWeight = deltaW * K_NOVELTY;
+            const initialWeight = Math.min(
+              WEIGHT_MAX,
+              Math.min(A_PRE * K_NOVELTY, noveltyBoostedWeight),
+            );
+
+            // INSERT: Set plasticity_class='stdp', reinforcement_count=1, compute stability (T693)
+            const stability = computeStabilityScore(1, nowIso, now);
+            prepareInsertEdge.run(
+              spikeA.entryId,
+              spikeB.entryId,
+              initialWeight,
+              nowIso, // last_reinforced_at
+              stability,
               nowIso,
             );
+            result.edgesCreated++;
+
+            // T679: weight_before = null (new edge), include session_id, retrieval_log_id, delta_t_ms
+            const evtStmt = prepareLogEvent.run(
+              spikeA.entryId,
+              spikeB.entryId,
+              initialWeight,
+              'ltp',
+              nowIso,
+              eventSessionId,
+              spikeA.rowId,
+              null,
+              initialWeight,
+              deltaT,
+            );
+            ltpEventId =
+              (evtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+                ? Number((evtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+                : null;
+
+            if (prepareLogWeightHistory) {
+              prepareLogWeightHistory.run(
+                spikeA.entryId,
+                spikeB.entryId,
+                null,
+                initialWeight,
+                initialWeight,
+                'ltp',
+                ltpEventId,
+                spikeA.rowId,
+                eventRewardSignal,
+                nowIso,
+              );
+            }
           }
 
-          result.ltdEvents++;
-          if (ltdWasRewardModulated) result.rewardModulatedEvents++;
+          result.ltpEvents++;
+          if (wasRewardModulated) result.rewardModulatedEvents++;
         } catch {
           /* best-effort */
         }
+
+        // B fired after A → LTD on reverse edge B→A (depression)
+        // LTD only weakens existing edges; it does not create new ones.
+        // T689: same tiered τ used for LTD magnitude.
+        // T692: R-STDP modulation for LTD — Δw_ltd × (1-r), capped at -2×A_post.
+        let deltaWNeg = -(A_POST * Math.exp(-deltaT / tau));
+        let ltdWasRewardModulated = false;
+        if (eventRewardSignal !== null) {
+          const r = eventRewardSignal;
+          // Δw_ltd_effective = clamp(Δw_ltd × (1-r), -2×A_post, 0)
+          // deltaWNeg is already negative; multiply by (1-r) and clamp.
+          deltaWNeg = Math.max(deltaWNeg * (1 - r), -2 * A_POST);
+          ltdWasRewardModulated = true;
+        }
+
+        const existingReverseEdge = prepareGetEdge.get(spikeB.entryId, spikeA.entryId) as
+          | EdgeRow
+          | undefined;
+
+        if (existingReverseEdge !== undefined && Math.abs(deltaWNeg) >= 1e-6) {
+          try {
+            const currentReverseWeight = existingReverseEdge.weight;
+            const newReverseWeight = Math.max(
+              WEIGHT_MIN,
+              Math.min(WEIGHT_MAX, currentReverseWeight + deltaWNeg),
+            );
+            // LTD UPDATE: Set plasticity_class='stdp' (upgrades), compute stability (T693)
+            const upgradedClass = upgradePlasticityClass(
+              existingReverseEdge.plasticity_class,
+              'stdp',
+            );
+            // Stability is based on LTP count, not depression (per spec §3.10)
+            const stability = computeStabilityScore(
+              existingReverseEdge.reinforcement_count,
+              existingReverseEdge.last_reinforced_at,
+              now,
+            );
+
+            prepareUpdateEdgeLtd.run(
+              WEIGHT_MIN,
+              WEIGHT_MAX,
+              deltaWNeg,
+              nowIso, // last_depressed_at
+              upgradedClass,
+              stability,
+              spikeB.entryId,
+              spikeA.entryId,
+            );
+
+            // T713: Idempotency guard — skip INSERT if recent event exists for this pair+session
+            const isLtdDuplicate = recent.seen(
+              spikeB.entryId,
+              spikeA.entryId,
+              'ltd',
+              eventSessionId,
+            );
+            if (isLtdDuplicate) {
+              // Edge was updated above; skip event logging to prevent duplicate record
+              result.ltdEvents++;
+              if (ltdWasRewardModulated) result.rewardModulatedEvents++;
+              continue;
+            }
+
+            // T679: include session_id, retrieval_log_id (post-synaptic), weight_before, weight_after
+            const ltdEvtStmt = prepareLogEvent.run(
+              spikeB.entryId,
+              spikeA.entryId,
+              deltaWNeg,
+              'ltd',
+              nowIso,
+              eventSessionId,
+              spikeB.rowId,
+              currentReverseWeight,
+              newReverseWeight,
+              deltaT,
+            );
+            const ltdEventId =
+              (ltdEvtStmt as { lastInsertRowid?: number | bigint }).lastInsertRowid != null
+                ? Number((ltdEvtStmt as { lastInsertRowid: number | bigint }).lastInsertRowid)
+                : null;
+
+            if (prepareLogWeightHistory) {
+              prepareLogWeightHistory.run(
+                spikeB.entryId,
+                spikeA.entryId,
+                currentReverseWeight,
+                newReverseWeight,
+                deltaWNeg,
+                'ltd',
+                ltdEventId,
+                spikeB.rowId,
+                eventRewardSignal,
+                nowIso,
+              );
+            }
+
+            result.ltdEvents++;
+            if (ltdWasRewardModulated) result.rewardModulatedEvents++;
+          } catch {
+            /* best-effort */
+          }
+        }
       }
     }
+  } finally {
+    batches.close();
   }
 
   return result;
@@ -1681,6 +1719,11 @@ export interface HomeostaticDecayOptions {
    * Default: 0.05 (5%) — no meaningful signal below this floor.
    */
   pruneThreshold?: number;
+  /**
+   * Asked between short transactions: a non-null reason ends the pass there and keeps what it
+   * wrote (T15928).
+   */
+  shouldStop?: () => string | null;
 }
 
 /**
@@ -1827,44 +1870,50 @@ export async function applyHomeostaticDecay(
 
   const nowMs = Date.now();
 
-  for (const edge of candidates) {
-    try {
-      const lastReinforced = new Date(edge.last_reinforced_at.replace(' ', 'T') + 'Z').getTime();
+  const batches = plasticityBatches(nativeDb, options?.shouldStop);
+  try {
+    for (const edge of candidates) {
+      if (!batches.next()) break;
+      try {
+        const lastReinforced = new Date(edge.last_reinforced_at.replace(' ', 'T') + 'Z').getTime();
 
-      const daysIdle = (nowMs - lastReinforced) / (24 * 60 * 60 * 1000);
-      // Only decay idle days BEYOND the grace period
-      const decayDays = Math.max(0, daysIdle - gracePeriodDays);
+        const daysIdle = (nowMs - lastReinforced) / (24 * 60 * 60 * 1000);
+        // Only decay idle days BEYOND the grace period
+        const decayDays = Math.max(0, daysIdle - gracePeriodDays);
 
-      const newWeight = edge.weight * (1.0 - decayRatePerDay) ** decayDays;
+        const newWeight = edge.weight * (1.0 - decayRatePerDay) ** decayDays;
 
-      if (newWeight < pruneThreshold) {
-        // Prune: drop the weight to 0 (never DELETE, T13062) and write a history row
-        prepareUpdateWeight.run(0, edge.from_id, edge.to_id, edge.edge_type);
-        result.edgesPruned++;
+        if (newWeight < pruneThreshold) {
+          // Prune: drop the weight to 0 (never DELETE, T13062) and write a history row
+          prepareUpdateWeight.run(0, edge.from_id, edge.to_id, edge.edge_type);
+          result.edgesPruned++;
 
-        if (prepareInsertHistory) {
-          const deltaW = -edge.weight; // prune is a full loss
-          try {
-            prepareInsertHistory.run(
-              edge.from_id,
-              edge.to_id,
-              edge.edge_type,
-              edge.weight,
-              deltaW,
-              nowIso,
-            );
-          } catch {
-            // best-effort: history write failure does not block prune
+          if (prepareInsertHistory) {
+            const deltaW = -edge.weight; // prune is a full loss
+            try {
+              prepareInsertHistory.run(
+                edge.from_id,
+                edge.to_id,
+                edge.edge_type,
+                edge.weight,
+                deltaW,
+                nowIso,
+              );
+            } catch {
+              // best-effort: history write failure does not block prune
+            }
           }
+        } else {
+          // Decay: update the weight only (no history row per spec §1 decision #11)
+          prepareUpdateWeight.run(newWeight, edge.from_id, edge.to_id, edge.edge_type);
+          result.edgesDecayed++;
         }
-      } else {
-        // Decay: update the weight only (no history row per spec §1 decision #11)
-        prepareUpdateWeight.run(newWeight, edge.from_id, edge.to_id, edge.edge_type);
-        result.edgesDecayed++;
+      } catch {
+        // per-edge failure is non-fatal
       }
-    } catch {
-      // per-edge failure is non-fatal
     }
+  } finally {
+    batches.close();
   }
 
   return result;

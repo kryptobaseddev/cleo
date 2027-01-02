@@ -550,7 +550,7 @@ describe('runPruneSweep — Step 9f prune sweep', () => {
       let result: RunConsolidationResult;
       try {
         const { runConsolidation } = await import('../brain-lifecycle.js');
-        result = await runConsolidation(tempDir, null, 'manual');
+        result = await runConsolidation(tempDir, null, 'manual', { learnWeights: true });
       } finally {
         db.setAuthorizer(null);
       }
