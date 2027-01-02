@@ -203,9 +203,10 @@ fn assessment(
 fn gaps_of(language: &str) -> &'static [&'static str] {
     match language {
         "typescript" | "javascript" => &["Uses of types in comments are not read"],
-        "python" => {
-            &["Uses of types in comments and in calls such as cast() are not read as types"]
-        }
+        "python" => &[
+            "Uses of types in comments, in calls such as cast() and in texts outside of \
+             annotations, such as Union['Order', int], are not read as types",
+        ],
         "go" => &[
             "Names of imported packages are guessed from their paths, which the import says",
             "Uses of types are read from code only, not from comments or tags",
