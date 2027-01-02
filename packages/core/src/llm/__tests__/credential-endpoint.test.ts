@@ -33,6 +33,14 @@ let own: string;
 let seen: { path: string; auth: string }[];
 
 beforeEach(async () => {
+  // A regression must fail here, never reach a provider.
+  const send = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    return url.hostname === '127.0.0.1'
+      ? send(input, init)
+      : Promise.reject(new Error(`a test called ${url.host}`));
+  });
   dir = mkdtempSync(join(tmpdir(), 'cleo-t16929-'));
   for (const name of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY']) vi.stubEnv(name, '');
   vi.stubEnv('CLEO_HOME', join(dir, 'cleo'));
@@ -57,6 +65,7 @@ afterEach(async () => {
   _resetDualScopeDbCache();
   __clearGlobalSaltCache();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   rmSync(dir, { recursive: true, force: true });
 });
 
