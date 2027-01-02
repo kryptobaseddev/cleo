@@ -18,10 +18,24 @@
  * Lone surrogates occur only as raw bytes, because UTF-8 and many JSON parsers cannot hold
  * them in text. No clock, no locale, sorting by code unit: the same bytes everywhere.
  *
- * Usage: node scripts/bench/knowledge-set.mjs [--size core]
+ * SIZES. core is the hand-written part. 1000, 3000, 10000 and 30000 are so many records, the
+ * core and others made from a seed. edges holds values around 4 KiB, 64 KiB and 1 MiB, one
+ * line of 200 KB and broken UTF-8. practice and unseen are quizzes: records with planted
+ * facts and questions about them. Made text is for correctness, time and memory, NEVER FOR A
+ * COMPRESSION RATIO OR A TOKEN SAVING, because it does not compress like real text.
+ *
+ * The manifest says for each file whether its text is new, edited (an earlier revision
+ * exists) or repeated (the same text stands in an earlier record), and how varied the text
+ * is: the share of distinct lines and of distinct runs of eight words.
+ *
+ * unseen is for the last test only. Nobody who works on a format should look at it, so it
+ * is written only with --unseen, and no script prints any of it.
+ *
+ * Usage: node scripts/bench/knowledge-set.mjs [--size core|1000|3000|10000|30000|edges|practice]
  *   --manifest             print the manifest: names, addresses, digest of the whole
  *   --out <folder>         write <folder>/records/<sha256> and <folder>/manifest.json
- *   --questions <folder>   write <folder>/questions.jsonl, without any answer
+ *   --questions <folder>   write <folder>/questions.jsonl, without any answer (core, practice)
+ *   --unseen               allows --size unseen
  *   --answers <file>       write the answers; refused inside one of the two folders
  */
 import { createHash } from 'node:crypto';
@@ -29,8 +43,12 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
+import { makeEdges, makeQuiz, makeRecords } from './knowledge-make.mjs';
 
 export const LATEST = '2032-12-31T00:00:00Z';
+export const SIZES = ['core', '1000', '3000', '10000', '30000', 'edges', 'practice', 'unseen'];
+const SEED = 16_857;
+const SEEDS = { edges: 4_096, practice: 20_310_101, unseen: 771_904_223 };
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -77,6 +95,9 @@ export function makeSet(written, about) {
   const records = [];
   const files = new Map();
   const addresses = [];
+  const texts = new Set();
+  const newText = [];
+  const entries = new Set();
   const keep = (bytes) => {
     const address = sha256(bytes);
     if (!files.has(address)) files.set(address, bytes);
@@ -86,26 +107,109 @@ export function makeSet(written, about) {
     const raw = base64 === undefined ? null : Buffer.from(base64, 'base64');
     const record = raw ? { ...rest, body: { bytes: raw.length, sha256: sha256(raw) } } : rest;
     records.push(record);
-    addresses.push({ name: keyOf(record), sha256: keep(encode(record)) });
-    if (raw) addresses.push({ name: `${keyOf(record)}#body`, sha256: keep(raw) });
+    const content = raw ? record.body.sha256 : record.text;
+    const part = texts.has(content) ? 'repeated' : entries.has(entryOf(record)) ? 'edited' : 'new';
+    if (content !== undefined) texts.add(content);
+    if (part === 'new' && record.text !== undefined) newText.push(record.text);
+    entries.add(entryOf(record));
+    addresses.push({ name: keyOf(record), part, sha256: keep(encode(record)) });
+    if (raw) addresses.push({ name: `${keyOf(record)}#body`, part, sha256: keep(raw) });
   }
   const whole = addresses.map(({ name, sha256: address }) => `${name} ${address}\n`).join('');
   const manifest = {
     ...about,
     records: records.length,
-    entries: new Set(records.map(entryOf)).size,
+    entries: entries.size,
     files: files.size,
     bytes: [...files.values()].reduce((sum, file) => sum + file.length, 0),
     sha256: sha256(whole),
+    largest_save: largestSave(records),
+    parts: partsOf(addresses, files),
+    distinct: {
+      all: variety(records.flatMap(({ text }) => text ?? [])),
+      new: variety(newText),
+    },
     addresses,
   };
   return { records, files: [...files.values()], manifest };
 }
 
+/** How many revisions were recorded at one moment, at most. */
+function largestSave(records) {
+  const saves = new Map();
+  for (const { recorded } of records) saves.set(recorded, (saves.get(recorded) ?? 0) + 1);
+  return [...saves.values()].reduce((a, b) => Math.max(a, b), 0);
+}
+
+/** The files and bytes of each part. A file under two names counts once, for its first. */
+function partsOf(addresses, files) {
+  const parts = Object.fromEntries(
+    ['new', 'edited', 'repeated'].map((part) => [part, { files: 0, bytes: 0 }]),
+  );
+  const seen = new Set();
+  for (const { part, sha256: address } of addresses) {
+    if (seen.has(address)) continue;
+    seen.add(address);
+    parts[part].files += 1;
+    parts[part].bytes += files.get(address).length;
+  }
+  return parts;
+}
+
+/** The share of different lines, and of different runs of eight words, in texts. */
+function variety(texts) {
+  const lines = new Set();
+  const numbers = new Map();
+  const runs = new Set();
+  let lineCount = 0;
+  let runCount = 0;
+  for (const text of texts) {
+    for (const line of text.split(/\r\n|\n|\r/)) {
+      if (line.trim() === '') continue;
+      lineCount += 1;
+      lines.add(line);
+    }
+    const ids = text
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((word) => numbers.get(word) ?? numbers.set(word, numbers.size + 1).get(word));
+    for (let start = 0; start + 8 <= ids.length; start += 1) {
+      // Two hashes of 32 and 20 bits make a run one exact number.
+      let [high, low] = [17, 29];
+      for (let at = start; at < start + 8; at += 1) {
+        high = (Math.imul(high, 0x01000193) ^ ids[at]) >>> 0;
+        low = (Math.imul(low, 0x5bd1e995) + ids[at]) >>> 0;
+      }
+      runs.add(high * 2 ** 20 + (low >>> 12));
+      runCount += 1;
+    }
+  }
+  const share = (part, all) => (all === 0 ? null : Math.round((part / all) * 10_000) / 10_000);
+  return {
+    lines: share(lines.size, lineCount),
+    runs_of_8_words: share(runs.size, runCount),
+    words: numbers.size,
+  };
+}
+
+const coreRecords = () => readJson('knowledge-set.json').records;
+const coreLengths = () => coreRecords().flatMap(({ text }) => (text ? [text.length] : []));
+
+/** A quiz: the practice one, or the unseen one. Returns records, questions and answers. */
+export function buildQuiz(name) {
+  return makeQuiz(SEEDS[name], name === 'unseen' ? 'U' : 'P', coreLengths());
+}
+
 /** The set of one size. */
 export function buildSet(size = 'core') {
-  if (size !== 'core') throw new Error(`unknown size ${size}`);
-  return makeSet(readJson('knowledge-set.json').records, { size });
+  if (!SIZES.includes(size)) throw new Error(`unknown size ${size}`);
+  if (size === 'core') return makeSet(coreRecords(), { size });
+  const seed = SEEDS[size] ?? SEED;
+  if (size === 'edges') return makeSet(makeEdges(seed), { size, seed });
+  if (SEEDS[size]) return makeSet(buildQuiz(size).records, { size, seed });
+  const core = coreRecords();
+  const made = makeRecords(seed + Number(size), Number(size) - core.length, coreLengths());
+  return makeSet([...core, ...made], { size, seed: seed + Number(size) });
 }
 
 /**
@@ -157,7 +261,7 @@ export function buildPairs() {
   ];
 }
 
-/** The questions, as an agent may see them. */
+/** The questions about the core, as an agent may see them. */
 export const readQuestions = () => readJson('knowledge-questions.json').questions;
 /** The answers to them, in the same order. */
 export const readAnswers = () => readJson('knowledge-answers.json').answers;
@@ -214,9 +318,16 @@ function main() {
       out: { type: 'string' },
       questions: { type: 'string' },
       answers: { type: 'string' },
+      unseen: { type: 'boolean' },
     },
   });
+  if (values.size === 'unseen' && !values.unseen) {
+    throw new Error('the unseen quiz is for the last test only: add --unseen to write it');
+  }
   const { files, manifest } = buildSet(values.size);
+  const quiz = ['practice', 'unseen'].includes(values.size)
+    ? buildQuiz(values.size)
+    : { questions: readQuestions(), answers: readAnswers() };
   if (values.answers) {
     for (const folder of [values.out, values.questions].filter(Boolean)) {
       if (!relative(resolvePath(folder), resolvePath(values.answers)).startsWith('..')) {
@@ -224,11 +335,11 @@ function main() {
       }
     }
     mkdirSync(dirname(resolvePath(values.answers)), { recursive: true });
-    writeFileSync(values.answers, jsonLines(readAnswers()));
+    writeFileSync(values.answers, jsonLines(quiz.answers));
   }
   if (values.questions) {
     mkdirSync(values.questions, { recursive: true });
-    writeFileSync(join(values.questions, 'questions.jsonl'), jsonLines(readQuestions()));
+    writeFileSync(join(values.questions, 'questions.jsonl'), jsonLines(quiz.questions));
   }
   if (values.out) {
     const folder = join(values.out, 'records');
@@ -236,8 +347,10 @@ function main() {
     for (const file of files) writeFileSync(join(folder, sha256(file)), file);
     writeFileSync(join(values.out, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
   }
-  const { addresses: _, ...short } = manifest;
-  console.log(JSON.stringify(values.manifest ? manifest : short, null, 2));
+  const { addresses: _, ...short } = manifest; // Names would say what is in an unseen set.
+  console.log(
+    JSON.stringify(values.manifest && values.size !== 'unseen' ? manifest : short, null, 2),
+  );
 }
 
 if (isMain(import.meta.url)) main();

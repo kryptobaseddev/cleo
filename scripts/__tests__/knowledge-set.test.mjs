@@ -1,9 +1,14 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { normalise } from '../bench/knowledge-check.mjs';
+import { normalise, score } from '../bench/knowledge-check.mjs';
 import {
   buildPairs,
+  buildQuiz,
   buildSet,
   canonical,
   encode,
@@ -19,6 +24,19 @@ import {
 const FROZEN = {
   core: 'cc504db7811698634d0006b9dd836bd5ee80fbeaf789e0aad0870484f7a2f338',
   questions: '1faf3da37eac3834a397835dce53db0506664b2c9caa3605b991920aaf57da3a',
+};
+
+const MADE = {
+  1000: 'c4bed75b8dfa88ddb9f9ba71220c4fc51587114bb12632001663e61c6807e41d',
+  3000: '4e66715e7cd11532058408cf597bb84f7996a205d4b3cc268332ff732f91ccb9',
+  edges: 'e6dfa136a0a18abdff27daaec4ad6c9ed9cd779a12dda23bc90575ade62fc0bb',
+  practice: '288154cee00d42fa123429498f117b58340ec708aa02e14c0dd5233d08efd417',
+  unseen: '18a21ec927f31f30cb78c9bbf893a4ae11db94ad4f44423c51ee19e482f3c225',
+};
+/** Questions and answers of the two quizzes. Of the unseen one nobody reads more than this. */
+const QUIZ = {
+  practice: '2a38a6183cb20081b64eb12e3083d756e8f6f665b9767e0a0fc1bdf08a23897e',
+  unseen: '668730c1cb81f6aa074c3f38c15a9add06cc0ffbf14e5bf42e7c6e1ea7640709',
 };
 
 const sha256 = (text) => createHash('sha256').update(text).digest('hex');
@@ -387,6 +405,101 @@ describe('T16857 AC3: questions and their answers', () => {
           expect([id, phrase, shown]).toEqual([id, phrase, []]);
         }
       }
+    }
+  });
+});
+
+describe('T16857 AC1: made sets', () => {
+  it.each(Object.keys(MADE))('gives the frozen digest of %s', (size) => {
+    expect(buildSet(size).manifest.sha256).toBe(MADE[size]);
+  });
+
+  it.each(['1000', '3000'])('has new, edited and repeated text in %s, and varied', (size) => {
+    const { records, files, manifest } = buildSet(size);
+    expect(records).toHaveLength(Number(size));
+    const known = new Set(files.map(sha256));
+    expect(core.files.filter((bytes) => !known.has(sha256(bytes)))).toHaveLength(0);
+    for (const part of ['new', 'edited', 'repeated']) {
+      expect(manifest.parts[part].files).toBeGreaterThan(Number(size) / 20);
+    }
+    expect(manifest.distinct.new.runs_of_8_words).toBeGreaterThan(0.95);
+    expect(manifest.distinct.new.lines).toBeGreaterThan(0.9);
+    expect(manifest.largest_save).toBeGreaterThan(Number(size) / 20);
+    const rounds = Object.values(count(records, entryOf)).sort((a, b) => b - a);
+    expect(rounds[0]).toBeGreaterThan(Number(size) / 50);
+    expect(new Set(records.map(({ change }) => change)).size).toBe(8);
+  });
+
+  it.runIf(process.env.CI).each(['10000', '30000'])('makes %s records', (size) => {
+    const { records, manifest } = buildSet(size);
+    expect(records).toHaveLength(Number(size));
+    expect(new Set(records.map(keyOf)).size).toBe(Number(size));
+    expect(manifest.distinct.new.runs_of_8_words).toBeGreaterThan(0.9);
+    const { addresses: _, ...short } = manifest;
+    console.info(JSON.stringify(short));
+  });
+
+  it('has values just below, at and above the sizes where stores change their ways', () => {
+    const { records, files } = buildSet('edges');
+    const sizes = new Set(
+      records.flatMap(({ text, body }) => body?.bytes ?? Buffer.byteLength(text)),
+    );
+    for (const size of [2 ** 12, 2 ** 16, 2 ** 20]) {
+      for (const by of [-1, 0, 1]) {
+        expect(sizes.has(size + by)).toBe(true);
+        expect(files.filter((bytes) => bytes.length === size + by)).toHaveLength(1);
+      }
+    }
+    expect(records.some(({ text }) => text?.length === 200_000 && !/[\r\n]/.test(text))).toBe(true);
+  });
+});
+
+/** Nothing of a quiz is shown when this fails, only the ids of the questions. */
+describe('T16857 AC3: the two quizzes', () => {
+  it.each(Object.keys(QUIZ))('agrees with a second way to the answers in %s', (name) => {
+    const quiz = buildQuiz(name);
+    expect(sha256(canonical([quiz.questions, quiz.answers]))).toBe(QUIZ[name]);
+    const asked = quiz.questions.map((question, index) => ({
+      ...question,
+      ...quiz.answers[index],
+    }));
+    expect(asked).toHaveLength(36);
+    expect(disagreements(quiz.records, asked)).toEqual([]);
+    const misjudged = asked.filter((question) => {
+      const said = question.answers.map(([first]) => first).join(' and ');
+      const leaks = question.forbidden.every((phrase) => score(question, phrase) === 'leaked');
+      const wrong = question.refuted.every((phrase) => score(question, phrase) === 'wrong');
+      return score(question, said) !== 'right' || !leaks || !wrong;
+    });
+    expect(misjudged.map(({ id }) => id)).toEqual([]);
+    const told = asked.filter(({ text, forbidden }) =>
+      forbidden.some((phrase) => text.includes(phrase)),
+    );
+    expect(told.map(({ id }) => id)).toEqual([]);
+  });
+
+  it('writes the unseen one only when asked, and answers never beside questions', () => {
+    const script = fileURLToPath(new URL('../bench/knowledge-set.mjs', import.meta.url));
+    const folder = mkdtempSync(join(tmpdir(), 'knowledge-set-test-'));
+    const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+    try {
+      expect(run('--size', 'unseen').status).not.toBe(0);
+      const inside = ['--questions', join(folder, 'q'), '--answers', join(folder, 'q', 'a.jsonl')];
+      expect(run(...inside).status).not.toBe(0);
+      expect(readdirSync(folder)).toEqual([]);
+      const apart = [
+        '--out',
+        join(folder, 'o'),
+        '--questions',
+        join(folder, 'q'),
+        '--answers',
+        join(folder, 'a.jsonl'),
+      ];
+      expect(run(...apart).status).toBe(0);
+      expect(readdirSync(join(folder, 'q'))).toEqual(['questions.jsonl']);
+      expect(readdirSync(join(folder, 'o', 'records'))).toHaveLength(core.files.length);
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
     }
   });
 });

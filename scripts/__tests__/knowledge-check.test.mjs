@@ -154,6 +154,48 @@ describe('T16857 AC4: the checker', () => {
     expect(report.sizes.view_tokens.A).toBeGreaterThan(0);
   });
 
+  it('tells nothing but numbers of the unseen set', async () => {
+    const report = await checkCandidate(
+      { module: 'drops_final_newline' },
+      { set: buildSet('unseen'), limits: FEW },
+    );
+    expect(report.failed).toContain('recovery');
+    for (const check of Object.values(report.checks)) {
+      for (const [field, value] of Object.entries(check)) {
+        expect(field === 'status' || typeof value === 'number').toBe(true);
+      }
+    }
+  });
+
+  it('passes a plain store on values around the usual borders', async () => {
+    const report = await checkCandidate(
+      { module: 'zstd' },
+      { set: buildSet('edges'), limits: FEW },
+    );
+    expect({ failed: report.failed, error: report.error }).toEqual({
+      failed: [],
+      error: undefined,
+    });
+    expect(report.abilities.save).toBe('not supported');
+  });
+
+  it.runIf(process.env.CI).each([
+    ['jsonl', '1000'],
+    ['markdown', '1000'],
+    ['zstd', '3000'],
+    ['zstd', '10000'],
+    ['zstd', '30000'],
+  ])('passes %s on %s records', { timeout: 900_000 }, async (module, size) => {
+    const {
+      failed,
+      error,
+      sizes,
+      sizes_of_generated_text: generated,
+    } = await checkCandidate({ module }, { set: buildSet(size) });
+    expect({ failed, error, sizes }).toEqual({ failed: [], error: undefined, sizes: undefined });
+    expect(generated.view_tokens).toBe(null);
+  });
+
   it('says what is missing, doubled, moved or different', () => {
     const files = set.files.slice(0, 4);
     const [a, b, c, d] = files;

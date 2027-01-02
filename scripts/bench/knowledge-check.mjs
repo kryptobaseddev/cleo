@@ -56,11 +56,14 @@
  * count(text); otherwise null, never an estimate), how many ids in force the view names,
  * touched bytes, time and peak memory. An erased record has no content here that could leak.
  *
+ * The sizes are also given for new, edited and repeated text apart. Of the unseen set nothing
+ * but numbers is told.
+ *
  * Generated sizes are made by rules. Use them for correctness, time and memory, never for a
  * compression ratio or a token saving: generated text does not compress like real text.
  * Tokens stay null there.
  *
- * Usage: node scripts/bench/knowledge-check.mjs [--size core]
+ * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]
  *   [--candidate jsonl|markdown|zstd|<module>]... [--command <program>|'["program","arg"]']...
  *   [--offers save] [--view lines|prose|<module>] [--counter <module>]
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
@@ -717,9 +720,11 @@ function commandDriver({ command, offers = [], view }, folder) {
 const isBytes = (value) => value instanceof Uint8Array;
 const same = (a, b) => isBytes(a) && isBytes(b) && Buffer.compare(a, b) === 0;
 const verdict = (passed, detail = {}) => ({ status: passed ? 'passed' : 'failed', ...detail });
-/** A check that looks at many things: what was wrong, and the first of it. */
+/** A check that looks at many things: what was wrong, and the first of it. Nothing tried is no check. */
 const tally = (tried, wrong) =>
-  verdict(wrong.length === 0, { tried, wrong: wrong.length, first: wrong[0] ?? null });
+  tried === 0
+    ? undefined
+    : verdict(wrong.length === 0, { tried, wrong: wrong.length, first: wrong[0] ?? null });
 
 /** Where two byte strings part, with what stands there. */
 export function firstDifference(expected, got) {
@@ -794,7 +799,10 @@ function tellTales(others, allowed) {
   const figures = new Set(figuresIn(open));
   const signs = new Map();
   // The notice of a withdrawal may be shown. What it withdrew may not.
-  for (const record of others.filter(({ change }) => change !== 'withdraw')) {
+  for (const record of spread(
+    others.filter(({ change }) => change !== 'withdraw'),
+    400,
+  )) {
     for (const whole of contentOf(record)) {
       const content = whole.slice(0, 5_000);
       for (const part of content.split(/[.!?]\s|[\r\n]+/)) {
@@ -841,13 +849,15 @@ const momentsOf = (records) => [
 ];
 
 /** How much is tried. The core is checked in full, generated sets by samples. */
-const effort = (size, isCommand) => ({
-  gets: size === 'core' ? Number.POSITIVE_INFINITY : 200,
-  reads: size === 'core' ? Number.POSITIVE_INFINITY : 100,
-  moments: size === 'core' ? 30 : 3,
-  damages: size === 'core' ? (isCommand ? 64 : 256) : 24,
-  saves: 20,
-});
+const effort = (size, isCommand, count) => {
+  if (size === 'core') {
+    const all = Number.POSITIVE_INFINITY;
+    return { gets: all, reads: all, moments: 30, damages: isCommand ? 64 : 256, saves: 20 };
+  }
+  return count > 5_000
+    ? { gets: 40, reads: 12, moments: 2, damages: 8, saves: 5 }
+    : { gets: 200, reads: 100, moments: 3, damages: 24, saves: 20 };
+};
 
 const recordOf = (value) =>
   value !== null && typeof value === 'object' && 'record' in value ? value.record : value;
@@ -1008,8 +1018,9 @@ async function checkViews(driver, file, { records, files }, limits) {
       const sign = firstSign(text, tellTales(others, [...allowed]));
       if (sign) wrong.ended.push({ reader, at, ...sign });
       if (inForce.length > 0 && text.trim() === '') wrong.empty.push({ reader, at });
-      named.of += inForce.length;
-      named.ids += inForce.filter(({ id }) => text.includes(id)).length;
+      const some = spread(inForce, 300);
+      named.of += some.length;
+      named.ids += some.filter(({ id }) => text.includes(id)).length;
     }
     for (const id of spread(secret, 6)) {
       const query = { reader, at: LATEST, ids: [id] };
@@ -1156,6 +1167,7 @@ async function checkSaves(driver, { records, files }, limits) {
   const byKey = new Map(records.map((record) => [keyOf(record), encode(record)]));
   const before = (record) => byKey.get(`${entryOf(record)}@${record.base ?? record.revision - 1}`);
   const edits = records.filter((record) => before(record) && !record.body);
+  if (edits.length === 0) return {};
   const again = async (late, rounds) => {
     const away = new Set(late.map((record) => sha256(encode(record))));
     let bytes = (await driver.pack(files.filter((file) => !away.has(sha256(file))))).value;
@@ -1203,6 +1215,30 @@ async function checkSaves(driver, { records, files }, limits) {
     save_many: await attempt(edits, [edits]),
     save_unknown_base: tally(2, unknown),
   };
+}
+
+/** New, edited and repeated text apart: each packed alone, and what it adds to those before it. */
+async function packParts(driver, { files, manifest }) {
+  const partOf = new Map(
+    manifest.addresses.map(({ sha256: address, part }) => [address, part]).reverse(),
+  );
+  const pack = async (parts) => {
+    const some = files.filter((file) => parts.includes(partOf.get(sha256(file))));
+    return some.length === 0 ? 0 : (await driver.pack(some)).value.length;
+  };
+  const report = {};
+  let before = 0;
+  for (const [index, part] of ['new', 'edited', 'repeated'].entries()) {
+    const together = await pack(['new', 'edited', 'repeated'].slice(0, index + 1));
+    const alone = await pack([part]);
+    report[part] = {
+      ...manifest.parts[part],
+      packed_alone: alone,
+      packed_added: together - before,
+    };
+    before = together;
+  }
+  return report;
 }
 
 /** A copy from before the last change is asked for the present. */
@@ -1263,7 +1299,7 @@ export async function checkCandidate(
     ? commandDriver(candidate, folder)
     : moduleDriver(candidate, folder);
   const { size } = set.manifest;
-  const tries = limits ?? effort(size, Boolean(candidate.command));
+  const tries = limits ?? effort(size, Boolean(candidate.command), set.records.length);
   const checks = {};
   const report = { name: candidate.module ?? candidate.command.join(' '), size, checks };
   try {
@@ -1335,6 +1371,7 @@ export async function checkCandidate(
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
       files_bytes: set.manifest.bytes,
       packed_bytes: bytes.length,
+      parts: await packParts(driver, set),
       view_bytes: measure((text) => Buffer.byteLength(text)),
       view_tokens: count && size === 'core' ? measure(count) : null,
     };
@@ -1356,6 +1393,14 @@ export async function checkCandidate(
   } finally {
     driver.end();
     rmSync(folder, { recursive: true, force: true });
+  }
+  for (const [name, check] of Object.entries(checks)) {
+    if (check === undefined) delete checks[name];
+    // Of the unseen set only numbers are told.
+    else if (size === 'unseen') {
+      const told = ([field, value]) => field === 'status' || typeof value === 'number';
+      checks[name] = Object.fromEntries(Object.entries(check).filter(told));
+    }
   }
   const state = (names) => {
     const ran = names.filter((name) => checks[name]);
