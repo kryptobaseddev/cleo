@@ -826,7 +826,7 @@ export function ownerParkCommand(run: string | null): string {
     ...(run === null
       ? []
       : [
-          `out=$(printf '%s' "$in" | ${run})`,
+          `out=$(printf '%s' "$in" | ${run} --open-on-failure)`,
           'c=$?',
           `[ "$c" -eq 2 ] && exit 2`,
           `[ "$c" -eq 0 ] && { printf '%s' "$out"; exit 0; }`,

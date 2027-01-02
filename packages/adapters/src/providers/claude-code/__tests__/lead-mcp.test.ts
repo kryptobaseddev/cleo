@@ -917,7 +917,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         hooks: [
           {
             command: expect.stringContaining(
-              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park)`,
+              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park --open-on-failure)`,
             ),
           },
         ],

@@ -371,11 +371,15 @@ it('T16862 gives up on a locked store after about ten seconds, without a no', as
   try {
     const bin = resolve(import.meta.dirname, '../../../bin/cleo.js');
     const started = Date.now();
-    const child = spawn(process.execPath, [bin, 'hook', 'ask-enforce', '--park'], {
-      cwd: root,
-      env: { ...process.env, CLEO_ROOT: root, CLEO_PROJECT_ROOT: root, CLAUDE_PROJECT_DIR: root },
-      stdio: ['pipe', 'ignore', 'ignore'],
-    });
+    const child = spawn(
+      process.execPath,
+      [bin, 'hook', 'ask-enforce', '--park', '--open-on-failure'],
+      {
+        cwd: root,
+        env: { ...process.env, CLEO_ROOT: root, CLEO_PROJECT_ROOT: root, CLAUDE_PROJECT_DIR: root },
+        stdio: ['pipe', 'ignore', 'ignore'],
+      },
+    );
     child.stdin.end(JSON.stringify(nativeCall()));
     // The shell takes any end but exit 2 for "open the dialog with a warning".
     expect(await once(child, 'close')).toEqual([null, 'SIGKILL']);

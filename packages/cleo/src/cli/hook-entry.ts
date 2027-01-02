@@ -1514,7 +1514,9 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
   const park = rest.includes('--park');
   let stdin = '';
   try {
-    if (park && io.ownProcess) (await import('./side-file-entry.js')).limitRun(PARK_LIMIT_MS);
+    // An installed hook without this flag takes the end of the process for a no.
+    if (rest.includes('--open-on-failure') && io.ownProcess)
+      (await import('./side-file-entry.js')).limitRun(PARK_LIMIT_MS);
     stdin = await io.readStdin();
     if (provider === 'claude-code') {
       const observed = await observeQuestion(stdin, io);
