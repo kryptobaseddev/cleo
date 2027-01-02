@@ -107,27 +107,60 @@ describe('a retrieval is counted once (T16864)', () => {
     let passes = 0;
     let counted = 0;
     let pairs = 0;
-    // The clock jumps, so each retrieval is a transaction of its own; every pass does two or so.
+    // The clock jumps, so a transaction holds two pairs and a pass ends inside a retrieval.
     let at = Date.now();
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
-    while (counted < 12 && passes < 20) {
+    while (counted < 12 && passes < 200) {
       let asked = 0;
       const part = await applyStdpPlasticity(tempDir, {
         shouldStop: () => (++asked > 2 ? 'time-budget' : null),
       });
-      expect(part.retrievalsCounted).toBeGreaterThan(0);
+      expect(part.pairsExamined).toBeGreaterThan(0);
       counted += part.retrievalsCounted;
       pairs += part.pairsExamined;
       passes++;
     }
     clock.mockRestore();
-    expect(passes).toBeGreaterThan(2);
+    expect(passes).toBeGreaterThan(12); // so passes ended inside a retrieval
     expect([counted, pairs]).toEqual([12, whole.pairsExamined]);
     const got = weights().map(({ from_id, to_id, weight, n }) => [from_id, to_id, weight, n]);
     expect(got.map((row) => [row[0], row[1], row[3]])).toEqual(
       expected.map((row) => [row[0], row[1], row[3]]),
     );
     for (const [i, row] of got.entries()) expect(row[2]).toBeCloseTo(Number(expected[i]?.[2]), 6);
+  });
+
+  it('a pass ends when another one has moved the mark, and counts nothing twice', async () => {
+    for (let i = 0; i < 12; i++) retrieve([`n${i}`, `m${i}`], 200 - i * 10);
+    let at = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (at += 60));
+    let asked = 0;
+    const first = await applyStdpPlasticity(tempDir, {
+      shouldStop: () => {
+        // Between two transactions of the pass another process counts two retrievals.
+        if (++asked === 3) {
+          db.prepare(
+            "UPDATE brain_schema_meta SET value = '4' WHERE key = 'plasticity:counted-stdp'",
+          ).run();
+        }
+        return null;
+      },
+    });
+    clock.mockRestore();
+    expect(asked).toBe(3);
+    expect(first.pairsExamined).toBeLessThan(5); // 276 in all
+    expect(events()).toBe(first.pairsExamined);
+    const other = await applyStdpPlasticity(tempDir);
+    expect(other.retrievalsCounted).toBe(8);
+  });
+
+  it('a last event dated in the future does not hide new retrievals', async () => {
+    db.prepare(
+      `INSERT INTO brain_plasticity_events (source_node, target_node, delta_w, kind, timestamp)
+       VALUES ('observation:x', 'observation:y', 0.05, 'ltp', datetime('now', '+9 days'))`,
+    ).run();
+    retrieve(['a', 'b'], 100);
+    expect((await applyStdpPlasticity(tempDir)).pairsExamined).toBe(1);
   });
 
   it('sessions that overlap in time give only forward pairs with bounded changes', async () => {
@@ -183,5 +216,53 @@ describe('a retrieval is counted once (T16864)', () => {
     add('q4');
     expect([await strengthen(tempDir), await strengthen(tempDir)]).toEqual([1, 0]);
     expect(weights().map((w) => w.weight)).toEqual([0.4]);
+  });
+
+  describe('Step 6', () => {
+    const log = (query: string, ids = ['O-a', 'O-b'], daysAgo = 0) =>
+      db
+        .prepare(
+          `INSERT INTO brain_retrieval_log (query, entry_ids, entry_count, source, created_at)
+           VALUES (?, ?, ?, 'find', datetime('now', '-' || ? || ' days'))`,
+        )
+        .run(query, JSON.stringify(ids), ids.length, daysAgo);
+    const step6 = async (shouldStop?: () => string | null) =>
+      (await import('../brain-lifecycle.js')).strengthenCoRetrievedEdgesForTest(
+        tempDir,
+        shouldStop,
+      );
+
+    it('keeps the weight and the mark together: a refused one takes both back', async () => {
+      for (const query of ['q1', 'q2', 'q3']) log(query);
+      for (const [what, where] of [
+        ['INSERT ON brain_schema_meta', "NEW.key LIKE 'plasticity:%'"],
+        ['INSERT ON brain_page_edges', "NEW.edge_type = 'co_retrieved'"],
+      ]) {
+        db.exec(
+          `CREATE TRIGGER refuse BEFORE ${what} WHEN ${where} BEGIN SELECT RAISE(ABORT, 'no'); END`,
+        );
+        await expect(step6()).rejects.toThrow('no');
+        expect([weights(), db.isTransaction]).toEqual([[], false]);
+        db.exec('DROP TRIGGER refuse');
+      }
+      expect([await step6(), await step6()]).toEqual([1, 0]);
+      expect(weights().map((w) => w.weight)).toEqual([0.3]);
+    });
+
+    it('takes more than 1,000 new retrievals over several passes and leaves none out', async () => {
+      db.exec('BEGIN');
+      for (const query of ['q1', 'q2', 'q3']) log(query, ['O-old1', 'O-old2'], 2);
+      for (let i = 0; i < 1100; i++) log('same', ['O-x', 'O-y'], 1);
+      for (const query of ['q1', 'q2', 'q3']) log(query);
+      db.exec('COMMIT');
+      expect([await step6(), await step6(), await step6()]).toEqual([1, 1, 0]);
+      expect(weights().map((w) => w.to_id)).toEqual(['observation:O-b', 'observation:O-old2']);
+    });
+
+    it('stops between two retrievals and goes on there', async () => {
+      for (const query of ['q1', 'q2', 'q3']) log(query);
+      expect(await step6(() => 'time-budget')).toBe(0);
+      expect(await step6()).toBe(1);
+    });
   });
 });

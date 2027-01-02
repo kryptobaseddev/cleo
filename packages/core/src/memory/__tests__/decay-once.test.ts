@@ -122,6 +122,27 @@ describe('homeostatic decay counts each idle day once (T16868)', () => {
       expect(weight).toBeCloseTo(expected(i, 10, 40), 4);
   });
 
+  it('a pass ends when another one has moved the mark, and lowers no link twice', async () => {
+    links(10);
+    let at = T0;
+    vi.mocked(Date.now).mockImplementation(() => (at += 60));
+    let asked = 0;
+    const first = await applyHomeostaticDecay(tempDir, {
+      shouldStop: () => {
+        if (++asked === 2)
+          db.prepare("UPDATE brain_schema_meta SET value = ? WHERE key = 'plasticity:decayed'").run(
+            JSON.stringify({ until: T0 }),
+          );
+        return null;
+      },
+    });
+    expect(asked).toBe(2);
+    expect(first.edgesDecayed + first.edgesPruned).toBeLessThan(3);
+    expect(weights().filter((w) => w !== 0.9 && w !== 0.06)).toHaveLength(
+      first.edgesDecayed + first.edgesPruned,
+    );
+  });
+
   it('a store from before the mark counts from its last consolidation with a decay', async () => {
     links(10);
     const event = db.prepare(
