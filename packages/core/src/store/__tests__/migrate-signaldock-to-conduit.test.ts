@@ -20,7 +20,8 @@
  * @epic T310
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -339,16 +340,6 @@ async function runMigration(
     getGlobalSalt: () => Buffer.alloc(32, 0xab),
     __clearGlobalSaltCache: vi.fn(),
   }));
-  // Partial: the open pass (row uids on by default, T13305) loads the store
-  // writers, which import the rest of this module.
-  vi.doMock('../agent-registry-store.js', async (importOriginal) => ({
-    ...(await importOriginal<typeof import('../agent-registry-store.js')>()),
-    ensureGlobalSignaldockDb: vi.fn(async () => ({
-      action: 'exists',
-      path: join(home, 'signaldock.db'),
-    })),
-    getGlobalSignaldockDbPath: () => join(home, 'signaldock.db'),
-  }));
   const { migrateSignaldockToConduit } = await import('../migrate-signaldock-to-conduit.js');
   return await migrateSignaldockToConduit(projectRoot);
 }
@@ -378,6 +369,7 @@ describe('migrate-signaldock-to-conduit', () => {
   });
 
   afterEach(() => {
+    vi.doUnmock('../conduit-sqlite.js');
     vi.restoreAllMocks();
     dirs.cleanup();
   });
@@ -402,6 +394,125 @@ describe('migrate-signaldock-to-conduit', () => {
       const result = await getNeedsMigration(dirs.projectRoot, dirs.home);
       expect(result).toBe(true);
     });
+  });
+
+  it.each(['missing', 'empty', 'integrity'])('keeps data on global %s failure', async (failure) => {
+    const now = 1700000000;
+    const messages = ['first', 'second'].map((content, index) => ({
+      id: `message-${index}`,
+      conversation_id: 'thread',
+      from_agent_id: 'new-agent',
+      to_agent_id: 'peer',
+      content,
+      created_at: now + index,
+    }));
+    const legacy = createLegacySignaldockDb(
+      dirs.projectRoot,
+      [{ id: 'new', agent_id: 'new-agent', name: 'New' }],
+      messages,
+      [{ id: 'thread', participants: '["new-agent","peer"]', created_at: now, updated_at: now }],
+    );
+    const path = join(dirs.home, 'signaldock.db');
+    if (failure === 'empty') writeFileSync(path, '');
+    if (failure === 'integrity') {
+      createGlobalSignaldockDb(dirs.home, [{ id: 'old', agent_id: 'old-agent', name: 'Old' }]);
+      const db = new DatabaseSync(path);
+      db.exec('CREATE TABLE other_work (n INTEGER CHECK (n > 0))');
+      db.exec('PRAGMA ignore_check_constraints = ON');
+      db.exec('INSERT INTO other_work VALUES (-1)');
+      db.close();
+    }
+
+    const result = await runMigration(dirs.projectRoot, dirs.home);
+    expect(result.status).toBe('failed');
+    expect(result.agentsCopied).toBe(0);
+    expect(result.bakPath).toBeNull();
+    expect(result.errors[0]?.error).toContain(path);
+    expect(existsSync(legacy)).toBe(true);
+    expect(existsSync(path)).toBe(failure !== 'missing');
+    if (failure === 'missing') expect(result.errors[0]?.step).toBe('step-11-open-global');
+    const project = new DatabaseSync(result.conduitPath, { readOnly: true });
+    try {
+      const rows = project.prepare('SELECT content FROM conduit_messages ORDER BY id').all();
+      expect(rows).toEqual([{ content: 'first' }, { content: 'second' }]);
+    } finally {
+      project.close();
+    }
+    if (failure === 'integrity') {
+      expect(result.errors[0]?.step).toBe('step-14-global-integrity');
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        const agents = db.prepare('SELECT agent_id FROM agents').all();
+        expect(agents).toEqual([{ agent_id: 'old-agent' }]);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it.each([
+    ['exists', 'step-7-create-conduit'],
+    ['write', 'step-8-conduit-write'],
+    ['integrity', 'step-10-conduit-integrity'],
+  ])('keeps shared rows on %s failure', async (failure, step) => {
+    const legacy = createLegacySignaldockDb(dirs.projectRoot, [
+      { id: '1', agent_id: 'agent-alpha', name: 'Alpha' },
+      { id: '2', agent_id: 'agent-beta', name: 'Beta' },
+    ]);
+    createGlobalSignaldockDb(dirs.home, []);
+    const original = readFileSync(legacy);
+    const path = join(dirs.projectRoot, '.cleo', 'cleo.db');
+
+    // A second process commits before or after the shared opener inspects the path.
+    const otherWriter = () =>
+      execFileSync(process.execPath, [
+        '-e',
+        `const { DatabaseSync } = require('node:sqlite');
+         const db = new DatabaseSync(process.argv[1]);
+         db.exec("CREATE TABLE other_work (value TEXT CHECK (value = 'saved'))");
+         db.exec("INSERT INTO other_work VALUES ('saved')");
+         if (process.argv[2] === 'write') {
+           db.exec(\`CREATE TRIGGER reject_beta BEFORE INSERT ON conduit_project_agent_refs
+             WHEN NEW.agent_id = 'agent-beta' BEGIN SELECT RAISE(ABORT, 'fixture'); END\`);
+         }
+         if (process.argv[2] === 'integrity') {
+           db.exec("PRAGMA ignore_check_constraints = ON");
+           db.exec("INSERT INTO other_work VALUES ('invalid')");
+         }
+         db.close();`,
+        path,
+        failure,
+      ]);
+
+    vi.doMock('../conduit-sqlite.js', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../conduit-sqlite.js')>();
+      return {
+        ...actual,
+        async ensureConduitDb(root: string) {
+          if (failure === 'exists') otherWriter();
+          const opened = await actual.ensureConduitDb(root);
+          if (failure !== 'exists') otherWriter();
+          return opened;
+        },
+      };
+    });
+
+    const result = await runMigration(dirs.projectRoot, dirs.home);
+    expect(result.status).toBe('failed');
+    expect(result.errors[0]?.step).toBe(step);
+    expect(result.errors[0]?.error).toContain(legacy);
+    expect(result.bakPath).toBeNull();
+    expect(readFileSync(legacy)).toEqual(original);
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      expect(db.prepare("SELECT value FROM other_work WHERE value = 'saved'").get()).toEqual({
+        value: 'saved',
+      });
+      expect(db.prepare('SELECT agent_id FROM conduit_project_agent_refs').all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+    expect(await getNeedsMigration(dirs.projectRoot, dirs.home)).toBe(false);
   });
 
   // -------------------------------------------------------------------------
@@ -508,6 +619,7 @@ describe('migrate-signaldock-to-conduit', () => {
     expect(result.status).toBe('migrated');
     expect(result.errors).toHaveLength(0);
 
+    expect(result.agentsCopied).toBe(0);
     // Global should still have ONE agent-x (INSERT OR IGNORE preserved existing)
     const globalDb = new DatabaseSync(join(dirs.home, 'signaldock.db'));
     const agents = globalDb
@@ -515,6 +627,9 @@ describe('migrate-signaldock-to-conduit', () => {
       .all() as Array<{ agent_id: string; name: string }>;
     expect(agents).toHaveLength(1);
     expect(agents[0]?.name).toBe('Agent X Original');
+    expect(globalDb.prepare('SELECT requires_reauth FROM agents').get()).toEqual({
+      requires_reauth: 0,
+    });
     globalDb.close();
 
     // conduit.db should have a conduit_project_agent_refs row for agent-x (AC4)
