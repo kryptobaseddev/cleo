@@ -112,10 +112,23 @@ async function writeSequenceToDb(
   await setMetaValue(cwd, SEQUENCE_META_KEY, state);
 }
 
+/**
+ * The sequence state with the legacy `.sequence` / `.sequence.json` files
+ * taken into account: the higher counter wins.
+ *
+ * @param dbState - The state the store holds.
+ * @param cwd - Project directory.
+ * @param accessor - Store accessor, when the caller has one.
+ * @param persist - Write the winning legacy state to the store and rename the
+ *   legacy files to `.migrated`. Off for a read: a command that shows or
+ *   checks must not change a file or the store (T16897).
+ * @returns The effective state.
+ */
 async function maybeMigrateLegacySequence(
   dbState: SequenceState | null,
-  cwd?: string,
-  accessor?: DataAccessor,
+  cwd: string | undefined,
+  accessor: DataAccessor | undefined,
+  persist: boolean,
 ): Promise<SequenceState | null> {
   const legacyJsonPath = getLegacySequenceJsonPath(cwd);
   const legacyPath = getLegacySequencePath(cwd);
@@ -135,20 +148,38 @@ async function maybeMigrateLegacySequence(
 
   const shouldMigrate =
     !dbState || isSeedSequence(dbState) || preferredLegacy.counter > dbState.counter;
-  if (shouldMigrate) {
-    await writeSequenceToDb(preferredLegacy, cwd, accessor);
+  if (persist) {
+    if (shouldMigrate) {
+      await writeSequenceToDb(preferredLegacy, cwd, accessor);
+    }
+    // Legacy files are obsolete once validated. Rename to prevent drift.
+    renameLegacyFile(legacyJsonPath);
+    renameLegacyFile(legacyPath);
   }
-
-  // Legacy files are obsolete once validated. Rename to prevent drift.
-  renameLegacyFile(legacyJsonPath);
-  renameLegacyFile(legacyPath);
 
   return shouldMigrate ? preferredLegacy : dbState;
 }
 
-async function readSequence(cwd?: string, accessor?: DataAccessor): Promise<SequenceState | null> {
+async function readSequence(
+  cwd?: string,
+  accessor?: DataAccessor,
+  persistLegacy = false,
+): Promise<SequenceState | null> {
   const fromDb = await readSequenceFromDb(cwd, accessor);
-  return maybeMigrateLegacySequence(fromDb, cwd, accessor);
+  return maybeMigrateLegacySequence(fromDb, cwd, accessor, persistLegacy);
+}
+
+/**
+ * Take the legacy `.sequence` / `.sequence.json` state into the store and
+ * rename those files to `.migrated`. The explicit, mutating counterpart of
+ * {@link showSequence}, run by `cleo upgrade` (T16897). Raising the counter to
+ * the higher of the two is idempotent.
+ *
+ * @param cwd - Project directory.
+ * @returns The counter the store holds afterwards, or `null` when there is no sequence state.
+ */
+export async function migrateLegacySequence(cwd?: string): Promise<number | null> {
+  return (await readSequence(cwd, undefined, true))?.counter ?? null;
 }
 
 function getMaxIdFromTasks(tasks: Array<Pick<Task, 'id'>>): number {
@@ -164,7 +195,10 @@ function getMaxIdFromTasks(tasks: Array<Pick<Task, 'id'>>): number {
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
-/** Show current sequence state. */
+/**
+ * Show current sequence state. Read-only: a legacy sequence file with a higher
+ * counter is reported, but neither it nor the store is changed (T16897).
+ */
 export async function showSequence(cwd?: string): Promise<Record<string, unknown>> {
   const seq = await readSequence(cwd);
   if (!seq) {
@@ -232,7 +266,8 @@ export interface RepairResult {
 
 /** Repair sequence if behind. */
 export async function repairSequence(cwd?: string, accessor?: DataAccessor): Promise<RepairResult> {
-  const seq = await readSequence(cwd, accessor);
+  // A repair writes: it also takes a legacy sequence file into the store.
+  const seq = await readSequence(cwd, accessor, true);
   const allTasks = await loadAllTasks(cwd, accessor);
 
   const maxId = getMaxIdFromTasks(allTasks);

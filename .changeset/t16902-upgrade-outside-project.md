@@ -39,3 +39,6 @@ summary: "cleo upgrade runs the global part outside a project, its envelope agre
   time it held, and it fails when it cannot back up first.
 - `cleo upgrade --help` says that it updates project and global data, and that
   the CLI itself is updated with `cleo self-update`.
+- Showing or checking the task id sequence (`cleo admin sequence`) no longer
+  renames the legacy `.sequence` files or writes the store; `cleo upgrade`
+  takes them over and renames them to `.migrated`, as before.

@@ -832,12 +832,13 @@ export async function runUpgrade(
         });
       } else {
         try {
-          const { showSequence } = await import('./sequence/index.js');
-          const sequence = await showSequence(options.cwd);
+          // The legacy files are renamed to `.migrated`, as before; nothing is deleted.
+          const { migrateLegacySequence } = await import('./sequence/index.js');
+          const counter = await migrateLegacySequence(options.cwd);
           actions.push({
             action: 'sequence_migration',
             status: 'applied',
-            details: `Migrated legacy sequence state to SQLite (counter=${String(sequence.counter ?? 0)}).`,
+            details: `Migrated legacy sequence state to SQLite (counter=${String(counter ?? 0)}).`,
           });
         } catch (err) {
           actions.push({

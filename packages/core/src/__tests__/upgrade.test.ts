@@ -922,6 +922,65 @@ describe('runUpgrade structural parity', () => {
     }
   });
 
+  it('showing the sequence changes no file; the upgrade renames the legacy files once (T16897)', async () => {
+    const { checkSequence, showSequence } = await import('../sequence/index.js');
+    await openLiveStore();
+    const legacy = JSON.stringify({ counter: 41, lastId: 'T041', checksum: 'legacy' });
+    writeFileSync(join(cleoDir, '.sequence.json'), legacy);
+    writeFileSync(join(cleoDir, '.sequence'), legacy);
+    const listing = () =>
+      readdirSync(cleoDir)
+        .filter((f) => f.startsWith('.sequence'))
+        .sort();
+
+    // A command that shows or checks reports the legacy counter and leaves the files alone.
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+    await checkSequence(tmpDir);
+    expect(listing()).toEqual(['.sequence', '.sequence.json']);
+    expect(readFileSync(join(cleoDir, '.sequence.json'), 'utf-8')).toBe(legacy);
+    expect(readFileSync(join(cleoDir, '.sequence'), 'utf-8')).toBe(legacy);
+
+    // The upgrade is the step that takes them over: renamed, same bytes, nothing deleted.
+    const first = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(first.actions.find((a) => a.action === 'sequence_migration')).toMatchObject({
+      status: 'applied',
+      details: 'Migrated legacy sequence state to SQLite (counter=41).',
+    });
+    expect(listing()).toEqual(['.sequence.json.migrated', '.sequence.migrated']);
+    expect(readFileSync(join(cleoDir, '.sequence.json.migrated'), 'utf-8')).toBe(legacy);
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+
+    // Once: the next run has nothing to migrate, and the counter is not raised again.
+    const second = await runUpgrade({ cwd: tmpDir, dryRun: false });
+    expect(second.actions.some((a) => a.action === 'sequence_migration')).toBe(false);
+    expect((await showSequence(tmpDir)).counter).toBe(41);
+  });
+
+  it('a left-over tasks.db beside a live cleo.db changes nothing: only cleo.db is read and repaired (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const db = await openLiveStore();
+    db.insert(tasks).values({ id: 'T1', title: 'No size', type: 'task' }).run();
+    const stale = Buffer.from('a left-over tasks.db that nothing may read or write'.repeat(64));
+    writeFileSync(join(cleoDir, 'tasks.db'), stale);
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(true);
+    expect(readFileSync(join(cleoDir, 'tasks.db')).equals(stale)).toBe(true);
+    expect(readdirSync(cleoDir).filter((f) => f.startsWith('tasks.db'))).toEqual(['tasks.db']);
+    expect(result.actions.some((a) => a.action === 'storage_migration')).toBe(false);
+    expect(result.actions.find((a) => a.action === 'storage_preflight')?.details).toContain(
+      'SQLite storage active',
+    );
+    // The repair ran on cleo.db.
+    expect(result.actions.find((a) => a.action === 'fix_missing_sizes')?.status).toBe('applied');
+    expect(await db.select({ id: tasks.id, size: tasks.size }).from(tasks)).toEqual([
+      { id: 'T1', size: 'medium' },
+    ]);
+    const check = checkStorageMigration(tmpDir);
+    expect(check.details.tasksDbSize).not.toBe(stale.length);
+  });
+
   it('a repair that throws after the backup fails the run and keeps the backup in the result (T16897)', async () => {
     const { tasks } = await import('../store/tasks-schema.js');
     const { getNativeDb } = await import('../store/sqlite.js');
