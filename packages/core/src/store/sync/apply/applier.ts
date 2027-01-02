@@ -103,6 +103,7 @@ import {
 } from '../collision-settle.js';
 import {
   type ConflictSite,
+  closeDeleteConflicts,
   heldRefusals,
   recordConflictOnce,
   recordConflicts,
@@ -813,6 +814,7 @@ function effect(
         values[BIRTH_FP_COLUMN] = op.bfp;
       }
       api.insertRow(op.t, op.u, values);
+      if (before.tombstone !== null) closeDeleteConflicts(db, op.t, op.u, nowIso);
       api.setMergedRowMeta(op.t, op.u, {
         ...meta,
         fieldHlc: liveHlcs(),

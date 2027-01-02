@@ -449,6 +449,73 @@ export function conflictIncomingOp(
   };
 }
 
+/** Whether a conflict is an edit and a delete of one row that did not know of each other. */
+export function isDeleteConflict(c: Pick<ConflictRecord, 'kind'>): boolean {
+  return c.kind === 'delete-vs-edit' || c.kind === 'edit-vs-delete';
+}
+
+/**
+ * The delete behind a delete conflict, with the whole transaction it came in
+ * (split parts joined). Its before-image is the row without its secrets.
+ *
+ * @param db - The store.
+ * @param c - The conflict ({@link isDeleteConflict}).
+ * @returns The delete and the ops beside it, or `null` when it is not here.
+ * @task T16877
+ */
+export function receivedDelete(
+  db: DatabaseSync,
+  c: ConflictRecord,
+): { readonly op: LedgerOp; readonly ops: readonly LedgerOp[] } | null {
+  const at = (site: ConflictRecord) => {
+    const { op, txn } = conflictIncomingOp(db, site);
+    return op?.o === 'D' && txn ? { op, ops: txn.ops } : null;
+  };
+  if (c.kind === 'delete-vs-edit') return at(c);
+  if (!hasTable(db, '_sync_inbox')) return null;
+  // The edit came after it: the nearest delete of the row before the edit.
+  const before = db
+    .prepare(
+      `SELECT seq, txn_idx AS txnIdx, txn_json AS body FROM _sync_inbox
+        WHERE stream = ? AND (seq < ? OR (seq = ? AND txn_idx < ?))
+          AND json_valid(txn_json) AND instr(txn_json, ?) > 0
+        ORDER BY seq DESC, txn_idx DESC`,
+    )
+    .iterate(c.stream, c.seq, c.seq, c.txnIdx, c.uid) as Iterable<{
+    seq: number;
+    txnIdx: number;
+    body: string;
+  }>;
+  for (const r of before) {
+    const ops = LedgerTxn.parse(JSON.parse(r.body)).ops;
+    const opIdx = ops.findIndex((o) => o.o === 'D' && o.t === c.table && o.u === c.uid);
+    if (opIdx >= 0) return at({ ...c, seq: Number(r.seq), txnIdx: Number(r.txnIdx), opIdx: -1 });
+  }
+  return null;
+}
+
+/**
+ * Close the delete conflicts of a row that is back (T16877): its return is the
+ * decision, on whichever computer it was made.
+ *
+ * @param db - The store, inside the apply frame's transaction.
+ * @param table - The row's table.
+ * @param uid - The row's uid.
+ * @param nowIso - The time.
+ */
+export function closeDeleteConflicts(
+  db: DatabaseSync,
+  table: string,
+  uid: string,
+  nowIso: string,
+): void {
+  db.prepare(
+    `UPDATE _sync_conflict SET resolved_at = ?
+      WHERE tbl = ? AND uid = ? AND resolved_at IS NULL
+        AND kind IN ('delete-vs-edit', 'edit-vs-delete')`,
+  ).run(nowIso, table, uid);
+}
+
 /** The row's current values by uid, as wire values, or undefined when it is gone. */
 function currentRow(
   db: DatabaseSync,
@@ -508,7 +575,10 @@ export function conflictDetail(
   const { op, deviceId } = conflictIncomingOp(db, c);
   const def = captureTableDef(db, scope, c.table);
   const row = def ? currentRow(db, def, c.uid) : undefined;
-  const keyParts = (def?.key ?? []).map((k) => show(row?.get(k) ?? op?.k?.[k] ?? op?.a?.[k]));
+  const gone = !row && isDeleteConflict(c) ? receivedDelete(db, c)?.op.b : null;
+  const keyParts = (def?.key ?? []).map((k) =>
+    show(row?.get(k) ?? op?.k?.[k] ?? op?.a?.[k] ?? gone?.[k]),
+  );
   const humanId =
     keyParts.length > 0 && keyParts.every((p) => p !== null) ? keyParts.join('/') : null;
   const fields = c.columns.map((column): ConflictFieldValues => {

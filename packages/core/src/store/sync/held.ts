@@ -446,6 +446,23 @@ export async function renumberedTask(id: string, cwd?: string): Promise<string |
 }
 
 /**
+ * The open sync conflicts of a task, for `cleo show` and `cleo focus` (T16876).
+ * Never throws: a store that cannot be read has none to show.
+ *
+ * @param id - The task id.
+ * @param cwd - The project directory.
+ * @returns One line per conflict.
+ */
+export async function openTaskConflicts(id: string, cwd?: string): Promise<string[]> {
+  try {
+    const { taskConflictLines } = await import('./entry-conflicts.js');
+    return taskConflictLines(getDualScopeNativeDb(await openDualScopeDb('project', cwd)), id);
+  } catch {
+    return [];
+  }
+}
+
+/**
  * `cleo show` of a row a rebase holds (§3.5 Rule 5): not `E_NOT_FOUND`, but
  * `E_SYNC_HELD`, with the held values and the conflict preview. The insert
  * is sent and the stream decides it: applied (its parent came back) or

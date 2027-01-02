@@ -75,6 +75,7 @@ import {
   ROW_IDENTITY_RECIPE_KEY,
 } from '../../row-identity.js';
 import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
+import { restoreDeletedEntry } from '../apply/restore-deleted.js';
 import { restoreMissingRows } from '../apply/restore-missing.js';
 import {
   captureTableDef,
@@ -85,6 +86,7 @@ import {
   setCaptureEnabled,
 } from '../capture.js';
 import { listConflicts } from '../conflicts.js';
+import { briefingConflictLines, taskConflictLines } from '../entry-conflicts.js';
 import { setSyncFlag, syncSetTables } from '../flags.js';
 import { completeGenesis, cutGenesis, cutGenesisWithSnapshot, joinStream } from '../genesis.js';
 import { encodeHlc, parseHlc } from '../hlc.js';
@@ -4375,6 +4377,143 @@ describe('a local write made while an apply runs keeps its value (T16452)', () =
     await push(a, stream);
     await pull(b, stream);
     expect(titleOf(b, 'T1')).toBe('during the pull');
+  });
+});
+
+describe('a delete stays, and the edit that did not know of it can bring the entry back (T16877)', () => {
+  const HOUR = 3_600_000;
+  const row = (r: Replica) =>
+    r.db
+      .prepare('SELECT id, title, priority, status, birth_fp FROM tasks_tasks WHERE uid = ?')
+      .get('uid-T1');
+  const openDeletes = (r: Replica) =>
+    listConflicts(r.db, { open: true, stream: STREAM }).filter((c) => c.uid === 'uid-T1');
+  const links = (r: Replica) => ({
+    labels: r.db.prepare('SELECT task_id, label FROM tasks_task_labels ORDER BY label').all(),
+    needs: r.db.prepare('SELECT task_id, depends_on FROM tasks_task_dependencies').all(),
+    child: r.db.prepare("SELECT parent_id FROM tasks_tasks WHERE id = 'T2'").get(),
+  });
+
+  /** T1 with a label, a dependency and a child on both devices. */
+  async function shared() {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    write(
+      a.db,
+      `INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES
+         ('T1', 'shared', 'epic', 'pending', 'medium', 'uid-T1', 'fp-T1'),
+         ('T3', 'needed', 'task', 'pending', 'medium', 'uid-T3', 'fp-T3');
+       INSERT INTO tasks_tasks (id, title, type, status, priority, parent_id, uid, birth_fp)
+         VALUES ('T2', 'child', 'task', 'pending', 'medium', 'T1', 'uid-T2', 'fp-T2');
+       INSERT INTO tasks_task_labels (task_id, label) VALUES ('T1', 'kept');
+       INSERT INTO tasks_task_dependencies (task_id, depends_on) VALUES ('T1', 'T3');`,
+    );
+    await push(a, stream);
+    await pull(b, stream);
+    await pull(a, stream);
+    const exchange = async () => {
+      for (const r of [a, b]) await push(r, stream);
+      for (const r of [a, b]) await pull(r, stream);
+    };
+    return { a, b, stream, exchange };
+  }
+  const edit = (r: Replica) =>
+    write(r.db, "UPDATE tasks_tasks SET title = 'words of A', priority = 'high' WHERE id = 'T1'");
+  const remove = (r: Replica) => write(r.db, "DELETE FROM tasks_tasks WHERE id = 'T1'");
+
+  for (const later of ['edit', 'delete'] as const) {
+    for (const first of ['a', 'b'] as const) {
+      it(`the ${later} hours later, ${first} sends first: deleted on both, the edit kept, and one restore brings all back`, async () => {
+        const { a, b, stream, exchange } = await shared();
+        const before = links(a);
+        if (later === 'edit') remove(b);
+        else edit(a);
+        clockOffsetMs += 5 * HOUR;
+        if (later === 'edit') edit(a);
+        else remove(b);
+        for (const r of first === 'a' ? [a, b] : [b, a]) await push(r, stream);
+        for (const r of [a, b]) await pull(r, stream);
+        for (const r of [a, b]) {
+          expect(row(r), r.device).toBeUndefined();
+          expect(openDeletes(r).length, r.device).toBeGreaterThan(0);
+          expect(taskConflictLines(r.db, 'T1').join(), r.device).toContain('words of A');
+          const said = briefingConflictLines(r.db, null);
+          expect(said[0], r.device).toMatch(/^\d+ sync conflict\(s\) are open/);
+          expect(said[1], r.device).toContain('T1 "shared" was deleted on one computer');
+          expect(said[1], r.device).toContain('cleo cloud conflicts restore ');
+        }
+        // Whoever reads it can bring it back: here the one that deleted it.
+        const restored = restoreDeletedEntry(
+          b.db,
+          'project',
+          openDeletes(b)[0]?.id ?? 0,
+          new Date().toISOString(),
+        );
+        expect(restored).toMatchObject({ uid: 'uid-T1', kept: [], empty: [] });
+        await exchange();
+        for (const r of [a, b]) {
+          expect(row(r), r.device).toEqual({
+            id: 'T1',
+            title: 'words of A',
+            priority: 'high',
+            status: 'pending',
+            birth_fp: 'fp-T1',
+          });
+          expect(links(r), r.device).toEqual(before);
+          expect(openDeletes(r), r.device).toEqual([]);
+          expect(briefingConflictLines(r.db, 'T1').join(), r.device).not.toContain('was deleted');
+          expect(r.db.prepare('PRAGMA foreign_key_check').all(), r.device).toEqual([]);
+        }
+        expect(contentChecksums(b.db)).toEqual(contentChecksums(a.db));
+      }, 60_000);
+    }
+  }
+
+  it('a computer that was away for weeks brings nothing back by itself', async () => {
+    const { a, b, exchange } = await shared();
+    write(
+      a.db,
+      `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, uid)
+         VALUES ('D1', 'technical', 'use X', 'why', 'high', 'uid-D1');`,
+    );
+    await exchange();
+    edit(a); // then A is off
+    clockOffsetMs += 21 * 24 * HOUR;
+    remove(b);
+    write(
+      b.db,
+      `INSERT INTO brain_decisions (id, type, decision, rationale, confidence, uid, supersedes)
+         VALUES ('D2', 'technical', 'use Y', 'why', 'high', 'uid-D2', 'D1');
+       UPDATE brain_decisions SET superseded_by = 'D2' WHERE id = 'D1';`,
+    );
+    clockOffsetMs += 21 * 24 * HOUR;
+    // A comes back and works on before it syncs.
+    write(a.db, "UPDATE tasks_tasks SET title = 'more words of A' WHERE id = 'T1'");
+    write(a.db, "UPDATE brain_decisions SET rationale = 'more' WHERE id = 'D1'");
+    for (let i = 0; i < 3; i++) await exchange();
+    for (const r of [a, b]) {
+      expect(row(r), r.device).toBeUndefined();
+      expect(taskConflictLines(r.db, 'T1').join(), r.device).toContain('more words of A');
+      expect(
+        r.db.prepare("SELECT superseded_by FROM brain_decisions WHERE id = 'D1'").get(),
+        r.device,
+      ).toEqual({ superseded_by: 'D2' });
+    }
+  }, 60_000);
+
+  it('a conflict on a task is shown with both values, times and the device (T16876)', async () => {
+    const { a, b, exchange } = await shared();
+    write(a.db, "UPDATE tasks_tasks SET title = 'words of A' WHERE id = 'T1'");
+    write(b.db, "UPDATE tasks_tasks SET title = 'words of B' WHERE id = 'T1'");
+    await exchange();
+    const [line] = taskConflictLines(a.db, 'T1');
+    expect(line).toMatch(
+      /title: here "words of A" \(20\d\d-.+Z\), there "words of B" \(20\d\d-.+Z, device dev-b\)/,
+    );
+    expect(taskConflictLines(a.db, 'T2')).toEqual([]);
+    const said = briefingConflictLines(a.db, 'T1');
+    expect(said).toHaveLength(2);
+    expect(said[1]).toContain('T1: title: here "words of A"');
   });
 });
 

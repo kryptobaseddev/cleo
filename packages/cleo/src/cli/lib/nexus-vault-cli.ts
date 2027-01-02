@@ -15,6 +15,7 @@ import type {
   CloudActivityResult,
   CloudConflictField,
   CloudConflictResolveResult,
+  CloudConflictRestoreResult,
   CloudConflictsResult,
   CloudConflictsRetryResult,
   CloudDeviceOverviewResult,
@@ -617,17 +618,38 @@ export async function runCloudConflicts(args: Args): Promise<void> {
   const action = stringArg(args, 'action') ?? 'list';
   const conflicts = () =>
     import(/* webpackIgnore: true */ '@cleocode/core/cloud/nexus-cloud-conflicts.js');
-  if (action === 'resolve') {
+  if (action === 'resolve' || action === 'restore') {
     const raw = stringArg(args, 'id');
     const id = raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
     if (!Number.isSafeInteger(id)) {
       failNexus(
-        Object.assign(new Error('resolve needs a conflict id'), {
+        Object.assign(new Error(`${action} needs a conflict id`), {
           code: 'E_VALIDATION',
-          fix: 'use `cleo cloud conflicts resolve <id>` (ids from `cleo cloud conflicts`)',
+          fix: `use \`cleo cloud conflicts ${action} <id>\` (ids from \`cleo cloud conflicts\`)`,
         }),
-        'cloud.conflicts.resolve',
+        `cloud.conflicts.${action}`,
       );
+    }
+    if (action === 'restore') {
+      await runCloudRead<CloudConflictRestoreResult>(
+        'cloud.conflicts.restore',
+        async () =>
+          (await conflicts()).restoreNexusCloudConflict({
+            id,
+            scope: scopeArg(args, 'cloud.conflicts.restore'),
+          }),
+        (r) =>
+          [
+            `The entry is back with the edit (syncs as a new write): ${Object.entries(r.rows)
+              .map(([t, n]) => `${t} ${n}`)
+              .join(', ')}.`,
+            ...(r.kept.length > 0
+              ? [`  kept as it was when deleted, changed on both: ${r.kept.join(', ')}`]
+              : []),
+            ...(r.empty.length > 0 ? [`  left empty: ${r.empty.join(', ')}`] : []),
+          ].join('\n'),
+      );
+      return;
     }
     const keepText = stringArg(args, 'keep');
     await runCloudRead<CloudConflictResolveResult>(
@@ -689,7 +711,7 @@ export async function runCloudConflicts(args: Args): Promise<void> {
     failNexus(
       Object.assign(new Error(`unknown action '${action}'`), {
         code: 'E_VALIDATION',
-        fix: 'use `cleo cloud conflicts` (list), `cleo cloud conflicts resolve <id>` or `cleo cloud conflicts retry`',
+        fix: 'use `cleo cloud conflicts` (list), `cleo cloud conflicts resolve <id>`, `cleo cloud conflicts restore <id>` or `cleo cloud conflicts retry`',
       }),
       'cloud.conflicts',
     );
