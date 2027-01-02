@@ -482,6 +482,7 @@ describe('sentient daemon — status + resume', () => {
       pickTask: async () => {
         throw new Error('simulated picker failure');
       },
+      spawn: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     });
     expect(outcome.kind).toBe('error');
     expect(outcome.detail).toContain('simulated picker failure');

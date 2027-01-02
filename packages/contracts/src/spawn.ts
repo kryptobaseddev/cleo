@@ -87,7 +87,46 @@ export interface AgentSuiteOwnership {
   readonly pid?: number;
 }
 
+/**
+ * Files of a start gate, in its folder (T16855). The process of a new worker waits before its
+ * harness runs until `release` exists, and confirms with `ack`. `abort`, or a missing folder,
+ * ends it without running the harness.
+ */
+export const START_GATE_FILES = {
+  release: 'release',
+  ack: 'release.ack',
+  abort: 'release.abort',
+} as const;
+
+/**
+ * What one worker may use (T16869). It is ended at whichever limit comes first.
+ */
+export interface WorkerLimits {
+  /** US dollars, by the harness's own estimate; it can pass this by the last answer. */
+  readonly maxUsd: number;
+  /** Seconds from the opening of the start gate. */
+  readonly maxSeconds: number;
+  /** An existing private folder for {@link WORKER_OUTPUT_FILES}. */
+  readonly outputDir: string;
+}
+
+/** Files of a worker with {@link WorkerLimits}, in its output folder (T16869). */
+export const WORKER_OUTPUT_FILES = {
+  /** What the harness printed: its result with the cost. */
+  result: 'result.json',
+  /** There when the worker was ended for its time. */
+  overTime: 'over-time',
+} as const;
+
 export interface AdapterSpawnProvider {
+  /** `true` when the provider applies {@link SpawnContext.workerLimits}, dollars included. */
+  readonly workerLimits?: boolean;
+  /**
+   * `true` when a spawn with {@link SpawnContext.onProcessStarted} holds the process at a start
+   * gate ({@link START_GATE_FILES}) until that callback resolves. Without it CLEO cannot repair a
+   * start that was cut off (T16855).
+   */
+  readonly startGate?: boolean;
   /**
    * Whether this provider removes {@link SpawnContext.leadDeniedTools} from a
    * spawned lead. Absent means `'unsupported'`: a lead spawn is refused with
@@ -159,6 +198,8 @@ export interface SpawnContext {
    * these; absent means the harness loads every configured server.
    */
   workerMcpServers?: readonly string[];
+  /** Limits of a worker; only a provider with {@link AdapterSpawnProvider.workerLimits} gets them. */
+  workerLimits?: WorkerLimits;
   /**
    * Optional CLEO scratch-directory allocator/releaser supplied by core
    * (T15068 / T15383) so spawn adapters allocate pre-exec gate directories

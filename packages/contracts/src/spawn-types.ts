@@ -12,7 +12,7 @@
 import type { AgentSpawnCapability } from './agent-registry-v3.js';
 import type { LeadDeniedTool, LeadMcpReport, WorkerMcpReport } from './operations/orchestrate.js';
 import type { OrcaLeadTerminal, OrcaLeadTerminalLauncher } from './orca-execution.js';
-import type { AgentSuiteOwnership } from './spawn.js';
+import type { AgentSuiteOwnership, SpawnContext } from './spawn.js';
 import type { TaskPipelineStageSource } from './task.js';
 
 /**
@@ -134,6 +134,8 @@ export interface CLEOSpawnContext {
    * process tree (T15383).
    */
   onProcessStarted?: (pid: number) => void | Promise<void>;
+  /** Forwarded as {@link SpawnContext.scratch}: where the start gate has its folder (T16855). */
+  scratch?: SpawnContext['scratch'];
   /** Host the provider's guarded lead argv after verifying its local owner terminal. */
   leadTerminalLauncher?: OrcaLeadTerminalLauncher;
   /**
@@ -141,6 +143,8 @@ export interface CLEOSpawnContext {
    * `SpawnContext.workerMcpServers`. Absent for a lead spawn.
    */
   workerMcpServers?: readonly string[];
+  /** Forwarded as {@link SpawnContext.workerLimits} (T16869). */
+  workerLimits?: SpawnContext['workerLimits'];
 }
 
 /**
@@ -204,6 +208,12 @@ export interface CLEOSpawnResult extends CAAMPSpawnResult {
 export interface CLEOSpawnAdapter {
   /** Unique identifier for this adapter instance */
   readonly id: string;
+
+  /** Whether the provider holds a new process at a start gate (T16855). */
+  readonly startGate?: boolean;
+
+  /** Whether the provider can limit the dollars and the time of a worker (T16869). */
+  readonly workerLimits?: boolean;
 
   /** Provider ID this adapter uses */
   readonly providerId: string;

@@ -9,7 +9,7 @@
  * @task T1858
  */
 
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
   OrchestrateReportEntry,
@@ -30,6 +30,7 @@ import { computeEpicStatus, computeOverallStatus } from '../orchestration/status
 import { validateSpawnReadiness } from '../orchestration/validate-spawn.js';
 import type { EnrichedWave } from '../orchestration/waves.js';
 import { getEnrichedWaves, planEpicWaves } from '../orchestration/waves.js';
+import { resolveStoreCleoDir } from '../paths.js';
 import { captureProjectScope, getProjectRoot, worktreeScope } from '../project-scope.js';
 import { isSagaShape } from '../sagas/enforcement.js';
 import { resolveSagaMemberIds } from '../sagas/storage.js';
@@ -257,6 +258,18 @@ function listedWorkers(
   };
 }
 
+/** One line while workers start by themselves (T16849); nothing while that is off. */
+async function runnerReport(root: string): Promise<{ workerRunner?: string }> {
+  // A linked worktree has none of its own: the switch belongs to the project.
+  const statePath = join(resolveStoreCleoDir(root), 'sentient-state.json');
+  if (!existsSync(statePath)) return {};
+  const { readSentientState } = await import('../sentient/state.js');
+  const { workerRunner } = await readSentientState(statePath);
+  if (!workerRunner) return {};
+  const { workerRunnerStatus } = await import('../sentient/worker-runner.js');
+  return { workerRunner: (await workerRunnerStatus(root, statePath)).line };
+}
+
 /** `reapedLeads` for a status payload, only when the reap found a dead lead. */
 function reapReport(reapedLeads: ReapedLead[]): { reapedLeads?: ReapedLead[] } {
   return reapedLeads.length > 0 ? { reapedLeads } : {};
@@ -315,7 +328,12 @@ export async function orchestrateStatus(
       const loaded = await loadWorkerRecords(root);
       return {
         success: true,
-        data: { ...status, ...listedWorkers(loaded.workers), ...reapReport(loaded.reapedLeads) },
+        data: {
+          ...status,
+          ...(await runnerReport(root)),
+          ...listedWorkers(loaded.workers),
+          ...reapReport(loaded.reapedLeads),
+        },
       };
     });
   } catch (err: unknown) {

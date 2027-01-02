@@ -139,6 +139,8 @@ vi.mock('../worker-records.js', async () => {
   return {
     ...actual,
     findOrcaWorker: (taskId: string, cwd: string) => findOrcaWorkerMock(taskId, cwd),
+    // T16853: reads the same store for the task's earlier workers; worker-records.test.ts covers it.
+    settleTaskWorkers: async () => undefined,
   };
 });
 

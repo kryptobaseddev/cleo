@@ -71,6 +71,7 @@ import type {
   WorkerMcpReport,
   WorktreeHook,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   DEFAULT_WORKER_MCP_SERVERS,
   WORKER_MCP_LABEL_PREFIX,
@@ -146,6 +147,7 @@ import {
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { acquireLock } from '../store/lock.js';
 import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
 import {
@@ -163,9 +165,12 @@ import {
   listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
+  saveWorkerProcess,
+  settleTaskWorkers,
   settleWorkerAtSpawn,
   WORKER_RESULT_LINE,
   type WorkerRecord,
+  waitForTaskWorker,
 } from './worker-records.js';
 
 export type { EngineResult };
@@ -916,6 +921,27 @@ export interface OrchestrateSpawnExecuteOpts {
    */
   leadMailbox?: string;
   /**
+   * T16849 — the background runner starts this worker: it settles the end itself, and a start
+   * that could not be repaired after a crash is refused. `wanted` is asked again before the record,
+   * because making the worktree takes time. `admit` is asked before the gate opens; its answer is
+   * called once the process is through, and until then an `off` waits. `null` starts nobody.
+   */
+  byRunner?: {
+    switchedOnAt: string;
+    /** What this worker may use at most (T16869). */
+    maxUsd: number;
+    maxMinutes: number;
+    wanted: () => Promise<boolean>;
+    admit: () => Promise<(() => Promise<void>) | null>;
+  };
+  /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
+  waitForWorker?: {
+    /** Called once with the worker it waits for. */
+    onWait?: (worker: WorkerRecord) => void;
+    /** Called when the worker still runs after the longest wait; the start then refuses. */
+    onLimit?: () => void;
+  };
+  /**
    * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
    * named after its task. A label only: the agent runs with a worker's rights either way.
    */
@@ -1049,9 +1075,7 @@ export async function orchestrateSpawnExecute(
   opts: OrchestrateSpawnExecuteOpts = {},
 ): Promise<EngineResult> {
   const cwd = getProjectRoot(projectRoot);
-  // T14363: a lead does no work of its own, so there is nothing to integrate.
-  const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
-  let verifiedLead: string | undefined;
+  let unlock = async (): Promise<void> => undefined;
   try {
     const custodyBudget = new AbortController();
     const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
@@ -1061,6 +1085,83 @@ export async function orchestrateSpawnExecute(
       'validate-readiness',
     ).finally(() => clearTimeout(custodyTimer));
     if (external) return orcaCustodyRefusal(external);
+    if (opts.waitForWorker && !(await waitForTaskWorker(taskId, cwd, opts.waitForWorker)))
+      opts.waitForWorker.onLimit?.();
+    // A lead holds no worker record, and runs beside the workers of its epic.
+    if (opts.lead === undefined) unlock = await lockTaskStart(taskId, cwd);
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+  try {
+    return await executeSpawn(taskId, adapterId, protocolType, cwd, tier, opts);
+  } finally {
+    await unlock().catch(() => undefined);
+  }
+}
+
+/**
+ * Why the background runner does not use an adapter.
+ *
+ * @param adapterId - The adapter.
+ * @returns The sentence for the refusal.
+ * @task T16849
+ */
+export function startGateRefusal(adapterId: string): string {
+  return `The background runner does not start workers with ${adapterId}: it cannot hold a new process until it is on record, so a start that is cut off could run twice.`;
+}
+
+/** Age after which the start lock of a killed process is free again. */
+const START_LOCK_STALE_MS = 60_000;
+
+/**
+ * Let one start of a task run at a time (T16853). Two starts by one lead share the worktree lock
+ * and the session, so the loser would otherwise give back what the winner uses. The record in
+ * the store still decides when this lock cannot be written.
+ */
+async function lockTaskStart(taskId: string, root: string): Promise<() => Promise<void>> {
+  const file = join(root, '.cleo', `spawn-start.${taskId}`);
+  try {
+    return await acquireLock(file, {
+      retries: 0,
+      stale: START_LOCK_STALE_MS,
+      onCompromised: () => undefined,
+    });
+  } catch (err) {
+    const cause = err instanceof Error ? (err.cause as { code?: string } | undefined) : undefined;
+    if (cause?.code !== 'ELOCKED') return async () => undefined;
+    // @sync-invariant none:local-only another process of this device starts the task; nothing is written
+    throw new CleoError(ExitCode.TASK_CLAIMED, `Another start of ${taskId} is under way.`, {
+      fix: `Wait for it, then read cleo orchestrate status. If that start was killed, try again after ${START_LOCK_STALE_MS / 1000} seconds.`,
+      details: { field: 'taskId', taskId },
+    });
+  }
+}
+
+/**
+ * Why the background runner does not use an adapter that cannot limit a worker's cost.
+ *
+ * @param adapterId - The adapter.
+ * @returns The sentence for the refusal.
+ * @task T16869
+ */
+export function workerLimitsRefusal(adapterId: string): string {
+  return `The background runner does not start workers with ${adapterId}: CLEO cannot give it a dollar limit, so nobody could say what a worker costs at most.`;
+}
+
+/** {@link orchestrateSpawnExecute} once the start of the task is its own. */
+async function executeSpawn(
+  taskId: string,
+  adapterId: string | undefined,
+  protocolType: string | undefined,
+  cwd: string,
+  tier: 0 | 1 | 2 | undefined,
+  opts: OrchestrateSpawnExecuteOpts,
+): Promise<EngineResult> {
+  // T14363: a lead does no work of its own, so there is nothing to integrate.
+  const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
+  let verifiedLead: string | undefined;
+  try {
+    if (opts.lead === undefined) await settleTaskWorkers(taskId, cwd);
     verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
     if (opts.role !== undefined) {
       const { refuseNamedRole } = await import('./named-role.js');
@@ -1111,6 +1212,8 @@ export async function orchestrateSpawnExecute(
   let dispatched = false;
   /** T14359 — worker record written before spawn; a lead has none. */
   let pendingWorker: WorkerRecord | null = null;
+  /** T16855 — folder of this start's gate; the adapter is through with it when its spawn returns. */
+  let gateDir: string | undefined;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
   let execLane: LaneSpawnState | null = null;
@@ -1735,6 +1838,31 @@ export async function orchestrateSpawnExecute(
             await onStarted(pid);
           })
       : undefined;
+    if (opts.byRunner && !adapter.startGate) {
+      // @sync-invariant none:input-shape an adapter without a start gate is refused before any process runs
+      return engineError('E_START_GATE_REQUIRED', startGateRefusal(adapter.providerId), {
+        fix: 'Name claude-code, on macOS or Linux.',
+      });
+    }
+    if (opts.byRunner && !adapter.workerLimits) {
+      // @sync-invariant none:input-shape a worker whose cost has no limit is refused before any process runs
+      return engineError('E_WORKER_LIMITS_REQUIRED', workerLimitsRefusal(adapter.providerId), {
+        fix: 'Name claude-code.',
+      });
+    }
+    if (opts.lead === undefined && adapter.startGate) {
+      try {
+        gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
+      } catch (err) {
+        if (opts.byRunner) throw err;
+        // As for an adapter without a gate: the worker starts, but a cut-off start is not repaired.
+        getLogger('engine:orchestrate').warn(
+          { taskId, err: err instanceof Error ? err.message : String(err) },
+          'T16855 no folder for the start gate; the worker starts without one',
+        );
+      }
+    }
+    const admission: { done: (() => Promise<void>) | null } = { done: null };
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,
@@ -1765,13 +1893,36 @@ export async function orchestrateSpawnExecute(
         : {}),
       // T15383: pre-register before exec whenever a signing broker is active,
       // allocating pre-exec gate dirs through core's scratch API (gate 45).
-      ...(brokerSocket
+      // T16855: a worker of an adapter with a start gate also waits for its own record.
+      ...(brokerSocket || gateDir
         ? {
             onProcessStarted: async (pid: number) => {
-              await registerRootPidWithBroker(pid);
+              if (brokerSocket) await registerRootPidWithBroker(pid);
+              // Last: the gate opens when this returns.
+              if (opts.byRunner) {
+                admission.done = await opts.byRunner.admit();
+                // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                if (!admission.done) throw new Error('The background runner was switched off.');
+              }
+              if (opts.byRunner) {
+                const { leadsOwnGroup } = await import('./worker-limits.js');
+                if (!leadsOwnGroup(pid)) {
+                  // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                  throw new Error(
+                    'The worker leads no process group of its own, so CLEO could not promise to end it.',
+                  );
+                }
+              }
+              if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
+              // A computer that slept may have lost the lock of `admit`, so an `off` may be over.
+              if (opts.byRunner && !(await opts.byRunner.wanted())) {
+                // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                throw new Error('The background runner was switched off.');
+              }
             },
             scratch: {
-              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              allocate: (owner: string, purpose: string) =>
+                gateDir ?? allocateScratch({ owner, purpose }),
               release: (dir: string) => releaseScratch(dir),
             },
           }
@@ -1833,6 +1984,16 @@ export async function orchestrateSpawnExecute(
     // T14359, T16366 — record every worker BEFORE spawning, under a pre-assigned instance id the adapter may adopt for
     // its exit hook, so a worker that dies at once still finds its record.
     const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
+    if (opts.byRunner && !(await opts.byRunner.wanted())) {
+      // @sync-invariant none:local-only the runner was switched off; the finally hands the claim back
+      return engineError(
+        'E_RUNNER_STOPPED',
+        'The background runner was switched off or set anew.',
+        {
+          fix: 'Nothing to do: cleo sentient workers status shows its setting.',
+        },
+      );
+    }
     if (opts.lead === undefined) {
       const workerInstanceId = newWorkerInstanceId(adapter.providerId);
       try {
@@ -1849,11 +2010,25 @@ export async function orchestrateSpawnExecute(
             mailbox: workerMailbox,
             ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
+            ...(gateDir ? { gateDir } : {}),
+            ...(opts.byRunner ? { byRunner: opts.byRunner.switchedOnAt } : {}),
           },
           cwd,
         );
         cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
+        if (opts.byRunner) {
+          const { createWorkerOutput } = await import('./worker-limits.js');
+          cleoSpawnContext.workerLimits = {
+            maxUsd: opts.byRunner.maxUsd,
+            maxSeconds: Math.round(opts.byRunner.maxMinutes * 60),
+            outputDir: createWorkerOutput(cwd, workerInstanceId),
+          };
+        }
       } catch (err) {
+        // T16853: another worker has the task; only a record that cannot be written is survived.
+        // The background runner survives neither: without a record its worker would be uncounted.
+        if (opts.byRunner || (err instanceof CleoError && err.code === ExitCode.TASK_CLAIMED))
+          throw err;
         getLogger('engine:orchestrate').warn(
           { taskId, err: err instanceof Error ? err.message : String(err) },
           'T14359 worker record not stored — SubagentStop fires at spawn',
@@ -1868,7 +2043,7 @@ export async function orchestrateSpawnExecute(
     }
 
     // Execute spawn
-    const result = await adapter.spawn(cleoSpawnContext);
+    const result = await adapter.spawn(cleoSpawnContext).finally(() => admission.done?.());
     // T15383: idempotent post-spawn registration fallback for adapters that
     // report their root pid via `result.ownership.pid` rather than `onProcessStarted`.
     if (brokerSocket && result.status !== 'failed' && result.ownership?.pid !== undefined) {
@@ -2101,6 +2276,7 @@ export async function orchestrateSpawnExecute(
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
     return nameKeptWorktree(spawnExecutionError(error), taskId, execWorktree);
   } finally {
+    if (gateDir) releaseScratch(gateDir);
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
     }
@@ -2381,6 +2557,11 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (external) return orcaCustodyRefusal(external);
+    await raceAgainstAbort(
+      settleTaskWorkers(taskId, root),
+      budgetCtrl.signal,
+      'validate-readiness',
+    );
     partialState.rootResolved = root;
     spawnLogger.info(
       { taskId, tier, noWorktree, budgetMs: SPAWN_BUDGET_MS },
