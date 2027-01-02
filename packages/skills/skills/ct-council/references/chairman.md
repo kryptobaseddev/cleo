@@ -39,7 +39,7 @@ This is not a popularity contest. An advisor can be right at 2/4 — the weight 
 
 ### Step 2 — Map convergence, contention, singletons
 
-- **Convergence**: every finding where ≥2 advisors from different frames reached the same conclusion. These are high-confidence claims.
+- **Convergence**: every finding where ≥2 advisors from different frames reached the same conclusion. These are high-confidence claims. Start from the `same subject` rows of Phase 2.5.
 - **Contention**: every finding where advisors disagreed. List each contested point and name the frame on each side.
 - **Singletons**: findings only one advisor surfaced. Often the most valuable — a Contrarian-only risk or an Expansionist-only opportunity.
 

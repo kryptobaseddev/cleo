@@ -8,6 +8,7 @@ This directory holds the **systematic hardening machinery** for The Council skil
 |---|---|---|
 | `HARDENING-PLAYBOOK.md` | ✅ committed | The master plan — 8 scenarios, exit criteria, between-run rules, cost honesty |
 | `scripts/campaign.py` | ✅ committed | Programmatic tracker — `new / next / done / log / status / list / active` |
+| `blind/` | ✅ committed | Blind comparison of two versions of the skill (T16893): questions, judge brief, `blind.py` |
 | `README.md` | ✅ committed | This file |
 | `.gitignore` | ✅ committed | Keeps `campaigns/` and `.active-campaign` out of git |
 | `campaigns/<name>/` | 🚫 gitignored | Per-campaign state: manifest, plan, findings, run symlinks |
@@ -25,9 +26,9 @@ python3 optimization/scripts/campaign.py new 2026-04-25-portability
 python3 optimization/scripts/campaign.py next
 
 # 3. Run a shakedown using the existing pipeline
-python3 scripts/run_council.py init "<question>" --scenario <id> --subagent-mode
-# orchestrator runs Phase 0..3 → assembles output.md
-python3 scripts/run_council.py ingest <run-dir>
+python3 scripts/run_council.py init "<question>" --scenario <id>
+# orchestrator runs Phase 0..3
+python3 scripts/run_council.py finish <run-dir>
 
 # 4. Mark the scenario complete (links the run dir into the campaign)
 python3 optimization/scripts/campaign.py done <scenario-id> <run-dir-id>

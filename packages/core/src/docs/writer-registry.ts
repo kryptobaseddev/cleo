@@ -346,6 +346,15 @@ const DESCRIPTORS: ReadonlyArray<WriterDescriptor> = Object.freeze([
     mode: 'ssot',
     sourcePath: 'packages/cleo/src/dispatch/domains/docs.ts',
   },
+  // T16893: a council run, written by ct-council's run_council.py through the CLI.
+  {
+    kind: 'council-run',
+    verb: 'docs add',
+    dispatchOp: 'docs.add',
+    coreFn: 'docs.add (dispatch handler)',
+    mode: 'ssot',
+    sourcePath: 'packages/cleo/src/dispatch/domains/docs.ts',
+  },
 ]);
 
 // ─── System-managed exemption map (T10368) ────────────────────────────────────

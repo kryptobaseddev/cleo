@@ -38,6 +38,11 @@ export interface AgentDefinition {
   /** Whether the agent always runs as a background task. */
   background?: boolean;
   /**
+   * Start without the user's and project's instruction files (T16893). For an
+   * agent that gets everything it needs in its brief.
+   */
+  omitInstructions?: boolean;
+  /**
    * MCP stdio servers started for this agent only, keyed by server name.
    * Set by delivery (the lead's command runner, T14374), not by `.cant` files.
    */
@@ -119,6 +124,14 @@ function optionalList(props: Map<string, CantValue>, key: string): string[] | un
   return value;
 }
 
+function optionalFlag(props: Map<string, CantValue>, key: string): boolean | undefined {
+  const value = props.get(key);
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new Error(`agent definition: "${key}" must be true or false`);
+  }
+  return value;
+}
+
 const KNOWN_KEYS = new Set([
   'role',
   'description',
@@ -126,6 +139,7 @@ const KNOWN_KEYS = new Set([
   'tools',
   'denied-tools',
   'background',
+  'omit-instructions',
 ]);
 
 /**
@@ -169,10 +183,8 @@ export function parseAgentDefinition(cant: string): AgentDefinition {
   if (role !== 'lead' && role !== 'worker') {
     throw new Error(`agent definition: role must be "lead" or "worker", got "${role}"`);
   }
-  const background = props.get('background');
-  if (background !== undefined && typeof background !== 'boolean') {
-    throw new Error('agent definition: "background" must be true or false');
-  }
+  const background = optionalFlag(props, 'background');
+  const omitInstructions = optionalFlag(props, 'omit-instructions');
   const tools = optionalList(props, 'tools');
   const deniedTools = optionalList(props, 'denied-tools');
   return {
@@ -183,6 +195,7 @@ export function parseAgentDefinition(cant: string): AgentDefinition {
     ...(tools ? { tools } : {}),
     ...(deniedTools ? { deniedTools } : {}),
     ...(background !== undefined ? { background } : {}),
+    ...(omitInstructions !== undefined ? { omitInstructions } : {}),
   };
 }
 
@@ -207,6 +220,8 @@ function renderClaude(def: AgentDefinition): string {
   if (def.tools) fm.push(`tools: ${JSON.stringify(def.tools.join(', '))}`);
   if (def.deniedTools) fm.push(`disallowedTools: ${JSON.stringify(def.deniedTools.join(', '))}`);
   if (def.background !== undefined) fm.push(`background: ${def.background}`);
+  // Claude Code 2.1.271 and later; an older one ignores the field.
+  if (def.omitInstructions) fm.push('omitClaudeMd: true');
   const servers = Object.entries(def.mcpServers ?? {});
   if (servers.length > 0) {
     // Inline per-agent servers: a list of single-key maps (Claude Code sub-agent docs).

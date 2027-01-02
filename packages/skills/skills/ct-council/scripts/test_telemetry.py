@@ -166,10 +166,7 @@ class TestAnalyzeRuns(unittest.TestCase):
         gate_fail = telemetry.extract_record(fail_md, tokens=42000, wall_clock=70.0)
 
         # Run 3: synthesize convergence flag raised.
-        conv_md = valid_md.replace(
-            "Distinct subjects: retry storms, idempotency, breaker wiring, ADR-precondition gap, test-first action. No convergence flag raised. Proceeding to Phase 3.",
-            "All five sharpest points reduce to retry-storm risk. Convergence flag raised. Reran Contrarian.",
-        )
+        conv_md = valid_md.replace("| different |", "| same |")
         conv = telemetry.extract_record(conv_md, tokens=58000, wall_clock=110.0)
 
         self.records = [clean, gate_fail, conv]
@@ -390,11 +387,6 @@ class TestVerdictAndTldrRendering(unittest.TestCase):
         # Strictly bounded — TL;DR must fit in a chat message / PR comment.
         self.assertLess(t.count("\n"), 16, f"TL;DR too long:\n{t}")
 
-    def test_tldr_points_to_full_artifacts(self):
-        t = telemetry.render_tldr(self.md)
-        self.assertIn("verdict.md", t)
-        self.assertIn("output.md", t)
-
     def test_render_verdict_raises_on_missing_phase3(self):
         bad_md = load_fixture("missing_advisor.md")  # Has no Phase 3 properly.
         # missing_advisor.md may still have Phase 3 — use a synthetic md without it.
@@ -418,102 +410,50 @@ class TestAnalyzeRunsEdgeCases(unittest.TestCase):
         self.assertIn("Exit-criteria scorecard", out)
 
 
-class TestRunIndex(unittest.TestCase):
-    """Tests for INDEX.jsonl auto-generation in run_council.py."""
+class TestConvergencePairs(unittest.TestCase):
+    """T16893: the check compares all ten pairs; a word overlap never did."""
 
-    def setUp(self):
-        # Import run_council fresh — it lives next to telemetry.py.
-        sys.path.insert(0, str(SCRIPTS_DIR))
-        import run_council  # noqa: E402
-        self.run_council = run_council
+    def _run(self, answers=None, tail=""):
+        from itertools import combinations
+        answers = answers or {}
+        rows = "\n".join(f"| {a} ~ {b} | {answers.get((a, b), 'different')} | why |"
+                         for a, b in combinations(telemetry.ADVISORS, 2))
+        return telemetry._extract_convergence(f"## Phase 2.5 — Convergence check\n\n{rows}\n\n{tail}")
 
-        import tempfile, shutil
-        self.tmp_root = Path(tempfile.mkdtemp(prefix="council-index-"))
-        self.runs_dir = self.tmp_root / ".cleo" / "council-runs"
-        self.runs_dir.mkdir(parents=True)
-        self.addCleanup(shutil.rmtree, self.tmp_root, ignore_errors=True)
+    def test_all_different_is_clear(self):
+        found = self._run()
+        self.assertIs(found["flag"], False)
+        self.assertEqual(found["unanswered"], [])
+        self.assertEqual(found["shared_subject"], [])
 
-    def test_auto_title_strips_should_prefix(self):
-        t = self.run_council._auto_title("Should we adopt X for the new schema?")
-        self.assertNotIn("Should we", t)
-        self.assertTrue(t.startswith("Adopt") or t.startswith("adopt"),
-                        f"Title should start with derived verb, got: {t!r}")
+    def test_three_same_raise_the_flag(self):
+        found = self._run({("Contrarian", "Outsider"): "same", ("Contrarian", "Executor"): "same",
+                           ("Outsider", "Executor"): "same"}, "Reran: Executor.")
+        self.assertIs(found["flag"], True)
+        self.assertEqual(found["rerun_advisors"], ["Executor"])
 
-    def test_auto_title_truncates_with_ellipsis(self):
-        long_q = "Should we " + "adopt the new architectural pattern that requires significant rework " * 3
-        t = self.run_council._auto_title(long_q, max_len=60)
-        self.assertLessEqual(len(t), 60)
-        self.assertTrue(t.endswith("…"))
+    def test_three_on_one_subject_are_named_without_a_flag(self):
+        # Run 5183dd4f: three frames hit one defect; word overlap scored 0.14 and reported nothing.
+        found = self._run({("First Principles", "Outsider"): "same subject",
+                           ("First Principles", "Executor"): "same subject",
+                           ("Outsider", "Executor"): "same subject"})
+        self.assertIs(found["flag"], False)
+        self.assertEqual(found["shared_subject"], [["First Principles", "Outsider", "Executor"]])
 
-    def test_auto_title_handles_short_question(self):
-        t = self.run_council._auto_title("Should we ship X?")
-        self.assertEqual(t, "Ship X")
+    def test_prose_is_not_an_answer(self):
+        found = telemetry._extract_convergence(
+            "## Phase 2.5 — Convergence check\n\nConvergence flag NOT triggered.\n")
+        self.assertIsNone(found["flag"])
+        self.assertEqual(len(found["unanswered"]), 10)
 
-    def test_auto_title_normalizes_whitespace(self):
-        t = self.run_council._auto_title("Should   we\n\tadopt   X?")
-        self.assertNotIn("  ", t)
-        self.assertNotIn("\n", t)
-        self.assertNotIn("\t", t)
 
-    def test_upsert_index_creates_new_entry(self):
-        result = self.run_council._upsert_index(self.runs_dir, "abc123", {
-            "title": "Test", "status": "initialized",
-        })
-        self.assertEqual(result["run_id"], "abc123")
-        self.assertEqual(result["status"], "initialized")
-        # File must exist now.
-        self.assertTrue((self.runs_dir / "INDEX.jsonl").exists())
-
-    def test_upsert_index_updates_existing_entry_no_duplicates(self):
-        self.run_council._upsert_index(self.runs_dir, "abc123", {
-            "title": "Test", "status": "initialized",
-        })
-        self.run_council._upsert_index(self.runs_dir, "abc123", {
-            "status": "ingested", "verdict_recommendation": "Ship it.",
-        })
-        entries = self.run_council._read_index(self.runs_dir)
-        # Single entry, with merged fields.
-        self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["status"], "ingested")
-        self.assertEqual(entries[0]["title"], "Test")
-        self.assertEqual(entries[0]["verdict_recommendation"], "Ship it.")
-
-    def test_upsert_index_preserves_other_entries(self):
-        self.run_council._upsert_index(self.runs_dir, "aaa", {"title": "A"})
-        self.run_council._upsert_index(self.runs_dir, "bbb", {"title": "B"})
-        self.run_council._upsert_index(self.runs_dir, "aaa", {"status": "ingested"})
-        entries = self.run_council._read_index(self.runs_dir)
-        self.assertEqual(len(entries), 2)
-        ids = {e["run_id"] for e in entries}
-        self.assertEqual(ids, {"aaa", "bbb"})
-
-    def test_extract_recommendation_snippet_pulls_first_sentence(self):
-        verdict_md = (
-            "# Council Verdict — Should we ship X?\n\n"
-            "## Phase 3 — Chairman's verdict\n\n"
-            "### Gate summary\n\n| ... | ... |\n\n"
-            "### Recommendation\n\n"
-            "**Reject the binary.** This is a longer second sentence with more detail. "
-            "And a third sentence even longer than the second.\n\n"
-            "### Why this, not the alternatives\n\n..."
-        )
-        snippet = self.run_council._extract_recommendation_snippet(verdict_md)
-        self.assertIsNotNone(snippet)
-        self.assertIn("Reject the binary", snippet)
-        # Should be just the first sentence — not the longer follow-ups.
-        self.assertNotIn("And a third sentence", snippet)
-
-    def test_extract_recommendation_snippet_returns_none_when_missing(self):
-        verdict_md = "# Council Verdict — empty test\n\n## Phase 3 — Chairman's verdict\n\nNo recommendation here.\n"
-        self.assertIsNone(self.run_council._extract_recommendation_snippet(verdict_md))
-
-    def test_extract_recommendation_snippet_truncates_long_first_sentence(self):
-        body = "x" * 500 + "."
-        verdict_md = f"### Recommendation\n\n{body}\n\n### Next 60-minute action\n"
-        snippet = self.run_council._extract_recommendation_snippet(verdict_md, max_len=200)
-        self.assertLessEqual(len(snippet), 200)
-        self.assertTrue(snippet.endswith("…"))
-
+class TestConfidence(unittest.TestCase):
+    def test_first_level_wins_over_levels_in_the_reason(self):
+        for text, want in (("medium — rises to high if the spike passes", "medium"),
+                           ("**Medium-high.** Two high-weight advisors", "medium-high"),
+                           ("High: nothing below", "high")):
+            md = f"## Phase 3 — Chairman's verdict\n\n### Confidence\n{text}\n"
+            self.assertEqual(telemetry._extract_chairman(md)["confidence"], want)
 
 if __name__ == "__main__":
     unittest.main()

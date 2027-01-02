@@ -121,7 +121,7 @@ export interface DocKindMetadata {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in registry (15 canonical kinds)
+// Built-in registry (16 canonical kinds)
 // ---------------------------------------------------------------------------
 
 /**
@@ -276,6 +276,18 @@ export const BUILTIN_DOC_KINDS: ReadonlyArray<DocKindMetadata> = [
     defaultOwnerKind: 'task',
     publishDir: 'docs/runbook',
     requiresEntityId: false,
+    requiredSections: [],
+    storeOnly: true,
+  },
+  {
+    kind: 'council-run',
+    label: 'Council run',
+    description:
+      'A ct-council run: record and verdict (council-run-<id>) or its full transcript (council-run-<id>-transcript) (T16893)',
+    defaultOwnerKind: 'task',
+    publishDir: 'docs/council-run',
+    requiresEntityId: true,
+    entityIdPattern: /^council-run-[0-9a-f]{8}(-transcript)?$/,
     requiredSections: [],
     storeOnly: true,
   },

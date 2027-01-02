@@ -35,6 +35,17 @@ describe('agent definitions', () => {
     expect(worker.tools).toBeUndefined();
   });
 
+  it('renders the council advisor lean: read and search tools, no instruction files (T16893)', () => {
+    const def = parseAgentDefinition(readFileSync(join(DEFS, 'council-advisor.cant'), 'utf-8'));
+    const { fileName, content } = renderAgentDefinition(def, 'claude-code');
+    expect(fileName).toBe('council-advisor.md');
+    expect(content).toContain('tools: "Read, Grep, Glob, Bash, Write"');
+    expect(content).toContain('omitClaudeMd: true');
+    expect(agentDefinitionUnsupportedReason(def, 'opencode')).toMatch(/allow-list/);
+    const worker = parseAgentDefinition(readFileSync(join(DEFS, 'cleo-worker.cant'), 'utf-8'));
+    expect(renderAgentDefinition(worker, 'claude-code').content).not.toContain('omitClaudeMd');
+  });
+
   it('rejects unknown keys, nested blocks and missing fields', () => {
     const doc = (body: string) => `---\nkind: agent\n---\n\nagent x:\n${body}\n`;
     expect(() => parseAgentDefinition(doc('  role: lead\n  colour: "red"'))).toThrow(/unknown key/);

@@ -33,7 +33,8 @@ packages/agents/
 ├── cleo-subagent.cant                        # universal protocol base
 ├── definitions/
 │   ├── cleo-lead.cant                        # plans and dispatches; no shell, no edits
-│   └── cleo-worker.cant                      # executes one task, returns a short report
+│   ├── cleo-worker.cant                      # executes one task, returns a short report
+│   └── council-advisor.cant                  # lean voice of a council run
 ├── templates/
 │   ├── README.md
 │   ├── project-orchestrator.cant             # coordinates the starter team
@@ -64,7 +65,7 @@ skills `ct-cleo` and `ct-task-executor`). It defines:
   computed tokens (`TASK_ID`, `DATE`, `TOPIC_SLUG`, …).
 - **Anti-patterns** with their fixes, and a `SessionStart` hook.
 
-## Canonical Lead and Worker (`definitions/`)
+## Canonical Agents (`definitions/`)
 
 `cleo init` and `cleo upgrade` call `ensureAgentDefinitions`
 (`packages/core/src/agents/ensure-agent-definitions.ts`), which renders these
@@ -76,6 +77,7 @@ generated marker belongs to the user and is never overwritten.
 |------------|------|---------|
 | `cleo-lead.cant` | lead | Talks to the owner and dispatches `cleo-worker` agents. Denied Bash/Edit/Write/web tools; runs allow-listed `cleo`/`gh` argv through the lead runner MCP tool. Not installed for OpenCode, whose agent files cannot hold a tool allow-list. |
 | `cleo-worker.cant` | worker | Owns one CLEO task end to end, runs in the background, and returns a three-line report (conclusion, blocker, proof). |
+| `council-advisor.cant` | worker | One voice of a ct-council run. Read, search and write tools only, no project instructions, so it starts small. Not installed for OpenCode, for the same reason as the lead. |
 
 ## Worker Templates (`templates/`)
 

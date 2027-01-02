@@ -183,7 +183,20 @@ Test-first implementation; forces idempotency decision.
 
 ## Phase 2.5 — Convergence check
 
-Compared the five "single sharpest point" statements. Distinct subjects: retry storms, idempotency, breaker wiring, ADR-precondition gap, test-first action. No convergence flag raised. Proceeding to Phase 3.
+Distinct subjects: retry storms, idempotency, breaker wiring, ADR-precondition gap, test-first action. No convergence flag raised.
+
+| Pair | Answer | Why |
+|---|---|---|
+| Contrarian ~ First Principles | different | other subject |
+| Contrarian ~ Expansionist | different | other subject |
+| Contrarian ~ Outsider | different | other subject |
+| Contrarian ~ Executor | different | other subject |
+| First Principles ~ Expansionist | different | other subject |
+| First Principles ~ Outsider | different | other subject |
+| First Principles ~ Executor | different | other subject |
+| Expansionist ~ Outsider | different | other subject |
+| Expansionist ~ Executor | different | other subject |
+| Outsider ~ Executor | different | other subject |
 
 ## Phase 3 — Chairman's verdict
 

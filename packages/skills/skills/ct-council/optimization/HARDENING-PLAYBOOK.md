@@ -8,7 +8,7 @@ A campaign is a sequence of shakedowns (1-N) where each shakedown:
 3. Triggers ≤1 hardening fix shipped to `references/*.md` or `scripts/`
 4. Adds a regression test (when applicable) so the fix is measurable in future runs
 
-Telemetry persists to `.cleo/council-runs.jsonl` (skill-root) and is read by `scripts/analyze_runs.py`. The campaign manager (`optimization/scripts/campaign.py`) tracks which scenarios are done, which fixes shipped, and what to run next.
+Each run is stored in CLEO (kind `council-run`) and read by `scripts/analyze_runs.py`. The campaign manager (`optimization/scripts/campaign.py`) tracks which scenarios are done, which fixes shipped, and what to run next.
 
 ## Campaign workflow
 
@@ -22,7 +22,7 @@ python3 optimization/scripts/campaign.py status [--name <campaign>]
 # Get the next scenario to run (with full briefing)
 python3 optimization/scripts/campaign.py next [--name <campaign>]
 
-# Mark a scenario complete after ingest
+# Mark a scenario complete after finish
 python3 optimization/scripts/campaign.py done <scenario-id> <run-dir-id> [--name <campaign>]
 
 # Log a hardening fix that shipped between runs
@@ -48,7 +48,7 @@ Each scenario tests ≥1 dimension uncovered by prior runs. Run in order; each s
 
 ## Between-run rules
 
-- **After every run**, run `python3 scripts/analyze_runs.py --log .cleo/council-runs.jsonl` and check:
+- **After every run**, run `python3 scripts/analyze_runs.py` and check:
   - Gate failure appearing in ≥2 runs = **systemic**; harden the persona/validator that produced it.
   - Recurring "What I would add" cross-frame additions in peer reviews = **candidate for a new structural slot** in the persona output template.
   - Chairman confidence < `medium` on ≥2 runs with similar question shape = **the skill handles that shape poorly**; document as "not a good council fit" in `SKILL.md` or `references/evidence-pack.md`.
@@ -82,7 +82,7 @@ Full 8-scenario campaign: ~5M tokens, ~75 minutes wall-clock, ~$30-40. **Realist
 
 - **Portable** — the skill works on any project, not just cleocode (validated by S6 non-cleo run)
 - **Calibrated across scales** — mini-council (3 items) and full-council (5-7 items) both validated
-- **Telemetry history** — future hardening is evidence-based via `.cleo/council-runs.jsonl`, not vibes-based
+- **Telemetry history** — future hardening is evidence-based via the stored runs (`cleo docs list --type council-run`), not vibes-based
 
 ## Tradeoff
 

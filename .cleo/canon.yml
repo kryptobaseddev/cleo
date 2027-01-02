@@ -142,3 +142,8 @@ kinds:
     canonicalHome: ssot
     publishMirror: docs/runbook/
     rawMdAllowed: false
+  # T16893: a council run (verdict and transcript); store-only.
+  council-run:
+    canonicalHome: ssot
+    publishMirror: docs/council-run/
+    rawMdAllowed: false
