@@ -387,9 +387,8 @@ async function runCli(argv: string[]): Promise<void> {
   const legacyScan =
     group === 'doctor' &&
     !worktreeInventory &&
-    normalizedArgv.some(
-      (arg) => arg === '--scan-stray-nexus-dbs' || arg === '--scan-stray-nexus-dbs=true',
-    ) &&
+    (normalizedArgv.includes('--scan-stray-nexus-dbs') ||
+      normalizedArgv.includes('--scan-stray-nexus-dbs=true')) &&
     !normalizedArgv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe');
   const readOnlyInventory = worktreeInventory || legacyScan;
   // Scope the lightweight command to one invocation, including on a warm daemon.
