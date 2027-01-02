@@ -101,7 +101,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         "cores": cores,
     });
     println!("{report:#}");
-    hidden(root, &first)?;
     Ok(())
 }
 
@@ -234,106 +233,4 @@ fn peak_memory() -> Option<u64> {
         .parse::<u64>()
         .ok()
         .map(|size| size * 1024)
-}
-
-// TEMPORARY: names that are used somewhere while the graph says nobody does.
-fn hidden(root: &Path, scan: &ScanResult) -> Result<(), Box<dyn Error>> {
-    use nexus_core::{EdgeKind, Node};
-    let graph = resolve(root, scan, &ResolveOptions::default())?;
-    let mut used = vec![false; graph.nodes.len()];
-    for edge in &graph.edges {
-        let says_place = matches!(
-            edge.kind,
-            EdgeKind::Contains | EdgeKind::Defines | EdgeKind::HasMethod | EdgeKind::HasProperty
-        );
-        if !says_place {
-            used[edge.target as usize] = true;
-        }
-    }
-    let open: BTreeSet<&str> = graph
-        .open
-        .iter()
-        .map(|one| &*graph.names[one.name as usize])
-        .collect();
-    let mut asked: BTreeMap<&str, (usize, String)> = BTreeMap::new();
-    for file in &scan.files {
-        let Some(facts) = &file.facts else { continue };
-        let calls = facts
-            .calls
-            .iter()
-            .map(|one| (one.name, one.place.line, "call"));
-        let accesses = facts
-            .accesses
-            .iter()
-            .map(|one| (one.name, one.place.line, "access"));
-        let types = facts
-            .type_uses
-            .iter()
-            .map(|one| (one.name, one.place.line, "type"));
-        let imports = facts
-            .imports
-            .iter()
-            .filter_map(|one| Some((one.imported?, one.place.line, "import")));
-        let exports = facts
-            .exports
-            .iter()
-            .filter(|one| one.source.is_some())
-            .filter_map(|one| Some((one.local?, one.place.line, "export")));
-        for (name, line, kind) in calls
-            .chain(accesses)
-            .chain(types)
-            .chain(imports)
-            .chain(exports)
-        {
-            let one = asked
-                .entry(facts.name(name))
-                .or_insert_with(|| (0, format!("{kind} {}:{line}", file.path)));
-            one.0 += 1;
-        }
-    }
-    let (mut all, mut nobody, mut list) = (0, 0, Vec::new());
-    for (at, node) in graph.nodes.iter().enumerate() {
-        let Node::Symbol(file, symbol) = node else {
-            continue;
-        };
-        let file = &scan.files[*file as usize];
-        let Some(facts) = &file.facts else { continue };
-        let one = &facts.symbols[*symbol as usize];
-        let name = facts.name(one.name);
-        if name.starts_with('<')
-            || file.path.starts_with("packages/nexus/")
-            || file.path == "packages/contracts/src/graph.ts"
-        {
-            continue;
-        }
-        all += 1;
-        if used[at] || open.contains(name) {
-            continue;
-        }
-        nobody += 1;
-        let doubts = graph.doubts(scan, at as u32);
-        if !(doubts.open.is_empty()
-            && doubts.files.is_empty()
-            && doubts.through.is_empty()
-            && doubts.unread.is_empty()
-            && !doubts.has_outside_parent)
-        {
-            continue;
-        }
-        if let Some((count, first)) = asked.get(name) {
-            list.push(format!(
-                "{:?} {}:{} {name}: {count} uses, {first}",
-                one.kind, file.path, one.start_line
-            ));
-        }
-    }
-    println!(
-        "symbols {all}, without user or doubt {nobody}, name used all the same {}",
-        list.len()
-    );
-    let step = (list.len() / 120).max(1);
-    for one in list.iter().step_by(step) {
-        println!("  {one}");
-    }
-    Ok(())
 }

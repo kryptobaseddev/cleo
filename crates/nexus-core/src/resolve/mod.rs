@@ -559,8 +559,8 @@ impl Graph {
             .facts_symbol(scan, node)
             .is_some_and(|one| one.1.in_object);
         let shape = match owner {
-            _ if spaces::is_type(kind) => Shape::Type,
             _ if in_object => Shape::Member,
+            _ if spaces::is_type(kind) => Shape::Type,
             Some(_) => Shape::Member,
             None => Shape::Free,
         };
@@ -634,6 +634,9 @@ fn unread(group: Group, shape: Shape, kind: SymbolKind) -> Option<&'static str> 
         }
         (Group::Python, Shape::Member) if kind == SymbolKind::Property => {
             Some("Names of arguments are not read as uses of a property")
+        }
+        (Group::Rust, Shape::Free) if kind == SymbolKind::Module => {
+            Some("A path through a module counts for its file and not for the module")
         }
         (Group::Rust, Shape::Member) if kind == SymbolKind::Property => {
             Some("Fields in struct literals, in patterns and inside of macros are not read")

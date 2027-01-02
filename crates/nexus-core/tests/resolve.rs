@@ -268,6 +268,7 @@ fn objects_and_declared_modules_hide_no_use() {
             "export interface Deps { run(): void }
 export const deps: Deps = { run() {} };
 export function make() { return { stop: () => 1 }; }
+const held = { Box: class {} };
 export function start(x: Deps) { x.run(); }
 ",
         ),
@@ -294,7 +295,9 @@ export function start(x: Deps) { x.run(); }
         ],
     );
     let doubts = |id: &str| all.graph.doubts(&all.scan, all.node(id));
-    assert!(!doubts("deps.ts::make.stop").unread.is_empty());
+    for id in ["deps.ts::make.stop", "deps.ts::held.Box"] {
+        assert!(!doubts(id).unread.is_empty(), "{id}");
+    }
     assert_eq!(
         doubts("deps.ts::deps.run").through,
         [all.node("deps.ts::Deps.run")]

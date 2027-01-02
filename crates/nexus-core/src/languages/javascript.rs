@@ -789,7 +789,11 @@ fn class<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
         named(cx, SymbolKind::Class, name, node, what)
     } else {
         match named_by(cx, node) {
-            Some(NamedBy::Path(_)) => cx.symbol_at_prefix(SymbolKind::Class, node),
+            Some(NamedBy::Path(_)) => {
+                let index = cx.symbol_at_prefix(SymbolKind::Class, node);
+                cx.set_in_object(index);
+                index
+            }
             Some(NamedBy::Variable(name, scope)) => {
                 let text = cx.name(cx.text(name));
                 let index = cx.symbol_at_prefix(SymbolKind::Class, node);
