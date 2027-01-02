@@ -440,6 +440,45 @@ export function restoreEvictedMemoriesNative(
   });
 }
 
+/**
+ * Keep memories a model judged worth keeping although their score is low (T16870): each moves from
+ * the short to the medium tier and gets at least the quality that Step 3 spares. The tier is what
+ * lasts: the score of a cited memory is worked out anew on every run.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param rows - The rows to keep.
+ * @param at - Timestamp of the change.
+ * @param reason - Written to `tier_promotion_reason`.
+ * @returns Rows changed.
+ * @example
+ * ```ts
+ * const kept = keepJudgedMemoriesNative(nativeDb, rows, now, 'kept by the model');
+ * ```
+ */
+export function keepJudgedMemoriesNative(
+  nativeDb: DatabaseSync,
+  rows: readonly Pick<MemoryEvictionImage, 'table' | 'id'>[],
+  at: string,
+  reason: string,
+): number {
+  return inSavepoint(
+    nativeDb,
+    'memory_keep',
+    () =>
+      rows.filter(
+        ({ table, id }) =>
+          nativeDb
+            .prepare(
+              `UPDATE main.${table} SET memory_tier = 'medium',
+                 quality_score = MAX(COALESCE(quality_score, 0), 0.5),
+                 tier_promoted_at = ?, tier_promotion_reason = ?, updated_at = ?
+               WHERE id = ? AND memory_tier = 'short' AND invalid_at IS NULL`,
+            )
+            .run(at, reason, at, id).changes > 0,
+      ).length,
+  );
+}
+
 /** The supersession links one `decision-store` call asks for (T15658). */
 export interface DecisionLinks {
   /** Decision the stored one replaces. */

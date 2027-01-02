@@ -59,7 +59,7 @@ const EVICTABLE = [
 /** Eviction record for soft-evicted entries. */
 export interface EvictionRecord {
   id: string;
-  table: string;
+  table: MemoryEvictionImage['table'];
   tier: string;
   reason: string;
 }

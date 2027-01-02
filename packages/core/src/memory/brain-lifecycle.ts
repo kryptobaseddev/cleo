@@ -17,13 +17,13 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite';
-import { getLogger } from '../logger.js';
 import { typedAll } from '../store/typed-query.js';
 import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js';
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
+import type { PruneStaleResult } from './sleep-consolidation.js';
 import type { EvictionRecord, EvictionResult } from './stale-eviction.js';
 
 /** Result from applying temporal decay. */
@@ -240,11 +240,14 @@ export interface PromotionResult {
  *
  * @param projectRoot - Project root directory for brain.db resolution
  * @param maxRows - Most entries to evict, when that is less than the cap of the step
+ * @param judge - Judges the entries about to be evicted, after the promotions and before the
+ *   evictions (T16870). Gets how many the step may evict, returns how many of them it settled.
  * @returns Lists of promoted and evicted entries
  */
 export async function runTierPromotion(
   projectRoot: string,
   maxRows?: number,
+  judge?: (maxRows: number) => Promise<number>,
 ): Promise<PromotionResult> {
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
@@ -256,9 +259,11 @@ export async function runTierPromotion(
 
   const promoted = promoteTiers(nativeDb);
   // --- soft eviction of stale short-term entries (T15929) ---
-  const { evictStaleMemories } = await import('./stale-eviction.js');
+  const { EVICTION_MAX_PER_PASS, evictStaleMemories } = await import('./stale-eviction.js');
+  const may = Math.min(maxRows ?? EVICTION_MAX_PER_PASS, EVICTION_MAX_PER_PASS);
+  const settled = judge ? await judge(may) : 0;
   const { evicted, receiptPath } = evictStaleMemories(nativeDb, projectRoot, 'short', {
-    maxRows,
+    maxRows: may - settled,
   });
   return { promoted, evicted, ...(receiptPath && { evictionReceipt: receiptPath }) };
 }
@@ -687,6 +692,11 @@ export interface RunConsolidationResult {
   edgesStrengthened: number;
   /** NEXUS nexus_relations edges strengthened by co-access (Step 6b, T998). */
   nexusEdgesStrengthened: number;
+  /**
+   * Steps that failed, with the reason (T16870). Absent when none did. The run goes on after a
+   * failed step, so a count of 0 alone does not say that there was nothing to do.
+   */
+  failedSteps?: Array<{ step: string; what: string; error: string }>;
   /** Set when `shouldStop` ended the run: the step not started and why (T14749). */
   stoppedBefore?: { step: string; reason: string };
   /** NEXUS nexus_relations edges decayed by plasticity time-decay (Step 6c, T1072). */
@@ -863,7 +873,7 @@ async function recordConsolidation(
  * Steps (in order):
  *   1. Deduplication — merge entries with >0.85 content similarity
  *   2. Quality recompute — recalculate scores with current age/citations
- *   3. Tier promotion — runTierPromotion()
+ *   3. Tier promotion — runTierPromotion(); a model may judge what is about to be evicted (T16870)
  *   4. Contradiction detection — from brain-consolidator
  *   5. Soft eviction — invalidate low-quality medium-term entries
  *   6. Graph edge strengthening — increment weight on frequently-traversed edges
@@ -940,6 +950,19 @@ export async function runConsolidation(
     return true;
   };
 
+  const failed = (step: string, what: string, err: unknown): void => {
+    console.warn(`[consolidation] Step ${step} ${what} failed:`, err); // json-stream-hygiene-allowed: matches the best-effort console.warn pattern in this file
+    result.failedSteps ??= [];
+    result.failedSteps.push({
+      step,
+      what,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  };
+  // Shared by the model prune in Step 3 and by Step 10, which reports both (T16870).
+  const modelCalls = { attempted: 0, answered: 0, allowed: options.callModels !== false };
+  let modelPrune: PruneStaleResult | undefined;
+
   // T16866: what the steps may still end together. A step that fails may have ended rows before it
   // did, so it leaves nothing for the steps after it.
   let mayEnd = options.maxEnded ?? Number.POSITIVE_INFINITY;
@@ -958,7 +981,7 @@ export async function runConsolidation(
       return result.deduplicated;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 1 deduplication failed:', err);
+    failed('1', 'deduplication', err);
   }
 
   if (await halt('2')) return result;
@@ -968,19 +991,36 @@ export async function runConsolidation(
     const recomputed = await recomputeQualityScores(projectRoot);
     result.qualityRecomputed = recomputed;
   } catch (err) {
-    console.warn('[consolidation] Step 2 quality recompute failed:', err);
+    failed('2', 'quality recompute', err);
   }
 
   if (await halt('3')) return result;
 
   // Step 3: Tier promotion
   try {
+    // T16870: a model may judge what this step is about to evict. Its own failure is named and
+    // leaves the step to its rule.
+    const { pruneStaleWithModel } = await import('./sleep-consolidation.js');
     await ending(async (maxRows) => {
-      result.tierPromotions = await runTierPromotion(projectRoot, maxRows);
-      return result.tierPromotions.evicted.length;
+      let pruned = 0;
+      const judge = async (may: number): Promise<number> => {
+        try {
+          modelPrune = await pruneStaleWithModel(projectRoot, modelCalls, may);
+          pruned = modelPrune.pruned;
+          return modelPrune.pruned + modelPrune.preserved;
+        } catch (err) {
+          failed('3', 'model prune', err);
+          // It may have ended rows before it failed. Under a common limit they count as used up.
+          if (!Number.isFinite(maxRows)) return 0;
+          pruned = may;
+          return may;
+        }
+      };
+      result.tierPromotions = await runTierPromotion(projectRoot, maxRows, judge);
+      return result.tierPromotions.evicted.length + pruned;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 3 tier promotion failed:', err);
+    failed('3', 'tier promotion', err);
   }
 
   if (await halt('3b')) return result;
@@ -990,7 +1030,7 @@ export async function runConsolidation(
   try {
     result.autoExtractPromotion = await fulfillPromotionLog(projectRoot);
   } catch (err) {
-    console.warn('[consolidation] Step 3b promotion fulfillment failed:', err);
+    failed('3b', 'promotion fulfillment', err);
   }
 
   if (await halt('4')) return result;
@@ -1013,7 +1053,7 @@ export async function runConsolidation(
       ...(run.receiptPath ? { receiptPath: run.receiptPath } : {}),
     };
   } catch (err) {
-    console.warn('[consolidation] Step 4 contradiction detection failed:', err);
+    failed('4', 'contradiction detection', err);
   }
 
   if (await halt('4b')) return result;
@@ -1030,7 +1070,7 @@ export async function runConsolidation(
       return dedup.invalidated;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 4b pattern dedup failed:', err);
+    failed('4b', 'pattern dedup', err);
   }
 
   if (await halt('5')) return result;
@@ -1044,7 +1084,7 @@ export async function runConsolidation(
       return soft.evicted.length;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 5 soft eviction failed:', err);
+    failed('5', 'soft eviction', err);
   }
 
   if (await halt('6')) return result;
@@ -1054,7 +1094,7 @@ export async function runConsolidation(
     const strengthened = await strengthenCoRetrievedEdges(projectRoot, options.shouldStop);
     result.edgesStrengthened = strengthened;
   } catch (err) {
-    console.warn('[consolidation] Step 6 edge strengthening failed:', err);
+    failed('6', 'edge strengthening', err);
   }
 
   if (await halt('6b')) return result;
@@ -1076,7 +1116,7 @@ export async function runConsolidation(
       result.nexusEdgesStrengthened = 0;
     }
   } catch (err) {
-    console.warn('[consolidation] Step 6b nexus plasticity failed:', err);
+    failed('6b', 'nexus plasticity', err);
     result.nexusEdgesStrengthened = 0;
   }
 
@@ -1096,7 +1136,7 @@ export async function runConsolidation(
       result.nexusEdgesDecayed = decayResult.updated;
     }
   } catch (err) {
-    console.warn('[consolidation] Step 6c plasticity decay failed:', err);
+    failed('6c', 'plasticity decay', err);
   }
 
   if (await halt('7')) return result;
@@ -1109,7 +1149,7 @@ export async function runConsolidation(
       return folded.archived;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 7 fold of equal observations failed:', err);
+    failed('7', 'fold of equal observations', err);
   }
 
   if (await halt('8')) return result;
@@ -1122,7 +1162,7 @@ export async function runConsolidation(
     const bridgeResult = await autoLinkMemories(projectRoot, options.shouldStop);
     result.graphLinksCreated = bridgeResult.linked;
   } catch (err) {
-    console.warn('[consolidation] Step 8 graph memory bridge failed:', err);
+    failed('8', 'graph memory bridge', err);
   }
 
   if (await halt('9a')) return result;
@@ -1136,7 +1176,7 @@ export async function runConsolidation(
     const rewardResult = await backfillRewardSignals(projectRoot, sessionId ?? null);
     result.rewardBackfilled = rewardResult;
   } catch (err) {
-    console.warn('[consolidation] Step 9a reward backfill failed:', err);
+    failed('9a', 'reward backfill', err);
   }
 
   if (await halt('9a.5')) return result;
@@ -1156,7 +1196,7 @@ export async function runConsolidation(
       flaggedForPruning: correlateResult.flaggedForPruning,
     };
   } catch (err) {
-    console.warn('[consolidation] Step 9a.5 outcome correlation failed:', err);
+    failed('9a.5', 'outcome correlation', err);
   }
 
   if (await halt('9b')) return result;
@@ -1185,7 +1225,7 @@ export async function runConsolidation(
       };
     }
   } catch (err) {
-    console.warn('[consolidation] Step 9b STDP plasticity failed:', err);
+    failed('9b', 'STDP plasticity', err);
   }
 
   if (await halt('9c')) return result;
@@ -1203,7 +1243,7 @@ export async function runConsolidation(
       });
     }
   } catch (err) {
-    console.warn('[consolidation] Step 9c homeostatic decay failed:', err);
+    failed('9c', 'homeostatic decay', err);
   }
 
   if (await halt('9d')) return result;
@@ -1218,7 +1258,7 @@ export async function runConsolidation(
     const retentionResult = await pruneStaleHistory(projectRoot, { dryRun: true });
     result.historyRetention = retentionResult;
   } catch (err) {
-    console.warn('[consolidation] Step 9d history retention failed:', err); // json-stream-hygiene-allowed: matches Step 9a-9f best-effort console.warn pattern in this file
+    failed('9d', 'history retention', err);
   }
 
   if (await halt('9f')) return result;
@@ -1235,7 +1275,7 @@ export async function runConsolidation(
       return result.pruneSweep.invalidated;
     });
   } catch (err) {
-    console.warn('[consolidation] Step 9f prune sweep failed:', err);
+    failed('9f', 'prune sweep', err);
   }
 
   if (await halt('9g')) return result;
@@ -1260,7 +1300,7 @@ export async function runConsolidation(
       discarded: attentionResult.discarded,
     };
   } catch (err) {
-    getLogger('consolidation').warn({ err }, 'Step 9g attention consolidation failed');
+    failed('9g', 'attention consolidation', err);
   }
 
   if (await halt('9e')) return result;
@@ -1283,7 +1323,12 @@ export async function runConsolidation(
       undefined,
       options.callModels !== false,
       mayEnd,
+      { pruneStale: modelPrune, calls: modelCalls },
     );
+    for (const { step, error } of sleepResult.failedSteps ?? []) {
+      result.failedSteps ??= [];
+      result.failedSteps.push({ step: '10', what: step, error });
+    }
     result.sleepConsolidation = {
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
@@ -1327,7 +1372,7 @@ export async function runConsolidation(
     // so it is rolled back, never committed (T14653).
     const { SleepMergeAbortedError } = await import('./sleep-consolidation.js');
     if (err instanceof SleepMergeAbortedError) throw err;
-    console.warn('[consolidation] Step 10 sleep consolidation failed:', err);
+    failed('10', 'sleep consolidation', err);
   }
 
   return result;
