@@ -144,7 +144,7 @@ export interface PruneSweepReceipt {
  */
 export interface PruneSweepResult {
   /**
-   * Rows given `invalid_at` across the four typed brain tables. Always 0 in
+   * Rows given `invalid_at` in observations, learnings and patterns. Always 0 in
    * dry-run mode. Nothing is ever deleted (T13062).
    */
   invalidated: number;
@@ -238,6 +238,8 @@ export interface BrainMaintenanceOptions {
  *   - `quality_score < 0.2`  (low quality)
  *   - `citation_count = 0`   (never cited)
  *   - age > 30 days          (`julianday('now') - julianday(created_at) > 30`)
+ *   - not verified by the owner (T16865)
+ * Decisions are never swept.
  *
  * A qualifying row is never deleted: it gets `invalid_at` and its id goes on
  * the returned {@link PruneSweepReceipt}, so the change is reversible and a
@@ -283,8 +285,8 @@ export async function runPruneSweep(
     return { invalidated: 0, wouldInvalidate: 0, dryRun, cap, byTable: {} };
   }
 
+  // A decision is never noise, so its table is left out on purpose (T16865).
   const tables = [
-    { table: 'brain_decisions', dateCol: 'created_at' },
     { table: 'brain_patterns', dateCol: 'extracted_at' },
     { table: 'brain_learnings', dateCol: 'created_at' },
     { table: 'brain_observations', dateCol: 'created_at' },
@@ -293,6 +295,7 @@ export async function runPruneSweep(
   const predicate = (dateCol: string): string =>
     `invalid_at IS NULL
        AND prune_candidate = 1
+       AND COALESCE(verified, 0) = 0
        AND COALESCE(quality_score, 0.5) < 0.2
        AND COALESCE(citation_count, 0) = 0
        AND julianday('now') - julianday(${dateCol}) > 30`;
@@ -315,7 +318,7 @@ export async function runPruneSweep(
 
   if (dryRun) {
     log.info(
-      `[prune-sweep] dry-run: would invalidate ${wouldInvalidate} entries across 4 tables (cap=${cap})`,
+      `[prune-sweep] dry-run: would invalidate ${wouldInvalidate} entries across 3 tables (cap=${cap})`,
     );
     return { invalidated: 0, wouldInvalidate, dryRun, cap, byTable };
   }
