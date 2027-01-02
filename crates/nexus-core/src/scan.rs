@@ -383,14 +383,8 @@ impl Run<'_> {
             return (reading(name, evidence::other(path, bytes), None), true);
         }
         let text = match text {
-            Ok(text) if !text.contains('\0') => text,
-            Ok(_) => {
-                let reason = "E_ENCODING: the content has zero bytes and is no text".to_owned();
-                return (
-                    reading(name, evidence::undecodable(path, reason), None),
-                    true,
-                );
-            }
+            // Zero bytes are left in: some real sources hold them in texts.
+            Ok(text) => text,
             Err(error) => {
                 let at = error.valid_up_to();
                 let reason = format!("E_ENCODING: the content is not valid UTF-8 at byte {at}");

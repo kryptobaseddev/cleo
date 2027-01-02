@@ -416,6 +416,22 @@ fn a_syntax_error_keeps_the_rest_of_the_file() {
 }
 
 #[test]
+fn what_the_grammar_does_not_know_costs_little() {
+    // Valid TypeScript that version 0.23.2 of the grammar rejects (T13410).
+    let source = "const real = await original<typeof import('./real')>();
+let entries: import('node:fs').Dirent[];
+export type * from './types';
+export function after() { real.run(); }
+const zero = '\0';
+";
+    let file = read("gap.ts", source);
+    let facts = facts(&file);
+    assert_has(&symbols(facts), &["constant real", "+function after"]);
+    assert_has(&calls(facts), &["after > [real].run(0) member = real"]);
+    assert_has(&exports(facts), &["* = * from ./types"]);
+}
+
+#[test]
 fn the_shared_fixture_gives_no_less_than_before() {
     let file = read("sample.ts", &shared_fixture("typescript/sample.ts"));
     let floor = [

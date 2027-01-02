@@ -69,6 +69,8 @@ func (s *Shop) Sell(item *Item, count int) (ok bool, err error) {
 }
 
 func (Other) hidden() {}
+
+func (b *Box[K, V]) Open() { b.close() }
 "#;
 
 #[test]
@@ -95,6 +97,7 @@ fn go_gives_symbols() {
             "+method Shop.Sell",
             "function Shop.Sell.<anon#1>",
             "method Other.hidden",
+            "+method Box.Open",
         ]
     );
     let doc = |name| symbol(facts, name).doc.map(|doc| facts.name(doc));
@@ -154,6 +157,7 @@ fn go_binds_calls_and_accesses() {
             "Shop.Sell > [fmt].Println(1) member = import fmt#*",
             "Shop.Sell > [()].Done(0) member = expression",
             "Shop.Sell > Sell(1) free = ?",
+            "Box.Open > [b: written Box].close(0) member = parameter",
         ],
     );
     assert_has(

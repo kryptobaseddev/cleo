@@ -9,7 +9,7 @@ use crate::facts::{
     AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin,
 };
 use crate::grammar::{F, K};
-use crate::text::{first_sentence, type_name};
+use crate::text::{bracket_type_name, first_sentence};
 
 /// The reader.
 pub(crate) struct Python;
@@ -342,7 +342,7 @@ fn declare_parameters<'t>(language: &Python, cx: &mut Context<'t>, list: &[Node<
         }
         let written = cx
             .field(*one, F::Type)
-            .and_then(|written| type_name(cx.text(written)))
+            .and_then(|written| bracket_type_name(cx.text(written)))
             .map(|name| (TypeOrigin::Written, name));
         let default = cx
             .field(*one, F::Value)
@@ -512,7 +512,7 @@ fn assignment<'t>(language: &Python, cx: &mut Context<'t>, node: Node<'t>) {
     let value = cx.field(node, F::Right);
     let hint = cx
         .field(node, F::Type)
-        .and_then(|written| type_name(cx.text(written)))
+        .and_then(|written| bracket_type_name(cx.text(written)))
         .map(|name| (TypeOrigin::Written, name))
         .or_else(|| value.and_then(|value| language.hint(cx, value)));
     if cx.kind(left) == K::Attribute {

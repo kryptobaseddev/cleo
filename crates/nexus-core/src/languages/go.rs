@@ -7,7 +7,7 @@ use crate::facts::{
     AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin,
 };
 use crate::grammar::{F, K};
-use crate::text::type_name;
+use crate::text::bracket_type_name;
 
 /// The reader.
 pub(crate) struct Go;
@@ -95,7 +95,7 @@ impl Extract for Go {
                 // `f[T](x)` looks the same whether `f` is a type or a function.
                 if let Some(written) = cx.field(node, F::Type)
                     && cx.kind(written) == K::GenericType
-                    && let Some(name) = type_name(cx.text(written))
+                    && let Some(name) = bracket_type_name(cx.text(written))
                 {
                     cx.path_call(name, CallForm::Free, Some(1), node);
                 }
@@ -152,7 +152,7 @@ impl Extract for Go {
         let node = self.peel(cx, node);
         match cx.kind(node) {
             K::CompositeLiteral => {
-                let made = type_name(cx.text(cx.field(node, F::Type)?))?;
+                let made = bracket_type_name(cx.text(cx.field(node, F::Type)?))?;
                 Some((TypeOrigin::Constructed, made))
             }
             K::CallExpression => {
@@ -160,12 +160,13 @@ impl Extract for Go {
                 // `new(T)` gives a pointer to `T`.
                 if cx.text(function) == "new" {
                     let made = cx.field(node, F::Arguments)?.named_child(0)?;
-                    return type_name(cx.text(made)).map(|made| (TypeOrigin::Constructed, made));
+                    return bracket_type_name(cx.text(made))
+                        .map(|made| (TypeOrigin::Constructed, made));
                 }
                 is_path(cx.text(function)).then(|| (TypeOrigin::Returned, cx.text(function)))
             }
             K::TypeAssertionExpression => {
-                let written = type_name(cx.text(cx.field(node, F::Type)?))?;
+                let written = bracket_type_name(cx.text(cx.field(node, F::Type)?))?;
                 Some((TypeOrigin::Written, written))
             }
             _ => None,
@@ -260,7 +261,7 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
         .field(node, F::Receiver)
         .and_then(|list| list.named_child(0))
         .and_then(|receiver| cx.field(receiver, F::Type))
-        .and_then(|written| type_name(cx.text(written)));
+        .and_then(|written| bracket_type_name(cx.text(written)));
     let symbol_kind = if kind == K::MethodDeclaration {
         SymbolKind::Method
     } else {
@@ -313,7 +314,7 @@ fn declare_parameters<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         for one in cx.children(list) {
             let hint = cx
                 .field(one, F::Type)
-                .and_then(|written| type_name(cx.text(written)))
+                .and_then(|written| bracket_type_name(cx.text(written)))
                 .map(|name| (TypeOrigin::Written, name));
             for name in names(cx, one) {
                 cx.declare_local(scope, name, LocalKind::Parameter, hint);
@@ -381,7 +382,7 @@ fn type_spec<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
 fn field<'t>(cx: &mut Context<'t>, node: Node<'t>, owner: u32, index: u32) {
     let written = cx.field(node, F::Type);
     let hint = written
-        .and_then(|written| type_name(cx.text(written)))
+        .and_then(|written| bracket_type_name(cx.text(written)))
         .map(|name| (TypeOrigin::Written, name));
     let mut is_named = false;
     for name_node in cx.children(node) {
@@ -401,7 +402,7 @@ fn field<'t>(cx: &mut Context<'t>, node: Node<'t>, owner: u32, index: u32) {
 }
 
 fn embedded<'t>(cx: &mut Context<'t>, node: Node<'t>, child: u32, index: u32) {
-    if let Some(parent) = type_name(cx.text(node)) {
+    if let Some(parent) = bracket_type_name(cx.text(node)) {
         cx.heritage(child, index, parent, HeritageKind::Extends, node);
     }
 }
@@ -467,7 +468,7 @@ fn hints<'t>(
     written: Option<Node<'t>>,
 ) -> Vec<Option<Hint<'t>>> {
     if let Some(written) = written {
-        let hint = type_name(cx.text(written)).map(|name| (TypeOrigin::Written, name));
+        let hint = bracket_type_name(cx.text(written)).map(|name| (TypeOrigin::Written, name));
         return vec![hint; count];
     }
     let values = value.map(|value| cx.children(value)).unwrap_or_default();
@@ -491,7 +492,7 @@ fn composite<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     ) {
         return;
     }
-    let Some(text) = type_name(cx.text(made)) else {
+    let Some(text) = bracket_type_name(cx.text(made)) else {
         return;
     };
     cx.construct(text, None, node);

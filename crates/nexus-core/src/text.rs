@@ -184,6 +184,15 @@ pub(crate) fn type_name(written: &str) -> Option<&str> {
     (starts_well && is_single && !is_list && !rest.starts_with("=>")).then_some(name)
 }
 
+/// The same for languages that write type arguments in square brackets.
+pub(crate) fn bracket_type_name(written: &str) -> Option<&str> {
+    let text = written.trim().trim_start_matches(['*', '&', ' ']);
+    match text.split_once('[') {
+        Some((name, _)) if !matches!(name, "" | "map" | "Optional") => type_name(name),
+        _ => type_name(text),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,5 +251,10 @@ mod tests {
         assert_eq!(type_name("[]User"), None);
         assert_eq!(type_name("A | B"), None);
         assert_eq!(type_name("(a: string) => void"), None);
+        assert_eq!(bracket_type_name("*Repo[K, V]"), Some("Repo"));
+        assert_eq!(bracket_type_name("Optional[User]"), Some("User"));
+        assert_eq!(bracket_type_name("map[string]User"), None);
+        assert_eq!(bracket_type_name("[]User"), None);
+        assert_eq!(bracket_type_name("func(a [3]int)"), None);
     }
 }

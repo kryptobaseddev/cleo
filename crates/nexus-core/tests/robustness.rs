@@ -120,6 +120,7 @@ fn cut_and_changed_and_random_bytes_are_survived() {
                 let at = chance.below(changed.len());
                 match chance.below(3) {
                     // A character that can stand in the text.
+                    0 if chance.below(8) == 0 => changed[at] = 0,
                     0 => changed[at] = b' ' + chance.below(95) as u8,
                     1 => {
                         changed.remove(at);
