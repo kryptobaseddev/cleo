@@ -10,7 +10,7 @@ use crate::context::{
     Context, Extract, Hint, NONE, PEEL_LIMIT, Root, ScopeKind, Step, Target, meaning,
 };
 use crate::facts::{
-    AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin,
+    AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin, last_step,
 };
 use crate::grammar::{F, K};
 use crate::text::type_name;
@@ -118,11 +118,7 @@ fn enter<'t>(
         K::ClassSpecifier => structure(cx, node, SymbolKind::Class),
         K::UnionSpecifier => structure(cx, node, SymbolKind::Union),
         K::EnumSpecifier => structure(cx, node, SymbolKind::Enum),
-        K::Enumerator => {
-            if let Some(name) = cx.field(node, F::Name) {
-                cx.handle(name);
-            }
-        }
+        K::Enumerator => enumerator(cx, node),
         K::TypeDefinition => type_definition(cx, node),
         K::AliasDeclaration => {
             if let Some(name) = cx.field(node, F::Name) {
@@ -130,12 +126,7 @@ fn enter<'t>(
             }
         }
         K::NamespaceDefinition => {
-            if let Some(name) = cx.field(node, F::Name) {
-                let index = named(cx, SymbolKind::Namespace, name, node, meaning::ANY);
-                cx.set_body(index, cx.field(node, F::Body));
-                cx.own(index);
-            }
-            cx.open_scope(ScopeKind::Top, false);
+            namespace(cx, node);
         }
         K::CompoundStatement => {
             if !matches!(cx.parent(), K::FunctionDefinition | K::LambdaExpression) {
@@ -416,13 +407,15 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, declarator: Node<'t>, has_
     let text = cx.text(name_node);
     let in_type = cx.is_in_type();
     // `A::b` belongs to `A`, wherever that is declared.
-    let (owner, text) = text
-        .rsplit_once("::")
-        .map_or((None, text), |(owner, name)| {
-            (owner.rsplit("::").next().and_then(type_name), name)
-        });
+    let (owner, text) = match text.rsplit_once("::") {
+        Some((owner, name)) => (Some(plain_path(owner)), name),
+        None => (None, text),
+    };
     let around = cx.frame.owner;
-    let own_name = owner.or_else(|| {
+    let known = owner
+        .as_deref()
+        .and_then(|owner| cx.resolve_path(cx.frame.scope, owner));
+    let own_name = owner.as_deref().map(last_step).or_else(|| {
         let symbol = cx.facts.symbols.get(around as usize).filter(|_| in_type)?;
         Some(cx.facts.name(symbol.name))
     });
@@ -437,8 +430,11 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, declarator: Node<'t>, has_
     if let Some(symbol) = cx.symbol_mut(index) {
         symbol.exported = is_open;
     }
-    if let Some(owner) = owner {
-        cx.set_owner_type(index, owner);
+    let is_outside = owner.is_some();
+    match (known, owner) {
+        (Some(known), _) => cx.set_owner(index, known),
+        (None, Some(owner)) => cx.set_owner_type(index, owner),
+        (None, None) => {}
     }
     let body = cx.field(node, F::Body);
     cx.set_body(index, body);
@@ -448,10 +444,10 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, declarator: Node<'t>, has_
     let variant = cx
         .field(head, F::Parameters)
         .filter(|_| has_overloads)
-        .map(|list| cx.text(list));
-    let variant = variant.map_or(NONE, |text| cx.name(text));
+        .map(|list| cx.text(list).split_whitespace().collect::<String>());
+    let variant = variant.map_or(NONE, |text| cx.owned_name(text));
     let index = cx.join_signature(index, body.is_some(), variant);
-    if owner.is_none() {
+    if !is_outside {
         let scope = cx.frame.scope;
         let what = meaning::VALUE | meaning::CALL;
         cx.declare(
@@ -463,7 +459,11 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, declarator: Node<'t>, has_
         );
     }
     if body.is_some() {
-        let this = if in_type { around } else { NONE };
+        let this = if in_type {
+            around
+        } else {
+            known.unwrap_or(NONE)
+        };
         cx.enter_function(index);
         cx.frame.this = this;
         declare_parameters(cx, &parameters);
@@ -517,6 +517,79 @@ fn declaration<'t>(cx: &mut Context<'t>, node: Node<'t>, has_overloads: bool) {
         let index = named(cx, kind, name, node, meaning::VALUE);
         cx.set_value_type(index, hint);
     }
+}
+
+/// A path without template arguments: `a::Shop<int>` is `a::Shop`.
+fn plain_path(text: &str) -> String {
+    let mut depth = 0_u32;
+    let mut plain = String::with_capacity(text.len());
+    for one in text.chars() {
+        match one {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            one if depth == 0 && !one.is_whitespace() => plain.push(one),
+            _ => {}
+        }
+    }
+    plain
+}
+
+/// `namespace a::b` is `b` inside of `a`. A second block of one name adds to
+/// the first. One without a name only hides its names from other files.
+fn namespace<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(name_node) = cx.field(node, F::Name) else {
+        cx.open_scope(ScopeKind::Top, false);
+        return;
+    };
+    for step in cx.text(name_node).split("::") {
+        let name = cx.name(step.trim().trim_start_matches("inline").trim());
+        if let Some(index) = cx.known_space(name, SymbolKind::Namespace) {
+            cx.enter_again(index);
+            continue;
+        }
+        let index = cx.symbol(SymbolKind::Namespace, name, node);
+        if let Some(symbol) = cx.symbol_mut(index) {
+            symbol.exported = true;
+        }
+        cx.set_body(index, cx.field(node, F::Body));
+        let scope = cx.frame.scope;
+        let target = Target::Symbol(index);
+        cx.declare(scope, name, target, meaning::ANY, name_node.start_byte());
+        cx.enter_space(index, false);
+    }
+}
+
+/// A constant of an enum. Without `class` it is known around the enum too.
+fn enumerator<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(name_node) = cx.field(node, F::Name) else {
+        return;
+    };
+    cx.handle(name_node);
+    let in_enum = cx.symbol_kind(cx.frame.owner) == Some(SymbolKind::Enum);
+    let level = cx
+        .path
+        .iter()
+        .rev()
+        .find(|level| level.kind == K::EnumSpecifier);
+    let words = level.map_or("", |level| cx.text(level.node));
+    let is_closed = words
+        .split_whitespace()
+        .nth(1)
+        .is_some_and(|word| matches!(word, "class" | "struct"));
+    let scope = if in_enum && !is_closed {
+        cx.scope_around()
+    } else {
+        cx.frame.scope
+    };
+    let is_open = cx.frame.caller == NONE;
+    let name = cx.name(cx.text(name_node));
+    let index = cx.symbol(SymbolKind::Constant, name, node);
+    if let Some(symbol) = cx.symbol_mut(index) {
+        symbol.exported = is_open;
+    }
+    cx.set_body(index, cx.field(node, F::Value));
+    let target = Target::Symbol(index);
+    cx.declare(scope, name, target, meaning::VALUE, name_node.start_byte());
 }
 
 fn structure<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) {

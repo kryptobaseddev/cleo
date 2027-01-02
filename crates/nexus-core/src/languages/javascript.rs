@@ -39,7 +39,10 @@ impl Extract for JavaScript {
                 cx.comment(node);
                 return Step::Skip;
             }
-            K::Decorator => cx.decorator(node),
+            K::Decorator => {
+                cx.decorator(node);
+                decorator(self, cx, node);
+            }
             K::ImportStatement => {
                 import_statement(cx, node);
                 return Step::Skip;
@@ -62,12 +65,16 @@ impl Extract for JavaScript {
                     let index = named(cx, SymbolKind::TypeAlias, name, node, meaning::TYPE);
                     cx.set_body(index, cx.field(node, F::Value));
                 }
+                cx.open_scope(ScopeKind::Block, false);
             }
             K::EnumDeclaration => {
                 if let Some(name) = cx.field(node, F::Name) {
                     let what = meaning::TYPE | meaning::VALUE;
                     let index = named(cx, SymbolKind::Enum, name, node, what);
-                    cx.set_body(index, cx.field(node, F::Body));
+                    let body = cx.field(node, F::Body);
+                    cx.set_body(index, body);
+                    cx.enter_type(index);
+                    enum_members(cx, index, body);
                 }
             }
             K::InternalModule | K::Module => namespace(cx, node),
@@ -116,6 +123,29 @@ impl Extract for JavaScript {
                     cx.handle(pattern);
                 }
             }
+            // The names of type parameters end with these.
+            K::FunctionType | K::ConstructorType | K::CallSignature | K::ConstructSignature => {
+                cx.open_scope(ScopeKind::Block, false);
+            }
+            K::TypeParameter | K::MappedTypeClause => {
+                if let Some(name) = cx.field(node, F::Name) {
+                    cx.type_parameter(name);
+                }
+            }
+            K::InferType => {
+                if let Some(name) = cx.child(node, K::TypeIdentifier) {
+                    cx.type_parameter(name);
+                }
+            }
+            K::TypeIdentifier => {
+                if !cx.is_handled(node) {
+                    cx.type_use(cx.text(node), cx.type_position(), meaning::TYPE);
+                }
+            }
+            K::NestedTypeIdentifier => {
+                cx.type_use(cx.text(node), cx.type_position(), meaning::TYPE);
+                return Step::Skip;
+            }
             K::IndexSignature | K::TypePredicate => {
                 if let Some(name) = cx.field(node, F::Name) {
                     cx.handle(name);
@@ -135,7 +165,9 @@ impl Extract for JavaScript {
                 }
             }
             K::SubscriptExpression => subscript(self, cx, node),
-            K::Identifier | K::ShorthandPropertyIdentifier => {
+            K::Identifier
+            | K::ShorthandPropertyIdentifier
+            | K::ShorthandPropertyIdentifierPattern => {
                 if !cx.is_handled(node) {
                     let mode = mode(cx, node);
                     cx.access(cx.text(node), None, mode, node);
@@ -287,6 +319,9 @@ fn import_type<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let source = cx.name(cx.unquoted(source));
     let qualifier = cx.field(node, F::Qualifier);
     // `A.B` is the member `B` of what the module calls `A`.
+    if let Some(qualifier) = qualifier {
+        cx.handle(qualifier);
+    }
     let mut first = qualifier;
     while let Some(outer) = first.and_then(|one| {
         cx.field(one, F::Module)
@@ -775,32 +810,44 @@ fn interface<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     cx.enter_type(index);
 }
 
+/// `namespace A.B` is `B` inside of `A`. A second block of one name adds to the
+/// first.
 fn namespace<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let Some(name) = cx.field(node, F::Name) else {
         return;
     };
-    let is_module = cx.kind(name) == K::String;
-    let kind = if is_module {
-        SymbolKind::Module
-    } else {
-        SymbolKind::Namespace
-    };
-    let text = property_name(cx, name);
-    let index = cx.symbol(kind, text, node);
-    cx.set_body(index, cx.field(node, F::Body));
-    if !is_module {
-        cx.handle(name);
-        let scope = cx.frame.scope;
-        cx.declare(
-            scope,
-            text,
-            Target::Symbol(index),
-            meaning::ANY,
-            name.start_byte(),
-        );
+    let body = cx.field(node, F::Body);
+    if cx.kind(name) == K::String {
+        let text = property_name(cx, name);
+        let index = cx.symbol(SymbolKind::Module, text, node);
+        cx.set_body(index, body);
+        cx.enter_space(index, false);
+        cx.frame.exported = false;
+        return;
     }
-    cx.open_scope(ScopeKind::Top, false);
-    cx.own(index);
+    cx.handle(name);
+    let mut first = name;
+    while let Some(object) = cx.field(first, F::Object) {
+        first = object;
+        cx.handle(first);
+    }
+    for step in cx.text(name).split('.') {
+        let text = cx.name(step.trim());
+        let known = cx.known_space(text, SymbolKind::Namespace);
+        if let Some(index) = known {
+            cx.enter_again(index);
+        } else {
+            let index = cx.symbol(SymbolKind::Namespace, text, node);
+            cx.set_body(index, body);
+            let scope = cx.frame.scope;
+            let target = Target::Symbol(index);
+            let what = meaning::VALUE | meaning::TYPE;
+            cx.declare(scope, text, target, what, name.start_byte());
+            cx.enter_space(index, false);
+        }
+        // What stands inside of a dotted name is visible outside.
+        cx.frame.exported = true;
+    }
     cx.frame.exported = false;
 }
 
@@ -1049,8 +1096,81 @@ fn mode<'t>(cx: &Context<'t>, node: Node<'t>) -> AccessMode {
         {
             AccessMode::Write
         }
+        _ if is_written_by_pattern(cx, node) => AccessMode::Write,
         _ => AccessMode::Read,
     }
+}
+
+/// Says whether `[a, { b: c }] = d` or `for (a of b)` writes the current node.
+fn is_written_by_pattern<'t>(cx: &Context<'t>, node: Node<'t>) -> bool {
+    let (start, end) = (node.start_byte(), node.end_byte());
+    for level in cx.path.iter().rev().take(PEEL_LIMIT) {
+        let is_in = |field| {
+            cx.field(level.node, field)
+                .is_some_and(|one| one.start_byte() <= start && end <= one.end_byte())
+        };
+        let goes_on = match level.kind {
+            K::ArrayPattern | K::ObjectPattern | K::RestPattern => true,
+            K::PairPattern => is_in(F::Value),
+            K::AssignmentPattern | K::ObjectAssignmentPattern => is_in(F::Left),
+            K::AssignmentExpression | K::ForInStatement => return is_in(F::Left),
+            _ => false,
+        };
+        if !goes_on {
+            return false;
+        }
+    }
+    false
+}
+
+/// `@name` and `@name(...)`. The second is a call too, and is read as one.
+fn decorator<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(value) = node.named_child(0) else {
+        return;
+    };
+    let value = language.peel(cx, value);
+    let is_call = cx.kind(value) == K::CallExpression;
+    let name = if is_call {
+        cx.field(value, F::Function)
+    } else {
+        Some(value)
+    };
+    let Some(name) = name.filter(|name| is_path(cx.text(*name))) else {
+        return;
+    };
+    cx.decorator_use(cx.text(name));
+    if !is_call {
+        let mut first = name;
+        while let Some(object) = cx.field(first, F::Object) {
+            first = object;
+            cx.handle(first);
+        }
+    }
+}
+
+/// Adds the members of an enum. They know each other by name.
+fn enum_members<'t>(cx: &mut Context<'t>, index: u32, body: Option<Node<'t>>) {
+    let saved = cx.frame;
+    cx.own_members(index);
+    for member in body.map(|body| cx.children(body)).unwrap_or_default() {
+        let name_node = match cx.kind(member) {
+            K::Comment => {
+                cx.comment(member);
+                continue;
+            }
+            K::EnumAssignment => cx.field(member, F::Name),
+            K::PropertyIdentifier | K::String => Some(member),
+            _ => None,
+        };
+        let Some(name_node) = name_node else { continue };
+        let name = property_name(cx, name_node);
+        let constant = cx.symbol(SymbolKind::Constant, name, member);
+        cx.set_body(constant, cx.field(member, F::Value));
+        let scope = cx.frame.scope;
+        let target = Target::Symbol(constant);
+        cx.declare(scope, name, target, meaning::VALUE, name_node.start_byte());
+    }
+    cx.restore(saved);
 }
 
 /// Number of arguments. `None` when a spread hides it.

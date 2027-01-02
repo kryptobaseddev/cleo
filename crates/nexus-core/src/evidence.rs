@@ -192,8 +192,35 @@ fn assessment(
     }
 }
 
+/// What the reader of a language does not see.
+fn gaps_of(language: &str) -> &'static [&'static str] {
+    match language {
+        "typescript" | "javascript" => &["Uses of types in comments are not read"],
+        "python" => {
+            &["Uses of types in comments and in calls such as cast() are not read as types"]
+        }
+        "go" => &[
+            "Names of imported packages are guessed from their paths, which the import says",
+            "Uses of types are read from code only, not from comments or tags",
+        ],
+        "rust" => &["Uses of types inside of macros and of cfg_attr are not read"],
+        "java" => &["Uses of types in comments are not read"],
+        "c" | "cpp" | "ruby" => &["Uses of types are not read as references"],
+        _ => &[],
+    }
+}
+
+/// A file whose reading did not work out, by its language.
+pub(crate) fn failed(language: &str, reason: String) -> Assessment {
+    if language == "sql" {
+        sql_with(FileStatus::Failed, Some(reason))
+    } else {
+        code(language, FileStatus::Failed, Some(reason))
+    }
+}
+
 /// Code that has a reader. `problem` says why it was not read whole.
-pub(crate) fn code(status: FileStatus, problem: Option<String>) -> Assessment {
+pub(crate) fn code(language: &str, status: FileStatus, problem: Option<String>) -> Assessment {
     let done = if status == FileStatus::Analyzed {
         CODE
     } else {
@@ -209,9 +236,11 @@ pub(crate) fn code(status: FileStatus, problem: Option<String>) -> Assessment {
         CODE,
         done,
     );
+    let gaps = ["Callers that only exist at runtime, such as reflection, cannot be seen"];
+    let gaps = gaps.iter().chain(gaps_of(language));
     code.capabilities
         .limitations
-        .push("Callers that only exist at runtime, such as reflection, cannot be seen".to_owned());
+        .extend(gaps.map(|gap| (*gap).to_owned()));
     code
 }
 
@@ -219,10 +248,19 @@ pub(crate) fn code(status: FileStatus, problem: Option<String>) -> Assessment {
 pub(crate) fn sql(problems: &[String]) -> Assessment {
     let problem =
         (!problems.is_empty()).then(|| format!("Partial SQL extraction: {}", problems.join("; ")));
-    let (status, done) = if problem.is_some() {
-        (FileStatus::Unsupported, &SQL[..1])
+    let status = if problem.is_some() {
+        FileStatus::Unsupported
     } else {
-        (FileStatus::Analyzed, SQL)
+        FileStatus::Analyzed
+    };
+    sql_with(status, problem)
+}
+
+fn sql_with(status: FileStatus, problem: Option<String>) -> Assessment {
+    let done = if status == FileStatus::Analyzed {
+        SQL
+    } else {
+        &SQL[..1]
     };
     let why = "The ending names SQL";
     let mut sql = assessment(
@@ -237,6 +275,7 @@ pub(crate) fn sql(problems: &[String]) -> Assessment {
     sql.capabilities.limitations.extend([
         "Literal SQL table references inside executable sources are not read".to_owned(),
         "Dynamic SQL stays unresolved".to_owned(),
+        "Columns of a table that is made from a query are not listed".to_owned(),
     ]);
     sql
 }
@@ -244,21 +283,22 @@ pub(crate) fn sql(problems: &[String]) -> Assessment {
 /// A file that was not read, with what its path says.
 pub(crate) fn unread(path: &str, status: FileStatus, reason: String) -> Assessment {
     let role = role_of_path(path);
-    let requested = [Capability::FileEvidence];
+    // It asks for what it would ask for if it could be read.
+    let mut asked = match role {
+        Role::Executable | Role::Unknown => CODE.to_vec(),
+        Role::Sql => SQL.to_vec(),
+        _ => vec![Capability::FileEvidence],
+    };
+    asked.extend(check_of(role));
     assessment(
         role,
         Basis::Path,
         "Only the path is known",
         status,
         Some(reason),
-        &requested,
+        &asked,
         &[],
     )
-}
-
-/// A file that a reader could not finish: nothing but its identity is known.
-pub(crate) fn failed_code(reason: String) -> Assessment {
-    code(FileStatus::Failed, Some(reason))
 }
 
 /// A file whose text cannot be decoded.
@@ -455,6 +495,11 @@ fn json(path: &str, text: &str) -> Assessment {
     let text = text.trim_start_matches('\u{FEFF}');
     let value = match serde_json::from_str::<serde_json::Value>(text) {
         Ok(value) => value,
+        // The parser stops at a depth, and so nothing of the value is known.
+        Err(error) if error.to_string().contains("recursion limit") && is_deep_json(text) => {
+            let why = "Well-formed JSON that is nested very deep";
+            return checked(Role::Data, Basis::PathAndContent, why);
+        }
         Err(error) => {
             return malformed(
                 Role::Data,
@@ -478,6 +523,95 @@ fn json(path: &str, text: &str) -> Assessment {
         (Role::Data, "Well-formed JSON without another known meaning")
     };
     checked(role, Basis::PathAndContent, why)
+}
+
+/// What may come next in JSON.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Value,
+    ValueOrEnd,
+    Key,
+    KeyOrEnd,
+    Colon,
+    CommaOrEnd,
+}
+
+/// Checks JSON with a loop, so that no nesting can overflow the stack.
+fn is_deep_json(text: &str) -> bool {
+    // True for an object, false for a list.
+    let mut open: Vec<bool> = Vec::new();
+    let mut next = Next::Value;
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        let Some(sign) = rest.chars().next() else {
+            return next == Next::CommaOrEnd && open.is_empty();
+        };
+        let length = match (next, sign) {
+            (Next::Value | Next::ValueOrEnd, '[') => {
+                open.push(false);
+                next = Next::ValueOrEnd;
+                1
+            }
+            (Next::Value | Next::ValueOrEnd, '{') => {
+                open.push(true);
+                next = Next::KeyOrEnd;
+                1
+            }
+            (Next::ValueOrEnd | Next::CommaOrEnd, ']') if open.pop() == Some(false) => {
+                next = Next::CommaOrEnd;
+                1
+            }
+            (Next::KeyOrEnd | Next::CommaOrEnd, '}') if open.pop() == Some(true) => {
+                next = Next::CommaOrEnd;
+                1
+            }
+            (Next::CommaOrEnd, ',') if !open.is_empty() => {
+                let in_object = open.last() == Some(&true);
+                next = if in_object { Next::Key } else { Next::Value };
+                1
+            }
+            (Next::Colon, ':') => {
+                next = Next::Value;
+                1
+            }
+            (Next::Key | Next::KeyOrEnd, '"') => {
+                next = Next::Colon;
+                scalar_length(rest)
+            }
+            (Next::Value | Next::ValueOrEnd, _) => {
+                next = Next::CommaOrEnd;
+                scalar_length(rest)
+            }
+            _ => 0,
+        };
+        if length == 0 {
+            return false;
+        }
+        rest = rest.get(length..).unwrap_or("");
+    }
+}
+
+/// Length of the text, number or word at the start, 0 when it is none.
+fn scalar_length(text: &str) -> usize {
+    let length = if text.starts_with('"') {
+        let mut is_escaped = false;
+        let end = text.bytes().skip(1).position(|byte| {
+            let ends = byte == b'"' && !is_escaped;
+            is_escaped = byte == b'\\' && !is_escaped;
+            ends
+        });
+        end.map_or(0, |end| end + 2)
+    } else {
+        text.find([',', ']', '}', ':', ' ', '\t', '\r', '\n'])
+            .unwrap_or(text.len())
+    };
+    let scalar = text.get(..length).unwrap_or("");
+    if serde_json::from_str::<serde_json::Value>(scalar).is_ok() {
+        length
+    } else {
+        0
+    }
 }
 
 /// Replaces comments and final commas by spaces, outside of texts.
@@ -758,6 +892,28 @@ mod tests {
                 (role, status),
                 "{path}: {content}"
             );
+        }
+    }
+
+    #[test]
+    fn deep_json_is_checked_too() {
+        let around = |inner: &str| format!("{}{inner}{}", "[".repeat(300), "]".repeat(300));
+        for (inner, is_data) in [
+            ("", true),
+            (r#"{"a\"":[1,-2.5e3,true,null,"x"],"b":{}}"#, true),
+            ("1,", false),
+            (r#"{"a" 1}"#, false),
+            (r#"{"a":1,}"#, false),
+            ("nope", false),
+            ("}", false),
+        ] {
+            let found = other("a.json", around(inner).as_bytes());
+            let expected = if is_data {
+                FileStatus::Analyzed
+            } else {
+                FileStatus::Failed
+            };
+            assert_eq!(found.status, expected, "{inner}");
         }
     }
 

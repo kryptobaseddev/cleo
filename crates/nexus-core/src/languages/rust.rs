@@ -7,6 +7,7 @@ use crate::context::{
 };
 use crate::facts::{
     AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, NameId, SymbolKind, TypeOrigin,
+    last_step,
 };
 use crate::grammar::{F, K};
 use crate::text::type_name;
@@ -26,19 +27,36 @@ impl Extract for Rust {
             }
             K::AttributeItem => {
                 cx.decorator(node);
+                attribute(cx, node);
                 return Step::Skip;
             }
-            // Types use no value, and the others hold none.
-            K::InnerAttributeItem
-            | K::VisibilityModifier
-            | K::Lifetime
-            | K::Label
-            | K::TypeParameters
-            | K::TypeArguments
-            | K::WhereClause
-            | K::GenericType
-            | K::ScopedTypeIdentifier
-            | K::TraitBounds => return Step::Skip,
+            K::InnerAttributeItem | K::VisibilityModifier | K::Lifetime | K::Label => {
+                return Step::Skip;
+            }
+            K::TypeParameter | K::ConstParameter => {
+                if let Some(name) = cx.field(node, F::Name) {
+                    cx.type_parameter(name);
+                }
+            }
+            K::TypeBinding => {
+                // `Iterator<Item = T>`
+                if let Some(name) = cx.field(node, F::Name) {
+                    cx.handle(name);
+                }
+            }
+            K::TypeIdentifier => {
+                let text = cx.text(node);
+                if text != "Self" && !cx.is_handled(node) {
+                    cx.type_use(text, cx.type_position(), meaning::TYPE);
+                }
+            }
+            K::ScopedTypeIdentifier => {
+                let text = cx.text(node);
+                if is_path(text) {
+                    cx.type_use(text, cx.type_position(), meaning::TYPE);
+                    return Step::Skip;
+                }
+            }
             K::UseDeclaration => {
                 use_declaration(cx, node);
                 return Step::Skip;
@@ -64,11 +82,18 @@ impl Extract for Rust {
             K::UnionItem => structure(cx, node, SymbolKind::Union),
             K::EnumItem => structure(cx, node, SymbolKind::Enum),
             K::EnumVariant => {
-                if let Some(name) = cx.field(node, F::Name) {
-                    cx.handle(name);
+                if let Some(name_node) = cx.field(node, F::Name) {
+                    cx.handle(name_node);
+                    let name = cx.name(cx.text(name_node));
+                    let index = cx.symbol(SymbolKind::Constant, name, node);
+                    cx.set_body(index, cx.field(node, F::Body));
                 }
             }
-            K::TypeItem | K::AssociatedType => value(cx, node, SymbolKind::TypeAlias),
+            K::TypeItem | K::AssociatedType => {
+                value(cx, node, SymbolKind::TypeAlias);
+                // Its type parameters end with it.
+                cx.open_scope(ScopeKind::Block, false);
+            }
             K::ConstItem => value(cx, node, SymbolKind::Constant),
             K::StaticItem => value(cx, node, SymbolKind::Static),
             K::LetDeclaration => {
@@ -130,7 +155,13 @@ impl Extract for Rust {
                     let chain = scope_of(cx, node);
                     cx.access(cx.text(name), Some(chain), AccessMode::Read, node);
                 }
-                return Step::Skip;
+                // Only type arguments are left to read: `Vec::<Order>::new`.
+                if !cx.text(node).contains('<') {
+                    return Step::Skip;
+                }
+                if let Some(name) = cx.field(node, F::Name) {
+                    cx.handle(name);
+                }
             }
             K::Identifier => {
                 if !cx.is_handled(node) {
@@ -257,6 +288,9 @@ fn use_declaration<'t>(cx: &mut Context<'t>, node: Node<'t>) {
                 } else {
                     join(path)
                 };
+                if path == "super" {
+                    cx.see_around();
+                }
                 let (source, whole) = (cx.owned_name(path), cx.name("*"));
                 let index = cx.import(ImportKind::Wildcard, source, Some(whole), None, one);
                 pass_on(cx, index, is_public);
@@ -369,8 +403,9 @@ fn named<'t>(
 
 /// What stands around a member.
 enum Around<'t> {
-    /// An impl block for this type. True when it is for a trait.
-    Impl(&'t str, bool),
+    /// An impl block for this type, which may have no name: `[u8]`. True when
+    /// it is for a trait.
+    Impl(Option<&'t str>, bool),
     Trait,
     Nothing,
 }
@@ -383,7 +418,7 @@ fn around<'t>(cx: &Context<'t>) -> Around<'t> {
                 .field(level.node, F::Type)
                 .and_then(|one| type_name(cx.text(one)));
             let of_trait = cx.field(level.node, F::Trait).is_some();
-            written.map_or(Around::Nothing, |name| Around::Impl(name, of_trait))
+            Around::Impl(written, of_trait)
         }
         Some(level) if cx.parent() == K::DeclarationList && level.kind == K::TraitItem => {
             Around::Trait
@@ -395,7 +430,10 @@ fn around<'t>(cx: &Context<'t>) -> Around<'t> {
 /// Gives a member of an impl block to the type the block is for.
 fn settle_member<'t>(cx: &mut Context<'t>, index: u32, around: &Around<'t>, node: Node<'t>) {
     if let Around::Impl(owner, of_trait) = around {
-        cx.set_owner_type(index, owner);
+        // Without a name the block itself is the owner already.
+        if let Some(owner) = *owner {
+            cx.set_owner_type(index, owner);
+        }
         // What a trait asks for is as visible as the trait.
         if !of_trait && cx.child(node, K::VisibilityModifier).is_none() {
             cx.set_private(index);
@@ -414,7 +452,7 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         .unwrap_or_default();
     let has_self = list.iter().any(|one| cx.kind(*one) == K::SelfParameter);
     let returned = cx.field(node, F::ReturnType);
-    let own_name = if let Around::Impl(name, _) = around {
+    let own_name = if let Around::Impl(Some(name), _) = around {
         name
     } else {
         "Self"
@@ -464,35 +502,40 @@ fn implementation<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let Some(written) = cx.field(node, F::Type) else {
         return;
     };
-    let Some(owner) = type_name(cx.text(written)) else {
-        // `impl Trait for (A, B)` and the like have no type with a name.
-        cx.open_scope(ScopeKind::Type, false);
-        return;
-    };
+    let owner = type_name(cx.text(written));
     let of_trait = cx.field(node, F::Trait);
+    let in_one_line = |node: Node<'t>| {
+        let words: Vec<&str> = cx.text(node).split_whitespace().collect();
+        words.join(" ")
+    };
+    // `impl Trait for (A, B)` has no type with a name. It is written as it is.
+    let for_type = owner.map_or_else(|| in_one_line(written), |owner| last_step(owner).to_owned());
     let text = match of_trait {
-        Some(parent) => {
-            let parent = cx
-                .text(parent)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("impl {parent} for {owner}")
-        }
-        None => format!("impl {owner}"),
+        Some(parent) => format!("impl {} for {for_type}", in_one_line(parent)),
+        None => format!("impl {for_type}"),
     };
     let text = cx.owned_name(text);
     let index = cx.symbol(SymbolKind::Impl, text, node);
     cx.set_body(index, cx.field(node, F::Body));
-    cx.set_value_type(index, Some((TypeOrigin::Written, owner)));
+    if let Some(owner) = owner {
+        cx.handle_text(owner);
+        cx.set_value_type(index, Some((TypeOrigin::Written, owner)));
+    }
     if let Some(parent) = of_trait
         && let Some(name) = type_name(cx.text(parent))
     {
-        let child = cx.name(owner);
-        cx.heritage(child, NONE, name, HeritageKind::Implements, parent);
+        let (child, symbol) = match owner {
+            Some(owner) => (cx.name(owner), NONE),
+            None => (text, index),
+        };
+        cx.heritage(child, symbol, name, HeritageKind::Implements, parent);
     }
-    cx.open_scope(ScopeKind::Type, false);
-    cx.frame.this = index;
+    if owner.is_some() {
+        cx.open_scope(ScopeKind::Type, false);
+        cx.frame.this = index;
+    } else {
+        cx.enter_type(index);
+    }
 }
 
 fn trait_item<'t>(cx: &mut Context<'t>, node: Node<'t>) {
@@ -526,12 +569,13 @@ fn structure<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) {
     let index = named(cx, kind, name_node, node, meaning::ANY);
     let body = cx.field(node, F::Body);
     cx.set_body(index, body);
-    let Some(body) = body.filter(|body| cx.kind(*body) == K::FieldDeclarationList) else {
-        return;
-    };
+    let fields = body
+        .filter(|body| cx.kind(*body) == K::FieldDeclarationList)
+        .map(|body| cx.children(body))
+        .unwrap_or_default();
     let saved = cx.frame;
     cx.own_members(index);
-    for field in cx.children(body) {
+    for field in fields {
         match cx.kind(field) {
             K::LineComment | K::BlockComment => cx.comment(field),
             K::AttributeItem => cx.decorator(field),
@@ -554,6 +598,95 @@ fn structure<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) {
         }
     }
     cx.frame = saved;
+    cx.enter_type(index);
+}
+
+/// Attributes that are part of the language or of its tools.
+const BUILT_IN_ATTRIBUTES: &[&str] = &[
+    "allow",
+    "automatically_derived",
+    "bench",
+    "cfg",
+    "cfg_attr",
+    "clippy",
+    "cold",
+    "crate_name",
+    "crate_type",
+    "debugger_visualizer",
+    "default",
+    "deny",
+    "deprecated",
+    "diagnostic",
+    "doc",
+    "expect",
+    "export_name",
+    "feature",
+    "forbid",
+    "global_allocator",
+    "ignore",
+    "inline",
+    "instruction_set",
+    "link",
+    "link_name",
+    "link_ordinal",
+    "link_section",
+    "macro_export",
+    "macro_use",
+    "must_use",
+    "no_link",
+    "no_mangle",
+    "non_exhaustive",
+    "panic_handler",
+    "path",
+    "proc_macro",
+    "proc_macro_attribute",
+    "proc_macro_derive",
+    "repr",
+    "rustfmt",
+    "should_panic",
+    "target_feature",
+    "test",
+    "track_caller",
+    "unsafe",
+    "used",
+    "warn",
+];
+/// Traits of the standard library that can be derived.
+const BUILT_IN_DERIVES: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+];
+
+/// `#[derive(A, b::C)]` and `#[name(...)]`
+fn attribute<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(attribute) = cx.child(node, K::Attribute) else {
+        return;
+    };
+    let Some(name) = attribute.named_child(0).map(|name| cx.text(name)) else {
+        return;
+    };
+    if name == "derive" {
+        let list = cx
+            .field(attribute, F::Arguments)
+            .map_or("", |list| cx.text(list));
+        for one in list.trim_matches(['(', ')']).split(',').map(str::trim) {
+            if is_path(one) && !BUILT_IN_DERIVES.contains(&one) {
+                cx.decorator_use(one);
+            }
+        }
+    } else if is_path(name) {
+        let first = name.split(':').next().unwrap_or(name);
+        if !BUILT_IN_ATTRIBUTES.contains(&first) {
+            cx.decorator_use(name);
+        }
+    }
 }
 
 /// Reads constants, statics and types with another name.
@@ -756,11 +889,13 @@ fn tokens<'t>(cx: &mut Context<'t>, node: Node<'t>) {
             .map(char::len_utf8)
             .sum::<usize>();
         let path = cx.slice(one.start_byte() - length, one.end_byte());
+        // `0..len()` is a range, and only `len` is called.
+        let path = path.rsplit("..").next().unwrap_or(path);
         if is_call && let Some(own) = path.strip_prefix("self.") {
             own_call(cx, path, own, *one);
         } else if is_call {
             cx.path_call(path, form_of(path), None, *one);
-        } else if length == 0 {
+        } else if path.len() == one.end_byte() - one.start_byte() {
             cx.access(path, None, AccessMode::Read, *one);
         }
     }

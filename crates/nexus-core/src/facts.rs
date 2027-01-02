@@ -4,6 +4,9 @@
 //! number. Offsets are UTF-16 units, lines start at 1, columns at 0. Nothing in
 //! here holds the path of the file, so the facts depend on its bytes alone.
 
+use std::hash::{DefaultHasher, Hasher};
+
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 /// Place of a name in [`FileFacts::names`].
@@ -197,6 +200,9 @@ pub struct Import {
     pub imported: Option<NameId>,
     /// Name in this file.
     pub local: Option<NameId>,
+    /// The code does not say the local name. It is guessed from the path, as in
+    /// Go, where only the package itself knows it.
+    pub guessed: bool,
     /// Symbol in which the import stands. `None` is the file.
     pub scope: Option<SymbolIndex>,
     /// Given on to users of this file.
@@ -222,6 +228,39 @@ pub struct Export {
     pub place: Place,
 }
 
+/// How a type is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeUseKind {
+    /// Written as the type of a value or result, in an alias, a cast or a check.
+    Annotation,
+    /// Argument of another type: `Order` in `List<Order>`.
+    Argument,
+    /// Element of a list or map: `Order` in `Order[]`.
+    Element,
+    /// Bound of a type parameter: `Order` in `T extends Order`.
+    Bound,
+    /// Decorator, annotation or attribute: `Order` in `@Order`.
+    Decorator,
+}
+
+/// Use of a type, or of a decorator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeUse {
+    /// Nearest symbol around the place, its decorators included. `None` is the
+    /// file.
+    pub owner: Option<SymbolIndex>,
+    /// Name as written, without type arguments.
+    pub name: NameId,
+    /// Kind.
+    pub kind: TypeUseKind,
+    /// Meaning of the first name.
+    pub binding: Binding,
+    /// Place.
+    pub place: Place,
+}
+
 /// Kind of a local name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -232,6 +271,8 @@ pub enum LocalKind {
     Variable,
     /// Name of a caught error.
     Catch,
+    /// Parameter that stands for a type, such as `T`.
+    TypeParameter,
 }
 
 /// What a name means at its place, by the scopes of this file.
@@ -376,6 +417,8 @@ pub struct FileFacts {
     pub calls: Vec<Call>,
     /// Accesses with a name.
     pub accesses: Vec<Access>,
+    /// Uses of types and decorators. Type parameters are left out.
+    pub type_uses: Vec<TypeUse>,
     /// Groups of symbols for [`Binding::Ambiguous`].
     pub candidates: Vec<Vec<SymbolIndex>>,
     /// Calls of something that has no name, such as `handlers[key]()`.
@@ -411,7 +454,7 @@ impl FileFacts {
             if symbol.owner.is_none()
                 && let Some(owner) = symbol.owner_type
             {
-                parts.push(self.name(owner));
+                parts.push(last_step(self.name(owner)));
             }
             // An owner always stands at another place; the limit ends the walk
             // if data from outside says otherwise.
@@ -422,6 +465,22 @@ impl FileFacts {
         }
         parts.reverse();
         parts.join(".")
+    }
+
+    /// Finds symbols whose id another symbol before them has too. There should be
+    /// none: links to such an id would lead to the wrong one.
+    #[must_use]
+    pub fn repeated_ids(&self) -> Vec<SymbolIndex> {
+        let mut marks = IdMarks::new(self.symbols.len());
+        let mut seen: FxHashMap<u64, SymbolIndex> = FxHashMap::default();
+        let mut repeated = Vec::new();
+        for index in 0..self.symbols.len() as SymbolIndex {
+            let first = *seen.entry(marks.of(self, index)).or_insert(index);
+            if first != index && self.qualified_name(first) == self.qualified_name(index) {
+                repeated.push(index);
+            }
+        }
+        repeated
     }
 
     /// Shows every name number to `visit`, which may change it.
@@ -472,6 +531,9 @@ impl FileFacts {
             visit(&mut access.name);
             receiver(&mut access.receiver, &mut visit);
         }
+        for one in &mut self.type_uses {
+            visit(&mut one.name);
+        }
     }
 
     /// Checks that every number points to something. Data from a cache is not
@@ -503,8 +565,131 @@ impl FileFacts {
                 .iter()
                 .all(|one| symbol(one.owner) && binding(one.binding))
             && self
+                .type_uses
+                .iter()
+                .all(|one| symbol(one.owner) && binding(one.binding))
+            && self
                 .heritage
                 .iter()
                 .all(|one| binding(one.child_binding) && binding(one.parent_binding))
+    }
+}
+
+/// Last name of a path: `C` in `a::b::C`.
+pub(crate) fn last_step(path: &str) -> &str {
+    path.rsplit(['.', ':']).next().unwrap_or(path)
+}
+
+/// Marks that are equal when two ids are equal. Building the ids themselves
+/// would take the square of the time in deep nesting.
+pub(crate) struct IdMarks {
+    marks: Vec<Option<u64>>,
+}
+
+impl IdMarks {
+    pub(crate) fn new(symbols: usize) -> Self {
+        Self {
+            marks: vec![None; symbols],
+        }
+    }
+
+    /// Mark of the id `<before>.<part>`. Dots inside a name are escaped, so the
+    /// same names give the same mark, however they came together.
+    pub(crate) fn step(before: u64, part: &str) -> u64 {
+        part.split('.').fold(before, |before, name| {
+            let mut hash = DefaultHasher::new();
+            hash.write_u64(before);
+            hash.write(name.as_bytes());
+            hash.finish()
+        })
+    }
+
+    /// Mark of what stands in front of the own part of a symbol.
+    pub(crate) fn before(&mut self, facts: &FileFacts, symbol: &Symbol) -> u64 {
+        match (symbol.owner, symbol.owner_type) {
+            (Some(owner), _) => self.of(facts, owner),
+            (None, Some(owner)) => Self::step(0, last_step(facts.name(owner))),
+            (None, None) => 0,
+        }
+    }
+
+    /// Mark of a symbol. An owner may stand behind its members.
+    pub(crate) fn of(&mut self, facts: &FileFacts, index: SymbolIndex) -> u64 {
+        let mut open = vec![index];
+        while let Some(at) = open.last().copied() {
+            let Some(symbol) = facts.symbols.get(at as usize) else {
+                return 0;
+            };
+            if let Some(owner) = symbol.owner
+                && self.marks.get(owner as usize) == Some(&None)
+                // A circle can only come from damaged data.
+                && open.len() <= facts.symbols.len()
+            {
+                open.push(owner);
+                continue;
+            }
+            open.pop();
+            let before = match (symbol.owner, symbol.owner_type) {
+                (Some(owner), _) => self
+                    .marks
+                    .get(owner as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0),
+                (None, Some(owner)) => Self::step(0, last_step(facts.name(owner))),
+                (None, None) => 0,
+            };
+            self.set(at, Self::step(before, facts.name(symbol.part)));
+        }
+        self.marks
+            .get(index as usize)
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn set(&mut self, index: SymbolIndex, mark: u64) {
+        if let Some(slot) = self.marks.get_mut(index as usize) {
+            *slot = Some(mark);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn symbol(name: NameId, owner: Option<SymbolIndex>) -> Symbol {
+        Symbol {
+            kind: SymbolKind::Function,
+            name,
+            part: name,
+            owner,
+            owner_type: None,
+            exported: false,
+            start_line: 1,
+            end_line: 1,
+            start: 0,
+            end: 1,
+            lead_start: 0,
+            body_start: 1,
+            params: Vec::new(),
+            return_type: None,
+            value_type: None,
+            doc: None,
+        }
+    }
+
+    #[test]
+    fn two_ways_to_one_id_are_found() {
+        let mut facts = FileFacts {
+            names: ["a", "b", "a.b", "c"].map(Into::into).to_vec(),
+            symbols: vec![symbol(0, None), symbol(1, Some(0)), symbol(3, Some(0))],
+            ..FileFacts::default()
+        };
+        assert!(facts.repeated_ids().is_empty());
+        facts.symbols.push(symbol(2, None));
+        assert_eq!(facts.repeated_ids(), [3]);
+        assert_eq!(facts.qualified_name(1), facts.qualified_name(3));
     }
 }

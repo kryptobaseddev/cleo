@@ -10,9 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 use crate::facts::{
-    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
-    ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolKind, TypeHint,
-    TypeOrigin,
+    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind,
+    IdMarks, Import, ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolKind,
+    TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 use crate::grammar::{F, Grammar, K};
 use crate::text::{LineIndex, escape_part, first_sentence, type_name};
@@ -26,6 +26,8 @@ const CHAIN_LIMIT: usize = 16;
 pub(crate) const PEEL_LIMIT: usize = 64;
 /// The walk asks for the deadline once in this many nodes.
 const STEPS_PER_CHECK: u32 = 4096;
+/// A name that leads to an import, and on to another, is followed this often.
+const PATH_LIMIT: u8 = 4;
 /// Written types longer than this are generated data, not something to read.
 const TYPE_TEXT_LIMIT: usize = 2048;
 
@@ -189,6 +191,9 @@ enum Use {
         child_symbol: u32,
         kind: HeritageKind,
     },
+    Type {
+        kind: TypeUseKind,
+    },
 }
 
 struct Reference {
@@ -237,6 +242,12 @@ pub(crate) struct Context<'t> {
     pub(crate) listed: FxHashSet<NameId>,
     /// Names a function takes from outside: `global` and `nonlocal`.
     pub(crate) declared_outside: FxHashSet<(u32, NameId)>,
+    /// Modules that take in every name of the module around them.
+    pub(crate) sees_around: FxHashSet<u32>,
+    /// Types and namespaces by owner and name.
+    spaces: FxHashMap<(u32, NameId), u32>,
+    /// Scope inside of a type or namespace.
+    inner: FxHashMap<u32, u32>,
     /// Types whose next members are private, for `private` of Ruby.
     pub(crate) private_from_here: FxHashSet<u32>,
     members: FxHashSet<(u32, NameId)>,
@@ -271,6 +282,9 @@ impl<'t> Context<'t> {
             facts: FileFacts::default(),
             listed: FxHashSet::default(),
             declared_outside: FxHashSet::default(),
+            sees_around: FxHashSet::default(),
+            spaces: FxHashMap::default(),
+            inner: FxHashMap::default(),
             private_from_here: FxHashSet::default(),
             members: FxHashSet::default(),
             names: FxHashMap::default(),
@@ -324,6 +338,21 @@ impl<'t> Context<'t> {
         let close = if quote == '<' { '>' } else { quote };
         let inner = &text[1..];
         inner.strip_suffix(close).unwrap_or(inner)
+    }
+
+    /// Place of a text that was cut out of the source.
+    fn range_of(&self, text: &str) -> Option<(u32, u32)> {
+        let start = text
+            .as_ptr()
+            .addr()
+            .checked_sub(self.source.as_ptr().addr())?;
+        let end = start.checked_add(text.len())?;
+        (!text.is_empty() && end <= self.source.len()).then_some((start as u32, end as u32))
+    }
+
+    /// Marks a text that needs no reading of its own any more.
+    pub(crate) fn handle_text(&mut self, text: &str) {
+        self.handled.extend(self.range_of(text));
     }
 
     /// All named children. The list ends the borrow of the tree cursor.
@@ -556,6 +585,10 @@ impl<'t> Context<'t> {
             private: false,
             scope: self.frame.scope,
         });
+        let is_space = kind.is_type() || matches!(kind, SymbolKind::Namespace | SymbolKind::Module);
+        if is_space && part == name {
+            self.spaces.entry((self.frame.owner, name)).or_insert(index);
+        }
         index
     }
 
@@ -577,11 +610,19 @@ impl<'t> Context<'t> {
     }
 
     /// Gives a symbol to a type that may stand elsewhere, even in another file.
-    pub(crate) fn set_owner_type(&mut self, index: u32, owner: &'t str) {
-        let owner = self.name(owner);
+    pub(crate) fn set_owner_type(&mut self, index: u32, owner: impl Into<Cow<'t, str>>) {
+        let owner = self.intern(owner.into());
         if let Some(symbol) = self.symbol_mut(index) {
             symbol.owner = None;
             symbol.owner_type = Some(owner);
+        }
+    }
+
+    /// Gives a symbol to another one of this file.
+    pub(crate) fn set_owner(&mut self, index: u32, owner: u32) {
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.owner = Some(owner);
+            symbol.owner_type = None;
         }
     }
 
@@ -688,6 +729,34 @@ impl<'t> Context<'t> {
         self.open_scope(ScopeKind::Type, false);
         self.own(index);
         self.frame.this = index;
+        self.inner.insert(index, self.frame.scope);
+    }
+
+    /// Makes a namespace the place of everything below this node. `closed`: the
+    /// names outside are not visible inside.
+    pub(crate) fn enter_space(&mut self, index: u32, closed: bool) {
+        self.open_scope(ScopeKind::Top, closed);
+        self.own(index);
+        self.inner.insert(index, self.frame.scope);
+    }
+
+    /// Finds a type or namespace that the current owner has already.
+    pub(crate) fn known_space(&self, name: NameId, kind: SymbolKind) -> Option<u32> {
+        let index = self.spaces.get(&(self.frame.owner, name)).copied()?;
+        let is_same = self.symbol_kind(index) == Some(kind) && self.inner.contains_key(&index);
+        is_same.then_some(index)
+    }
+
+    /// Goes back into a type or namespace: a second block of the same name adds
+    /// to the first one, and is no second symbol.
+    pub(crate) fn enter_again(&mut self, index: u32) {
+        self.own(index);
+        if let Some(scope) = self.inner.get(&index) {
+            self.frame.scope = *scope;
+        }
+        if self.symbol_kind(index) != Some(SymbolKind::Namespace) {
+            self.frame.this = index;
+        }
     }
 
     /// Makes a symbol the owner of the symbols below this node.
@@ -717,6 +786,94 @@ impl<'t> Context<'t> {
         self.scopes
             .get(self.frame.scope as usize)
             .is_some_and(|scope| scope.kind == ScopeKind::Type)
+    }
+
+    /// Scope around the current one.
+    pub(crate) fn scope_around(&self) -> u32 {
+        let scope = self.scopes.get(self.frame.scope as usize);
+        scope.map_or(0, |scope| {
+            if scope.parent == NONE {
+                0
+            } else {
+                scope.parent
+            }
+        })
+    }
+
+    /// Scope of the module or file around a scope.
+    fn module_scope(&self, scope: u32) -> u32 {
+        let mut at = scope;
+        while let Some(scope) = self.scopes.get(at as usize) {
+            if scope.kind == ScopeKind::Top || scope.parent == NONE {
+                break;
+            }
+            at = scope.parent;
+        }
+        at
+    }
+
+    /// Notes that the current module takes in every name around it.
+    pub(crate) fn see_around(&mut self) {
+        self.sees_around.insert(self.module_scope(self.frame.scope));
+    }
+
+    /// Finds the type or namespace that a path such as `super::a::T` names.
+    pub(crate) fn resolve_path(&mut self, scope: u32, path: &str) -> Option<u32> {
+        self.resolve_in(scope, path, PATH_LIMIT)
+    }
+
+    fn resolve_in(&mut self, scope: u32, path: &str, limit: u8) -> Option<u32> {
+        let mut at = scope;
+        let mut steps = path
+            .split(['.', ':'])
+            .filter(|step| !step.is_empty())
+            .peekable();
+        while let Some(step) = steps.next_if(|step| matches!(*step, "self" | "super" | "crate")) {
+            at = self.module_scope(at);
+            match step {
+                "super" => at = self.scopes.get(at as usize)?.parent,
+                // Only the crate knows where its top is.
+                "crate" => return None,
+                _ => {}
+            }
+        }
+        let first = self.names.get(steps.next()?).copied()?;
+        let mut found = loop {
+            let wanted = meaning::TYPE | meaning::VALUE;
+            match self.look_up(at, first, wanted, NONE, false).0 {
+                Binding::Symbol(index) => break index,
+                Binding::Ambiguous(group) => {
+                    break self
+                        .facts
+                        .candidates
+                        .get(group as usize)?
+                        .first()
+                        .copied()?;
+                }
+                Binding::Import(index) if limit > 0 => {
+                    let import = self.facts.imports.get(index as usize)?;
+                    let source = self.facts.name(import.source);
+                    if !source.starts_with("self") && !source.starts_with("super") {
+                        return None;
+                    }
+                    let path = format!("{source}::{}", self.facts.name(import.imported?));
+                    break self.resolve_in(at, &path, limit - 1)?;
+                }
+                Binding::Unbound => {
+                    let module = self.module_scope(at);
+                    if !self.sees_around.contains(&module) {
+                        return None;
+                    }
+                    at = self.scopes.get(module as usize)?.parent;
+                }
+                _ => return None,
+            }
+        };
+        for step in steps {
+            let name = self.names.get(step).copied()?;
+            found = self.spaces.get(&(found, name)).copied()?;
+        }
+        Some(found)
     }
 
     /// Nearest scope that is not a block.
@@ -763,6 +920,14 @@ impl<'t> Context<'t> {
         });
     }
 
+    /// Declares a name that stands for a type in the current scope.
+    pub(crate) fn type_parameter(&mut self, node: Node<'_>) {
+        self.handle(node);
+        let name = self.name(self.text(node));
+        let target = Target::Local(LocalKind::TypeParameter);
+        self.declare(self.frame.scope, name, target, meaning::TYPE, 0);
+    }
+
     /// Declares a local variable or parameter at its name node.
     pub(crate) fn declare_local(
         &mut self,
@@ -787,7 +952,8 @@ impl<'t> Context<'t> {
         self.handle(node);
         let name = self.name(self.text(node));
         let target = Target::Local(kind);
-        self.declare_typed(scope, name, target, meaning::ANY, from, hint);
+        let what = meaning::VALUE | meaning::CALL;
+        self.declare_typed(scope, name, target, what, from, hint);
     }
 
     /// Says whether the scope itself declares this name.
@@ -838,6 +1004,7 @@ impl<'t> Context<'t> {
             source,
             imported,
             local,
+            guessed: false,
             scope: index_or_none(self.frame.owner),
             reexported: false,
             place: raw_place(node),
@@ -926,6 +1093,7 @@ impl<'t> Context<'t> {
 
     /// Makes a chain of a path that is written as one text: `a::b`, `a.b`.
     pub(crate) fn path_chain(&mut self, path: &'t str) -> Chain {
+        self.handle_text(path);
         let first = path.split(['.', ':']).next().unwrap_or(path);
         let start = if first == "Self" {
             Start::Own
@@ -975,6 +1143,7 @@ impl<'t> Context<'t> {
         arguments: Option<u16>,
         node: Node<'_>,
     ) {
+        self.handle_text(path);
         let end = path.rfind(['.', ':']);
         let name = end.map_or(path, |end| path.get(end + 1..).unwrap_or(path));
         let before = end.map_or("", |end| path.get(..end).unwrap_or(""));
@@ -992,6 +1161,7 @@ impl<'t> Context<'t> {
     /// Records that a value of a type is made.
     pub(crate) fn construct(&mut self, path: &'t str, arguments: Option<u16>, node: Node<'_>) {
         if path == "Self" {
+            self.handle_text(path);
             let form = CallForm::Constructor;
             let name = self.name(path);
             self.refer(
@@ -1072,6 +1242,71 @@ impl<'t> Context<'t> {
         self.refer(Use::Access { mode }, name, chain, wanted, node);
     }
 
+    /// Says how a type is used, by what stands above the current node.
+    pub(crate) fn type_position(&self) -> TypeUseKind {
+        for level in self.path.iter().rev().take(PEEL_LIMIT) {
+            match level.kind {
+                K::TypeArguments => return TypeUseKind::Argument,
+                K::ArrayType | K::SliceType | K::MapType => return TypeUseKind::Element,
+                K::Constraint | K::TraitBounds | K::TypeBound | K::TypeConstraint => {
+                    return TypeUseKind::Bound;
+                }
+                K::TypeAnnotation
+                | K::FormalParameters
+                | K::Parameters
+                | K::ParameterList
+                | K::Arguments
+                | K::ArgumentList
+                | K::VariableDeclarator
+                | K::StatementBlock
+                | K::Block
+                | K::ClassBody
+                | K::InterfaceBody
+                | K::DeclarationList
+                | K::FieldDeclarationList => break,
+                _ => {}
+            }
+        }
+        TypeUseKind::Annotation
+    }
+
+    /// Records the use of a type. The text must be cut out of the source.
+    pub(crate) fn type_use(&mut self, text: &'t str, kind: TypeUseKind, wanted: u8) {
+        let Some((from, to)) = self.range_of(text) else {
+            return;
+        };
+        // Parents and made values are recorded as what they are.
+        if !self.handled.insert((from, to)) {
+            return;
+        }
+        let first = text.split(['.', ':']).next().unwrap_or(text);
+        let start = if first.is_empty() {
+            Start::Expression
+        } else if first == "Self" {
+            Start::Own
+        } else {
+            Start::Name(self.name(first))
+        };
+        let name = self.name(text);
+        self.references.push(Reference {
+            what: Use::Type { kind },
+            name,
+            start,
+            receiver: None,
+            meaning: wanted,
+            scope: self.frame.scope,
+            caller: self.frame.caller,
+            this: self.frame.this,
+            from,
+            to,
+        });
+    }
+
+    /// Records a decorator, annotation or attribute.
+    pub(crate) fn decorator_use(&mut self, text: &'t str) {
+        self.type_use(text, TypeUseKind::Decorator, meaning::VALUE | meaning::TYPE);
+    }
+
     /// Adds a parent. `child_symbol` may be [`NONE`]: then the name of the
     /// child is looked up at the end.
     pub(crate) fn heritage(
@@ -1084,9 +1319,17 @@ impl<'t> Context<'t> {
     ) {
         let first = parent.split(['.', ':', '\\']).find(|step| !step.is_empty());
         let Some(first) = first else { return };
+        self.handle_text(parent);
         let start = Start::Name(self.name(first));
         let name = self.name(parent);
-        let wanted = meaning::TYPE | meaning::VALUE;
+        // `interface A extends B` and `implements B` can only mean types.
+        let of_types = kind == HeritageKind::Implements
+            || self.symbol_kind(child_symbol) == Some(SymbolKind::Interface);
+        let wanted = if of_types {
+            meaning::TYPE
+        } else {
+            meaning::TYPE | meaning::VALUE
+        };
         self.references.push(Reference {
             what: Use::Heritage {
                 child,
@@ -1131,6 +1374,7 @@ impl<'t> Context<'t> {
             }
             self.bind(reference, sequential, keep_unbound);
         }
+        self.settle_type_owners();
         self.place();
         self.drop_unused_names();
         Ok(self.facts)
@@ -1143,16 +1387,8 @@ impl<'t> Context<'t> {
                 continue;
             };
             let scope = self.extras[index].scope;
-            let (binding, _) = self.look_up(scope, owner, meaning::TYPE, NONE, false);
-            let found = match binding {
-                Binding::Symbol(at) => Some(at),
-                Binding::Ambiguous(group) => self
-                    .facts
-                    .candidates
-                    .get(group as usize)
-                    .and_then(|group| group.iter().min().copied()),
-                _ => None,
-            };
+            let path = self.facts.name(owner).to_owned();
+            let found = self.resolve_path(scope, &path);
             if let Some(at) = found.filter(|at| *at as usize != index) {
                 self.facts.symbols[index].owner = Some(at);
                 self.facts.symbols[index].owner_type = None;
@@ -1177,28 +1413,84 @@ impl<'t> Context<'t> {
         }
     }
 
-    /// Numbers functions without a name and symbols that share an id.
+    /// Numbers functions without a name and symbols that share an id. Owners
+    /// come first, because their number is part of the id of their members.
     fn number_parts(&mut self) {
-        let anonymous = self.names.get("<anon>").copied();
-        let mut counts: FxHashMap<(u32, NameId, NameId), u32> = FxHashMap::default();
-        for index in 0..self.facts.symbols.len() {
-            let symbol = &self.facts.symbols[index];
-            let owner = (
-                symbol.owner.unwrap_or(NONE),
-                symbol.owner_type.unwrap_or(NONE),
-            );
-            let part = symbol.part;
-            let count = counts.entry((owner.0, owner.1, part)).or_insert(0);
-            *count += 1;
-            let count = *count;
-            if Some(part) == anonymous {
-                let numbered = self.owned_name(format!("<anon#{count}>"));
-                self.facts.symbols[index].name = numbered;
-                self.facts.symbols[index].part = numbered;
-            } else if count > 1 {
-                let numbered = format!("{}~{count}", self.facts.name(part));
-                self.facts.symbols[index].part = self.owned_name(numbered);
+        let count = self.facts.symbols.len();
+        let mut marks = IdMarks::new(count);
+        let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+        let mut done = vec![false; count];
+        for index in 0..count {
+            let mut open = vec![index];
+            while let Some(at) = open.last().copied() {
+                let owner = self.facts.symbols[at].owner.map(|owner| owner as usize);
+                if let Some(owner) = owner.filter(|owner| done.get(*owner) == Some(&false))
+                    && !done[at]
+                    && open.len() <= count
+                {
+                    open.push(owner);
+                    continue;
+                }
+                open.pop();
+                if !std::mem::replace(&mut done[at], true) {
+                    self.number_part(at, &mut marks, &mut counts);
+                }
             }
+        }
+    }
+
+    fn number_part(&mut self, at: usize, marks: &mut IdMarks, counts: &mut FxHashMap<u64, u32>) {
+        let symbol = &self.facts.symbols[at];
+        let part = symbol.part;
+        let before = marks.before(&self.facts, symbol);
+        let mark = IdMarks::step(before, self.facts.name(part));
+        let count = counts.entry(mark).or_insert(0);
+        *count += 1;
+        let count = *count;
+        let is_anonymous = self.facts.name(part) == "<anon>";
+        if !is_anonymous && count == 1 {
+            marks.set(at as u32, mark);
+            return;
+        }
+        let numbered = if is_anonymous {
+            format!("<anon#{count}>")
+        } else {
+            format!("{}~{count}", self.facts.name(part))
+        };
+        marks.set(at as u32, IdMarks::step(before, &numbered));
+        let numbered = self.owned_name(numbered);
+        self.facts.symbols[at].part = numbered;
+        if is_anonymous {
+            self.facts.symbols[at].name = numbered;
+        }
+    }
+
+    /// Gives each use of a type to the nearest symbol around it: a field of the
+    /// type `Order` uses it, not only the class of the field.
+    fn settle_type_owners(&mut self) {
+        let symbols = &self.facts.symbols;
+        let start = |at: u32| {
+            let symbol = &symbols[at as usize];
+            symbol.lead_start.min(symbol.start)
+        };
+        let end = |at: u32| symbols[at as usize].end;
+        let mut order: Vec<u32> = (0..symbols.len() as u32).collect();
+        order.sort_by_key(|at| (start(*at), std::cmp::Reverse(end(*at))));
+        let mut waiting = order.into_iter().peekable();
+        let uses = &mut self.facts.type_uses;
+        uses.sort_by_key(|one| (one.place.start, one.place.end));
+        let mut open: Vec<u32> = Vec::new();
+        for one in uses {
+            while let Some(next) = waiting.next_if(|at| start(*at) <= one.place.start) {
+                while open.last().is_some_and(|at| end(*at) <= start(next)) {
+                    open.pop();
+                }
+                open.push(next);
+            }
+            while open.last().is_some_and(|at| end(*at) <= one.place.start) {
+                open.pop();
+            }
+            one.owner = open.last().copied();
         }
     }
 
@@ -1214,7 +1506,7 @@ impl<'t> Context<'t> {
         let mut at = scope;
         while let Some(scope) = self.scopes.get(at as usize) {
             let mut next = self.heads.get(&(at, name)).copied().unwrap_or(NONE);
-            let mut symbols: Vec<u32> = Vec::new();
+            let mut found: Vec<(u32, u8)> = Vec::new();
             let mut import = None;
             while let Some(declared) = self.declared.get(next as usize) {
                 next = declared.previous;
@@ -1226,13 +1518,21 @@ impl<'t> Context<'t> {
                     Target::Local(kind) => return (Binding::Local(kind), declared.hint),
                     Target::This(index) => return (Binding::OwnType(index), None),
                     Target::Import(index) => import = import.or(Some(index)),
-                    Target::Symbol(index) if !symbols.contains(&index) => symbols.push(index),
+                    Target::Symbol(index) if !found.iter().any(|(at, _)| *at == index) => {
+                        found.push((index, declared.meaning));
+                    }
                     Target::Symbol(_) => {}
                 }
             }
             if let Some(import) = import {
                 return (Binding::Import(import), None);
             }
+            // A type and a value can share a name. Code that runs means the value.
+            let is_value = |what: u8| what & meaning::VALUE != 0;
+            if is_value(wanted) && found.iter().any(|(_, what)| is_value(*what)) {
+                found.retain(|(_, what)| is_value(*what));
+            }
+            let mut symbols: Vec<u32> = found.into_iter().map(|(at, _)| at).collect();
             match symbols.as_slice() {
                 [] => {}
                 [one] => return (Binding::Symbol(*one), None),
@@ -1258,6 +1558,34 @@ impl<'t> Context<'t> {
         (Binding::Unbound, None)
     }
 
+    /// `import a.b` and `import a.c` both make `a` known. What is written behind
+    /// it says which of them is meant.
+    fn nearest_import(&self, at: u32, path: NameId, name: NameId) -> u32 {
+        let text = |name: NameId| self.facts.name(name);
+        let imports = &self.facts.imports;
+        let Some(import) = imports.get(at as usize) else {
+            return at;
+        };
+        let local = import.local.map_or("", text);
+        let rest = text(import.source).strip_prefix(local);
+        if local.is_empty() || !rest.is_some_and(|rest| rest.starts_with('.')) {
+            return at;
+        }
+        let written = format!("{}.{}", text(path), text(name));
+        let covers = |source: &str| {
+            written
+                .strip_prefix(source)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        imports
+            .iter()
+            .enumerate()
+            .filter(|(_, one)| one.local == import.local && one.scope == import.scope)
+            .filter(|(_, one)| covers(text(one.source)))
+            .max_by_key(|(index, one)| (text(one.source).len(), *index))
+            .map_or(at, |(index, _)| index as u32)
+    }
+
     /// The type that `self` means. In an impl block it is the type it is for,
     /// or the block itself when the type stands in another file.
     fn own_type(&mut self, this: u32) -> Binding {
@@ -1265,8 +1593,8 @@ impl<'t> Context<'t> {
         let of_impl = symbol.filter(|symbol| symbol.kind == SymbolKind::Impl);
         if let Some(hint) = of_impl.and_then(|symbol| symbol.value_type)
             && let Some(scope) = self.extras.get(this as usize).map(|extra| extra.scope)
-            && let (Binding::Symbol(at), _) =
-                self.look_up(scope, hint.name, meaning::TYPE, NONE, false)
+            && let path = self.facts.name(hint.name).to_owned()
+            && let Some(at) = self.resolve_path(scope, &path)
         {
             return Binding::OwnType(at);
         }
@@ -1292,6 +1620,12 @@ impl<'t> Context<'t> {
             Start::Own => (Binding::Unbound, None),
             Start::Expression => (Binding::Expression, None),
         };
+        let binding = match (binding, receiver.and_then(|receiver| receiver.path)) {
+            (Binding::Import(at), Some(path)) => {
+                Binding::Import(self.nearest_import(at, path, name))
+            }
+            (binding, _) => binding,
+        };
         if let Some(receiver) = &mut receiver {
             receiver.type_hint = receiver.type_hint.or(hint);
         }
@@ -1309,6 +1643,15 @@ impl<'t> Context<'t> {
                 form,
                 receiver,
                 arguments,
+                binding,
+                place,
+            }),
+            // `T` and `Self` say nothing about other types.
+            Use::Type { .. } if matches!(binding, Binding::Local(_) | Binding::OwnType(_)) => {}
+            Use::Type { kind } => self.facts.type_uses.push(TypeUse {
+                owner: caller,
+                name,
+                kind,
                 binding,
                 place,
             }),
@@ -1346,7 +1689,9 @@ impl<'t> Context<'t> {
                 kind,
             } => {
                 let child_binding = if child_symbol == NONE {
-                    self.look_up(scope, child, meaning::TYPE, NONE, false).0
+                    let path = self.facts.name(child).to_owned();
+                    self.resolve_path(scope, &path)
+                        .map_or(Binding::Unbound, Binding::Symbol)
                 } else {
                     Binding::Symbol(child_symbol)
                 };
@@ -1388,7 +1733,8 @@ impl<'t> Context<'t> {
             .chain(facts.exports.iter_mut().map(|one| &mut one.place))
             .chain(facts.heritage.iter_mut().map(|one| &mut one.place))
             .chain(facts.calls.iter_mut().map(|one| &mut one.place))
-            .chain(facts.accesses.iter_mut().map(|one| &mut one.place));
+            .chain(facts.accesses.iter_mut().map(|one| &mut one.place))
+            .chain(facts.type_uses.iter_mut().map(|one| &mut one.place));
         for place in places {
             *place = lines.place(place.start, place.end);
         }

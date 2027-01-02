@@ -32,13 +32,36 @@ impl Extract for Java {
                 import(cx, node);
                 return Step::Skip;
             }
-            K::Modifiers
-            | K::MarkerAnnotation
-            | K::Annotation
-            | K::BreakStatement
-            | K::ContinueStatement
-            | K::Throws
-            | K::ModuleDeclaration => return Step::Skip,
+            K::BreakStatement | K::ContinueStatement | K::ModuleDeclaration => return Step::Skip,
+            K::MarkerAnnotation | K::Annotation => {
+                if let Some(name) = cx.field(node, F::Name) {
+                    cx.decorator_use(cx.text(name));
+                    handle_steps(cx, name);
+                }
+            }
+            K::ElementValuePair => {
+                if let Some(key) = cx.field(node, F::Key) {
+                    cx.handle(key);
+                }
+            }
+            K::TypeParameter => {
+                if let Some(name) = cx.child(node, K::TypeIdentifier) {
+                    cx.type_parameter(name);
+                }
+            }
+            K::TypeIdentifier => {
+                let text = cx.text(node);
+                if text != "var" && !cx.is_handled(node) {
+                    cx.type_use(text, cx.type_position(), meaning::TYPE);
+                }
+            }
+            K::ScopedTypeIdentifier => {
+                let text = cx.text(node);
+                if is_path(text) {
+                    cx.type_use(text, cx.type_position(), meaning::TYPE);
+                    return Step::Skip;
+                }
+            }
             K::ClassDeclaration => type_declaration(cx, node, SymbolKind::Class),
             K::InterfaceDeclaration => type_declaration(cx, node, SymbolKind::Interface),
             K::EnumDeclaration => type_declaration(cx, node, SymbolKind::Enum),
@@ -51,11 +74,7 @@ impl Extract for Java {
                 function(cx, node, SymbolKind::Constructor);
             }
             K::FieldDeclaration | K::ConstantDeclaration => fields(self, cx, node),
-            K::EnumConstant => {
-                if let Some(name) = cx.field(node, F::Name) {
-                    cx.handle(name);
-                }
-            }
+            K::EnumConstant => enum_constant(cx, node),
             K::LambdaExpression => lambda(cx, node),
             K::LocalVariableDeclaration => {
                 let written = cx.field(node, F::Type);
@@ -240,6 +259,32 @@ fn import<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let source = cx.name(source);
     let name = cx.name(name.trim());
     cx.import(ImportKind::Named, source, Some(name), Some(name), node);
+}
+
+/// Marks every name of a dotted path.
+fn handle_steps<'t>(cx: &mut Context<'t>, path: Node<'t>) {
+    let mut open = vec![path];
+    while let Some(node) = open.pop() {
+        cx.handle(node);
+        open.extend(cx.children(node));
+    }
+}
+
+/// A constant of an enum. Its body is a class of its own.
+fn enum_constant<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(name_node) = cx.field(node, F::Name) else {
+        return;
+    };
+    cx.handle(name_node);
+    let name = cx.name(cx.text(name_node));
+    let index = cx.symbol(SymbolKind::Constant, name, node);
+    let scope = cx.frame.scope;
+    let target = Target::Symbol(index);
+    cx.declare(scope, name, target, meaning::VALUE, name_node.start_byte());
+    if let Some(body) = cx.field(node, F::Body) {
+        cx.set_body(index, Some(body));
+        cx.enter_type(index);
+    }
 }
 
 /// Says whether the modifiers of a declaration hold a word.

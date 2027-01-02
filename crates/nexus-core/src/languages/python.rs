@@ -6,7 +6,7 @@ use crate::context::{
     Context, Extract, Hint, NONE, PEEL_LIMIT, Root, ScopeKind, Step, Target, meaning,
 };
 use crate::facts::{
-    AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin,
+    AccessMode, CallForm, HeritageKind, ImportKind, LocalKind, SymbolKind, TypeOrigin, TypeUseKind,
 };
 use crate::grammar::{F, K};
 use crate::text::{bracket_type_name, first_sentence};
@@ -29,8 +29,21 @@ impl Extract for Python {
                 import_from(cx, node);
                 return Step::Skip;
             }
-            // Types are not read: an annotation uses no value.
-            K::FutureImportStatement | K::Type => return Step::Skip,
+            K::FutureImportStatement => return Step::Skip,
+            K::Type => {
+                written_type(cx, node, TypeUseKind::Annotation);
+                return Step::Skip;
+            }
+            K::TypeParameter => {
+                // Only definitions are left here: `class A[T: B]`.
+                type_parameters(cx, node);
+                return Step::Skip;
+            }
+            K::TypeAliasStatement => {
+                type_alias(cx, node);
+                return Step::Skip;
+            }
+            K::Decorator => decorator(cx, node),
             K::FunctionDefinition => function(self, cx, node),
             K::ClassDefinition => class(cx, node),
             K::Lambda => lambda(self, cx, node),
@@ -395,10 +408,14 @@ fn class<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let parents = cx
         .field(node, F::Superclasses)
         .map(|list| cx.children(list));
+    let mut arguments = Vec::new();
     for parent in parents.unwrap_or_default() {
         // `Generic[T]` is the class `Generic`; `metaclass=M` is no parent.
         let parent = match cx.kind(parent) {
-            K::Subscript => cx.field(parent, F::Value).unwrap_or(parent),
+            K::Subscript => {
+                arguments.extend(cx.children(parent).into_iter().skip(1));
+                cx.field(parent, F::Value).unwrap_or(parent)
+            }
             K::KeywordArgument => continue,
             _ => parent,
         };
@@ -414,6 +431,9 @@ fn class<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         }
     }
     cx.enter_type(index);
+    for one in arguments {
+        written_type(cx, one, TypeUseKind::Argument);
+    }
 }
 
 fn lambda<'t>(language: &Python, cx: &mut Context<'t>, node: Node<'t>) {
@@ -609,7 +629,169 @@ fn mode<'t>(cx: &Context<'t>, node: Node<'t>) -> AccessMode {
         K::Assignment if cx.is_field_of_parent(node, F::Left) => AccessMode::Write,
         K::AugmentedAssignment if cx.is_field_of_parent(node, F::Left) => AccessMode::ReadWrite,
         K::DeleteStatement => AccessMode::Write,
+        K::PatternList | K::TuplePattern | K::ListPattern | K::ListSplatPattern
+            if is_written_by_pattern(cx, node) =>
+        {
+            AccessMode::Write
+        }
         _ => AccessMode::Read,
+    }
+}
+
+/// Says whether `a, b = c` or `for a, b in c` writes the current node.
+fn is_written_by_pattern<'t>(cx: &Context<'t>, node: Node<'t>) -> bool {
+    for level in cx.path.iter().rev().take(PEEL_LIMIT) {
+        match level.kind {
+            K::PatternList | K::TuplePattern | K::ListPattern | K::ListSplatPattern => {}
+            K::Assignment | K::ForStatement => {
+                let left = cx.field(level.node, F::Left);
+                return left.is_some_and(|left| {
+                    left.start_byte() <= node.start_byte() && node.end_byte() <= left.end_byte()
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+// ---- types ----------------------------------------------------------------
+
+/// Types that are part of the language. No project declares them.
+const BUILT_IN: &[&str] = &[
+    "str",
+    "int",
+    "float",
+    "bool",
+    "bytes",
+    "complex",
+    "object",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "frozenset",
+    "type",
+    "None",
+];
+
+fn use_name<'t>(cx: &mut Context<'t>, text: &'t str, kind: TypeUseKind) {
+    if is_path(text) && !BUILT_IN.contains(&text) {
+        cx.type_use(text, kind, meaning::VALUE | meaning::TYPE);
+    }
+}
+
+/// Records the names in a written type. Python writes types as expressions, and
+/// names that are declared later as texts.
+fn written_type<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: TypeUseKind) {
+    let mut open = vec![(node, kind)];
+    while let Some((node, kind)) = open.pop() {
+        match cx.kind(node) {
+            K::Identifier => use_name(cx, cx.text(node), kind),
+            K::Attribute if is_path(cx.text(node)) => use_name(cx, cx.text(node), kind),
+            K::String => {
+                let text = cx.unquoted(node);
+                let is_part = |one: char| one.is_alphanumeric() || matches!(one, '_' | '.');
+                for name in text.split(|one| !is_part(one)) {
+                    use_name(cx, name, kind);
+                }
+            }
+            K::GenericType | K::Subscript => {
+                let mut parts = cx.children(node).into_iter();
+                let Some(name) = parts.next() else { continue };
+                open.push((name, kind));
+                // The arguments of `Literal` are values.
+                if !cx.text(name).ends_with("Literal") {
+                    open.extend(parts.map(|part| (part, TypeUseKind::Argument)));
+                }
+            }
+            K::Comment | K::KeywordArgument => {}
+            _ => open.extend(cx.children(node).into_iter().map(|one| (one, kind))),
+        }
+    }
+}
+
+/// `[T, U: Bound]` behind the name of a function, class or type.
+fn type_parameters<'t>(cx: &mut Context<'t>, list: Node<'t>) {
+    for one in cx.children(list) {
+        // Down to the name: `T`, `*T`, `T: Bound`.
+        let mut name = one;
+        while cx.kind(name) != K::Identifier {
+            let Some(inner) = name.named_child(0) else {
+                break;
+            };
+            name = inner;
+        }
+        if cx.kind(name) == K::Identifier {
+            cx.type_parameter(name);
+        }
+        written_type(cx, one, TypeUseKind::Bound);
+    }
+}
+
+/// `type Pair[T] = tuple[T, T]`
+fn type_alias<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let (Some(left), Some(right)) = (cx.field(node, F::Left), cx.field(node, F::Right)) else {
+        return;
+    };
+    let mut name_node = left;
+    let mut list = None;
+    while cx.kind(name_node) != K::Identifier {
+        list = list.or_else(|| cx.child(name_node, K::TypeParameter));
+        let Some(inner) = name_node.named_child(0) else {
+            return;
+        };
+        name_node = inner;
+    }
+    cx.handle(name_node);
+    let text = cx.text(name_node);
+    let (is_top, in_type) = (cx.is_top(), cx.is_in_type());
+    let name = cx.name(text);
+    let index = cx.symbol(SymbolKind::TypeAlias, name, node);
+    mark_visibility(cx, index, text, is_top);
+    cx.set_body(index, Some(right));
+    if !in_type {
+        let scope = cx.function_scope();
+        let what = meaning::VALUE | meaning::TYPE;
+        cx.declare(
+            scope,
+            name,
+            Target::Symbol(index),
+            what,
+            name_node.start_byte(),
+        );
+    }
+    cx.open_scope(ScopeKind::Block, false);
+    if let Some(list) = list {
+        type_parameters(cx, list);
+    }
+    written_type(cx, right, TypeUseKind::Annotation);
+}
+
+/// `@name` and `@name(...)`. The second is a call too, and is read as one.
+fn decorator<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let Some(value) = node.named_child(0) else {
+        return;
+    };
+    let is_call = cx.kind(value) == K::Call;
+    let name = if is_call {
+        cx.field(value, F::Function)
+    } else {
+        Some(value)
+    };
+    let Some(name) = name.filter(|name| is_path(cx.text(*name))) else {
+        return;
+    };
+    cx.decorator_use(cx.text(name));
+    if !is_call {
+        let mut first = name;
+        while let (Some(object), Some(member)) =
+            (cx.field(first, F::Object), cx.field(first, F::Attribute))
+        {
+            cx.handle(member);
+            cx.handle(object);
+            first = object;
+        }
     }
 }
 

@@ -142,27 +142,35 @@ fn type_declaration<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) 
         .rsplit_once("::")
         .map_or(("", text), |(before, last)| (before, last));
     let saved = cx.frame;
-    for step in before.split("::").filter(|step| !step.is_empty()) {
-        let step = cx.name(step);
-        cx.push_prefix(step);
+    let owner = (!before.is_empty())
+        .then(|| cx.resolve_path(saved.scope, before))
+        .flatten();
+    if let Some(owner) = owner {
+        cx.enter_again(owner);
+    } else {
+        for step in before.split("::").filter(|step| !step.is_empty()) {
+            let step = cx.name(step);
+            cx.push_prefix(step);
+        }
     }
     let name = cx.name(last);
-    let index = cx.symbol(kind, name, node);
+    // A class can be opened again, and stays one class.
+    let known = cx
+        .known_space(name, kind)
+        .filter(|_| owner.is_some() || before.is_empty());
+    let index = known.unwrap_or_else(|| {
+        let index = cx.symbol(kind, name, node);
+        if let Some(symbol) = cx.symbol_mut(index) {
+            symbol.exported = true;
+        }
+        cx.set_body(index, cx.field(node, F::Body));
+        let scope = cx.frame.scope;
+        let what = meaning::VALUE | meaning::TYPE;
+        let target = Target::Symbol(index);
+        cx.declare(scope, name, target, what, name_node.start_byte());
+        index
+    });
     cx.restore(saved);
-    if let Some(symbol) = cx.symbol_mut(index) {
-        symbol.exported = true;
-    }
-    let body = cx.field(node, F::Body);
-    cx.set_body(index, body);
-    let scope = cx.frame.scope;
-    let what = meaning::VALUE | meaning::TYPE;
-    cx.declare(
-        scope,
-        name,
-        Target::Symbol(index),
-        what,
-        name_node.start_byte(),
-    );
     if let Some(parent) = cx
         .field(node, F::Superclass)
         .and_then(|one| one.named_child(0))
@@ -171,7 +179,13 @@ fn type_declaration<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: SymbolKind) 
         cx.handle(parent);
         cx.heritage(name, index, cx.text(parent), HeritageKind::Extends, parent);
     }
-    cx.enter_type(index);
+    if known.is_some() {
+        cx.enter_again(index);
+        // Every block starts public.
+        cx.private_from_here.remove(&index);
+    } else {
+        cx.enter_type(index);
+    }
 }
 
 fn method<'t>(cx: &mut Context<'t>, node: Node<'t>, is_singleton: bool) {

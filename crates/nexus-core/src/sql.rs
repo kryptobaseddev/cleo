@@ -4,8 +4,10 @@
 //! still give the rest. So this reads words, not a tree: it splits the file
 //! into statements, takes what it knows, and counts what it does not.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::context::Stopped;
 use crate::text::{LineIndex, escape_part};
 
 /// What one SQL file says.
@@ -25,7 +27,7 @@ pub struct SqlFacts {
 }
 
 /// Kind of a schema object.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SqlKind {
     /// Table, also a virtual one.
@@ -186,19 +188,45 @@ impl Token<'_> {
     }
 }
 
-/// Reads one SQL file.
-pub(crate) fn read(source: &str) -> SqlFacts {
+/// Asks for the time now and then.
+struct Clock<'c> {
+    steps: u32,
+    is_over: &'c dyn Fn() -> bool,
+}
+
+impl Clock<'_> {
+    /// Steps between two looks at the time. They take well under a millisecond.
+    const STEPS: u32 = 1024;
+
+    fn tick(&mut self) -> Result<(), Stopped> {
+        self.steps = self.steps.wrapping_add(1);
+        if self.steps.is_multiple_of(Self::STEPS) && (self.is_over)() {
+            return Err(Stopped);
+        }
+        Ok(())
+    }
+}
+
+/// Reads one SQL file. It ends early when the time is over.
+pub(crate) fn read(source: &str, is_over: &dyn Fn() -> bool) -> Result<SqlFacts, Stopped> {
+    let mut clock = Clock { steps: 0, is_over };
     let lines = LineIndex::new(source);
-    let (tokens, open_quote) = tokens(source);
+    let (tokens, open_quote) = tokens(source, &mut clock)?;
+    let (statements, open_blocks) = statements(&tokens, &mut clock)?;
     let mut reader = Reader {
         facts: SqlFacts::default(),
         lines,
+        clock,
+        names: FxHashMap::default(),
+        seen: FxHashSet::default(),
     };
-    let (statements, open_blocks) = statements(&tokens);
     for statement in statements {
-        reader.statement(statement);
+        reader.clock.tick()?;
+        reader.statement(statement)?;
     }
-    let Reader { mut facts, lines } = reader;
+    let Reader {
+        mut facts, lines, ..
+    } = reader;
     if let Some((quote, at)) = open_quote {
         let line = lines.line(at as u32);
         facts
@@ -214,20 +242,30 @@ pub(crate) fn read(source: &str) -> SqlFacts {
             facts.unrecognized_statements
         ));
     }
-    facts
+    Ok(facts)
 }
 
+/// Tokens of a file, and a quote that is never closed.
+type Tokens<'t> = (Vec<Token<'t>>, Option<(&'t str, usize)>);
+/// Statements of a file, and the number of blocks that are open at its end.
+type Statements<'a, 't> = (Vec<&'a [Token<'t>]>, u32);
+
 /// Splits the text into words, names, texts and signs. Comments are left out.
-/// The second value is a quote that is never closed.
-fn tokens(source: &str) -> (Vec<Token<'_>>, Option<(&str, usize)>) {
+fn tokens<'t>(source: &'t str, clock: &mut Clock<'_>) -> Result<Tokens<'t>, Stopped> {
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
     let mut at = 0;
     while let Some(byte) = bytes.get(at).copied() {
         let rest = source.get(at..).unwrap_or("");
         let start = at;
+        clock.tick()?;
         if byte.is_ascii_whitespace() {
             at += 1;
+            continue;
+        }
+        if rest.starts_with('\u{FEFF}') {
+            // The mark that some editors put at the start of a file.
+            at += '\u{FEFF}'.len_utf8();
             continue;
         }
         if rest.starts_with("--") {
@@ -236,7 +274,7 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Option<(&str, usize)>) {
         }
         if rest.starts_with("/*") {
             let Some(length) = rest.find("*/") else {
-                return (tokens, Some(("/*", start)));
+                return Ok((tokens, Some(("/*", start))));
             };
             at += length + 2;
             continue;
@@ -246,7 +284,7 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Option<(&str, usize)>) {
         {
             let inner = rest.get(tag.len()..).unwrap_or("");
             let Some(length) = inner.find(tag) else {
-                return (tokens, Some((tag, start)));
+                return Ok((tokens, Some((tag, start))));
             };
             at += tag.len() * 2 + length;
             tokens.push(Token {
@@ -275,7 +313,7 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Option<(&str, usize)>) {
                 last.is("E") && last.end == start && close == b'\''
             });
             let Some(end) = closing(bytes, start + 1, close, escapes) else {
-                return (tokens, Some((quote, start)));
+                return Ok((tokens, Some((quote, start))));
             };
             let text = source.get(start + 1..end).unwrap_or("");
             at = end + 1;
@@ -310,7 +348,7 @@ fn tokens(source: &str) -> (Vec<Token<'_>>, Option<(&str, usize)>) {
             });
         }
     }
-    (tokens, None)
+    Ok((tokens, None))
 }
 
 /// `$$` or `$name$` at the start of a text.
@@ -338,13 +376,16 @@ fn closing(bytes: &[u8], from: usize, close: u8, escapes: bool) -> Option<usize>
     None
 }
 
-/// Splits at semicolons outside of blocks. The second value counts the blocks
-/// that are open at the end.
-fn statements<'a, 't>(tokens: &'a [Token<'t>]) -> (Vec<&'a [Token<'t>]>, u32) {
+/// Splits at semicolons outside of blocks.
+fn statements<'a, 't>(
+    tokens: &'a [Token<'t>],
+    clock: &mut Clock<'_>,
+) -> Result<Statements<'a, 't>, Stopped> {
     let mut found = Vec::new();
     let mut start = 0;
     let mut depth = 0_u32;
     for (at, token) in tokens.iter().enumerate() {
+        clock.tick()?;
         let has_body = || {
             tokens.get(start).is_some_and(|first| first.is("CREATE"))
                 && tokens.get(start..at).is_some_and(|head| {
@@ -374,7 +415,7 @@ fn statements<'a, 't>(tokens: &'a [Token<'t>]) -> (Vec<&'a [Token<'t>]>, u32) {
         }
     }
     found.extend(tokens.get(start..).filter(|one| !one.is_empty()));
-    (found, depth)
+    Ok((found, depth))
 }
 
 /// Statements that change no schema, or none that is shown.
@@ -518,17 +559,24 @@ impl<'a, 't> Cursor<'a, 't> {
     }
 }
 
-struct Reader {
+struct Reader<'c> {
     facts: SqlFacts,
     lines: LineIndex,
+    clock: Clock<'c>,
+    /// How many objects of a kind have a name.
+    names: FxHashMap<(SqlKind, String), u32>,
+    /// What an object refers to already.
+    seen: FxHashSet<(u32, String, String)>,
 }
 
-impl Reader {
-    fn statement(&mut self, tokens: &[Token<'_>]) {
+impl Reader<'_> {
+    fn statement(&mut self, tokens: &[Token<'_>]) -> Result<(), Stopped> {
         let mut cursor = Cursor { tokens, at: 0 };
-        let Some(first) = cursor.take() else { return };
+        let Some(first) = cursor.take() else {
+            return Ok(());
+        };
         let is_known = if first.is("CREATE") {
-            self.create(tokens, cursor).is_some()
+            self.create(tokens, cursor)?.is_some()
         } else if first.is("ALTER") {
             self.alter(cursor).is_some()
         } else if first.is("DROP") {
@@ -539,6 +587,7 @@ impl Reader {
         if !is_known {
             self.facts.unrecognized_statements += 1;
         }
+        Ok(())
     }
 
     fn line(&self, token: &Token<'_>) -> u32 {
@@ -546,15 +595,12 @@ impl Reader {
     }
 
     fn refer(&mut self, source: Option<u32>, target: &str, queries: bool, reason: &str, line: u32) {
-        let is_known = self
-            .facts
-            .references
-            .iter()
-            .rev()
-            .take(256)
-            .any(|one| one.source == source && one.target == target && one.reason == reason);
         // Each change of a migration stands for itself.
-        if !is_known || source.is_none() {
+        let is_new = source.is_none_or(|source| {
+            self.seen
+                .insert((source, target.to_owned(), reason.to_owned()))
+        });
+        if is_new {
             let (target, reason) = (target.to_owned(), reason.to_owned());
             self.facts.references.push(SqlReference {
                 source,
@@ -570,11 +616,10 @@ impl Reader {
         let escaped = escape_part(name).unwrap_or_else(|| name.to_owned());
         let plain = format!("{}:{escaped}", kind.as_str());
         let taken = self
-            .facts
-            .objects
-            .iter()
-            .filter(|one| one.sql_kind == kind && one.name == name)
-            .count();
+            .names
+            .get(&(kind, name.to_owned()))
+            .copied()
+            .unwrap_or(0);
         let part = if taken == 0 {
             plain
         } else {
@@ -596,7 +641,32 @@ impl Reader {
         (self.facts.objects.len() as u32, object)
     }
 
-    fn create(&mut self, tokens: &[Token<'_>], mut cursor: Cursor<'_, '_>) -> Option<()> {
+    fn add(&mut self, object: SqlObject) {
+        let name = (object.sql_kind, object.name.clone());
+        *self.names.entry(name).or_insert(0) += 1;
+        self.facts.objects.push(object);
+    }
+
+    /// Reads `CREATE ...`. `None` when no rule knows it.
+    fn create(
+        &mut self,
+        tokens: &[Token<'_>],
+        cursor: Cursor<'_, '_>,
+    ) -> Result<Option<()>, Stopped> {
+        match self.create_object(tokens, cursor) {
+            Some(Some((index, query, reason))) => self.body(index, query, reason).map(Some),
+            Some(None) => Ok(Some(())),
+            None => Ok(None),
+        }
+    }
+
+    /// Adds the object. The second level holds a query that is left to read,
+    /// with its object and the reason of what it refers to.
+    fn create_object<'a, 't>(
+        &mut self,
+        tokens: &[Token<'_>],
+        mut cursor: Cursor<'a, 't>,
+    ) -> Option<Option<(u32, Cursor<'a, 't>, &'static str)>> {
         while cursor.accept_any(CREATE_WORDS) {}
         let unique = cursor.accept("UNIQUE");
         let is_virtual = cursor.accept("VIRTUAL");
@@ -609,9 +679,8 @@ impl Reader {
             let name = cursor.name()?;
             let (index, mut object) = self.object(SqlKind::View, name, tokens);
             object.columns = cursor.columns();
-            self.facts.objects.push(object);
-            self.body(index, cursor, "view selects from");
-            Some(())
+            self.add(object);
+            Some(Some((index, cursor, "view selects from")))
         } else if kind.is("INDEX") {
             cursor.accept("CONCURRENTLY");
             cursor.accept_if_exists();
@@ -627,24 +696,24 @@ impl Reader {
             object.columns = cursor.columns();
             object.unique = unique;
             object.table = Some(table.to_owned());
-            self.facts.objects.push(object);
+            self.add(object);
             self.refer(Some(index), table, false, "index on table", line);
-            Some(())
+            Some(None)
         } else if kind.is("TRIGGER") {
             cursor.accept_if_exists();
             self.create_trigger(tokens, cursor)
         } else {
             kind.is_any(&["SCHEMA", "EXTENSION", "DATABASE"])
-                .then_some(())
+                .then_some(None)
         }
     }
 
-    fn create_table(
+    fn create_table<'a, 't>(
         &mut self,
         tokens: &[Token<'_>],
-        mut cursor: Cursor<'_, '_>,
+        mut cursor: Cursor<'a, 't>,
         is_virtual: bool,
-    ) -> Option<()> {
+    ) -> Option<Option<(u32, Cursor<'a, 't>, &'static str)>> {
         let name = cursor.name()?;
         let (index, mut object) = self.object(SqlKind::Table, name, tokens);
         if is_virtual {
@@ -656,18 +725,27 @@ impl Reader {
                     object.columns.push(first.text.to_owned());
                 }
             }
-            self.facts.objects.push(object);
-            return Some(());
+            self.add(object);
+            return Some(None);
         }
         let mut targets = Vec::new();
         for item in cursor.list().unwrap_or_default() {
             self.table_item(&mut object, item, &mut targets);
         }
-        self.facts.objects.push(object);
+        self.add(object);
         for (target, line) in targets {
             self.refer(Some(index), &target, false, "foreign key references", line);
         }
-        Some(())
+        // `CREATE TABLE a AS SELECT ...`, perhaps with options before `AS`.
+        while let Some(token) = cursor.take() {
+            let goes_on = cursor.peek().is_some_and(|next| {
+                next.is_sign("(") || next.is_any(&["SELECT", "WITH", "VALUES", "TABLE"])
+            });
+            if token.is("AS") && goes_on {
+                return Some(Some((index, cursor, "table selects from")));
+            }
+        }
+        Some(None)
     }
 
     /// Reads a column or a constraint of a table.
@@ -778,7 +856,11 @@ impl Reader {
         }
     }
 
-    fn create_trigger(&mut self, tokens: &[Token<'_>], mut cursor: Cursor<'_, '_>) -> Option<()> {
+    fn create_trigger<'a, 't>(
+        &mut self,
+        tokens: &[Token<'_>],
+        mut cursor: Cursor<'a, 't>,
+    ) -> Option<Option<(u32, Cursor<'a, 't>, &'static str)>> {
         let name = cursor.name()?;
         let mut words = Vec::new();
         while let Some(token) = cursor.take() {
@@ -792,27 +874,23 @@ impl Reader {
         let (index, mut object) = self.object(SqlKind::Trigger, name, tokens);
         object.table = Some(table.to_owned());
         object.event = Some(words.join(" ").replace(" ,", ","));
-        self.facts.objects.push(object);
+        self.add(object);
         self.refer(Some(index), table, false, "trigger fires on table", line);
-        self.body(index, cursor, "trigger body reads or writes");
-        Some(())
+        Some(Some((index, cursor, "trigger body reads or writes")))
     }
 
     /// Finds the tables that a query or trigger body names.
-    fn body(&mut self, index: u32, mut cursor: Cursor<'_, '_>, reason: &str) {
+    fn body(
+        &mut self,
+        index: u32,
+        mut cursor: Cursor<'_, '_>,
+        reason: &str,
+    ) -> Result<(), Stopped> {
         let tokens = cursor.tokens;
-        // Names that `WITH` gives to parts of the query are no tables.
-        let parts: Vec<&str> = tokens
-            .windows(3)
-            .filter(|three| {
-                three[0].is_name()
-                    && three[1].is("AS")
-                    && (three[2].is_sign("(") || three[2].is_any(&["MATERIALIZED", "NOT"]))
-            })
-            .map(|three| three[0].text)
-            .collect();
+        let parts = self.query_parts(tokens)?;
         let mut functions: Vec<bool> = Vec::new();
         while let Some(token) = cursor.take() {
+            self.clock.tick()?;
             let before = cursor.at.checked_sub(2).and_then(|at| tokens.get(at));
             if token.is_sign("(") {
                 // `EXTRACT(year FROM day)` reads no table.
@@ -846,7 +924,7 @@ impl Reader {
                 let line = self.line(next);
                 let Some(name) = cursor.name() else { break };
                 let is_call = cursor.peek().is_some_and(|next| next.is_sign("("));
-                let is_part = parts.iter().any(|part| part.eq_ignore_ascii_case(name));
+                let is_part = parts.contains(&name.to_ascii_lowercase());
                 let is_call = is_call && !token.is("INTO");
                 if !is_call && !is_part && !next.is("SELECT") {
                     self.refer(Some(index), name, true, reason, line);
@@ -868,6 +946,40 @@ impl Reader {
                 cursor.at += 1;
             }
         }
+        Ok(())
+    }
+
+    /// Names that `WITH` gives to parts of a query, in small letters. They are
+    /// no tables: `a AS (...)`, `a (b, c) AS (...)`.
+    fn query_parts(&mut self, tokens: &[Token<'_>]) -> Result<FxHashSet<String>, Stopped> {
+        let mut parts = FxHashSet::default();
+        let mut open = Vec::new();
+        // Where the list began that ended right before the current token.
+        let mut list = None;
+        for (at, token) in tokens.iter().enumerate() {
+            self.clock.tick()?;
+            let starts_part = token.is("AS")
+                && tokens
+                    .get(at + 1)
+                    .is_some_and(|next| next.is_sign("(") || next.is_any(&["MATERIALIZED", "NOT"]));
+            if starts_part {
+                let name = list
+                    .unwrap_or(at)
+                    .checked_sub(1)
+                    .and_then(|at| tokens.get(at));
+                parts.extend(
+                    name.filter(|name| name.is_name())
+                        .map(|name| name.text.to_ascii_lowercase()),
+                );
+            }
+            list = None;
+            if token.is_sign("(") {
+                open.push(at);
+            } else if token.is_sign(")") {
+                list = open.pop();
+            }
+        }
+        Ok(parts)
     }
 
     fn alter(&mut self, mut cursor: Cursor<'_, '_>) -> Option<()> {

@@ -17,11 +17,58 @@ use tree_sitter::{ParseOptions, ParseState, Parser, Point, Tree};
 
 use crate::cache::{self, Cache, CacheEntry, Reading};
 use crate::context::{Context, Extract, first_error, walk as walk_tree};
-use crate::evidence::{self, Assessment, Capabilities, FileStatus};
+use crate::evidence::{self, Assessment, Capabilities, FileStatus, Role};
 use crate::facts::FileFacts;
 use crate::grammar::Grammar;
 use crate::walk::{Found, WalkOptions, walk};
 use crate::{LeftOut, ScanError, languages, sql};
+
+/// What is known about the words of a file that was not read whole. A name that
+/// stands in such a file may be used there without anyone seeing how.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Words {
+    /// The facts cover the file, or it is no code.
+    Complete,
+    /// Nothing is known: the file could use any name.
+    Unknown,
+    /// Every word of the file once, sorted.
+    Listed(Vec<Box<str>>),
+}
+
+impl Words {
+    fn of(text: &str) -> Self {
+        let mut words: Vec<&str> = text
+            .split(|one: char| !(one.is_alphanumeric() || matches!(one, '_' | '$')))
+            .filter(|word| !word.is_empty() && !word.starts_with(|one: char| one.is_ascii_digit()))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        Self::Listed(words.into_iter().map(Into::into).collect())
+    }
+
+    /// Words of a file with this result, from its text if there is one.
+    fn of_gap(assessment: &Assessment, text: Option<&str>) -> Self {
+        match assessment.capabilities.role {
+            _ if assessment.status == FileStatus::Analyzed => Self::Complete,
+            Role::Executable | Role::Sql => text.map_or(Self::Unknown, Self::of),
+            Role::Unknown => Self::Unknown,
+            _ => Self::Complete,
+        }
+    }
+
+    /// Says whether the file could use a name in a way that no fact shows.
+    #[must_use]
+    pub fn may_hold(&self, name: &str) -> bool {
+        match self {
+            Self::Complete => false,
+            Self::Unknown => true,
+            Self::Listed(words) => words
+                .binary_search_by(|word| word.as_ref().cmp(name))
+                .is_ok(),
+        }
+    }
+}
 
 /// Largest file that is read. Code of people is smaller; what is larger is
 /// generated or data.
@@ -109,9 +156,12 @@ pub struct ScannedFile {
     /// Symbols and references. With a syntax error they are those outside of
     /// the broken part.
     pub facts: Option<FileFacts>,
+    /// Words of the file, when the facts do not cover it.
+    pub words: Words,
 }
 
-/// Totals of a scan.
+/// Totals of a scan. Each file counts once as analyzed, partly read, failed,
+/// oversized or unsupported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSummary {
@@ -121,10 +171,20 @@ pub struct ScanSummary {
     pub bytes: u64,
     /// Symbols and schema objects.
     pub symbols: usize,
-    /// Imports, parents, calls and accesses.
+    /// Imports, parents, calls, accesses and uses of types.
     pub references: usize,
+    /// Files that were read whole.
+    pub analyzed: usize,
     /// Files whose facts do not cover all of them.
     pub partly_read: usize,
+    /// Files that gave no facts because they are broken or unreadable.
+    pub failed: usize,
+    /// Files larger than the limit.
+    pub oversized: usize,
+    /// Files that no reader knows.
+    pub unsupported: usize,
+    /// Entries of [`ScanResult::left_out`].
+    pub left_out: usize,
     /// Files that were read anew.
     pub parsed: usize,
     /// Files whose reading came from the cache.
@@ -147,6 +207,9 @@ pub struct ScanResult {
     /// New readings for the cache, sorted by path.
     #[serde(skip)]
     pub cache_update: Vec<CacheEntry>,
+    /// Paths that the cache holds and the project does not any more, sorted.
+    #[serde(skip)]
+    pub forgotten: Vec<String>,
 }
 
 /// Finds the files below `root`, reads them and lists symbols and references.
@@ -180,7 +243,8 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
             known_files: options.cache.map(Cache::len).filter(|files| *files > 0),
             is_over: &is_over,
         },
-    )?;
+    )
+    .map_err(|error| stop_reason(options).unwrap_or(error))?;
     let run = Run {
         options,
         fingerprint: cache::fingerprint(options.max_source_bytes, options.parse_timeout_ms),
@@ -198,15 +262,31 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
         .map(|file| run.file(file))
         .collect();
     if let Some(error) = stop_reason(options) {
+        // What was read so far need not be read again.
+        let pending = run
+            .pending
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(on_cache) = options.on_cache.filter(|_| !pending.entries.is_empty()) {
+            on_cache(pending.entries);
+        }
         return Err(error);
     }
     let mut summary = ScanSummary {
         files: files.len(),
+        left_out: left_out.len(),
         ..ScanSummary::default()
     };
     for (file, reused) in &files {
         summary.bytes += file.size;
-        summary.partly_read += usize::from(file.partly_read);
+        let count = match file.status {
+            _ if file.partly_read => &mut summary.partly_read,
+            FileStatus::Analyzed => &mut summary.analyzed,
+            FileStatus::Oversized => &mut summary.oversized,
+            FileStatus::Unsupported => &mut summary.unsupported,
+            FileStatus::Failed | FileStatus::Excluded => &mut summary.failed,
+        };
+        *count += 1;
         if *reused {
             summary.reused += 1;
         } else if file.content_hash.is_some() {
@@ -219,6 +299,7 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
                 + facts.heritage.len()
                 + facts.calls.len()
                 + facts.accesses.len()
+                + facts.type_uses.len()
                 + sql.map_or(0, |sql| sql.references.len());
         }
     }
@@ -237,13 +318,22 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
     {
         on_cache(std::mem::take(&mut cache_update));
     }
-    let files = files.into_iter().map(|(file, _)| file).collect();
+    let files: Vec<ScannedFile> = files.into_iter().map(|(file, _)| file).collect();
+    let is_gone = |path: &&str| {
+        files
+            .binary_search_by(|file| file.path.as_str().cmp(path))
+            .is_err()
+    };
+    let known = options.cache.into_iter().flat_map(Cache::paths);
+    let mut forgotten: Vec<String> = known.filter(is_gone).map(str::to_owned).collect();
+    forgotten.sort_unstable();
     Ok(ScanResult {
         files,
         left_out,
         summary,
         fingerprint,
         cache_update,
+        forgotten,
     })
 }
 
@@ -288,6 +378,7 @@ impl Run<'_> {
             reason,
             capabilities,
             facts,
+            words,
         } = reading;
         let file = ScannedFile {
             path: found.path,
@@ -300,6 +391,7 @@ impl Run<'_> {
             capabilities,
             partly_read: facts.is_some() && status != FileStatus::Analyzed,
             facts,
+            words,
         };
         (file, reused)
     }
@@ -310,7 +402,7 @@ impl Run<'_> {
             let language = languages::language_of_path(path).map(str::to_owned);
             (
                 None,
-                reading(language, evidence::unread(path, status, reason), None),
+                reading(language, evidence::unread(path, status, reason), None, None),
                 false,
             )
         };
@@ -342,12 +434,7 @@ impl Run<'_> {
             && let Some(reading) = cache::unpack(entry, &self.fingerprint)
         {
             if entry.size != found.size || entry.mtime_ms != found.mtime_ms {
-                let entry = CacheEntry {
-                    size: found.size,
-                    mtime_ms: found.mtime_ms,
-                    ..entry.clone()
-                };
-                self.store(entry);
+                self.store(cache::retimed(entry, (found.size, found.mtime_ms)));
             }
             return (Some(hash), reading, true);
         }
@@ -387,7 +474,11 @@ impl Run<'_> {
         let name = language.map(str::to_owned);
         let reader = language.and_then(|language| languages::reader(language, path));
         if reader.is_none() && language != Some("sql") {
-            return (reading(name, evidence::other(path, bytes), None), true);
+            let text = String::from_utf8_lossy(bytes);
+            return (
+                reading(name, evidence::other(path, bytes), None, Some(&text)),
+                true,
+            );
         }
         let text = match text {
             // Zero bytes are left in: some real sources hold them in texts.
@@ -395,48 +486,74 @@ impl Run<'_> {
             Err(error) => {
                 let at = error.valid_up_to();
                 let reason = format!("E_ENCODING: the content is not valid UTF-8 at byte {at}");
-                return (
-                    reading(name, evidence::undecodable(path, reason), None),
-                    true,
-                );
+                let assessment = evidence::undecodable(path, reason);
+                let text = String::from_utf8_lossy(bytes);
+                return (reading(name, assessment, None, Some(&text)), true);
             }
         };
-        let Some((grammar, language)) = reader else {
-            let found = sql::read(text);
-            let assessment = evidence::sql(&found.problems);
-            let facts = FileFacts {
-                sql: Some(found),
-                ..FileFacts::default()
-            };
-            return (reading(name, assessment, Some(facts)), true);
-        };
+        let language = language.unwrap_or_default();
         let limit = self.options.parse_timeout_ms;
         let start = Instant::now();
         let is_over = || start.elapsed() >= Duration::from_millis(limit) || (self.is_over)();
         // The last line of defence: nothing in here is meant to panic, but a
         // fault in one file must not end the host.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            extract(text, Grammar::get(grammar), language, &is_over)
+        let result = catch_unwind(AssertUnwindSafe(|| match reader {
+            Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, &is_over),
+            None => sql::read(text, &is_over).ok().map(|found| FileFacts {
+                sql: Some(found),
+                ..FileFacts::default()
+            }),
         }));
         let reason = match result {
             Ok(Some(facts)) => {
-                let assessment = match facts.syntax_error {
-                    None => evidence::code(FileStatus::Analyzed, None),
-                    Some(line) => evidence::failed_code(format!(
-                        "E_PARSE_SYNTAX: syntax error at line {line}; only the code outside of \
-                         the broken part was read"
-                    )),
-                };
-                return (reading(name, assessment, Some(facts)), true);
+                let assessment = assess(language, &facts);
+                return (reading(name, assessment, Some(facts), Some(text)), true);
             }
             Ok(None) => format!("E_PARSE_TIMEOUT: not read within {limit} ms"),
             Err(_) => "E_EXTRACT: a fault in the reader of this language".to_owned(),
         };
-        (reading(name, evidence::failed_code(reason), None), false)
+        let assessment = evidence::failed(language, reason);
+        (reading(name, assessment, None, Some(text)), false)
     }
 }
 
-fn reading(language: Option<String>, assessment: Assessment, facts: Option<FileFacts>) -> Reading {
+/// Says how far facts can be trusted.
+fn assess(language: &str, facts: &FileFacts) -> Assessment {
+    let repeated = facts
+        .repeated_ids()
+        .first()
+        .map(|at| facts.qualified_name(*at));
+    let repeated = repeated.or_else(|| {
+        let objects = facts.sql.iter().flat_map(|sql| &sql.objects);
+        let mut parts: Vec<&str> = objects.map(|one| one.part.as_str()).collect();
+        parts.sort_unstable();
+        let two = parts.windows(2).find(|two| two[0] == two[1])?;
+        Some(two[0].to_owned())
+    });
+    if let Some(id) = repeated {
+        let reason = format!("E_DUPLICATE_ID: two symbols have the id `{id}`");
+        return evidence::failed(language, reason);
+    }
+    match (&facts.sql, facts.syntax_error) {
+        (Some(sql), _) => evidence::sql(&sql.problems),
+        (None, None) => evidence::code(language, FileStatus::Analyzed, None),
+        (None, Some(line)) => evidence::failed(
+            language,
+            format!(
+                "E_PARSE_SYNTAX: syntax error at line {line}; only the code outside of the broken \
+                 part was read"
+            ),
+        ),
+    }
+}
+
+fn reading(
+    language: Option<String>,
+    assessment: Assessment,
+    facts: Option<FileFacts>,
+    text: Option<&str>,
+) -> Reading {
+    let words = Words::of_gap(&assessment, text);
     let Assessment {
         status,
         reason,
@@ -448,6 +565,7 @@ fn reading(language: Option<String>, assessment: Assessment, facts: Option<FileF
         reason,
         capabilities,
         facts,
+        words,
     }
 }
 

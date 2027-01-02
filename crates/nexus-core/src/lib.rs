@@ -23,6 +23,7 @@ mod facts;
 mod git;
 mod grammar;
 mod languages;
+mod rules;
 mod scan;
 mod sql;
 mod text;
@@ -33,12 +34,12 @@ pub use evidence::{Basis, Capabilities, Capability, Classification, FileStatus, 
 pub use facts::{
     Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
     ImportIndex, ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolIndex,
-    SymbolKind, TypeHint, TypeOrigin,
+    SymbolKind, TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 pub use languages::language_of_path;
 pub use scan::{
     DEFAULT_MAX_SOURCE_BYTES, DEFAULT_PARSE_TIMEOUT_MS, OnCache, OnProgress, ScanOptions,
-    ScanResult, ScanSummary, ScannedFile, scan,
+    ScanResult, ScanSummary, ScannedFile, Words, scan,
 };
 pub use sql::{
     SqlConstraint, SqlConstraintKind, SqlFacts, SqlKind, SqlObject, SqlReference, SqlRename,
@@ -57,6 +58,9 @@ pub struct LeftOut {
     pub status: FileStatus,
     /// Reason, for people.
     pub reason: String,
+    /// For a symbolic link: the path of the project it leads to, where the file
+    /// or folder is read. `None` when it leads to something that is not read.
+    pub target: Option<String>,
 }
 
 /// Why a scan gave no result.
@@ -99,6 +103,21 @@ impl ScanError {
             Self::Threads { .. } => "E_SCAN_THREADS",
             Self::Cancelled => "E_CANCELLED",
             Self::Deadline => "E_DEADLINE",
+        }
+    }
+
+    /// What to do about it, for people.
+    #[must_use]
+    pub fn fix(&self) -> &'static str {
+        match self {
+            Self::Root { .. } => "Name a folder that exists and that you may read",
+            Self::Git { .. } => {
+                "Run the named git command in the folder to see what is wrong. If it is only slow, \
+                 set CLEO_NEXUS_GIT_TIMEOUT_MS to a higher number of milliseconds"
+            }
+            Self::Threads { .. } => "Ask for fewer threads, or end other programs",
+            Self::Cancelled => "Start the scan again. What was read is in the cache",
+            Self::Deadline => "Allow more time, or scan again: what was read is in the cache",
         }
     }
 }

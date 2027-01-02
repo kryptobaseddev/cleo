@@ -29,8 +29,16 @@ impl Extract for Go {
                 import(cx, node);
                 return Step::Skip;
             }
-            // Types use no value.
-            K::TypeParameterList | K::TypeArguments | K::QualifiedType => return Step::Skip,
+            K::TypeIdentifier => use_type(cx, cx.text(node)),
+            K::QualifiedType => {
+                use_type(cx, cx.text(node));
+                return Step::Skip;
+            }
+            K::TypeParameterDeclaration => {
+                for name in names(cx, node) {
+                    cx.type_parameter(name);
+                }
+            }
             K::FunctionDeclaration | K::MethodDeclaration => function(cx, node, kind),
             K::FuncLiteral => {
                 let index = cx.anonymous(SymbolKind::Function, node);
@@ -190,6 +198,38 @@ fn is_path(text: &str) -> bool {
             .all(|one| one.is_alphanumeric() || matches!(one, '_' | '.'))
 }
 
+/// Types that are part of the language. No project declares them.
+const BUILT_IN: &[&str] = &[
+    "any",
+    "bool",
+    "byte",
+    "comparable",
+    "complex128",
+    "complex64",
+    "error",
+    "float32",
+    "float64",
+    "int",
+    "int16",
+    "int32",
+    "int64",
+    "int8",
+    "rune",
+    "string",
+    "uint",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uint8",
+    "uintptr",
+];
+
+fn use_type<'t>(cx: &mut Context<'t>, text: &'t str) {
+    if !BUILT_IN.contains(&text) {
+        cx.type_use(text, cx.type_position(), meaning::TYPE);
+    }
+}
+
 /// Names with a capital first letter are visible outside the package.
 fn mark_visibility(cx: &mut Context<'_>, index: u32, name: &str) {
     if name.starts_with(char::is_uppercase) {
@@ -218,13 +258,20 @@ fn import<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         }
         None => {
             let local = cx.name(package_name(text));
-            cx.import(ImportKind::Named, source, Some(whole), Some(local), node)
+            let index = cx.import(ImportKind::Named, source, Some(whole), Some(local), node);
+            // The standard library is named after its paths. Others need not be.
+            let is_standard = !text.split('/').next().unwrap_or("").contains('.');
+            if let Some(import) = cx.facts.imports.get_mut(index as usize) {
+                import.guessed = !is_standard;
+            }
+            index
         }
     };
 }
 
 /// Name that a package has by custom: the last step of its path without a
-/// version. The package itself may say another one.
+/// version, and without `go` in front or behind. The package itself may say
+/// another one.
 fn package_name(path: &str) -> &str {
     let is_version = |step: &str| {
         step.strip_prefix('v').is_some_and(|number| {
@@ -233,10 +280,13 @@ fn package_name(path: &str) -> &str {
     };
     let mut steps = path.rsplit('/').filter(|step| !is_version(step));
     let last = steps.next().unwrap_or(path);
-    match last.rsplit_once('.') {
-        Some((name, version)) if is_version(version) => name,
+    let last = match last.rsplit_once('.') {
+        Some((name, end)) if is_version(end) || end == "go" => name,
         _ => last,
-    }
+    };
+    let last = last.strip_suffix("-go").unwrap_or(last);
+    // A name cannot hold a dash.
+    last.rsplit('-').next().unwrap_or(last)
 }
 
 /// Names of a parameter, constant or variable declaration.
@@ -270,6 +320,7 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
     let index = cx.symbol(symbol_kind, name, node);
     mark_visibility(cx, index, text);
     if let Some(owner) = owner {
+        cx.handle_text(owner);
         cx.set_owner_type(index, owner);
     } else if kind == K::FunctionDeclaration {
         let scope = cx.frame.scope;
@@ -285,6 +336,25 @@ fn function<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
     signature(cx, node, index);
     cx.enter_function(index);
     declare_parameters(cx, node);
+    // `func (s *Set[T]) Add(...)` names the parameters of the type again.
+    let mut receiver = cx
+        .field(node, F::Receiver)
+        .and_then(|list| list.named_child(0))
+        .and_then(|receiver| cx.field(receiver, F::Type));
+    while let Some(written) = receiver.filter(|one| cx.kind(*one) != K::GenericType) {
+        receiver = written.named_child(0);
+    }
+    let arguments = receiver.and_then(|written| cx.field(written, F::TypeArguments));
+    for one in arguments.map(|list| cx.children(list)).unwrap_or_default() {
+        let name = if cx.kind(one) == K::TypeElem {
+            one.named_child(0)
+        } else {
+            Some(one)
+        };
+        if let Some(name) = name.filter(|name| cx.kind(*name) == K::TypeIdentifier) {
+            cx.type_parameter(name);
+        }
+    }
 }
 
 /// Stores parameters, result and body of a function.
@@ -334,6 +404,7 @@ fn type_spec<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
         K::InterfaceType if kind == K::TypeSpec => SymbolKind::Interface,
         _ => SymbolKind::TypeAlias,
     };
+    cx.handle(name_node);
     let index = cx.symbol(symbol_kind, name, node);
     mark_visibility(cx, index, text);
     cx.set_body(index, Some(body));
@@ -351,7 +422,7 @@ fn type_spec<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
             .map(|list| cx.children(list))
             .unwrap_or_default(),
         SymbolKind::Interface => cx.children(body),
-        _ => return,
+        _ => Vec::new(),
     };
     let saved = cx.frame;
     for member in members {
@@ -377,6 +448,8 @@ fn type_spec<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
         }
         cx.frame = saved;
     }
+    // The type parameters end with the type.
+    cx.open_scope(ScopeKind::Block, false);
 }
 
 fn field<'t>(cx: &mut Context<'t>, node: Node<'t>, owner: u32, index: u32) {
@@ -486,25 +559,55 @@ fn composite<'t>(cx: &mut Context<'t>, node: Node<'t>) {
     let Some(made) = cx.field(node, F::Type) else {
         return;
     };
-    if !matches!(
+    let is_named = matches!(
         cx.kind(made),
         K::TypeIdentifier | K::QualifiedType | K::GenericType
-    ) {
-        return;
+    );
+    if is_named && let Some(text) = bracket_type_name(cx.text(made)) {
+        cx.construct(text, None, node);
     }
-    let Some(text) = bracket_type_name(cx.text(made)) else {
-        return;
-    };
-    cx.construct(text, None, node);
-    let Some(body) = cx.field(node, F::Body) else {
-        return;
-    };
-    for element in cx.children(body) {
-        // The keys are fields of the type, not values of this place.
-        if let Some(key) = cx.field(element, F::Key).and_then(|key| key.named_child(0))
-            && cx.kind(key) == K::Identifier
-        {
-            cx.handle(key);
+    if let Some(body) = cx.field(node, F::Body) {
+        field_keys(cx, body, made);
+    }
+}
+
+/// Marks the keys that are fields of a struct: they are no values of this
+/// place. The keys of maps and lists are. `[]T{{a: 1}}` leaves out the inner
+/// `T`, so the type is followed inwards.
+fn field_keys<'t>(cx: &mut Context<'t>, body: Node<'t>, made: Node<'t>) {
+    let mut open = vec![(body, Some(made))];
+    while let Some((body, made)) = open.pop() {
+        let element = made.and_then(|made| match cx.kind(made) {
+            K::MapType => cx.field(made, F::Value),
+            K::SliceType | K::ArrayType | K::ImplicitLengthArrayType => cx.field(made, F::Element),
+            _ => None,
+        });
+        let element = element.map(|element| match cx.kind(element) {
+            K::PointerType => element.named_child(0).unwrap_or(element),
+            _ => element,
+        });
+        for one in cx.children(body) {
+            let (key, value) = match cx.kind(one) {
+                K::KeyedElement => (cx.field(one, F::Key), cx.field(one, F::Value)),
+                _ => (None, Some(one)),
+            };
+            let inner = |one: Option<Node<'t>>| {
+                let one = one?;
+                if cx.kind(one) == K::LiteralElement {
+                    one.named_child(0)
+                } else {
+                    Some(one)
+                }
+            };
+            let (key, value) = (inner(key), inner(value));
+            if element.is_none()
+                && let Some(key) = key.filter(|key| cx.kind(*key) == K::Identifier)
+            {
+                cx.handle(key);
+            }
+            if let Some(value) = value.filter(|value| cx.kind(*value) == K::LiteralValue) {
+                open.push((value, element));
+            }
         }
     }
 }
