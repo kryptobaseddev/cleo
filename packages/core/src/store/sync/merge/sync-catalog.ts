@@ -176,6 +176,11 @@ export interface SyncRowsTable extends SyncTableClass {
    * Present when a synced table has a foreign key to this one.
    */
   readonly onParentDelete?: ParentDeletePolicy;
+  /**
+   * Present when a row names a file: the column with the sha256 of its bytes,
+   * which a server must hold before it can serve the row to another device (T16535).
+   */
+  readonly file?: { readonly sha256: string };
   /** Without `uid`, which every table has, and without a device's own row number. */
   readonly uniqueKeys: readonly SyncUniqueKey[];
 }

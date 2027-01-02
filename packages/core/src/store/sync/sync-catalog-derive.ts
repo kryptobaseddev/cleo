@@ -67,6 +67,54 @@ const KEY_CLASHES: Readonly<
   },
 };
 
+/**
+ * The column with the sha256 of a body in the blob store
+ * (`.cleo/blobs/blobs/<sha256>`), for each table whose rows name one. Other
+ * hash columns only compare: what a publication last wrote, a stored row's text.
+ */
+export const FILE_COLUMNS: Readonly<Record<TableScope, Readonly<Record<string, string>>>> = {
+  project: {
+    docs_attachments: 'sha256',
+    // Every version of a document. Its readers resolve the body by this hash (T14329).
+    conduit_attachment_versions: 'content_hash',
+  },
+  global: {},
+};
+
+/** A column whose name reads like the hash of something (T16454). */
+const HASH_NAME = /sha|hash|digest|checksum/;
+
+/** Synced columns with a hash that names no body in the blob store: `column` in any table, or `table.column`. */
+const NOT_A_FILE: ReadonlySet<string> = new Set([
+  // Git commits.
+  'commit_sha',
+  'head_sha',
+  'merge_commit_sha',
+  'parent_shas',
+  'short_sha',
+  'tasks_commits.sha',
+  // The project a row belongs to.
+  'project_hash',
+  // The text of a row, to find the same text again.
+  'brain_decisions.content_hash',
+  'brain_learnings.content_hash',
+  'brain_observations.content_hash',
+  'brain_page_nodes.content_hash',
+  'brain_patterns.content_hash',
+  'tasks_task_acceptance_criteria.content_hash',
+  'tasks_evidence_ac_bindings.ac_text_hash',
+  // What was sent, received or run.
+  'tasks_token_usage.request_hash',
+  'tasks_token_usage.response_hash',
+  'tasks_playbook_runs.playbook_hash',
+  'agent_registry_agents.cant_sha256',
+  // A shell row: its versions name the bodies.
+  'conduit_attachments.content_hash',
+  // Bodies that another table's row names.
+  'conduit_doc_migration_ledger.legacy_sha256',
+  'docs_publications.last_blob_sha',
+]);
+
 interface ColumnRow {
   readonly name: string;
   readonly type: string;
@@ -338,8 +386,17 @@ function rowsTable(
     references,
     foreignKeys: foreignKeysOf(db, spec.table),
     ...(isParent && onParentDelete ? { onParentDelete } : {}),
+    ...(FILE_COLUMNS[scope][spec.table]
+      ? { file: { sha256: FILE_COLUMNS[scope][spec.table] } }
+      : {}),
     uniqueKeys: uniqueKeysOf(db, scope, def, spec, info, report),
   };
+  for (const [name, column] of Object.entries(table.columns)) {
+    if (column.onWire === false || !HASH_NAME.test(name)) continue;
+    if (table.file?.sha256 === name) continue;
+    if (NOT_A_FILE.has(name) || NOT_A_FILE.has(`${spec.table}.${name}`)) continue;
+    report(`${name} looks like a file's hash: add it to FILE_COLUMNS or NOT_A_FILE`);
+  }
   return table;
 }
 
@@ -396,6 +453,12 @@ function scopeCatalog(
     } else {
       report('its class syncs, but it has neither a row identity nor an exemption');
     }
+  }
+  for (const [name, column] of Object.entries(FILE_COLUMNS[scope])) {
+    const table = out[name];
+    const fact = table?.sync === 'rows' ? table.columns[column] : undefined;
+    if (!fact || fact.onWire === false)
+      problems.push(`${scope}.${name}: FILE_COLUMNS names ${column}, which does not travel`);
   }
   return out;
 }
