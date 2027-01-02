@@ -26,6 +26,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 vi.setConfig({ testTimeout: 30_000 });
 
@@ -37,7 +38,9 @@ async function setupDb(dir: string) {
   );
   closeBrainDb();
   await getBrainDb(dir);
-  return getBrainNativeDb(dir)!;
+  const db = getBrainNativeDb(dir)!;
+  nodesForRetrievals(db);
+  return db;
 }
 
 describe('STDP W2 — T679 functional tests (real SQLite, no mocks)', () => {

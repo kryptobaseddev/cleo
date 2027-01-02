@@ -44,6 +44,7 @@ import { type MemoryOutcome, trackMemoryUsage } from '../quality-feedback.js';
 import { type DerivedQualityResult, recomputeDerivedQualities } from '../quality-recompute.js';
 import { logRetrieval } from '../retrieval/log-retrieval.js';
 import { retrieveWithBudget } from '../retrieval/search.js';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 /**
  * The fixed time of every recompute. A recompute stamps `updated_at`, and
@@ -116,6 +117,7 @@ async function brain(root: string): Promise<DatabaseSync> {
   await getBrainDb(root);
   const db = getBrainNativeDb(root);
   if (!db) throw new Error('brain store not opened');
+  nodesForRetrievals(db);
   return db;
 }
 
@@ -608,6 +610,7 @@ describe('the other learning tables', () => {
 
   /** Two retrievals of the same pair, then one plasticity pass over them. */
   async function learnPair(root: string): Promise<void> {
+    await brain(root); // gives each logged entry its node
     await logRetrieval(root, QUERY, PAIR, 'find', 100);
     await logRetrieval(root, QUERY, PAIR, 'find', 100);
     await applyStdpPlasticity(root);

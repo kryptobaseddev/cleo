@@ -372,11 +372,12 @@ export async function extractNexusPairsFromRetrievalLog(
   const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
     './plasticity-pass.js'
   );
+  const { ownRetrievalsSql } = await import('./learned-links.js');
   const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.nexus });
   const rows = typedAll<RetrievalLogRow>(
     nativeDb.prepare(
       `SELECT id, entry_ids FROM brain_retrieval_log
-       WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 1000`,
+       WHERE id > ? AND created_at >= ?${ownRetrievalsSql(nativeDb)} ORDER BY id LIMIT 1000`,
     ),
     countedRetrievals(nativeDb, 'nexus').id,
     cutoff,

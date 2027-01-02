@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 let tempDir: string;
 let db: DatabaseSync;
@@ -39,6 +40,7 @@ describe('plasticity steps under a stop (T15928)', () => {
     const handle = getBrainNativeDb(tempDir);
     if (!handle) throw new Error('no brain handle');
     db = handle;
+    nodesForRetrievals(db);
   });
 
   afterEach(async () => {

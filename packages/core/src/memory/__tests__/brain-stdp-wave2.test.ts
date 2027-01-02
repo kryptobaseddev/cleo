@@ -33,6 +33,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 vi.setConfig({ testTimeout: 30_000 });
 
 import { vi } from 'vitest';
+import { nodesForRetrievals } from './helpers/retrieval-nodes.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -49,7 +50,9 @@ async function setupDb(dir: string) {
   );
   closeBrainDb();
   await getBrainDb(dir);
-  return getBrainNativeDb(dir)!;
+  const db = getBrainNativeDb(dir)!;
+  nodesForRetrievals(db);
+  return db;
 }
 
 /** Insert a brain_retrieval_log row using a relative timestamp expression. */
