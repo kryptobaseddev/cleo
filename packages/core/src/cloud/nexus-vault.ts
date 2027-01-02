@@ -1887,6 +1887,10 @@ async function ownMachineRows(t: VaultTarget): Promise<Record<string, number>> {
 const sectionRules = (t: VaultTarget): SectionRules =>
   t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
 
+/** The root of this store's section; the folder may not exist yet. */
+const sectionRootOf = (t: VaultTarget): string =>
+  t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
+
 /**
  * This store's section as a vault snapshot walks it: the section root, the
  * export's walk rules (so secrets, excluded directories and machine-local
@@ -1897,7 +1901,7 @@ function sectionScan(t: VaultTarget): {
   scan: SectionScan;
   primaryRel: string;
 } {
-  const sectionRoot = t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
+  const sectionRoot = sectionRootOf(t);
   return {
     sectionRoot,
     scan: scanSection(sectionRoot, sectionRules(t)),
@@ -5717,7 +5721,7 @@ async function restoreNexusVaultImpl(
           for (const p of snapshotGitTracked(manifest, t)) snapshotTracked.add(p);
           for (const [p, digest] of staged.files) snapshotFiles.set(p, digest);
           if ((keepUnsynced || editedHere.size > 0) && git.mode !== 'unknown') {
-            const sectionRoot = sectionScan(t).sectionRoot;
+            const sectionRoot = sectionRootOf(t);
             const snapshotRoot = manifest.projects[0]?.originalPath ?? null;
             for (const f of section?.files ?? []) {
               const here = path.join(sectionRoot, f.relPath);
