@@ -43,7 +43,7 @@ import type { ResolvedCredential } from '@cleocode/contracts/llm/resolved-creden
 import type { LanguageModel } from 'ai';
 import { getLogger } from '../logger.js';
 import { installAiSdkWarningHandler } from './ai-sdk-warnings.js';
-import { deriveApiWire } from './api-mode.js';
+import { defaultBaseUrlFor, deriveApiWire } from './api-mode.js';
 import { ConcreteSession } from './concrete-session.js';
 import { getKimiCodeMshHeaders } from './provider-registry/builtin/kimi-code.js';
 import { AnthropicTransport } from './transports/anthropic.js';
@@ -194,7 +194,9 @@ function buildChatCompletionsTransport(
   }
   return new ChatCompletionsTransport({
     apiKey: credential.token,
-    baseUrl: credential.baseUrl ?? undefined,
+    // Some callers pass no base URL. Without this default, the OpenAI SDK would
+    // send the provider's key to api.openai.com (gh#1216).
+    baseUrl: credential.baseUrl ?? defaultBaseUrlFor(provider) ?? undefined,
     defaultHeaders: Object.keys(defaultHeaders).length ? defaultHeaders : undefined,
     provider,
   });
