@@ -43,7 +43,7 @@ import { negatedFlag } from '../lib/negated-flag.js';
 import { isCiEnv } from '../lib/prompt-allowed.js';
 import { terminalSafe } from '../lib/terminal-safe.js';
 import { createUpgradeProgress } from '../progress.js';
-import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
+import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
 import { getWorkflowTemplatesDir } from './init.js';
 
 /**
@@ -179,6 +179,25 @@ const agentmbxSubcommand = defineCommand({
     if (!result.dryRun && !result.ok && result.plan.action !== 'absent') process.exitCode = 1;
   },
 });
+
+/**
+ * Print, for a person, the skipped upgrade actions that say why they were
+ * skipped: those are warnings, not routine skips (T16897). The storage
+ * pre-flight's reason is its routine explanation and is left out.
+ *
+ * @param actions - The upgrade result's actions.
+ */
+export function warnSkippedWithReason(
+  actions: Awaited<ReturnType<typeof runUpgrade>>['actions'],
+): void {
+  for (const action of actions) {
+    if (action.status !== 'skipped' || action.reason === undefined) continue;
+    if (action.action === 'storage_preflight') continue;
+    humanWarn(
+      `  ! ${action.action}: ${action.reason}${action.fix ? ` (next: ${action.fix})` : ''}`,
+    );
+  }
+}
 
 /**
  * Upgrade command — project and global data maintenance (storage migration,
@@ -378,6 +397,7 @@ export const upgradeCommand = defineCommand({
             `  ${action.status === 'error' ? '✗' : action.status === 'applied' ? '✓' : '-'} ${action.action}: ${action.details}`,
           );
         }
+        warnSkippedWithReason(result.actions);
         for (const change of result.fileChanges) {
           humanInfo(
             `  changed ${change.path}${change.backupPath ? ` (backup: ${change.backupPath})` : ' (created)'}`,

@@ -10,9 +10,9 @@
 /** A single repair action with status. */
 export interface RepairAction {
   action: string;
-  status: 'applied' | 'skipped' | 'preview';
+  status: 'applied' | 'skipped' | 'preview' | 'error';
   details: string;
-  /** Why a repair that had rows to change did not run. */
+  /** Why a repair that had rows to change did not run, or failed. */
   reason?: string;
   /** Rows a repair cleared, with the value each held, for audit and undo by hand. */
   receipt?: ReadonlyArray<{ id: string; completedAt: string }>;
@@ -110,6 +110,19 @@ export async function repairMissingCompletedAt(
   };
 }
 
+/**
+ * The message of a thrown value, with its cause: a failed query's own message
+ * is the SQL, and the store's reason is in the cause.
+ *
+ * @param err - What was thrown.
+ * @returns A one-line description.
+ */
+function failureText(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = err.cause instanceof Error ? err.cause.message : null;
+  return cause ? `${cause} (${err.message.split('\n')[0]})` : err.message;
+}
+
 /** Name of the action that reports the backup taken before a repair writes. */
 export const REPAIR_SNAPSHOT_ACTION = 'repair_snapshot';
 
@@ -148,7 +161,7 @@ async function snapshotBeforeRepair(cwd: string | undefined, keep?: string): Pro
       details: `Backed up the store as ${backup.backupId} before the first repair (restore: cleo restore backup --id ${backup.backupId})`,
     };
   } catch (err) {
-    return none(err instanceof Error ? err.message : String(err));
+    return none(failureText(err));
   }
 }
 
@@ -164,17 +177,21 @@ async function snapshotBeforeRepair(cwd: string | undefined, keep?: string): Pro
  *
  * @param cwd - Project directory.
  * @param dryRun - Count instead of writing.
+ * @param takenSnapshot - The `applied` backup action of {@link runAllRepairs}
+ *   in the same run, reused instead of a second backup.
  * @returns The action: its details give the counts and the backup, which is
  *   kept from rotation; its `receipt` lists each cleared task with the time it
- *   held. A `skipped` action with a `reason` had rows to clear and no backup.
+ *   held. A `skipped` action with a `reason` had rows to clear and no backup;
+ *   an `error` action failed while writing and lists what it had cleared.
  */
 export async function repairFalseCompletedAtOnCancelled(
   cwd: string | undefined,
   dryRun: boolean,
+  takenSnapshot?: RepairAction,
 ): Promise<RepairAction> {
   const { getDb } = await import('./store/sqlite.js');
   const { tasks } = await import('./store/tasks-schema.js');
-  const { sql } = await import('drizzle-orm');
+  const { and, inArray, sql } = await import('drizzle-orm');
   const db = await getDb(cwd);
   const action = 'clear_false_completed_at';
   const stamped = sql`${tasks.status} = 'cancelled' AND ${tasks.completedAt} IS NOT NULL AND ${tasks.cancelledAt} IS NOT NULL AND length(${tasks.completedAt}) > 10 AND length(${tasks.cancelledAt}) > 10 AND julianday(${tasks.completedAt}) > julianday(${tasks.cancelledAt})`;
@@ -198,19 +215,53 @@ export async function repairFalseCompletedAtOnCancelled(
   if (dryRun) {
     return { action, status: 'preview', details: `Would clear completedAt on ${counts}` };
   }
-  const snapshot = await snapshotBeforeRepair(cwd, 'before clear-false-completed-at');
+  const snapshot =
+    takenSnapshot?.status === 'applied'
+      ? takenSnapshot
+      : await snapshotBeforeRepair(cwd, 'before clear-false-completed-at');
   if (snapshot.status !== 'applied') {
     const details = `${snapshot.details}. Found ${counts}`;
     return { action, status: 'skipped', details, reason: details };
   }
-  await db.update(tasks).set({ completedAt: null }).where(stamped);
+
+  // Only the previewed tasks, and only while each still matches: the backup
+  // took time, and the receipt must list exactly what was cleared.
+  const previewed = new Map(affected.map((r) => [r.id, r.completedAt ?? '']));
+  const ids = [...previewed.keys()];
+  const cleared: string[] = [];
+  let failure: string | null = null;
+  try {
+    for (let at = 0; at < ids.length; at += CLEAR_CHUNK) {
+      const rows = await db
+        .update(tasks)
+        .set({ completedAt: null })
+        .where(and(inArray(tasks.id, ids.slice(at, at + CLEAR_CHUNK)), stamped))
+        .returning({ id: tasks.id });
+      cleared.push(...rows.map((r) => r.id));
+    }
+  } catch (err) {
+    failure = failureText(err);
+  }
+  const receipt = cleared.map((id) => ({ id, completedAt: previewed.get(id) ?? '' }));
+  const backup = `${snapshot.details}; it is kept from rotation`;
+  if (failure !== null) {
+    const details = `Clearing completedAt failed after ${cleared.length} of ${affected.length} task(s): ${failure}. ${backup}`;
+    return { action, status: 'error', details, reason: details, receipt };
+  }
+  const changed =
+    cleared.length === affected.length
+      ? ''
+      : ` ${cleared.length} were cleared; the others changed in the meantime.`;
   return {
     action,
     status: 'applied',
-    details: `Cleared completedAt on ${counts}. ${snapshot.details}; it is kept from rotation`,
-    receipt: affected.map((r) => ({ id: r.id, completedAt: r.completedAt ?? '' })),
+    details: `Cleared completedAt on ${counts}.${changed} ${backup}`,
+    receipt,
   };
 }
+
+/** Ids per UPDATE of {@link repairFalseCompletedAtOnCancelled}, below SQLite's variable limit. */
+const CLEAR_CHUNK = 500;
 
 /**
  * Run all repair functions.
@@ -218,7 +269,9 @@ export async function repairFalseCompletedAtOnCancelled(
  *
  * Every repair is previewed first. When one would change a row, the store is
  * backed up before the first write and the backup is named in a
- * `repair_snapshot` action; without a backup no repair writes (T16897).
+ * `repair_snapshot` action; without a backup no repair writes (T16897). A
+ * repair whose write throws is an `error` action; the repairs after it do not
+ * run, and the backup and the repairs before it stay in the result.
  *
  * Note: column-level schema repair was removed in T11527 — DDL is now owned
  * exclusively by the forward Drizzle migrations, not post-hoc `ensureColumns`.
@@ -230,7 +283,8 @@ export async function runAllRepairs(
   const preview = [await repairMissingSizes(cwd, true), await repairMissingCompletedAt(cwd, true)];
   if (dryRun || preview.every((a) => a.status !== 'preview')) return preview;
 
-  const snapshot = await snapshotBeforeRepair(cwd);
+  // Kept from rotation: taking it must never rotate an older backup out.
+  const snapshot = await snapshotBeforeRepair(cwd, 'before data repairs');
   if (snapshot.status !== 'applied') {
     return [
       snapshot,
@@ -247,9 +301,20 @@ export async function runAllRepairs(
       ),
     ];
   }
-  return [
-    snapshot,
-    await repairMissingSizes(cwd, false),
-    await repairMissingCompletedAt(cwd, false),
-  ];
+  // A write that throws keeps the backup and every earlier repair in the result.
+  const done: RepairAction[] = [snapshot];
+  const writes = [
+    ['fix_missing_sizes', repairMissingSizes],
+    ['fix_completed_at', repairMissingCompletedAt],
+  ] as const;
+  for (const [action, repair] of writes) {
+    try {
+      done.push(await repair(cwd, false));
+    } catch (err) {
+      const details = `${action} failed: ${failureText(err)}. ${snapshot.details}`;
+      done.push({ action, status: 'error', details, reason: details });
+      break;
+    }
+  }
+  return done;
 }

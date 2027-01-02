@@ -46,6 +46,7 @@ import {
   tryResolveCleoDir,
 } from './paths.js';
 import { readProjectInfoAtDirectory } from './project-scope.js';
+import type { RepairAction } from './repair.js';
 import {
   createUpgradeFileJournal,
   type UpgradeFileChange,
@@ -66,6 +67,7 @@ import { acquireLock, forceCheckpointBeforeOperation, type ReleaseFn } from './s
 import { describeSnapshotMiss } from './store/snapshot-gate.js';
 // applyPerfPragmas no longer needed here — openCleoDb applies SSoT pragmas (T9189)
 import {
+  assessLegacyJson,
   checkStorageMigration,
   findTaskStorePath,
   type PreflightResult,
@@ -282,7 +284,7 @@ export async function runUpgrade(
   // judged by content: an empty store takes the migration (its `tasks.db` is
   // imported when the store is next opened); otherwise the files stay and are
   // named, with whether the store holds every entry of theirs.
-  const legacyFiles = (
+  const legacyFileList = (
     [
       ['todo.json', preflight.details.todoJsonExists, preflight.details.todoJsonTaskCount],
       [
@@ -292,8 +294,9 @@ export async function runUpgrade(
       ],
       ['sessions.json', preflight.details.sessionsJsonExists, preflight.details.sessionsJsonCount],
     ] as const
-  )
-    .filter(([, exists]) => exists)
+  ).filter(([, exists]) => exists);
+  const legacyFileNames = legacyFileList.map(([name]) => name);
+  const legacyFiles = legacyFileList
     .map(([name, , count]) => `${name} (${count} ${count === 1 ? 'entry' : 'entries'})`)
     .join(', ');
   const maybeNotTakenOver = (why: string): UpgradeAction => {
@@ -307,48 +310,68 @@ export async function runUpgrade(
     };
   };
   let legacyJsonAction: UpgradeAction | null = null;
+  // Entries with an id that the live store lacks; `null` when there is no live store to ask.
+  let missingFromStore: number | null = null;
   if (legacyFiles.length > 0 && liveStoreExists) {
     needsMigration = false;
     try {
       const coverage =
         legacyRecordCount > 0
-          ? await legacyJsonCoverage(options.cwd, cleoDir)
-          : { covered: 0, storeTasks: 0 };
-      const missing = legacyRecordCount - coverage.covered;
+          ? await assessLegacyJson(options.cwd)
+          : { withId: 0, covered: 0, withoutId: 0, storeTasks: 0 };
+      const missing = coverage.withId - coverage.covered;
+      missingFromStore = missing;
+      const unchecked =
+        coverage.withoutId > 0
+          ? ` ${coverage.withoutId} entries have no id and could not be checked.`
+          : '';
       if (missing <= 0) {
         legacyJsonAction = {
           action: 'legacy_json_files',
           status: 'skipped',
-          details: `Old task files, all entry ids present in the store (ids compared, not contents): ${legacyFiles}. Nothing was deleted.`,
+          details: `Old task files, all entry ids present in the store (ids compared, not contents): ${legacyFiles}.${unchecked} Nothing was deleted.`,
         };
       } else if (coverage.storeTasks === 0 && !legacyDbExists) {
         // The migration writes `tasks.db`, which reaches `cleo.db` only through
         // the import on the next open. When that import is switched off or
-        // already sealed, migrating would leave a `tasks.db` nothing reads.
-        const { hasExodusCompleteMarker } = await import('./store/exodus/archive.js');
+        // sealed, migrating would leave a `tasks.db` nothing reads.
         const exodusOff = ['1', 'true'].includes(process.env.CLEO_DISABLE_EXODUS_ON_OPEN ?? '');
-        const blocked = exodusOff
-          ? 'CLEO_DISABLE_EXODUS_ON_OPEN is set, which switches off the import into cleo.db'
-          : hasExodusCompleteMarker('project', options.cwd)
-            ? 'this store is marked as already migrated, so it takes no further import'
-            : null;
+        let blocked: string | null = null;
+        if (exodusOff) {
+          blocked =
+            'CLEO_DISABLE_EXODUS_ON_OPEN is set, which switches off the import into cleo.db';
+        } else {
+          // Asked as the import itself asks (store path and handle), so a
+          // marker it would refuse is refused here too.
+          try {
+            const { hasExodusCompleteMarker } = await import('./store/exodus/archive.js');
+            const { getNativeDb } = await import('./store/sqlite.js');
+            const native = getNativeDb(getProjectRoot(options.cwd));
+            if (hasExodusCompleteMarker('project', options.cwd, storePath, native ?? undefined)) {
+              blocked = 'this store is sealed as already migrated, so it takes no further import';
+            }
+          } catch (err) {
+            blocked = `the migration marker of this store could not be read (${err instanceof Error ? err.message : String(err)})`;
+          }
+        }
         if (blocked === null) {
           needsMigration = true;
         } else {
-          const details = `Old task files hold ${missing} entries that are not in cleo.db, and they cannot be taken over: ${blocked}. Nothing was changed: ${legacyFiles}.`;
+          const paths = legacyFileNames.map((name) => join(cleoDir, name)).join(', ');
+          const details = `Old task files hold ${missing} entries that are not in cleo.db, and they cannot be taken over: ${blocked}. Nothing was changed; the files stay at ${paths}.`;
           legacyJsonAction = {
             action: 'storage_migration',
             status: 'error',
             details,
             fix: exodusOff
               ? 'Unset CLEO_DISABLE_EXODUS_ON_OPEN and run `cleo upgrade` again'
-              : 'Run `cleo doctor superseded-store`',
+              : 'No command takes these files over for such a store yet (tracked as T16888); keep the files.',
           };
           errors.push(details);
         }
       } else {
         legacyJsonAction = maybeNotTakenOver(
-          `${missing} of ${legacyRecordCount} entries are not in the store.`,
+          `${missing} of ${coverage.withId} entries are not in the store.${unchecked}`,
         );
       }
     } catch (err) {
@@ -362,13 +385,19 @@ export async function runUpgrade(
     );
   }
 
+  // What a pending migration is about, in words that hold beside a live store too.
+  const pendingMigration =
+    missingFromStore !== null
+      ? `${missingFromStore} entries in old task files are not in cleo.db (${legacyFiles})`
+      : preflight.summary;
+
   if (needsMigration) {
     if (isDryRun) {
       actions.push({
         action: 'storage_migration',
         status: 'preview',
-        details: preflight.summary,
-        fix: preflight.fix ?? undefined,
+        details: pendingMigration,
+        fix: 'cleo upgrade',
       });
     } else if (autoMigrate) {
       // Auto-migrate with SAFE backup-first approach.
@@ -686,11 +715,13 @@ export async function runUpgrade(
       }
     } else {
       // autoMigrate=false: just report
+      // T16897: said with a reason, so a caller that hides routine skips shows it.
       actions.push({
         action: 'storage_migration',
         status: 'skipped',
-        details: preflight.summary,
-        fix: preflight.fix ?? undefined,
+        details: pendingMigration,
+        reason: pendingMigration,
+        fix: 'cleo upgrade',
       });
     }
   } else {
@@ -712,9 +743,10 @@ export async function runUpgrade(
   if (migrated && liveStoreExists) {
     let lacking: string | null = null;
     try {
-      const coverage = await legacyJsonCoverage(options.cwd, cleoDir);
-      const missing = legacyRecordCount - coverage.covered;
-      if (missing > 0) lacking = `cleo.db still lacks ${missing} of ${legacyRecordCount} entries`;
+      // Like with like: entries with an id against the ids the store holds.
+      const coverage = await assessLegacyJson(options.cwd);
+      const missing = coverage.withId - coverage.covered;
+      if (missing > 0) lacking = `cleo.db still lacks ${missing} of ${coverage.withId} entries`;
     } catch (err) {
       lacking = `cleo.db could not be read afterwards (${err instanceof Error ? err.message : String(err)})`;
     }
@@ -723,6 +755,7 @@ export async function runUpgrade(
       migrated.details = `The old task files were migrated into ${legacyDbPath}, but ${lacking}. The old task files are untouched.`;
       migrated.fix = 'Run `cleo doctor superseded-store`';
       errors.push(migrated.details);
+      if (storageMigrationResult) storageMigrationResult.migrated = false;
     }
   }
 
@@ -731,31 +764,57 @@ export async function runUpgrade(
   options.onStep?.({ scope: 'project', phase: 'repairs' });
   const hasTaskStore = findTaskStorePath(options.cwd) !== null;
   if (hasTaskStore) {
+    // T16897: every result is kept as it returns, so a repair that throws
+    // later cannot drop a backup or a repair that was already applied.
+    const repairActions: RepairAction[] = [];
+    let thrown: string | null = null;
     try {
-      const { runAllRepairs } = await import('./repair.js');
-      const repairActions = await runAllRepairs(options.cwd, isDryRun);
-      // T16897: asked for by name only; it has its own backup and receipt.
+      const { repairFalseCompletedAtOnCancelled, runAllRepairs } = await import('./repair.js');
+      repairActions.push(...(await runAllRepairs(options.cwd, isDryRun)));
+      // Asked for by name only; it has its own receipt and reuses a backup just taken.
       if (options.clearFalseCompletedAt) {
-        const { repairFalseCompletedAtOnCancelled } = await import('./repair.js');
-        const cleared = await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun);
-        // Asked for by name: when it had rows to clear and did not run, the run failed.
-        if (cleared.status === 'skipped' && cleared.reason !== undefined) {
-          actions.push({ ...cleared, status: 'error' });
-          errors.push(cleared.reason);
-        } else {
-          repairActions.push(cleared);
-        }
+        const snapshot = repairActions.find(
+          (a) => a.action === 'repair_snapshot' && a.status === 'applied',
+        );
+        repairActions.push(
+          await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun, snapshot),
+        );
       }
-      actions.push(...repairActions);
     } catch (err) {
-      // T16897: a repair that could not run is said, never left silently empty.
-      actions.push({
-        action: 'structural_repairs',
-        status: 'skipped',
-        details: 'The structural repairs did not run',
-        reason: `structural repairs failed: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      thrown = err instanceof Error ? err.message : String(err);
     }
+    for (const ra of repairActions) {
+      // The repair asked for by name fails the run when it had rows to clear and did not run.
+      const refused =
+        ra.action === 'clear_false_completed_at' &&
+        ra.status === 'skipped' &&
+        ra.reason !== undefined;
+      if (ra.status === 'error' || refused) {
+        actions.push({ ...ra, status: 'error' });
+        errors.push(ra.reason ?? ra.details);
+      } else {
+        actions.push(ra);
+      }
+    }
+    if (thrown !== null) {
+      const wrote = repairActions.some((a) => a.status === 'applied');
+      if (wrote || options.clearFalseCompletedAt) {
+        const details = `A repair failed${wrote ? ' after the store was changed' : ''}: ${thrown}`;
+        actions.push({ action: 'structural_repairs', status: 'error', details });
+        errors.push(details);
+      } else {
+        actions.push({
+          action: 'structural_repairs',
+          status: 'skipped',
+          details: 'The structural repairs did not run',
+          reason: `structural repairs failed: ${thrown}`,
+        });
+      }
+    }
+  } else if (options.clearFalseCompletedAt) {
+    const details = `--clear-false-completed-at found no task store in ${cleoDir}, so nothing could be cleared`;
+    actions.push({ action: 'clear_false_completed_at', status: 'error', details });
+    errors.push(details);
   }
 
   // ── Step 2a: Sequence state migration (.sequence/.sequence.json -> SQLite) ──
@@ -1896,69 +1955,6 @@ function unreadableCleoDir(cwd: string | undefined): { path: string; code: strin
     const code = err instanceof Error && 'code' in err ? String(err.code) : 'unreadable';
     return { path: cleoDir, code };
   }
-}
-
-/**
- * Ids of the records a legacy JSON file holds under the given keys. A missing
- * or unreadable file holds none, as the storage pre-flight counts it.
- *
- * @param path - The JSON file.
- * @param keys - Candidate array keys; the first one present is read.
- * @returns The string ids found.
- */
-function legacyRecordIds(path: string, keys: readonly string[]): string[] {
-  if (!existsSync(path)) return [];
-  let data: unknown;
-  try {
-    data = JSON.parse(readFileSync(path, 'utf-8'));
-  } catch {
-    return [];
-  }
-  if (typeof data !== 'object' || data === null) return [];
-  for (const key of keys) {
-    const list: unknown = Reflect.get(data, key);
-    if (!Array.isArray(list)) continue;
-    const ids: string[] = [];
-    for (const item of list) {
-      const id: unknown =
-        typeof item === 'object' && item !== null ? Reflect.get(item, 'id') : null;
-      if (typeof id === 'string') ids.push(id);
-    }
-    return ids;
-  }
-  return [];
-}
-
-/**
- * Compare the legacy JSON records with the live store (T16897).
- *
- * @param cwd - Project directory.
- * @param cleoDir - The project's `.cleo` directory.
- * @returns How many legacy task and session records the store holds, and how
- *   many tasks the store holds in all.
- */
-async function legacyJsonCoverage(
-  cwd: string | undefined,
-  cleoDir: string,
-): Promise<{ covered: number; storeTasks: number }> {
-  const { getDb } = await import('./store/sqlite.js');
-  const { sessions, tasks } = await import('./store/tasks-schema.js');
-  const db = await getDb(cwd);
-  const storeTaskIds = new Set((await db.select({ id: tasks.id }).from(tasks)).map((r) => r.id));
-  const storeSessionIds = new Set(
-    (await db.select({ id: sessions.id }).from(sessions)).map((r) => r.id),
-  );
-  const taskIds = [
-    ...legacyRecordIds(join(cleoDir, 'todo.json'), ['tasks']),
-    ...legacyRecordIds(join(cleoDir, 'todo-archive.json'), ['tasks', 'archivedTasks']),
-  ];
-  const sessionIds = legacyRecordIds(join(cleoDir, 'sessions.json'), ['sessions']);
-  return {
-    covered:
-      taskIds.filter((id) => storeTaskIds.has(id)).length +
-      sessionIds.filter((id) => storeSessionIds.has(id)).length,
-    storeTasks: storeTaskIds.size,
-  };
 }
 
 /**

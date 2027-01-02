@@ -101,7 +101,7 @@ vi.mock('../../renderers/index.js', async (importOriginal) => ({
   humanWarn: vi.fn(),
 }));
 
-import { cliOutput } from '../../renderers/index.js';
+import { cliOutput, humanWarn } from '../../renderers/index.js';
 import { checkCommand } from '../check.js';
 import { docsViewerSubcommands } from '../docs-viewer.js';
 import { doctorDbSubstrateCommand } from '../doctor-db-substrate.js';
@@ -300,6 +300,34 @@ describe('cleo self-update --post-update --no-auto-upgrade', () => {
   it('runs the post-update structural upgrade without the flag', async () => {
     await runParsed(selfUpdateCommand, ['--post-update', '--no-check-projects', '--json']);
     expect(mockRunUpgrade).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a skipped action that says why, though nothing was applied (T16897)', async () => {
+    mockRunUpgrade.mockResolvedValueOnce({
+      ...UPGRADE_OK,
+      actions: [
+        {
+          action: 'storage_preflight',
+          status: 'skipped',
+          details: 'SQLite storage active',
+          reason: 'SQLite DB exists and is accessible',
+        },
+        {
+          action: 'storage_migration',
+          status: 'skipped',
+          details: '2 entries in old task files are not in cleo.db',
+          reason: '2 entries in old task files are not in cleo.db',
+          fix: 'cleo upgrade',
+        },
+      ],
+    });
+
+    await runParsed(selfUpdateCommand, ['--post-update', '--no-check-projects', '--json']);
+
+    const warned = vi.mocked(humanWarn).mock.calls.map((call) => String(call[0]));
+    expect(warned).toEqual([
+      '  ! storage_migration: 2 entries in old task files are not in cleo.db (next: cleo upgrade)',
+    ]);
   });
 });
 
