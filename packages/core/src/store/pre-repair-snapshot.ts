@@ -239,6 +239,29 @@ export function rotateMigrationSnapshots(backupDir: string): void {
   applyBackupByteCap(backupDir);
 }
 
+/** Tables every open writes, so they say nothing about a change of the store. */
+const OPEN_TABLES = new Set<string>([WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE]);
+
+const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
+
+/**
+ * Take the lock entry of this process out of a copy. It was current when the copy was made, so the
+ * first command after a restore would wait for it.
+ */
+function dropOpenRecords(nativeDb: DatabaseSync, copy: string): void {
+  nativeDb.exec(`ATTACH DATABASE '${copy.replaceAll("'", "''")}' AS cleo_copy`);
+  try {
+    const tables = nativeDb
+      .prepare("SELECT name FROM cleo_copy.sqlite_schema WHERE type = 'table'")
+      .all()
+      .map((table) => String(table['name']));
+    for (const table of tables)
+      if (OPEN_TABLES.has(table)) nativeDb.exec(`DELETE FROM cleo_copy.${quoted(table)}`);
+  } finally {
+    nativeDb.exec('DETACH DATABASE cleo_copy');
+  }
+}
+
 /**
  * Take a planned migration snapshot: check the space, create the backup
  * directory, `VACUUM INTO` the snapshot, write its sidecar, rotate the
@@ -276,6 +299,7 @@ export function writeMigrationSnapshot(
   try {
     rmSync(temp, { force: true });
     nativeDb.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
+    dropOpenRecords(nativeDb, temp);
     syncCopy(temp);
     // The sidecar first: a restore finds a copy by its sidecar, so one without it would be lost.
     writeBackupSidecar(plan.backupDir, {
@@ -297,11 +321,6 @@ export function writeMigrationSnapshot(
   if (options.rotate !== false) rotateMigrationSnapshots(plan.backupDir);
   return plan.snapshotPath;
 }
-
-/** Tables every open writes, so they say nothing about a change of the store. */
-const OPEN_TABLES = new Set<string>([WRITER_LEASES_TABLE, WRITER_QUEUE_TABLE]);
-
-const quoted = (name: string): string => `"${name.replaceAll('"', '""')}"`;
 
 /**
  * Whether a store still has the schema and every row of a copy of it. Each row is looked up in the

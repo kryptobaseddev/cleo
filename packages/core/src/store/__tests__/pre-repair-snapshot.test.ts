@@ -321,8 +321,8 @@ describe.each([
     raw(file, (db) => db.exec(`INSERT INTO ${table} VALUES ('after the failure')`));
     const restored = await restoreBackupById(project, { backupId: id, scope, cwd: project });
     expect(restored.store).toMatchObject({ restored: true, scope });
-    // The copy was made under the lease of this process, which ended long ago in real life.
-    raw(file, (db) => db.exec(`UPDATE ${WRITER_LEASES_TABLE} SET active = 0`));
+    // This process still runs, and the copy was made under its lock: nothing waits for that.
+    expect(raw(file, (db) => db.prepare(`SELECT * FROM ${WRITER_LEASES_TABLE}`).all())).toEqual([]);
     expect(raw(file, (db) => db.prepare(`SELECT * FROM ${table}`).all())).toEqual([]);
 
     // Once it works, the rotation runs.
