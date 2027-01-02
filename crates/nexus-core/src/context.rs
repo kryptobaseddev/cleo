@@ -599,6 +599,7 @@ impl<'t> Context<'t> {
             owner: index_or_none(self.frame.owner),
             owner_type: None,
             exported: self.frame.exported,
+            in_object: false,
             start_line: 0,
             end_line: 0,
             start: start as u32,
@@ -653,6 +654,12 @@ impl<'t> Context<'t> {
         if let Some(symbol) = self.symbol_mut(index) {
             symbol.owner = Some(owner);
             symbol.owner_type = None;
+        }
+    }
+
+    pub(crate) fn set_in_object(&mut self, index: u32) {
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.in_object = true;
         }
     }
 

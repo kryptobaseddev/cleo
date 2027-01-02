@@ -340,7 +340,10 @@ impl<'s> Resolver<'s> {
             found.entry(name).or_insert_with(|| {
                 let written = facts.name(name);
                 match index.group(file) {
-                    Group::JavaScript => paths.javascript(index, file, written),
+                    Group::JavaScript => match paths.javascript(index, file, written) {
+                        Seen::Outside => self.ambient(written),
+                        seen => seen,
+                    },
                     Group::Python => paths.python(index, file, written),
                     Group::Go => paths.go(written),
                     Group::C => paths.include(index, file, written),
@@ -351,6 +354,22 @@ impl<'s> Resolver<'s> {
             });
         }
         found
+    }
+
+    /// `declare module 'name' { ... }` says what a module from outside gives.
+    fn ambient(&self, name: &str) -> Seen {
+        let index = &self.index;
+        let all = index
+            .free
+            .get(Group::JavaScript as u32, index.name_id(name));
+        let blocks: Vec<u32> = all
+            .filter(|one| index.kind(*one) == SymbolKind::Module)
+            .collect();
+        if blocks.is_empty() {
+            Seen::Outside
+        } else {
+            Seen::Symbols(blocks)
+        }
     }
 
     /// Module that a written path of a file leads to.
@@ -970,6 +989,18 @@ impl<'s> Resolver<'s> {
             Seen::JavaPackage(path) => self.java_child(path, self.index.text(name)),
             Seen::RustModule(at) => self.item_in(*at, name, trail),
             Seen::Outside => Seen::Outside,
+            // A declared module. It may only add to one that is real.
+            Seen::Symbols(blocks) => {
+                let found = blocks
+                    .iter()
+                    .flat_map(|one| self.index.members.get(*one, name));
+                let found: Vec<u32> = found.collect();
+                if found.is_empty() {
+                    Seen::Outside
+                } else {
+                    Seen::Symbols(found)
+                }
+            }
             Seen::Files(_) => open(OpenReason::ManyModules),
             Seen::Open(reason) => open(*reason),
             _ => open(OpenReason::NotInModule),

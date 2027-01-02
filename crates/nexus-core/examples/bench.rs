@@ -311,6 +311,15 @@ fn hidden(root: &Path, scan: &ScanResult) -> Result<(), Box<dyn Error>> {
             continue;
         }
         nobody += 1;
+        let doubts = graph.doubts(scan, at as u32);
+        if !(doubts.open.is_empty()
+            && doubts.files.is_empty()
+            && doubts.through.is_empty()
+            && doubts.unread.is_empty()
+            && !doubts.has_outside_parent)
+        {
+            continue;
+        }
         if let Some((count, first)) = asked.get(name) {
             list.push(format!(
                 "{:?} {}:{} {name}: {count} uses, {first}",

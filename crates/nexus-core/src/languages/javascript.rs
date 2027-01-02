@@ -469,7 +469,13 @@ fn function<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>, kin
         cx.symbol(SymbolKind::Function, text, node)
     } else {
         match named_by(cx, node) {
-            Some(NamedBy::Path(kind)) => cx.symbol_at_prefix(kind, node),
+            Some(NamedBy::Path(kind)) => {
+                let index = cx.symbol_at_prefix(kind, node);
+                if kind == SymbolKind::Function {
+                    cx.set_in_object(index);
+                }
+                index
+            }
             Some(NamedBy::Variable(name, scope)) => {
                 let text = cx.name(cx.text(name));
                 declared_as = Some((scope, text, name.start_byte()));
@@ -727,6 +733,9 @@ fn method<'t>(cx: &mut Context<'t>, node: Node<'t>, kind: K) {
         _ => SymbolKind::Function,
     };
     let index = cx.symbol(symbol_kind, name, node);
+    if !in_type {
+        cx.set_in_object(index);
+    }
     let body = cx.field(node, F::Body);
     cx.set_body(index, body);
     cx.set_return_type(index, cx.field(node, F::ReturnType));

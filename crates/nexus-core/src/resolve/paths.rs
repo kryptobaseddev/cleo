@@ -53,6 +53,12 @@ pub(crate) fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
+/// Path without its ending, which has two steps in `.d.ts`.
+pub(crate) fn without_ending(path: &str) -> &str {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    stem.strip_suffix(".d").unwrap_or(stem)
+}
+
 /// A folder and those above it, up to the root.
 fn above(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |path| (!path.is_empty()).then(|| folder(path)))

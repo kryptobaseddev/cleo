@@ -249,6 +249,15 @@ impl<'s> Reader<'_, 's> {
             Seen::File(file) => {
                 self.edge(source, Aim::File(*file), EdgeKind::Imports, found, place);
             }
+            Seen::Symbols(blocks) => {
+                for block in blocks {
+                    let file = self.index.file(*block);
+                    if file != self.file {
+                        let target = Aim::File(file);
+                        self.edge(source.clone(), target, EdgeKind::Imports, found, place);
+                    }
+                }
+            }
             Seen::GoPackage(_) | Seen::JavaPackage(_) => {
                 for file in self.resolver.files_of_package(seen) {
                     if file != self.file {
@@ -946,6 +955,31 @@ pub(crate) fn inherited<'s>(resolver: &Resolver<'s>) -> Found<'s> {
         })
         .collect();
     edges.extend(implied.into_iter().flatten());
+    // `const deps: Deps = { run() {} }`: who calls `run` of `Deps` may call it.
+    let of_typed_object = |one: u32| {
+        let (front, name) = index.part(one).split_once('.')?;
+        let file = index.file(one);
+        let holder = index.top.get(file, index.name_id(front)).next()?;
+        let holder = index.symbols[holder as usize];
+        let hint = holder
+            .value_type
+            .filter(|hint| hint.origin == TypeOrigin::Written)?;
+        let at = At::new(None, holder.start);
+        let value = resolver.typed(file, hint, at, 0);
+        if !matches!(value, Seen::Instance(_)) {
+            return None;
+        }
+        match resolver.step(&value, name, Want::Call, 0).0 {
+            Seen::Symbols(list) if list.len() == 1 => {
+                let kind = EdgeKind::MethodImplements;
+                Some(edge(one, list[0], kind, Evidence::KnownType))
+            }
+            _ => None,
+        }
+    };
+    let objects = (0..index.symbols.len() as u32).into_par_iter();
+    let objects = objects.filter(|one| index.symbols[*one as usize].in_object);
+    edges.par_extend(objects.filter_map(of_typed_object));
     Found {
         edges,
         ..Found::default()

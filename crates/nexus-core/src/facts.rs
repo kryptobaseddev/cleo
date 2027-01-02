@@ -133,6 +133,9 @@ pub struct Symbol {
     pub owner_type: Option<NameId>,
     /// Visible outside its file, by the rule of the language.
     pub exported: bool,
+    /// Its name is a property of an object, as in `{ run() {} }`, and no name
+    /// that code around it can use.
+    pub in_object: bool,
     /// First line.
     pub start_line: u32,
     /// Last line.
@@ -681,6 +684,7 @@ mod tests {
             owner,
             owner_type: None,
             exported: false,
+            in_object: false,
             start_line: 1,
             end_line: 1,
             start: 0,

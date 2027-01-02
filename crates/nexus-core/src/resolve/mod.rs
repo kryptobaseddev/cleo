@@ -25,7 +25,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::facts::{Place, SymbolKind};
+use crate::facts::{FileFacts, Place, Symbol, SymbolKind};
 use crate::words::Words;
 use crate::{ScanError, ScanResult};
 use index::{Group, Index, NONE};
@@ -515,12 +515,20 @@ impl Graph {
         }
     }
 
-    fn symbol<'s>(&self, scan: &'s ScanResult, node: u32) -> Option<(&'s str, SymbolKind)> {
+    fn facts_symbol<'s>(
+        &self,
+        scan: &'s ScanResult,
+        node: u32,
+    ) -> Option<(&'s FileFacts, &'s Symbol)> {
         let Node::Symbol(file, symbol) = self.nodes.get(node as usize)? else {
             return None;
         };
         let facts = scan.files.get(*file as usize)?.facts.as_ref()?;
-        let symbol = facts.symbols.get(*symbol as usize)?;
+        Some((facts, facts.symbols.get(*symbol as usize)?))
+    }
+
+    fn symbol<'s>(&self, scan: &'s ScanResult, node: u32) -> Option<(&'s str, SymbolKind)> {
+        let (facts, symbol) = self.facts_symbol(scan, node)?;
         Some((facts.name(symbol.name), symbol.kind))
     }
 
@@ -547,8 +555,12 @@ impl Graph {
             .map(|edge| (edge.target, edge.source))
             .collect();
         let owner = owners.get(&node).copied();
+        let in_object = self
+            .facts_symbol(scan, node)
+            .is_some_and(|one| one.1.in_object);
         let shape = match owner {
             _ if spaces::is_type(kind) => Shape::Type,
+            _ if in_object => Shape::Member,
             Some(_) => Shape::Member,
             None => Shape::Free,
         };
@@ -582,10 +594,22 @@ impl Graph {
             owner.is_some_and(|(_, kind)| kind == SymbolKind::Interface)
         };
         let may_stand_in = shape == Shape::Member && is_loose;
-        // In C a header announces what another file defines.
-        let is_announced = shape != Shape::Member && group == Group::C;
+        // In C a header announces what another file defines. In TypeScript a file
+        // of types does so for the one of the same name.
+        let path = |node: u32| {
+            let file = self
+                .file_of(node)
+                .and_then(|at| scan.files.get(at as usize));
+            file.map_or("", |file| file.path.as_str())
+        };
+        let is_beside = |other: u32| {
+            let (one, other) = (path(node), path(other));
+            one != other && paths::without_ending(one) == paths::without_ending(other)
+        };
+        let is_announced = shape != Shape::Member;
         doubts.through.extend(same.iter().copied().filter(|other| {
             let is_twin = is_announced
+                && (group == Group::C || (group == Group::JavaScript && is_beside(**other)))
                 && !owners.contains_key(other)
                 && self.symbol(scan, *other).is_some_and(|one| one.1 == kind);
             *other != node && (is_twin || (may_stand_in && of_interface(*other)))
@@ -602,6 +626,11 @@ fn unread(group: Group, shape: Shape, kind: SymbolKind) -> Option<&'static str> 
         (Group::C | Group::Ruby, Shape::Type) => Some("Uses of types are not read"),
         (Group::JavaScript, Shape::Member) if kind == SymbolKind::Property => {
             Some("Keys of object literals are not read as uses of a property")
+        }
+        (Group::JavaScript, Shape::Member)
+            if matches!(kind, SymbolKind::Function | SymbolKind::Class) =>
+        {
+            Some("A function in an object can be called through the object")
         }
         (Group::Python, Shape::Member) if kind == SymbolKind::Property => {
             Some("Names of arguments are not read as uses of a property")

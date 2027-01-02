@@ -261,6 +261,52 @@ fn modules_that_are_brought_in_on_the_spot_are_followed() {
 }
 
 #[test]
+fn objects_and_declared_modules_hide_no_use() {
+    let all = resolved(&[
+        (
+            "deps.ts",
+            "export interface Deps { run(): void }
+export const deps: Deps = { run() {} };
+export function make() { return { stop: () => 1 }; }
+export function start(x: Deps) { x.run(); }
+",
+        ),
+        (
+            "types/far.d.ts",
+            "declare module 'far' { export function go(): void; }\n",
+        ),
+        (
+            "types/more.d.ts",
+            "declare module 'far' { export const more: number; }\n",
+        ),
+        ("a.ts", "import { go, other } from 'far';\ngo(); other();\n"),
+        ("twin.js", "export function both() {}\n"),
+        ("twin.d.ts", "export function both(): void;\n"),
+        ("b.ts", "import { both } from './twin.js';\nboth();\n"),
+    ]);
+    assert_has(
+        &all.edges(),
+        &[
+            "deps.ts::deps.run method_implements deps.ts::Deps.run 80",
+            "a.ts imports types/far.d.ts 100",
+            "a.ts calls types/far.d.ts::far.go 90",
+            "b.ts calls twin.d.ts::both 90",
+        ],
+    );
+    let doubts = |id: &str| all.graph.doubts(&all.scan, all.node(id));
+    assert!(!doubts("deps.ts::make.stop").unread.is_empty());
+    assert_eq!(
+        doubts("deps.ts::deps.run").through,
+        [all.node("deps.ts::Deps.run")]
+    );
+    assert_eq!(
+        doubts("twin.js::both").through,
+        [all.node("twin.d.ts::both")]
+    );
+    assert!(all.open().is_empty(), "{:#?}", all.open());
+}
+
+#[test]
 fn a_variable_is_no_module_in_rust() {
     let all = resolved(&[
         (
