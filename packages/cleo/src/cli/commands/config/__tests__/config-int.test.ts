@@ -41,9 +41,9 @@ import { configValidateCommand } from '../validate.js';
 
 // T16792: stands in for the file check of a published package; the file stays.
 const build = vi.hoisted(() => ({ installed: false }));
-vi.mock('@cleocode/core/memory/pilot/akb-engine-file.js', async (importOriginal) => {
+vi.mock('@cleocode/core/memory/pilot/akb-engine-place.js', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('@cleocode/core/memory/pilot/akb-engine-file.js')>();
+    await importOriginal<typeof import('@cleocode/core/memory/pilot/akb-engine-place.js')>();
   return { ...actual, hasAkbEngine: () => !build.installed && actual.hasAkbEngine() };
 });
 

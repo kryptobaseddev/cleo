@@ -41,7 +41,7 @@ vi.mock('@cleocode/core/project-scope', async (importOriginal) => {
 
 // T16792: what `config show` loads only for akb. A factory runs when its module is first loaded.
 const loaded = vi.hoisted((): string[] => []);
-vi.mock('@cleocode/core/memory/pilot/akb-engine-file.js', () => {
+vi.mock('@cleocode/core/memory/pilot/akb-engine-place.js', () => {
   loaded.push('akb-engine');
   return { hasAkbEngine: () => false };
 });

@@ -34,8 +34,8 @@ vi.mock('node:fs', async (importOriginal) => {
 
 // T16792: stands in for the file check of a published package; the file stays.
 const build = vi.hoisted(() => ({ installed: false }));
-vi.mock('../memory/pilot/akb-engine-file.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../memory/pilot/akb-engine-file.js')>();
+vi.mock('../memory/pilot/akb-engine-place.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../memory/pilot/akb-engine-place.js')>();
   return { ...actual, hasAkbEngine: () => !build.installed && actual.hasAkbEngine() };
 });
 

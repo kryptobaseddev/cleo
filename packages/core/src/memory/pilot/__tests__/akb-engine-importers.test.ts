@@ -1,7 +1,7 @@
 /**
  * Nothing that ships runs the AKB engine or the export that uses it, so nothing
  * loads them at startup (T16148, T16181). The config reader never imports the
- * loader: when `brain.backend` is `akb`, it asks `akb-engine-file.ts` whether the
+ * loader: when `brain.backend` is `akb`, it asks `akb-engine-place.ts` whether the
  * file is there (T16792).
  *
  * @task T16148
@@ -39,7 +39,7 @@ it('the loader and its types are named by the config reader, the export and its 
     'packages/contracts/src/memory/akb-read.ts',
     'packages/core/src/config.ts',
     'packages/core/src/memory/pilot/akb-compare.ts',
-    'packages/core/src/memory/pilot/akb-engine-file.ts',
+    'packages/core/src/memory/pilot/akb-engine-place.ts',
     'packages/core/src/memory/pilot/akb-engine.ts',
     'packages/core/src/memory/pilot/akb-export.ts',
     'packages/core/src/memory/pilot/akb-proof.ts',

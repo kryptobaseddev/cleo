@@ -45,7 +45,7 @@ import type {
   AkbStore,
   AkbTables,
 } from '@cleocode/contracts/memory/akb-engine.js';
-import { AKB_ENGINE_FILE } from './akb-engine-file.js';
+import { AKB_ENGINE_FILE } from './akb-engine-place.js';
 
 /** Trusted pin, kept in code so that it cannot change together with the file. */
 const SHA256 = '9b42c2688165548ae928cdfe0f6da5039715444a81ee9c8e14c74a259e9bae96';

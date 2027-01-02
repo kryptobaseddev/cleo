@@ -34,7 +34,7 @@ import { loadAkbEngine } from '../akb-engine.js';
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
 /** Where the engine lies. The loader imports it under this name without the ending `.ts`. */
-const PLACE = 'src/memory/pilot/akb-engine-file';
+const PLACE = 'src/memory/pilot/akb-engine-place';
 const ENGINE = 'vendor/akb/engine-file.mjs';
 const BYTES = 1_235_360;
 

@@ -3,7 +3,7 @@
  * reader can ask whether it is there without loading the code that runs it.
  *
  * @task T16792
- * @module memory/pilot/akb-engine-file
+ * @module memory/pilot/akb-engine-place
  */
 
 import { existsSync } from 'node:fs';
