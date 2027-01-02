@@ -137,7 +137,7 @@ describe('Session Context Safety (T5122)', () => {
   // =========================================================================
 
   describe('session.find returns minimal records', () => {
-    it('returns only id, name, status, startedAt, scope fields', async () => {
+    it('returns only id, name, status, startedAt, scope and recorded identity fields', async () => {
       const sessions = [
         makeSession({
           id: 'ses-1',
@@ -157,6 +157,19 @@ describe('Session Context Safety (T5122)', () => {
           id: 'ses-3',
           name: 'Gamma',
         }),
+        makeSession({
+          id: 'ses-4',
+          name: 'Delta',
+          parentSessionId: 'ses-1',
+          agentHandle: 'delta',
+          agentIdentifier: 'agent-008',
+        }),
+        makeSession({
+          id: 'ses-5',
+          name: 'Epsilon',
+          agentHandle: 'epsilon',
+          agentIdentifier: 'epsilon',
+        }),
       ];
 
       mockLoadSessions.mockResolvedValue(sessions);
@@ -164,12 +177,16 @@ describe('Session Context Safety (T5122)', () => {
       const result = await sessionFind(PROJECT_ROOT);
 
       expect(result.success).toBe(true);
-      expect(result.data).toHaveLength(3);
-
-      for (const record of result.data!) {
-        const keys = Object.keys(record).sort();
-        expect(keys).toEqual(['_next', 'id', 'name', 'scope', 'startedAt', 'status']);
-      }
+      const minimal = ['_next', 'id', 'name', 'scope', 'startedAt', 'status'];
+      const keys = result.data?.map((record) => [record.id, Object.keys(record).sort()]);
+      // Who ran a session is found by these short names (T16307); an identifier equal to the handle is left out.
+      expect(Object.fromEntries(keys ?? [])).toEqual({
+        'ses-1': minimal,
+        'ses-2': [...minimal, 'agentIdentifier'].sort(),
+        'ses-3': minimal,
+        'ses-4': [...minimal, 'agentHandle', 'agentIdentifier', 'parentSessionId'].sort(),
+        'ses-5': [...minimal, 'agentHandle'].sort(),
+      });
     });
 
     it('does NOT include heavy fields like notes, taskWork, handoffJson, tasksCompleted', async () => {
@@ -200,7 +217,6 @@ describe('Session Context Safety (T5122)', () => {
       expect(record['tasksCompleted']).toBeUndefined();
       expect(record['tasksCreated']).toBeUndefined();
       expect(record['debriefJson']).toBeUndefined();
-      expect(record['agentIdentifier']).toBeUndefined();
       expect(record['previousSessionId']).toBeUndefined();
       expect(record['nextSessionId']).toBeUndefined();
       expect(record['gradeMode']).toBeUndefined();
@@ -208,6 +224,7 @@ describe('Session Context Safety (T5122)', () => {
       expect(record['resumeCount']).toBeUndefined();
 
       // These minimal fields MUST be present
+      expect(record['agentIdentifier']).toBe('agent-x');
       expect(record['id']).toBe('ses-rich');
       expect(record['name']).toBeDefined();
       expect(record['status']).toBeDefined();

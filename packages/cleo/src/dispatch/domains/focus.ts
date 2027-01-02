@@ -6,7 +6,7 @@
  *   1. tasks.show              → identity + scope + blockers
  *   2. tasks.saga.members/rollup → members (saga only), via taskRelates
  *   3. orchestrate.ready       → readyWave (epic / task with parent epic)
- *   4. docs store              → attachedDocs
+ *   4. docs store              → attachedDocs, plans
  *   5. memory.find             → brainContext (scope-filtered, ≤ 3 each)
  *   6. git log --grep          → recentActivity (last 5 commits)
  *
@@ -20,7 +20,7 @@
  */
 
 import { execSync } from 'node:child_process';
-import type { EngineFailure, KnowledgeDiagnostic } from '@cleocode/contracts';
+import type { EngineFailure, KnowledgeDiagnostic, PlanChange } from '@cleocode/contracts';
 import type {
   FocusAttachedDoc,
   FocusBlocker,
@@ -33,6 +33,7 @@ import type {
 } from '@cleocode/contracts/operations/focus';
 import type { MemoryCompactHit } from '@cleocode/contracts/operations/memory';
 import type { TaskRunbook } from '@cleocode/contracts/operations/tasks';
+import type { OpenPlans } from '@cleocode/contracts/resume';
 import { runKnowledgeDoctor } from '@cleocode/core/doctor/knowledge';
 import {
   compactKnowledgeCoverage,
@@ -188,6 +189,44 @@ async function fetchRunbook(
     return await readTaskRunbook(projectRoot, taskId);
   } catch (error) {
     diagnostics['runbook'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return null;
+  }
+}
+
+/**
+ * Read the focused task's current plans (T16615).
+ *
+ * @param projectRoot - Absolute project root.
+ * @param taskId - The focused task.
+ * @param diagnostics - Source diagnostics; a failed read is recorded as `plans`.
+ *
+ * @internal
+ */
+async function fetchPlans(
+  projectRoot: string,
+  taskId: string,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<OpenPlans | undefined> {
+  try {
+    const { readOpenPlans } = await import('@cleocode/core/docs/open-plans');
+    return await readOpenPlans(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['plans'] = { status: 'failed', reasons: [String(error)], evidence: [] };
+    return undefined;
+  }
+}
+
+/** Whether the task's plan was edited after its running goal started (T16617). */
+async function fetchPlanChange(
+  projectRoot: string,
+  taskId: string,
+  diagnostics: Record<string, KnowledgeDiagnostic>,
+): Promise<PlanChange | null> {
+  try {
+    const { taskPlanChange } = await import('@cleocode/core/plan/change');
+    return await taskPlanChange(projectRoot, taskId);
+  } catch (error) {
+    diagnostics['planChange'] = { status: 'failed', reasons: [String(error)], evidence: [] };
     return null;
   }
 }
@@ -526,10 +565,17 @@ async function buildFocusEnvelope(
     };
   }
   const runbook = await fetchRunbook(projectRoot, id, attachedDocs, sourceDiagnostics);
+  const plans = attachedDocs?.some((doc) => doc.type === 'plan')
+    ? await fetchPlans(projectRoot, id, sourceDiagnostics)
+    : undefined;
+  // Also without a plan of its own: the plan can be on the epic above.
+  const planChange = await fetchPlanChange(projectRoot, id, sourceDiagnostics);
   const envelope: FocusShowResult = {
     identity,
     scope,
     // Early in the envelope: the token budget drops trailing fields first.
+    ...(planChange !== null ? { planChange } : {}),
+    ...(plans != null ? { plans } : {}),
     ...(runbook != null ? { runbook } : {}),
     coverage: compactKnowledgeCoverage(knowledge.health.coverage),
     ...(brainContext != null ? { brainContext } : {}),

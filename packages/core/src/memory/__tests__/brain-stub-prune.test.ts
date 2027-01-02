@@ -26,7 +26,8 @@ function makeDb(): DatabaseSync {
       title TEXT NOT NULL,
       narrative TEXT,
       verified INTEGER,
-      invalid_at TEXT
+      invalid_at TEXT,
+      superseded_by TEXT
     )
   `);
   return db;
@@ -183,6 +184,21 @@ describe('pruneObservationStubs (T12073)', () => {
     expect(pruneObservationStubs(db, true).matched).toBe(0);
     expect(restoreObservationStubs(db, receipt)).toBe(1);
     expect(restoreObservationStubs(db, receipt)).toBe(0);
+  });
+
+  it('leaves a replaced row alone: not a candidate, and not restored once replaced (T14732)', () => {
+    const db = makeDb();
+    for (const id of ['T1', 'T2'])
+      insert(db, `O-${id}`, `Task complete: ${id}`, `Task ${id} completed with status: undefined`);
+    const receipt = pruneObservationStubs(db, true);
+    db.exec("UPDATE brain_observations SET superseded_by = 'O-T2' WHERE id = 'O-T1'");
+    expect(restoreObservationStubs(db, receipt)).toBe(1);
+    expect(
+      db.prepare("SELECT invalid_at FROM brain_observations WHERE id = 'O-T1'").get()?.invalid_at,
+    ).toBe(receipt.quarantinedAt);
+    db.exec("UPDATE brain_observations SET invalid_at = NULL WHERE id = 'O-T1'");
+    expect(pruneObservationStubs(db, false).candidateIds).toEqual(['O-T2']);
+    db.close();
   });
 
   it('preserves even short incident reports quoting the broken status text', () => {

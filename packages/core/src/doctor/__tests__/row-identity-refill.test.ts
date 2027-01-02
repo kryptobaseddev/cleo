@@ -143,7 +143,10 @@ describe('cleo doctor row-identity --refill (T13231)', () => {
     expect(report.undo).toContain(`cleo restore backup --snapshot '${String(report.snapshot)}'`);
     expect(report.undo).toContain('--dry-run');
     expect(report.undo).not.toMatch(/\bcp\b|rm -f/);
+    expect(relUid()).not.toBe(BOGUS_REL);
+    expect(relUid()).not.toBeNull();
     // ...and the restore accepts it: the snapshot sits under .cleo/backups/.
+    // (Its dry run closes this process's handles, so `db` is not read after it.)
     const { restoreStoreSnapshot } = await import('../../store/restore-store.js');
     const plan = await restoreStoreSnapshot({
       scope: 'project',
@@ -153,8 +156,6 @@ describe('cleo doctor row-identity --refill (T13231)', () => {
       cwd: env.tempDir,
     });
     expect(plan.dryRun).toBe(true);
-    expect(relUid()).not.toBe(BOGUS_REL);
-    expect(relUid()).not.toBeNull();
   });
 
   it('one origin answering "none" does not resolve another that failed', async () => {

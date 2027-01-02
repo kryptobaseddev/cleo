@@ -422,6 +422,30 @@ export async function findHeldTask(id: string, cwd?: string): Promise<HeldInsert
 }
 
 /**
+ * The task that was `id` until a sync renumbered it, when another task holds
+ * `id` now (T16060), or null (also when the store cannot be read).
+ *
+ * @param id - The task id asked for.
+ * @param cwd - The project directory.
+ * @returns The renumbered task's id now, or null.
+ */
+export async function renumberedTask(id: string, cwd?: string): Promise<string | null> {
+  try {
+    const db = getDualScopeNativeDb(await openDualScopeDb('project', cwd));
+    const row = db
+      .prepare(
+        `SELECT t.id FROM main.tasks_display_id_aliases a JOIN main.tasks_tasks t ON t.uid = a.entity_uid
+          WHERE a.entity_table = 'tasks_tasks' AND a.reason = 'collision-remint'
+            AND a.display_id = ? AND t.id <> a.display_id ORDER BY a.created_at DESC LIMIT 1`,
+      )
+      .get(id) as { id: string } | undefined;
+    return row?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * `cleo show` of a row a rebase holds (§3.5 Rule 5): not `E_NOT_FOUND`, but
  * `E_SYNC_HELD`, with the held values and the conflict preview. The insert
  * is sent and the stream decides it: applied (its parent came back) or

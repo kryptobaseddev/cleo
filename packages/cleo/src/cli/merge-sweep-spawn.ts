@@ -68,7 +68,7 @@ const trailingRefresh = new Set<string>();
  * Applies only in a project that takes merged CI as evidence (`evidence.ciSatisfies`),
  * with `gh` credentials, outside CI, vitest and git hooks, and never from a CLI built in a
  * worktree. The sweep itself takes the store's sweep lock, so two starts never run two
- * sweeps.
+ * sweeps. A one-PR refresh starts only when no other refresh of that PR waits (T16493).
  *
  * @param root - The project root.
  * @param opts - Throttled or immediate start, and the command name.
@@ -81,7 +81,9 @@ export async function startMergeSweep(
   try {
     const env = opts.deps?.env ?? process.env;
     const {
+      claimMergeRefresh,
       claimMergeSweep,
+      holdMergeRefresh,
       lazySweepBlockedReason,
       mergeSweepChildEnv,
       mergeSweepSpawnAllowed,
@@ -128,6 +130,19 @@ export async function startMergeSweep(
       }
       lastRefreshStart.set(key, now);
     }
+    // T16493: one refresh of a PR waits at a time, across processes; it covers later verdicts.
+    const token =
+      opts.prNumber === undefined ? undefined : claimMergeRefresh(storeRoot, opts.prNumber);
+    if (token === null)
+      return {
+        started: false,
+        scheduled: true,
+        reason: 'a refresh of this PR already waits and covers this one',
+      };
+    const childEnv = {
+      ...mergeSweepChildEnv(env),
+      ...(token === undefined ? {} : { CLEO_MERGE_REFRESH_TOKEN: token }),
+    };
     const args = [
       opts.deps?.script ?? process.argv[1] ?? '',
       'done',
@@ -136,7 +151,7 @@ export async function startMergeSweep(
       '--quiet',
     ];
     if (opts.deps?.spawnChild) {
-      opts.deps.spawnChild(args, storeRoot, mergeSweepChildEnv(env));
+      opts.deps.spawnChild(args, storeRoot, childEnv);
     } else {
       const { spawn } = await import('node:child_process');
       const child = spawn(opts.deps?.execPath ?? process.execPath, args, {
@@ -144,7 +159,7 @@ export async function startMergeSweep(
         detached: true,
         stdio: 'ignore',
         // T14189: never the calling git hook's GIT_DIR / GIT_INDEX_FILE.
-        env: mergeSweepChildEnv(env),
+        env: childEnv,
       });
       // T14827: an async spawn failure (ENOENT, EAGAIN) is an 'error' event; with no listener
       // it would crash the review command that only wanted a best-effort refresh.
@@ -153,7 +168,11 @@ export async function startMergeSweep(
         child.once('error', () => resolve(false));
       });
       child.unref();
-      if (!launched) return { started: false, reason: 'could not start' };
+      if (!launched) {
+        if (token !== undefined && opts.prNumber !== undefined)
+          holdMergeRefresh(storeRoot, opts.prNumber, token)();
+        return { started: false, reason: 'could not start' };
+      }
     }
     return { started: true };
   } catch {

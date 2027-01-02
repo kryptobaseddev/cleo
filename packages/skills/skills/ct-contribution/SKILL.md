@@ -6,7 +6,7 @@ description: >-
   "consensus workflow", "multi-agent decision", "create contribution",
   "contribution start", "contribution submit", "detect conflicts",
   "weighted consensus", "decision tracking", "conflict resolution".
-version: 1.1.0
+version: 1.2.0
 protocol: contribution
 adrRefs:
   - ADR-015
@@ -21,7 +21,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 1.1.0
+  version: 1.2.0
   tier: on-demand
   install: harness
   covers:
@@ -587,7 +587,7 @@ The gate validator (ADR-051 §2.4) rejects an empty evidence string with `E_EVID
 A future ADR dedicated to the contribution stage's lifecycle gates (covering automated rollup signals from `cleo saga rollup`, multi-Epic contribution aggregation, and the contribution → "saga close" promotion path) is on the roadmap. File via:
 
 ```bash
-cleo add --kind work --type task --severity P2 \
+cleo add --kind work --type task --priority medium \
   --title "T-LOOM-GAP-ADR-CONTRIBUTION: dedicated ADR for contribution stage gates" \
   --relates T9670 \
   --acceptance "ADR drafted under .cleo/adrs/|Cross-referenced from ct-contribution SKILL.md|Validator gate updated"

@@ -439,19 +439,22 @@ describe('ingestStructuredSummary', () => {
     expect(calls[0][1].text).toBe('Valid learning');
   });
 
-  it('never throws (best-effort)', async () => {
+  it('reports a failed item and still stores the ones after it (T15626)', async () => {
     const { ingestStructuredSummary } = await import('../session-memory.js');
     const { observeBrain } = await import('../brain-retrieval.js');
     (observeBrain as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('DB error'));
 
     await expect(
       ingestStructuredSummary('/mock/root', 'S-005', {
-        keyLearnings: ['Some learning'],
+        keyLearnings: ['Some learning', 'Another learning'],
         decisions: [],
         patterns: [],
         nextActions: [],
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toMatchObject({
+      observationsCreated: 1,
+      errors: [expect.stringContaining('DB error')],
+    });
   });
 
   it('attaches correct sourceSessionId and sourceType', async () => {

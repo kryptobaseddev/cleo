@@ -562,7 +562,7 @@ cleo research add \
  6. Generate SBOM (if applicable per PROV-010)
  7. Record provenance via record_release()
  8. Verify chain via verify_provenance_chain()
- 9. Write output file
+ 9. Record the output with `cleo docs add`
 10. Append manifest entry
 11. Complete task (cleo complete T####)
 12. Return: "Provenance complete. Manifest appended to pipeline_manifest."

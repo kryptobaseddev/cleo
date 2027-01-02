@@ -19,6 +19,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../index.js';
 import { serveGateway } from '../serve.js';
 
+/** The gateway token of these tests (T16144). */
+const TOKEN = 'test-token';
+
 /** A fake gateway handler that echoes a success envelope. */
 function fakeHandler(): { handler: GatewayHandler; calls: DispatchRequest[] } {
   const calls: DispatchRequest[] = [];
@@ -58,10 +61,13 @@ function httpRoundTrip(
         port,
         method,
         path,
-        headers:
-          payload !== undefined
-            ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-            : {},
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          ...(payload !== undefined && {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          }),
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -88,7 +94,7 @@ describe('T11919 serveGateway — daemon-serve bootstrap', () => {
 
   it('binds an ephemeral loopback port and round-trips /v1/tasks/show', async () => {
     const { handler, calls } = fakeHandler();
-    const handle = await serveGateway({ handler, port: 0 });
+    const handle = await serveGateway({ handler, port: 0, token: TOKEN });
     closers.push(() => handle.close());
 
     expect(handle.host).toBe('127.0.0.1');
@@ -107,7 +113,7 @@ describe('T11919 serveGateway — daemon-serve bootstrap', () => {
 
   it('serves GET /v1/health', async () => {
     const { handler } = fakeHandler();
-    const handle = await serveGateway({ handler, port: 0 });
+    const handle = await serveGateway({ handler, port: 0, token: TOKEN });
     closers.push(() => handle.close());
 
     const { status, body } = await httpRoundTrip(handle.port, 'GET', '/v1/health');
@@ -117,7 +123,7 @@ describe('T11919 serveGateway — daemon-serve bootstrap', () => {
 
   it('close() tears the listener down (idempotent)', async () => {
     const { handler } = fakeHandler();
-    const handle = await serveGateway({ handler, port: 0 });
+    const handle = await serveGateway({ handler, port: 0, token: TOKEN });
     const { port } = handle;
 
     await handle.close();

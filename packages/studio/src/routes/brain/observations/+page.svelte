@@ -6,6 +6,8 @@
   @wave 1D
 -->
 <script lang="ts">
+  import { page } from '$app/state';
+  import { memoryHref } from '$lib/navigation.js';
   import { onMount } from 'svelte';
   import { Badge, Button, EmptyState, Spinner } from '$lib/ui';
   import {
@@ -166,7 +168,7 @@
       </span>
     </div>
     <div class="head-right">
-      <a class="canvas-pill" href="/brain?scope=brain&type=observation">Open in Canvas →</a>
+      <a class="canvas-pill" href="/brain?scope=brain&type=observation">View on map →</a>
       <Button variant="primary" size="sm" onclick={() => (modalOpen = true)}>
         + Observe
       </Button>
@@ -253,6 +255,9 @@
 
           {#if expandedId === obs.id}
             <div class="row-detail">
+                {#if page.data.activeProjectId}
+                  <a href={memoryHref(page.data.activeProjectId, obs.id)}>Open record and connections</a>
+                {/if}
               {#if obs.subtitle}
                 <p class="subtitle">{obs.subtitle}</p>
               {/if}

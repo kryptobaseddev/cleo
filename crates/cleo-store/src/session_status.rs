@@ -144,35 +144,6 @@ pub fn is_valid_session_id(id: &str) -> bool {
     false
 }
 
-/// RAII guard for a single read-only `SQLite` transaction (`BEGIN DEFERRED`).
-struct ReadTxGuard<'a> {
-    conn: &'a Connection,
-    active: bool,
-}
-
-impl<'a> ReadTxGuard<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self, StoreError> {
-        conn.execute_batch("BEGIN DEFERRED")?;
-        Ok(Self { conn, active: true })
-    }
-
-    fn finish(mut self) {
-        if self.active {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            self.active = false;
-        }
-    }
-}
-
-impl Drop for ReadTxGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.conn.execute_batch("ROLLBACK");
-            self.active = false;
-        }
-    }
-}
-
 /// Execute `cleo session status` against a strictly read-only [`ProjectStore`].
 ///
 /// # Errors
@@ -208,7 +179,7 @@ pub fn execute_session_status_with_hooks<FEnv, FAncestor>(
 ) -> Result<SessionStatusResponse, StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
 {
     if let Some(ptr) = req.field_pointer
         && (ptr.is_empty() || !is_json_pointer(ptr))
@@ -224,7 +195,7 @@ where
 
     let now_iso = utc_rfc3339_millis(now);
     let conn = store.connection();
-    let tx = ReadTxGuard::begin(conn)?;
+    let tx = conn.unchecked_transaction()?;
 
     let resolved = resolve_session_readonly_with_hooks(
         conn,
@@ -235,40 +206,48 @@ where
         detect_ancestor,
     )?;
 
-    // Preserve `recordHarness` writes (T14741): an owned `agent` or `provider`
-    // binding under a live harness ancestor writes a `harness:...` row on read.
-    if resolved.may_record_harness
-        && matches!(
-            detect_ancestor(),
-            AncestorKind::Harness | AncestorKind::Unverifiable
-        )
-    {
-        return Err(StoreError::Unsupported("harness-record-write-check"));
-    }
-
-    let explicit = req.explicit_session_id.is_some();
-    let (target_id, binding_source) = match req.explicit_session_id {
-        Some(sid) => (sid.to_owned(), None),
-        None => {
-            let Some(ref bound_id) = resolved.bound_session_id else {
-                return Err(StoreError::Unsupported("unbound-session"));
-            };
-            let source = resolved.binding_via.map(crate::session::BindingVia::as_str);
-            (bound_id.clone(), source)
-        }
+    // Node handles terminal adoption and handover from an ended environment session.
+    let Some(bound_id) = resolved.bound_session_id.as_deref() else {
+        return Err(StoreError::Unsupported("unbound-session"));
     };
-
-    let Some(row) = load_session_row(conn, &target_id)? else {
+    if resolved.env_session_id.as_deref() != Some(bound_id) {
+        return Err(StoreError::Unsupported("terminal-binding-check"));
+    }
+    let explicit = req.explicit_session_id.is_some();
+    let target_id = req.explicit_session_id.unwrap_or(bound_id);
+    let Some(row) = load_session_row(conn, target_id)? else {
         return Err(StoreError::Unsupported("session-not-found"));
     };
+    let caller_active = if target_id == bound_id {
+        row.status == "active"
+    } else {
+        conn.query_row(
+            "SELECT status = 'active' FROM main.tasks_sessions WHERE id = ?1",
+            [bound_id],
+            |r| r.get::<_, bool>(0),
+        )?
+    };
+    if !caller_active {
+        return Err(StoreError::Unsupported("inactive-caller"));
+    }
+    if row.status == "ended"
+        && row.ended_at.is_some()
+        && req
+            .project_root
+            .join(".cleo/session-journals")
+            .try_exists()
+            .unwrap_or(true)
+    {
+        return Err(StoreError::Unsupported("session-end-memory"));
+    }
 
     // Read per-session focus state and check whether legacy adoption or
     // bare `schema_meta` draining would write.
-    let (focus_state, stale_focus) = read_live_focus_readonly(conn, &target_id, !explicit)?;
+    let (focus_state, stale_focus) = read_live_focus_readonly(conn, target_id, !explicit)?;
+    let session_obj = build_session_object(conn, &row)?;
 
-    tx.finish();
+    tx.rollback()?;
 
-    let session_obj = build_session_object(&row)?;
     let override_count = read_session_override_count(req.project_root, &row.id)?;
 
     let mut inner: Vec<(String, OrderedJson)> = Vec::with_capacity(7);
@@ -277,8 +256,8 @@ where
         OrderedJson::Bool(row.status == "active"),
     ));
     inner.push(("session".to_owned(), session_obj));
-    if let Some(src) = binding_source {
-        inner.push(("bindingSource".to_owned(), OrderedJson::string(src)));
+    if !explicit {
+        inner.push(("bindingSource".to_owned(), OrderedJson::string("env")));
     }
     inner.push((
         "taskWork".to_owned(),
@@ -295,13 +274,7 @@ where
     }
     inner.push(("overrideCount".to_owned(), override_count));
     if explicit {
-        inner.push((
-            "callerSessionId".to_owned(),
-            match resolved.bound_session_id {
-                Some(ref sid) => OrderedJson::string(sid),
-                None => OrderedJson::Null,
-            },
-        ));
+        inner.push(("callerSessionId".to_owned(), OrderedJson::string(bound_id)));
     }
 
     let inner_data = OrderedJson::Object(inner);
@@ -409,7 +382,7 @@ fn load_session_row(conn: &Connection, session_id: &str) -> Result<Option<Sessio
 /// `JSON.parse`), non-safe JS number (`0.000001`, `1.0`, `-0`, `|n| > 2^53-1`),
 /// or `scope_json = 'null'` returns `Err(StoreError::Unsupported(_))` so Node
 /// answers identically without dropping data.
-fn build_session_object(row: &SessionRow) -> Result<OrderedJson, StoreError> {
+fn build_session_object(conn: &Connection, row: &SessionRow) -> Result<OrderedJson, StoreError> {
     if row.scope_json.is_empty() {
         return Err(StoreError::Unsupported("empty-scope-json"));
     }
@@ -444,10 +417,20 @@ fn build_session_object(row: &SessionRow) -> Result<OrderedJson, StoreError> {
     if let Some(notes) = parse_non_empty_json_array(row.notes_json.as_deref())? {
         fields.push(("notes".to_owned(), notes));
     }
-    if let Some(completed) = parse_non_empty_json_array(row.tasks_completed_json.as_deref())? {
+    let completed = parse_non_empty_json_array(row.tasks_completed_json.as_deref())?;
+    let created = parse_non_empty_json_array(row.tasks_created_json.as_deref())?;
+    let array_len = |value: &Option<OrderedJson>| {
+        value
+            .as_ref()
+            .and_then(OrderedJson::as_array)
+            .map_or(0, |items| items.len() as u64)
+    };
+    let completed_len = array_len(&completed);
+    let created_len = array_len(&created);
+    if let Some(completed) = completed {
         fields.push(("tasksCompleted".to_owned(), completed));
     }
-    if let Some(created) = parse_non_empty_json_array(row.tasks_created_json.as_deref())? {
+    if let Some(created) = created {
         fields.push(("tasksCreated".to_owned(), created));
     }
     fields.push((
@@ -486,9 +469,41 @@ fn build_session_object(row: &SessionRow) -> Result<OrderedJson, StoreError> {
         "debriefJson".to_owned(),
         opt_str_or_null(row.debrief_json.as_deref()),
     ));
-    if let Some(stats) = parse_optional_json(row.stats_json.as_deref())? {
-        fields.push(("stats".to_owned(), stats));
+    // Node merges saved snapshots with JS object-key ordering and number coercion.
+    if parse_optional_json(row.stats_json.as_deref())?.is_some() {
+        return Err(StoreError::Unsupported("saved-session-stats"));
     }
+    // Match withSessionTaskCounts in session-store.ts inside the same read snapshot.
+    let (created, completed, updated): (u64, u64, u64) = conn.query_row(
+        "SELECT count(DISTINCT CASE WHEN action = 'task_created' THEN task_id END),
+                count(DISTINCT CASE WHEN action = 'task_completed' THEN task_id END),
+                count(CASE WHEN action = 'task_updated' THEN 1 END)
+         FROM main.tasks_audit_log
+         WHERE session_id = ?1 AND operation IS NULL AND success IS NULL",
+        [&row.id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    fields.push((
+        "stats".to_owned(),
+        OrderedJson::object(vec![
+            ("focusChanges".to_owned(), OrderedJson::uint(0)),
+            ("totalActiveMinutes".to_owned(), OrderedJson::uint(0)),
+            ("suspendCount".to_owned(), OrderedJson::uint(0)),
+            (
+                "tasksCreated".to_owned(),
+                OrderedJson::uint(created.max(created_len)),
+            ),
+            (
+                "tasksCompleted".to_owned(),
+                OrderedJson::uint(completed.max(completed_len)),
+            ),
+            ("tasksUpdated".to_owned(), OrderedJson::uint(updated)),
+            (
+                "taskCountCoverage".to_owned(),
+                OrderedJson::string("lower-bound"),
+            ),
+        ]),
+    ));
     if let Some(rc) = row.resume_count {
         if !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&rc) {
             return Err(StoreError::Unsupported("non-safe-js-number"));

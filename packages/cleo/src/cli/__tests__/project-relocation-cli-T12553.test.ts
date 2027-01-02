@@ -70,14 +70,14 @@ function cleo(
   cwd: string,
   args: string[],
   extraEnv: NodeJS.ProcessEnv = {},
-): { stdout: string; status: number | null } {
+): { stdout: string; stderr: string; status: number | null } {
   const result = spawnSync('node', [CLI_DIST, ...args], {
     cwd,
     env: { ...sandboxEnv(), ...extraEnv },
     encoding: 'utf-8',
     timeout: 120_000,
   });
-  return { stdout: result.stdout ?? '', status: result.status };
+  return { stdout: result.stdout ?? '', stderr: result.stderr ?? '', status: result.status };
 }
 
 /** Run `cleo <args> --field <pointer>` and return the scalar. */
@@ -165,7 +165,7 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo project move', () => {
     initProject(root);
   }, 180_000);
 
-  it('E_MOVE_FAILED: --field /success is false and the exit code is FILE_ERROR (3)', () => {
+  it('E_MOVE_FAILED with --field: stdout is empty, the envelope is on stderr, exit FILE_ERROR (3)', () => {
     writeFileSync(join(sandbox, 'afile'), 'not a directory');
     const run = cleo(root, [
       'project',
@@ -174,7 +174,10 @@ describe.skipIf(!CLI_DIST_AVAILABLE)('cleo project move', () => {
       '--field',
       '/success',
     ]);
-    const envelope = parseSoleEnvelope(run.stdout);
+    // ADR-086 §2.2 (T16627): a shell variable never holds an error.
+    expect(run.stdout).toBe('');
+    const line = run.stderr.split('\n').find((text) => text.startsWith('{"success"'));
+    const envelope = parseSoleEnvelope(line ?? '');
     expect(envelope.success).toBe(false);
     expect(envelope.error?.codeName).toBe('E_MOVE_FAILED');
     expect(run.status).toBe(ExitCode.FILE_ERROR);

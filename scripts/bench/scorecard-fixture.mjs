@@ -981,7 +981,6 @@ export function createScorecardSandbox(opts) {
     env.CLEO_WARM = '0';
     env.CLEO_WARM_AUTOSTART = '0';
     env.CLEO_NO_UPDATE_NOTICE = '1';
-    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
     env.GIT_CEILING_DIRECTORIES = root;
     env.GIT_CONFIG_NOSYSTEM = '1';
     env.LOG_LEVEL = 'silent';

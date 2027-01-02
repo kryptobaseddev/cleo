@@ -23,6 +23,7 @@ import {
   INTENT_REKEY,
   type IntentCapture,
   loadFrameIntents,
+  localBacklog,
   recordApplyIntents,
   SECRET_INTENT,
   subtractApplyIntents,
@@ -177,6 +178,35 @@ describe('sealer: apply frames seal only their residual (T12757)', () => {
     expect(ops[0]).toMatchObject({ o: 'U', a: { priority: 'high' } });
     expect(ops[0]?.a).not.toHaveProperty('title');
     expect(ops[1]).toMatchObject({ o: 'I', u: 'uid-T2' });
+  });
+
+  it('the local backlog leaves out what an apply wrote and counts what the next seal sends (T16346)', async () => {
+    const db = await store();
+    inFrame(db, 'write', () => addTask(db, 'T0'));
+    seal(db);
+    inFrame(db, 'apply', (frame) => {
+      addTask(db, 'T1');
+      recordApplyIntents(db, frame, [
+        { tbl: 'tasks_tasks', uid: 'uid-T1', col: INTENT_INSERT, enc: '' },
+        ...allStoredIntents(db, 'T1'),
+      ]);
+    });
+    expect(n(db, "SELECT count(*) AS n FROM _sync_capture WHERE state = 'live'")).toBe(1);
+    expect(localBacklog(db)).toEqual({ live: 0, oldestAtMs: null });
+
+    // Never hidden: a local write to the row and column the apply wrote, a
+    // side effect inside an apply frame, and a write the apply recorded nothing for.
+    inFrame(db, 'write', () => db.exec("UPDATE tasks_tasks SET title = 'mine' WHERE id = 'T1'"));
+    inFrame(db, 'apply', (frame) => {
+      db.exec("UPDATE tasks_tasks SET title = 'remote', priority = 'high' WHERE id = 'T0'");
+      recordApplyIntents(db, frame, storedIntents(db, 'T0', ['title']));
+      addTask(db, 'T2');
+    });
+    const backlog = localBacklog(db);
+    expect(backlog.live).toBe(3);
+    expect(backlog.oldestAtMs).not.toBeNull();
+    expect(seal(db).ops).toBe(3);
+    expect(localBacklog(db).live).toBe(0);
   });
 
   it('a field the apply wrote with a different value than it stored is residual', async () => {

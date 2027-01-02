@@ -59,6 +59,7 @@ vi.mock('../../store/sqlite.js', async (importOriginal) => ({
 
 import { acquireHeartbeatLock } from '../../tasks/merge-close.js';
 import { listWorktrees } from '../../worktree/list.js';
+import { isOwnProjectStore } from '../../worktree/own-project.js';
 import { pruneOrphanedWorktreesByStatus } from '../../worktree/prune.js';
 import {
   apparentBytes,
@@ -69,6 +70,7 @@ import {
   readLatestCensus,
   registeredProjects,
   reportWorktreeCensus,
+  runDailyCensus,
   runWorktreeCensus,
   startLazyCensus,
 } from '../census.js';
@@ -471,6 +473,90 @@ describe('worktree census (T14275)', () => {
     expect(typeof record.dfFreeBefore).toBe('number');
     expect(typeof record.dfDelta).toBe('number');
     expect(record.counts.redundant).toBe(1); // B's T4: report only
+  });
+
+  it('the daily census announces a removal in one run and makes it in the next (T16236)', async () => {
+    const daily = async () => {
+      const out = await runDailyCensus(a, recordDir, Date.now() + 60_000, {
+        projects: [a],
+        pnpmStore: null,
+      });
+      if ('skipped' in out) throw new Error(out.skipped);
+      return out.record;
+    };
+    expect(censusBriefingLine(recordDir)).toBeNull();
+    const first = await daily();
+    expect(first.rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(paths.T1!)).toBe(true);
+    const line = censusBriefingLine(recordDir);
+    expect(line).toContain('removes 1 finished worktrees');
+    expect(line).toContain('; T1)');
+    const listed = join(recordDir, `announced-${computeProjectHash(a)}.json`);
+    expect(JSON.parse(readFileSync(listed, 'utf-8'))).toEqual([
+      {
+        path: paths.T1,
+        taskId: 'T1',
+        why: expect.stringContaining('task done'),
+        apparentBytes: expect.any(Number),
+      },
+    ]);
+
+    // T16296: while removal is held nothing goes, the briefing says why, and the first
+    // census after the hold announces again before it removes.
+    const config = join(a, '.cleo', 'config.json');
+    const saved = existsSync(config) ? readFileSync(config) : null;
+    mkdirSync(join(a, '.cleo'), { recursive: true });
+    writeFileSync(config, JSON.stringify({ worktree: { holdRemoval: true } }));
+    expect((await daily()).rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(listed)).toBe(false);
+    expect(censusBriefingLine(recordDir, a)).toContain('worktree.holdRemoval is on');
+    if (saved === null) rmSync(config);
+    else writeFileSync(config, saved);
+    expect((await daily()).rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(paths.T1!)).toBe(true);
+
+    // Finished after the announcement: announced now, not removed.
+    TASKS.set('T3', 'done');
+    const second = await daily();
+    expect(second.rows.filter((r) => r.removed).map((r) => r.path)).toEqual([paths.T1]);
+    expect(existsSync(paths.T3!)).toBe(true);
+    expect(censusBriefingLine(recordDir)).toContain('; T3)');
+
+    // Announced, then used again: the fresh proof keeps it and the line goes away.
+    writeFileSync(join(paths.T3!, 'wip.txt'), 'wip\n');
+    const third = await daily();
+    expect(third.rows.filter((r) => r.removed)).toEqual([]);
+    expect(existsSync(paths.T3!)).toBe(true);
+    expect(censusBriefingLine(recordDir)).not.toContain('next daily census');
+  });
+
+  it('cleans the current project before other projects can spend the budget (T16236)', async () => {
+    const start = Date.now();
+    let spent = false;
+    vi.spyOn(Date, 'now').mockImplementation(() => start + (spent ? 60_000 : 0));
+    // Project b is registered first, and reading it uses up the whole budget.
+    vi.mocked(isOwnProjectStore).mockImplementation((root) => {
+      if (root === b) spent = true;
+      return true;
+    });
+    try {
+      const out = await runWorktreeCensus({
+        projects: [b, a],
+        recordDir,
+        apply: true,
+        applyProjects: [a],
+        deadline: start + 30_000,
+        pnpmStore: null,
+      });
+      if ('skipped' in out) throw new Error(out.skipped);
+      expect(out.record.partial).toBe(true);
+      expect(out.record.rows.filter((r) => r.removed).map((r) => r.path)).toEqual([paths.T1]);
+      expect(out.record.reclaimedApparentBytes).toBeGreaterThan(0);
+      expect(existsSync(paths.T1!)).toBe(false);
+      for (const id of ['T2', 'T3', 'T4']) expect(existsSync(paths[id]!)).toBe(true);
+    } finally {
+      vi.mocked(isOwnProjectStore).mockImplementation(() => true);
+    }
   });
 
   it('never runs while another census holds the lock', async () => {

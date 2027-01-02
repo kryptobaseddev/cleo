@@ -21,8 +21,14 @@ import { type EngineResult, engineError, engineSuccess } from '../engine-result.
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSession } from '../store/session-store.js';
-import { claimClockNow, isLiveClaim, resolveClaimMode } from '../store/task-claim.js';
-import { resolveClaimant } from '../task-work/claims.js';
+import {
+  claimAllows,
+  claimClockNow,
+  isLiveClaim,
+  resolveClaimMode,
+  sameClaimAgent,
+} from '../store/task-claim.js';
+import { resolveClaimAgent, resolveClaimant } from '../task-work/claims.js';
 import type { DepGraphValidateResult, DepValidateScope } from './dep-graph-validator.js';
 import { runValidation } from './dep-graph-validator.js';
 import type { RankingChange } from './ranking-audit.js';
@@ -483,7 +489,7 @@ export async function taskImport(
  *
  * @param projectRoot - Project root.
  * @param params - Task, optional agent id, and `renew` / `takeOver` / `forceClaim`.
- * @returns The lease held, or `E_TASK_CLAIMED` naming the holder.
+ * @returns The lease held, `E_TASK_CLAIMED` naming the holder, or what an unready task waits for.
  * @task T1568
  * @task T12502
  * @epic T1566
@@ -507,6 +513,17 @@ export async function taskClaim(
     }
     const acc = await getTaskAccessor(projectRoot);
     const mode = resolveClaimMode(params);
+    if (mode !== 'renew') {
+      // T16852: as for a start. A live holder keeps its own claim while its task waits, and a claim
+      // can leave a holder that is gone; the work itself still cannot start.
+      const held = (await acc.loadSingleTask(taskId))?.claim;
+      const own =
+        held &&
+        isLiveClaim(held, claimClockNow()) &&
+        claimAllows(held, 'renew', claimant.sessionId, claimClockNow(), [], claimant.agentId);
+      if (!own && (!held || mode === 'acquire'))
+        await (await import('../task-work/index.js')).assertTaskStartable(acc, taskId);
+    }
     const claim = await acc.claimTask(taskId, {
       ...claimant,
       mode,
@@ -557,8 +574,17 @@ export async function taskClaimShow(
       () => null,
     );
     const caller = bound?.session.id ?? null;
+    const agent = resolveClaimAgent(bound?.session);
+    let callerState: TasksClaimShowResult['callerState'] = 'unknown';
+    if (!claim) callerState = 'unclaimed';
+    else if (!live) callerState = 'expired';
+    else if (caller && (claim.sessionId !== caller || !sameClaimAgent(claim.agentId, agent)))
+      callerState = 'other';
+    // An unnamed side is compatible for legacy writes but does not identify a worker.
+    else if (caller && claim.agentId && agent) callerState = 'held';
     return engineSuccess({
       taskId,
+      callerState,
       claimed: claim !== undefined,
       live,
       expired: claim !== undefined && !live,

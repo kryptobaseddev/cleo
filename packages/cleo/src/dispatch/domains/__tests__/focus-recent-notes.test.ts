@@ -25,6 +25,7 @@ import {
   seedTasks,
   type TestDbEnv,
 } from '../../../../../core/src/store/__tests__/test-db-helper.js';
+import { createAttachmentStore } from '../../../../../core/src/store/attachment-store.js';
 import { closeBrainDb } from '../../../../../core/src/store/memory-sqlite.js';
 import { FocusHandler } from '../focus.js';
 
@@ -53,6 +54,26 @@ describe('focus recentNotes (T15044)', () => {
     expect(res.success).toBe(true);
     const data = res.data as { recentNotes?: string[] };
     expect(data.recentNotes).toEqual(['note 3', 'note 4', 'note 5', 'note 6', 'note 7']);
+  });
+
+  it('names an attached plan with its title and the command that opens it (T16615)', async () => {
+    const body = Buffer.from('# Reader plan\n\nSteps.\n');
+    await createAttachmentStore().put(
+      body,
+      { kind: 'blob', storageKey: '', mime: 'text/markdown', size: body.byteLength },
+      'task',
+      'T001',
+      'test',
+      env.tempDir,
+      { slug: 'reader-plan', type: 'plan' },
+    );
+    const plansOf = async (id: string) =>
+      ((await new FocusHandler().query('show', { id })).data as { plans?: { lines: string[] } })
+        .plans;
+    expect((await plansOf('T001'))?.lines).toEqual([
+      'Reader plan (T001, draft): cleo docs fetch reader-plan',
+    ]);
+    expect(await plansOf('T002')).toBeUndefined();
   });
 
   it('omits recentNotes when the task has none', async () => {

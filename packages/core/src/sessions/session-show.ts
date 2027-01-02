@@ -10,6 +10,7 @@ import type { Session, SessionShowParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { withSessionTaskCounts } from '../store/session-store.js';
 
 /**
  * Show a specific session by ID.
@@ -25,7 +26,7 @@ export async function showSession(
 
   const session = sessions.find((s) => s.id === params.sessionId);
   if (session) {
-    return session;
+    return withSessionTaskCounts(projectRoot, session);
   }
 
   throw new CleoError(ExitCode.SESSION_NOT_FOUND, `Session '${params.sessionId}' not found`);

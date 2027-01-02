@@ -33,7 +33,10 @@
 //! `KNOWN_HARNESSES` ancestor shadowing a coarse pane/tab key, sessions with
 //! process-anchored bindings, `process`/`ppid` binding rows, unknown env
 //! session ID, grade mode) falls back to Node cleanly before any stdout bytes
-//! are emitted.
+//! are emitted. So does every caller Node may refuse (T15876): another agent
+//! name or conversation, an exported id that may need an explicit resume
+//! (T16276), an indirect binding to an idle session, and a provider ID that may
+//! belong to an outer harness.
 
 use crate::{StoreError, utc_rfc3339_millis};
 use rusqlite::{Connection, OptionalExtension};
@@ -43,6 +46,10 @@ use std::time::{Duration, SystemTime};
 /// Default task claim lease duration (30 minutes), matching
 /// `DEFAULT_TASK_CLAIM_LEASE_MS` in `packages/core/src/store/task-claim.ts`.
 const DEFAULT_CLAIM_LEASE_MS: u64 = 30 * 60 * 1000;
+
+/// Idle time after which only a direct binding resolves a session, matching
+/// `DEFAULT_UNOWNED_AFTER_MINUTES` in `packages/core/src/store/task-claim.ts`.
+const DEFAULT_UNOWNED_AFTER_MS: u64 = 60 * 60 * 1000;
 
 /// Maximum ancestor depth walked by `resolveAncestor` (`PPID_CHAIN_MAX_DEPTH`
 /// in `packages/core/src/sessions/terminal-identity.ts`).
@@ -266,37 +273,11 @@ const PWSH_COMMAND_SWITCHES: [&str; 7] = [
     "-encodedcommand",
 ];
 
-/// How a bound session was resolved on the read-only path (`env` vs `terminal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindingVia {
-    /// Explicit environment variable (`CLEO_SESSION_ID` & co.).
-    Env,
-    /// Read-only `session_terminal_bindings` row (`agent`/`worktree`/`provider`/`pane`/`tab`).
-    Terminal,
-}
-
-impl BindingVia {
-    /// Wire value matching `SessionStatusResult['bindingSource']` in `status-op.ts`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Env => "env",
-            Self::Terminal => "terminal",
-        }
-    }
-}
-
 /// Resolved session identity and lineage inputs for LAFS envelope `meta`.
 #[derive(Debug, Clone)]
 pub struct ResolvedSession {
     /// Bound session ID validated against `main.tasks_sessions` (if any).
     pub bound_session_id: Option<String>,
-    /// How `bound_session_id` was bound (`Env` or `Terminal`), if bound.
-    pub binding_via: Option<BindingVia>,
-    /// True when the terminal binding came from an owned `agent` or `provider`
-    /// tier where Node's `lookupTerminalBinding` may call `recordHarness` if a
-    /// harness ancestor is present (`T14741`, `T15801`).
-    pub may_record_harness: bool,
     /// Raw env session ID from `SESSION_ENV_KEYS` (used by `createCliMeta`).
     pub env_session_id: Option<String>,
     /// Explicit `CLEO_ORIGIN_SESSION_ID` / `CLEO_SESSION_ORIGIN_ID` override.
@@ -485,14 +466,21 @@ pub fn is_command_string_shell(args: &str) -> bool {
     false
 }
 
-/// Classify the caller's ancestor anchor (when `CLEO_AGENT_ID` is unset) using
-/// an injectable process-row reader so tests can exercise every branch
+/// Classify the caller's ancestor anchor (when `CLEO_AGENT_ID` is unset).
+///
+/// The process-row reader is injectable so tests can exercise every branch
 /// deterministically. `launcher_pids` are CLEO's own launcher shells, which are
 /// skipped (T15661).
+///
+/// `any_harness` answers for a provider key instead: like `chooseProvider`, the
+/// walk passes shells and unknown programs, and any known harness above the
+/// caller (a shared server too) is reported, since only Node decides whether
+/// that harness exported the key.
 #[must_use]
 pub fn classify_ancestor_anchor<F>(
     start_ppid: u32,
     launcher_pids: &[u32],
+    any_harness: bool,
     read_row: &F,
 ) -> AncestorKind
 where
@@ -506,7 +494,7 @@ where
         let Some(row) = read_row(pid) else {
             // If we cannot inspect even our immediate parent on Unix, we cannot
             // prove no harness sits above us -> fall back conservatively.
-            return if depth == 0 {
+            return if depth == 0 || any_harness {
                 AncestorKind::Unverifiable
             } else {
                 AncestorKind::None
@@ -518,7 +506,11 @@ where
         {
             return AncestorKind::None;
         }
-        if OWNER_PROCESS_SHELLS.contains(&program.as_str()) {
+        if any_harness {
+            if KNOWN_HARNESSES.contains(&program.as_str()) {
+                return AncestorKind::Harness;
+            }
+        } else if OWNER_PROCESS_SHELLS.contains(&program.as_str()) {
             let Some(ref args) = row.args else {
                 return AncestorKind::None;
             };
@@ -621,8 +613,10 @@ fn read_live_process_row(pid: u32) -> Option<ProcessRow> {
 
 /// Inspect the live process's ancestor anchor (zero spawns on Linux via
 /// `/proc`, `AncestorKind::None` on Windows matching Node's `win32` return).
+/// `any_harness` as in [`classify_ancestor_anchor`].
 #[must_use]
-pub fn detect_live_ancestor_anchor() -> AncestorKind {
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn detect_live_ancestor_anchor(any_harness: bool) -> AncestorKind {
     #[cfg(unix)]
     {
         let ppid = std::os::unix::process::parent_id();
@@ -631,7 +625,7 @@ pub fn detect_live_ancestor_anchor() -> AncestorKind {
             .split_whitespace()
             .filter_map(|pid| pid.parse().ok())
             .collect();
-        classify_ancestor_anchor(ppid, &launcher_pids, &read_live_process_row)
+        classify_ancestor_anchor(ppid, &launcher_pids, any_harness, &read_live_process_row)
     }
     #[cfg(not(unix))]
     {
@@ -674,6 +668,8 @@ struct SessionMetaRow {
     grade_mode: bool,
     agent_handle: Option<String>,
     agent_identifier: Option<String>,
+    started_at: Option<String>,
+    last_activity: Option<String>,
 }
 
 /// Look up a session row by id in `main.tasks_sessions`.
@@ -683,7 +679,8 @@ fn load_session_meta(
 ) -> Result<Option<SessionMetaRow>, StoreError> {
     let row = conn
         .query_row(
-            "SELECT status, COALESCE(grade_mode, 0), agent_handle, agent_identifier
+            "SELECT status, COALESCE(grade_mode, 0), agent_handle, agent_identifier,
+                    started_at, last_activity
              FROM main.tasks_sessions
              WHERE id = ?1
              LIMIT 1",
@@ -698,6 +695,8 @@ fn load_session_meta(
                     grade_mode: grade_mode != 0,
                     agent_handle,
                     agent_identifier,
+                    started_at: r.get(4)?,
+                    last_activity: r.get(5)?,
                 })
             },
         )
@@ -755,27 +754,150 @@ fn session_has_process_binding(conn: &Connection, session_id: &str) -> Result<bo
     Ok(exists.is_some())
 }
 
-/// Whether another provider key (`binding_key != own_key`) explicitly owns
-/// `session_id` (`key_kind = 'provider'` and `bound_by_provider = 1`).
-fn owned_by_other_provider(
+/// Whether an earlier session, still active, also names this conversation
+/// (T15649 kept its row). Node decides whether it disputes the binding (T15876).
+fn has_earlier_holder(
     conn: &Connection,
+    provider_key: &str,
     session_id: &str,
-    own_provider_key: &str,
 ) -> Result<bool, StoreError> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1
-             FROM main.session_terminal_bindings
-             WHERE session_id = ?1
-               AND key_kind = 'provider'
-               AND COALESCE(bound_by_provider, 0) != 0
-               AND binding_key != ?2
+             FROM main.session_terminal_bindings b
+             JOIN main.tasks_sessions s ON s.id = b.session_id
+             WHERE instr(b.binding_key, ?1 || '|session:') = 1
+               AND b.bound_by_provider = 1
+               AND b.session_id <> ?2
+               AND s.status = 'active'
+               AND s.started_at < (SELECT started_at FROM main.tasks_sessions WHERE id = ?2)
              LIMIT 1",
-            rusqlite::params![session_id, own_provider_key],
+            [provider_key, session_id],
             |r| r.get(0),
         )
         .optional()?;
     Ok(exists.is_some())
+}
+
+/// The provider conversation keys among the caller's terminal identity keys.
+fn provider_keys(keys: &[(TerminalKeyKind, String)]) -> Vec<&str> {
+    keys.iter()
+        .filter(|(kind, _)| *kind == TerminalKeyKind::Provider)
+        .map(|(_, key)| key.as_str())
+        .collect()
+}
+
+/// Whether `matchesCaller` in `session-store.ts` provably accepts this caller:
+/// its agent name is the session's (Node alone judges a starter's other name), and every
+/// provider conversation bound to the session is the caller's only one.
+/// `false` means "let Node decide", not "refused".
+fn caller_matches(
+    conn: &Connection,
+    session_id: &str,
+    meta: &SessionMetaRow,
+    agent_id: Option<&str>,
+    provider_keys: &[&str],
+) -> Result<bool, StoreError> {
+    let name = [&meta.agent_identifier, &meta.agent_handle]
+        .into_iter()
+        .find_map(|n| n.as_deref().filter(|n| !n.is_empty()));
+    if let (Some(aid), Some(name)) = (agent_id, name)
+        && name != aid
+    {
+        return Ok(false);
+    }
+    if provider_keys.is_empty() {
+        return Ok(true);
+    }
+    Ok(bound_conversations(conn, session_id)?
+        .iter()
+        .all(|key| provider_keys == [key]))
+}
+
+/// The provider conversations bound to a session (`boundConversations` in `session-store.ts`).
+fn bound_conversations(conn: &Connection, session_id: &str) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT binding_key
+         FROM main.session_terminal_bindings
+         WHERE session_id = ?1 AND COALESCE(bound_by_provider, 0) != 0",
+    )?;
+    let keys = stmt
+        .query_map([session_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(keys
+        .iter()
+        .flat_map(|key| key.split('|'))
+        .filter(|part| is_conversation(part))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether Node may refuse the exported id until an explicit resume (`needsHandover`, T16276).
+/// Call it for a caller that `caller_matches` accepts; `true` means "let Node decide".
+fn handover_possible<FAncestor>(
+    conn: &Connection,
+    session_id: &str,
+    meta: &SessionMetaRow,
+    agent_id: Option<&str>,
+    provider_keys: &[&str],
+    detect_ancestor: &FAncestor,
+) -> Result<bool, StoreError>
+where
+    FAncestor: Fn(bool) -> AncestorKind,
+{
+    let named = [&meta.agent_identifier, &meta.agent_handle]
+        .into_iter()
+        .flatten()
+        .any(|name| !name.is_empty());
+    if meta.status != "active" || (!named && agent_id.is_none()) {
+        return Ok(false);
+    }
+    let conversation = !bound_conversations(conn, session_id)?.is_empty();
+    let process = session_has_process_binding(conn, session_id)?;
+    // Nobody ran the session yet, or the caller's own conversation is on record beside a program.
+    if (!conversation && !process) || (conversation && process && !provider_keys.is_empty()) {
+        return Ok(false);
+    }
+    // A recorded program may be gone. With an agent name, any host program counts as the caller's
+    // own, which the probe below does not report.
+    if (process && !provider_keys.is_empty()) || agent_id.is_some() {
+        return Ok(true);
+    }
+    // What is left concerns a caller that an agent program runs.
+    Ok(!matches!(
+        detect_ancestor(true),
+        AncestorKind::None | AncestorKind::Shell
+    ))
+}
+
+/// Whether one `|`-separated part of a binding key names a provider conversation.
+fn is_conversation(part: &str) -> bool {
+    part.strip_prefix("env:")
+        .and_then(|rest| rest.split_once('='))
+        .is_some_and(|(var, _)| {
+            TERMINAL_KEY_SOURCES
+                .iter()
+                .any(|s| s.kind == TerminalKeyKind::Provider && s.env_var == var)
+        })
+}
+
+/// Whether the session was provably seen within the default unowned threshold.
+/// A configured threshold or a timestamp in another format is left to Node.
+fn seen_recently<F>(meta: &SessionMetaRow, now: SystemTime, get_env: &F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if get_env("CLEO_UNOWNED_AFTER_MINUTES").is_some() {
+        return false;
+    }
+    let Some(cutoff) = now.checked_sub(Duration::from_millis(DEFAULT_UNOWNED_AFTER_MS)) else {
+        return false;
+    };
+    let cutoff = utc_rfc3339_millis(cutoff);
+    [&meta.started_at, &meta.last_activity]
+        .into_iter()
+        .flatten()
+        .any(|at| at.len() == cutoff.len() && at.ends_with('Z') && *at > cutoff)
 }
 
 /// Check whether `main.session_terminal_bindings` contains any row at all.
@@ -832,19 +954,76 @@ fn has_stale_claim_lease(
     Ok(due.is_some())
 }
 
-/// Load an active session row for a binding, returning `Ok(Some((id, grade_mode)))`
-/// when the session exists and has `status == "active"`, else `Ok(None)`.
+/// Load the session row for a binding when it exists and has `status == "active"`.
 fn load_active_session(
     conn: &Connection,
     session_id: &str,
-) -> Result<Option<(String, bool)>, StoreError> {
-    let Some(meta) = load_session_meta(conn, session_id)? else {
-        return Ok(None);
-    };
-    if meta.status != "active" {
-        return Ok(None);
+) -> Result<Option<SessionMetaRow>, StoreError> {
+    Ok(load_session_meta(conn, session_id)?.filter(|meta| meta.status == "active"))
+}
+
+/// Check whether this caller might hold an active bound session in `conn` (T15742).
+///
+/// Returns `false` when `conn` has no active session or the caller is provably
+/// unbound / bound to a non-active session; returns `true` when a detached
+/// `--refresh-lead-checkpoint` child is worth spawning.
+#[must_use]
+pub fn has_bound_active_session_candidate_with_ancestor<FAncestor>(
+    conn: &Connection,
+    now: SystemTime,
+    now_iso: &str,
+    caller_worktree_root: Option<&Path>,
+    detect_ancestor: &FAncestor,
+) -> bool
+where
+    FAncestor: Fn(bool) -> AncestorKind,
+{
+    let has_active = conn
+        .query_row(
+            "SELECT 1 FROM main.tasks_sessions WHERE status = 'active' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !has_active {
+        return false;
     }
-    Ok(Some((session_id.to_owned(), meta.grade_mode)))
+    match resolve_session_readonly_with_hooks(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        &|k| std::env::var(k).ok(),
+        detect_ancestor,
+    ) {
+        Ok(resolved) => match resolved.bound_session_id {
+            None => false,
+            Some(ref sid) => load_active_session(conn, sid).ok().flatten().is_some(),
+        },
+        // Unprovable binding (process anchor, provider crash-resume, etc.): let
+        // Node's detached refresh decide rather than skipping a real lead.
+        Err(_) => true,
+    }
+}
+
+/// Check whether this caller might hold an active bound session in `conn` (T15742).
+#[must_use]
+pub fn has_bound_active_session_candidate(
+    conn: &Connection,
+    now: SystemTime,
+    now_iso: &str,
+    caller_worktree_root: Option<&Path>,
+) -> bool {
+    has_bound_active_session_candidate_with_ancestor(
+        conn,
+        now,
+        now_iso,
+        caller_worktree_root,
+        &detect_live_ancestor_anchor,
+    )
 }
 
 /// Resolve the caller's session strictly read-only, falling back to Node
@@ -915,7 +1094,7 @@ pub fn resolve_session_readonly_with_hooks<FEnv, FAncestor>(
 ) -> Result<ResolvedSession, StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
 {
     if get_env("CLEO_SESSION_GRADE").as_deref() == Some("true") {
         return Err(StoreError::Unsupported("grade-mode"));
@@ -932,44 +1111,46 @@ where
         get_env,
     );
 
-    let (bound_session_id, binding_via, may_record_harness, grade_mode) =
-        if let Some(ref env_id) = env_session_id {
-            // Tier 1: Explicit env session ID (`CLEO_SESSION_ID` & co.).
-            // Matches `resolveBoundSession` in session-store.ts:2061.
-            let Some(meta) = load_session_meta(conn, env_id)? else {
-                return Err(StoreError::Unsupported("env-session-not-found"));
-            };
-            if let Some(ref aid) = agent_id {
-                let by_env_agent = meta
-                    .agent_handle
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| meta.agent_identifier.as_deref().filter(|s| !s.is_empty()));
-                if by_env_agent != Some(aid.as_str()) {
-                    // Mismatched CLEO_AGENT_ID can redirect to a child agent
-                    // session via terminal bindings — fall back to Node.
-                    return Err(StoreError::Unsupported("agent-id-redirect-check"));
-                }
-            }
-            (
-                Some(env_id.clone()),
-                Some(BindingVia::Env),
-                false,
-                meta.grade_mode,
-            )
-        } else {
-            // Tier 2: Read-only `session_terminal_bindings` lookup matching
-            // `resolveTerminalKeys` + `splitTerminalKeys` + `resolveTerminalBinding`.
-            let (sid, may_record, gm) = resolve_terminal_binding_readonly(
-                conn,
-                caller_worktree_root,
-                agent_id.as_deref(),
-                get_env,
-                detect_ancestor,
-            )?;
-            let via = sid.as_ref().map(|_| BindingVia::Terminal);
-            (sid, via, may_record, gm)
+    let (bound_session_id, grade_mode) = if let Some(ref env_id) = env_session_id {
+        // Tier 1: Explicit env session ID (`CLEO_SESSION_ID` & co.).
+        // Matches `resolveBoundSession` in session-store.ts:2061.
+        let Some(meta) = load_session_meta(conn, env_id)? else {
+            return Err(StoreError::Unsupported("env-session-not-found"));
         };
+        if let Some(ref aid) = agent_id {
+            let by_env_agent = meta
+                .agent_handle
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| meta.agent_identifier.as_deref().filter(|s| !s.is_empty()));
+            if by_env_agent != Some(aid.as_str()) {
+                // Mismatched CLEO_AGENT_ID can redirect to a child agent
+                // session via terminal bindings — fall back to Node.
+                return Err(StoreError::Unsupported("agent-id-redirect-check"));
+            }
+        }
+        let env_keys = resolve_env_terminal_keys(get_env);
+        let providers = provider_keys(&env_keys);
+        if !caller_matches(conn, env_id, &meta, agent_id.as_deref(), &providers)? {
+            return Err(StoreError::Unsupported("caller-identity-check"));
+        }
+        let agent = agent_id.as_deref();
+        if handover_possible(conn, env_id, &meta, agent, &providers, detect_ancestor)? {
+            return Err(StoreError::Unsupported("session-handover-check"));
+        }
+        (Some(env_id.clone()), meta.grade_mode)
+    } else {
+        // Tier 2: Read-only `session_terminal_bindings` lookup matching
+        // `resolveTerminalKeys` + `splitTerminalKeys` + `resolveTerminalBinding`.
+        resolve_terminal_binding_readonly(
+            conn,
+            now,
+            caller_worktree_root,
+            agent_id.as_deref(),
+            get_env,
+            detect_ancestor,
+        )?
+    };
 
     if grade_mode {
         return Err(StoreError::Unsupported("grade-mode"));
@@ -987,8 +1168,6 @@ where
 
     Ok(ResolvedSession {
         bound_session_id,
-        binding_via,
-        may_record_harness,
         env_session_id,
         origin_override,
         execution_override,
@@ -996,37 +1175,31 @@ where
 }
 
 /// Mirror `resolveTerminalBinding` (`packages/core/src/store/session-store.ts`)
-/// strictly read-only. Returns `Ok((Some(session_id), may_record_harness, grade_mode))`
-/// when provably bound, `Ok((None, false, false))` when provably unbound, or
+/// strictly read-only. Returns `Ok((Some(session_id), grade_mode))` when
+/// provably bound, `Ok((None, false))` when provably unbound, or
 /// `Err(StoreError::Unsupported(_))` whenever Node must handle the case.
 fn resolve_terminal_binding_readonly<FEnv, FAncestor>(
     conn: &Connection,
+    now: SystemTime,
     caller_worktree_root: Option<&Path>,
     agent_id: Option<&str>,
     get_env: &FEnv,
     detect_ancestor: &FAncestor,
-) -> Result<(Option<String>, bool, bool), StoreError>
+) -> Result<(Option<String>, bool), StoreError>
 where
     FEnv: Fn(&str) -> Option<String>,
-    FAncestor: Fn() -> AncestorKind,
+    FAncestor: Fn(bool) -> AncestorKind,
 {
     let env_keys = resolve_env_terminal_keys(get_env);
     // T15661: harnesses nested in one another leave several provider ids set and
     // only the nearest harness's is the caller's (`chooseProvider` in
     // terminal-identity.ts, a process-table walk) — let Node decide. A single id
     // whose session recorded its harness process reaches Node below as well.
-    if env_keys
-        .iter()
-        .filter(|(k, _)| *k == TerminalKeyKind::Provider)
-        .count()
-        > 1
-    {
+    let providers = provider_keys(&env_keys);
+    if providers.len() > 1 {
         return Err(StoreError::Unsupported("nested-harness-keys"));
     }
-    let provider_key = env_keys
-        .iter()
-        .find(|(k, _)| *k == TerminalKeyKind::Provider)
-        .map(|(_, v)| v.as_str());
+    let provider_key = providers.first().copied();
     let multiplexer_key = env_keys
         .iter()
         .find(|(k, _)| *k == TerminalKeyKind::Multiplexer)
@@ -1046,6 +1219,32 @@ where
         None => None,
     };
 
+    // T15876: name a session only when Node provably accepts this caller. A
+    // `direct` binding (the caller's own key) also resolves an idle session.
+    let accept = |row: BindingRow, meta: &SessionMetaRow, direct: bool| {
+        if !direct && !seen_recently(meta, now, get_env) {
+            return Err(StoreError::Unsupported("idle-session-check"));
+        }
+        if !caller_matches(conn, &row.session_id, meta, agent_id, &providers)? {
+            return Err(StoreError::Unsupported("caller-identity-check"));
+        }
+        if provider_key.is_some() {
+            if session_has_process_binding(conn, &row.session_id)? {
+                return Err(StoreError::Unsupported("provider-crash-resume-check"));
+            }
+            match detect_ancestor(true) {
+                AncestorKind::None | AncestorKind::Shell => {}
+                AncestorKind::Harness => {
+                    return Err(StoreError::Unsupported("provider-harness-check"));
+                }
+                AncestorKind::Unverifiable => {
+                    return Err(StoreError::Unsupported("ancestor-probe-unavailable"));
+                }
+            }
+        }
+        Ok((Some(row.session_id), meta.grade_mode))
+    };
+
     // 0a. Explicit `CLEO_AGENT_ID` tier (T14269).
     //     When a provider or worktree key exists, Node builds
     //     `<provider|worktree>|agent:<id>` deterministically (independent of
@@ -1062,12 +1261,12 @@ where
         };
         let agent_key = format!("{shared_key}|agent:{aid}");
         let Some(row) = read_binding(conn, &agent_key)? else {
-            return Ok((None, false, false));
+            return Ok((None, false));
         };
-        let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
-            return Ok((None, false, false));
+        let Some(meta) = load_active_session(conn, &row.session_id)? else {
+            return Ok((None, false));
         };
-        return Ok((Some(sid), true, gm));
+        return accept(row, &meta, true);
     }
 
     // 0b. Linked worktree tier (T14869): outranks provider/pane/tab when bound
@@ -1075,12 +1274,13 @@ where
     //     unbound or bound to an ended session.
     if let Some(ref wt_key) = worktree_key
         && let Some(row) = read_binding(conn, wt_key)?
-        && let Some((sid, gm)) = load_active_session(conn, &row.session_id)?
+        && let Some(meta) = load_active_session(conn, &row.session_id)?
     {
-        if session_has_process_binding(conn, &sid)? {
+        if session_has_process_binding(conn, &row.session_id)? {
             return Err(StoreError::Unsupported("session-has-process-binding"));
         }
-        return Ok((Some(sid), false, gm));
+        let direct = provider_key.is_some() && row.bound_by_provider;
+        return accept(row, &meta, direct);
     }
 
     // 1. Provider tier (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, ...).
@@ -1089,26 +1289,26 @@ where
     //    resolution uses `multiplexer_key ?? terminal_key` directly.
     if let Some(prov_key) = provider_key {
         if let Some(row) = read_binding(conn, prov_key)?
-            && let Some((sid, gm)) = load_active_session(conn, &row.session_id)?
+            && let Some(meta) = load_active_session(conn, &row.session_id)?
         {
-            if row.bound_by_provider && session_has_process_binding(conn, &sid)? {
-                return Err(StoreError::Unsupported("provider-crash-resume-check"));
+            if has_earlier_holder(conn, prov_key, &row.session_id)? {
+                return Err(StoreError::Unsupported("disputed-conversation"));
             }
-            return Ok((Some(sid), row.bound_by_provider, gm));
+            let direct = row.bound_by_provider;
+            return accept(row, &meta, direct);
         }
         // Unbound (or ended) provider falls through to `coarse = pane ?? tab`.
         if let Some(coarse_key) = multiplexer_key.or(terminal_key)
             && let Some(row) = read_binding(conn, coarse_key)?
             && !row.bound_by_provider
-            && let Some((sid, _)) = load_active_session(conn, &row.session_id)?
-            && !owned_by_other_provider(conn, &sid, prov_key)?
+            && load_active_session(conn, &row.session_id)?.is_some()
         {
-            // Node would adopt the human tab/pane session AND write a provider
+            // Node may adopt the human tab/pane session AND write a provider
             // binding row (`upsertBinding(..., false)`). Fall back so native
             // stays strictly read-only without dropping Node's write.
             return Err(StoreError::Unsupported("provider-adoption-write"));
         }
-        return Ok((None, false, false));
+        return Ok((None, false));
     }
 
     // 2 & 3. Coarse tier (`pane ?? tab`, no provider key).
@@ -1116,7 +1316,7 @@ where
     //        produce a `harness:...` pane key that shadows `multiplexer`/`tab`,
     //        so verify via the ancestor guard before trusting coarse env keys.
     if let Some(coarse_key) = multiplexer_key.or(terminal_key) {
-        match detect_ancestor() {
+        match detect_ancestor(false) {
             AncestorKind::None | AncestorKind::Shell => {}
             AncestorKind::Harness => {
                 return Err(StoreError::Unsupported("harness-ancestor-present"));
@@ -1126,25 +1326,26 @@ where
             }
         }
         let Some(row) = read_binding(conn, coarse_key)? else {
-            return Ok((None, false, false));
+            return Ok((None, false));
         };
-        let Some((sid, gm)) = load_active_session(conn, &row.session_id)? else {
-            return Ok((None, false, false));
+        let Some(meta) = load_active_session(conn, &row.session_id)? else {
+            return Ok((None, false));
         };
-        return Ok((Some(sid), false, gm));
+        let direct = !row.bound_by_provider;
+        return accept(row, &meta, direct);
     }
 
     // 4. No env keys at all (and worktree absent or unbound).
     if !has_any_terminal_binding_row(conn)? {
-        return Ok((None, false, false));
+        return Ok((None, false));
     }
-    match detect_ancestor() {
-        AncestorKind::None => Ok((None, false, false)),
+    match detect_ancestor(false) {
+        AncestorKind::None => Ok((None, false)),
         AncestorKind::Shell => {
             if has_any_process_binding_row(conn)? {
                 Err(StoreError::Unsupported("process-binding-lookup"))
             } else {
-                Ok((None, false, false))
+                Ok((None, false))
             }
         }
         AncestorKind::Harness => Err(StoreError::Unsupported("harness-ancestor-present")),

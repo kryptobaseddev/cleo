@@ -44,6 +44,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { shellQuote } from '../../lib/shell-quote.js';
 
 /** The suite-level CLEO_DIR (vitest.setup pins one per worker); restored after each test. */
 const suiteCleoDir = process.env['CLEO_DIR'];
@@ -65,6 +66,42 @@ describe('system/backup', () => {
 
   afterEach(async () => {
     await rm(testDir, { recursive: true, force: true });
+  });
+
+  it('a kept backup outlives the rotation, and the list says why (T16713)', async () => {
+    vi.doMock('../../store/sqlite.js', () => ({
+      getDb: vi.fn().mockResolvedValue({}),
+      getNativeDb: () => null,
+    }));
+    writeFileSync(join(testDir, '.cleo', 'config.json'), '{}');
+    const dir = join(testDir, '.cleo', 'backups', 'sqlite');
+    const { createBackup, keepBackup, listSystemBackups, releaseBackup } = await import(
+      '../backup.js'
+    );
+    const kept = await createBackup(testDir, { keep: 'sync fault open' });
+    const later = await createBackup(testDir, { maxSnapshots: 1 });
+    await createBackup(testDir, { maxSnapshots: 1 });
+    writeFileSync(join(dir, 'tasks-20260101-000000.db'), 'x');
+    const run = 'session-end-20260101-000000';
+    expect(keepBackup(testDir, { backupId: run, reason: 'rollback' })).toEqual({
+      backupId: run,
+      kept: true,
+      reason: 'rollback',
+    });
+
+    const entry = (id: string) => listSystemBackups(testDir).find((b) => b.backupId === id);
+    expect(entry(kept.backupId)).toMatchObject({ pinned: true, pinnedReason: 'sync fault open' });
+    expect(entry(run)).toMatchObject({ pinned: true, pinnedReason: 'rollback' });
+    expect(entry(later.backupId)).toBeUndefined();
+
+    for (const backupId of [kept.backupId, run]) {
+      expect(releaseBackup(testDir, { backupId, reason: 'settled' })).toMatchObject({
+        kept: false,
+        wasKept: true,
+      });
+      expect(entry(backupId)?.pinned).toBeUndefined();
+    }
+    expect(() => keepBackup(testDir, { backupId: '../config', reason: 'x' })).toThrow('not found');
   });
 
   it('createBackup snapshots SQLite files via VACUUM INTO and JSON via atomic write', async () => {
@@ -398,6 +435,17 @@ describe('system/backup', () => {
     expect(withoutStore.captureErrors).toBeUndefined();
   });
 
+  it('records the original open failure when an existing store cannot be captured (T13755)', async () => {
+    vi.doMock('../../store/sqlite.js', () => ({
+      getDb: vi.fn().mockRejectedValue(new Error('store denied by guard')),
+      getNativeDb: () => null,
+    }));
+    writeFileSync(join(testDir, '.cleo', 'cleo.db'), 'live-store');
+    const { createBackup } = await import('../backup.js');
+    const backup = await createBackup(testDir);
+    expect(backup.captureErrors).toEqual([{ target: 'cleo.db', error: 'store denied by guard' }]);
+  });
+
   it('listSystemBackups reads sidecars from the canonical sqlite/ directory', async () => {
     const canonicalDir = join(testDir, '.cleo', 'backups', 'sqlite');
     mkdirSync(canonicalDir, { recursive: true });
@@ -663,7 +711,10 @@ describe('system/backup — rotation (T9194)', () => {
     const { createBackup } = await import('../backup.js');
     try {
       const result = await createBackup(testDir, { maxSnapshots: 1 });
-      expect(result.retainedSnapshots?.[keptName]).toContain('recover-me: missing live key');
+      // Both reasons, and first the one that names what is missing.
+      expect(result.retainedSnapshots?.[keptName]).toMatch(
+        /recover-me: missing live key.*; the newest backup that holds any: 1 task\(s\)$/s,
+      );
       expect(existsSync(join(backupDir, keptName))).toBe(true);
     } finally {
       live.close();
@@ -850,7 +901,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
   let testDir: string;
   beforeEach(async () => {
     vi.resetModules();
-    testDir = await mkdtemp(join(tmpdir(), 'cleo-system-backup-session-end-'));
+    testDir = await mkdtemp(join(tmpdir(), "cleo-session's $backup-"));
     // T14153: backups follow the store's resolver; pin it to this fixture.
     process.env['CLEO_DIR'] = join(testDir, '.cleo');
     mkdirSync(join(testDir, '.cleo', 'backups', 'sqlite'), { recursive: true });
@@ -866,6 +917,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
       'tasks-20261029-010203.db',
       'conduit-20261029-010203.db',
       'tasks-20261029-020304.db',
+      'conduit-20261029-030405.db',
     ]) {
       writeFileSync(join(dir, f), 'snapshot');
     }
@@ -874,6 +926,7 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
     expect(listed.map((b) => b.backupId).sort()).toEqual([
       'session-end-20261029-010203',
       'session-end-20261029-020304',
+      'session-end-20261029-030405',
     ]);
     const run = listed.find((b) => b.backupId === 'session-end-20261029-010203');
     expect(run).toMatchObject({
@@ -881,8 +934,10 @@ describe('system/backup — session-end snapshots are listed (T14150)', () => {
       scope: 'project',
       files: ['conduit-20261029-010203.db', 'tasks-20261029-010203.db'],
       contains: ['tasks', 'brain', 'conduit'],
-      restore: 'cleo restore backup --snapshot tasks-20261029-010203.db',
+      restore: `cleo restore backup --snapshot ${shellQuote(join(dir, 'tasks-20261029-010203.db'))}`,
     });
+    const withoutStore = listed.find((b) => b.backupId === 'session-end-20261029-030405');
+    expect(withoutStore).not.toHaveProperty('restore');
   });
 
   it('lists a failed and a skipped run from the session-end worker log; a clean run adds nothing', async () => {

@@ -257,11 +257,12 @@ export async function recordClosureWaiver(
       JSON.stringify({ ...waiver, taskId: input.taskId, status: task.status }) + '\n',
       'utf8',
     );
+    const { checkedEnvSessionId } = await import('../store/session-store.js');
     await acc.appendLog({
       action: CLOSURE_WAIVER_ACTION,
       taskId: input.taskId,
       actor: recordedBy,
-      sessionId: process.env['CLEO_SESSION_ID'] ?? null,
+      sessionId: await checkedEnvSessionId(root),
       timestamp: recordedAt,
       details: { ...waiver, status: task.status },
     });

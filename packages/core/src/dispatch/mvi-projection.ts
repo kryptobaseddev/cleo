@@ -155,9 +155,23 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'type',
     'kind',
     'relationCounts',
+    // T16624: goals that were split or combined name the ones that go on.
+    'goalMoves',
     'notePage',
+    // T16616: the plan a task search found on the task.
+    'plan',
   ]),
-  epic: new Set(['id', 'title', 'status', 'priority', 'parentId', 'type', 'kind', 'childRollup']),
+  epic: new Set([
+    'id',
+    'title',
+    'status',
+    'priority',
+    'parentId',
+    'type',
+    'kind',
+    'childRollup',
+    'goalMoves',
+  ]),
   saga: new Set(['id', 'title', 'status', 'priority', 'type', 'label', 'childRollup']),
   doc: new Set([
     'id',
@@ -170,6 +184,12 @@ const MVI_FIELDS: Record<Exclude<ProjectionKind, 'unknown'>, ReadonlySet<string>
     'createdAt',
     'refCount',
     'description',
+    // T16616: what a list row is called, who owns it and whether it is current.
+    'title',
+    'ownerId',
+    'status',
+    'older',
+    'revisionOf',
     // T13684: the base an edit must declare (docs.update baseVersionUid).
     'headVersionUid',
   ]),
@@ -569,6 +589,20 @@ export function applyProjectionPlan(
   if (mode === 'full') return data;
   const plan = PROJECTION_PLANS[operation];
   if (!plan) return data;
+  // A note read must also withhold unrequested siblings such as AC rows and runbooks.
+  if (
+    operation === 'tasks.show' &&
+    isRecord(data) &&
+    isRecord(data.task) &&
+    isRecord(data.task.notePage)
+  ) {
+    const { id, title, status, notePage } = data.task;
+    return discloseProjection(data, {
+      task: discloseProjection(data.task, { id, title, status, notePage }),
+      ...('history' in data && { history: data.history }),
+      ...('relations' in data && { relations: data.relations }),
+    });
+  }
   let projected = applySinglePlan(data, plan);
   for (const sibling of plan.also ?? []) projected = applySinglePlan(projected, sibling);
   return projected;
@@ -873,8 +907,24 @@ function reserveResume(
   // previews eligible for reduction even when nested inside a briefing.
   const prefix = nested ? '/resume' : '';
   const paths = ['projectAnchors', 'totals', 'open', 'next'].map((key) => prefix + '/' + key);
+  // A partial proof, run id or next criterion is misleading after a restart.
+  if (isRecord(summary['goal'])) paths.push(prefix + '/goal');
+  if (isRecord(summary['plans'])) paths.push(prefix + '/plans');
+  // T15942: a missing action is a warning in its own right. The preview lists can shrink.
+  const checkpoint = summary['leadCheckpoint'];
+  if (
+    isRecord(checkpoint) &&
+    isRecord(checkpoint['recovery']) &&
+    checkpoint['recovery']['intent'] == null
+  ) {
+    for (const key of ['ownerWait', 'text', 'freshness', 'recovery/read'])
+      paths.push(prefix + '/leadCheckpoint/' + key);
+  }
   // Keep holds, counts and the registry lookup together, including in the minimal fallback.
   if (isRecord(summary['registeredJobs'])) paths.push(prefix + '/registeredJobs');
+  // T15912: crashed and unknown holders never disappear with a cut section.
+  for (const key of ['crashedSessions', 'unknownHolders'])
+    if (isRecord(summary[key])) paths.push(prefix + '/' + key);
   // Leave room for the cut marker and native section commands.
   const allowance = cap - 1024;
   if (jsonBytes(summary) <= allowance) return { paths };
@@ -922,6 +972,8 @@ function reserveResume(
         if (!isRecord(pr) || !Array.isArray(pr['verdicts']) || jsonBytes(pr['verdicts']) <= 1024)
           continue;
         const verdicts = pr['verdicts'];
+        const unmet = unmetCriteria(pr);
+        if (unmet.length > 0) pr['unmet'] = unmet;
         pr['verdicts'] = [true, false].flatMap((stale) => {
           const verdict = verdicts.find((v) => isRecord(v) && v['stale'] === stale);
           return isRecord(verdict) ? [verdict] : [];
@@ -932,6 +984,200 @@ function reserveResume(
     paths,
     ...(jsonBytes(anchors) < before ? { trimmed: nested ? '/resume' : '/projectAnchors' } : {}),
   };
+}
+
+/** Criteria a current verdict on this PR calls unmet, eight at most plus a count of the rest. */
+function unmetCriteria(pr: Record<string, unknown>): unknown[] {
+  if (Array.isArray(pr['unmet'])) return pr['unmet'];
+  const all = (Array.isArray(pr['verdicts']) ? pr['verdicts'] : []).flatMap((v) =>
+    isRecord(v) && v['verdict'] === 'unmet' && v['stale'] !== true ? [v['ac']] : [],
+  );
+  return all.length > 8 ? [...all.slice(0, 8), `(+${all.length - 8} more)`] : all;
+}
+
+/** Read current directives and standing task holds without the retired history. */
+export const HOLD_CHECK_BRIEF = 'cleo session board --cursor rules';
+
+/**
+ * The one warning resume, briefing and board put beside a saved action (T15916).
+ *
+ * @param count - How many a read left out.
+ * @param read - The command, or the field that names it, which lists them.
+ * @param foreign - How many of them other sessions left at their end (T16129).
+ * @returns The warning.
+ */
+export function holdsWarning(count: number, read: string, foreign = 0): string {
+  const whose = foreign ? ` (${foreign} from other sessions)` : '';
+  return `${count} STOP or HOLD did not fit${whose}. Run ${read} before acting.`;
+}
+
+/**
+ * Shrink a briefing's resume section to the part that always fits (T16129): the holds and
+ * rules of the owner and the lead, how many others were left out with the command that lists
+ * them, and the next action. Holds other sessions left go first, oldest first, and are counted.
+ */
+function fitResumeCore(
+  data: Record<string, unknown>,
+  anchors: Record<string, unknown>,
+  read: string,
+  over: () => boolean,
+) {
+  const directives = anchors['directives'];
+  if (over() && isRecord(directives) && Array.isArray(directives['current'])) {
+    const rows = [...directives['current']];
+    const {
+      holds = 0,
+      others = 0,
+      foreign = 0,
+    } = isRecord(directives['omitted']) ? directives['omitted'] : {};
+    let dropped = 0;
+    while (over()) {
+      const oldest = rows.findIndex(
+        (d) => isRecord(d) && d['source'] === 'session-end' && !d['byLead'],
+      );
+      if (oldest < 0) break;
+      rows.splice(oldest, 1);
+      dropped++;
+      const left = Number(holds) + dropped;
+      anchors['directives'] = {
+        ...directives,
+        current: rows,
+        omitted: {
+          holds: left,
+          others,
+          foreign: Number(foreign) + dropped,
+          read: HOLD_CHECK_BRIEF,
+          warning: holdsWarning(left, HOLD_CHECK_BRIEF, Number(foreign) + dropped),
+        },
+      };
+    }
+  }
+  if (over() && Array.isArray(anchors['roots'])) {
+    anchors['rootsWithheld'] = { count: anchors['roots'].length, read };
+    for (const key of ['roots', 'index', 'source', 'projectRoot', 'file', 'sha256'])
+      Reflect.deleteProperty(anchors, key);
+  }
+  for (const key of ['knowledgeCoverage', 'sessionNotes', 'worktreeRecovery', 'unownedClaims'])
+    if (over()) Reflect.deleteProperty(data, key);
+  // The lastSession section command in _withheldFetch reads the rest.
+  const last = data['lastSession'];
+  if (over() && isRecord(last))
+    data['lastSession'] = { endedAt: last['endedAt'], authority: last['authority'] };
+}
+
+/** A note preview in short. A hold is never cut, and any other cut is marked. */
+function shortNoteText(note: Record<string, unknown>): unknown {
+  const { text, handoffState, lead } = note;
+  if (typeof text !== 'string' || handoffState === 'held' || text.length <= 200) return text;
+  // A checkpoint preview opens with what was not verified and its blocker count.
+  const opening = lead ? /^.*?\d+ blockers?\./s.exec(text)?.[0] : undefined;
+  return `${opening && opening.length <= 200 ? opening : text.slice(0, 200)}…`;
+}
+
+/**
+ * Shrink an over-budget briefing around its root records (T16096): evidence detail goes
+ * first, then the note reads, then the checkpoint's detail. Only then does a root lose its
+ * id, title, status and claim, from the last one, counted beside the command that prints
+ * them all.
+ */
+function fitRootRecords(anchors: Record<string, unknown>, read: string, over: () => boolean) {
+  if (!Array.isArray(anchors['roots'])) return;
+  const roots = [...anchors['roots']];
+  const reduce = (fit: (task: Record<string, unknown>) => Record<string, unknown>) => {
+    if (!over()) return;
+    for (const [i, entry] of roots.entries())
+      if (isRecord(entry) && isRecord(entry['task']))
+        roots[i] = { ...entry, task: fit(entry['task']) };
+    anchors['roots'] = roots;
+  };
+  // An unmet verdict stays visible. Empty evidence and reviewer metadata do not.
+  reduce(({ lastEvidence, linkedPrs, ...task }) => ({
+    ...task,
+    ...(lastEvidence != null && { lastEvidence }),
+    ...(Array.isArray(linkedPrs) &&
+      linkedPrs.length > 0 && {
+        linkedPrs: linkedPrs.map((pr) =>
+          isRecord(pr) && Array.isArray(pr['verdicts'])
+            ? {
+                ...pr,
+                verdicts: pr['verdicts'].map((v) =>
+                  isRecord(v) ? { ac: v['ac'], verdict: v['verdict'], stale: v['stale'] } : v,
+                ),
+              }
+            : pr,
+        ),
+      }),
+  }));
+  reduce(({ id, title, status, stateClass, claim, linkedPrs }) => {
+    const unmet = (Array.isArray(linkedPrs) ? linkedPrs : []).flatMap((pr) =>
+      isRecord(pr) ? unmetCriteria(pr).map((ac) => `#${pr['prNumber']} ${ac}`) : [],
+    );
+    return { id, title, status, stateClass, claim, ...(unmet.length > 0 && { unmet }) };
+  });
+  // The resume section command in _withheldFetch lists every note read dropped here.
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
+  const continuation = anchors['continuation'];
+  if (over() && isRecord(continuation) && isRecord(continuation['latestNote'])) {
+    const note = continuation['latestNote'];
+    const { source, at, ref, handoffState, actionPrStatus, lead, fetch } = note;
+    const { unverified, lastVerified, unverifiedSave } = note;
+    anchors['continuation'] = {
+      ...continuation,
+      latestNote: {
+        source,
+        at,
+        ref,
+        text: shortNoteText(note),
+        handoffState,
+        unverified,
+        lastVerified,
+        unverifiedSave,
+        actionPrStatus,
+        lead,
+        fetch,
+      },
+    };
+  }
+  let count = 0;
+  for (let i = roots.length - 1; i >= 0 && over(); i--) {
+    const entry = roots[i];
+    if (!isRecord(entry) || !('task' in entry)) continue;
+    const { task: _task, ...reference } = entry;
+    roots[i] = reference;
+    anchors['rootsWithheld'] = { count: ++count, read };
+  }
+}
+
+/** Put later note reads back only in spare space. Never trade a hold or a claim for a lookup. */
+function restoreNewerRootReads(
+  anchors: Record<string, unknown>,
+  original: Record<string, unknown>,
+  over: () => boolean,
+) {
+  const reads = original['rootNotes'];
+  const before = original['continuation'];
+  const after = anchors['continuation'];
+  if (anchors['rootNotes'] || !isRecord(reads) || !Array.isArray(reads['items'])) return;
+  const note = isRecord(before) && before['latestNote'];
+  const latest = isRecord(after) && after['latestNote'];
+  if (!isRecord(note) || !isRecord(latest)) return;
+  const ids = note['newerRootTaskIds'];
+  if (!Array.isArray(ids) || !ids.length) return;
+  if (!latest['newerRootTaskIds']) {
+    latest['newerRootTaskIds'] = ids;
+    if (over()) {
+      Reflect.deleteProperty(latest, 'newerRootTaskIds');
+      return;
+    }
+  }
+  const newer = new Set(ids);
+  const items = reads['items'].filter(
+    (item) => isRecord(item) && isRecord(item['params']) && newer.has(item['params']['taskId']),
+  );
+  if (items.length !== newer.size) return;
+  const omitted = reads['items'].length - items.length;
+  anchors['rootNotes'] = omitted ? { ...reads, items, omitted } : reads;
+  if (over()) Reflect.deleteProperty(anchors, 'rootNotes');
 }
 
 function handoffPreview(handoff: Record<string, unknown>) {
@@ -1004,6 +1250,9 @@ function projectHandoffRead(root: Record<string, unknown>) {
 /** Keep the lead's instructions ahead of the historical knowledge report (T15369). */
 function reserveBriefing(root: Record<string, unknown>, paths: string[], trimmed: string[]) {
   if (isRecord(root['worktreeRecovery'])) paths.push('/worktreeRecovery');
+  // Bounded where the briefing reads them (T16411).
+  if (isRecord(root['sessionNotes'])) paths.push('/sessionNotes');
+  if (isRecord(root['savedStates'])) paths.push('/savedStates');
   const resume = root['resume'];
   if (isRecord(resume) && Array.isArray(resume['ready'])) {
     // Match ResumeSummary's ten IDs. open.ready and next carry the total and board command.
@@ -1165,8 +1414,10 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     }
     reserve.paths.push(
       '/hasActiveSession',
+      '/bindingSource',
       '/unbound',
       '/overrideCount',
+      '/memory',
       '/session/id',
       '/session/status',
       '/session/taskWork',
@@ -1271,6 +1522,12 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
     const minimal: Record<string, unknown> = { ...essential, ...disclosure };
     const summary = isRecord(essential['resume']) ? essential['resume'] : essential;
     const anchors = summary['projectAnchors'];
+    // The two-level fallback above copies the whole nested checkpoint. A partial list of
+    // claims or PR heads would be misleading, so keep only the exact read in this preview.
+    const checkpoint = summary['leadCheckpoint'];
+    if (isRecord(checkpoint) && isRecord(checkpoint['recovery'])) {
+      checkpoint['recovery'] = { read: checkpoint['recovery']['read'] };
+    }
     // Try exact memory links before discarding every root task. If they don't
     // buy enough space, keep the original previews for the fallback below.
     const links: Record<string, unknown> = {};
@@ -1283,17 +1540,21 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
       }
       if (jsonBytes({ ...minimal, ...links }) <= capBytes) Object.assign(minimal, links);
     }
-    // Retain root identity and resolution before sacrificing any startup instructions.
-    if (
-      'lastSession' in essential &&
-      isRecord(anchors) &&
-      Array.isArray(anchors['roots']) &&
-      jsonBytes(minimal) > capBytes
-    ) {
-      anchors['roots'] = anchors['roots'].map((entry) =>
-        isRecord(entry) ? { ...entry, task: undefined } : entry,
-      );
-    }
+    const over = () => jsonBytes(minimal) > capBytes;
+    const original = 'lastSession' in essential && isRecord(anchors) ? { ...anchors } : null;
+    // All plan lines but the first give way before a root record, that one before a hold or a
+    // rule, and the goal never does (T16615). What still fits comes back below.
+    const plans = summary['plans'];
+    const planLines = isRecord(plans) && Array.isArray(plans['lines']) ? plans['lines'] : [];
+    // The goal and step of the first plan go before its line, and never stand without it (T16683).
+    const showPlans = (lines: unknown[], whole = lines.length > 0) => {
+      if (!isRecord(plans)) return;
+      const { current, ...rest } = plans;
+      summary['plans'] = { ...rest, ...(whole && current !== undefined && { current }), lines };
+    };
+    if (over()) showPlans(planLines.slice(0, 1));
+    if (over()) showPlans(planLines.slice(0, 1), false);
+    if (original && isRecord(anchors)) fitRootRecords(anchors, options.fullView, over);
     // Fall back to exact references before giving up job holds or ownership.
     if ('lastSession' in essential && jsonBytes(minimal) > capBytes) {
       Object.assign(minimal, links);
@@ -1307,10 +1568,37 @@ export function capEnvelopeData(data: unknown, options: EnvelopeCapOptions): Env
         disclosure._capped.trimmedCount = disclosure._capped.trimmed.length;
       }
     }
+    // The rows below can carry a hold, so the last plan line goes first.
+    if (over()) showPlans([]);
+    if (over()) Reflect.deleteProperty(summary, 'plans');
     const jobs = summary['registeredJobs'];
     if (isRecord(jobs) && Array.isArray(jobs['preview']) && jsonBytes(minimal) > capBytes) {
       jobs['preview'] = [];
       jobs['truncated'] = true;
+    }
+    // The count and the command that lists the rest stay.
+    for (const [key, rows] of [
+      ['unknownHolders', 'holders'],
+      ['crashedSessions', 'sessions'],
+    ] as const) {
+      const group = summary[key];
+      if (isRecord(group) && jsonBytes(minimal) > capBytes) group[rows] = [];
+    }
+    if (original && isRecord(anchors)) {
+      fitResumeCore(minimal, anchors, options.fullView, over);
+      restoreNewerRootReads(anchors, original, over);
+    }
+    const views = planLines.map((_, i) => ({ shown: planLines.length - i, whole: true }));
+    for (const { shown, whole } of [
+      ...views,
+      { shown: Math.min(1, planLines.length), whole: false },
+      { shown: 0, whole: false },
+    ]) {
+      const before = summary['plans'];
+      showPlans(planLines.slice(0, shown), whole);
+      if (!over()) break;
+      if (before === undefined) Reflect.deleteProperty(summary, 'plans');
+      else summary['plans'] = before;
     }
     result = jsonBytes(minimal) <= capBytes ? minimal : disclosure;
   }

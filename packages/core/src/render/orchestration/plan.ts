@@ -1,5 +1,5 @@
 /**
- * Human renderer for `cleo plan`.
+ * Human renderer for `cleo next --all`, the task priority view.
  *
  * Migrated from `packages/cleo/src/cli/renderers/system.ts` (T10131 — B6).
  *

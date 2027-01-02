@@ -1,10 +1,12 @@
 /**
- * A new replica never re-emits inherited rows (journal spec §1.5 H3; T12753).
+ * What a rebind does with the old replica's outbox (journal spec §1.5 H3;
+ * T12753, T16418).
  *
  * A store copied with unsealed captures and sealed-but-unsent transactions in
- * its outbox rebinds on open. Everything the old replica left becomes
- * `inherited`: the sealer seals none of it, and only what the copy writes
- * after the rebind is sealed, under the new replica.
+ * its outbox rebinds on open. The sealed transactions become `inherited`: no
+ * segment carries them until the copy reconcile. The captures stay live and
+ * seal under the new replica, one transaction per write, before what the copy
+ * writes later.
  *
  * Every store is a temp project `cleo.db` opened through the chokepoint.
  *
@@ -118,7 +120,7 @@ const opUids = (db: DatabaseSync, txn: string) =>
   ).map((r) => r.uid);
 
 describe('a rebind marks the old replica outbox inherited (T12753)', () => {
-  it('a copy never seals or re-sends what the original captured or sealed', async () => {
+  it('a copy keeps what the original sealed inherited, and seals its captures one by one (T16418)', async () => {
     const db = await store(dbPath);
     const original = bind(db, dbPath);
     addTask(db, 'T1');
@@ -133,24 +135,20 @@ describe('a rebind marks the old replica outbox inherited (T12753)', () => {
     const successor = bind(copy, copyPath);
     expect(successor).not.toBe(original);
 
-    expect(states(copy, '_sync_capture')).toEqual({ inherited: 1 });
+    expect(states(copy, '_sync_capture')).toEqual({ live: 1 });
     expect(states(copy, '_sync_txn')).toEqual({ inherited: 1 });
     const inheritedTxn = txnIds(copy)[0] ?? '';
     expect(inheritedTxn.startsWith(`${original}:`)).toBe(true);
 
-    // Nothing the original left is sealed again.
-    const nothing = seal(copy);
-    expect(nothing).toMatchObject({ txns: 0, captures: 0 });
-    expect(txnIds(copy)).toEqual([inheritedTxn]);
-
-    // What the copy writes after the rebind seals under the new replica only.
+    // The capture and what the copy writes after the rebind seal apart, in order, under the new replica.
     addTask(copy, 'T3');
-    expect(seal(copy).txns).toBe(1);
+    expect(seal(copy).txns).toBe(2);
     const ids = txnIds(copy);
-    expect(ids).toHaveLength(2);
-    const fresh = ids[1] ?? '';
-    expect(fresh.startsWith(`${successor}:`)).toBe(true);
-    expect(opUids(copy, fresh)).toEqual(['uid-T3']);
+    expect(ids).toHaveLength(3);
+    expect(ids[0]).toBe(inheritedTxn);
+    const own = ids.slice(1);
+    expect(own.every((t) => t.startsWith(`${successor}:`))).toBe(true);
+    expect(own.map((t) => opUids(copy, t))).toEqual([['uid-T2'], ['uid-T3']]);
 
     const last = copy.prepare("SELECT value FROM _sync_meta WHERE key = 'rebind:last'").get() as {
       value: string;
@@ -162,14 +160,15 @@ describe('a rebind marks the old replica outbox inherited (T12753)', () => {
     });
   });
 
-  it('a rollback rebind of the same file inherits the outbox too', async () => {
+  it('a rollback rebind of the same file keeps its captures for the new replica too', async () => {
     const db = await store(dbPath);
     const original = bind(db, dbPath);
     addTask(db, 'T1');
     const out = rebindReplica(db, openOpts(dbPath));
     expect(out.previousReplicaId).toBe(original);
-    expect(states(db, '_sync_capture')).toEqual({ inherited: 1 });
-    expect(seal(db)).toMatchObject({ txns: 0, captures: 0 });
+    expect(states(db, '_sync_capture')).toEqual({ live: 1 });
+    expect(seal(db).txns).toBe(1);
+    expect(txnIds(db)[0]?.startsWith(`${out.replicaId}:`)).toBe(true);
   });
 
   it('the outbox schemas accept the inherited and folded states and nothing else (T13033 AC1)', async () => {

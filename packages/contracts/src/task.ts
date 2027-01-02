@@ -675,6 +675,8 @@ export type EvidenceAtom =
       changedPaths?: string[];
       /** Explicit task relationship established when this atom was accepted. */
       taskId?: string;
+      /** The validated PR body named this task in a Closes or Refs directive. */
+      citesTask?: true;
       /** `owner/repo` the atom named (`pr:<owner>/<repo>#<n>`, T13912), lowercased. */
       repo?: string;
       /**

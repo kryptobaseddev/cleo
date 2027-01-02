@@ -6,7 +6,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { trackedWorkerInstanceId, workerExitSettings } from '../spawn.js';
+import { trackedWorkerInstanceId } from '../../shared/tracked-worker.js';
+import { workerExitSettings } from '../spawn.js';
 
 describe('workerExitSettings (T14359)', () => {
   it('installs one SessionEnd command hook naming the instance', () => {

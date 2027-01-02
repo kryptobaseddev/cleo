@@ -14,6 +14,8 @@
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 
+import type { MeaningSearchStatus } from './search.js';
+
 // ── BudgetedRetrievalOptions ────────────────────────────────────────
 
 /**
@@ -64,12 +66,21 @@ export interface BudgetedEntry {
  * @since SG-ARCH-SOLID Saga T9831 · E-CONTRACTS-FOUNDATION T9832 · T9956 (Phase 0e)
  */
 export interface BudgetedResult {
-  /** Entries selected within the requested token budget, ranked by fused score. */
+  /** Entries selected within the requested token budget, ranked by fused score; those that a
+   * search by meaning on demand added stand in turn with the others. */
   entries: BudgetedEntry[];
   /** Total tokens consumed by returned entries. */
   tokensUsed: number;
   /** Tokens remaining from the original budget. */
   tokensRemaining: number;
-  /** Number of entries excluded due to budget constraints. */
+  /**
+   * Number of entries excluded due to budget constraints, with those found only by a
+   * search by meaning on demand that exceed its limit of five.
+   */
   excluded: number;
+  /**
+   * What became of the search by meaning (T16150), as in
+   * `SearchBrainCompactResult.meaningSearch`. Absent only for an empty query.
+   */
+  meaningSearch?: MeaningSearchStatus;
 }

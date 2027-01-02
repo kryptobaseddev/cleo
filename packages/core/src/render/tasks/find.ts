@@ -13,7 +13,7 @@ import { BOLD, DIM, NC, priorityColor, statusColor, statusSymbol } from './color
 
 /** Render search results. */
 export function renderFind(data: Record<string, unknown>, quiet: boolean): string {
-  const results = (data['results'] as Task[] | undefined) ?? [];
+  const results = (data['results'] as Array<Task & { plan?: string }> | undefined) ?? [];
   const total = (data['total'] as number | undefined) ?? results.length;
   // T14929: find is open-only by default; say how many terminal matches it left out.
   const hidden = typeof data['hiddenTerminal'] === 'number' ? data['hiddenTerminal'] : 0;
@@ -48,6 +48,7 @@ export function renderFind(data: Record<string, unknown>, quiet: boolean): strin
       const short = t.description.length > 60 ? t.description.slice(0, 57) + '...' : t.description;
       lines.push(`       ${DIM}${short}${NC}`);
     }
+    if (t.plan) lines.push(`       ${DIM}Plan: cleo docs fetch ${t.plan}${NC}`);
   }
 
   return lines.join('\n');

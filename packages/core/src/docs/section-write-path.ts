@@ -51,7 +51,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { readVerifiedBlobBytes, writeBlobStoreBytesSync } from '../store/blob-keep.js';
+import { readVerifiedBlobBytes, utf8TextOf, writeBlobStoreBytesSync } from '../store/blob-keep.js';
 import {
   appendConduitAttachmentVersion,
   type ConduitAttachmentVersionRow,
@@ -59,6 +59,7 @@ import {
   ensureConduitDoc,
   getConduitAttachmentVersion,
   getConduitDocHead,
+  listConduitAttachmentVersions,
   readSectionCrdtState,
   rebaseSectionCrdtStates,
   rebuildConduitAttachmentContributors,
@@ -267,18 +268,39 @@ function versionBlobPath(projectRoot: string, storageKey: string): string {
  * @param projectRoot - Absolute path to the CLEO project root.
  * @param head - The current head row.
  * @returns The head's sections in document order, or `null` when the head's
- *   version or its blob is not resolvable locally (callers then take the
- *   single-writer path — see {@link applySectionTextEdit}).
+ *   version or its blob is not resolvable locally, or is not text and so has
+ *   no sections (T16080) (callers then take the single-writer path — see {@link applySectionTextEdit}).
  */
 async function readHeadSectionTexts(
   projectRoot: string,
   head: ConduitDocHeadRow,
 ): Promise<string[] | null> {
   const version = await getConduitAttachmentVersion(projectRoot, head.headVersionUid);
-  if (!version) return null;
+  return version ? versionSectionTexts(projectRoot, version) : null;
+}
+
+/** Whether section `id` had `text` in a version of the doc whose bytes are readable here (T16725). */
+async function sectionLandedBefore(
+  projectRoot: string,
+  docUid: string,
+  id: string,
+  text: string,
+): Promise<boolean> {
+  return (await listConduitAttachmentVersions(projectRoot, docUid)).some((version) => {
+    const sections = versionSectionTexts(projectRoot, version);
+    return sections !== null && sections[sectionIds(sections).indexOf(id)] === text;
+  });
+}
+
+/** A version's sections in document order; `null` when its bytes are not readable here, or not text. */
+function versionSectionTexts(
+  projectRoot: string,
+  version: ConduitAttachmentVersionRow,
+): string[] | null {
   // T14329: by content hash (blob store, then the legacy tree), whatever the key layout.
   const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), version.contentHash);
-  return bytes === null ? null : splitDocIntoSections(bytes.toString('utf-8'));
+  const text = bytes === null ? null : utf8TextOf(bytes);
+  return text === null ? null : splitDocIntoSections(text);
 }
 
 /**
@@ -393,17 +415,11 @@ export async function projectDocCreate(
       authorAgentId: input.authorAgentId,
       content: input.bytes,
     });
-    const contentHash = createHash('sha256').update(input.bytes).digest('hex');
-    writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, input.bytes);
-    const version = await appendConduitAttachmentVersion(projectRoot, {
+    const version = await appendWholeVersion(projectRoot, {
       attachmentUid: uid,
       parentVersionUid: null,
       authorAgentId: input.authorAgentId,
-      storageKey: `sha256:${contentHash}`,
-      contentHash,
-      originalSize: input.bytes.length,
-      compressedSize: input.bytes.length,
-      tokens: 0,
+      bytes: input.bytes,
       changeType: 'create',
       changeSummary,
     });
@@ -414,6 +430,92 @@ export async function projectDocCreate(
     });
     return { docUid: uid, headVersionUid: head.head.headVersionUid };
   });
+}
+
+/** Append a version addressing whole bytes, with no sections, after storing its blob. */
+async function appendWholeVersion(
+  projectRoot: string,
+  input: {
+    readonly attachmentUid: string;
+    readonly parentVersionUid: string | null;
+    readonly authorAgentId: string;
+    readonly bytes: Buffer;
+    readonly changeType: 'create' | 'patch';
+    readonly changeSummary?: string;
+  },
+): Promise<ConduitAttachmentVersionRow> {
+  const { bytes, ...version } = input;
+  const contentHash = createHash('sha256').update(bytes).digest('hex');
+  writeBlobStoreBytesSync(resolveCleoDir(projectRoot), contentHash, bytes);
+  return appendConduitAttachmentVersion(projectRoot, {
+    ...version,
+    storageKey: `sha256:${contentHash}`,
+    contentHash,
+    originalSize: bytes.length,
+    compressedSize: bytes.length,
+    tokens: 0,
+  });
+}
+
+/**
+ * Record the version and head of an update whose bytes are not text (T16080). It has no
+ * sections to merge, so the bytes land whole, on top of the bytes they replaced.
+ *
+ * Runs inside the caller's write transaction, so the row and its version land together.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The doc's slug (it already has an identity), author, new bytes and the
+ *   content hash of the row they replaced.
+ * @task T16080
+ */
+export async function recordBinaryDocUpdate(
+  projectRoot: string,
+  input: {
+    readonly slug: string;
+    readonly authorAgentId: string;
+    readonly bytes: Buffer;
+    readonly replacedSha256: string;
+    readonly changeSummary?: string;
+  },
+): Promise<void> {
+  const attachmentUid = await resolveConduitDocUid(projectRoot, input.slug);
+  if (attachmentUid === null) return;
+  const { authorAgentId } = input;
+  const head = await getConduitDocHead(projectRoot, attachmentUid);
+  const replaced = (await listConduitAttachmentVersions(projectRoot, attachmentUid)).find(
+    (version) => version.contentHash === input.replacedSha256,
+  );
+  let parentVersionUid = head?.headVersionUid ?? replaced?.uid ?? null;
+  if (!replaced) {
+    // An update from before binary versions were recorded: its bytes become a version now,
+    // or, when they cannot be read, the new version names no parent instead of a wrong one.
+    const bytes = readVerifiedBlobBytes(resolveCleoDir(projectRoot), input.replacedSha256);
+    const prior =
+      bytes &&
+      (await appendWholeVersion(projectRoot, {
+        attachmentUid,
+        parentVersionUid,
+        authorAgentId,
+        bytes,
+        changeType: 'patch',
+        changeSummary: `earlier version of '${input.slug}' recorded on its next update (T16080)`,
+      }));
+    parentVersionUid = prior?.uid ?? null;
+  }
+  const version = await appendWholeVersion(projectRoot, {
+    attachmentUid,
+    parentVersionUid,
+    authorAgentId,
+    bytes: input.bytes,
+    changeType: 'patch',
+    ...(input.changeSummary !== undefined ? { changeSummary: input.changeSummary } : {}),
+  });
+  await upsertConduitDocHead(projectRoot, {
+    attachmentUid,
+    headVersionUid: version.uid ?? '',
+    headHlc: mintHeadHlc(head?.headHlc ?? null),
+  });
+  await rebuildConduitAttachmentContributors(projectRoot, attachmentUid);
 }
 
 /** Outcome of {@link previewDocUpdateThroughSections}. */
@@ -553,6 +655,7 @@ async function projectDocUpdate(
       // stale base composes (append) or conflicts (non-append) instead of
       // re-seeding over a concurrent writer's landed edit.
       const previousHead = await getConduitDocHead(projectRoot, docUid);
+      const previousHeadUid = previousHead?.headVersionUid ?? null;
       const headSections =
         previousHead !== null ? await readHeadSectionTexts(projectRoot, previousHead) : null;
       const referenceSections =
@@ -580,9 +683,24 @@ async function projectDocUpdate(
           continue;
         }
         const { id } = step;
-        const stored = await readSectionCrdtState(projectRoot, docUid, id);
-        // A section with no local state under its id (a doc whose states were
-        // written under pre-T13584 positional ids) starts from the head's
+        const row = await readSectionCrdtState(projectRoot, docUid, id);
+        // T16725: a state counts only for the version it was made for. Sync and
+        // restore move the head without touching the states, so an older one
+        // would put its text back over the synced section. Releases before this
+        // also marked states they had not read as current: a text that already
+        // stood in a version is such an old one, any other is an unlanded edit.
+        const held = row !== null ? sectionStateText(row.snapshot) : null;
+        const stored =
+          row !== null &&
+          held !== null &&
+          row.baseVersionUid === previousHeadUid &&
+          (step.headText === null ||
+            held === step.headText ||
+            !(await sectionLandedBefore(projectRoot, docUid, id, held)))
+            ? row
+            : null;
+        // A section with no such state under its id (also a doc whose states
+        // were written under pre-T13584 positional ids) starts from the head's
         // text: a committed projection leaves state equal to the head, so
         // this is what the legacy row held, and the concurrency discriminator
         // still sees the landed edit.
@@ -596,7 +714,7 @@ async function projectDocUpdate(
             attachmentUid: docUid,
             sectionId: id,
             snapshot,
-            baseVersionUid: stored?.baseVersionUid ?? null,
+            baseVersionUid: previousHeadUid,
           });
         }
         if (changed) sectionsModified.push(id);
@@ -614,9 +732,7 @@ async function projectDocUpdate(
       // orphan (reused by a later identical projection).
       writeMergedBlob(projectRoot, storageKey, contentHash, mergedText);
       const parentVersionUid =
-        input.parentVersionUid !== undefined
-          ? input.parentVersionUid
-          : (previousHead?.headVersionUid ?? null);
+        input.parentVersionUid !== undefined ? input.parentVersionUid : previousHeadUid;
       const version = await appendConduitAttachmentVersion(projectRoot, {
         attachmentUid: docUid,
         parentVersionUid,
@@ -687,10 +803,11 @@ async function projectDocUpdate(
         }
       }
 
-      // A landed version rebases the local section states; the derived
-      // contributors rollup is rebuilt from the versions table.
+      // A landed version rebases the section states that belong to the previous
+      // head or were written above; the derived contributors rollup is rebuilt
+      // from the versions table.
       if (version.uid) {
-        await rebaseSectionCrdtStates(projectRoot, docUid, version.uid);
+        await rebaseSectionCrdtStates(projectRoot, docUid, previousHeadUid, version.uid);
       }
       await rebuildConduitAttachmentContributors(projectRoot, docUid);
 
@@ -701,7 +818,7 @@ async function projectDocUpdate(
         sectionsModified,
         version,
         head,
-        previousHeadVersionUid: previousHead?.headVersionUid ?? null,
+        previousHeadVersionUid: previousHeadUid,
         conflicts,
         leaseNotices,
       };

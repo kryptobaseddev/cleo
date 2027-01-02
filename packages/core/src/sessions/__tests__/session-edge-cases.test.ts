@@ -321,7 +321,8 @@ describe('Session data persistence', () => {
   it('sessions persist across reads', async () => {
     const created = await startSession(tempDir, { name: 'Persistent', scope: 'global' });
 
-    // Read it back
+    // Read it back. This caller has no identity of its own, so it names its session (T15876).
+    vi.stubEnv('CLEO_SESSION_ID', created.id);
     const status = await sessionStatus(tempDir, {});
     expect(status).not.toBeNull();
     expect(status!.id).toBe(created.id);

@@ -305,20 +305,20 @@ describe('cleo add validation refusal fix is runnable (T14867 AC3)', () => {
     ]);
   });
 
-  it('a waiver without --priority critical retries without the waiver', async () => {
-    const e = await refuse([
-      '--title',
-      'Plain work',
-      '--type',
-      'saga',
-      '--depends-waiver',
-      'independent',
-      '--acceptance',
-      'a|b|c',
-    ]);
-    expect(e.error.retryable).toBe(false);
-    expect(e.error.fix).not.toContain('--depends-waiver');
-    await runFix(e.error.fix);
+  // T16627 AC2: such a waiver is dropped with a warning, so there is nothing to retry.
+  it('a waiver without --priority critical creates the task at the first try', async () => {
+    await runCommand(addCommand, {
+      rawArgs: [
+        '--title',
+        'Plain work',
+        '--type',
+        'saga',
+        '--depends-waiver',
+        'independent',
+        '--acceptance',
+        'a|b|c',
+      ],
+    });
     expect((await env.accessor.queryTasks({})).tasks.map((t) => t.title)).toEqual(['Plain work']);
   });
 });

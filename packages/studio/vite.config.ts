@@ -52,7 +52,7 @@ const patchCjsGlobalsPlugin = {
   },
 };
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [
     // Must be before sveltekit() so wasm stubs are resolved first
     wasmStubPlugin,
@@ -78,6 +78,14 @@ export default defineConfig({
     // @cleocode/cant. Mark it external so Node.js resolves it natively.
     // Keep core's native/model assets relative to its installed package.
     // The CLI already declares core as a runtime dependency.
-    external: ['loro-crdt', 'llmtxt', '@cleocode/cant', '@cleocode/core'],
+    external: [
+      'loro-crdt',
+      'llmtxt',
+      '@cleocode/cant',
+      '@cleocode/core',
+      // The dev module runner cannot evaluate the Git reader's CommonJS Ajv.
+      // Bundle it for the CLI, where Studio dependencies aren't installed separately.
+      ...(command === 'serve' ? ['@cleocode/akb-core'] : []),
+    ],
   },
-});
+}));

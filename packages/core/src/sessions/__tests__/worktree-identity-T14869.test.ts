@@ -36,7 +36,7 @@ vi.mock('../../injection.js', () => ({
   }),
 }));
 
-import { sessionEnd, sessionStart } from '../../session/engine-ops.js';
+import { sessionEnd, sessionStart, sessionStatus } from '../../session/engine-ops.js';
 import {
   bindWorktreeToSession,
   endSession,
@@ -102,6 +102,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   setCallerDirectory(null);
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(base, { recursive: true, force: true }).catch(() => {});
 });
@@ -162,6 +163,7 @@ describe('worktree-bound session resolution (T14869)', () => {
   let wtB: string;
 
   beforeEach(async () => {
+    vi.spyOn(process, 'ppid', 'get').mockReturnValue(1);
     vi.stubEnv('CLEO_ROOT', undefined);
     vi.stubEnv('CLEO_DIR', undefined);
     clearIdentityEnv();
@@ -217,6 +219,15 @@ describe('worktree-bound session resolution (T14869)', () => {
   const resolveFrom = (dir: string | null, vars: Record<string, string>) =>
     inCaller(dir, vars, async () => (await resolveBoundSession(project))?.session.id ?? null);
 
+  it('T15876: a subagent’s start leaves its unnamed lead’s worktree binding alone', async () => {
+    const lead = await startFrom(wtA, LEAD, 'lead', 'lead');
+    // The hook exports a name of its own for a subagent's cleo command.
+    const hook = { ...LEAD, CLEO_AGENT_ID: 'a1b2c3' };
+    const worker = await startFrom(wtA, hook, 'worker', 'worker');
+    expect(await resolveFrom(wtA, hook)).toBe(worker.id);
+    expect(await resolveFrom(wtA, LEAD)).toBe(lead.id);
+  });
+
   it('AC1: a session started in a worktree resolves from it and its subdirectories with no env', async () => {
     const started = await startFrom(wtA, {}, 'worker-a', 'worker-a');
     expect(started.boundTo[0]).toBe('worktree');
@@ -240,11 +251,36 @@ describe('worktree-bound session resolution (T14869)', () => {
 
     expect(await resolveFrom(wtA, LEAD)).toBe(a.id);
     expect(await resolveFrom(join(wtB, 'packages'), LEAD)).toBe(b.id);
+    expect(await resolveFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'other' })).toBeNull();
     // The teammates never moved the shared provider key off the lead.
     expect(await resolveFrom(join(base, 'main'), LEAD)).toBe(lead.id);
 
     // Explicit env still wins over the worktree.
     expect(await resolveFrom(wtA, { ...LEAD, CLEO_SESSION_ID: b.id })).toBe(b.id);
+  });
+
+  it('T15876: an idle teammate keeps its own worktree session under a shared conversation', async () => {
+    await startFrom(null, LEAD, 'lead');
+    const worker = await startFrom(wtA, LEAD, 'worker');
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(Date.now() + 61 * 60 * 1000);
+      expect(await resolveFrom(wtA, LEAD)).toBe(worker.id);
+      expect(await resolveFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'other' })).toBeNull();
+      expect(await resolveFrom(wtA, {})).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('T15876: a worktree cannot override a different conversation', async () => {
+    const a = await startFrom(null, LEAD, 'a', 'agent-a');
+    const b = await startFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'b' }, 'b', 'agent-b');
+    expect(await resolveFrom(wtA, LEAD)).toBe(a.id);
+    expect(await resolveFrom(wtA, { CLAUDE_CODE_SESSION_ID: 'c' })).toBeNull();
+    expect(await inCaller(wtA, {}, () => sessionStatus(project))).toMatchObject({
+      data: { bindingSource: 'worktree', session: { id: b.id } },
+    });
   });
 
   it('an ended session is never resolved through its worktree binding', async () => {

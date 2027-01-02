@@ -92,6 +92,14 @@ describe('renderer module', () => {
     expect(mod.default).toBeDefined();
   });
 
+  it('settles still maps and leaves the animated layout to the render loop', async () => {
+    const { initialLayoutTicks } = await import('../renderers/ThreeBrainRenderer.svelte');
+    expect(initialLayoutTicks(false, false)).toBe(1);
+    expect(initialLayoutTicks(true, false)).toBe(300);
+    expect(initialLayoutTicks(false, true)).toBe(300);
+    expect(initialLayoutTicks(true, true)).toBe(300);
+  });
+
   it('exposes the full public surface via the barrel', async () => {
     const kit = await import('../index.js');
     expect(kit.FiringQueue).toBeDefined();
@@ -173,15 +181,16 @@ describe('ThreeBrainRenderer — T990 Agent-B rebuild contract', () => {
   });
 
   it('maps substrates to CLEO substrate names via CORTICAL_NAME', () => {
-    // Real CLEO substrate identifiers — not brain-anatomy metaphors.
-    // The variable name `CORTICAL_NAME` is kept for backwards-compatibility
-    // with existing source greps.
-    expect(source).toMatch(/CORTICAL_NAME/);
-    expect(source).toMatch(/brain:\s*'BRAIN'/);
-    expect(source).toMatch(/nexus:\s*'NEXUS'/);
-    expect(source).toMatch(/tasks:\s*'TASKS'/);
-    expect(source).toMatch(/conduit:\s*'CONDUIT'/);
-    expect(source).toMatch(/'agent-registry':\s*'SIGNALDOCK'/);
+    expect(source).toContain('const CORTICAL_NAME = SUBSTRATE_LABELS');
+  });
+
+  it('samples motion once per rebuild without subscribing the graph to pause changes', () => {
+    expect(source).toContain('simulation.stop()');
+    expect(source).toContain(
+      'simulation.tick(untrack(() => initialLayoutTicks(prefersReducedMotion, breathingPaused)))',
+    );
+    expect(source).not.toContain('.restart()');
+    expect(source).not.toMatch(/simulation\.tick\(\d{2,}\)/);
   });
 
   it('declares SUBSTRATE_NOUN for per-substrate content-kind labels', () => {
@@ -219,6 +228,9 @@ describe('ThreeBrainRenderer — T990 Agent-B rebuild contract', () => {
   it('uses IDLE_ALPHA constant for breathing simulation', () => {
     expect(source).toMatch(/IDLE_ALPHA\s*=\s*0\.012/);
     expect(source).toMatch(/alphaTarget\(IDLE_ALPHA\)/);
+    expect(source).toMatch(
+      /if \(!prefersReducedMotion && !breathingPaused && simulation\) \{\s*simulation\.tick\(1\)/,
+    );
   });
 
   it('has dynamic raycaster threshold based on camera distance', () => {
@@ -241,11 +253,11 @@ describe('cluster-label-layer — Agent-B contract', () => {
 
   it('exports CORTICAL_REGIONS mapping all five substrates', () => {
     expect(CORTICAL_REGIONS).toBeDefined();
-    expect(CORTICAL_REGIONS.brain).toBe('BRAIN');
-    expect(CORTICAL_REGIONS.nexus).toBe('NEXUS');
+    expect(CORTICAL_REGIONS.brain).toBe('MEMORY');
+    expect(CORTICAL_REGIONS.nexus).toBe('CODE');
     expect(CORTICAL_REGIONS.tasks).toBe('TASKS');
-    expect(CORTICAL_REGIONS.conduit).toBe('CONDUIT');
-    expect(CORTICAL_REGIONS['agent-registry']).toBe('SIGNALDOCK');
+    expect(CORTICAL_REGIONS.conduit).toBe('MESSAGES');
+    expect(CORTICAL_REGIONS['agent-registry']).toBe('AGENTS');
   });
 
   it('renders exactly 5 labels via {#each points}', () => {

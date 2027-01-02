@@ -209,6 +209,8 @@ function fakeRunner(
     releases?: Record<string, 'missing' | 'unreadable'>;
     /** release.yml runs listed by the in-flight check (T14184). */
     releaseRuns?: Array<{ id: number; head_branch: string; status: string }>;
+    /** macos-main.yml runs, newest first (T16450). */
+    macosRuns?: Array<{ id: number; status: string; conclusion: string | null }>;
   } = {},
 ): { runner: ReleaseCutRunner; calls: string[][] } {
   const calls: string[][] = [];
@@ -261,6 +263,15 @@ function fakeRunner(
       }
       if (path.includes('actions/workflows/release.yml/runs'))
         return JSON.stringify({ workflow_runs: opts.releaseRuns ?? [] });
+      if (path.includes('actions/workflows/macos-main.yml/runs?branch=main'))
+        return JSON.stringify({
+          workflow_runs: (opts.macosRuns ?? []).map((r) => ({
+            ...r,
+            html_url: `https://github.com/o/r/actions/runs/${r.id}`,
+            head_sha: 'abcdef0123456789',
+            run_started_at: '2026-12-29T07:41:00Z',
+          })),
+        });
       const release = /releases\/tags\/(.+)$/.exec(path);
       if (release) {
         const state = opts.releases?.[release[1] ?? ''];
@@ -885,6 +896,41 @@ describe('previous tag skips an unpublished release (T14173)', () => {
   });
 });
 
+describe('the full macOS suite a stable release rests on (T16450)', () => {
+  const macosRuns = [
+    { id: 3, status: 'completed', conclusion: 'cancelled' },
+    { id: 2, status: 'in_progress', conclusion: null },
+    { id: 1, status: 'completed', conclusion: 'success' },
+  ];
+
+  it('names the newest run that was not cancelled, and its state', async () => {
+    write(work, '.github/workflows/macos-main.yml', 'on: workflow_dispatch\n');
+    git(work, 'add', '-A');
+    git(work, 'commit', '--quiet', '-m', 'mac suite');
+    const sha = git(work, 'rev-parse', 'HEAD');
+    git(work, 'push', '--quiet', 'origin', 'main');
+    const { runner } = fakeRunner({ [sha]: 'success' }, { macosRuns });
+    const stable = await releaseCut({ version: NEXT, projectRoot: work, runner });
+    expect(stable.success && stable.data.macosSuite).toMatchObject({
+      runId: 2,
+      state: 'in_progress',
+    });
+    expect(stable.success && stable.data.warnings.join('\n')).toContain(
+      'run 2 is in_progress, on abcdef012345',
+    );
+    const canary = await releaseCut({ version: `${NEXT}-canary.1`, projectRoot: work, runner });
+    expect(canary.success && canary.data.warnings.join('\n')).not.toContain('macOS suite');
+  });
+
+  it('asks nothing in a project without that workflow', async () => {
+    const { runner, calls } = fakeRunner({ [shas.head]: 'success' }, { macosRuns });
+    const cut = await releaseCut({ version: NEXT, projectRoot: work, runner });
+    expect(cut.success && cut.data.macosSuite).toBeNull();
+    expect(cut.success && cut.data.warnings.join('\n')).not.toContain('macOS suite');
+    expect(calls.flat().join(' ')).not.toContain('macos-main');
+  });
+});
+
 describe('release.yml runs in flight (T14184)', () => {
   const running = () => [{ id: 77, head_branch: `v${PREV}`, status: 'in_progress' }];
 
@@ -903,6 +949,15 @@ describe('release.yml runs in flight (T14184)', () => {
     expect(refused.code).toBe('E_RELEASE_IN_FLIGHT');
     expect(refused.message).toContain(`v${PREV} (run 77, in_progress)`);
     expect(calls.some((c) => c.includes('POST'))).toBe(false);
+  });
+
+  it('a running canary does not block a stable cut, only another prerelease (T16071)', async () => {
+    const releaseRuns = [{ id: 5, head_branch: `v${NEXT}-canary.1`, status: 'in_progress' }];
+    const { runner } = fakeRunner({ [shas.head]: 'success' }, { releaseRuns });
+    const stable = await releaseCut({ version: NEXT, projectRoot: work, runner });
+    expect(stable.success && stable.data.inFlight).toEqual([]);
+    const canary = await releaseCut({ version: `${NEXT}-canary.2`, projectRoot: work, runner });
+    expect(canary.success && canary.data.inFlight.map((r) => r.runId)).toEqual([5]);
   });
 
   it('a completed run, a higher tag or --allow-in-flight lets the cut tag', async () => {

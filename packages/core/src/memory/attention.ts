@@ -51,7 +51,7 @@ import type {
 import type { AttentionDigestPreviewItem } from '@cleocode/contracts/operations/focus';
 import { resolveSagaMemberIds } from '../sagas/storage.js';
 import { readLiveFocus, resolveFocusSessionId } from '../sessions/focus-state-store.js';
-import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import { reportedSessionIdFromEnv, resolveAgentIdFromEnv } from '../sessions/session-id.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainAttentionRow } from '../store/schema/memory-schema.js';
@@ -147,7 +147,7 @@ export async function resolveAttentionIdentity(
   projectRoot: string,
   options: ResolveAttentionIdentityOptions = {},
 ): Promise<ResolvedAttentionIdentity> {
-  const sessionId = resolveSessionIdFromEnv();
+  const sessionId = reportedSessionIdFromEnv();
   const agentId = resolveAgentIdFromEnv();
 
   // T12590: the accessor wraps the SHARED project handle — do NOT close it.

@@ -11,7 +11,11 @@
 
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '@cleocode/core/errors';
+import * as terminal from '@cleocode/core/sessions/terminal-identity';
+import { createTestDb } from '@cleocode/core/store/__tests__/test-db-helper';
+import { bindTerminalToSession, getSession } from '@cleocode/core/store/session-store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCliDispatcher } from '../../adapters/cli.js';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createSessionResolver } from '../session-resolver.js';
 
@@ -40,6 +44,59 @@ const ok: DispatchResponse = {
 describe('createSessionResolver — unbound mutations (T12500)', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    'end',
+    'suspend',
+  ])('T15875: a duplicate can %s only its own distinct session', async (operation) => {
+    const env = await createTestDb();
+    const holder = 'ses_20261226000000_aaaaaa';
+    const copy = 'ses_20261226000001_bbbbbb';
+    const identity = vi.spyOn(terminal, 'resolveTerminalKeys').mockReturnValue([]);
+    try {
+      vi.stubEnv('CLEO_ROOT', env.tempDir);
+      vi.stubEnv('CLEO_SESSION_ID', copy);
+      for (const id of [holder, copy]) {
+        await env.accessor.upsertSingleSession({
+          id,
+          name: id,
+          agentHandle: 'secretary',
+          status: 'active',
+          startedAt: new Date().toISOString(),
+          scope: { type: 'global' },
+          taskWork: { taskId: null, setAt: null },
+        });
+      }
+      const dispatcher = createCliDispatcher();
+      const run = (params: DispatchRequest['params']) =>
+        dispatcher.dispatch({ ...makeRequest('mutate', 'session'), operation, params });
+      expect((await run({ sessionId: holder })).error?.message).toContain(holder);
+      if (operation === 'end') {
+        expect((await run({ stale: '1d', apply: true })).error?.message).toContain(holder);
+      }
+
+      // Even a losing session can be shared by two harnesses. Only its owner can close it.
+      const harness = (pid: number): terminal.TerminalKey => ({
+        key: `harness:codex:${pid}@${terminal.readProcessEntry(pid)?.startedAt}`,
+        kind: 'harness',
+        source: 'process',
+      });
+      const owner = harness(process.pid);
+      await bindTerminalToSession(copy, env.tempDir, [owner]);
+      identity.mockReturnValue([harness(process.ppid)]);
+      const self = operation === 'end' ? {} : { sessionId: copy };
+      expect((await run(self)).error?.message).toContain(`pid ${process.pid}`);
+      identity.mockReturnValue([owner]);
+      expect(await run(self)).toMatchObject({ success: true });
+      expect((await getSession(copy, env.tempDir))?.status).toBe(
+        operation === 'end' ? 'ended' : 'suspended',
+      );
+      expect((await getSession(holder, env.tempDir))?.status).toBe('active');
+    } finally {
+      identity.mockRestore();
+      await env.cleanup();
+    }
   });
 
   it('calls the hook for an unbound CLI mutation and still runs it', async () => {

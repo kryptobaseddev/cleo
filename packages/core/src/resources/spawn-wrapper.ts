@@ -65,7 +65,7 @@
  * @task T11993
  */
 
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, type SpawnSyncReturns, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
@@ -725,6 +725,98 @@ const captureFrameSchema = z.discriminatedUnion('type', [
     .strict(),
 ]);
 
+// Keep the bounded scope observer here: the wrapper already loads on hot read paths.
+const OBSERVATION_BUDGET_MS = 1000;
+const MAX_OBSERVATIONS = 3;
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+
+/** A successful read proves a terminal state, never merely a vanished process group. */
+type ScopeObservation = { terminal: true } | { terminal: false; diagnostic: string };
+
+function classifyScopeObservation(result: SpawnSyncReturns<string>): ScopeObservation {
+  if (result.error)
+    return { terminal: false, diagnostic: 'manager observation failed or timed out' };
+  if (result.signal !== null || result.status === null)
+    return { terminal: false, diagnostic: 'manager observation did not exit normally' };
+  // Only the two requested properties may contribute to the proof. Conflicting,
+  // duplicate, malformed or unknown values are never accepted as terminal evidence.
+  let load: string | undefined;
+  let active: string | undefined;
+  const lines = (result.stdout ?? '').split('\n');
+  while (lines.at(-1) === '') lines.pop();
+  for (const line of lines) {
+    const match = /^(LoadState|ActiveState)=([a-z-]+)$/.exec(line);
+    if (!match) return { terminal: false, diagnostic: 'manager returned incomplete scope state' };
+    if (match[1] === 'LoadState' && load === undefined) load = match[2];
+    else if (match[1] === 'ActiveState' && active === undefined) active = match[2];
+    else return { terminal: false, diagnostic: 'manager returned conflicting scope state' };
+  }
+  // systemctl may report a nonzero status for a collected/missing unit. Accept
+  // that precise complete state pair only; a partial or generic missing-unit response is not proof.
+  if (load === 'not-found' && (result.status === 0 || result.status === 1) && active === 'inactive')
+    return { terminal: true };
+  // A present unit must return both known properties and successful status.
+  if (result.status === 0 && load === 'loaded' && (active === 'inactive' || active === 'failed'))
+    return { terminal: true };
+  if (
+    active === 'active' ||
+    active === 'activating' ||
+    active === 'deactivating' ||
+    active === 'reloading' ||
+    active === 'refreshing'
+  )
+    return { terminal: false, diagnostic: `scope remains ${active}` };
+  return { terminal: false, diagnostic: 'manager returned unverified scope state' };
+}
+
+/**
+ * Re-observe only the exact capture-owned unit after its one kill request.
+ * The manager can report active/deactivating (or no complete state) while the
+ * transient scope is settling. A short independent read budget absorbs that
+ * race without running the target or killing its scope again. No manager
+ * output is copied into diagnostics (it can include ambient host details).
+ * @internal Kept in this source module for direct regression tests, not a barrel API.
+ */
+export function observeOwnedScopeTerminal(unit: string, env: NodeJS.ProcessEnv): ScopeObservation {
+  if (
+    !unit.startsWith(`cleo-tool-${process.pid}-`) ||
+    !/^cleo-tool-[1-9]\d*-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.scope$/.test(
+      unit,
+    )
+  )
+    return { terminal: false, diagnostic: 'refused a non-capture scope observation' };
+  const deadline = performance.now() + OBSERVATION_BUDGET_MS;
+  let last: ScopeObservation = {
+    terminal: false,
+    diagnostic: 'manager observation budget elapsed',
+  };
+  for (let attempt = 0; attempt < MAX_OBSERVATIONS; attempt++) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
+    const result = spawnSync(
+      'systemctl',
+      ['--user', 'show', unit, '--property=LoadState', '--property=ActiveState'],
+      {
+        env,
+        timeout: remaining,
+        // This timeout targets only the systemctl read subprocess, not the scope.
+        killSignal: 'SIGKILL',
+        maxBuffer: 4096,
+        encoding: 'utf8',
+      },
+    );
+    last = classifyScopeObservation(result);
+    if (performance.now() >= deadline)
+      return { terminal: false, diagnostic: 'manager observation budget elapsed' };
+    if (last.terminal) return last;
+    if (attempt + 1 < MAX_OBSERVATIONS) {
+      const wait = Math.min(50 * (attempt + 1), Math.max(0, deadline - performance.now()));
+      if (wait > 0) Atomics.wait(sleepCell, 0, 0, wait);
+    }
+  }
+  return last;
+}
+
 /**
  * Capture an owned process with a shared deadline, cancellation and bounded output.
  * @param command - Exact executable; never interpreted as a shell expression.
@@ -828,63 +920,68 @@ export async function captureWrapped(
     const cleanupErrors: string[] = [];
     let cleanupObservation: ProcessCaptureResult['cleanupObservation'] = 'unverified';
     let terminated = false;
+    let retryGroupSignal = false;
+    const signalGroup = () => {
+      if (!child.pid) return;
+      let observation: ProcessCaptureResult['cleanupObservation'];
+      try {
+        if (process.platform === 'win32') {
+          child.kill('SIGKILL');
+          return;
+        }
+        if (!canSignalGroup(child.pid)) {
+          child.kill('SIGKILL');
+          cleanupErrors.push('refused an unsafe process-group target: ' + String(child.pid));
+          return;
+        }
+        process.kill(-child.pid, 'SIGKILL');
+        observation = 'process-group-signalled';
+      } catch (cause) {
+        const code = cause instanceof Error && 'code' in cause ? cause.code : undefined;
+        if (code === 'ESRCH') observation = 'process-group-absent';
+        else {
+          const unreaped = child.exitCode === null && child.signalCode === null;
+          if (code === 'EPERM' && process.platform === 'darwin' && unreaped) {
+            // Darwin's kill(2) reports EPERM, not ESRCH, for a group whose only
+            // remaining members are unreaped zombies. That looks the same as a
+            // live group that refuses the signal, so signal the leader itself
+            // and ask the group again once 'close' proves the leader is reaped.
+            retryGroupSignal = true;
+            child.kill('SIGKILL');
+          } else cleanupErrors.push(String(cause));
+          return;
+        }
+      }
+      if (cleanupObservation !== 'scope-terminal') cleanupObservation = observation;
+    };
     const terminate = () => {
       if (terminated) return;
       terminated = true;
-      if (child.pid) {
-        try {
-          if (process.platform === 'win32') child.kill('SIGKILL');
-          else if (!canSignalGroup(child.pid)) {
-            child.kill('SIGKILL');
-            cleanupErrors.push('refused an unsafe process-group target: ' + String(child.pid));
-          } else {
-            process.kill(-child.pid, 'SIGKILL');
-            cleanupObservation = 'process-group-signalled';
-          }
-        } catch (cause) {
-          if (cause instanceof Error && 'code' in cause && cause.code === 'ESRCH')
-            cleanupObservation = 'process-group-absent';
-          else cleanupErrors.push(String(cause));
-        }
-      }
+      signalGroup();
       if (owned.unitName) {
+        if (owned.unitName !== requestedLimits.unitName) {
+          cleanupErrors.push('Scope cleanup unverified: refused mismatched capture scope');
+          return;
+        }
+        const managerEnv = managerEnvironment(systemdControl, env);
         const cleanup = spawnSync(
           'systemctl',
           ['--user', 'kill', '--kill-whom=all', '--signal=SIGKILL', owned.unitName],
           {
-            env: managerEnvironment(systemdControl, env),
+            env: managerEnv,
             timeout: 1000,
             maxBuffer: 4096,
             encoding: 'utf8',
           },
         );
-        const observation = spawnSync(
-          'systemctl',
-          ['--user', 'show', owned.unitName, '--property=LoadState', '--property=ActiveState'],
-          {
-            env: managerEnvironment(systemdControl, env),
-            timeout: 1000,
-            maxBuffer: 4096,
-            encoding: 'utf8',
-          },
-        );
-        const inactive = observation.stdout
-          ?.split('\n')
-          .some(
-            (line) =>
-              line === 'LoadState=not-found' ||
-              line === 'ActiveState=inactive' ||
-              line === 'ActiveState=failed',
-          );
-        if (!observation.error && inactive) cleanupObservation = 'scope-terminal';
-        if (observation.error || !inactive)
+        const observation = observeOwnedScopeTerminal(owned.unitName, managerEnv);
+        if (observation.terminal) cleanupObservation = 'scope-terminal';
+        else
           cleanupErrors.push(
-            `Scope cleanup unverified: ${
-              observation.error?.message ??
-              observation.stderr?.trim() ??
-              cleanup.error?.message ??
-              cleanup.stderr?.trim() ??
-              'scope remains active'
+            `Scope cleanup unverified: ${observation.diagnostic}${
+              cleanup.error || cleanup.status !== 0
+                ? '; scope kill request did not exit successfully'
+                : ''
             }`,
           );
       }
@@ -1006,6 +1103,7 @@ export async function captureWrapped(
         error ??= `Capture transport incomplete (wrapper code ${wrapperCode}, signal ${wrapperSignal}): ${wrapperError}`;
       }
       terminate();
+      if (retryGroupSignal) signalGroup();
       if (
         Buffer.byteLength(Buffer.concat(stdout).toString('utf8')) +
           Buffer.byteLength(Buffer.concat(stderr).toString('utf8')) >

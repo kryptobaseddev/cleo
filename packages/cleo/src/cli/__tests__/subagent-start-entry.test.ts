@@ -93,6 +93,8 @@ describe('subagentStartHook (T13667)', () => {
         subagentStartHook('{"agent_type":"Explore","agent_id":"reviewer-ui"}', inherited, root);
       const context = JSON.parse(await start()).hookSpecificOutput.additionalContext;
       expect(context).toContain("CLEO_AGENT_ID='reviewer-ui'");
+      // The scratch rule reaches a helper at every lean level (T16368).
+      expect(context).toContain('clean up your own scratch folder');
       const { resolveBoundSession } = await import('@cleocode/core/store/session-store.js');
       const child = await resolveBoundSession(root, { ...inherited, CLEO_AGENT_ID: 'reviewer-ui' });
       expect(child?.session).toMatchObject({

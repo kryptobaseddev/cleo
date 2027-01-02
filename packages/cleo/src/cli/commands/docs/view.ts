@@ -118,7 +118,10 @@ const viewCommand = defineCommand({
       });
       return;
     }
-    const { doc } = resolved;
+    const { doc, note } = resolved;
+    if (note && renderMode !== 'json') {
+      process.stderr.write(`${note}\n`); // json-stream-hygiene-allowed: text render modes emit no envelope to carry the note (T16616)
+    }
 
     const content = await model.fetchContent(doc);
     if (content === null) {
@@ -132,7 +135,12 @@ const viewCommand = defineCommand({
     if (renderMode === 'json') {
       // T13352 — same shared builder as docs.fetch: decoded text by default,
       // real refCount, storage path against the doc's actual store.
-      const result = await buildDocsFetchResult({ doc, content, projectRoot: getProjectRoot() });
+      const result = await buildDocsFetchResult({
+        doc,
+        content,
+        projectRoot: getProjectRoot(),
+        ...(note !== undefined ? { note } : {}),
+      });
       cliOutput(result, {
         command: 'docs view',
         operation: 'docs.view',

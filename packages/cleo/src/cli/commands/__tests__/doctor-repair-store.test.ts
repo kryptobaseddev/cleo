@@ -4,6 +4,7 @@ import { doctorRepairStoreCommand } from '../doctor-repair-store.js';
 
 const mocks = vi.hoisted(() => ({
   repair: vi.fn(),
+  acknowledge: vi.fn(),
   root: vi.fn(),
   output: vi.fn(),
   error: vi.fn(),
@@ -11,7 +12,10 @@ const mocks = vi.hoisted(() => ({
   legacyRepair: vi.fn(),
   legacyLoads: 0,
 }));
-vi.mock('@cleocode/core/store/repair-store.js', () => ({ repairStoresFromDoctor: mocks.repair }));
+vi.mock('@cleocode/core/store/repair-store.js', () => ({
+  repairStoresFromDoctor: mocks.repair,
+  acknowledgeStoreLossFromDoctor: mocks.acknowledge,
+}));
 vi.mock('@cleocode/core/store/repair-malformed-dbs.js', () => {
   mocks.legacyLoads++;
   return { repairMalformedDbs: mocks.legacyRepair };
@@ -53,9 +57,20 @@ afterEach(() => {
   process.exitCode = undefined;
 });
 
-async function invoke(global = false, dryRun = false, confirm = false): Promise<void> {
+async function invoke(
+  global = false,
+  dryRun = false,
+  confirm = false,
+  acknowledge = false,
+): Promise<void> {
   await doctorRepairStoreCommand.run?.({
-    args: { _: [], global, 'dry-run': dryRun, 'confirm-owner-store': confirm },
+    args: {
+      _: [],
+      global,
+      'dry-run': dryRun,
+      'confirm-owner-store': confirm,
+      'acknowledge-loss': acknowledge,
+    },
     rawArgs: [],
     cmd: doctorRepairStoreCommand,
   });
@@ -98,6 +113,19 @@ describe('doctor repair-store', () => {
   it('forwards explicit owner-store confirmation', async () => {
     await invoke(false, false, true);
     expect(mocks.repair).toHaveBeenCalledWith(expect.objectContaining({ confirmOwnerStore: true }));
+  });
+  it('acknowledges a reported loss without repairing anything', async () => {
+    mocks.acknowledge.mockResolvedValue([]);
+    await invoke(false, false, false, true);
+    expect(mocks.acknowledge).toHaveBeenCalledWith({
+      projectRoot: '/tmp/project',
+      scope: 'project',
+    });
+    expect(mocks.repair).not.toHaveBeenCalled();
+    expect(mocks.output).toHaveBeenCalledWith(
+      { acknowledged: [] },
+      { command: 'doctor', operation: 'doctor.repair-store' },
+    );
   });
   it('doctor health reports corruption before dispatch can open or auto-repair a store', async () => {
     mocks.preflight.mockImplementationOnce(() => {

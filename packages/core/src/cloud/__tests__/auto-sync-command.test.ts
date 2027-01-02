@@ -59,7 +59,7 @@ describe('startCommandAutoSync (T13553)', () => {
       }),
     ).toBe('disabled');
     expect(spawnWorker).not.toHaveBeenCalled();
-    expect(existsSync(join(home, 'auto-sync-command'))).toBe(false);
+    expect(existsSync(join(home, 'cache', 'auto-sync-command'))).toBe(false);
   });
 
   it('two quick commands start exactly one background sync; the next window starts another', () => {
@@ -214,7 +214,7 @@ describe('the test/CI guard (T13553)', () => {
       vi.stubEnv(key, undefined);
     }
     expect(spawnWorker).not.toHaveBeenCalled();
-    expect(existsSync(join(home, 'auto-sync-command'))).toBe(false);
+    expect(existsSync(join(home, 'cache', 'auto-sync-command'))).toBe(false);
     // CI=false is not CI.
     vi.stubEnv('CI', 'false');
     expect(startCommandAutoSync({ ...base, unreleasedFlags: released })).toBe('spawned');
@@ -222,6 +222,23 @@ describe('the test/CI guard (T13553)', () => {
 });
 
 describe('runCommandAutoSync (T13553)', () => {
+  it.each([
+    'busy',
+    'deferred',
+  ] as const)('T15950 retries on the next command after a %s worker', async (result) => {
+    const opts = { projectRoot: project, now: at(0), spawnWorker: vi.fn() };
+    expect(startCommandAutoSync(opts)).toBe('spawned');
+    expect(startCommandAutoSync(opts)).toBe('throttled');
+    expect(
+      await runCommandAutoSync(project, {
+        readConfig: async () => true,
+        sync: async () => result,
+      }),
+    ).toBe(result);
+    expect(startCommandAutoSync(opts)).toBe('spawned');
+    expect(opts.spawnWorker).toHaveBeenCalledTimes(2);
+  });
+
   it('the config opt-out cloud.autoSync: false skips the sync', async () => {
     const sync = vi.fn(async () => 'synced' as const);
     expect(await runCommandAutoSync(project, { readConfig: async () => false, sync })).toBe(

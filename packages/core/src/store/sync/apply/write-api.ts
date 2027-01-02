@@ -32,7 +32,19 @@
 import type { DatabaseSync, SQLInputValue, StatementSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import type { LedgerWireValue } from '@cleocode/contracts/ledger';
-import { BIRTH_FP_COLUMN, UID_COLUMN } from '../../row-identity-registry.js';
+import {
+  CRITERION_SQL,
+  criterionId,
+  type StoredCriterion,
+  staleIdHolder,
+} from '../../../tasks/ac-identity.js';
+import {
+  BIRTH_FP_COLUMN,
+  CRITERIA,
+  PARK_STEP,
+  placeOf,
+  UID_COLUMN,
+} from '../../row-identity-registry.js';
 import { transformColumnValue } from '../../schema/schema-utils.js';
 import {
   type ApplyIntent,
@@ -45,6 +57,7 @@ import {
 import { type CaptureTableDef, captureTableDef, enc } from '../capture.js';
 import { moveFieldState } from '../field-leave.js';
 import { syncSetTables } from '../flags.js';
+import { realOfWire } from '../row-digest.js';
 import {
   compressFieldHlcs,
   fieldHlcsOf,
@@ -57,6 +70,14 @@ import {
 import { decodeEnc } from '../sealer-values.js';
 import { isTriggerClassSuspended } from '../trigger-classes.js';
 import { type ChildKey, localChildKeys, syncSetChildKeys } from './fk.js';
+
+/** The first free parked ordinal for `place` on the task with display id `taskId` (T16060). */
+function parkedOrdinal(db: DatabaseSync, taskId: LedgerWireValue, place: number): number {
+  const taken = db.prepare(`SELECT 1 FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ?`);
+  let at = -(place + PARK_STEP);
+  while (taken.get(String(taskId), at) !== undefined) at -= PARK_STEP;
+  return at;
+}
 
 /** A write the API refuses (unknown table or column, a missing row). */
 export class ApplyWriteError extends Error {
@@ -116,12 +137,7 @@ export function wireToSql(v: LedgerWireValue): SQLInputValue {
   if (typeof v === 'number') return Number.isInteger(v) ? BigInt(v) : v;
   if (v === null || typeof v === 'string') return v;
   if ('$i' in v) return BigInt(v.$i);
-  if ('$r' in v) {
-    const t = v.$r.trim();
-    if (/^\+?Inf$/.test(t)) return Number.POSITIVE_INFINITY;
-    if (t === '-Inf') return Number.NEGATIVE_INFINITY;
-    return Number(t);
-  }
+  if ('$r' in v) return realOfWire(v.$r);
   return Buffer.from(v.$b, 'base64');
 }
 
@@ -517,34 +533,119 @@ export function createApplyWriteApi(
   };
   const AGENT_JUNCTION_COLUMNS = new Set(['capabilities', 'skills']);
 
+  const setFields: ApplyWriteApi['writeFields'] = (table, uid, values) => {
+    const def = defOf(table);
+    const cols = Object.keys(values).sort();
+    if (cols.length === 0) return {};
+    checkColumns(def, cols);
+    const row = prepare(
+      `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
+        `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
+    ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) {
+      // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
+      throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
+    }
+    const stored = unpack(row, cols);
+    record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
+    if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
+      refreshAgentJunctions(uid);
+    }
+    return stored;
+  };
+
+  /**
+   * `values` with the place they give the criterion `uid`, which is free now:
+   * another criterion that has it is parked ({@link placeOf}, T16060).
+   */
+  const makeRoom = (
+    uid: string,
+    values: Readonly<Record<string, LedgerWireValue>>,
+  ): Readonly<Record<string, LedgerWireValue>> => {
+    if (values.ordinal === undefined && values.task_id === undefined) return values;
+    const own = prepare(`SELECT task_id AS task, ordinal FROM main.${CRITERIA} WHERE uid = ?`).get(
+      uid,
+    ) as { task: string; ordinal: number } | undefined;
+    const task = values.task_id ?? own?.task;
+    const ordinal = values.ordinal ?? own?.ordinal;
+    if (typeof task !== 'string' || typeof ordinal !== 'number') return values;
+    const place = placeOf(ordinal);
+    const holder = prepare(
+      `SELECT uid FROM main.${CRITERIA} WHERE task_id = ? AND ordinal = ? AND uid <> ?`,
+    ).get(task, place, uid) as { uid: string } | undefined;
+    if (holder) setFields(CRITERIA, holder.uid, { ordinal: parkedOrdinal(db, task, place) });
+    return place === own?.ordinal && values.ordinal === undefined
+      ? values
+      : { ...values, ordinal: place };
+  };
+
+  const criterionBy = (column: 'id' | 'uid', value: string): StoredCriterion | undefined =>
+    prepare(`${CRITERION_SQL} WHERE ${column} = ?`).get(value) as StoredCriterion | undefined;
+
+  /** Give a criterion the id its content gives, or its uid while another one holds that. */
+  const giveOwnId = (uid: string, c: StoredCriterion): void => {
+    const id = criterionId(c);
+    setFields(CRITERIA, uid, { id: criterionBy('id', id) === undefined ? id : uid });
+  };
+
+  /** Give the freed `id` to the criterion on `task` that waits for it under its uid. */
+  const passOnId = (task: LedgerWireValue | undefined, id: string): void => {
+    const waiting = prepare(`${CRITERION_SQL} WHERE task_id = ? AND id = uid ORDER BY uid`).all(
+      String(task),
+    ) as StoredCriterion[];
+    const next = waiting.find((c) => criterionId(c) === id);
+    if (next) giveOwnId(next.id, next); // its id is its uid
+  };
+
+  /**
+   * Update a criterion. An edit moves its derived id, which its op does not
+   * name (T16294); an id that was not derived stays. Two criteria never share
+   * one: while another holds it by right, the edited one goes by its uid.
+   */
+  const setCriterion = (
+    uid: string,
+    fields: Readonly<Record<string, LedgerWireValue>>,
+  ): StoredEncs => {
+    const values = makeRoom(uid, fields);
+    const row = criterionBy('uid', uid);
+    const edits = ['text', 'kind', 'source_key'].some((c) => values[c] !== undefined);
+    let id = values.id;
+    if (row && id === undefined && edits && (row.id === criterionId(row) || row.id === uid)) {
+      const next = {
+        task: values.task_id ?? row.task,
+        kind: values.kind ?? row.kind,
+        text: values.text ?? row.text,
+        source: values.source_key === undefined ? row.source : values.source_key,
+      };
+      const own = criterionId(next);
+      const stale = staleIdHolder(db, uid, own, next);
+      if (stale) giveOwnId(stale.uid, stale);
+      const holder = criterionBy('id', own);
+      id = holder === undefined || holder.uid === uid ? own : uid;
+    }
+    if (!row || id === undefined || id === row.id) return setFields(CRITERIA, uid, values);
+    const stored = setFields(CRITERIA, uid, { ...values, id });
+    passOnId(row.task, row.id);
+    return stored;
+  };
+
   return {
-    writeFields(table, uid, values) {
+    writeFields(table, uid, fields) {
       assertActive();
-      const def = defOf(table);
-      const cols = Object.keys(values).sort();
-      if (cols.length === 0) return {};
-      checkColumns(def, cols);
-      const row = prepare(
-        `UPDATE main.${ident(table)} SET ${cols.map((c) => `${ident(c)} = ?`).join(', ')} ` +
-          `WHERE ${ident(UID_COLUMN)} = ? RETURNING ${returning(cols)}`,
-      ).get(...cols.map((c) => wireToSql(asStored(table, c, values[c]))), uid) as
-        | Record<string, unknown>
-        | undefined;
-      if (!row) {
-        // @sync-invariant none:input-shape the merge engine sends updates only for live rows; a missing one is a caller bug
-        throw new ApplyWriteError(`${table}: no row with uid ${uid}`);
-      }
-      const stored = unpack(row, cols);
-      record(cols.map((c) => intentFor(def, uid, c, stored[c] as string)));
-      if (table === 'agent_registry_agents' && cols.some((c) => AGENT_JUNCTION_COLUMNS.has(c))) {
-        refreshAgentJunctions(uid);
-      }
-      return stored;
+      return table === CRITERIA ? setCriterion(uid, fields) : setFields(table, uid, fields);
     },
 
-    insertRow(table, uid, values) {
+    insertRow(table, uid, fields) {
       assertActive();
       const def = defOf(table);
+      const values = table === CRITERIA ? makeRoom(uid, fields) : fields;
+      if (table === CRITERIA && typeof values.id === 'string') {
+        const { task_id: task, kind, text, source_key: source } = values;
+        const stale = staleIdHolder(db, uid, values.id, { task, kind, text, source });
+        if (stale) giveOwnId(stale.uid, stale);
+      }
       const cols = Object.keys(values).sort();
       checkColumns(def, cols);
       // The insert capture reads identity from the live row; a trigger-filled
@@ -582,6 +683,7 @@ export function createApplyWriteApi(
       assertActive();
       defOf(table);
       const nulled = children(table, uid).filter((c) => c.key.onDelete === 'SET NULL');
+      const criterion = table === CRITERIA ? criterionBy('uid', uid) : undefined;
       const res = prepare(`DELETE FROM main.${ident(table)} WHERE ${ident(UID_COLUMN)} = ?`).run(
         uid,
       );
@@ -590,6 +692,7 @@ export function createApplyWriteApi(
         { tbl: table, uid, col: INTENT_DELETE, enc: '' },
         ...nulled.map((c) => ({ tbl: c.key.child, uid: c.uid, col: c.key.from, enc: 'NULL' })),
       ]);
+      if (criterion) passOnId(criterion.task, criterion.id);
       return true;
     },
 

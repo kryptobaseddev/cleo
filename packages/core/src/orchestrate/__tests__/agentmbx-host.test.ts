@@ -10,22 +10,26 @@ import { describe, expect, it } from 'vitest';
 import { checkAgentMbxHost } from '../../system/health.js';
 import { type MbxRunner, type MbxRunResult, mbxVersionAtLeast } from '../agentmbx.js';
 import {
+  AGENTMBX_MANAGED_RANGE,
+  AGENTMBX_SETUP_ARGS,
   AGENTMBX_TESTED_CEILING,
   AGENTMBX_TESTED_MIN,
-  AGENTMBX_TESTED_RANGE,
   type AgentMbxInstallLocation,
   type AgentMbxLocateIo,
   type AgentMbxModuleIo,
   adoptHostAgentMbx,
   chooseAgentMbxModule,
   type HostStepRunner,
+  isHomeRedirected,
   locateAgentMbxInstall,
+  maintainExistingAgentMbx,
   npmGlobalInstallPrefix,
   npmPrefixOfBin,
   planAgentMbxAdoption,
   planHostAgentMbxAdoption,
   probeAgentMbxHost,
   readAgentMbxDoctor,
+  setUpBundledAgentMbx,
 } from '../agentmbx-host.js';
 
 const NPM_BIN = '/opt/homebrew/lib/node_modules/agentmbx/bin/agentmbx.js';
@@ -105,14 +109,14 @@ function fakeRunner(
 describe('probeAgentMbxHost', () => {
   it('reads version --json and ignores a shim as a second install', async () => {
     const probe = await probeAgentMbxHost(
-      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, []),
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.132')) }, []),
     );
     expect(probe.state).toBe('found');
     const plan = planAgentMbxAdoption(probe);
     expect(plan.action).toBe('adopt');
     expect(plan.secondInstalls).toEqual([]);
     expect(plan.steps).toEqual([
-      ['agentmbx', 'setup', '--yes'],
+      ['agentmbx', ...AGENTMBX_SETUP_ARGS],
       ['agentmbx', 'doctor', '--json'],
     ]);
   });
@@ -165,8 +169,24 @@ describe('planAgentMbxAdoption', () => {
       '-g',
       '--prefix',
       '/opt/homebrew',
-      `agentmbx@${AGENTMBX_TESTED_RANGE}`,
+      `agentmbx@${AGENTMBX_MANAGED_RANGE}`,
     ]);
+  });
+
+  it('upgrades older contract-capable npm installs to the bundled mail generation', async () => {
+    for (const version of ['0.5.67', '0.5.131']) {
+      const plan = planAgentMbxAdoption(await found(version, 'npm'), '/opt/homebrew');
+      expect(plan.action).toBe('upgrade');
+      expect(plan.steps[0]).toEqual([
+        'npm',
+        'install',
+        '-g',
+        '--prefix',
+        '/opt/homebrew',
+        'agentmbx@^0.5.132',
+      ]);
+    }
+    expect(planAgentMbxAdoption(await found('0.5.132', 'npm')).action).toBe('adopt');
   });
 
   it('never upgrades a single binary, a git checkout, a mise shim or an unknown install itself', async () => {
@@ -305,7 +325,7 @@ describe('planAgentMbxAdoption', () => {
         if (expected !== null && kind === 'npm') {
           expect(plan.action).toBe('upgrade');
           expect(npmSteps).toEqual([
-            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+            ['npm', 'install', '-g', '--prefix', expected, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
           ]);
         } else {
           expect(plan).toMatchObject({ action: 'upgrade-manually', steps: [] });
@@ -364,11 +384,21 @@ describe('adoptHostAgentMbx', () => {
     const steps: string[][] = [];
     const runner = fakeRunner(
       {
-        // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.67 answers it.
-        'version --json': [ok('', 2), ok(versionDoc('0.5.67'))],
+        // 0.5.66 refuses --json (exit 2, no stdout); the upgraded 0.5.132 answers it.
+        'version --json': [ok('', 2), ok(versionDoc('0.5.132'))],
         ...OLD_066,
-        'setup --yes': ok('done'),
-        'doctor --json': ok(DOCTOR_WARN, 2),
+        [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
+        'doctor --json': ok(
+          JSON.stringify({
+            ...JSON.parse(DOCTOR_WARN),
+            version: '0.5.132',
+            checks: [
+              ...JSON.parse(DOCTOR_WARN).checks,
+              { id: 'daemon', severity: 'ok', label: 'matching daemon (receipt not tested)' },
+            ],
+          }),
+          2,
+        ),
       },
       calls,
     );
@@ -378,7 +408,7 @@ describe('adoptHostAgentMbx', () => {
     };
     const result = await adoptHostAgentMbx({ runner, stepRunner, locate: located(NPM_BIN, 'npm') });
     expect(result.ok).toBe(true);
-    expect(result.versionAfter).toBe('0.5.67');
+    expect(result.versionAfter).toBe('0.5.132');
     expect(steps).toHaveLength(2);
     expect(steps[0]).toEqual(['npm', 'prefix', '-g']);
     expect(steps[1]?.slice(0, 5)).toEqual(['npm', 'install', '-g', '--prefix', '/opt/homebrew']);
@@ -386,13 +416,121 @@ describe('adoptHostAgentMbx', () => {
       ['version', '--json'],
       ['--version'],
       ['version', '--json'],
-      ['setup', '--yes'],
+      [...AGENTMBX_SETUP_ARGS],
       ['doctor', '--json'],
     ]);
     expect(result.doctor?.status).toBe('warn');
     // AC4: nothing CLEO runs removes the agentmbx store, keys or registrations.
     expect(calls.flat()).not.toContain('--uninstall');
     expect(calls.flat()).not.toContain('takeover');
+  });
+
+  it.each([
+    ['changed prefix', '0.5.132', { bin: '/other/lib/node_modules/agentmbx/bin/agentmbx.js' }],
+    [
+      'changed entry under same prefix',
+      '0.5.132',
+      { bin: '/opt/homebrew/lib/node_modules/agentmbx/bin/other.js' },
+    ],
+    ['foreign installer', '0.5.132', { install_kind: 'sea', bin: NPM_BIN }],
+    ['unknown entry', '0.5.132', { bin: null }],
+    ['below floor', '0.5.131', {}],
+    ['above ceiling', '0.6.0', {}],
+  ] as const)('refuses setup after npm succeeds with %s', async (_label, version, extra) => {
+    const calls: string[][] = [];
+    const steps: string[][] = [];
+    const result = await adoptHostAgentMbx({
+      runner: fakeRunner(
+        { 'version --json': [ok(versionDoc('0.5.131')), ok(versionDoc(version, extra))] },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew' : '', stderr: '' };
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.versionAfter).toBe(version);
+    expect(result.doctor).toBeNull();
+    expect(result.ran.at(-1)).toMatchObject({
+      command: 'agentmbx version --json',
+      exitCode: 1,
+      stderr: expect.stringContaining('setup was not run'),
+    });
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['version', '--json'],
+    ]);
+    expect(steps).toEqual([
+      ['npm', 'prefix', '-g'],
+      ['npm', 'install', '-g', '--prefix', '/opt/homebrew', 'agentmbx@^0.5.132'],
+    ]);
+  });
+
+  it('refuses same-prefix entry drift between approval and executing npm', async () => {
+    const calls: string[][] = [];
+    const result = await maintainExistingAgentMbx({
+      env: {},
+      homeRedirected: () => false,
+      runner: fakeRunner(
+        {
+          'version --json': [
+            ok(versionDoc('0.5.131')),
+            ok(
+              versionDoc('0.5.131', {
+                bin: '/opt/homebrew/lib/node_modules/agentmbx/bin/other.js',
+              }),
+            ),
+          ],
+        },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        expect(argv).toEqual(['npm', 'prefix', '-g']);
+        return { exitCode: 0, stdout: '/opt/homebrew', stderr: '' };
+      },
+      confirm: async () => true,
+    });
+    expect(result).toMatchObject({ state: 'failed', installed: false });
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['version', '--json'],
+    ]);
+  });
+
+  it.each([
+    'warn',
+    'fail',
+    'missing',
+  ] as const)('does not claim adoption succeeded when the daemon check is %s', async (severity) => {
+    const calls: string[][] = [];
+    const report = {
+      ...JSON.parse(DOCTOR_WARN),
+      version: '0.5.132',
+      checks: [
+        ...JSON.parse(DOCTOR_WARN).checks,
+        ...(severity === 'missing'
+          ? []
+          : [{ id: 'daemon', severity, label: 'daemon version differs from CLI' }]),
+      ],
+    };
+    const result = await adoptHostAgentMbx({
+      runner: fakeRunner(
+        {
+          'version --json': ok(versionDoc('0.5.132')),
+          [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
+          'doctor --json': ok(JSON.stringify(report), 2),
+        },
+        calls,
+      ),
+      stepRunner: async () => {
+        throw new Error('must not run a restart or install');
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.doctor?.version).toBe('0.5.132');
+    expect(result.ran.at(-1)?.exitCode).toBe(1);
+    expect(calls).toEqual([['version', '--json'], [...AGENTMBX_SETUP_ARGS], ['doctor', '--json']]);
   });
 
   it('installs nothing on a host without agentmbx, and plans only on --dry-run', async () => {
@@ -406,7 +544,7 @@ describe('adoptHostAgentMbx', () => {
     const calls: string[][] = [];
     const dry = await adoptHostAgentMbx({
       dryRun: true,
-      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.67')) }, calls),
+      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.132')) }, calls),
     });
     expect(dry.ran).toEqual([]);
     expect(calls).toEqual([['version', '--json']]);
@@ -423,12 +561,203 @@ describe('adoptHostAgentMbx', () => {
   });
 });
 
+describe('automatic existing AgentMBX maintenance', () => {
+  const home = { env: {}, homeRedirected: () => false };
+  const readyDoctor = JSON.stringify({
+    schema: 'agentmbx.doctor/v1',
+    version: '0.5.132',
+    host: 'fixture',
+    status: 'ok',
+    checks: [{ id: 'daemon', severity: 'ok', label: 'matching daemon' }],
+  });
+  it('updates a known old npm install once, confirms daemon, never offers fresh uninstall', async () => {
+    const calls: string[][] = [];
+    const steps: string[][] = [];
+    const result = await maintainExistingAgentMbx({
+      ...home,
+      runner: fakeRunner(
+        {
+          'version --json': [
+            ok(versionDoc('0.5.131')),
+            ok(versionDoc('0.5.131')),
+            ok(versionDoc('0.5.132')),
+          ],
+          [AGENTMBX_SETUP_ARGS.join(' ')]: ok('done'),
+          'doctor --json': ok(readyDoctor),
+        },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew' : '', stderr: '' };
+      },
+      confirm: async () => true,
+    });
+    expect(result).toMatchObject({
+      kind: 'upgrade',
+      state: 'done',
+      installed: true,
+      previousVersion: '0.5.131',
+      version: '0.5.132',
+    });
+    expect(result?.undo).toBeUndefined();
+    expect(steps.filter((step) => step[1] === 'install')).toEqual([
+      ['npm', 'install', '-g', '--prefix', '/opt/homebrew', 'agentmbx@^0.5.132'],
+    ]);
+    expect(calls).toContainEqual([...AGENTMBX_SETUP_ARGS]);
+    expect(calls.flat()).not.toContain('--uninstall');
+    expect(calls.flat()).not.toContain('takeover');
+    expect(calls.flat()).not.toContain('revoke');
+  });
+
+  it('checks a current install without rerunning setup or installing', async () => {
+    const calls: string[][] = [];
+    const result = await maintainExistingAgentMbx({
+      ...home,
+      runner: fakeRunner(
+        {
+          'version --json': ok(versionDoc('0.5.132')),
+          'doctor --json': ok(readyDoctor),
+        },
+        calls,
+      ),
+      stepRunner: async () => {
+        throw new Error('must not install');
+      },
+      confirm: async () => {
+        throw new Error('must not ask');
+      },
+    });
+    expect(result).toBeNull();
+    expect(calls).toEqual([
+      ['version', '--json'],
+      ['doctor', '--json'],
+    ]);
+  });
+
+  it('names the daemon restart while the old daemon runs, after the update and on every later run', async () => {
+    const running = { daemon: { running: true, reachable: true, version: '0.5.131', pid: 1 } };
+    const refused = { ...ok('', 1), stderr: "Run 'agentmbx doctor' and inspect the listener" };
+    const expected = {
+      state: 'failed',
+      version: '0.5.132',
+      reason: expect.stringContaining('its daemon still runs 0.5.131'),
+      fix: expect.stringMatching(/start.*daemon.*, then cleo upgrade agentmbx$/),
+    };
+    const steps: string[][] = [];
+    const answers = {
+      'version --json': [
+        ok(versionDoc('0.5.131')),
+        ok(versionDoc('0.5.131')),
+        ok(versionDoc('0.5.132', running)),
+      ],
+      [AGENTMBX_SETUP_ARGS.join(' ')]: refused,
+      'doctor --json': ok(DOCTOR_WARN.replace('0.5.67', '0.5.132'), 2),
+    };
+    const calls: string[][] = [];
+    const opts = {
+      runner: fakeRunner(answers, calls),
+      stepRunner: async (argv: readonly string[]) => {
+        steps.push([...argv]);
+        return { exitCode: 0, stdout: argv[1] === 'prefix' ? '/opt/homebrew' : '', stderr: '' };
+      },
+    };
+    const maintain = () =>
+      maintainExistingAgentMbx({ ...home, ...opts, confirm: async () => true });
+    expect(await maintain()).toMatchObject(expected);
+    expect(await maintain()).toMatchObject(expected);
+    // The explicit command names the same step.
+    expect(await adoptHostAgentMbx(opts)).toMatchObject({
+      ok: false,
+      staleDaemon: { reason: expected.reason, fix: expected.fix },
+    });
+    // Nothing but npm and the three agentmbx reads and setup ran: no restart.
+    expect(steps.every(([command]) => command === 'npm')).toBe(true);
+    expect(new Set(calls.map(([command]) => command))).toEqual(
+      new Set(['version', 'setup', 'doctor']),
+    );
+  });
+
+  it('declines a planned upgrade without installing and refuses an override or redirected home', async () => {
+    const calls: string[][] = [];
+    const result = await maintainExistingAgentMbx({
+      ...home,
+      runner: fakeRunner({ 'version --json': ok(versionDoc('0.5.131')) }, calls),
+      stepRunner: async (argv) => {
+        expect(argv).toEqual(['npm', 'prefix', '-g']);
+        return { exitCode: 0, stdout: '/opt/homebrew', stderr: '' };
+      },
+      confirm: async () => false,
+    });
+    expect(result).toMatchObject({ state: 'declined', installed: false });
+    expect(calls).toEqual([['version', '--json']]);
+    for (const guard of [
+      { env: { CLEO_AGENTMBX_BIN: '/chosen/agentmbx' } },
+      { homeRedirected: () => true },
+    ]) {
+      expect(
+        await maintainExistingAgentMbx({
+          ...home,
+          ...guard,
+          runner: async () => {
+            throw new Error('must not probe');
+          },
+          confirm: async () => {
+            throw new Error('must not ask');
+          },
+        }),
+      ).toBeNull();
+    }
+  });
+
+  it('does not replace a foreign installer or proceed after plan drift', async () => {
+    const calls: string[][] = [];
+    const blocked = await maintainExistingAgentMbx({
+      ...home,
+      runner: fakeRunner(
+        {
+          'version --json': ok(
+            versionDoc('0.5.131', { install_kind: 'sea', bin: '/foreign/agentmbx' }),
+          ),
+        },
+        calls,
+      ),
+      stepRunner: async () => {
+        throw new Error('must not install');
+      },
+      confirm: async () => {
+        throw new Error('must not ask');
+      },
+    });
+    expect(blocked).toMatchObject({
+      state: 'failed',
+      installed: false,
+      fix: 'upgrade agentmbx to ^0.5.132 where it was installed',
+    });
+    const drifted = await maintainExistingAgentMbx({
+      ...home,
+      runner: fakeRunner(
+        {
+          'version --json': [ok(versionDoc('0.5.131')), ok(versionDoc('0.5.132'))],
+        },
+        calls,
+      ),
+      stepRunner: async (argv) => {
+        expect(argv).toEqual(['npm', 'prefix', '-g']);
+        return { exitCode: 0, stdout: '/opt/homebrew', stderr: '' };
+      },
+      confirm: async () => true,
+    });
+    expect(drifted).toMatchObject({ state: 'failed', installed: false });
+  });
+});
+
 describe('cleo doctor agentmbx check', () => {
   it('embeds agentmbx doctor --json as reported and only displays its fixes', async () => {
     const calls: string[][] = [];
     const check = await checkAgentMbxHost(
       fakeRunner(
-        { 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok(DOCTOR_WARN, 2) },
+        { 'version --json': ok(versionDoc('0.5.132')), 'doctor --json': ok(DOCTOR_WARN, 2) },
         calls,
       ),
     );
@@ -446,7 +775,7 @@ describe('cleo doctor agentmbx check', () => {
 
   it('reports an error when agentmbx doctor --json exits with no document', async () => {
     const check = await checkAgentMbxHost(
-      fakeRunner({ 'version --json': ok(versionDoc('0.5.67')), 'doctor --json': ok('', 2) }, []),
+      fakeRunner({ 'version --json': ok(versionDoc('0.5.132')), 'doctor --json': ok('', 2) }, []),
     );
     expect(check.status).toBe('error');
     expect(check.message).toContain('gave no agentmbx.doctor/v1 document');
@@ -460,6 +789,7 @@ describe('@cleocode/cleo package (AC1, AC4)', () => {
 
   it('declares agentmbx as a regular dependency inside the tested range', () => {
     const range = pkg.dependencies['agentmbx'] ?? '';
+    expect(range).toBe(AGENTMBX_MANAGED_RANGE);
     expect(range).toMatch(/^\^0\.5\.\d+$/);
     const floor = range.slice(1);
     expect(mbxVersionAtLeast(floor, AGENTMBX_TESTED_MIN)).toBe(true);
@@ -610,5 +940,201 @@ describe('chooseAgentMbxModule (in-process agentmbx/core and agentmbx/relay)', (
         )
       ).ok,
     ).toBe(false);
+  });
+});
+
+describe('setUpBundledAgentMbx (T16649)', () => {
+  const DIR = '/g/lib/node_modules/@cleocode/cleo/node_modules/agentmbx';
+  const LAUNCHER = '/home/me/.local/share/agentmbx/bin/agentmbx';
+  const TABLE = [
+    'app: installed AgentMBX.app 0.5.131 from the signed release',
+    'CLI     RESULT     WHAT        FILE',
+    'claude  added      mcp server  ~/.claude.json',
+    'claude  updated    hooks       ~/.claude/settings.json',
+    'codex   added      hooks       ~/.codex/hooks.json',
+    'kimi    unchanged  mcp server  ~/.kimi-code/mcp.json',
+    'skill   added      agentmbx    ~/.agents/skills/agentmbx',
+  ].join('\n');
+
+  /** A computer without agentmbx; the set-up writes the launcher unless `leaves` is null. */
+  async function setUp(
+    o: {
+      has?: string | null;
+      dir?: string | null;
+      version?: string;
+      daemon?: Awaited<ReturnType<AgentMbxModuleIo['bundledDaemon']>>;
+      yes?: boolean;
+      initCode?: number;
+      exitCode?: number | null;
+      stdout?: string;
+      stderr?: string;
+      leaves?: string | null;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ) {
+    let bin = o.has ?? null;
+    const ran: string[][] = [];
+    let asked = 0;
+    const result = await setUpBundledAgentMbx({
+      env: o.env ?? {},
+      confirm: async () => {
+        asked += 1;
+        return o.yes ?? true;
+      },
+      io: {
+        locate: () => ({ bin, installKind: null }),
+        readVersion: () => o.version ?? '0.5.131',
+        bundledDir: () => (o.dir === undefined ? DIR : o.dir),
+        bundledDaemon: async () =>
+          o.daemon === undefined ? { reachable: false, version: null } : o.daemon,
+      },
+      stepRunner: async (argv) => {
+        ran.push([...argv]);
+        if (argv[2] === 'init')
+          return { exitCode: o.initCode ?? 0, stdout: '', stderr: 'no space' };
+        bin = o.leaves === undefined ? LAUNCHER : o.leaves;
+        const exitCode = o.exitCode === undefined ? 0 : o.exitCode;
+        return { exitCode, stdout: o.stdout ?? TABLE, stderr: o.stderr ?? '' };
+      },
+    });
+    return { result, ran, asked };
+  }
+
+  it('sets up the bundled copy once, without an owner key, and names the changed agents', async () => {
+    const { result, ran, asked } = await setUp();
+    expect(asked).toBe(1);
+    const entry = [process.execPath, `${DIR}/bin/agentmbx.js`];
+    // First this computer only: the set-up alone would listen in the local network.
+    expect(ran).toEqual([
+      [...entry, 'init', '--bind', '127.0.0.1'],
+      [...entry, ...AGENTMBX_SETUP_ARGS],
+    ]);
+    // Without these a system dialog or a passphrase prompt appears.
+    expect(ran[1]).toEqual(expect.arrayContaining(['--yes', '--no-owner', '--policy', 'ask']));
+    expect(result).toEqual({
+      state: 'done',
+      installed: true,
+      version: '0.5.131',
+      reason: null,
+      restart: ['Claude Code', 'Codex'],
+      command: expect.stringMatching(/agentmbx$/),
+      app: '~/Applications/AgentMBX.app',
+      undo: expect.stringMatching(
+        /agentmbx" setup --uninstall --yes && ".*agentmbx" daemon uninstall$/,
+      ),
+    });
+  });
+
+  it.each([
+    ['an install of the person', { has: '/usr/local/bin/agentmbx' }],
+    ['a command named by hand', { env: { CLEO_AGENTMBX_BIN: '/x/agentmbx' } }],
+    ['AgentMBX switched off', { env: { CLEO_AGENTMBX_DISABLE: '1' } }],
+  ])('leaves %s alone and asks nothing', async (_, o) => {
+    expect(await setUp(o)).toEqual({ result: null, ran: [], asked: 0 });
+  });
+
+  it('runs nothing when declined', async () => {
+    const { result, ran } = await setUp({ yes: false });
+    expect(ran).toEqual([]);
+    expect(result).toMatchObject({ state: 'declined', installed: false, fix: 'cleo login nexus' });
+  });
+
+  it.each([
+    ['no bundled copy', { dir: null }, 'brings no agentmbx'],
+    ['one outside the tested range', { version: '0.6.0' }, 'brings no agentmbx'],
+    ['a copy npx deletes again', { dir: '/h/.npm/_npx/1/node_modules/agentmbx' }, 'temporary'],
+    ['a copy that does not start', { daemon: null }, 'does not start'],
+    [
+      'an install outside the PATH whose daemon is stopped',
+      { daemon: { reachable: false, version: null, others: ['/opt/x/bin/agentmbx'] } },
+      '/opt/x/bin/agentmbx',
+    ],
+    [
+      'the mail of an install whose daemon is stopped or busy',
+      { daemon: { reachable: false, version: null, others: [], store: '/h/mbx.db' } },
+      '/h/mbx.db',
+    ],
+    ['a daemon without its command', { daemon: { reachable: true, version: '0.5.131' } }, 'runs'],
+  ])('with %s runs nothing, asks nothing and says what to do', async (_, o, reason) => {
+    const { result, ran, asked } = await setUp(o);
+    expect([ran, asked]).toEqual([[], 0]);
+    expect(result).toMatchObject({
+      state: 'failed',
+      installed: false,
+      reason: expect.stringContaining(reason),
+      fix: expect.any(String),
+    });
+  });
+
+  it('knows a redirected home, also through a link or without an account entry', () => {
+    const same = ['/h', '/h'] as const;
+    expect(isHomeRedirected(() => [same, same])).toBe(false);
+    expect(isHomeRedirected(() => [['/tmp/trial', '/h/cleo'], same])).toBe(true);
+    expect(isHomeRedirected(() => [same, ['/tmp/trial', '/h']])).toBe(true);
+    expect(
+      isHomeRedirected(() => {
+        throw new Error('no entry');
+      }),
+    ).toBe(false);
+  });
+
+  it.each([
+    ['0.5.131', 0, ''],
+    ['0.5.132', 1, '\nSetup is not complete.'],
+  ])('without a user service manager names the start command, not a second set-up (%s)', async (_, exitCode, end) => {
+    const line =
+      'daemon: this computer has no systemd user session, so no background service was installed. Start it yourself';
+    const { result } = await setUp({ exitCode, stdout: `${TABLE}\n${line}${end}` });
+    expect(result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/no background service was installed$/),
+      fix: expect.stringMatching(/agentmbx" daemon$/),
+      undo: expect.not.stringContaining('daemon uninstall'),
+    });
+  });
+
+  it('names why a set-up failed, and one next step that works', async () => {
+    const stdout = `app: warning: could not refresh the app\n${TABLE}\ndaemon: install failed (no systemd); run 'agentmbx daemon install' later`;
+    const partly = await setUp({ exitCode: 1, stdout });
+    expect(partly.result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/^daemon: install failed/),
+      restart: ['Claude Code', 'Codex'],
+      fix: expect.stringContaining('setup --yes --no-owner'),
+    });
+    // 0.5.132: the service is there, but nothing answers.
+    const silent = await setUp({
+      exitCode: 1,
+      stdout: `${TABLE}\ndaemon: the service was installed, but no daemon answers on port 7373; see /h/daemon.log\nSetup is not complete.`,
+    });
+    expect(silent.result).toMatchObject({
+      state: 'failed',
+      installed: true,
+      reason: expect.stringMatching(/^daemon: .*no daemon answers on port 7373/),
+      fix: expect.stringContaining('setup --yes'),
+    });
+    // An agent that is not installed is no reason; the real one comes on stderr, or as an error row.
+    const absent = `claude  skipped    -           -  not found\n${TABLE}`;
+    const port = await setUp({
+      exitCode: 1,
+      stdout: absent,
+      stderr: 'port 7373 on 127.0.0.1 is in use by another program: error EADDRINUSE',
+    });
+    expect(port.result).toMatchObject({ reason: expect.stringMatching(/^port 7373 .* in use/) });
+    const row = 'codex   error      hooks       ~/.codex/hooks.json  permission denied';
+    const unwritable = await setUp({ exitCode: 1, stdout: `${absent}\n${row}` });
+    expect(unwritable.result).toMatchObject({ reason: row });
+    const late = await setUp({ exitCode: null, stdout: '', leaves: null });
+    expect(late.result).toMatchObject({
+      state: 'failed',
+      installed: false,
+      reason: expect.stringContaining('no answer in time'),
+      fix: expect.stringMatching(/init --bind 127\.0\.0\.1 && .* setup --yes/),
+    });
+    const closed = await setUp({ initCode: 1 });
+    expect(closed.ran).toHaveLength(1);
+    expect(closed.result).toMatchObject({ state: 'failed', installed: false, reason: 'no space' });
   });
 });

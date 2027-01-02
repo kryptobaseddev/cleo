@@ -136,6 +136,21 @@ describe('cleo config get', () => {
     expect(details).toMatchObject({ name: 'E_NOT_FOUND' });
   });
 
+  it('shows the memory backend in effect while none is set (T16481)', async () => {
+    writeFileSync(join(tempRoot, '.cleo', 'config.json'), JSON.stringify({}), 'utf8');
+
+    await invoke(configGetCommand, { key: 'brain.backend' });
+
+    expect(mockCliOutput.mock.calls[0]?.[0]).toEqual({
+      scope: 'merged',
+      key: 'brain.backend',
+      value: 'sqlite',
+    });
+    await expect(
+      invoke(configGetCommand, { key: 'brain.backend', scope: 'project' }),
+    ).rejects.toThrow(/__EXIT__:4/);
+  });
+
   it('returns the value for an existing key (default merged scope)', async () => {
     writeFileSync(
       join(tempRoot, '.cleo', 'config.json'),

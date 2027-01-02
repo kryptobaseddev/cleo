@@ -145,6 +145,17 @@ describe('lint-merge-bar-aggregate — PASS cases', () => {
     expect(r.stdout).toContain('PASS');
   });
 
+  it('does not ask the aggregate to wait for a report-only job (T16270)', () => {
+    writeCi(
+      CI_OK.replace(
+        '  called-gate:\n',
+        '  flaky-quarantine:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo file\n  called-gate:\n',
+      ),
+    );
+    writeCalled(CALLED_OK);
+    expect(runLint().status).toBe(0);
+  });
+
   it('exempts a single-job workflow (no aggregate required)', () => {
     writeCi(`name: CI
 on:

@@ -17,12 +17,14 @@ export const fixtureMail = { bodies: new Map<string, string>(), failBefore: fals
 /** AgentMBX held-identity reads and idempotent sends, with no real mailbox access. */
 export const runMbxFixture: MbxRunner = async (args) => {
   if (args[0] === 'identity' && args[1] === 'list') {
-    if (!args.includes('--project')) throw new Error('Mailbox inventory needs a project');
+    if (!args.includes('--project') && !args.includes('--all'))
+      throw new Error('Mailbox inventory needs a project or every name');
     return {
       missing: false,
       exitCode: 0,
       stderr: '',
       stdout: JSON.stringify({
+        host: 'fixture-host',
         identities: [
           {
             name: 'fixture-lead',

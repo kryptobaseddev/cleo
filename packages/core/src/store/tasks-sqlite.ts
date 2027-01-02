@@ -18,6 +18,7 @@ import type {
   TaskWriteGuard,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isStorableTaskId } from '@cleocode/contracts/task-id.js';
 import {
   ARCHIVE_REASON_TOMBSTONE,
@@ -31,6 +32,7 @@ import { applyAcPlan, planAcUpdate } from '../tasks/ac-table.js';
 import { pruneAcBindingsForTask } from './ac-binding-prune.js';
 import { rowToTask, taskToRow } from './converters.js';
 import { cleanupBrainRefsOnTaskDelete } from './cross-db-cleanup.js';
+import type { TransactionAccessor } from './data-accessor.js';
 import {
   type SafetyConfig,
   safeCreateTask,
@@ -46,6 +48,7 @@ import {
   derivedStatusIn,
   derivedStatusSql,
 } from './sqlite-data-accessor.js';
+import { runAsReopen } from './sync/write-actor.js';
 import { claimClockNow, DERIVED_STATUS_SQL, LIVE_CLAIM_SQL } from './task-claim.js';
 import { assertTaskVersion, nextTaskVersion } from './task-version.js';
 import type { TaskRow } from './tasks-schema.js';
@@ -157,7 +160,7 @@ export async function updateTask(
       );
     }
     const accessor = await createSqliteDataAccessor(cwd);
-    return accessor.transaction(async (tx) => {
+    const write = async (tx: TransactionAccessor): Promise<Task | null> => {
       const existing = await getTask(taskId, cwd);
       if (!existing) return null;
       assertTaskVersion(taskId, existing, guard?.expectedUpdatedAt, guard?.baseline);
@@ -192,7 +195,11 @@ export async function updateTask(
         }
       }
       return getTask(taskId, cwd);
-    });
+    };
+    // T16357: sync keeps a reopen only under its own name.
+    const reopens = updates.status !== undefined && !TERMINAL_TASK_STATUSES.has(updates.status);
+    const before = reopens ? await getTask(taskId, cwd) : null;
+    return runAsReopen(before ? [before.status] : [], () => accessor.transaction(write));
   });
 }
 
@@ -489,6 +496,33 @@ export async function getRelations(
 }
 
 // === GRAPH OPERATIONS ===
+
+/**
+ * Read recent reports below declared roots, excluding the roots themselves.
+ * Include ties at checkpoint precision and undated rows. UNION terminates cycles.
+ * @task T15798
+ */
+export function recentDescendantReports(
+  projectRoot: string,
+  roots: readonly string[],
+  since: string | null,
+  limit: number,
+) {
+  return getNativeDb(projectRoot)
+    ?.prepare(
+      `WITH RECURSIVE roots(id) AS (SELECT value FROM json_each(?)),
+       tree(id) AS (
+         SELECT id FROM tasks_tasks WHERE id IN (SELECT id FROM roots)
+         UNION
+         SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id WHERE t.archived_at IS NULL
+       )
+       SELECT id, parent_id, status, updated_at, notes_json FROM tasks_tasks
+       WHERE id IN (SELECT id FROM tree) AND id NOT IN (SELECT id FROM roots)
+         AND (? IS NULL OR datetime(updated_at) IS NULL OR datetime(updated_at) >= datetime(?))
+       ORDER BY julianday(updated_at) DESC, id LIMIT ?`,
+    )
+    .all(JSON.stringify(roots), since, since, limit);
+}
 
 /**
  * Read a checkpoint target's status and version under the same snapshot as

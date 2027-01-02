@@ -6,11 +6,11 @@
  * @task T646
  */
 
-import { getActiveProjectId, listRegisteredProjects } from '$lib/server/project-context.js';
+import { listRegisteredProjects } from '$lib/server/project-context.js';
 import type { LayoutServerLoad } from './$types';
 
-export const load: LayoutServerLoad = ({ cookies }) => {
-  const activeProjectId = getActiveProjectId(cookies);
+export const load: LayoutServerLoad = ({ locals }) => {
+  const activeProjectId = locals.projectCtx.projectId || null;
   const projects = listRegisteredProjects();
 
   return {

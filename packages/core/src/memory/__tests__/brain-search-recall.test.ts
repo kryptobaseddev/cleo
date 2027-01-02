@@ -12,6 +12,8 @@
  * @task T12073
  */
 
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { buildFts5Queries, escapeFts5Query, matchConjunctiveFirst } from '../brain-search.js';
 
@@ -39,6 +41,32 @@ describe('buildFts5Queries (T12073)', () => {
     // matches for the whole query.
     const q = buildFts5Queries('EPIC: — auth');
     expect(q.and).toBe('"EPIC"* AND "auth"*');
+  });
+
+  it('keeps words of any script and leaves out what surrounds them (T16337)', () => {
+    expect(buildFts5Queries('«Йога», λόγος; (決定)').and).toBe('"Йога"* AND "λόγος"* AND "決定"*');
+    expect(buildFts5Queries('été café').and).toBe('"été"* AND "café"*');
+    expect(buildFts5Queries('पानी').and).toBe('"पानी"*');
+  });
+
+  it('requires no new word for a sign after a digit or an emoji (T16337)', () => {
+    expect(buildFts5Queries('step 1️⃣ deploy').and).toBe('"step"* AND "deploy"*');
+    expect(buildFts5Queries('ℹ️ deploy ❤️').and).toBe('"deploy"*');
+    expect(buildFts5Queries('10²').and).toBe('"10"*');
+  });
+
+  it('asks the frozen English questions exactly as before T16337', () => {
+    const set = new URL('../../../../../scripts/bench/memory-evidence.json', import.meta.url);
+    const { questions }: { questions: { query: string }[] } = JSON.parse(readFileSync(set, 'utf8'));
+    expect(questions).toHaveLength(60);
+    const asked = questions.map(({ query }) => [
+      buildFts5Queries(query),
+      buildFts5Queries(query, { regularPlurals: true, questionFallback: true }),
+    ]);
+    // The digest of what the code before T16337 (7b2561b33e) built for them.
+    expect(createHash('sha256').update(JSON.stringify(asked)).digest('hex')).toBe(
+      '388e448e2c37f76280c27185c03eb358a8636f8b102d3194c0fe3dcc1217d27d',
+    );
   });
 
   it('deduplicates case-insensitively', () => {

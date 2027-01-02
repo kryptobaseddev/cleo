@@ -38,6 +38,10 @@ export const doctorHooksCommand = defineCommand({
     const git = await installCleoHooks(inspection.context.projectRoot, {
       dryRun: args.fix !== true || inspection.activation !== 'active',
     });
+    const { goalStatus } = await import('@cleocode/core/goal/status.js');
+    const { goalStopHooks } = await import('@cleocode/core/goal/driver.js');
+    const goal = await goalStatus({ projectRoot: inspection.context.projectRoot });
+    const live = goal.success ? goal.data : null;
     const conflict =
       providers.some((provider) => provider.state === 'conflict') ||
       Object.keys(git.skipReasons).length > 0;
@@ -47,6 +51,12 @@ export const doctorHooksCommand = defineCommand({
         lastExecution: await readLastProjectHookExecution(process.cwd()),
         providers,
         git,
+        goalStop: goalStopHooks(
+          inspection.context.projectRoot,
+          live?.driver && live.live?.bound
+            ? { harness: live.live.bound.harness, driver: live.driver }
+            : null,
+        ),
         deliveryStatus: conflict
           ? 'conflict'
           : hasUnsupportedProjectHookDelivery(providers)

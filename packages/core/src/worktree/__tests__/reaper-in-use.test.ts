@@ -108,13 +108,19 @@ describe('reaper inactivity proof', () => {
       pgid: null,
       worktree: path,
       leadMailbox: null,
+      lifetime: 'ephemeral',
+      role: 'worker',
       sessionId: null,
       startedAt: new Date().toISOString(),
       stoppedAt: null,
     };
     vi.mocked(listWorkerRecords).mockResolvedValue([worker]);
     expect((await worktreeReaperInUseProbe(base, 'T1', path))()).toContain('worker record');
-    expect(listWorkerRecords).toHaveBeenCalledWith(base, true);
+    expect(listWorkerRecords).toHaveBeenCalledWith(base, true, expect.any(Function));
+    const concerns = vi.mocked(listWorkerRecords).mock.calls[0]?.[2];
+    expect(concerns?.({ taskId: 'T1', metadataJson: '{' })).toBe(true);
+    expect(concerns?.({ taskId: 'T2', metadataJson: `{"worktree":"${path}` })).toBe(true);
+    expect(concerns?.({ taskId: 'T2', metadataJson: '{' })).toBe(false);
     vi.mocked(listWorkerRecords).mockRejectedValueOnce(new Error('store unreadable'));
     expect((await worktreeReaperInUseProbe(base, 'T1', path))()).toContain('unavailable');
   });

@@ -6,11 +6,12 @@
 
 import { randomBytes } from 'node:crypto';
 import type { Task, TaskStatus } from '@cleocode/contracts';
-import { TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
+import { TASK_STATUSES, TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { isAllowedWorkGraphParentType } from '@cleocode/contracts/workgraph.js';
 import { loadConfig } from '../config.js';
 import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import {
   assertNoActiveChildrenForTerminal,
   assertParentNotIrreversiblyTerminal,
@@ -223,9 +224,13 @@ export async function coreTaskReparent(
   for (const node of tasksToPersist) {
     await writer.upsertSingleTask(node);
   }
-  for (const ancestor of affectedAncestors.values()) {
-    await writer.upsertSingleTask(ancestor);
-  }
+  // T16357: sync keeps a reopen only under its own name. With `options.tx` the
+  // caller names it, around its transaction.
+  await runAsReopen(ancestorsReopened.length > 0 ? ['done'] : [], async () => {
+    for (const ancestor of affectedAncestors.values()) {
+      await writer.upsertSingleTask(ancestor);
+    }
+  });
 
   await writer.appendLog({
     id: taskLogId(),
@@ -655,7 +660,7 @@ export async function coreTaskBulkMove(
   if (pipelineStage) fields.pipelineStage = pipelineStage;
 
   const moved: string[] = [];
-  await accessor.transaction(async (tx) => {
+  const moveAll = async (tx: TransactionAccessor): Promise<void> => {
     for (const task of resolved) {
       await tx.updateTaskFields(task.id, fields);
       await tx.appendLog({
@@ -673,7 +678,12 @@ export async function coreTaskBulkMove(
       });
       moved.push(task.id);
     }
-  });
+  };
+  // T16357: sync keeps a reopen only under its own name.
+  const reopens = status !== undefined && !TERMINAL_TASK_STATUSES.has(status as TaskStatus);
+  await runAsReopen(reopens ? resolved.map((t) => t.status) : [], () =>
+    accessor.transaction(moveAll),
+  );
 
   return {
     moved,

@@ -26,11 +26,11 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { procStatStartTicks } from '../../store/pid-alive.js';
 import {
   DEFAULT_GRACE_MS,
   DEFAULT_SEMAPHORE_STALE_MS,
   isPidAlive,
-  procStatStartTicks,
   runJanitor,
 } from '../janitor.js';
 

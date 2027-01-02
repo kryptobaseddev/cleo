@@ -19,6 +19,7 @@
    * Props for {@link BrainControlsDock}.
    */
   interface Props {
+    spatial?: boolean;
     /** Which edge kinds are currently visible. */
     enabledKinds: Set<EdgeKind>;
     /** Whether the synapse line layer is visible. */
@@ -40,6 +41,7 @@
   }
 
   let {
+    spatial = true,
     enabledKinds,
     showSynapses,
     showBridgesOnly,
@@ -55,8 +57,8 @@
 <footer class="controls-dock" aria-label="Canvas controls">
   <!-- Section: canvas toggles -->
   <div class="dock-section controls-toggles">
-    <span class="dock-eyebrow">Canvas</span>
     <div class="toggle-group" role="group" aria-label="Canvas visibility toggles">
+      {#if spatial}
       <button
         type="button"
         class="dock-toggle"
@@ -66,9 +68,10 @@
         title="Toggle synapse edge lines (s)"
       >
         <span class="toggle-dot" class:on={showSynapses} aria-hidden="true"></span>
-        synapses
+        Connections
         <kbd class="shortcut-hint" aria-hidden="true">s</kbd>
       </button>
+      {/if}
 
       <button
         type="button"
@@ -79,10 +82,11 @@
         title="Show only cross-substrate bridge edges (b)"
       >
         <span class="toggle-dot" class:on={showBridgesOnly} aria-hidden="true"></span>
-        bridges only
+        Cross-group only
         <kbd class="shortcut-hint" aria-hidden="true">b</kbd>
       </button>
 
+      {#if spatial}
       <button
         type="button"
         class="dock-toggle"
@@ -92,8 +96,9 @@
         title="Pause ambient simulation breathing"
       >
         <span class="toggle-dot" class:on={breathingPaused} aria-hidden="true"></span>
-        {breathingPaused ? 'paused' : 'breathing'}
+        {breathingPaused ? 'Resume motion' : 'Pause motion'}
       </button>
+      {/if}
     </div>
   </div>
 
@@ -101,8 +106,8 @@
   <div class="dock-divider" aria-hidden="true"></div>
 
   <!-- Section: edge taxonomy -->
-  <div class="dock-section edge-section">
-    <span class="dock-eyebrow">Edge taxonomy — toggle to filter</span>
+  <details class="edge-section">
+    <summary>Filter connection types</summary>
     <div class="edge-grid">
       {#each ALL_EDGE_KINDS as k (k)}
         {@const style = EDGE_STYLE[k]}
@@ -124,7 +129,7 @@
         </button>
       {/each}
     </div>
-  </div>
+  </details>
 
   <!-- Reset view -->
   <div class="dock-actions">
@@ -169,7 +174,9 @@
     min-width: 200px;
   }
 
-  .dock-eyebrow {
+  summary {
+    cursor: pointer;
+    padding-block: var(--space-2);
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     text-transform: uppercase;

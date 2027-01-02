@@ -634,7 +634,7 @@ describe('SQLite session-store', () => {
   // === resolveCurrentSession precedence (T11640 · Epic T11638) ===
   //
   // Identity resolution precedence: daemon connection handle > CLEO_SESSION_ID
-  // env > most-recent-active fallback. Each tier is honoured even for a
+  // env > terminal binding. Each tier is honoured even for a
   // non-active session row, and a tier that names a non-existent session falls
   // through to the next.
 
@@ -647,12 +647,12 @@ describe('SQLite session-store', () => {
       delete process.env['CLEO_SESSION_ID'];
     });
 
-    it('falls back to most-recent active when no handle/env is set', async () => {
+    it('does not guess the newest row when no identity matches', async () => {
       const { createSession, resolveCurrentSession } = await import('../session-store.js');
       await createSession(makeSession({ id: 'sess-active', status: 'active' }));
 
       const resolved = await resolveCurrentSession();
-      expect(resolved!.id).toBe('sess-active');
+      expect(resolved).toBeNull();
     });
 
     it('prefers the CLEO_SESSION_ID env-named session over most-recent active', async () => {
@@ -704,7 +704,7 @@ describe('SQLite session-store', () => {
       expect(resolved!.id).toBe('sess-ended');
     });
 
-    it('falls through to active when the connection handle names a missing session', async () => {
+    it('stays unbound when the connection handle names a missing session', async () => {
       const { createSession, resolveCurrentSession } = await import('../session-store.js');
       const { bindConnectionSession, runWithConnectionHandle } = await import(
         '../../sessions/connection-session-handle.js'
@@ -713,7 +713,7 @@ describe('SQLite session-store', () => {
       bindConnectionSession('conn-1', 'sess-does-not-exist');
 
       const resolved = await runWithConnectionHandle('conn-1', () => resolveCurrentSession());
-      expect(resolved!.id).toBe('sess-active');
+      expect(resolved).toBeNull();
     });
 
     it('resolveCurrentSessionId shares the same precedence', async () => {

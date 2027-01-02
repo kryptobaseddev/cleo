@@ -18,11 +18,13 @@ import type {
 } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetDualScopeDbCache, openDualScopeDbAtPath } from '../../store/dual-scope-db.js';
+import { INTENT_INSERT, recordApplyIntents } from '../../store/sync/apply-intent.js';
 import {
   finishCaptureFrame,
   openCaptureFrame,
   setCaptureEnabled,
 } from '../../store/sync/capture.js';
+import { markSyncDisabled } from '../../store/sync/disable.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { sealPending } from '../../store/sync/sealer.js';
 import { readCloudSyncStatus, withServerFacts } from '../nexus-cloud-status.js';
@@ -156,6 +158,8 @@ describe('cloud status sync block (T12998)', () => {
     expect(project?.journalInstalled).toBe(true);
     expect(project?.flags.capture).toBe(true);
     expect(project?.unsealedOps).toBeGreaterThan(0);
+    // They are part of what is not sent (T16195).
+    expect(project?.unsentOps).toEqual({ known: true, value: project?.unsealedOps });
     expect(project?.oldestUnsealedAtMs).not.toBeNull();
     expect(project?.lastSealedSeq).toBeNull();
   });
@@ -254,9 +258,48 @@ describe('cloud status sync block (T12998)', () => {
     expect(statSync(dbPath).mtimeMs).toBe(before.mtime);
   });
 
+  it('names who turned sync off on purpose, when and why (T16333)', async () => {
+    markSyncDisabled(await store(true), { by: 'agent-a', reason: 'large backlog' });
+    const { project } = await projectBlock();
+    expect(project?.disabled).toMatchObject({
+      by: 'agent-a',
+      sessionId: null,
+      reason: 'large backlog',
+    });
+  });
+
   it('no store anywhere: no block', async () => {
     const warnings: CloudWarning[] = [];
     expect(await readCloudSyncStatus(null, null, warnings, home)).toBeUndefined();
+  });
+
+  it('changes a pull applied are not unsent; a local one after them is (T16346)', async () => {
+    const db = await store(true);
+    db.exec('BEGIN IMMEDIATE');
+    const frame = openCaptureFrame(db, 'apply', 'test') as string;
+    db.exec(
+      "INSERT INTO tasks_tasks (id, title, type, status, priority, uid, birth_fp) VALUES ('T1', 'one', 'task', 'pending', 'medium', 'uid-T1', 'fp-T1')",
+    );
+    const image = JSON.parse(
+      (db.prepare('SELECT img FROM _sync_capture').get() as { img: string }).img,
+    ) as Record<string, string>;
+    recordApplyIntents(db, frame, [
+      { tbl: 'tasks_tasks', uid: 'uid-T1', col: INTENT_INSERT, enc: '' },
+      ...Object.entries(image).map(([col, enc]) => ({
+        tbl: 'tasks_tasks',
+        uid: 'uid-T1',
+        col,
+        enc,
+      })),
+    ]);
+    finishCaptureFrame(db, frame);
+    db.exec('COMMIT');
+    expect((await projectBlock()).project).toMatchObject({
+      unsealedOps: 0,
+      oldestUnsealedAtMs: null,
+    });
+    addTask(await store(true), 'T2');
+    expect((await projectBlock()).project?.unsealedOps).toBe(1);
   });
 });
 
@@ -309,6 +352,29 @@ describe('cloud status sync block: live facts, no stale slice text (T13717)', ()
     expect(out?.lag).toEqual({ known: true, value: { ops: 0, ms: 0 } });
     const behind = withServerFacts(sync, { streamId: 'project:p1', headSeq: 9 }).streams[0];
     expect(behind?.lag.known).toBe(false);
+  });
+});
+
+describe('withServerFacts: at the head is not exchanged while something waits (T16195)', () => {
+  const incoming = { waiting: 0, staged: 0, pending: 0, heldSkew: 0, refusedSchema: 0 };
+  const applyError = { at: '2026-12-28T00:00:00.000Z', message: 'boom' };
+  it.each<[string, Partial<CloudStatusSyncStream>, string]>([
+    ['staged', { incoming: { ...incoming, waiting: 2, staged: 2 } }, '2 received transaction(s)'],
+    ['a failed apply', { applyError }, 'the last apply failed: boom'],
+    ['unsent changes', { unsentOps: { known: true, value: 3 } }, '3 local change(s) not sent'],
+    ['held writes', { held: { count: 1, oldestAt: null, long: [], warnDays: 7 } }, '1 local write'],
+    ['quarantined captures', { quarantined: { tasks_tasks: 1 } }, '1 capture(s) quarantined'],
+  ])('%s', (_name, over, reason) => {
+    const s = { ...streamFixture('project:p1', 'project', 5), incoming, applyError: null };
+    const lag = (x: CloudStatusSyncStream) =>
+      withServerFacts({ streams: [x], partial: true }, { streamId: 'project:p1', headSeq: 5 })
+        .streams[0]?.lag;
+    expect(lag(s)).toEqual({ known: true, value: { ops: 0, ms: 0 } });
+    expect(lag({ ...s, ...over })).toMatchObject({
+      known: false,
+      needs: 'sync',
+      reason: expect.stringContaining(reason),
+    });
   });
 });
 

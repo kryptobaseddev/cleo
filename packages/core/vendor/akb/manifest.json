@@ -1,0 +1,19 @@
+{
+  "name": "@cleocode/akb-core",
+  "version": "0.12.0",
+  "license": "MIT",
+  "source": {
+    "tarball": "https://registry.npmjs.org/@cleocode/akb-core/-/akb-core-0.12.0.tgz",
+    "sha256": "2f18381044b419b069437788f4d97170ab71587b532b386913fe9d0e523d5033",
+    "integrity": "sha512-+PnxJ5ybwMBF6JBhdY6e0iNPYZWYLPonK0TKFf4d/B5dLQ3A2zNarBoHRflKWBWXinrwi5nt2sJAUA8mTXWAOA==",
+    "repository": "https://github.com/kryptobaseddev/akb-core",
+    "commit": "138fe9de8adb9c5d5a82d7adba87e3d97681e63f"
+  },
+  "engine-file.mjs": {
+    "version": "0.14.0",
+    "tarball": "https://registry.npmjs.org/@cleocode/akb-core/-/akb-core-0.14.0.tgz",
+    "sha256": "d1cb4e4a03d5cca8407bd0277fa74e6cc5128096a04823e27dec4d8faeeadb40",
+    "commit": "07144707c6516627f2ae08195bbad41c74893dee",
+    "pin": "packages/core/src/memory/pilot/akb-engine.ts"
+  }
+}

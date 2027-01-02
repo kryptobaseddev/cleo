@@ -7,6 +7,17 @@
 
 import type { SessionNote, TaskWorkState } from '@cleocode/contracts';
 
+/** Names reserved by briefing recovery, also needed when packaging before adapters are built. */
+export const BRIEFING_RECOVERY_SECTIONS = [
+  'projectHandoff',
+  'lastSession',
+  'resume',
+  'memoryContext',
+] as const;
+
+/** One of {@link BRIEFING_RECOVERY_SECTIONS}. */
+export type BriefingRecoverySection = (typeof BRIEFING_RECOVERY_SECTIONS)[number];
+
 /**
  * Session object (engine-compatible).
  */

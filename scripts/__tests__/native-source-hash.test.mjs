@@ -167,10 +167,39 @@ describe('computeNativeSourceHash', () => {
 
   it('pins the real build to an exact @napi-rs/cli version', () => {
     const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-    for (const set of Object.values(NATIVE_SOURCE_SETS)) {
+    for (const set of Object.values(NATIVE_SOURCE_SETS).filter((s) => s.napiCli)) {
       const text = readFileSync(join(repo, set.napiCli), 'utf8');
       expect(pinnedNapiCliVersion(text, set.napiCli)).toMatch(/^\d+\.\d+\.\d+$/);
     }
+  });
+
+  it('names the source of the two cargo binaries (T16450)', () => {
+    write('crates/cleo-warm-client/src/main.rs', 'fn main() {}\n');
+    write('crates/cleo-store/src/lib.rs', 'pub fn e() {}\n');
+    write('crates/cleo-supervisor/src/main.rs', 'fn main() {}\n');
+    write('packages/core/migrations/drizzle-brain/1/migration.sql', 'SELECT 1;\n');
+    write('packages/core/package.json', '{"version":"1.0.0"}');
+    commitAll();
+    const hashes = () => ['warm', 'supervisor'].map((name) => computeNativeSourceHash(name, root));
+    const [warm, supervisor] = hashes();
+
+    // A release changes versions only, so it finds the builds of the commit before.
+    write('packages/core/package.json', '{"version":"2.0.0"}');
+    commitAll();
+    expect(hashes()).toEqual([warm, supervisor]);
+
+    // cleo-store/build.rs compiles the hash of every migration into the client.
+    write('packages/core/migrations/drizzle-brain/1/migration.sql', 'SELECT 2;\n');
+    commitAll();
+    const [migrated, untouched] = hashes();
+    expect(migrated).not.toBe(warm);
+    expect(untouched).toBe(supervisor);
+
+    write('crates/cleo-store/src/lib.rs', 'pub fn e() { let _ = 1; }\n');
+    write('crates/cleo-supervisor/src/main.rs', 'fn main() { let _ = 1; }\n');
+    commitAll();
+    expect(hashes()[0]).not.toBe(migrated);
+    expect(hashes()[1]).not.toBe(supervisor);
   });
 
   it('rejects an unknown addon', () => {

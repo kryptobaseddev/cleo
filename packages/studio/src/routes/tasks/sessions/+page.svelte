@@ -70,7 +70,7 @@
     liveIndicator={activeSessions > 0}
   >
     {#snippet actions()}
-      <Button variant="ghost" size="sm" href="/tasks">← Tasks</Button>
+      <Button variant="ghost" size="sm" href="/tasks?view=kanban">← Tasks</Button>
       <Button variant="ghost" size="sm" href="/tasks/pipeline">Pipeline</Button>
     {/snippet}
   </HeroHeader>

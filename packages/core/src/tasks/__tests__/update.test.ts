@@ -5,7 +5,7 @@
  */
 
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Task, TasksUpdateQueryParams } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts';
@@ -357,6 +357,8 @@ describe('updateTask', () => {
         createdAt: new Date().toISOString(),
       },
     ]);
+    // Opening the store records its migrations in this folder.
+    await rm(join(env.tempDir, '.cleo/audit'), { recursive: true, force: true });
     await writeFile(join(env.tempDir, '.cleo/audit'), 'Block advisory audit directory');
     await updateTask(
       {

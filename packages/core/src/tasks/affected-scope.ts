@@ -46,7 +46,13 @@ import {
   qaRunUnionGapReason,
   typecheckCoverageGap,
 } from './qa-run-binding.js';
-import { changedTestFiles, testRunCoversChange, testRunRequirement } from './test-run-binding.js';
+import {
+  changedTestFiles,
+  cutTestListReason,
+  testFilesOfRun,
+  testRunCoversChange,
+  testRunRequirement,
+} from './test-run-binding.js';
 import { canonicalToolName } from './tool-resolver.js';
 
 /** Whether the task's change has merged to the default branch. */
@@ -297,7 +303,8 @@ function testRunUnseenChangeReason(
       ? `testsPassed rests on ${label}, recorded on tree ${tree.slice(0, 12)}, but the tree is now ${current.slice(0, 12)}; the report no longer describes this code. ${redo}`
       : `testsPassed rests on ${label}, which did not see the commits between ${first[2]}, and the change they may touch is not known here. ${redo}`;
   const paths = scope === undefined ? null : testRunScopePaths(run, scope);
-  if (scope === undefined || paths === null) return moved;
+  if (scope === undefined) return moved;
+  if (paths === null) return `testsPassed rests on ${label}: ${cutTestListReason(run)}.`;
   for (const [from, to, between] of pairs) {
     const same = sameOver(scope.root, from, to, paths);
     if (same === null) return moved;
@@ -385,15 +392,15 @@ function testRunInputPaths(root: string, files: readonly string[]): string[] {
 /**
  * Everything a targeted `test-run:` result depends on over `scope`
  * (T13784): the change's files, the test files it ran and their test inputs.
- * Null when the run's test-file list was capped, so its scope is not known.
+ * Null when the run's test-file list is known only in part, so its scope is not known.
  * The one rule for an earlier-tree carry and a carry across the merge (T14071).
  */
 function testRunScopePaths(
   run: Extract<EvidenceAtom, { kind: 'test-run' }>,
   scope: QaRunCarryScope,
 ): string[] | null {
-  const testFiles = run.testFiles ?? [];
-  if ((run.testFileCount ?? testFiles.length) > testFiles.length) return null;
+  const { files: testFiles, cut } = testFilesOfRun(run, scope.root);
+  if (cut) return null;
   return [
     ...new Set([
       ...scope.changed,
@@ -864,7 +871,10 @@ export function scopedRunCarriedAcrossMerge(
     if (scopePaths === null)
       return {
         ok: false,
-        why: `the scoped run's test-file list was capped, so the scope it tested is not known; ${MERGE_CARRY_ROUTES}`,
+        why:
+          atom.kind === 'test-run'
+            ? cutTestListReason(atom)
+            : `the scope it tested is not known; ${MERGE_CARRY_ROUTES}`,
       };
     const same = sameOver(changeSet.executionRoot, tree, merge, scopePaths);
     if (same === null)
@@ -1130,14 +1140,22 @@ export function scopedRunStandsAfterRedCi(
     const gap = qaRunUnionGapReason(bound);
     return gap === null ? { ok: true } : { ok: false, why: gap };
   }
-  const ran = [...new Set(runs.flatMap((r) => (r.kind === 'test-run' ? (r.testFiles ?? []) : [])))];
+  const ran: string[] = [];
+  // T16611: a gap in a list known only in part is no proof that a test was not run.
+  let cut: string | undefined;
+  for (const r of runs) {
+    if (r.kind !== 'test-run') continue;
+    const known = testFilesOfRun(r, root);
+    ran.push(...known.files);
+    if (known.cut) cut ??= cutTestListReason(r);
+  }
   // T14163: after the merge, a manifest-only workspace change is scoped by
   // the lockfile importers it touched.
   const covered = testRunCoversChange(root, changeSet.files, ran, {
     mergeCommit: merge,
     ...(scopeManifest ? { scopeManifest } : {}),
   });
-  if (!covered.ok) return { ok: false, why: covered.reason };
+  if (!covered.ok) return { ok: false, why: cut ?? covered.reason };
   const configGap = mergedConfigGap(atoms, covered.configPaths ?? [], merge, root, current);
   if (configGap) return { ok: false, why: configGap };
   // T13783: dependents left to a typecheck need one on the current tree.
@@ -1145,12 +1163,14 @@ export function scopedRunStandsAfterRedCi(
     atoms.filter((a) => a.kind !== 'qa-run' || a.treeHash === current),
     covered.typecheckDirs ?? [],
   );
-  if (typecheckGap) return { ok: false, why: typecheckGap };
+  if (typecheckGap) return { ok: false, why: cut ?? typecheckGap };
   const unrun = changedTestFiles(root, changeSet.files).filter((f) => !ran.includes(f));
   if (unrun.length > 0)
     return {
       ok: false,
-      why: `the test-run did not run the change's test file(s) ${unrun.slice(0, 5).join(', ')}${unrun.length > 5 ? ', …' : ''}`,
+      why:
+        cut ??
+        `the test-run did not run the change's test file(s) ${unrun.slice(0, 5).join(', ')}${unrun.length > 5 ? ', …' : ''}`,
     };
   return covered.manifestScoped !== undefined
     ? { ok: true, manifestScoped: covered.manifestScoped }

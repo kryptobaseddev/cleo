@@ -6,8 +6,9 @@
  * It composes the read-only sources CLEO already has instead of measuring
  * anything twice:
  * - disk: the newest worktree census record (`cleo hygiene census`), the
- *   CLEO temp directories under the system temp roots, the pnpm store and the
- *   harness transcripts;
+ *   CLEO temp directories under the system temp roots, the pnpm store, the
+ *   harness transcripts and the large folders in agent scratchpads
+ *   ({@link collectScratch});
  * - RAM: `cleo doctor system`'s agent sessions (process trees, idle signals)
  *   and its MCP fan-out findings, each session attributed to the task whose
  *   worktree it runs in;
@@ -40,6 +41,7 @@ import type { SessionEndStaleResult } from '@cleocode/contracts';
 import type { SystemHealthReport } from '../doctor/system-health.js';
 import type { CensusRecord } from '../hygiene/census.js';
 import { CLEO_TEMP_PREFIXES } from './cleanup.js';
+import type { ScratchEntry, ScratchReport, ScratchSizes } from './scratch.js';
 
 /** Default wall-clock budget of {@link collectGcReport}, in ms. */
 export const GC_REPORT_BUDGET_MS = 20_000;
@@ -69,7 +71,10 @@ export interface GcReportItem {
   readonly id: string;
   /** Who owns it: a project, a task, an agent session, a tool. */
   readonly owner: string;
-  /** Bytes it holds (disk) or resident memory (RAM); `null` when not measured. */
+  /**
+   * Bytes it holds (disk) or resident memory (RAM); `null` when not measured.
+   * For an agent scratch folder: only what deleting it frees now (T16368).
+   */
   readonly bytes: number | null;
   /** True when `bytes` is a lower bound (the budget ran out while measuring). */
   readonly partial: boolean;
@@ -85,6 +90,8 @@ export interface GcReportItem {
   readonly remedy: GcReportRemedy;
   /** True when the remedy stops work or may delete data: ask the owner first. */
   readonly needsOwnerChoice: boolean;
+  /** An agent scratch folder's sizes, state and unsaved work (T16368). */
+  readonly scratch?: ScratchEntry;
 }
 
 /** One report section. */
@@ -119,7 +126,18 @@ export interface GcReport {
   readonly disk: GcReportSection;
   readonly ram: GcReportSection;
   readonly stale: GcReportSection;
+  /** Every agent scratch folder read, small ones included; `null` when they could not be (T16368). */
+  readonly scratch: GcScratchSummary | null;
   readonly coverage: readonly GcReportCoverage[];
+}
+
+/** All agent scratch folders together: shared blocks count once. */
+export interface GcScratchSummary extends ScratchSizes {
+  /**
+   * Local snapshots that hold data; deleted files they hold free only when they expire.
+   * `null` when they could not be read.
+   */
+  readonly snapshots: readonly string[] | null;
 }
 
 /** One CLEO temp directory found under a temp root. */
@@ -180,6 +198,8 @@ export interface GcMachineState {
   /** The dry run of `cleo session end --stale <staleAge>`, or `null` without a project store. */
   readonly staleSessions: SessionEndStaleResult | null;
   readonly staleAge: string;
+  /** The agent scratch folders, or `null`/absent when they were not read. */
+  readonly scratch?: ScratchReport | null;
   /** Sources the collector could not read, with why. */
   readonly skipped: readonly GcReportCoverage[];
 }
@@ -226,6 +246,32 @@ export function taskOfCwd(cwd: string | null, worktreesRoot: string): string | n
   const rel = relative(worktreesRoot, cwd);
   if (rel === '' || rel.startsWith('..')) return null;
   return rel.split(sep)[1] ?? null;
+}
+
+/** One line on a scratch folder: what deleting it frees first, the `du` size last. */
+function scratchDetail(f: ScratchEntry, snapshots: readonly string[] | null): string {
+  let held = 'shared with a file elsewhere';
+  if (snapshots === null)
+    held = 'held by a file elsewhere or by a local snapshot (the snapshots could not be read)';
+  else if (snapshots.length > 0)
+    held = `held by a local snapshot (${snapshots.join(', ')}) or by a file elsewhere`;
+  const parts = [
+    f.freesNow === null
+      ? 'what deleting it frees is unknown on this system'
+      : `frees now ${size(f.freesNow)}; shared between copies here ${size(f.sharedHere ?? 0)}; ${held} ${size(f.heldElsewhere ?? 0)}`,
+    `${size(f.duBytes)} by du, which counts every copy in full`,
+    `${f.state}: ${f.reason}`,
+  ];
+  if (f.stores.count > 0)
+    parts.push(`${f.stores.count} store copies, ${size(f.stores.bytes)} by du`);
+  if (f.keyFiles.count > 0)
+    parts.push(`contains ${f.keyFiles.count} key or login files: ${f.keyFiles.names.join(', ')}`);
+  if (f.checkouts > 0)
+    parts.push(
+      `${f.checkouts} git checkouts, ${f.unsaved.count} with work found nowhere else, ${f.unsaved.unchecked} not checked (treat as unsaved)`,
+    );
+  if (f.unreadable > 0) parts.push(`${f.unreadable} entries could not be read`);
+  return parts.join('; ');
 }
 
 function diskItems(s: GcMachineState): GcReportItem[] {
@@ -315,6 +361,24 @@ function diskItems(s: GcMachineState): GcReportItem[] {
         needsOwnerChoice: !removable,
       });
     }
+  }
+  for (const f of s.scratch?.folders ?? []) {
+    items.push({
+      id: `scratch:${f.path}`,
+      owner: `agent scratch ${f.helper} of session ${f.session}`,
+      bytes: f.freesNow,
+      partial: f.partial,
+      sizeAgeSec: 0,
+      count: 1,
+      detail: `${f.path}, last change ${f.newestMs === 0 ? 'unknown' : `${hours(s.now - f.newestMs)} ago`}: ${scratchDetail(f, s.scratch?.snapshots ?? null)}`,
+      remedy: {
+        dryRun: 'cleo gc --report --budget-ms 300000',
+        apply: null,
+        note: 'No CLEO command removes agent scratch. Ask its maker first. Never remove a live or unknown folder, one with work found nowhere else, the only copy of a store, or evidence an open task names.',
+      },
+      needsOwnerChoice: true,
+      scratch: f,
+    });
   }
   for (const c of s.caches) {
     items.push({
@@ -470,6 +534,17 @@ export function buildGcReport(s: GcMachineState): GcReport {
     });
   const tempPartial = s.tempRoots.some((r) => r.entries.some((e) => e.partial));
   coverage.push({ section: 'disk', source: 'temp dirs', status: tempPartial ? 'partial' : 'ok' });
+  if (s.scratch)
+    coverage.push({
+      section: 'disk',
+      source: 'agent scratch',
+      status: s.scratch.partial ? 'partial' : 'ok',
+      ...(s.scratch.partial
+        ? {
+            reason: `out of time: sizes are lower bounds and ${s.scratch.notReached} folders were not reached; allow more with --budget-ms`,
+          }
+        : {}),
+    });
   if (s.system !== null)
     coverage.push({ section: 'ram', source: 'cleo doctor system', status: 'ok' });
   if (s.staleSessions !== null)
@@ -485,6 +560,7 @@ export function buildGcReport(s: GcMachineState): GcReport {
     disk: section(diskItems(s)),
     ram: section(ramItems(s), ramTotalBytes(s)),
     stale: section(staleItems(s)),
+    scratch: s.scratch ? { ...s.scratch.total, snapshots: s.scratch.snapshots } : null,
     coverage,
   };
 }
@@ -648,6 +724,8 @@ export interface CollectGcReportOptions {
   readonly sizeCachePath?: string;
   /** Worktree root; default the machine's. */
   readonly worktreesRoot?: string;
+  /** Agent scratchpads to read; default every Claude Code scratchpad of this user. */
+  readonly scratchPads?: readonly string[];
   /** RAM source; default `cleo doctor system`'s snapshot and assessment. */
   readonly readSystem?: () => Promise<SystemHealthReport>;
 }
@@ -756,6 +834,21 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
     });
   }
   sizes.save();
+  // Last: it takes whatever time is left.
+  const { collectScratch } = await import('./scratch.js');
+  const scratch = await collectScratch({
+    projectRoot: opts.projectRoot,
+    deadline,
+    now: started,
+    ...(opts.scratchPads === undefined ? {} : { pads: opts.scratchPads }),
+  });
+  if (scratch === null)
+    skipped.push({
+      section: 'disk',
+      source: 'agent scratch',
+      status: 'skipped',
+      reason: 'the folders could not be sized: perl is missing or failed',
+    });
 
   return buildGcReport({
     now: started,
@@ -767,6 +860,7 @@ export async function collectGcReport(opts: CollectGcReportOptions): Promise<GcR
     system,
     staleSessions,
     staleAge,
+    scratch,
     skipped,
   });
 }

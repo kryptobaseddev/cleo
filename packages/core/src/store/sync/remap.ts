@@ -21,6 +21,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
 import { BIRTH_FP_COLUMN, rowIdentitySpec, UID_COLUMN } from '../row-identity-registry.js';
+import { compareHlc, parseHlc } from './hlc.js';
 import { hasTable } from './schema.js';
 import { canonicalJson, decodeEnc } from './sealer-values.js';
 
@@ -36,6 +37,10 @@ export interface UidRemap {
   readonly newUid: string;
   /** The row's new birth fingerprint, or null when it is unchanged. */
   readonly newBfp: string | null;
+  /** The row's fingerprint before: a sealed op of the other row with that uid stays (T16251). */
+  readonly oldBfp?: string;
+  /** When this replica's own row left `oldUid`: a sealed reference from before means that one (T16251). */
+  readonly refsSince?: string;
 }
 
 /** A capture's remappable fields. */
@@ -121,15 +126,21 @@ export function remapOpBody(
   remap: UidRemap,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...body };
+  const ownRef =
+    remap.refsSince !== undefined &&
+    typeof body.h === 'string' &&
+    compareHlc(parseHlc(body.h), parseHlc(remap.refsSince)) < 0;
   for (const part of ['a', 'b', 'k'] as const) {
     const values = body[part];
     if (values === null || typeof values !== 'object' || Array.isArray(values)) continue;
     const next: Record<string, unknown> = {};
     for (const [col, v] of Object.entries(values))
-      next[col] = v === remap.oldUid ? remap.newUid : v;
+      next[col] = v === remap.oldUid && !ownRef ? remap.newUid : v;
     out[part] = next;
   }
-  if (body.t === remap.table && body.u === remap.oldUid) {
+  const fp = body.o === 'K' ? (body.obfp ?? body.bfp) : body.bfp;
+  const other = remap.oldBfp !== undefined && fp !== undefined && fp !== remap.oldBfp;
+  if (body.t === remap.table && body.u === remap.oldUid && !other) {
     out.u = remap.newUid;
     if (remap.newBfp !== null && body.o !== 'K') out.bfp = remap.newBfp;
   }

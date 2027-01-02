@@ -1222,10 +1222,29 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     source: 'table-classification-draft.md',
   },
   tasks_goal: {
-    class: 'portable-project',
+    class: 'local-only',
     status: 'resolved',
-    source: 'cleo-dev ruling 2026-09-28 (round 2)',
-    note: 'per-agent goal state (turn budget, verdict); an agent resuming on another device needs it. No bare `goal` twin exists',
+    source:
+      'T16694, lead ruling 2026-12-30 (before: cleo-dev ruling 2026-09-28, project; never sent)',
+    note: 'a goal with its criteria and its run (T16589); goal files and evidence do not go to Nexus. No bare `goal` twin exists',
+  },
+  tasks_goal_file: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16589 (a goal lives in the CLEO store)',
+    note: 'the bytes of a goal, whose ledger and evidence hold home paths and command output; backups carry them, sync does not until those paths are taken out (T16413)',
+  },
+  tasks_goal_wait: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'what a goal run waits for; it stays with the goal, which does not leave the device. v2026.12.30 synced it. Opening it again: T16709',
+  },
+  tasks_goal_wait_outcome: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16694, lead ruling 2026-12-30 (before: T15869, project)',
+    note: 'the observed result of a goal wait is evidence, which does not go to Nexus. v2026.12.30 synced it. Opening it again: T16709',
   },
   tasks_identity_quarantine: {
     class: 'local-only',
@@ -1344,6 +1363,12 @@ const PROJECT_TABLES: Readonly<Record<string, TableRegistryEntry>> = {
     status: 'resolved',
     source: 'T12341 (row uids; spec t12341-uid-scheme §12.1)',
     note: 'the identity recipe version this store derived its uids with, and the sync layer marker; per-store state',
+  },
+  tasks_saved_records: {
+    class: 'local-only',
+    status: 'resolved',
+    source: 'T16694, lead ruling 2026-12-30 (before: T16577, personal)',
+    note: 'what agents save and copies of files a hook made, private folders among them; it leaves the device only when somebody publishes it. v2026.12.29 and .30 synced it',
   },
   tasks_session_handoff_entries: {
     class: 'portable-personal',
@@ -2473,6 +2498,37 @@ export function classifyTable(scope: TableScope, name: string): TableClassificat
 }
 
 /**
+ * Tables whose rows leave the device on no way (T16694). Their class
+ * (`local-only`) alone is not enough: a cloud snapshot and a bundle copy the
+ * whole store, and the journal, an older copy of the store or an older release
+ * can still hold or send rows of a table that synced before. Sealing and
+ * packing drop those, the apply leaves them out, and no exported copy has them.
+ */
+export const DEVICE_ONLY_TABLES: Readonly<Record<TableScope, readonly string[]>> = {
+  project: [
+    'tasks_saved_records',
+    'tasks_goal',
+    'tasks_goal_file',
+    'tasks_goal_wait',
+    'tasks_goal_wait_outcome',
+  ],
+  global: [],
+};
+
+const DEVICE_ONLY = new Set(Object.values(DEVICE_ONLY_TABLES).flat());
+
+/**
+ * Whether a table is one of the {@link DEVICE_ONLY_TABLES}, of either store.
+ *
+ * @param name - The table's name, as an op or a snapshot gives it.
+ * @returns `true` when its rows never leave the device.
+ * @task T16694
+ */
+export function isDeviceOnlyTable(name: string): boolean {
+  return DEVICE_ONLY.has(name);
+}
+
+/**
  * Whether a class syncs across devices (tier 2; sealed for secrets).
  *
  * A sync journal includes a table only when this is true for its class.
@@ -2634,6 +2690,11 @@ export interface FileStateKeyRule {
  *   signal travels with those rows (T13677); the `sync.*` flags,
  *   `min_writer_version` (it follows the capture flag), replica seqs and
  *   sealer counters are this machine's.
+ * - `tasks_schema_meta`, `brain_schema_meta`: the twin-collapse keys
+ *   (`twin_collapse*`) say which bare rows were merged into their twins and
+ *   which release froze them, and the freeze guards carry that release. Without
+ *   them a restore refuses its own intact guards, and a reopened store merges
+ *   the frozen history over the current rows again (T16056).
  *
  * Every table here is classified `local-only` (asserted by the classification
  * tests), so none of it syncs or is hashed by the manifest.
@@ -2645,6 +2706,8 @@ export const FILE_STATE_KEYS: Readonly<
   Record<TableScope, Readonly<Record<string, FileStateKeyRule>>>
 > = {
   project: {
+    tasks_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
+    brain_schema_meta: { exact: [], prefixes: ['twin_collapse'], createIfAbsent: false },
     tasks_row_identity_meta: {
       exact: ['row_identity_recipe', 'row_identity_synced', 'audit_secret_scrub_v1'],
       prefixes: ['timestamp_canon_'],

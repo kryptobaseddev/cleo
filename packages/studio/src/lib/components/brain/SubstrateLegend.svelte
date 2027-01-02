@@ -11,6 +11,7 @@
   @wave 1A
 -->
 <script lang="ts">
+  import { SUBSTRATE_LABELS } from '$lib/graph/cluster-label-layer.svelte';
   import type { SubstrateId } from '$lib/graph/types.js';
 
   /**
@@ -37,12 +38,12 @@
 
   const ALL_SUBSTRATES: SubstrateId[] = ['brain', 'nexus', 'tasks', 'conduit', 'agent-registry'];
 
-  const SUBSTRATE_META: Record<SubstrateId, { label: string; colorVar: string; regionName: string }> = {
-    brain:      { label: 'brain',      colorVar: 'var(--info)',    regionName: 'BRAIN' },
-    nexus:      { label: 'nexus',      colorVar: 'var(--success)', regionName: 'NEXUS' },
-    tasks:      { label: 'tasks',      colorVar: 'var(--warning)', regionName: 'TASKS' },
-    conduit:    { label: 'conduit',    colorVar: 'var(--accent)',  regionName: 'CONDUIT' },
-    'agent-registry': { label: 'agent-registry', colorVar: 'var(--danger)',  regionName: 'SIGNALDOCK' },
+  const SUBSTRATE_META: Record<SubstrateId, string> = {
+    brain:      'var(--info)',
+    nexus:      'var(--success)',
+    tasks:      'var(--warning)',
+    conduit:    'var(--accent)',
+    'agent-registry': 'var(--danger)',
   };
 
   let {
@@ -79,7 +80,7 @@
   }
 </script>
 
-<div class="substrate-legend" role="group" aria-label="Substrate filters">
+<div class="substrate-legend" role="group" aria-label="Project map filters">
   {#each ALL_SUBSTRATES as s (s)}
     {@const meta = SUBSTRATE_META[s]}
     {@const enabled = enabledSubstrates.has(s)}
@@ -94,10 +95,10 @@
       class:focused={isFocused}
       class:solo={isSolo}
       class:firing
-      style="--chip-color: {meta.colorVar};"
+      style="--chip-color: {meta};"
       onclick={(e) => handleClick(s, e)}
       aria-pressed={enabled}
-      aria-label="{meta.label}: {count} nodes{isSolo ? ', solo mode' : ''}{firing ? ', firing' : ''}"
+      aria-label="{SUBSTRATE_LABELS[s]}: {count} nodes{isSolo ? ', solo mode' : ''}{firing ? ', firing' : ''}"
       title="Click to focus · Shift+click to toggle · Double-click to solo"
       data-substrate={s}
     >
@@ -105,7 +106,7 @@
       <span class="fire-dot" class:firing aria-hidden="true"></span>
 
       <!-- Label + count -->
-      <span class="chip-label">{meta.label}</span>
+      <span class="chip-label">{SUBSTRATE_LABELS[s]}</span>
       <span class="chip-count">{count.toLocaleString()}</span>
 
       <!-- Solo badge -->

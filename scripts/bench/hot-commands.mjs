@@ -90,6 +90,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { allowSandboxStores } from '../lib/sandbox-env.mjs';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../..');
 
@@ -358,7 +359,10 @@ export function sandboxEnv(sandbox) {
     TMPDIR: join(root, 'tmp'),
     GIT_CEILING_DIRECTORIES: root,
     GIT_CONFIG_NOSYSTEM: '1',
-    CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+    ...allowSandboxStores({
+      CLEO_DIR: join(root, 'project', '.cleo'),
+      CLEO_HOME: join(home, '.cleo'),
+    }),
     LOG_LEVEL: 'silent',
     CLEO_LOG_LEVEL: 'silent',
   };

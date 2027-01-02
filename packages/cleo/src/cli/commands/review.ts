@@ -1,5 +1,6 @@
 /**
- * `cleo review` — independent per-AC review of a PR (T14122).
+ * `cleo review` — independent per-AC review of a PR or local evidence.
+ * Use `local` in place of the PR number for a local packet or verdict.
  *
  * - `packet <pr> --task <id>`: the PR diff at its head and the task's
  *   criteria, nothing the author wrote about the change (no title, body,
@@ -46,6 +47,7 @@ import {
 import {
   buildReviewPacket,
   checkPrReviews,
+  LOCAL_REVIEW,
   recordReviewVerdict,
 } from '@cleocode/core/tasks/review-verdict.js';
 import { defineCommand } from '../lib/define-cli-command.js';
@@ -77,20 +79,20 @@ const packetCommand = defineCommand({
   meta: {
     name: 'packet',
     description:
-      "Print a PR's review packet for one task: the diff at the PR head and the task's criteria, " +
-      'with the PR title, body, comments, commit messages and changesets withheld',
+      'Print the task criteria and PR diff, or use local to review recorded evidence without a PR',
   },
   args: { pr: prArg, task: taskArg },
   async run({ args }) {
-    const pr = prOf(args.pr);
-    if (pr === null) return invalid('PR must be a positive number');
+    const pr = args.pr === 'local' ? LOCAL_REVIEW : prOf(args.pr);
+    if (pr === null) return invalid('Give a positive PR number or local');
     // T14814 AC5: a task with no author gets one from the PR trailers or the
     // branch owner. The packet caller is usually the reviewer, so never from it.
-    await ensureTaskAuthor(getProjectRoot(), {
-      taskId: String(args.task),
-      prNumber: pr,
-      trigger: 'review-packet',
-    }).catch(() => undefined);
+    if (pr !== LOCAL_REVIEW)
+      await ensureTaskAuthor(getProjectRoot(), {
+        taskId: String(args.task),
+        prNumber: pr,
+        trigger: 'review-packet',
+      }).catch(() => undefined);
     cliOutput(await buildReviewPacket(getProjectRoot(), pr, String(args.task)), {
       command: 'review',
       operation: 'review.packet',
@@ -103,17 +105,17 @@ const verdictCommand = defineCommand({
     name: 'verdict',
     description:
       "Record a reviewer's verdict on one criterion, under the reviewer's own CLEO session and " +
-      'bound to the PR head; refused from an author of the task or on a changed packet',
+      'bound to the PR head. Use local in place of the PR number to review recorded evidence.',
   },
   args: {
     pr: prArg,
     task: taskArg,
     ac: { type: 'string', description: 'Criterion alias (AC1, AC2, …)', required: true },
-    met: { type: 'boolean', description: 'The diff implements the criterion' },
-    unmet: { type: 'boolean', description: 'The diff does not implement the criterion' },
+    met: { type: 'boolean', description: 'The evidence meets the criterion' },
+    unmet: { type: 'boolean', description: 'The evidence fails the criterion' },
     reason: {
       type: 'string',
-      description: 'What in the diff does or does not implement it',
+      description: 'What supports the verdict',
       required: true,
     },
     packet: { type: 'string', description: 'packetSha256 of the packet reviewed', required: true },
@@ -122,6 +124,16 @@ const verdictCommand = defineCommand({
       description:
         'With --met: the id of the earlier unmet verdict on this head it answers (an unanswered unmet keeps the criterion unmet)',
     },
+    commit: {
+      type: 'string',
+      description:
+        'With --files: the later main commit on which you read test files that changed after the merge',
+    },
+    files: {
+      type: 'string',
+      description:
+        'With --met and --commit: the changed test files that still test the criterion, comma-separated; a green main run with the same files then proves its typed test gate',
+    },
     shadow: {
       type: 'boolean',
       description:
@@ -129,11 +141,14 @@ const verdictCommand = defineCommand({
     },
   },
   async run({ args }) {
-    const pr = prOf(args.pr);
-    if (pr === null) return invalid('PR must be a positive number');
+    const pr = args.pr === 'local' ? LOCAL_REVIEW : prOf(args.pr);
+    if (pr === null) return invalid('Give a positive PR number or local');
     if ((args.met === true) === (args.unmet === true)) {
       return invalid('Give exactly one of --met or --unmet');
     }
+    const later = [args.commit, args.files].filter((v) => typeof v === 'string' && v !== '');
+    if (later.length === 1 || (later.length === 2 && (args.met !== true || pr === LOCAL_REVIEW)))
+      return invalid('Give --commit and --files together, with --met, on a PR number');
     const root = getProjectRoot();
     const verdict = await recordReviewVerdict(root, {
       prNumber: pr,
@@ -144,11 +159,29 @@ const verdictCommand = defineCommand({
       packetSha256: String(args.packet),
       ...(typeof args.answers === 'string' && args.answers !== '' ? { answers: args.answers } : {}),
       ...(args.shadow === true ? { shadow: true } : {}),
+      ...(later.length === 2
+        ? {
+            laterTest: {
+              commit: String(args.commit),
+              files: String(args.files)
+                .split(',')
+                .map((file) => file.trim())
+                .filter((file) => file !== ''),
+            },
+          }
+        : {}),
     });
     // T14817: a counted verdict changes what the PR's cleo/merge-close status says (and, on a
     // merged PR, whether its task can close); refresh both now instead of at the next lazy sweep.
-    const receipt = args.shadow === true ? {} : await refreshPr(root, pr);
-    cliOutput({ ...verdict, ...receipt }, { command: 'review', operation: 'review.verdict' });
+    const receipt = args.shadow === true || pr === LOCAL_REVIEW ? {} : await refreshPr(root, pr);
+    const unnamed = verdict.laterTest?.commitsWithoutAuthor;
+    const note = unnamed && {
+      note: `These commits changed the test and name no CLEO session or agent: ${unnamed.join(', ')}. Check with git show -s that you are not their author.`,
+    };
+    cliOutput(
+      { ...verdict, ...note, ...receipt },
+      { command: 'review', operation: 'review.verdict' },
+    );
   },
 });
 
@@ -162,7 +195,8 @@ async function refreshPr(root: string, pr: number) {
     command: 'review',
     prNumber: pr,
   });
-  if (!started.started) await reportMergeCloseNotRefreshed(root, pr, started.reason);
+  if (!started.started && !started.scheduled)
+    await reportMergeCloseNotRefreshed(root, pr, started.reason);
   return { mergeClose: reviewRefreshReceipt(pr, started) };
 }
 
@@ -500,7 +534,7 @@ export const reviewCommand = defineCommand({
   meta: {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
   },
   subCommands: {
     packet: packetCommand,

@@ -26,15 +26,15 @@ export interface ReviewPacketCriterion {
  * reach the reviewer.
  */
 export interface ReviewPacket {
-  /** The PR. */
+  /** The PR number, or zero for local evidence. */
   prNumber: number;
-  /** The PR head the diff was taken at (`headRefOid`). */
+  /** The PR head (`headRefOid`) or the local evidence digest. */
   headSha: string;
   /** The task under review. */
   taskId: string;
   /** The task's criteria, in ordinal order. */
   acs: ReviewPacketCriterion[];
-  /** The PR diff at `headSha`, without the paths in `withheldPaths`. */
+  /** The PR diff without withheld paths, or the local evidence as canonical JSON. */
   diff: string;
   /** Changed paths left out of `diff` because they carry the author's own account (changesets). */
   withheldPaths: string[];
@@ -97,9 +97,9 @@ export interface ReviewVerdict {
    * before this field existed has none.
    */
   acTextSha256?: string;
-  /** The PR. */
+  /** The PR number, or zero for local evidence. */
   prNumber: number;
-  /** The PR head the reviewer judged (`headRefOid`), never the merge sha. */
+  /** The PR head the reviewer judged (`headRefOid`) or the local evidence digest. */
   headSha: string;
   /** Whether the diff implements the criterion. */
   verdict: 'met' | 'unmet';
@@ -122,6 +122,13 @@ export interface ReviewVerdict {
    * `review.shadow-verdict`, and never counted toward a merge.
    */
   shadow?: true;
+  /**
+   * The test files, as they are on this later `main` commit, that the reviewer judged to test the
+   * criterion still (T15622). It lets a green `main` run with the same files prove the criterion's
+   * typed test gate, although they changed after the merge. `commitsWithoutAuthor` lists the commits
+   * that changed the files since the PR's base and name no session or agent.
+   */
+  laterTest?: { commit: string; files: string[]; commitsWithoutAuthor?: string[] };
   /** ISO-8601 time it was recorded. */
   createdAt: string;
   /**

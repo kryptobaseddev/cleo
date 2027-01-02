@@ -36,6 +36,7 @@ import {
   DOCS_CHANGE_SEQ_KEY,
   DOCS_FROZEN_BY_KEY,
   docsFrozenMessage,
+  frozenDocsTables,
   setFreezeBuildForTests,
 } from '../twin-collapse.js';
 import {
@@ -267,6 +268,13 @@ describe('buildVaultManifest', () => {
 });
 
 describe('compareVaultManifests / sameVaultManifest', () => {
+  it('a table that stays on its device is no difference: an older snapshot still counts it (T16694)', () => {
+    const a = build(projectDb('a')).manifest;
+    const older = { tables: { ...a.tables, tasks_goal: { rows: 2, hash: 'f'.repeat(64) } } };
+    expect(sameVaultManifest(a, older)).toBe(true);
+    expect(compareVaultManifests(a, older).map((d) => d.table)).not.toContain('tasks_goal');
+  });
+
   it('compares table by table over the union of both sides', () => {
     const a = build(projectDb('a')).manifest;
     const b = build(
@@ -405,6 +413,8 @@ describe('carryMachineState', () => {
     ] as const) {
       const db = new DatabaseSync(file);
       try {
+        // The restore checks again before relocating, so the recorded release stays (T16056).
+        expect(frozenDocsTables(db)).toEqual(['attachments', 'attachment_refs']);
         for (const table of ['attachments', 'attachment_refs']) {
           expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([{ id }]);
           expect(() => db.exec(`DELETE FROM ${table}`)).toThrow('docs moved to docs_attachments');

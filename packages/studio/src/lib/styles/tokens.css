@@ -1,24 +1,17 @@
 /**
  * CLEO Studio — Design Tokens (single source of truth)
  *
- * Ported verbatim from the operator-approved reference viz at
- * `/tmp/task-viz/index.html` L16-46 and expanded in the T990 design-system
- * audit §8b. Consumed by every Svelte scoped `<style>` block via `var(--…)`
- * references. The companion `base.css` file applies global resets and
- * selection / skip-link styling.
- *
- * @task T990
- * @wave 0
- * @see /mnt/projects/cleocode/.cleo/agent-outputs/T990-design-research/design-system-audit.md
+ * Resume is the default Cleo palette. The switcher preserves earlier
+ * choices. Shared components consume the same tokens on every route.
  */
 
 :root {
   /* -----------------------------------------------------------------
    * Surface — background layers, elevation 0 → 2
    * --------------------------------------------------------------- */
-  --bg:           #0b0d12;
-  --bg-elev-1:    #151822;
-  --bg-elev-2:    #1b1f2c;
+  --bg:           #0a1018;
+  --bg-elev-1:    #111a26;
+  --bg-elev-2:    #192433;
 
   /* -----------------------------------------------------------------
    * Border — hairlines and stronger separators
@@ -29,16 +22,21 @@
   /* -----------------------------------------------------------------
    * Text — primary (body), dim (meta), faint (placeholders / icons)
    * --------------------------------------------------------------- */
-  --text:       #e7eaf3;
+  --text:       #f3f6f3;
   --text-dim:   #9aa3b2;
-  --text-faint: #6b7280;
+  --text-faint: #929eb1;
 
   /* -----------------------------------------------------------------
-   * Accent — brand violet, single source of truth (AAA on --bg)
+   * Cleo Resume
    * --------------------------------------------------------------- */
-  --accent:      #a78bfa;
-  --accent-soft: rgba(167, 139, 250, 0.2);
-  --accent-halo: rgba(167, 139, 250, 0.12);
+  color-scheme: dark;
+  --accent: #538dff;
+  --active-label: #80adff;
+  --link: #9fc2ff;
+  --focus: #86b1ff;
+  --on-accent: var(--bg);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --accent-halo: color-mix(in srgb, var(--focus) 28%, transparent);
 
   /* -----------------------------------------------------------------
    * Semantic — success / warning / danger / info / neutral
@@ -96,7 +94,7 @@
   --edge-citation:         var(--text-faint);
   --edge-citation-soft:    rgba(107, 114, 128, 0.55);
   --edge-fires:            var(--accent);
-  --edge-cofires:          rgba(167, 139, 250, 0.7);
+  --edge-cofires:          color-mix(in srgb, var(--accent) 70%, transparent);
   --edge-messages:         var(--info);
   --edge-relates:          var(--border-strong);
 
@@ -171,7 +169,7 @@
   --shadow-sm:    0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-md:    0 4px 12px rgba(0, 0, 0, 0.4);
   --shadow-hover: 0 0 0 1px var(--border-strong),
-                  0 8px 24px rgba(167, 139, 250, 0.1);
+                  0 8px 24px var(--accent-soft);
   --shadow-lg:    0 12px 32px rgba(0, 0, 0, 0.5);
   --shadow-focus: 0 0 0 3px var(--accent-halo);
 }
@@ -179,36 +177,15 @@
 /* ===================================================================
  * Multi-theme token blocks (T11561 · E6-RESKIN-SHELL)
  *
- * Each `[data-theme="<name>"]` block layers ONLY the *palette* tokens
- * (surface / border / text / accent + the semantic family) over the
- * `:root` defaults above. Structural tokens (spacing, radii, motion,
- * typography, shadows) are inherited unchanged from `:root` — a theme
- * never re-defines the grid, only the colours. This keeps every block
- * small and guarantees the design-system shape is identical across
- * themes (OCP — open for a new theme, closed for layout drift).
- *
- * `data-theme` is set on `<html>` by the client-only theme rune
- * (`$lib/stores/theme.svelte.ts`). The default (no attribute, or
- * `data-theme="hermes"`) resolves to the operator-console `:root`
- * violet. Status / priority / edge tokens reference the semantic
- * family via `var(--…)` so re-mapping the family below re-themes the
- * whole graph + board surface for free.
- *
- * Theme catalogue:
- *   - hermes  — default operator-console violet (=`:root`; explicit block
- *               so the switcher can name it).
- *   - nous    — cool cyan/teal "deep-thought" console.
- *   - bronze  — warm amber/bronze low-glare console.
- *   - slate   — neutral desaturated graphite (high-contrast, calm).
- *   - mono    — achromatic monochrome (accessibility / print-friendly).
- *
- * Each theme also ships a `.light` opt-in variant (`[data-theme="x"].light`)
- * for operators who prefer a light operator console.
+ * Palette overrides for saved operator preferences.
  * ----------------------------------------------------------------- */
+[data-theme]:not([data-theme="cleo"]) {
+  --active-label: var(--accent);
+  --link: var(--accent);
+  --focus: var(--accent);
+}
 
-/* --- Hermes (default operator-console violet) ------------------- */
 [data-theme="hermes"] {
-  /* Identical to :root — named so the switcher can round-trip it. */
   --bg:           #0b0d12;
   --bg-elev-1:    #151822;
   --bg-elev-2:    #1b1f2c;
@@ -277,7 +254,7 @@
   --bg-elev-1:    #161616;
   --bg-elev-2:    #1f1f1f;
   --border:        #2e2e2e;
-  --border-strong: #444444;
+  --border-strong: #444;
   --text:       #f2f2f2;
   --text-dim:   #a0a0a0;
   --text-faint: #6a6a6a;
@@ -293,17 +270,26 @@
 
 /* --- Light operator-console variants (opt-in) ------------------ */
 [data-theme].light {
-  --bg:           #f7f8fb;
-  --bg-elev-1:    #ffffff;
+  color-scheme: light;
+  --bg:           #f6f7f3;
+  --bg-elev-1:    #fafbf8;
   --bg-elev-2:    #eef1f6;
   --border:        #d8dde7;
   --border-strong: #b7bfcd;
-  --text:       #15181f;
+  --text:       #11151c;
   --text-dim:   #4a5365;
-  --text-faint: #79839a;
+  --text-faint: #59667c;
   --shadow-sm:    0 1px 2px rgba(15, 23, 42, 0.08);
   --shadow-md:    0 4px 12px rgba(15, 23, 42, 0.1);
   --shadow-lg:    0 12px 32px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="cleo"].light {
+  --accent: #1747ff;
+  --on-accent: #f3f6f3;
+  --active-label: var(--accent);
+  --link: var(--accent);
+  --focus: var(--accent);
 }
 
 /* Honour user motion preference — override every motion token so that

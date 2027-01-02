@@ -18,8 +18,8 @@
  *    - a verifier verdict (quotes re-read at head) and a diff guard never
  *      satisfy a gate.
  * 3. Evidence goes through `validateGateVerify` (the `cleo verify` / `cleo
- *    done` write), with `satisfies:<task>#<the contract's own reference>`, and
- *    never replaces a gate already recorded.
+ *    done` write), with `satisfies:<task>#<the contract's own reference>`.
+ *    Close opts into the task's typed checks and never replaces a recorded gate.
  * 4. A task is `ready` only when `cleo done --plan` maps every one of its
  *    criteria; the caller then completes it through the `cleo done` path.
  *
@@ -32,7 +32,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { join, posix, resolve } from 'node:path';
+import { join, posix, relative, resolve, sep } from 'node:path';
 import type { GoalOutcome, VerificationGate } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { GoalCheck } from '@cleocode/contracts/goal-contract.js';
@@ -47,7 +47,14 @@ import { getTaskAccessor } from '../store/data-accessor.js';
 import { type ChangeSetDeps, isLandedOnOriginDefault } from '../tasks/change-set.js';
 import { joinCommandLine } from '../tasks/command-line.js';
 import { resolveToolCommand } from '../tasks/tool-resolver.js';
-import { GOAL_ID } from './draft.js';
+import {
+  archiveDirectories,
+  draftDirectories,
+  draftPath,
+  GOAL_ID,
+  readDraftBytes,
+} from './draft-paths.js';
+import { GOAL_SIGNING_FIX } from './runtime.js';
 
 /** One acceptance criterion a close left open, and why. */
 export interface GoalCloseOpenAc {
@@ -65,12 +72,17 @@ export interface GoalCloseTask {
   alreadyDone: boolean;
   /** Gates this close recorded (empty on a re-run). */
   recordedGates: VerificationGate[];
-  /** Criteria `cleo done --plan` maps after the close. */
+  /** Criteria mapped by the plan with no outstanding goal refusal. */
   satisfied: string[];
   /** Criteria still open, each with its blocker. */
   open: GoalCloseOpenAc[];
   /** Every criterion is mapped: the caller completes it through `cleo done`. */
   ready: boolean;
+  /**
+   * Commands to supply outstanding test or QA evidence when close is blocked.
+   * @defaultValue Omitted when no separate evidence is requested.
+   */
+  evidenceNeeded?: Partial<Record<'testsPassed' | 'qaPassed', string>>;
   /**
    * The commit `cleo done --commit` completes it from (T13799): the outcome's
    * head commit, set only when that commit has landed on the default branch
@@ -207,7 +219,12 @@ interface HeadTree {
 }
 
 /** The tree of commit `ref`, or the working tree (what `files:` hashes) when `ref` is null. */
-function treeAt(root: string, ref: string | null, workspace: string | undefined): HeadTree {
+function treeAt(
+  root: string,
+  ref: string | null,
+  workspace: string | undefined,
+  exclusions: string[],
+): HeadTree {
   const repoPath = (p: string): string =>
     posix.normalize(posix.join(workspace ?? '.', p.replace(/^\.\//, '')));
   return {
@@ -234,7 +251,7 @@ function treeAt(root: string, ref: string | null, workspace: string | undefined)
             ...(ref ? [ref] : []),
             '--',
             ...(paths.length ? paths.map(repoPath) : [workspace ?? '.']),
-            ':(exclude).opencode/goals',
+            ...exclusions,
           ],
           boundedExecOptions({ stdio: 'ignore' }),
         );
@@ -322,7 +339,7 @@ function contribution(
     const typed = /^cleo verify (T\d+) --run --req (\S+) --field \/data\/passed$/.exec(run);
     if (typed) {
       return {
-        deferred: `${criterionId} runs typed gate ${typed[2]}, which counts only with its cached pass: cleo verify ${typed[1]} --run --req ${typed[2]}`,
+        deferred: `${criterionId} needs a passing typed gate ${typed[2]}. Inspect it with cleo verify ${typed[1]} --run --req ${typed[2]}`,
       };
     }
     const qa = ctx.qaCommands.get(run);
@@ -362,9 +379,13 @@ function contribution(
 }
 
 /**
- * Close a goal: verify the outcome, record per-AC evidence, report each task.
+ * Verify a goal outcome, record per-criterion evidence and report each task.
  *
- * @param slug - Goal slug; the contract is `.opencode/goals/<slug>/goal.yaml`.
+ * @remarks
+ * Close runs typed gates. A task with all criteria mapped can still require
+ * test or QA evidence before completion. See `evidenceNeeded` for the commands.
+ *
+ * @param slug - Goal slug in the project's active or legacy store.
  * @param opts - Project root, outcome path and test seams.
  * @returns Per-task results, or a refusal when the outcome does not match.
  * @example
@@ -381,10 +402,11 @@ export async function closeGoal(
     const root = opts.projectRoot ?? getProjectRoot();
     if (!GOAL_ID.test(slug))
       fail(`Goal slug "${slug}" is not a goal id (a-z, 0-9, hyphens, at most 64)`);
-    const contractPath = join(root, '.opencode', 'goals', slug, 'goal.yaml');
+    const stores = await draftDirectories(root);
+    const contractPath = draftPath(stores, slug);
     if (!existsSync(contractPath))
       fail(`No goal contract at ${contractPath}`, `cleo goal draft <taskId>`);
-    const bytes = readFileSync(contractPath);
+    const bytes = readDraftBytes(root, contractPath);
     const lock = createHash('sha256').update(bytes).digest('hex');
     const outcomeParsed = outcomeSchema.safeParse(
       JSON.parse(readFileSync(resolve(opts.outcomePath), 'utf8')),
@@ -428,11 +450,14 @@ export async function closeGoal(
       const r = resolveToolCommand(tool, root);
       if (r.ok) qaCommands.set(joinCommandLine([r.command.cmd, ...r.command.args]), tool);
     }
+    const exclusions = [...new Set([...stores, ...(await archiveDirectories(root))])].map(
+      (store) => `:(exclude,literal)${relative(root, store).split(sep).join('/')}`,
+    );
     const ctx: JudgeContext = {
       root,
       head: outcome.headCommit,
-      tree: treeAt(root, outcome.headCommit, contract.workspace),
-      live: treeAt(root, null, contract.workspace),
+      tree: treeAt(root, outcome.headCommit, contract.workspace, exclusions),
+      live: treeAt(root, null, contract.workspace, exclusions),
       qaCommands,
     };
 
@@ -485,6 +510,7 @@ export async function closeGoal(
         ),
       );
       const blockers = new Map<string, string>();
+      const deferredChecks = new Map<string, string>();
       const perGate = new Map<
         VerificationGate,
         { atoms: Set<string>; targets: string[]; aliases: string[] }
@@ -502,7 +528,7 @@ export async function closeGoal(
           continue;
         }
         const deferred = parts.flatMap((p) => ('deferred' in p ? [p.deferred] : []));
-        if (deferred.length) blockers.set(alias, deferred.join('; '));
+        if (deferred.length) deferredChecks.set(alias, deferred.join('; '));
         for (const p of parts) {
           if (!('gate' in p)) continue;
           const entry = perGate.get(p.gate) ?? {
@@ -536,22 +562,28 @@ export async function closeGoal(
         const written = await validateGateVerify(root, {
           taskId,
           gateEvidence,
+          runTyped: true,
           agent: 'cleo-goal-close',
           ...(sessionId ? { sessionId } : {}),
         });
         if (!written.success) {
           recordedGates.length = 0;
+          const { code, message, fix } = written.error;
+          const remedy = code.startsWith('E_SIGNING_')
+            ? `${GOAL_SIGNING_FIX} Check access with cleo doctor goal-runtime.`
+            : fix;
           for (const { aliases } of perGate.values())
             for (const a of aliases)
               blockers.set(
                 a,
-                `cleo verify refused (${written.error.code}): ${written.error.message}`,
+                `cleo verify refused (${code}): ${message}${remedy ? ` ${remedy}` : ''}`,
               );
         }
       }
       const plan = await planTaskDone(taskId, {
         projectRoot: root,
         cwd: root,
+        runTyped: true,
         ...(opts.deps ? { deps: opts.deps } : {}),
       });
       if (!plan.success) {
@@ -570,12 +602,39 @@ export async function closeGoal(
         });
         continue;
       }
+      // A path in the diff or an earlier binding cannot undo a refused write or a failed check.
+      for (const gate of plan.data.typedGates) {
+        if (!gate.advisory && gate.status === 'fail' && !blockers.has(gate.alias))
+          blockers.set(
+            gate.alias,
+            `Typed ${gate.kind} gate failed. Inspect it with cleo verify ${taskId} --run`,
+          );
+      }
       const open = plan.data.acMapping
-        .filter((m) => !m.mapped)
+        .filter((m) => !m.mapped || blockers.has(m.alias))
         .map((m) => ({
           alias: m.alias,
-          blocker: blockers.get(m.alias) ?? 'no passing goal criterion proves it',
+          blocker:
+            blockers.get(m.alias) ??
+            deferredChecks.get(m.alias) ??
+            'no passing goal criterion proves it',
         }));
+      const evidenceNeeded: GoalCloseTask['evidenceNeeded'] = {};
+      if (open.length || !plan.data.ready) {
+        for (const { gate, passed, evidence } of plan.data.gates) {
+          if (passed || (gate !== 'testsPassed' && gate !== 'qaPassed')) continue;
+          const receipt = plan.data.blockers.find(
+            (b) => b.gate === gate && (b.code === 'test-run-needed' || b.code === 'qa-run-needed'),
+          );
+          const atoms =
+            evidence ??
+            (gate === 'testsPassed' ? 'test-run:<vitest-json-report>' : 'tool:lint;tool:typecheck');
+          const command =
+            receipt?.next.command ??
+            joinCommandLine(['cleo', 'verify', taskId, '--gate', gate, '--evidence', atoms]);
+          evidenceNeeded[gate] = plan.data.typedGates.length ? `${command} --run-typed` : command;
+        }
+      }
       // Work that landed on main with no citing PR or branch completes from the run's head commit.
       const viaCommit =
         open.length === 0 &&
@@ -585,8 +644,11 @@ export async function closeGoal(
         taskId,
         alreadyDone: false,
         recordedGates,
-        satisfied: plan.data.acMapping.filter((m) => m.mapped).map((m) => m.alias),
+        satisfied: plan.data.acMapping
+          .filter((m) => m.mapped && !blockers.has(m.alias))
+          .map((m) => m.alias),
         open,
+        ...(Object.keys(evidenceNeeded).length ? { evidenceNeeded } : {}),
         ready: open.length === 0,
         ...(viaCommit ? { completionCommit: outcome.headCommit } : {}),
       });

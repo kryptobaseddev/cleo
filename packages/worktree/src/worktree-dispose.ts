@@ -61,12 +61,15 @@ import {
   WORKER_MCP_CODEX_IGNORE,
   WORKER_MCP_CODEX_MARKER,
   WORKER_MCP_PROFILE_FILES,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
+import { unregisterMissingWorktree } from './git.js';
 import {
   destroyWorktree as napiDestroyWorktree,
   removeDir as napiRemoveDir,
 } from './napi-binding.js';
 import { computeProjectHash, resolveTaskWorktreePath } from './paths.js';
+import { recordWorktreeAutoRemoval } from './worktree-audit.js';
 import { describeDisposalBlockers, guardWorktreeDisposal } from './worktree-dependents.js';
 import { releaseWorktreeTaskLock, withWorktreeTaskLockHeld } from './worktree-lock.js';
 import { pnpmProvisioningProbe, readPnpmStoreProvisioning } from './worktree-pnpm.js';
@@ -850,7 +853,7 @@ function removeCheckout(gitRoot: string, worktreePath: string): boolean {
       rmSync(worktreePath, { recursive: true, force: true });
     }
   }
-  git(gitRoot, ['worktree', 'prune']);
+  unregisterMissingWorktree(gitRoot, worktreePath);
   return !existsSync(worktreePath);
 }
 
@@ -941,6 +944,13 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
   if (opts.dryRun === true || opts.probe === true) {
     return { worktreePath, removed: false, ...(unpreserved !== null ? { unpreserved } : {}) };
   }
+  if (opts.requested !== true) {
+    // The caller's root can be a linked worktree without the config, so both are asked.
+    const held =
+      worktreeRemovalHeld(projectRoot) ??
+      (repo === null ? null : worktreeRemovalHeld(repo.mainCheckout));
+    if (held !== null) return keep(`held: ${held}`);
+  }
 
   let archive: WorktreeArchiveReceipt | undefined;
   if (unpreserved !== null) {
@@ -955,12 +965,25 @@ function disposeChecked(opts: DisposeWorktreeOptions, releaseLock: boolean): Dis
     archive = written;
   }
 
+  const head = git(worktreePath, ['rev-parse', '--verify', '-q', 'HEAD'])?.trim() || null;
+  const branch = git(worktreePath, ['symbolic-ref', '-q', '--short', 'HEAD'])?.trim() || null;
   if (!removeCheckout(gitRoot, worktreePath)) {
     const failed = `removal failed: ${worktreePath} is still on disk`;
     return keep(failed, {
       failed,
       ...(unpreserved !== null ? { unpreserved } : {}),
       ...(archive ? { archive } : {}),
+    });
+  }
+  if (opts.requested !== true) {
+    // The main checkout holds the store; a CLEO root apart from the git root is the caller's.
+    recordWorktreeAutoRemoval([...(repo === null ? [] : [repo.mainCheckout]), projectRoot], {
+      at: new Date().toISOString(),
+      taskId: opts.taskId,
+      path: worktreePath,
+      branch,
+      head,
+      reason: opts.reason,
     });
   }
   // T12506: a removed worktree's per-task lock guards nothing.
@@ -993,8 +1016,6 @@ export interface DisposeOwnedWorktreeOptions {
   gitRoot?: string;
   /** Main checkout; the repository's main worktree when omitted. */
   projectRoot?: string;
-  /** Archive unpreserved work, then remove (as {@link disposeWorktree}). */
-  force?: boolean;
   /** Extra in-use probe, run under the lock right before the removal. */
   inUse?: () => string | null;
 }
@@ -1024,6 +1045,9 @@ export interface DisposeOwnedWorktreeResult {
  * cannot re-enter or reclaim the lock in between, so it never loses a
  * worktree it owns. Fails closed: any failed or unreadable lookup, token
  * mismatch or path mismatch keeps the worktree. The branch is not deleted.
+ *
+ * Nobody asked for this removal, so `worktree.holdRemoval` and unsaved work
+ * keep the worktree, and a removal is listed for the lead (T16591).
  *
  * @param opts - Lock identity, exact path and branch, and disposal options.
  * @returns Whether it was removed or kept, why, and whether the lock was released.
@@ -1075,7 +1099,6 @@ export function disposeOwnedWorktree(
             ...(opts.projectRoot !== undefined ? { projectRoot: opts.projectRoot } : {}),
             taskId: opts.taskId,
             reason: opts.reason,
-            ...(opts.force !== undefined ? { force: opts.force } : {}),
             ...(opts.inUse ? { inUse: opts.inUse } : {}),
           },
           false,

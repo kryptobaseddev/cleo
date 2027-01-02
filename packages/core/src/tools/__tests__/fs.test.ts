@@ -13,15 +13,26 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { canonicalizePath, pathExists, readFileText, readJson, writeFileAtomic } from '../fs.js';
 
 let dir: string;
+/** The mode each file had right after `writeFile` created it. */
+const created = vi.hoisted((): number[] => []);
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof import('node:fs/promises')>();
+  const writeFile: typeof actual.writeFile = async (file, ...rest) => {
+    await actual.writeFile(file, ...rest);
+    if (typeof file === 'string') created.push((await actual.stat(file)).mode & 0o777);
+  };
+  return { ...actual, writeFile };
+});
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'cleo-fs-tool-'));
@@ -56,6 +67,25 @@ describe('writeFileAtomic + readFileText round-trip', () => {
     // The temp file is renamed away; only the final file remains.
     const tmp = await pathExists({ path: join(dir, `.${process.pid}-4.tmp`) });
     expect(tmp.exists).toBe(false);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('writeFileAtomic mode', () => {
+  it.each([0o600, 0o640, 0o666])('writes %o, with a temp file never more open', async (mode) => {
+    const path = join(dir, 'm.txt');
+    created.length = 0;
+    await writeFileAtomic({ path, content: 'x', mode });
+    expect(statSync(path).mode & 0o777).toBe(mode);
+    expect(created).toHaveLength(1);
+    expect((created[0] ?? 0o777) & ~mode).toBe(0);
+  });
+
+  it('keeps the umask default without a mode', async () => {
+    const plain = join(dir, 'plain.txt');
+    writeFileSync(plain, 'x');
+    const path = join(dir, 'd.txt');
+    await writeFileAtomic({ path, content: 'x' });
+    expect(statSync(path).mode).toBe(statSync(plain).mode);
   });
 });
 

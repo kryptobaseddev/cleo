@@ -31,8 +31,10 @@ import { getProjectRoot } from '@cleocode/core/project-scope';
 import { getDefaultSnapshotPath } from '@cleocode/core/snapshot/index';
 import {
   createGlobalBackup,
+  keepBackup,
   listGlobalBackups,
   listSystemBackups,
+  releaseBackup,
   restoreBackupById,
   createBackup as systemCreateBackup,
 } from '@cleocode/core/system/backup';
@@ -545,12 +547,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       const query = queryParts.join(' ');
       const TOKEN_BUDGET = 800;
       const [memoriesResult, lastHandoffResult] = await Promise.all([
-        retrieveWithBudget(projectRoot, query, TOKEN_BUDGET).catch(() => ({
-          entries: [] as import('@cleocode/contracts').BudgetedEntry[],
-          tokensUsed: 0,
-          tokensRemaining: TOKEN_BUDGET,
-          excluded: 0,
-        })),
+        retrieveWithBudget(projectRoot, query, TOKEN_BUDGET).catch(
+          (): import('@cleocode/contracts').BudgetedResult => ({
+            entries: [],
+            tokensUsed: 0,
+            tokensRemaining: TOKEN_BUDGET,
+            excluded: 0,
+          }),
+        ),
         getLastHandoff(projectRoot).catch(() => null),
       ]);
 
@@ -573,6 +577,9 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           meta: {
             memoryTokensUsed: memoriesResult.tokensUsed,
             memoryEntriesExcluded: memoriesResult.excluded,
+            ...(memoriesResult.meaningSearch
+              ? { meaningSearch: memoriesResult.meaningSearch }
+              : {}),
           },
         },
         'context.pull',
@@ -1108,14 +1115,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           // T12680: the invocation directory; core never falls back to it.
           cwd: process.cwd(),
         });
-        // T13709: a restore that left docs bytes out is not a success.
+        // T13709, T13755: report incomplete capture and partial placement separately.
         if (data.store?.partial === true) {
           return lafsError(
             // @sync-invariant none:local-only a partial restore of local backup files; this report writes no synced row
             'E_RESTORE_PARTIAL',
-            `backup ${backupId} restored only in part: ${(data.store.warnings ?? []).join('; ')}`,
+            `backup ${backupId} ${data.restored ? 'restored only in part' : 'not restored'}: ${(data.store.warnings ?? []).join('; ')}`,
             'backup.mutate',
-            'cleo docs doctor --repair can backfill missing bytes; or restore another backup',
+            `Choose a complete backup with cleo backup list${data.store.undo ? `; undo with ${data.store.undo}` : ''}`,
             { result: data },
           );
         }
@@ -1127,6 +1134,19 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
           'backup.mutate',
         );
       }
+    }
+
+    if (action === 'keep' || action === 'release') {
+      const { backupId, reason, scope } = params;
+      if (!backupId || !reason?.trim()) {
+        // @sync-invariant none:input-shape a missing argument; nothing is written
+        return lafsError('E_INVALID_INPUT', 'backupId and a reason are required', 'backup.mutate');
+      }
+      const run = action === 'keep' ? keepBackup : releaseBackup;
+      return lafsSuccess(
+        run(projectRoot, { backupId, reason, ...(scope ? { scope } : {}) }),
+        'backup.mutate',
+      );
     }
 
     if (action === 'restore.file') {
@@ -1158,6 +1178,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
       const data = await systemCreateBackup(projectRoot, {
         type: params.type,
         note: params.note,
+        ...(params.keep ? { keep: params.keep } : {}),
         ...(destination ? { destination } : {}),
       });
       // T13245: `--global` was accepted and ignored.
@@ -1165,6 +1186,7 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
         ? await createGlobalBackup({
             type: params.type,
             note: params.note,
+            ...(params.keep ? { keep: params.keep } : {}),
             ...(destination ? { destination: join(destination, 'global') } : {}),
           })
         : null;
@@ -1190,6 +1212,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
             context: { backupId: global.backupId, target: failure.target, scope: 'global' },
           });
         }
+      }
+      for (const made of [data, global]) {
+        if (made?.dropped === undefined) continue;
+        pushWarning({
+          code: 'W_BACKUP_CONTENT_DROPPED', // @sync-invariant none:local-only a local backup file; no synced row is written
+          message: made.dropped,
+          context: { backupId: made.backupId },
+        });
       }
       return lafsSuccess({ ...data, ...(global ? { global } : {}) }, 'backup.mutate');
     } catch (err) {
@@ -1269,18 +1299,14 @@ const _adminTypedHandler = defineTypedHandler<AdminOps>('admin', {
 
   safestop: async (params) => {
     const projectRoot = getProjectRoot();
-    try {
-      const data = await safestop(projectRoot, {
-        reason: params.reason,
-        commit: params.commit,
-        handoff: params.handoff,
-        noSessionEnd: params.noSessionEnd,
-        dryRun: params.dryRun,
-      });
-      return lafsSuccess(data, 'safestop');
-    } catch (err) {
-      return lafsError('E_GENERAL', err instanceof Error ? err.message : String(err), 'safestop');
-    }
+    // No catch here: mutate() keeps the code and fix of a typed refusal (T16408).
+    const data = await safestop(projectRoot, {
+      reason: params.reason,
+      handoff: params.handoff,
+      noSessionEnd: params.noSessionEnd,
+      dryRun: params.dryRun,
+    });
+    return lafsSuccess(data, 'safestop');
   },
 
   'inject.generate': async (_params) => {

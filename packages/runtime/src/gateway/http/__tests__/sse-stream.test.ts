@@ -33,6 +33,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { GatewayHandler } from '../../index.js';
 import { parseHttpRoute, startHttpServer } from '../listen.js';
 
+/** The gateway token of these tests (T16144). */
+const TOKEN = 'test-token';
+
 /** A fake gateway handler — unary streaming never routes through it, so it just records. */
 function fakeHandler(): GatewayHandler {
   return {
@@ -85,7 +88,13 @@ function parseSseBody(body: string): ParsedSseRecord[] {
 function openSse(port: number, path: string): Promise<IncomingMessage> {
   return new Promise((resolve, reject) => {
     const req = request(
-      { host: '127.0.0.1', port, method: 'GET', path, headers: { Accept: 'text/event-stream' } },
+      {
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path,
+        headers: { Accept: 'text/event-stream', Authorization: `Bearer ${TOKEN}` },
+      },
       (res) => resolve(res),
     );
     req.on('error', reject);
@@ -142,7 +151,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
   });
 
   it('streams multiple data frames terminated by a done frame, then closes cleanly', async () => {
-    const server = await startHttpServer(fakeHandler(), { port: 0 });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     // `ticks=3` bounds the stream to 3 data frames + a terminal done frame.
@@ -183,7 +192,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
   });
 
   it('closes the stream leak-free on client disconnect (no frames after abort)', async () => {
-    const server = await startHttpServer(fakeHandler(), { port: 0 });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     // Open without a tick bound → an open-ended stream, then abort mid-flight.
@@ -207,7 +216,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
   });
 
   it('serves the SSE route alongside a unary POST round-trip on the same server (AC4)', async () => {
-    const server = await startHttpServer(fakeHandler(), { port: 0 });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     // Unary POST still works on the same listener.
@@ -221,6 +230,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
             method: 'POST',
             path: '/v1/tasks/show',
             headers: {
+              Authorization: `Bearer ${TOKEN}`,
               'Content-Type': 'application/json',
               'Content-Length': Buffer.byteLength(payload),
             },
@@ -260,7 +270,7 @@ describe('T11921 in-process SSE round-trip (AC3+AC4)', () => {
   // T11785 (epic T11556) — the tasks.subscribe board stream emits ≥1 board event
   // frame (scoped to the requested root) terminated by a done frame.
   it('streams tasks.subscribe board events scoped to a root, terminated by done', async () => {
-    const server = await startHttpServer(fakeHandler(), { port: 0 });
+    const server = await startHttpServer(fakeHandler(), { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     const res = await openSse(server.port, '/v1/tasks/subscribe?root=T11556&ticks=2');

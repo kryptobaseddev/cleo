@@ -33,7 +33,9 @@
     },
     "hooks": {
       "state": "unverified",
-      "missing": []
+      "missing": [
+        "pre-compact"
+      ]
     },
     "spawn": {
       "state": "unverified",

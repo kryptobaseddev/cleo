@@ -344,7 +344,7 @@ async function fitProjectBriefing(
   const last = 'lastSession' in original && original.lastSession;
   const hasBoard = resume && typeof resume === 'object' && 'projectAnchors' in resume;
   const hasHandoff = last && typeof last === 'object' && 'handoff' in last && last.handoff;
-  if (!hasBoard && !hasHandoff) return;
+  if (!hasBoard && !hasHandoff && !('sessionNotes' in original)) return;
   let reserve: number | undefined;
   for (
     let capBytes = ENVELOPE_DATA_BYTE_CAP;

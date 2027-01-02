@@ -33,7 +33,7 @@ implementation up to the current contract.
 
 | Term                     | Definition                                                                                       |
 |--------------------------|--------------------------------------------------------------------------------------------------|
-| **Canonical worktree**   | A worktree under `<cleoHome>/worktrees/<projectHash>/<taskId>/`. ADR-055 forbids any other location. |
+| **Canonical worktree**   | A worktree under `~/Worktrees.noindex/<project>/<taskId>/` (T14803). Any other location is forbidden; the legacy root `<cleoHome>/worktrees/<projectHash>/<taskId>/` is still read. |
 | **Owning task**          | The task ID extracted from the worktree's branch (`task/T####` pattern) or `null` for non-task branches. |
 | **`source`**             | Provenance of the worktree. One of `cleo-spawn` (created by `cleo orchestrate spawn`), `claude-agent` (created by Claude Code Agent `isolation:worktree`, adopted post-hoc), or `manual` (operator-created, adopted explicitly). |
 | **`statusCategory`**     | Mutually-exclusive classification computed by `cleo worktree list`. One of `active`, `stale`, `merged`, `orphan`, `locked`. |
@@ -43,7 +43,6 @@ implementation up to the current contract.
 | **Sentinel index**       | `.cleo/worktrees.json` — per-project, advisory sentinel for adopted worktrees (council D009 hybrid). |
 | **`projectHash`**        | `sha256(<projectRoot>).slice(0, 16)`. Stable per project root, unique across machines and clones. |
 | **`bindingSource`**      | Hint for downstream consumers that a worktree was bound via the `saga.groups` mechanism (the relation_type='groups' edge in `task_relations` per ADR-073). |
-| **`CLEANUP_BUDGET_MS`**  | 5000 ms ceiling for the spawn supervisor's partial-state unwind path (T9545). |
 | **`SPAWN_BUDGET_MS`**    | 60000 ms ceiling for the entire `cleo orchestrate spawn` flow (T9545). |
 | **`GIT_TIMEOUT_MS`**     | 60000 ms ceiling for each git subprocess in `list.ts`, `prune.ts`, `force-unlock.ts`. |
 
@@ -68,18 +67,19 @@ the same repository**, and we need:
   `cleo worktree prune` / `force-unlock` to clean it up safely.
 
 Worktrees live under a deterministic, OS-conformant path resolved by
-`resolveAgentWorktreeRoot` in
-`packages/core/src/spawn/branch-lock.ts`:
+`resolveNoindexWorktreeRoot` in
+`packages/paths/src/worktree-paths.ts`:
 
 ```
-$XDG_DATA_HOME/cleo/worktrees/<projectHash>/<taskId>/
-# fallback when XDG is unset:
-~/.local/share/cleo/worktrees/<projectHash>/<taskId>/
+~/Worktrees.noindex/<project>/<taskId>/
 ```
 
-`projectHash` is `sha256(<projectRoot>).slice(0, 16)` so the path is
-stable for a given project root but unique across machines and project
-clones. The branch convention is `task/<taskId>` (e.g. `task/T9549`).
+`cleo orchestrate spawn` makes them, and `cleo worktree create <taskId>` makes
+one by hand at the same place (T16743).
+
+`<project>` is the name of the project folder. `projectHash`,
+`sha256(<projectRoot>).slice(0, 16)`, is in the root's marker file, and a
+second project with the same folder name gets `<project>-<hash8>`. The branch convention is `task/<taskId>` (e.g. `task/T9549`).
 
 ## 2. Lifecycle FSM
 
@@ -340,7 +340,7 @@ source of truth for idempotency checks.
 ```bash
 # 1. Inspect what's there before deletion
 cleo worktree list --status orphan
-cd ~/.local/share/cleo/worktrees/<projectHash>/<taskId>
+cd ~/Worktrees.noindex/<project>/<taskId>
 git log --oneline                # see if there's recoverable work
 
 # 2. If recoverable: cherry-pick / merge manually, then mark manual-handled
@@ -388,7 +388,7 @@ If the operator's uncommitted changes were recoverable work, stash or commit
 them first:
 
 ```bash
-cd ~/.local/share/cleo/worktrees/<projectHash>/<taskId>
+cd ~/Worktrees.noindex/<project>/<taskId>
 git stash                                     # OR git add . && git commit
 cleo worktree force-unlock <taskId>           # then re-unlock cleanly
 ```
@@ -410,7 +410,7 @@ on disk. The audit log has a `complete-conflict` row.
 
 ```bash
 # 1. Enter the worktree and resolve manually
-cd ~/.local/share/cleo/worktrees/<projectHash>/<taskId>
+cd ~/Worktrees.noindex/<project>/<taskId>
 git status                          # see conflicted files
 # … resolve conflicts in your editor …
 git add <resolved-files>
@@ -517,15 +517,17 @@ specification MUST satisfy every MUST and MUST NOT.
 ### Provisioning (`cleo orchestrate spawn`)
 
 - **MUST-1.** Every CLEO-spawned worktree MUST live under
-  `<cleoHome>/worktrees/<projectHash>/<taskId>/`. Implementations MUST
+  `~/Worktrees.noindex/<project>/<taskId>/`. Implementations MUST
   reject any other path with `E_WT_LOCATION_FORBIDDEN` BEFORE invoking
-  `git worktree add`. (ADR-055 / D009.)
+  `git worktree add`. (ADR-055 / T14803.)
 - **MUST-2.** The branch name MUST follow the `task/<taskId>` convention
   (e.g. `task/T9549`). The branch MUST be created from the project's
   default branch tip (typically `origin/main`).
 - **MUST-3.** The spawn flow MUST be bounded by `SPAWN_BUDGET_MS = 60_000`
-  ms. On timeout, the implementation MUST attempt cleanup of any
-  partially-created state within `CLEANUP_BUDGET_MS = 5_000` ms.
+  ms. On timeout, the implementation MUST attempt cleanup of the
+  worktree this spawn created. `worktree.holdRemoval` and uncommitted or
+  unpushed work keep that worktree; the error then names its path and branch
+  (T16591).
 - **MUST-4.** On spawn timeout or non-cleanup failure, the returned error
   envelope MUST carry `E_TIMEOUT` (or a similarly explicit code) and SHOULD
   include the resolved worktree path so the operator can inspect partial
@@ -797,9 +799,9 @@ The path is deterministic — see §1 for the formula.
 > D009's rule still stands: there's one canonical location and no escape hatch.
 > Only the location changes.
 
-| | Before (D009 / D029) | Now (T14803) |
+| | Legacy (D009 / D029) | Now (T14803) |
 |---|---|---|
-| New worktrees | `<cleoHome>/worktrees/<projectHash>/<taskId>/` | `~/Worktrees.noindex/<project>/<taskId>/` |
+| New worktrees | legacy: `<cleoHome>/worktrees/<projectHash>/<taskId>/` | `~/Worktrees.noindex/<project>/<taskId>/` |
 | Root marker | none | `.cleo-project.json` (`projectHash`, `projectRoot`). A second project with the same folder name gets `<project>-<hash8>` |
 | Existing worktrees | n/a | Stay where they are and stay readable. **Nothing is moved.** |
 | Override | none | `CLEO_WORKTREE_BASE` (sandboxes and tests). With `CLEO_HOME` set, the base is `<CLEO_HOME>/Worktrees.noindex` |
@@ -832,7 +834,11 @@ When the merge sweep closes a task from a merged PR, it does three things:
 2. It **rescues unsaved work** first (`rescueUnsavedWork`). Uncommitted tracked changes get a commit that runs the project's pre-commit hooks (never --no-verify), bounded by CLEO_RESCUE_HOOK_TIMEOUT. Every commit that's on no remote is pushed to `rescue/<lane>/<task>`, and `<lane>` defaults to the project folder name. It never force-pushes. A diverged earlier rescue gets a sha-suffixed branch. If the push fails, the worktree is **kept**.
 3. Only then does it run `git worktree remove` and delete the merged local branch. A squash-merged branch whose commits are all on a remote counts as merged.
 
-Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out. It never runs in CI.
+Cleanup is now **on by default**. Set `CLEO_MERGE_SWEEP_CLEANUP=0` to opt out of this merge-sweep step. It never runs in CI.
+
+The variable covers the merge sweep only. Closing or cancelling a task (`cleo complete`, `cleo cancel`), the scheduled census and garbage collection still remove worktrees with it set. To stop every automatic removal, set `worktree.holdRemoval` to `true` in the project or global config. That covers the worktree of a failed or timed-out spawn too (T16591).
+
+Every worktree CLEO removes without being asked for it is recorded in `.cleo/audit/worktree-auto-removed.jsonl` with its task, path, branch, head commit, time and reason. `cleo session board --lead` shows the count and the newest ones under `removedWorktrees`, for the last 24 hours or since the last lead checkpoint, whichever reaches further back (T16412).
 
 ### Daily sweep
 

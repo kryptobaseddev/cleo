@@ -82,6 +82,8 @@ export const NEXUS_ACCOUNT_ERROR_CODES = [
   'E_NEXUS_VAULT_VERIFY_FAILED',
   /** The account encryption key could not be obtained for this device. */
   'E_NEXUS_VAULT_KEY_UNAVAILABLE',
+  /** History written by a signed-out device is not accepted yet: nobody confirmed it, or it did not verify (T16325). */
+  'E_NEXUS_SIGNED_OUT_HISTORY',
   /** The project is not linked to Cleo Nexus (`cleo project link`). */
   'E_NEXUS_VAULT_NOT_LINKED',
   /** The cloud holds no snapshot to restore. */
@@ -419,6 +421,40 @@ export interface NexusAgentMbxLinkResult {
   presence?: NexusAgentMbxPresenceResult;
   /** The command that repairs a skipped or failed step; absent when nothing needs one. */
   fix?: string;
+  /** The first set-up of the bundled AgentMBX (T16649); absent when this computer already had one. */
+  setup?: NexusAgentMbxSetupResult;
+}
+
+/**
+ * What `cleo login nexus` did about AgentMBX on a computer that had none (T16649).
+ *
+ * - `done`: the bundled version is set up, without an owner key.
+ * - `declined`: the person said no, or could not be asked. Nothing was installed.
+ * - `failed`: it is not, or not wholly, set up; `reason` says why and `fix` what to do.
+ */
+export interface NexusAgentMbxSetupResult {
+  /** Existing-install maintenance, distinct from fresh setup; no uninstall rollback. */
+  kind?: 'upgrade';
+  /** Existing version before an in-place update. */
+  previousVersion?: string | null;
+  /** Outcome. */
+  state: 'done' | 'declined' | 'failed';
+  /** Whether the agentmbx command can be used now. */
+  installed: boolean;
+  /** The bundled version, when known. */
+  version: string | null;
+  /** Why it was declined or failed; `null` when done. */
+  reason: string | null;
+  /** Agents whose settings changed: those running now must be restarted. */
+  restart: string[];
+  /** The one next step; absent when done. */
+  fix?: string;
+  /** Path of the agentmbx command that was installed; absent when nothing was. */
+  command?: string;
+  /** The app that was downloaded, on a Mac. `undo` leaves it. */
+  app?: string;
+  /** Takes the tools out of the agents and stops the service; messages and keys stay. */
+  undo?: string;
 }
 
 /**

@@ -31,6 +31,7 @@ import { basename, dirname, join } from 'node:path';
 import type { BackupRecoverResult, DbRole, StoreRecoverResult } from '@cleocode/contracts';
 import type { StoreRepairReceipt } from '@cleocode/contracts/db-recovery.js';
 import { CleoError } from '../errors.js';
+import { forgetReleasedContent } from './backup-sidecar.js';
 import {
   collectSnapshotCandidatesForRole,
   probeSnapshot,
@@ -488,6 +489,7 @@ function runPinnedRestore(args: {
 
   try {
     copyFileSync(args.chosen.path, args.corruptPath);
+    forgetReleasedContent(join(dirname(args.corruptPath), 'backups', 'sqlite'));
   } catch (err) {
     args.logger.error(
       {

@@ -288,6 +288,29 @@ describe('auto-row quarantine (T13951)', () => {
     expect(invalidAt(stores.project.db)['O-doc']).toBe(later);
   });
 
+  it('restore leaves an observation replaced since the quarantine retired in both stores (T14732)', async () => {
+    const stores = await seededStores();
+    const receiptPath = join(dir, 'receipt.json');
+    await applyAutoRowQuarantine(
+      stores,
+      approved,
+      planAutoRowQuarantine(stores).digest,
+      receiptPath,
+    );
+    for (const [scope, prefix] of [
+      ['project', ''],
+      ['global', 'G-'],
+    ] as const)
+      stores[scope].db
+        .prepare('UPDATE main.brain_observations SET superseded_by = ? WHERE id = ?')
+        .run(`${prefix}O-real`, `${prefix}O-doc`);
+    const restored = await restoreAutoRowQuarantine(stores, receiptPath);
+    expect(restored.project).toMatchObject({ patterns: 2, observations: 1 });
+    expect(restored.global).toMatchObject({ patterns: 2, observations: 1 });
+    expect(invalidAt(stores.project.db)['O-doc']).not.toBeNull();
+    expect(invalidAt(stores.global.db)['G-O-doc']).not.toBeNull();
+  });
+
   it('rejects a receipt that is not valid JSON with E_QUARANTINE_RECEIPT (T14003)', async () => {
     const stores = await seededStores();
     const broken = join(dir, 'broken.json');

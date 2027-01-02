@@ -33,8 +33,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, unlinkSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
+import { isMainThread } from 'node:worker_threads';
 import type { DispatchRequest } from '@cleocode/contracts/gateway';
 import type {
   GatewayRpcRequestFrame,
@@ -235,8 +236,12 @@ export function startRpcServer(
 
   return new Promise<RpcServerHandle>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(opts.socketPath, () => {
+    // The socket is the credential: only its owner may connect (T16144). listen() creates it before
+    // it returns, so the mask leaves no moment with open permissions. A worker thread has no mask.
+    const mask = process.platform === 'win32' || !isMainThread ? undefined : process.umask(0o177);
+    const onListening = (): void => {
       server.removeListener('error', reject);
+      if (process.platform !== 'win32') chmodSync(opts.socketPath, 0o600);
       log.info(
         { socketPath: opts.socketPath, version: GATEWAY_RPC_PROTOCOL_VERSION },
         'rpc server listening',
@@ -264,6 +269,11 @@ export function startRpcServer(
         },
       };
       resolve(handle);
-    });
+    };
+    try {
+      server.listen(opts.socketPath, onListening);
+    } finally {
+      if (mask !== undefined) process.umask(mask);
+    }
   });
 }

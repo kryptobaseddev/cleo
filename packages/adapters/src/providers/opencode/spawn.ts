@@ -18,6 +18,14 @@ import { findOnPath } from '@cleocode/paths';
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
 import { getCleoTemplatesTildePath } from '../shared/paths.js';
+import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import {
+  detachedOwnership,
+  endDetachedWorker,
+  envStrings,
+  trackedWorkerCommand,
+  trackedWorkerInstanceId,
+} from '../shared/tracked-worker.js';
 
 /** Name used for the CLEO subagent definition in OpenCode's agent directory. */
 const OPENCODE_SUBAGENT_NAME = 'cleo-subagent';
@@ -160,7 +168,9 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
    */
   async spawn(context: SpawnContext): Promise<SpawnResult> {
     assertLeadToolsStrippable('opencode', this.leadToolStrip, context);
-    const instanceId = `opencode-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const trackedId = trackedWorkerInstanceId(context.options);
+    const instanceId =
+      trackedId ?? `opencode-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     const startTime = new Date().toISOString();
     const workingDirectory = context.workingDirectory ?? process.cwd();
     try {
@@ -190,15 +200,24 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
       // attachment). argv would fail on Windows — opencode is a `.cmd` shim
       // run through cmd.exe, which cannot carry a line break and caps the line
       // at 8191 chars — and argv is visible to every local user everywhere.
-      const child = spawnCli(
+      const workerEnv = mergeSanitizedChildEnv(process.env, envStrings(context.options));
+      const run = trackedWorkerCommand(
         'opencode',
         ['run', '--format', 'json', '--agent', agentName, '--title', `CLEO ${context.taskId}`],
-        {
-          cwd: workingDirectory,
-          detached: true,
-          stdio: ['pipe', 'ignore', 'ignore'],
-        },
+        trackedId,
+        workerEnv,
       );
+      const child = spawnCli(run.command, run.args, {
+        cwd: workingDirectory,
+        detached: true,
+        stdio: ['pipe', 'ignore', 'ignore'],
+        env: workerEnv,
+      });
+      // A failed async spawn (e.g. ENOENT) emits `error` and never `exit`.
+      child.on('error', () => {
+        this.processMap.delete(instanceId);
+      });
+      if (child.pid === undefined) throw new Error('The opencode CLI did not start.');
 
       // A child that dies before reading raises EPIPE on stdin; that is an
       // exit, not an unhandled error.
@@ -207,19 +226,13 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
 
       child.unref();
 
-      if (child.pid) {
-        this.processMap.set(instanceId, {
-          pid: child.pid,
-          taskId: context.taskId,
-          startTime,
-        });
-      }
+      this.processMap.set(instanceId, {
+        pid: child.pid,
+        taskId: context.taskId,
+        startTime,
+      });
 
       child.on('exit', () => {
-        this.processMap.delete(instanceId);
-      });
-      // A failed async spawn (e.g. ENOENT) emits `error` and never `exit`.
-      child.on('error', () => {
         this.processMap.delete(instanceId);
       });
 
@@ -229,6 +242,7 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
         providerId: 'opencode',
         status: 'running',
         startTime,
+        ownership: detachedOwnership(child.pid),
       };
     } catch {
       return {
@@ -274,7 +288,7 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
   /**
    * Terminate a running spawn by instance ID.
    *
-   * Sends SIGTERM to the tracked process. If the process is not found
+   * Sends SIGTERM to the worker's process group. If the process is not found
    * or has already exited, this is a no-op.
    *
    * @param instanceId - ID of the spawn instance to terminate
@@ -283,11 +297,7 @@ export class OpenCodeSpawnProvider implements AdapterSpawnProvider {
     const tracked = this.processMap.get(instanceId);
     if (!tracked) return;
 
-    try {
-      process.kill(tracked.pid, 'SIGTERM');
-    } catch {
-      // Process may have already exited
-    }
+    endDetachedWorker(tracked.pid);
     this.processMap.delete(instanceId);
   }
 }

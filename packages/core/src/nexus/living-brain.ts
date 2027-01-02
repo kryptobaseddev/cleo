@@ -735,7 +735,9 @@ export async function getTaskCodeImpact(
           if (obsNode) {
             // Deduplicate
             const exists = result.brainObservations.some((o) => o.nodeId === obsNode.id);
-            if (!exists) {
+            const historical =
+              graphMemoryAuthority(brainNative, obsNode.id, obsNode.node_type) === 'historical';
+            if (!exists && !historical) {
               result.brainObservations.push({
                 nodeId: obsNode.id,
                 nodeType: obsNode.node_type,

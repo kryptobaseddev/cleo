@@ -180,7 +180,7 @@ const STORE_LEAF_ARGS = {
   force: {
     type: 'boolean',
     description:
-      'tasks/brain/conduit: the live cleo.db is unreadable and every cleo process is stopped, so the restore may proceed without the live-writer check',
+      'tasks/brain/conduit: you vouch that no process of any user or container has the live cleo.db open, when that cannot be checked. A process that is seen is refused all the same',
     default: false,
   },
   'confirm-owner-store': {
@@ -311,7 +311,7 @@ export const backupRecoverSubCommand = defineCommand({
     force: {
       type: 'boolean',
       description:
-        'tasks/brain/conduit: the live cleo.db is unreadable and every cleo process is stopped, so the restore may proceed without the live-writer check',
+        'tasks/brain/conduit: you vouch that no process of any user or container has the live cleo.db open, when that cannot be checked. A process that is seen is refused all the same',
       default: false,
     },
     'confirm-owner-store': {

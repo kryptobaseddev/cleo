@@ -86,7 +86,8 @@ function markdownFiles(dir) {
  *   ct-cleo` followed by `description:` otherwise reads as `cleo description`);
  * - blank lines that carry the negative-example marker;
  * - neutralise `cleo` glued to a preceding word character or hyphen
- *   (`ct-cleo`, `non-cleo run`), which is a name, not an invocation.
+ *   (`ct-cleo`, `non-cleo run`), which is a name, not an invocation. A flag keeps its
+ *   spelling (`--track-cleo-files`), or it would be checked under another one (T16780).
  *
  * @param {string} text - File content.
  * @returns {string}
@@ -100,7 +101,7 @@ export function prepareForScan(text) {
   return lines
     .map(dropNegativeExample)
     .join('\n')
-    .replace(/([\w-])cleo\b/g, '$1CLEO');
+    .replace(/(?<!(?:^|[^\w-])--[\w-]*)([\w-])cleo\b/g, '$1CLEO');
 }
 
 /**

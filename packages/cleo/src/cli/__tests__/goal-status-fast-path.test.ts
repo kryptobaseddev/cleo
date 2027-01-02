@@ -104,7 +104,7 @@ describe.skipIf(!existsSync(FAST))('goal status through the installed binary', (
   }
 
   /** Draft a goal; `live` starts it in its own session. */
-  function goal(slug: string, live: boolean): void {
+  function goal(slug: string, live: boolean, task: string): void {
     const dir = join(root, 'project', '.opencode', 'goals', slug);
     mkdirSync(dir, { recursive: true });
     writeFileSync(
@@ -117,7 +117,7 @@ describe.skipIf(!existsSync(FAST))('goal status through the installed binary', (
         `outcome: ${slug}.txt exists`,
         'non_goals: [anything else]',
         'criteria:',
-        `  - {id: C1, statement: ${slug} written, essential: true, check: {kind: command, run: "test -f ${slug}.txt"}, proves: ["T3#AC1"]}`,
+        `  - {id: C1, statement: ${slug} written, essential: true, check: {kind: command, run: "test -f ${slug}.txt"}, proves: ["${task}#AC1"]}`,
         '',
       ].join('\n'),
     );
@@ -139,7 +139,10 @@ describe.skipIf(!existsSync(FAST))('goal status through the installed binary', (
     ['one active goal', ['ship-a'], 1],
     ['several goals', ['ship-a', 'paint-harbour', 'later'], 3],
   ])('prints the full CLI’s bytes and opens no store: %s', (_name, slugs, count) => {
-    for (const slug of slugs) goal(slug, slug !== 'later');
+    // Two running goals on one task are refused, and an older runtime gives only the newest run in
+    // full (T16691): that one alone serves T3.
+    const newest = slugs.findLast((slug) => slug !== 'later');
+    for (const slug of slugs) goal(slug, slug !== 'later', slug === newest ? 'T3' : 'T4');
     for (const args of [[], ['--json'], ['--task', 'T3'], ['--task', 'T9']]) {
       const fast = printed(BIN, args);
       // Before the full CLI runs: it records the project in the global store.

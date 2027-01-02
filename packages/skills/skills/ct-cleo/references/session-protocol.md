@@ -55,7 +55,11 @@ identity, remote job or different host gives unknown status. Check those
 jobs with their owner. Resume never executes the command. It withholds
 commands for held jobs. The typed handoff view lists gone, unknown,
 then live jobs in the room its notes and tasks leave. `rearmBytes` marks a cut
-command. For it, or for omitted jobs, run `cleo session job list`.
+command. For it, or for omitted jobs, run `cleo session job list`. A held
+job there shows its hold and `releaseCommand` instead of its command, and
+`cleo session job remove` leaves the command out too. So does the lead crash
+checkpoint, which checks the hold when it is read; `hold unknown, check the job`
+means the registry no longer has that job or cannot be read.
 
 ### Standing directives
 
@@ -68,6 +72,7 @@ cleo session directive add "Ship stable releases, not only canaries"   # --task 
 cleo session directive list                                           # with ids and states
 cleo session directive replace <id> "<new text>" --reason "<why>"     # the old one stays listed as superseded
 cleo session directive retire <id> --reason "<why>"                   # stays listed as retired
+cleo session directive retire <taskId>#<note> --reason "<why>"        # one STOP or HOLD of a task note or checkpoint
 ```
 
 An `add` is never refused for size. A read short of room drops each row's source, then its id
@@ -76,6 +81,20 @@ An `add` is never refused for size. A read short of room drops each row's source
 STOP or HOLD is out of sight, `handoffState` (or `status` in `cleo resume`) is not `current` or
 `checked` but `partial`, and there is no cursor. A `STOP` or `HOLD`
 line in a session-end note or blocker is kept as a directive automatically (`source: session-end`). Retire it once it is resolved.
+
+A STOP or HOLD in a note on a root, on any open task below a root, or on the task or PR task the
+next action names, also stands until it is retired. Later notes and a checkpoint on another task
+never hide it. `holdsTotal` counts them, the same in every view. `outsideHolds` counts all others
+in one line: on closed tasks, on tasks moved out of the roots, and on those below the source only.
+They do not change `status` or `handoffState`. `cleo session directive list` shows them under
+`outside`, each with the task's status and the command that retires it. `standingHolds` lists those the saved action does not name: check that none covers
+it. Only the command above retires one. No checkpoint does: a hold it does not name stands beside
+it, so a reworded hold stands twice until you retire the old one. A checkpoint can carry several,
+so there the id ends with the number of the text (`T123#4.2`). The save reply lists what still
+stands beside it under `keptHolds`. For a hold that names the owner or a decision, the reason must
+name the owner or the decision that ends it. `--retire-handoff` needs `--reason` and is refused, with
+the text, while the handoff carries a hold. `cleo resume` shows the holds that name the owner or a
+decision first.
 
 To find holds that predate the directive ledger, the lead board walks a partial index of
 ended sessions, newest first. Each batch starts after the previous end time and session ID.
@@ -176,7 +195,7 @@ stay; `cleo session resume <id>` reopens one.
 
 ### Output Requirements
 
-Subagent output files follow this structure:
+Subagent output, recorded with `cleo docs add`, has this structure:
 
 ```markdown
 # <Title>

@@ -197,7 +197,7 @@ describe('backups restore onto the live cleo.db (T13245)', () => {
     expect(fingerprint(live)).toEqual(backedUp);
   });
 
-  it('--no-delta on a damaged live store: refused unless --force says every process is stopped', async () => {
+  it('--no-delta on a damaged live store that nobody holds restores it, without --force (T16479)', async () => {
     const snap = sessionSnapshot('tasks', '20261005-100000');
     const backedUp = fingerprint(snap);
     resetDbState();
@@ -207,25 +207,16 @@ describe('backups restore onto the live cleo.db (T13245)', () => {
     writeFileSync(live, bytes);
     for (const s of ['-wal', '-shm']) if (existsSync(live + s)) writeFileSync(live + s, '');
 
-    await expect(
-      recoverProjectStore({
-        role: 'tasks',
-        projectRoot: env.tempDir,
-        cwd: env.tempDir,
-        noDelta: true,
-      }),
-    ).rejects.toThrow(/E_RESTORE_STORE_BUSY/);
     const result = await recoverProjectStore({
       role: 'tasks',
       projectRoot: env.tempDir,
       cwd: env.tempDir,
-      force: true,
       noDelta: true,
     });
     expect(result.restored).toBe(true);
     expect(fingerprint(live)).toEqual(backedUp);
-    // The damaged file is kept raw, not checkpointed.
-    expect(result.kept?.checkpointed).toBe(false);
+    // The damaged file is kept as it was.
+    expect(readFileSync(String(result.kept?.path)).equals(bytes)).toBe(true);
   });
 
   it('--no-delta dry run picks the snapshot and writes nothing', async () => {
@@ -381,6 +372,9 @@ describe('the global store backs up and restores (T13245)', () => {
     });
     expect(r.store).toMatchObject({ restored: true, scope: 'global', target: gpath });
     expect(r.store?.undo).toMatch(/^cleo restore backup --scope global --id pre-restore-/);
+    // A sound store with the sidecars of the backup's read-only open (T16488).
+    expect(r.store?.partial).toBeUndefined();
+    expect(r.store?.damaged).toBeUndefined();
     expect(globalFingerprint(gpath)).toEqual(backedUp);
     const kept = r.store?.kept;
     expect(kept && globalFingerprint(kept.path)).toEqual(changed);

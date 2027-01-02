@@ -26,6 +26,7 @@ type AddArgs = {
   destination?: string;
   note?: string;
   global?: boolean;
+  keep?: string;
 };
 
 /**
@@ -96,5 +97,45 @@ describe('T13724 cleo backup add — --note', () => {
       },
       { command: 'backup' },
     );
+  });
+});
+
+describe('T16713 cleo backup keep and release', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    'keep',
+    'release',
+  ] as const)('%s passes the id, the reason and the scope', async (name) => {
+    const command = backupCommand.subCommands?.[name];
+    const args = { id: 'snapshot-20260101-000000', reason: 'sync fault', scope: 'global' };
+    await (command as { run: (ctx: { args: typeof args }) => Promise<void> }).run({ args });
+
+    expect(dispatchFromCli).toHaveBeenCalledWith(
+      'mutate',
+      'admin',
+      'backup',
+      { action: name, backupId: args.id, reason: args.reason, scope: 'global' },
+      { command: 'backup' },
+    );
+  });
+
+  it('add --keep passes the reason, and refuses an empty one', async () => {
+    await runAdd({ keep: 'before the repair' });
+    expect(dispatchFromCli).toHaveBeenCalledWith(
+      'mutate',
+      'admin',
+      'backup',
+      expect.objectContaining({ type: 'snapshot', keep: 'before the repair' }),
+      { command: 'backup' },
+    );
+
+    vi.clearAllMocks();
+    await runAdd({ keep: ' ' });
+    expect(dispatchFromCli).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(6);
+    process.exitCode = undefined;
   });
 });

@@ -126,6 +126,8 @@ export interface WorkGraphTraversalOptions extends WorkGraphPaginationOptions {
 
 /** Paginated traversal projection with explicit page metadata. */
 export interface WorkGraphTraversalResult extends WorkGraphSnapshot {
+  /** An edge projection reached its limit. Node paging is tracked by pageInfo. */
+  readonly truncated?: true;
   /** Requested traversal root. */
   readonly rootId: string;
   /** Direction traversed from the requested root. */
@@ -231,7 +233,7 @@ export interface WorkGraphSubtreeSummaryResult {
 }
 
 /** Options for reading the ready frontier under a WorkGraph scope. */
-export interface WorkGraphReadyFrontierOptions {
+export interface WorkGraphReadyFrontierOptions extends WorkGraphPaginationOptions {
   /** Root node whose descendant scope should be grouped by readiness. */
   readonly rootId: string;
   /** Optional SQL task-role/kind filter applied before grouping. */
@@ -242,8 +244,8 @@ export interface WorkGraphReadyFrontierOptions {
 export interface WorkGraphDependencyBlocker {
   /** Upstream dependency task ID. */
   readonly taskId: string;
-  /** Current upstream dependency status. */
-  readonly status: TaskStatus;
+  /** Unknown when the dependency edge has no matching task. */
+  readonly status: TaskStatus | 'unknown';
 }
 
 /** Verification gate that is not yet satisfied for a frontier task. */
@@ -256,7 +258,7 @@ export interface WorkGraphGateBlocker {
 export interface WorkGraphReadyFrontierTask extends WorkGraphNode {
   /** SQL task-role/kind value copied from the task row when available. */
   readonly role?: string;
-  /** Upstream dependencies whose status is not done/cancelled. */
+  /** Missing dependencies and those still awaiting completion or archival. */
   readonly dependencyBlockers: readonly WorkGraphDependencyBlocker[];
   /** Verification gates whose value is not true. */
   readonly gateBlockers: readonly WorkGraphGateBlocker[];
@@ -287,7 +289,13 @@ export interface WorkGraphReadyFrontierResult {
   readonly rootId: string;
   /** Optional role filter echoed from the request. */
   readonly role?: string;
-  /** Grouped frontier rows. */
+  /** Counts cover the full filtered scope, including tasks outside this page. */
+  readonly pageInfo: WorkGraphPageInfo & {
+    readonly total: number;
+    readonly ready: number;
+    readonly blocked: number;
+  };
+  /** Grouped tasks and aggregate blockers for this page only. */
   readonly groups: {
     /** Tasks with no dependency blockers. */
     readonly ready: readonly WorkGraphReadyFrontierTask[];
@@ -300,6 +308,8 @@ export interface WorkGraphReadyFrontierResult {
 
 /** Options for direct relation-edge reads around one WorkGraph node. */
 export interface WorkGraphRelationEdgesOptions {
+  /** Optional maximum for the combined direct edges. */
+  readonly limit?: number;
   /** Root task ID used by the direction filter. */
   readonly rootId: string;
   /** Which side of the stored edge should match `rootId`. Defaults to `both`. */
@@ -314,6 +324,8 @@ export interface WorkGraphRelationEdgesOptions {
 
 /** Direct relation-edge read result with the normalized direction echoed. */
 export interface WorkGraphRelationEdgesResult {
+  /** Additional direct edges were omitted. */
+  readonly truncated?: true;
   /** Requested root task ID. */
   readonly rootId: string;
   /** Direction filter applied by the reader. */
@@ -337,7 +349,7 @@ export interface WorkGraphAuditResult {
   /** Requested audit root. */
   readonly rootId: string;
   /** Storage-agnostic hierarchy invariant result. */
-  readonly hierarchy: WorkGraphHierarchyValidationResult;
+  readonly hierarchy: WorkGraphHierarchyValidationResult & { readonly truncated?: true };
   /** Descendant traversal projection used by the audit. */
   readonly traversal: WorkGraphTraversalResult;
   /** Runnable/blocked descendant frontier under the same root. */
@@ -449,7 +461,7 @@ export interface WorkGraphReadinessParams {
 }
 
 /** Contract-backed readiness result with an explicit ready boolean. @task T10609 */
-export interface WorkGraphReadinessResult extends WorkGraphReadyFrontierResult {
+export interface WorkGraphReadinessResult extends Omit<WorkGraphReadyFrontierResult, 'pageInfo'> {
   /** True when at least one task is ready and no requested scope invariant failed. */
   readonly ready: boolean;
   /** Non-fatal readiness diagnostics. */
@@ -632,7 +644,9 @@ const workGraphProjectionMismatchSchema = z.object({
 });
 const workGraphReadyFrontierTaskSchema = workGraphNodeSchema.extend({
   role: z.string().min(1).optional(),
-  dependencyBlockers: z.array(z.object({ taskId: z.string().min(1), status: taskStatusSchema })),
+  dependencyBlockers: z.array(
+    z.object({ taskId: z.string().min(1), status: taskStatusSchema.or(z.literal('unknown')) }),
+  ),
   gateBlockers: z.array(z.object({ gate: verificationGateSchema })),
 });
 const workGraphRelationEdgeSchema = workGraphEdgeSchema.extend({
@@ -838,6 +852,7 @@ export const tasksTraverseParamsSchema = paginationParamsSchema.extend({
 
 /** Zod result contract for `tasks.traverse`. */
 export const tasksTraverseResultSchema = z.object({
+  truncated: z.literal(true).optional(),
   rootId: z.string().min(1),
   direction: workGraphTraversalDirectionSchema,
   nodes: z.array(workGraphNodeSchema),
@@ -881,7 +896,7 @@ export const tasksRollupResultSchema = z.object({
 });
 
 /** Zod params for `tasks.frontier`. */
-export const tasksFrontierParamsSchema = z.object({
+export const tasksFrontierParamsSchema = paginationParamsSchema.extend({
   rootId: z.string().min(1),
   role: z.string().min(1).optional(),
 });
@@ -890,6 +905,11 @@ export const tasksFrontierParamsSchema = z.object({
 export const tasksFrontierResultSchema = z.object({
   rootId: z.string().min(1),
   role: z.string().min(1).optional(),
+  pageInfo: workGraphPageInfoSchema.extend({
+    total: z.number().int().nonnegative(),
+    ready: z.number().int().nonnegative(),
+    blocked: z.number().int().nonnegative(),
+  }),
   groups: z.object({
     ready: z.array(workGraphReadyFrontierTaskSchema),
     blocked: z.array(workGraphReadyFrontierTaskSchema),
@@ -921,6 +941,7 @@ export const tasksWorkGraphAuditParamsSchema = paginationParamsSchema.extend({
 export const tasksWorkGraphAuditResultSchema = z.object({
   rootId: z.string().min(1),
   hierarchy: z.object({
+    truncated: z.literal(true).optional(),
     valid: z.boolean(),
     violations: z.array(
       z.object({
@@ -938,6 +959,7 @@ export const tasksWorkGraphAuditResultSchema = z.object({
   rollup: tasksRollupResultSchema,
   relationEdges: z
     .object({
+      truncated: z.literal(true).optional(),
       rootId: z.string().min(1),
       direction: workGraphEdgeDirectionSchema,
       edges: z.array(

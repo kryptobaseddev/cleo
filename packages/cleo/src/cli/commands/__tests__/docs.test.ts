@@ -9,7 +9,7 @@ import { existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { LafsEnvelope } from '@cleocode/contracts/lafs';
 import type { DocsFetchResult, DocsListResult } from '@cleocode/contracts/operations/docs';
-import { runCommand } from 'citty';
+import { renderUsage, runCommand } from 'citty';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 let docsCommand: typeof import('../docs.js').docsCommand;
@@ -185,6 +185,45 @@ describe('docs fetch metadata projection through real argv and dispatch (T15118)
 });
 
 describe('docsCommand (native citty)', () => {
+  it('validates required arguments on deferred and inline commands', async () => {
+    await expect(runDocs(['graph'])).rejects.toThrow('Missing required argument: --root');
+    await expect(runDocs(['fetch'])).rejects.toThrow(
+      'Missing required positional argument: ATTACHMENT-REF',
+    );
+  });
+
+  it('resolves deferred commands for help with their original names (T15800)', async () => {
+    const subs = await (typeof docsCommand.subCommands === 'function'
+      ? docsCommand.subCommands()
+      : docsCommand.subCommands);
+    const help = await renderUsage(docsCommand);
+    for (const name of [
+      'graph',
+      'set-alias',
+      'link-decision',
+      'unlink-decision',
+      'audit',
+      'triage',
+      'stats',
+      'rot',
+      'citations',
+      'migrate',
+      'modernize',
+      'serve',
+      'open',
+      'stop',
+      'viewer-status',
+      'viewer',
+    ]) {
+      const load = subs?.[name];
+      expect(load, name).toBeTypeOf('function');
+      if (typeof load !== 'function') continue;
+      const command = await load();
+      expect(command.meta).toMatchObject({ name, description: expect.any(String) });
+      expect(help).toContain(name);
+    }
+  });
+
   it('exports a command with the correct name', () => {
     expect(docsCommand).toBeDefined();
     const meta = typeof docsCommand.meta === 'function' ? docsCommand.meta() : docsCommand.meta;

@@ -53,6 +53,7 @@ export const DOMAIN_LOADERS: ReadonlyArray<readonly [string, DomainLoader]> = [
   ['profile', async () => new (await import('./entities.js')).ProfileHandler()],
   ['worktree', async () => new (await import('./worktree.js')).WorktreeHandler()],
   ['upgrade', async () => new (await import('./upgrade.js')).UpgradeHandler()],
+  ['goal', async () => new (await import('./goal.js')).GoalHandler()],
 ];
 
 /**

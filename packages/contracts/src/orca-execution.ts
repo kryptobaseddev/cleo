@@ -108,6 +108,10 @@ export const orcaLaunchSchema = z.object({
   prompt: identifier,
   harness: z.enum(['claude-code', 'codex', 'opencode', 'grok', 'kimi']),
   leadMailbox: identifier.nullable(),
+  /** The worker's own AgentMBX mailbox, when the spawn named one (T16364). */
+  mailbox: identifier.optional(),
+  /** Persistent role the agent was started as; absent for a worker of one task (T16374). */
+  persistentRole: identifier.optional(),
   model: identifier.optional(),
   effort: identifier.optional(),
   accountId: identifier.optional(),
@@ -456,7 +460,11 @@ const activeWorker = z
       runId: workerLabel,
       host: z.object({ kind: workerLabel }),
       workspace: z.object({ id: identifier, kind: workerLabel }),
-      provider: z.object({ id: workerLabel }),
+      // Orca 1.4.323 reports null for some active dispatches with unverifiable liveness.
+      provider: z
+        .object({ id: workerLabel })
+        .nullable()
+        .transform((provider) => provider ?? { id: 'unknown' }),
       stage: z.object({
         worker: workerLabel,
         dispatch: workerLabel,

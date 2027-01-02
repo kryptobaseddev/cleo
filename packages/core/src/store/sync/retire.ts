@@ -107,6 +107,48 @@ export function queueRetireTxn(db: DatabaseSync, o: QueueRetireOptions): string 
 }
 
 /**
+ * Correct a queued `retire` transaction that is not packed yet (T16747).
+ *
+ * @param db - The store, inside a transaction.
+ * @param stream - The stream it is announced on.
+ * @param txn - The transaction.
+ * @param retire - The corrected body.
+ */
+export function correctRetireTxn(
+  db: DatabaseSync,
+  stream: string,
+  txn: string,
+  retire: LedgerTxnRetire,
+): void {
+  db.prepare("UPDATE _sync_txn SET retire_json = ? WHERE txn = ? AND state = 'sealed'").run(
+    canonicalJson(retire),
+    txn,
+  );
+  db.prepare(
+    'UPDATE _sync_retired SET last_replica_seq = ? WHERE stream = ? AND replica_id = ? AND txn = ?',
+  ).run(retire.lastReplicaSeq, stream, retire.replica, txn);
+}
+
+/**
+ * Take back a queued `retire` transaction that is not packed yet, with the
+ * store's own record of it (T16781). A receiver allows the gap in the numbers.
+ *
+ * @param db - The store, inside a transaction.
+ * @param stream - The stream it was to be announced on.
+ * @param txn - The transaction.
+ */
+export function withdrawRetireTxn(db: DatabaseSync, stream: string, txn: string): void {
+  // `inherited`: the store changed its id again before the server answered.
+  db.prepare(
+    "DELETE FROM _sync_txn WHERE txn = ? AND kind = 'retire' AND state IN ('sealed', 'inherited')",
+  ).run(txn);
+  db.prepare('DELETE FROM _sync_retired WHERE stream = ? AND txn = ? AND seq IS NULL').run(
+    stream,
+    txn,
+  );
+}
+
+/**
  * Record a retirement a stream carries (staging), or this replica's own
  * before its echo. The first retirement of a replica stands; a later record
  * of the same retire transaction only fills its seq.
@@ -232,6 +274,29 @@ export function isInheritedHistory(
     )
     .get(stream, replicaId) as { seq: number | null } | undefined;
   return row !== undefined && row.seq !== null && seq > Number(row.seq);
+}
+
+/**
+ * The replica that stands for `replica` now: itself, or the last of its
+ * confirmed successors on `stream` when a rebind retired it.
+ *
+ * @param db - The store.
+ * @param stream - The stream.
+ * @param replica - A replica id.
+ * @returns The replica that carries its history on.
+ */
+export function heirOf(db: DatabaseSync, stream: string, replica: string): string {
+  if (!hasTable(db, '_sync_retired')) return replica;
+  const next = db.prepare(
+    'SELECT successor FROM _sync_retired WHERE stream = ? AND replica_id = ? AND confirmed_at IS NOT NULL',
+  );
+  const seen = new Set<string>();
+  let at = replica;
+  while (!seen.has(at)) {
+    seen.add(at);
+    at = (next.get(stream, at) as { successor: string } | undefined)?.successor ?? at;
+  }
+  return at;
 }
 
 /**

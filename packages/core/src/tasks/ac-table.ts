@@ -27,28 +27,17 @@ import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
 import { childProjectionTarget } from './ac-coverage-gate.js';
-import { acTextHash, buildAcRowId, canonicalizeAcText } from './ac-identity.js';
+import {
+  acItemToText,
+  acTextHash,
+  buildAcRowId,
+  canonicalizeAcText,
+  evidenceBoundSourceKey,
+} from './ac-identity.js';
 
 // The identity helpers live in `./ac-identity.js`, a leaf without zod: the store
 // computes row identities on every open (T13126).
-export { acTextHash, buildAcRowId, canonicalizeAcText };
-
-/**
- * Coerce an {@link AcceptanceItem} into the canonical row `text` form.
- *
- * Plain strings pass through; structured {@link import('@cleocode/contracts').AcceptanceGate}
- * objects are JSON-serialised so the row preserves the structured payload
- * for future round-tripping (decision D013 § "structured-gate retention").
- *
- * @param item — AC item from the in-memory Task.acceptance array
- * @returns canonical text string for the `task_acceptance_criteria.text` column
- */
-export function acItemToText(item: AcceptanceItem): string {
-  if (typeof item === 'string') return item.trim();
-  // Structured gate — preserve full shape as canonical JSON. Readers may
-  // JSON-parse when they detect a leading `{`.
-  return stableStringify(item as unknown as CanonicalJson);
-}
+export { acItemToText, acTextHash, buildAcRowId, canonicalizeAcText, evidenceBoundSourceKey };
 
 /**
  * Compute the row payload for a fresh task with no pre-existing AC rows.
@@ -93,34 +82,9 @@ function carriedIdentity(row: Pick<AcRow, 'uid' | 'birthFp'> | undefined): {
 
 type AcCriterionKind = NonNullable<AcInsertRow['kind']>;
 
-type CanonicalJson =
-  | null
-  | boolean
-  | number
-  | string
-  | CanonicalJson[]
-  | { [key: string]: CanonicalJson };
-
-/** Deterministically stringify structured AC objects by sorting object keys recursively. */
-function stableStringify(value: CanonicalJson): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(',')}]`;
-  const entries = Object.entries(value).sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries
-    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`)
-    .join(',')}}`;
-}
-
 /** Default direct-text source key. Deterministic from monotonic ordinal + canonical content only. */
 export function directTextSourceKey(ordinal: number, text: string): string {
   return `text:${ordinal}:${acTextHash(text).slice(0, 32)}`;
-}
-
-/** Stable source key for a T760 structured gate projected into an evidence-bound AC row. */
-export function evidenceBoundSourceKey(gate: AcceptanceGate, canonicalText: string): string {
-  const req = typeof gate.req === 'string' ? gate.req.trim() : '';
-  if (req.length > 0) return `evidence:${req}`;
-  return `evidence:${acTextHash(canonicalText).slice(0, 32)}`;
 }
 
 /** Source key for parent-owned child projections. Excludes child title/status. */
@@ -725,14 +689,15 @@ export function planAcUpdate(
 /**
  * Plan replacing the typed gate at acceptance `index` in place (T12988,
  * `cleo req replace`): every other row is kept exactly; the target row keeps
- * its id, ordinal and uid (a REQ-ID row's id derives from the REQ-ID, so its
- * evidence bindings survive and go stale on the new text) and only its text
- * changes. The superseded text is kept as one history row, reason `replace`.
+ * its ordinal and uid. Assigning the first REQ-ID changes the derived row id.
+ * Evidence bindings follow the uid and go stale on the new text.
+ * The superseded text is kept as one history row, reason `replace`.
  *
  * @param taskId - Task whose row is replaced.
  * @param existing - Current AC rows.
  * @param index - Zero-based acceptance index of the gate.
- * @param gate - The replacement gate (same REQ-ID).
+ * @param gate - The replacement gate.
+ * @param unnamed - Original gate when assigning its first REQ-ID.
  * @returns A full-set plan for {@link applyAcPlan}.
  * @throws CleoError when the rows do not project the acceptance array, or the
  *   replacement would change the row's identity.
@@ -743,11 +708,23 @@ export function replaceAcRowPlan(
   existing: readonly AcRow[],
   index: number,
   gate: AcceptanceGate,
+  unnamed?: AcceptanceGate,
 ): AcUpdatePlan {
   const sorted = [...existing].sort((a, b) => a.ordinal - b.ordinal);
   const target = sorted[index];
   const next = target ? buildInsertRow(taskId, gate, target.ordinal) : undefined;
-  if (!target || !next || next.id !== target.id) {
+  const prior = unnamed && target && buildInsertRow(taskId, unnamed, target.ordinal);
+  const canName =
+    prior &&
+    !unnamed?.req?.trim() &&
+    gate.req?.trim() &&
+    target?.uid &&
+    target.kind === 'evidence_bound' &&
+    target.text === prior.text &&
+    target.id === prior.id &&
+    target.sourceKey === prior.sourceKey &&
+    !sorted.some((row) => row.id === next?.id || row.sourceKey === next?.sourceKey);
+  if (!target || !next || (unnamed ? !canName : next.id !== target.id)) {
     // @sync-invariant none:input-shape a gate whose stored row does not match is refused before any write; nothing is written
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,

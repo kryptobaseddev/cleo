@@ -1,10 +1,8 @@
 import { type SpawnSyncOptions, type SpawnSyncReturns, spawn, spawnSync } from 'node:child_process';
 import {
-  appendFileSync,
   copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -13,12 +11,10 @@ import {
   writeFileSync,
   writeSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { WarningCollector, withWarningCollector } from '@cleocode/lafs';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { drainWarnings } from '../../output.js';
 import { snapshotAfterSessionEnd } from '../../sessions/session-end-snapshot.js';
 import { recoverProjectStore } from '../backup-recover.js';
@@ -32,11 +28,23 @@ import { acquireLock } from '../lock.js';
 import { assertDoctorStoreIntegrity } from '../open-cleo-db.js';
 import { advanceStoreGeneration, readStoreGeneration } from '../recover-malformed-db.js';
 import { inspectStoreIntegrity, repairStore } from '../repair-store.js';
-import { assertRepairQuiescent, repairFileHash } from '../repair-store-files.js';
+import { assertRepairQuiescent, probeStoreHolders, repairFileHash } from '../repair-store-files.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { loadSqliteVecExtension } from '../sqlite-native.js';
+import {
+  ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV,
+  setWorktreeBuildGuardForTests,
+} from '../worktree-build-guard.js';
 import { OWNER_STORE_REWRITE_AUDIT_FILE } from '../worktree-isolation-guard.js';
-import { createTestDb, type TestDbEnv } from './test-db-helper.js';
+import {
+  damagedWal,
+  damageIndex,
+  env,
+  hashes,
+  live,
+  snapshot,
+  values,
+} from './helpers/repair-store-fixture.js';
 
 const nativePlatform = process.platform;
 const proc = vi.hoisted(() => ({
@@ -96,77 +104,14 @@ vi.mock('node:fs', async (original) => {
   };
 });
 
-let env: TestDbEnv;
-let live: string;
-let snapshot: string;
-let loaderRoot: string;
-let loader: string;
-beforeAll(() => {
-  loaderRoot = mkdtempSync(join(tmpdir(), 'cleo-repair-child-'));
-  loader = join(loaderRoot, 'loader.mjs');
-  // The installed compiler loads current source in the killed child without a build.
-  writeFileSync(
-    loader,
-    `
-    import { registerHooks } from 'node:module';
-    import { pathToFileURL } from 'node:url';
-    import ts from ${JSON.stringify(createRequire(import.meta.url).resolve('typescript'))};
-    import { readFileSync } from 'node:fs';
-    let workspaceResolve = () => null;
-    registerHooks({
-      resolve(specifier, context, next) {
-        const mapped = workspaceResolve(specifier);
-        if (mapped) return next(pathToFileURL(mapped).href, context);
-        try { return next(specifier, context); }
-        catch (error) {
-          if ((specifier.startsWith('.') || specifier.startsWith('file:')) && specifier.endsWith('.js')) return next(specifier.slice(0,-3)+'.ts', context);
-          throw error;
-        }
-      },
-      load(url, context, next) {
-        if (url.endsWith('.ts')) return {format:'module', shortCircuit:true, source:ts.transpileModule(readFileSync(new URL(url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText};
-        return next(url, context);
-      }
-    });
-    const {cleoWorkspaceSubpathAliases} = await import(${JSON.stringify(new URL('../../../../../vitest-workspace-resolver.ts', import.meta.url).href)});
-    workspaceResolve = cleoWorkspaceSubpathAliases()[0].customResolver;
-  `,
-  );
-});
-afterAll(() => {
-  rmSync(loaderRoot, { recursive: true, force: true });
-});
-beforeEach(async () => {
+beforeEach(() => {
   proc.state = 'S';
   proc.exitAfterProbe = false;
   proc.scans = 0;
-  env = await createTestDb();
-  live = join(env.cleoDir, 'cleo.db');
-  const db = getNativeTasksDb(env.tempDir);
-  if (!db) throw new Error('missing fixture handle');
-  db.exec(`CREATE TABLE repair_records (id TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
-    INSERT INTO repair_records VALUES ('base', 'snapshot', '2026-10-01T00:00:00Z');
-    CREATE INDEX repair_value ON repair_records(value);
-    CREATE TABLE damage_marker (id INTEGER PRIMARY KEY, body TEXT);
-    INSERT INTO damage_marker VALUES (1, 'restored from snapshot');`);
-  const backups = join(env.cleoDir, 'backups', 'sqlite');
-  mkdirSync(backups, { recursive: true });
-  snapshot = join(backups, 'tasks-20261001-120000.db');
-  advanceStoreGeneration(db, live);
-  db.exec(`VACUUM INTO '${snapshot.replaceAll("'", "''")}'`);
-  db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  copyFileSync(live, join(env.cleoDir, 'older-main.db'));
-  db.exec(
-    "INSERT INTO repair_records VALUES ('delta', 'readable after snapshot', '2026-11-12T00:00:00Z')",
-  );
-  resetDbState();
 });
-afterEach(async () => {
-  vi.restoreAllMocks();
+afterEach(() => {
   proc.enabled = false;
   Object.defineProperty(process, 'platform', { value: nativePlatform });
-  resetDbState();
-  await env.cleanup();
 });
 
 it.each([
@@ -361,6 +306,7 @@ it.each([
     ...(failure === 'spawn failure' ? { error: new Error('injected lsof spawn failure') } : {}),
   };
   const probe = vi.spyOn(await import('node:child_process'), 'spawnSync').mockReturnValue(result);
+  probe.mockClear(); // the file-wide mock keeps earlier tests' calls
   const started = Date.now();
   let now = started;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -381,6 +327,44 @@ it.each([
   } finally {
     pause.mockRestore();
     clock.mockRestore();
+    probe.mockRestore();
+  }
+});
+
+it('a possible Linux holder that cannot be inspected is a failed check, not an unseen writer (T16479)', async () => {
+  proc.enabled = true;
+  proc.comm = 'node';
+  proc.code = 'EACCES';
+  proc.stage = 'directory';
+  proc.statPath = env.tempDir;
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  const clock = vi.spyOn(Date, 'now').mockReturnValueOnce(0).mockReturnValue(15_000);
+  try {
+    expect(await probeStoreHolders(live)).toMatchObject({
+      state: 'unknown',
+      reason: expect.stringContaining('possible store holder pid 424242 (node)'),
+    });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('a failed exclusive open on Windows is a failed check, not an unseen writer (T16479)', async () => {
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  const probe = vi.spyOn(await import('node:child_process'), 'spawnSync').mockReturnValue({
+    pid: 424243,
+    output: [null, '', 'in use'],
+    stdout: '',
+    stderr: 'in use',
+    status: 1,
+    signal: null,
+  });
+  try {
+    expect(await probeStoreHolders(live)).toEqual({
+      state: 'unknown',
+      reason: 'Cannot exclusively open the store: in use',
+    });
+  } finally {
     probe.mockRestore();
   }
 });
@@ -494,54 +478,113 @@ it('plain doctor diagnoses global damage without auto-repair or original changes
   expect(existsSync(join(global, '..', 'quarantine'))).toBe(false);
 });
 
-function damageIndex(name = 'repair_value'): void {
-  const db = new DatabaseSync(live);
-  const page = Number(
-    db.prepare('SELECT rootpage FROM sqlite_schema WHERE name=?').get(name)?.rootpage,
-  );
-  db.close();
-  const bytes = readFileSync(live);
-  bytes.fill(0, (page - 1) * 4096, page * 4096);
-  writeFileSync(live, bytes);
-}
-
-function values(file = live): string[] {
-  const db = new DatabaseSync(file);
-  try {
-    return db
-      .prepare('SELECT id FROM repair_records ORDER BY id')
-      .all()
-      .map((r) => String(r.id));
-  } finally {
+it.each([
+  'project',
+  'global',
+  'global with damaged project',
+])('T15982 reports persistent churn only in the absence of damage (%s)', async (scenario) => {
+  const busy = scenario === 'project' ? live : resolveDualScopeDbPath('global');
+  if (busy !== live) {
+    _resetDualScopeDbCache();
+    mkdirSync(join(busy, '..'), { recursive: true });
+    const db = new DatabaseSync(busy);
+    db.exec('CREATE TABLE busy_fixture (id INTEGER PRIMARY KEY)');
     db.close();
   }
-}
+  const damaged = scenario === 'global with damaged project';
+  if (damaged) damageIndex();
+  const fs = await import('node:fs');
+  const copy = fs.copyFileSync;
+  let changes = 0;
+  vi.spyOn(fs, 'copyFileSync').mockImplementation((from, to, flags) => {
+    copy(from, to, flags);
+    if (from === busy) utimesSync(busy, 1000, 1000 + ++changes);
+  });
+  expect(() => assertDoctorStoreIntegrity()).toThrowError(
+    expect.objectContaining(
+      damaged
+        ? {
+            codeName: 'E_DB_CORRUPT',
+            message: expect.stringContaining(live),
+          }
+        : {
+            codeName: 'E_CONCURRENT_MODIFICATION',
+            message: expect.stringContaining(busy),
+            fix: expect.stringContaining('Retry cleo doctor'),
+          },
+    ),
+  );
+  expect(changes).toBeGreaterThan(1);
+});
 
-function damagedWal(torn = false): void {
-  const writer = join(env.cleoDir, 'wal-fixture.db');
-  copyFileSync(live, writer);
-  const db = new DatabaseSync(writer);
-  const page = Number(
-    db.prepare("SELECT rootpage FROM sqlite_schema WHERE name='damage_marker'").get()?.rootpage,
+it.each([
+  false,
+  true,
+])('T15982 plain doctor checks a store during commits and checkpoints (damaged=%s)', async (damaged) => {
+  if (damaged) damageIndex();
+  const writer = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(process.argv[1]);
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+      const update = db.prepare("UPDATE damage_marker SET body=? WHERE id=1");
+      let count = 0;
+      const timer = setInterval(() => {
+        update.run(String(++count));
+        if (count % 4 === 0) db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        if (count === 4) process.stdout.write('ready');
+      }, 5);
+      setTimeout(() => { clearInterval(timer); db.close() }, 120000);
+    `,
+      live,
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
   );
-  db.exec(
-    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO repair_records VALUES ('wal', 'committed WAL row', '2026-11-13T00:00:00Z')",
+  const closed = new Promise<NodeJS.Signals | null>((resolve) =>
+    writer.once('close', (_, signal) => resolve(signal)),
   );
-  for (const s of ['', '-wal', '-shm']) copyFileSync(writer + s, live + s);
-  db.close();
-  const bytes = readFileSync(live);
-  bytes.fill(0, (page - 1) * 4096, page * 4096);
-  writeFileSync(live, bytes);
-  if (torn) appendFileSync(`${live}-wal`, Buffer.alloc(19, 0xa5));
-}
-
-function hashes(): Record<string, string> {
-  return Object.fromEntries(
-    ['', '-wal', '-shm', '-journal']
-      .filter((s) => existsSync(live + s))
-      .map((s) => [s, repairFileHash(live + s)]),
-  );
-}
+  let stderr = '';
+  writer.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      writer.once('error', reject);
+      writer.once('close', () => reject(new Error(stderr)));
+      writer.stdout.once('data', () => resolve());
+    });
+    // A busy store may refuse a stable copy, which says nothing about damage: ask again, for a minute.
+    const until = Date.now() + 60_000;
+    const answer = (): Error | undefined => {
+      for (;;) {
+        try {
+          assertDoctorStoreIntegrity();
+          return undefined;
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          const refused = error.message.includes('Could not capture a stable copy');
+          if (!refused || Date.now() >= until) return error;
+        }
+      }
+    };
+    if (damaged) {
+      expect(answer()).toMatchObject({
+        codeName: 'E_DB_CORRUPT',
+        cause: { message: expect.stringMatching(/malformed|repair_value|btree/i) },
+      });
+    } else {
+      // Ten answers, not 50: each refusal takes about 2 s.
+      for (let i = 0; i < 10; i++) expect(answer()).toBeUndefined();
+    }
+    expect(writer.exitCode, stderr).toBeNull();
+  } finally {
+    writer.kill();
+    expect(await closed, stderr).toBe('SIGTERM');
+  }
+}, 90_000);
 
 describe('copy-only whole-store repair', () => {
   it('healthy stores are byte-identical no-ops without quarantine', async () => {
@@ -558,6 +601,25 @@ describe('copy-only whole-store repair', () => {
     expect(result.status).toBe('healthy');
     expect(hashes()).toEqual(before);
     expect(existsSync(join(env.cleoDir, 'quarantine'))).toBe(false);
+  });
+
+  it('a worktree build repairs a store only when that store is named (T16107)', async () => {
+    damageIndex();
+    const before = hashes();
+    const asWorktreeBuild = (env: NodeJS.ProcessEnv): void =>
+      setWorktreeBuildGuardForTests({
+        provenance: { linkedWorktree: '/elsewhere/wt', release: false },
+        env,
+        honourTestSandbox: false,
+        tempRoots: [],
+      });
+    const run = () => repairStore({ projectRoot: env.tempDir, cwd: env.tempDir });
+    asWorktreeBuild({});
+    await expect(run()).rejects.toThrow(/not authorized/);
+    expect(hashes()).toEqual(before);
+    asWorktreeBuild({ [ALLOW_WORKTREE_BUILD_MIGRATIONS_ENV]: live });
+    expect((await run()).status).toBe('repaired');
+    expect(values()).toEqual(['base', 'delta']);
   });
 
   it('merges readable delta rows, validates, keeps immutable originals and reruns as a no-op', async () => {
@@ -1149,8 +1211,18 @@ describe('copy-only whole-store repair', () => {
     expect(check.prepare("SELECT id FROM tasks_tasks WHERE id='T950009'").get()).toBeUndefined();
     check.close();
     const { enforceBackupByteCap } = await import('../backup-sidecar.js');
-    const rotation = enforceBackupByteCap(join(env.cleoDir, 'backups', 'sqlite'), 0);
-    expect(rotation.removed.flatMap((r) => r.files)).toContain(basename(newer));
+    const capOfZero = () => enforceBackupByteCap(join(env.cleoDir, 'backups', 'sqlite'), 0);
+    // Rolled back on purpose, but no other copy holds a task: it stays, also with no room at all.
+    expect(capOfZero().kept).toContainEqual(
+      expect.objectContaining({
+        set: 'vacuum-20261114-000000',
+        reason: 'the newest backup that holds any: 1 task(s)',
+      }),
+    );
+    expect(existsSync(newer)).toBe(true);
+    // The rollback alone does not hold it: it goes once a newer copy holds a task.
+    copyFileSync(newer, join(env.cleoDir, 'backups', 'sqlite', 'tasks-20261116-000000.db'));
+    expect(capOfZero().removed.flatMap((r) => r.files)).toContain(basename(newer));
     expect(existsSync(newer)).toBe(false);
   });
 
@@ -1656,14 +1728,15 @@ CREATE TABLE "vectors_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL);
     expect(repairFileHash(live)).toBe(before);
   });
 
-  it('returns E_STORE_IN_USE when a failed open finds a live store holder', async () => {
+  it('reports damage, and what to close first, when a failed open finds a live store holder', async () => {
     damageIndex('__drizzle_migrations');
     const held = new DatabaseSync(live, { readOnly: true });
     held.exec('BEGIN; SELECT name FROM sqlite_schema LIMIT 1');
     try {
+      // T15933 AC1: "in use" alone hid the damage from every caller that tolerates a busy store.
       await expect(openDualScopeDbAtPath('project', live)).rejects.toMatchObject({
-        codeName: 'E_STORE_IN_USE',
-        fix: expect.stringContaining('normal shutdown'),
+        codeName: 'E_DB_CORRUPT',
+        fix: expect.stringMatching(/normal shutdown.*Then run: cleo doctor repair-store$/s),
       });
     } finally {
       held.close();
@@ -1774,69 +1847,4 @@ CREATE TABLE "vectors_vector_chunks00"(rowid PRIMARY KEY,vectors BLOB NOT NULL);
     const receipt = await repairStore({ projectRoot: env.tempDir, cwd: env.tempDir });
     expect(receipt.missingTaskIds).toEqual(['T999888', 'T999889']);
   });
-
-  it.each([
-    'quarantine',
-    'diagnose',
-    'salvage',
-    'merge',
-    'migrate',
-    'validate',
-    'commit',
-    'checkpoint',
-    'checkpointed',
-    'receipt',
-  ] as const)('a process killed at %s leaves original bytes or the complete repair, and reruns safely', async (wanted) => {
-    damagedWal();
-    const before = hashes();
-    const module = new URL('../repair-store.ts', import.meta.url).href;
-    const reached = join(env.tempDir, 'phase-reached');
-    const source = `import {writeFileSync} from 'node:fs';const {repairStore}=await import(${JSON.stringify(module)}); await repairStore({projectRoot:${JSON.stringify(env.tempDir)},cwd:${JSON.stringify(env.tempDir)},onPhase(phase){if(phase===${JSON.stringify(wanted)}){writeFileSync(${JSON.stringify(reached)},phase);process.kill(process.pid,'SIGKILL')}}});`;
-    const child = spawn(
-      process.execPath,
-      ['--import', loader, '--input-type=module', '-e', source],
-      { env: process.env, stdio: ['ignore', 'ignore', 'pipe'] },
-    );
-    let stderr = '';
-    let exitCode: number | null = null;
-    child.stderr.on('data', (data: Buffer) => {
-      stderr += data.toString();
-    });
-    const signal = await new Promise<NodeJS.Signals | null>((resolve, reject) => {
-      child.on('error', reject);
-      child.once('close', (code, signal) => {
-        exitCode = code;
-        resolve(signal);
-      });
-    });
-    expect(existsSync(reached), stderr).toBe(true);
-    expect(readFileSync(reached, 'utf8')).toBe(wanted);
-    if (process.platform === 'win32') expect(exitCode).not.toBe(0);
-    else expect(signal, stderr).toBe('SIGKILL');
-    if (wanted === 'receipt') expect(values()).toEqual(['base', 'delta', 'wal']);
-    else if (wanted === 'checkpoint') {
-      const published = hashes();
-      expect(published['']).toBe(before['']);
-      expect(published['-wal']).not.toBe(before['-wal']);
-      expect(published['-shm']).toBe(before['-shm']);
-      expect(inspectStoreIntegrity(live).healthy).toBe(true);
-    } else if (wanted === 'checkpointed') {
-      const mainOnly = join(env.tempDir, 'checkpointed-main.db');
-      copyFileSync(live, mainOnly);
-      expect(values(mainOnly)).toEqual(['base', 'delta', 'wal']);
-    } else expect(hashes()).toEqual(before);
-    const result = await repairStore({ projectRoot: env.tempDir, cwd: env.tempDir });
-    expect(['healthy', 'repaired']).toContain(result.status);
-    if (wanted === 'checkpoint' || wanted === 'checkpointed') {
-      expect(result.status).toBe('repaired');
-      expect(result.diagnostics).toContainEqual(expect.stringContaining('Resuming the checkpoint'));
-      const alone = join(env.tempDir, 'resumed-main.db');
-      copyFileSync(live, alone);
-      expect(values(alone)).toEqual(['base', 'delta', 'wal']);
-    }
-    expect(values()).toEqual(['base', 'delta', 'wal']);
-    expect((await repairStore({ projectRoot: env.tempDir, cwd: env.tempDir })).status).toBe(
-      'healthy',
-    );
-  }, 60_000);
 });

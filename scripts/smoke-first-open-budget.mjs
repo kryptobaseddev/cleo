@@ -399,7 +399,6 @@ export async function runFirstOpenBudgetSmoke(opts = {}) {
   const sandbox = mkdtempSync(join(tmpdir(), 'cleo-first-open-budget-'));
   try {
     const env = sandboxEnvironment(sandbox);
-    env.CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS = '1';
     env.CLEO_NO_UPDATE_NOTICE = '1';
 
     // Bootstrap the sandbox store with the built CLI so schema, project-id,

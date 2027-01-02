@@ -31,6 +31,14 @@ import { getErrorMessage } from '@cleocode/contracts';
 import { findOnPath } from '@cleocode/paths';
 import { spawnCli } from '../shared/cli-spawn.js';
 import { assertLeadToolsStrippable } from '../shared/lead-tool-strip.js';
+import { mergeSanitizedChildEnv } from '../shared/signing-env.js';
+import {
+  detachedOwnership,
+  endDetachedWorker,
+  envStrings,
+  trackedWorkerCommand,
+  trackedWorkerInstanceId,
+} from '../shared/tracked-worker.js';
 
 /** Default Gemini model for subagent spawns. */
 const DEFAULT_MODEL = 'gemini-2.5-pro';
@@ -92,7 +100,9 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
    */
   async spawn(context: SpawnContext): Promise<SpawnResult> {
     assertLeadToolsStrippable('gemini-cli', this.leadToolStrip, context);
-    const instanceId = `gemini-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    const trackedId = trackedWorkerInstanceId(context.options);
+    const instanceId =
+      trackedId ?? `gemini-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
     const startTime = new Date().toISOString();
 
     try {
@@ -115,17 +125,28 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
       // --yolo: non-interactive batch mode (auto-approve all actions)
       // --model: select the Gemini model variant
       // Prompt is supplied via stdin (pipe)
-      const args = ['--yolo', '--model', model];
+      const workerEnv = mergeSanitizedChildEnv(process.env, envStrings(context.options));
+      const run = trackedWorkerCommand(
+        'gemini',
+        ['--yolo', '--model', model],
+        trackedId,
+        workerEnv,
+      );
       const spawnOpts: SpawnOptions = {
         detached: true,
         stdio: ['pipe', 'ignore', 'ignore'],
+        env: workerEnv,
       };
 
       if (context.workingDirectory) {
         spawnOpts.cwd = context.workingDirectory;
       }
 
-      const child = spawnCli('gemini', args, spawnOpts);
+      const child = spawnCli(run.command, run.args, spawnOpts);
+      // A missing CLI is reported below; without a listener the event would end this process.
+      child.on('error', () => undefined);
+      child.stdin?.on('error', () => undefined);
+      if (child.pid === undefined) throw new Error('The gemini CLI did not start.');
 
       // Write the prompt to stdin then close so the CLI receives it.
       if (child.stdin) {
@@ -135,13 +156,11 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
 
       child.unref();
 
-      if (child.pid) {
-        this.processMap.set(instanceId, {
-          pid: child.pid,
-          taskId: context.taskId,
-          startTime,
-        });
-      }
+      this.processMap.set(instanceId, {
+        pid: child.pid,
+        taskId: context.taskId,
+        startTime,
+      });
 
       child.on('exit', () => {
         this.processMap.delete(instanceId);
@@ -153,6 +172,7 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
         providerId: 'gemini-cli',
         status: 'running',
         startTime,
+        ownership: detachedOwnership(child.pid),
       };
     } catch (error) {
       console.error(`[GeminiCliSpawnProvider] Failed to spawn: ${getErrorMessage(error)}`);
@@ -201,7 +221,7 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
   /**
    * Terminate a running spawn by instance ID.
    *
-   * Sends SIGTERM to the tracked process. If the process is not found
+   * Sends SIGTERM to the worker's process group. If the process is not found
    * or has already exited, this is a no-op.
    *
    * @param instanceId - ID of the spawn instance to terminate
@@ -210,11 +230,7 @@ export class GeminiCliSpawnProvider implements AdapterSpawnProvider {
     const tracked = this.processMap.get(instanceId);
     if (!tracked) return;
 
-    try {
-      process.kill(tracked.pid, 'SIGTERM');
-    } catch {
-      // Process may have already exited
-    }
+    endDetachedWorker(tracked.pid);
     this.processMap.delete(instanceId);
   }
 }

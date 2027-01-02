@@ -86,16 +86,16 @@
 </script>
 
 <svelte:head>
-  <title>BRAIN Causal Trace — CLEO Studio</title>
+  <title>Task blockers — CLEO Studio</title>
 </svelte:head>
 
 <section class="page">
   <header class="page-head">
     <div class="head-left">
-      <a class="back" href="/brain/overview">← Overview</a>
-      <h1 class="title">Causal reasoning</h1>
+      <a class="back" href="/tasks?view=kanban">← Tasks</a>
+      <h1 class="title">Task blockers</h1>
       <span class="subtitle">
-        Walk the blocker chain for a task — find the root cause that's gating progress
+        Enter a task ID to follow dependencies to the first blocker.
       </span>
     </div>
   </header>
@@ -110,7 +110,7 @@
       />
     </div>
     <Button variant="primary" type="submit" loading={loading}>
-      Trace causes
+      Trace blockers
     </Button>
   </form>
 

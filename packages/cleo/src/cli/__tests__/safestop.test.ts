@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { safestopCommand } from '../commands/safestop.js';
+import { assertKnownFlags } from '../lib/strict-args.js';
 
 describe('safestopCommand (native citty)', () => {
   it('exports a command with the correct name', () => {
@@ -21,19 +22,24 @@ describe('safestopCommand (native citty)', () => {
     expect((meta as { description: string }).description).toContain('Graceful shutdown');
   });
 
-  it('has --reason arg (shows usage on bare invocation instead of throwing)', () => {
+  it('has --reason arg, which is optional', () => {
     const args = safestopCommand.args as
       | Record<string, { type: string; required?: boolean }>
       | undefined;
     expect(args?.['reason']).toBeDefined();
     expect(args?.['reason'].type).toBe('string');
-    // required: false so bare `cleo safestop` shows help and exits 0 (T863)
+    // Bare `cleo safestop` shows help and exits 0 (T863); --handoff alone is a full call (T16408).
     expect(args?.['reason'].required).toBe(false);
   });
 
-  it('has --commit, --handoff, --no-session-end, --dry-run args', () => {
+  it('T16411: refuses the removed --commit by name', () => {
+    expect(() => assertKnownFlags(['--commit'], safestopCommand.args, 'safestop')).toThrow(
+      '--commit was removed',
+    );
+  });
+
+  it('has --handoff, --no-session-end, --dry-run args', () => {
     const args = safestopCommand.args as Record<string, { type: string }> | undefined;
-    expect(args?.['commit']).toBeDefined();
     expect(args?.['handoff']).toBeDefined();
     expect(args?.['no-session-end']).toBeDefined();
     expect(args?.['dry-run']).toBeDefined();

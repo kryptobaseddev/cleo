@@ -39,16 +39,23 @@ import type {
   PortableSectionBase,
   PortableTableComparison,
 } from '@cleocode/contracts';
+import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { extract as tarExtract, list as tarList } from 'tar';
 import { generateProjectHash } from '../nexus/hash.js';
 import { getCleoConfigDir, getCleoHome } from '../paths.js';
+import { captureProjectScope, worktreeScope } from '../project-scope.js';
 import {
   decryptFileStream,
   encryptedBundleVersion,
   STREAM_FORMAT_VERSION,
 } from './backup-crypto.js';
 import { type CredentialTargets, reentryFor, unsealCredentials } from './credential-transfer.js';
-import { allSections, computeManifestHash, PortableBundleError } from './portable-bundle.js';
+import {
+  allSections,
+  computeManifestHash,
+  NewerBundleError,
+  PortableBundleError,
+} from './portable-bundle.js';
 import {
   isUnderRoot,
   relocateDatabase,
@@ -59,6 +66,7 @@ import {
   countRows,
   GLOBAL_HOME_RULES,
   integrityCheck,
+  isDeviceOnlyPath,
   isGlobalRunPath,
   KEY_COUNT_TABLES,
   sha256File,
@@ -254,7 +262,21 @@ async function verifyStaged(stagingDir: string): Promise<PortableBundleManifest>
   if (!fs.existsSync(manifestPath)) {
     throw new PortableBundleError('E_BUNDLE_FORMAT', 'manifest.json is missing from the bundle');
   }
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as PortableBundleManifest;
+  let manifest: PortableBundleManifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as PortableBundleManifest;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    // @sync-invariant none:local-only A staged bundle that cannot be read is refused before any row changes.
+    throw new PortableBundleError('E_BUNDLE_FORMAT', 'manifest.json is not valid JSON');
+  }
+  if (
+    manifest.format === 'cleo-portable-bundle' &&
+    Number.parseInt(manifest.manifestVersion, 10) > 2
+  ) {
+    // @sync-invariant none:local-only A bundle of a newer CLEO is refused before any row changes.
+    throw new NewerBundleError(manifest.manifestVersion);
+  }
   if (manifest.format !== 'cleo-portable-bundle' || !manifest.manifestVersion?.startsWith('2.')) {
     throw new PortableBundleError(
       'E_BUNDLE_FORMAT',
@@ -587,6 +609,10 @@ function placeSection(
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     replacePortableFile(dst, { copyFrom: src });
   }
+  // A database in a folder that never leaves the device stays out too (T16694), of the checks as well.
+  plan.section.databases = plan.section.databases.filter(
+    (d) => !(isDeviceOnlyPath(d.relPath) && machineLocalFile?.(d.relPath) === 'skip'),
+  );
   for (const d of plan.section.databases) {
     const src = path.join(stagingDir, d.bundlePath);
     const dst = path.join(plan.destDir, d.relPath);
@@ -946,7 +972,7 @@ export async function importPortableBundle(
           } catch (err) {
             result.registry = {
               status: 'failed',
-              detail: `${err instanceof Error ? err.message : String(err)} — run \`cleo nexus projects register ${plan.destRoot}\``,
+              detail: `${err instanceof Error ? err.message : String(err)}. Check the identity at destinationRoot. From that project run \`cleo briefing\`, then \`cleo nexus projects list\`. Do not repeat the import.`,
             };
           }
         } else {
@@ -980,6 +1006,9 @@ export async function importPortableBundle(
       }
     }
     const result: PortableImportResult = {
+      ...(sections.some((s) => s.registry?.status === 'failed') && {
+        registrationFailed: true as const,
+      }),
       bundlePath: path.resolve(input.bundlePath),
       scope: manifest.backup.scope,
       sections,
@@ -1016,21 +1045,30 @@ export async function registerRelocatedProject(
   projectId: string | null,
   newRoot: string,
 ): Promise<NonNullable<PortableImportSectionResult['registry']>> {
-  const registry = await import('../nexus/registry.js');
-  if (projectId) {
-    const rows = await registry.nexusList();
-    const existing = rows.find((r) => r.projectId === projectId);
-    if (existing) {
-      if (existing.path === newRoot) {
-        return { status: 'unchanged', detail: `already registered at ${newRoot}` };
-      }
-      await registry.nexusMoveProject(projectId, newRoot);
-      return {
-        status: 'updated',
-        detail: `registry row ${projectId}: ${existing.path} -> ${newRoot}`,
-      };
+  // The first registry lookup opens the project store, even before nexusRegister binds it.
+  const root = fs.realpathSync(newRoot);
+  const scope = captureProjectScope(root, worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    if (projectId && readDeclaredProjectIdentity(root)?.projectId !== projectId) {
+      // @sync-invariant none:local-only The destination path must belong to the imported project before this device registers it.
+      throw new Error('Restored project identity does not match the bundle');
     }
-  }
-  await registry.nexusRegister(newRoot, { path: newRoot });
-  return { status: 'registered', detail: `registered ${newRoot}` };
+    const registry = await import('../nexus/registry.js');
+    if (projectId) {
+      const rows = await registry.nexusList();
+      const existing = rows.find((r) => r.projectId === projectId);
+      if (existing) {
+        if (existing.path === root) {
+          return { status: 'unchanged', detail: `already registered at ${root}` };
+        }
+        await registry.nexusMoveProject(projectId, root);
+        return {
+          status: 'updated',
+          detail: `registry row ${projectId}: ${existing.path} -> ${root}`,
+        };
+      }
+    }
+    await registry.nexusRegister(root, { path: root });
+    return { status: 'registered', detail: `registered ${root}` };
+  });
 }

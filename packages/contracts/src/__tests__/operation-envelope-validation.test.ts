@@ -60,6 +60,7 @@ function failureEnvelope(operation = 'tasks.frontier'): LAFSEnvelope {
 
 const frontierResult = {
   rootId: 'T10538',
+  pageInfo: { total: 0, ready: 0, blocked: 0, hasMore: false },
   groups: { ready: [], blocked: [], blockedBy: [] },
 };
 

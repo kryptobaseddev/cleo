@@ -126,7 +126,7 @@ export interface StubPruneResult {
 
 /** Build the WHERE clause shared by counting, sampling and deleting. */
 function ruleClause(rule: StubPruneRule): string {
-  return `(${rule.predicate}) AND length(COALESCE(narrative, '')) <= ${MAX_STUB_NARRATIVE} AND COALESCE(verified, 0) != 1 AND invalid_at IS NULL`;
+  return `(${rule.predicate}) AND length(COALESCE(narrative, '')) <= ${MAX_STUB_NARRATIVE} AND COALESCE(verified, 0) != 1 AND invalid_at IS NULL AND superseded_by IS NULL`;
 }
 
 /**
@@ -165,7 +165,9 @@ export function pruneObservationStubs(nativeDb: DatabaseSync, apply: boolean): S
   const countAll = (): number =>
     (
       nativeDb
-        .prepare('SELECT COUNT(*) AS c FROM main.brain_observations WHERE invalid_at IS NULL')
+        .prepare(
+          'SELECT COUNT(*) AS c FROM main.brain_observations WHERE invalid_at IS NULL AND superseded_by IS NULL',
+        )
         .get() as { c: number }
     ).c;
 
@@ -248,7 +250,8 @@ function matchingRule(narrative: string, title: string): string {
 
 /**
  * Restore only rows still bearing this quarantine receipt's timestamp.
- * Later invalidations or edits to authority are preserved by the precondition.
+ * Later invalidations or edits to authority are preserved by the precondition,
+ * and so is a row replaced since (`superseded_by`, T14732).
  *
  * @param nativeDb - Canonical project database handle.
  * @param receipt - Prior quarantine receipt with retained IDs and timestamp.
@@ -265,7 +268,7 @@ export function restoreObservationStubs(nativeDb: DatabaseSync, receipt: StubPru
   if (!receipt.quarantinedAt || !receipt.quarantinedIds?.length) return 0;
   let restored = 0;
   const statement = nativeDb.prepare(
-    'UPDATE main.brain_observations SET invalid_at = NULL WHERE id = ? AND invalid_at = ?',
+    'UPDATE main.brain_observations SET invalid_at = NULL WHERE id = ? AND invalid_at = ? AND superseded_by IS NULL',
   );
   nativeDb.exec('SAVEPOINT restore_observation_stubs');
   try {

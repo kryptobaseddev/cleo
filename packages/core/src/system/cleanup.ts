@@ -9,6 +9,7 @@ import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { pruneAuditLog } from '../audit-prune.js';
 import { loadConfig } from '../config.js';
 import { CleoError } from '../errors.js';
+import { readHeldBackups } from '../store/backup-sidecar.js';
 
 export interface CleanupResult {
   target: string;
@@ -18,6 +19,8 @@ export interface CleanupResult {
   prunedRows?: number;
   archivedRows?: number;
   archivePath?: string;
+  /** Backups old enough to go that stay, because no newer one holds their tasks (T16817). */
+  kept?: { id: string; reason: string }[];
 }
 
 // SSoT-EXEMPT:engine-migration-T1571
@@ -40,6 +43,7 @@ export async function cleanupSystem(
   let prunedRows: number | undefined;
   let archivedRows: number | undefined;
   let archivePath: string | undefined;
+  const kept: { id: string; reason: string }[] = [];
 
   switch (params.target) {
     case 'sessions': {
@@ -78,17 +82,29 @@ export async function cleanupSystem(
         for (const typeDir of readdirSync(backupBaseDir)) {
           const fullDir = join(backupBaseDir, typeDir);
           try {
+            const held = readHeldBackups(fullDir);
             for (const file of readdirSync(fullDir)) {
               if (file.endsWith('.meta.json')) {
                 const metaFilePath = join(fullDir, file);
                 try {
                   const meta = JSON.parse(readFileSync(metaFilePath, 'utf-8'));
+                  // T16713: a kept backup stays until it is released.
+                  if (meta.pinned === true || held.reason(meta.backupId) !== null) continue;
                   if (params.olderThan && meta.timestamp < params.olderThan) {
+                    const last = readdirSync(fullDir)
+                      .filter((name) => name.endsWith(`.${meta.backupId}`))
+                      .map((name) => held.lastContent(name))
+                      .find((reason) => reason !== null);
+                    if (last) {
+                      kept.push({ id: meta.backupId, reason: last });
+                      continue;
+                    }
                     items.push(file.replace('.meta.json', ''));
                     if (!dryRun) {
                       unlinkSync(metaFilePath);
                       for (const bf of readdirSync(fullDir)) {
-                        if (bf.includes(meta.backupId)) {
+                        // Not `includes`: `<id>-2` is another backup, which may be the one to keep.
+                        if (bf.endsWith(`.${meta.backupId}`)) {
                           try {
                             unlinkSync(join(fullDir, bf));
                           } catch {
@@ -149,5 +165,6 @@ export async function cleanupSystem(
     prunedRows,
     archivedRows,
     archivePath,
+    ...(kept.length > 0 ? { kept } : {}),
   };
 }

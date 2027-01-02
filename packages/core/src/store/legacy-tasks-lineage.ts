@@ -65,6 +65,7 @@ import { sanitizeMigrationStatements, stripSqlComments } from './migration-manag
 import { openCleoDbSnapshot } from './open-cleo-db.js';
 import { writePreRepairSnapshot } from './pre-repair-snapshot.js';
 import { markSuspect, touchSet } from './sync/structural.js';
+import { recordMigrationRun } from './worktree-build-guard.js';
 
 const log = getLogger('legacy-tasks-lineage');
 
@@ -402,6 +403,10 @@ export function rebuildLegacyTasksLineage(
     nativeDb.exec('PRAGMA ignore_check_constraints=OFF');
     if (fkWasOn) nativeDb.exec('PRAGMA foreign_keys=ON');
   }
+  recordMigrationRun(
+    nativeDb,
+    migrations.map((m) => m.name ?? ''),
+  );
 
   const dropped = toDrop.map((o) => o.name);
   log.warn(

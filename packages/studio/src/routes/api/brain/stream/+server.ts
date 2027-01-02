@@ -150,10 +150,10 @@ function initWatermarks(ctx: ProjectContext): WatermarkState {
 
       // Snapshot all current edge weights
       const edges = brainDb
-        .prepare('SELECT from_id, to_id, weight FROM brain_page_edges')
-        .all() as Array<{ from_id: string; to_id: string; weight: number }>;
+        .prepare('SELECT from_id, to_id, edge_type, weight FROM brain_page_edges')
+        .all() as Array<{ from_id: string; to_id: string; edge_type: string; weight: number }>;
       for (const e of edges) {
-        state.edgeWeights.set(`${e.from_id}|${e.to_id}`, e.weight);
+        state.edgeWeights.set(JSON.stringify([e.from_id, e.to_id, e.edge_type]), e.weight);
       }
     }
   } catch {
@@ -283,7 +283,7 @@ function detectEdgeWeightChanges(state: WatermarkState, ctx: ProjectContext): Br
       .all() as EdgeRow[];
 
     for (const row of rows) {
-      const key = `${row.from_id}|${row.to_id}`;
+      const key = JSON.stringify([row.from_id, row.to_id, row.edge_type]);
       const prevWeight = state.edgeWeights.get(key);
       if (prevWeight === undefined || prevWeight !== row.weight) {
         state.edgeWeights.set(key, row.weight);

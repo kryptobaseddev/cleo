@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Task } from '@cleocode/contracts';
 import { describe, expect, it } from 'vitest';
-import { LEAN_CHANGE_LINE } from '../lean-change.js';
+import { AGENT_SCRATCH_RULE, LEAN_CHANGE_LINE } from '../lean-change.js';
 import { buildSpawnPrompt } from '../spawn-prompt.js';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '..');
@@ -36,6 +36,7 @@ describe('ct-lean delivery (T13422)', () => {
     });
     expect(prompt).toContain('## Lean Change (ct-lean)');
     expect(prompt).toContain(LEAN_CHANGE_LINE);
+    expect(prompt).toContain(AGENT_SCRATCH_RULE);
   });
 
   it('keeps the never-cut list in the spawn line', () => {

@@ -1,6 +1,7 @@
 /**
  * `cleo hook subagent-start --provider claude-code`: give each subagent
- * its own CLEO identity (T15242) and ct-lean rules (T13667).
+ * its own CLEO identity (T15242), ct-lean rules (T13667) and the scratch
+ * folder rule (T16368).
  *
  * Session-start context reaches the main thread only, so a subagent spawned
  * through the harness (Claude Code's Agent tool) runs without the lean rules
@@ -114,7 +115,9 @@ export async function subagentStartHook(
     const block = lean.buildLeanChangeBlock(level);
     if (block) context.push(block);
   }
-  if (!context.length) return '';
+  if (!context.length && !agentId) return '';
+  const { AGENT_SCRATCH_RULE } = await import('@cleocode/core/orchestration/lean-change.js');
+  context.push(AGENT_SCRATCH_RULE);
   const answer: HookJsonValue = {
     hookSpecificOutput: { hookEventName: 'SubagentStart', additionalContext: context.join('\n\n') },
   };

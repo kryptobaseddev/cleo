@@ -11,7 +11,8 @@ import type {
   FetchedBrainEntry,
 } from '@cleocode/contracts';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
-import { getBrainAccessor } from '../../store/memory-accessor.js';
+import { BrainDataAccessor, getBrainAccessor } from '../../store/memory-accessor.js';
+import type { NodeSQLiteDatabase } from '../../store/sqlite.js';
 import { withIsoDates } from '../brain-dates.js';
 import { scheduleRetrievalTelemetry } from './telemetry.js';
 import { parseIdPrefix } from './timeline.js';
@@ -35,14 +36,18 @@ import { parseIdPrefix } from './timeline.js';
 export async function fetchBrainEntries(
   projectRoot: string,
   params: FetchBrainEntriesParams,
+  snapshot?: NodeSQLiteDatabase,
 ): Promise<FetchBrainEntriesResult> {
   const scope = captureProjectScope(projectRoot, worktreeScope.getStore());
-  return worktreeScope.run(scope, () => fetchBrainEntriesScoped(scope.worktreeRoot, params));
+  return worktreeScope.run(scope, () =>
+    fetchBrainEntriesScoped(scope.worktreeRoot, params, snapshot),
+  );
 }
 
 async function fetchBrainEntriesScoped(
   projectRoot: string,
   params: FetchBrainEntriesParams,
+  snapshot?: NodeSQLiteDatabase,
 ): Promise<FetchBrainEntriesResult> {
   const { ids } = params;
 
@@ -50,7 +55,7 @@ async function fetchBrainEntriesScoped(
     return { results: [], notFound: [], tokensEstimated: 0 };
   }
 
-  const accessor = await getBrainAccessor(projectRoot);
+  const accessor = snapshot ? new BrainDataAccessor(snapshot) : await getBrainAccessor(projectRoot);
 
   // Group IDs by type prefix
   const decisionIds: string[] = [];
@@ -123,7 +128,7 @@ async function fetchBrainEntriesScoped(
   }
 
   // Retrieval logging (non-blocking); the fetched rows are never written.
-  if (results.length > 0) {
+  if (!snapshot && results.length > 0) {
     const fetchedIds = results.map((r) => r.id);
     await scheduleRetrievalTelemetry(
       projectRoot,

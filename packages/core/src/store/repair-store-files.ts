@@ -10,10 +10,12 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   statSync,
   writeSync,
 } from 'node:fs';
+import { userInfo } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import type { StoreRepairFile } from '@cleocode/contracts/db-recovery.js';
@@ -23,6 +25,7 @@ import { allocateScratch, releaseScratch } from '../paths.js';
 import { macProbeWarnings } from '../worktree/in-use-probe.js';
 import { isLocked } from './lock.js';
 import {
+  copyingInto,
   copyRepairOriginals,
   openCleoDbSnapshot,
   REPAIR_SIDECARS,
@@ -121,11 +124,19 @@ class StoreInspectionPending extends Error {
  * Prove quiescence without SQLite-opening the damaged file. Wait at most 15 seconds
  * for CLEO teardown or incomplete handle probes to resolve, rechecking every handle and lock.
  * Persistent holders or unknown inspections return E_STORE_IN_USE with a shutdown fix.
+ * `holderWaitMs` shortens only the wait for a proven holder: an ordinary open must not
+ * wait 15 seconds for a daemon that stays (T15933).
  * The first-open lock and restore marker must remain held throughout the wait.
  */
-export async function assertRepairQuiescent(target: string, diagnostics: string[]): Promise<void> {
-  const deadline = Date.now() + 15_000;
+export async function assertRepairQuiescent(
+  target: string,
+  diagnostics: string[],
+  holderWaitMs = 15_000,
+): Promise<void> {
+  const started = Date.now();
+  const deadline = started + 15_000;
   let waited = false;
+  let lastHolder = '';
   for (;;) {
     try {
       await checkRepairQuiescent(target, diagnostics, deadline);
@@ -140,6 +151,13 @@ export async function assertRepairQuiescent(target: string, diagnostics: string[
         pid,
         command: readProcessArgs(pid),
       }));
+      const describe = (list: typeof holders): string =>
+        list
+          .map(
+            ({ pid, command }) =>
+              `pid ${pid} (${command === null ? 'command unavailable' : redactCommandLine(command)})`,
+          )
+          .join(', ');
       const cleoOnly =
         holders.length > 0 &&
         holders.every(
@@ -154,18 +172,15 @@ export async function assertRepairQuiescent(target: string, diagnostics: string[
         holders.every(({ command }) => command === null || command.endsWith('<defunct>'));
       if (
         (error instanceof StoreInspectionPending || cleoOnly || exiting) &&
-        Date.now() < deadline
+        Date.now() < (error instanceof StoreHolder ? started + holderWaitMs : deadline)
       ) {
         waited = true;
+        if (error instanceof StoreHolder) lastHolder = describe(holders);
         await setTimeout(Math.min(200, Math.max(1, deadline - Date.now())));
         continue;
       }
-      const who = holders
-        .map(
-          ({ pid, command }) =>
-            `pid ${pid} (${command === null ? 'command unavailable' : redactCommandLine(command)})`,
-        )
-        .join(', ');
+      // A last probe cut short by the deadline must not lose the holder already seen.
+      const who = describe(holders) || lastHolder;
       // @sync-invariant none:local-only unproved local quiescence prevents publication
       throw new CleoError(
         ExitCode.LOCK_TIMEOUT,
@@ -180,17 +195,135 @@ export async function assertRepairQuiescent(target: string, diagnostics: string[
   }
 }
 
+/**
+ * Who has a store open (T16479). `free`: nobody. `held`: a process that was
+ * seen. `unseen`: nobody was seen, but others may write the store and their
+ * processes do not show. `unknown`: the check itself did not succeed.
+ */
+export type StoreHolderAnswer =
+  | { readonly state: 'free' }
+  | {
+      readonly state: 'held' | 'unseen' | 'unknown';
+      readonly reason: string;
+      readonly fix?: string;
+    };
+
+/**
+ * Whether a group may have members besides this user. Linux gives most users a
+ * group of their own, so its permissions grant nobody else anything.
+ */
+function groupIsShared(gid: number): boolean {
+  if (process.platform !== 'linux') return true;
+  try {
+    const me = userInfo().username;
+    const rows = (file: string) =>
+      readFileSync(file, 'utf8')
+        .split('\n')
+        .map((line) => line.split(':'));
+    const group = rows('/etc/group').find((row) => Number(row[2]) === gid);
+    if (!group || group[0] !== me) return true;
+    return (
+      (group[3] ?? '').split(',').some((name) => name !== '' && name !== me) ||
+      rows('/etc/passwd').some((row) => row.length > 3 && Number(row[3]) === gid && row[0] !== me)
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Why a process outside our view could be writing to the store, or null when none
+ * could. Without root, lsof and /proc show only this user's processes, and
+ * /proc shows nothing of other containers. So seeing nobody proves something
+ * only for files that this user alone can write: they are ours, and group and
+ * others may not write them or cannot pass a folder above them. A process that
+ * can only read keeps the old file open and loses nothing (0644 is enough).
+ *
+ * Limits: writers that an ACL lets in, root, and on Linux processes of the same
+ * user in another container are not seen and not reported here. The restore
+ * keeps raw copies of the replaced files in every case.
+ *
+ * @param files - The store file and its existing sidecars.
+ */
+export function unseenHolderReason(files: readonly string[]): string | null {
+  // Windows refuses an exclusive open whoever holds the file; root's lsof sees every process.
+  if (process.platform === 'win32' || (process.platform === 'darwin' && process.getuid?.() === 0))
+    return null;
+  const me = process.getuid?.();
+  const shared = new Map<number, boolean>();
+  const groupHas = (gid: number, mode: number, bits: number): boolean => {
+    if ((mode & bits) === 0) return false;
+    const known = shared.get(gid) ?? groupIsShared(gid);
+    shared.set(gid, known);
+    return known;
+  };
+  for (const file of files.map((f) => realpathSync(f))) {
+    const { uid, gid, mode } = statSync(file);
+    if (uid !== me)
+      return `${file} belongs to another user (uid ${uid}), whose processes are not visible`;
+    if ((mode & 0o002) === 0 && !groupHas(gid, mode, 0o020)) continue;
+    let folder = dirname(file);
+    let reachable = true;
+    for (;;) {
+      const dir = statSync(folder);
+      const foreignOwner = dir.uid !== me && dir.uid !== 0 && (dir.mode & 0o100) !== 0;
+      if ((dir.mode & 0o001) === 0 && !groupHas(dir.gid, dir.mode, 0o010) && !foreignOwner) {
+        reachable = false;
+        break;
+      }
+      if (dirname(folder) === folder) break;
+      folder = dirname(folder);
+    }
+    if (reachable)
+      return `other users can write to ${file} (mode ${(mode & 0o777).toString(8).padStart(4, '0')}), and their processes are not visible`;
+  }
+  return null;
+}
+
+/**
+ * Ask the operating system who has a store open, without opening it with
+ * SQLite: nothing is written, and a damaged store can be asked about (T16479).
+ * A holder that is seen is named with its pid and command.
+ *
+ * @param target - The store file; its sidecars are included.
+ * @param holderWaitMs - How long to wait for a CLEO process that is ending.
+ * @throws {CleoError} `E_STORE_COPY_FAILED` when the disk takes no private copy.
+ */
+export async function probeStoreHolders(
+  target: string,
+  holderWaitMs?: number,
+): Promise<StoreHolderAnswer> {
+  try {
+    await assertRepairQuiescent(target, [], holderWaitMs);
+    const unseen = unseenHolderReason(REPAIR_SIDECARS.map((s) => target + s).filter(existsSync));
+    return unseen === null ? { state: 'free' } : { state: 'unseen', reason: unseen };
+  } catch (error) {
+    // The disk did not take the copy: that says nothing about holders (T16490).
+    if (error instanceof CleoError && error.codeName === 'E_STORE_COPY_FAILED') throw error;
+    const reason = (error instanceof Error ? error.message : String(error)).replace(
+      /^E_STORE_IN_USE: /,
+      '',
+    );
+    const held = error instanceof CleoError && error.cause instanceof StoreHolder;
+    const fix = error instanceof CleoError ? error.fix : undefined;
+    return { state: held ? 'held' : 'unknown', reason, ...(fix ? { fix } : {}) };
+  }
+}
+
 /** Check every OS handle before copying lease rows; teardown polling never recopies a large store. */
 async function checkRepairLeases(target: string, diagnostics: string[]): Promise<void> {
   // The first-open lock is ours; the ordinary writer lock must be unheld.
   if (await isLocked(target))
     // @sync-invariant none:local-only an existing CLEO writer excludes local store replacement
     throw new StoreHolder([], 'Another CLEO writer holds the store lock');
-  const scratch = allocateScratch({ owner: 'store/repair-store-files', purpose: 'lease-copy' });
+  const sources = REPAIR_SIDECARS.map((s) => target + s);
+  const scratch = copyingInto(sources, () =>
+    allocateScratch({ owner: 'store/repair-store-files', purpose: 'lease-copy' }),
+  );
   let held: ReturnType<typeof foreignWriterLeases> = [];
   try {
     const copy = join(scratch, 'lease.db');
-    copyRepairOriginals(target, copy);
+    copyingInto(sources, () => copyRepairOriginals(target, copy));
     try {
       held = foreignWriterLeases(copy);
     } catch (error) {
@@ -319,7 +452,8 @@ async function checkRepairQuiescent(
     ...new Set(records.filter((line) => line.startsWith('p')).map((line) => Number(line.slice(1)))),
   ];
   if (
-    (probe.status !== 0 && !(probe.status === 1 && records.length === 0)) ||
+    // lsof also exits 1 beside a complete listing when one path, such as a replaced WAL, has no opener.
+    (probe.status !== 0 && probe.status !== 1) ||
     unexpected ||
     records.some((line) => !/^(?:p[1-9]\d*|f(?!NOFD)\S+)$/.test(line)) ||
     (records.length > 0 && pids.length === 0) ||

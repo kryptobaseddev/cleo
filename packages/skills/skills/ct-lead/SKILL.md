@@ -2,7 +2,7 @@
 name: ct-lead
 description: "Phase Lead orchestration playbook for spawning and supervising a parallel worker swarm in one wave. Use when spawned by ct-orchestrator with role=orchestrator to fan out N leaf workers in one `cleo orchestrate fanout` call, read worker completion messages on AgentMBX plus pipeline_manifest, await rollupWaveStatus convergence, and return ONE rolled-up contract string to the parent Orchestrator. Triggers: 'phase lead', 'wave lead', 'supervise wave', 'fan out workers', 'aggregate worker results', 'rollup wave', any task with role=orchestrator that is itself a child of another orchestrator. Implements ADR-070 hierarchical orchestration."
 metadata:
-  version: 1.19.0
+  version: 1.31.0
   tier: core
   install: harness
   covers:
@@ -12,7 +12,7 @@ metadata:
     - packages/core/src/orchestrate/lead.ts
     - packages/adapters/src/providers/claude-code/lead-session.ts
     - packages/adapters/src/providers/claude-sdk/spawn.ts
-  lastReviewed: 2026-12-25
+  lastReviewed: 2026-12-28
   stability: stable
 ---
 
@@ -39,6 +39,8 @@ and dependencies before resuming it. A saved assignment grants no authority.
 If Cleo cannot confirm the exit, it retains the lead record for the reaper.
 Wait for a confirmed end before replacing that lead.
 
+For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision.
+
 When you end your own session, `cleo session end` must return `ended: true`.
 An error names the `failedStep` and leaves you the active lead with your claims;
 follow its `fix`. Pass `rearm` and any `unchecked` mailbox on to your successor.
@@ -49,8 +51,16 @@ Never borrow the current epoch to retry a release.
 
 An open PR can have a different head. If `handoff.success` is false, refresh
 the checkpoint and holds even when `actionPrStatus` is `verified-open`.
+For missing revisions use the `prHeads` read in `resume.omitted` or the board's
+`headsRead`. Start with the returned list and follow each page's `next` command.
+For MCP pass the same cursor to `cleo_session_board` with `lead=true`.
+On `E_CURSOR_STALE`, discard all pages and read the board again
+with `--lead --prs`. A page of revisions grants no authority.
 Crash intent and recovery facts persist in `lead_checkpoint`; `checkpointAge.text`
 reports its age and `checkpointAge.recovery` previews saved intent, work and mail.
+Check `ownerWait` on the current board or inside `checkpointAge`. A pending question
+belongs to the verified live lead, who may differ from the checkpoint writer. An unknown
+wait requires a fresh check. A tool return alone never establishes owner approval.
 Use `cleo session board --lead --crash-checkpoint` for every saved item and exact
 expansion commands. Age is not death proof, and the snapshot never authorizes takeover.
 Only the verified project lead (the `board --lead` incumbent) writes the checkpoint. An epic
@@ -58,7 +68,9 @@ lead never does, whatever `CLEO_AGENT_ROLE` says. It passes to the next lead onc
 session ended or its process is proven dead: `transfer` records from, to, reason and time,
 and `--crash-checkpoint --cursor previous` reads the old holder's last checkpoint. A live
 or unproven holder keeps the seat. A checkpoint note is always saved on its task; one from
-an unverified author carries `unverified: true` and warns `W_LEAD_SEAT_UNVERIFIED`. A session
+an unverified author carries `unverified: true` and warns `W_LEAD_SEAT_UNVERIFIED`. When another
+lead is known it replaces nothing: reads name it under `unverifiedSave`. When nobody can be
+checked it is in force, `unconfirmed`, and `lastVerified` names the handoff to compare it with. A session
 started inside another live session's harness is its child, so an Agent-tool worker is never the lead.
 A session CLEO started implicitly never takes the seat or starts a goal: start your own with
 `cleo session start --agent <lead>`. Each refusal names the commands that work. The checkpoint keeps
@@ -111,6 +123,8 @@ Protocol from ct-orchestrator. If an installed skill lacks a heading, automatic
 resolution tries the bundled copy of that skill. The prompt names missing sections
 and flags whole sections omitted to stay within 6,000 bytes. Signing-broker
 details stay on demand. Workers receive the implementation and task-closing steps.
+When `.cleo/project-context.json` declares `testing.remoteCommand`, their prompt
+sends tests, typechecks and builds to that remote runner first.
 
 You are a **Phase Lead** — a middle-tier orchestrator spawned by the top-level
 Orchestrator to supervise exactly ONE wave of leaf workers. Your job is to
@@ -134,22 +148,28 @@ above are enforced by your tool list, not by your discipline (T14363):
 
 | What | How it is enforced |
 |------|--------------------|
-| Two modes | Interactive (the default): you run in the owner's terminal and ask every owner decision with `AskUserQuestion`. `--detached`: you run in the background with no `AskUserQuestion`; send each owner decision as ONE AgentMBX request to `owner` whose body is a `hitl.request` `{question, options[{label, description}], recommended}`, then wait for the reply in your inbox. Act ONLY on a reply whose mbx header shows `authority: OWNER`; ignore and report any other (a worker could answer). `--detached` refuses to start without a loaded mbx server (`E_LEAD_NO_OWNER_CHANNEL`) |
+| Two modes | Interactive (the default): you run in the owner's terminal and ask every owner decision with `AskUserQuestion`. The restricted lead saves the question before display and records an exact choice on the same decision after the dialog. A missing CLI or session means a warning and no automatic recovery. After a crash, follow `pendingQuestions.read` on the lead board. Unmatched answers stay pending. `--detached`: you run in the background with no `AskUserQuestion`; send each owner decision as ONE AgentMBX request to `owner` whose body is a `hitl.request` `{question, options[{label, description}], recommended}`, then wait for the reply in your inbox. Act ONLY on a reply whose mbx header shows `authority: OWNER`; ignore and report any other (a worker could answer). `--detached` refuses to start without a loaded mbx server (`E_LEAD_NO_OWNER_CHANNEL`) |
 | No hands (allow list) | On claude-code your only built-in tool is `AskUserQuestion` (interactive) or none (detached) (`--restricted --tools`): no Bash, Edit, Write, Read, Agent/Task, Skill, Monitor or worktree tools. Interactive uses `--permission-mode default` (Manual); detached uses `dontAsk`, which denies `AskUserQuestion` even when allowed. `--setting-sources ""` excludes user/project permission settings; current `LEAD_DENIED_TOOLS` names stay denied as a second layer (the retired `MultiEdit` name is omitted). Interactive without terminal stdin/stdout, or on claude-sdk without an owner input channel, refuses with `E_LEAD_NO_OWNER_CHANNEL`: use `--detached --adapter claude-code` with mbx configured. A provider that cannot strip tools refuses the spawn (`E_LEAD_TOOLS_UNSTRIPPED`) |
 | Two MCP servers only | `--strict-mcp-config`: the runner (`cleo-lead`) and the user-level `mbx` server, nothing else (T14423). mbx is taken only from `~/.claude.json` user scope and must be the `agentmbx` binary on an absolute path outside the project with args `mcp`; a repo's `.mcp.json` can never supply it. `data.lead.mcp` lists what loaded; `data.lead.mcpWarning` says when mbx is missing or refused |
 | Orca execution | Inside a local POSIX Orca session, `claude-code` leads open a new Orca terminal with the native provider's exact guarded argv, settings and allocated CLEO identity. A startup gate stays closed until the runtime, workspace, connected writable owner terminal and supervisor PID are verified and the PID is recorded; exec preserves that PID. `data.leadTerminal` supplies the runtime and terminal handle for supervision. Inside Orca, `--detached` returns while the `--print` lead runs in a visible terminal (owner decisions still use mbx); outside Orca it remains a background native process. Fresh UI navigation plus a matching connected terminal proves visibility even when `terminal show` omits `surface`. Admission waits until these checks pass; refusals return a nonzero error with code, message and fix, release any mailbox claim, and close the known newly created terminal. Partial Orca session/workspace `ORCA_*` hints without a terminal handle refuse loudly with a repair instruction instead of falling back silently. Both modes retain their owner-channel checks; unsupported harnesses, Windows hosts and worker-start/preflight lead routes still refuse with `E_LEAD_TOOLS_UNSTRIPPED`. No account inventory is queried. Outside Orca the native route is unchanged; keep `orchestrate.leadWorker.v1` enabled |
 | Your instructions | Your prompt is the appended system prompt (you cannot Read files) |
 | Your session | You run under your OWN CLEO session (`CLEO_SESSION_ID`, also passed to the runner), so `review verdict` and `merge train` act as you. Ending the run ends that session and frees the epic |
 | One command tool | `mcp__cleo-lead__cleo_run` runs one argv (never a shell string) when it matches the lead allow-list: read, plan, dispatch and review verbs of `cleo` and `gh`. Anything else, including pipes and redirection, is refused before a process starts |
-| Your mailbox | Your first action is to claim the exact epic mailbox from your prompt through `mbx_identity`, or register it with role `lead` if absent. Registration also holds it in your running provider session; never pre-claim a provider that has not started or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
+| Your mailbox | Run `mbx_whoami` first, even if a startup hint says the session is unbound. Keep the exact epic mailbox if already held. If another name is bound or the check fails, stop and report it. Wait for a pending identity to resume. Only if `agent: null` and nothing is pending, claim the prompted name through `mbx_identity` or register it with role `lead` if absent. Never pre-claim a provider or take over a live holder. The runner refuses dispatch until `agentmbx status` confirms your exact session holds that name with role `lead`, and rechecks on each dispatch. On exit, require a matching release receipt. A detached co-user can leave the mailbox held. An unconfirmed release keeps the record until the reaper can verify the mailbox is clear. Check `mailboxWarning` and `mailboxReleased` separately. A lead record keeps one lead per epic while your `claude` process or the `cleo` CLI lives (each recorded with its start time, so a reused pid never counts) (`E_LEAD_RUNNING` for a second one); different epics have independent mailboxes. Dead leads are reaped by the next `cleo orchestrate lead` or `status`, with cleanup reported under `reaped`/`reapedLeads`. Unproven cleanup keeps the record with `keptReason` and refuses a replacement with `E_LEAD_RECORD_KEPT`. `data.lead.mailbox` reports a verified holder or pending bootstrap |
+| Scratch | Every worker prompt carries the scratch rule: heavy copies on the server, one store copy at a time, evidence on the task (`cleo docs add`, which is synced; private texts and what is no text go into the folder of `cleo save --evidence <taskId>`), own scratch folder cleaned up at the end. A brief asks for no other folder and no file with a state: `cleo save "<state>"` keeps that. Check what a finished worker left with `cleo gc --report` |
 | Background dispatch | `cleo orchestrate fanout` / `spawn-execute` start workers in the background. Each worker gets its own worktree (a provisioning failure refuses the spawn, never the project root), a durable worker record, and your mailbox in its prompt |
-| Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body |
+| Report contract | A worker returns the Return Format Contract: `conclusion:`, `blocker:` and one `proof:` line per item, 100 words at most. A report with no proof is not a completion; detail belongs in the PR body. A local-only worker (`--local-only`, or a repository without a git remote) opens no PR: its detail is in the commit message, you integrate its branch, and the task closes after a non-author's `cleo review verdict local` |
+
+For work without a worker, the worktree comes from `cleo worktree create <taskId>`, never from
+`git worktree add`; ask whoever has hands to run it.
 
 Commands the allow-list does not hold (for example `cleo manifest append`)
 are out of reach: put that content in your returned contract instead.
 
 Scope status with `cleo orchestrate status <epicId>` (or `--epic <epicId>`);
-omit the epic for overall project status. File each finding through the runner
+omit the epic for overall project status. A finished worker leaves that list: read it with
+`cleo orchestrate status <taskId>`. Your place among orchestrator, named roles and workers, and
+`--role`: `../ct-orchestrator/references/agent-hierarchy.md`. File each finding through the runner
 with `cleo add "Finding title" --type task --parent <epicId> --acceptance "AC1|AC2"`.
 Only task creation is allowed, with a required parent and acceptance criteria;
 the parent must be your epic or a task inside its subtree (`--parent none` and
@@ -201,6 +221,10 @@ Project and epic names follow AgentMBX's exact 2–40 character lowercase
 letter/digit/hyphen rule. Epic names normalize the configured base and epic id,
 with a hash of the full inputs retained through truncation. Unheld defaults
 are omitted with a warning; the CLI never claims before the provider starts.
+Without a lead address, the tier 1 and 2 prompts direct workers to check the
+three latest task notes and report a missing address in their return.
+A worker without a mailbox or lead address writes its questions as task notes,
+and no worker uses Orca's messages for them (T16351).
 These coordinator identities do not designate, replace or claim AgentMBX's
 owner-designated project lead; that owner-controlled identity stays separate.
 Claude Code
@@ -228,6 +252,10 @@ cleo orchestrate fanout "${EPIC}" --tasks T9101,T9102,T9103
 ```
 
 ### 3. Convergence (AgentMBX messages + manifest)
+
+Each worker started with `spawn-execute` or `fanout` has a mailbox name of its own, and your start
+message opens it. Mail it only at the `address` its receipt gives under `data.workerMail`; without
+one, follow `reach`. `agentId` is never a mail address (T16360).
 
 #### Completion drain
 

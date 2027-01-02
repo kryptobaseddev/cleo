@@ -46,7 +46,26 @@ describe('createClaimHeartbeat (T12502)', () => {
       response(true),
     );
     expect(res.success).toBe(true);
-    expect(renew).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'ses-a' }), 'ses-a');
+    expect(renew).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'ses-a' }),
+      'ses-a',
+      expect.any(AbortSignal),
+    );
+  });
+
+  it('T15902 does not renew a lease after observing or switching sessions on resume', async () => {
+    const renew = vi.fn(async () => undefined);
+    for (const sessionId of ['ses-a', 'ses-b']) {
+      const resume = {
+        ...request('mutate', 'ses-a'),
+        domain: 'session' as const,
+        operation: 'resume',
+        params: { sessionId },
+      };
+      const result = await createClaimHeartbeat(renew)(resume, async () => response(true));
+      expect(result.success).toBe(true);
+    }
+    expect(renew).not.toHaveBeenCalled();
   });
 
   it('does not renew on failed mutations or unbound calls', async () => {

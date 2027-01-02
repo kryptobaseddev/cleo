@@ -10,7 +10,10 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { AdapterPathProvider } from '@cleocode/contracts';
-import { CLAUDE_LOCAL_SETTINGS, isUserHomeDir } from '../shared/heavy-command-hook-install.js';
+import {
+  assertClaudeSettingsWritable,
+  isUserHomeDir,
+} from '../shared/heavy-command-hook-install.js';
 
 /**
  * Path provider for Anthropic Claude Code CLI.
@@ -161,6 +164,7 @@ function assertProjectScoped(projectDir: string, target: string): string {
  * @param projectDir - the project root.
  * @returns the absolute settings path.
  * @throws {@link UserGlobalClaudeConfigError} when it would be user-global.
+ * @throws ClaudeSettingsRefusedError when a link leads it outside the project or it is read-only.
  *
  * @example
  * ```typescript
@@ -168,24 +172,7 @@ function assertProjectScoped(projectDir: string, target: string): string {
  * ```
  */
 export function projectClaudeSettingsPath(projectDir: string): string {
-  return assertProjectScoped(projectDir, join(projectDir, CLAUDE_LOCAL_SETTINGS));
-}
-
-/**
- * The project's Claude Code hook-script dir, `<project>/.claude/hooks`, where
- * the PreCompact templates are copied (T13227).
- *
- * @param projectDir - the project root.
- * @returns the absolute hooks dir.
- * @throws {@link UserGlobalClaudeConfigError} when it would be user-global.
- *
- * @example
- * ```typescript
- * const dir = projectClaudeHooksDir('/repo'); // /repo/.claude/hooks
- * ```
- */
-export function projectClaudeHooksDir(projectDir: string): string {
-  return assertProjectScoped(projectDir, join(projectDir, '.claude', 'hooks'));
+  return assertProjectScoped(projectDir, assertClaudeSettingsWritable(projectDir));
 }
 
 /**
@@ -229,7 +216,6 @@ export function projectClaudeCommandsDir(projectDir: string): string {
 export {
   appendHookEntry,
   CLEO_HOOK_MARKER,
-  hasCleoHook,
   hookMap,
   isCleoHookEntry,
   isPlainObject,

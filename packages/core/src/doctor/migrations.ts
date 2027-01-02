@@ -13,6 +13,9 @@
  * likely by a vault restore before T13104, which emptied it) is named, with
  * how many rows the migrator stamped applied without running their SQL.
  *
+ * The newest entries of the store folder's migration record say which program
+ * (version, commit, path, pid) applied migrations there (T16107).
+ *
  * The store is opened as a read-only snapshot; nothing is written.
  *
  * @module
@@ -30,6 +33,7 @@ import {
   CONSOLIDATED_JOURNAL_LINEAGES,
   resolveCorePackageMigrationsFolder,
 } from '../store/resolve-migrations-folder.js';
+import { type MigrationRunRecord, migrationRunsPath } from '../store/worktree-build-guard.js';
 
 /** Lineages the project store's journal runs (the consolidated one first). */
 export const PROJECT_LINEAGES: readonly string[] = [
@@ -100,6 +104,28 @@ export interface ScopeMigrationReport {
    * store that already held the schema. `null` otherwise.
    */
   readonly rebuilt: RebuiltJournalReport | null;
+  /** Newest recorded migration runs on the stores of this folder, oldest first (T16107). */
+  readonly runs: MigrationRunRecord[];
+}
+
+/** How many recorded runs the report shows. */
+const RUNS_SHOWN = 20;
+
+/** The newest recorded runs beside `dbPath`; a torn line is left out. */
+function recordedRuns(dbPath: string): MigrationRunRecord[] {
+  const path = migrationRunsPath(dbPath);
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .slice(-RUNS_SHOWN)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as MigrationRunRecord];
+      } catch {
+        return [];
+      }
+    });
 }
 
 /** The report of every scope. */
@@ -150,6 +176,7 @@ export function inspectJournal(
     drift: [],
     unknown: [],
     rebuilt: null,
+    runs: recordedRuns(dbPath),
   };
   if (!existsSync(dbPath)) return { ...base, exists: false };
   const snap = openCleoDbSnapshot(dbPath, { readOnly: true });
@@ -215,6 +242,7 @@ export function inspectJournal(
       rebuilt: columns.has('applied_at')
         ? rebuiltJournal(db, rows[0], localMigrations(folderOf(BASELINE_LINEAGE[scope]))[0])
         : null,
+      runs: base.runs,
     };
   } finally {
     snap.close();

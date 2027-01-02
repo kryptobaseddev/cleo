@@ -134,6 +134,103 @@ describe('cleo ask', () => {
     ).toEqual([answered.decisionId]);
   });
 
+  it('T15989 a late answer leaves the newer owner question in force', async () => {
+    const first = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    // Reopening the task leaves its earlier question in the owner's inbox.
+    await updateTask({ taskId: 'T001', status: 'pending', clearBlockedBy: true }, env.tempDir);
+    const current = await askOwner(
+      env.tempDir,
+      'T001',
+      { ...request, question: 'Which store keeps the index?' },
+      headless(ASKER),
+    );
+    const late = await answerOwner(
+      env.tempDir,
+      { decisionId: first.decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    expect(late.taskId).toBeNull();
+    expect(late.stillBlocked?.blockedBy).toBe(`owner decision ${current.decisionId}`);
+    expect((await showOwnerQuestion(env.tempDir, first.decisionId)).answer?.option).toBe('Redis');
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: `owner decision ${current.decisionId}`,
+      labels: expect.arrayContaining(['owner-decision']),
+    });
+    await answerOwner(
+      env.tempDir,
+      { decisionId: current.decisionId, option: 'SQLite' },
+      headless(OWNER),
+    );
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+
+  it('T15989 never treats a previous owner question as the current block', async () => {
+    const asked = await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    await updateTask({ taskId: 'T001', blockedBy: 'deployment freeze' }, env.tempDir);
+    const late = await answerOwner(
+      env.tempDir,
+      { decisionId: asked.decisionId, option: 'Redis' },
+      headless(OWNER),
+    );
+    expect(late.stillBlocked).toEqual({
+      taskId: 'T001',
+      blockedBy: 'deployment freeze',
+      afterOwnerClearance: expect.stringContaining(
+        'cleo update T001 --status pending --clear-blocked-by',
+      ),
+    });
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: 'deployment freeze',
+    });
+  });
+
+  it("T16617 asks a second question on a parked task, and keeps a block that is not the owner's", async () => {
+    await askOwner(env.tempDir, 'T001', request, headless(ASKER));
+    const second = await askOwner(
+      env.tempDir,
+      'T001',
+      { ...request, question: 'And which queue?' },
+      headless(ASKER),
+    );
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy: `owner decision ${second.decisionId}`,
+    });
+
+    const block = { taskId: 'T002', status: 'blocked' as const, blockedBy: 'the vendor' };
+    await updateTask(block, env.tempDir);
+    const asked = await askOwner(env.tempDir, 'T002', request, headless(ASKER));
+    const answer = { decisionId: asked.decisionId, option: 'SQLite', via: 'ask-tool' as const };
+    expect(await answerOwner(env.tempDir, answer, claudeCode(RELAY))).toMatchObject({
+      taskId: null,
+      stillBlocked: { blockedBy: 'the vendor' },
+    });
+  });
+
+  it.each([
+    ['older', 0, 1],
+    ['newer', 1, 0],
+  ])('T16696 keeps a task parked until both questions are answered, the %s one first', async (_, a, b) => {
+    const ids: string[] = [];
+    for (const question of ['Which store?', 'And which queue?'])
+      ids.push(
+        (await askOwner(env.tempDir, 'T001', { ...request, question }, headless(ASKER))).decisionId,
+      );
+    const answer = (decisionId = '') =>
+      answerOwner(env.tempDir, { decisionId, option: 'SQLite' }, headless(OWNER));
+    const blockedBy = `owner decision ${ids[b]}`;
+    expect(await answer(ids[a])).toMatchObject({ taskId: null, stillBlocked: { blockedBy } });
+    expect(await env.accessor.loadSingleTask('T001')).toMatchObject({
+      status: 'blocked',
+      blockedBy,
+      labels: expect.arrayContaining(['owner-decision']),
+    });
+    expect((await answer(ids[b])).taskId).toBe('T001');
+    expect((await env.accessor.loadSingleTask('T001'))?.status).toBe('pending');
+  });
+
   it('refuses a malformed question before anything is written', async () => {
     await expect(
       askOwner(env.tempDir, 'T001', { ...request, recommended: 'Postgres' }, headless(ASKER)),

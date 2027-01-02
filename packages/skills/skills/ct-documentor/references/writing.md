@@ -200,6 +200,10 @@ cleo docs add T1234 docs/drafts/saml-setup.md \
 cleo docs publish --for T1234 --to docs/saml-setup.md
 ```
 
+This publishes the only document of the task. When the task has several, the
+command refuses and lists their names; name the one you mean:
+`cleo docs publish <slug> --for T1234 --to docs/saml-setup.md`.
+
 Atomic tmp-then-rename. The published file ships in the next commit; the
 SSoT blob remains canonical and continues to track future versions.
 

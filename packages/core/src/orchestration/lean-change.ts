@@ -30,6 +30,13 @@ const NEVER_CUT =
 /** One-paragraph lean-change rule (level `full`); the full rules are in the `ct-lean` skill. */
 export const LEAN_CHANGE_LINE = `Make the smallest complete change: skip anything nobody asked for (name it in one line); reuse a helper, contract or chokepoint already in the repo before writing new code; add no abstraction, option or dependency for later; fix a bug once at its root after grepping every caller; finish every caller, test and fixture the change breaks; leave one small test for new non-trivial logic. ${NEVER_CUT} End with one line on what you skipped or did not check. Full rules: the \`ct-lean\` skill.`;
 
+/**
+ * How a worker treats its own scratch folder (T16368), at every lean level: in the
+ * spawn prompt, and in the SubagentStart hook for helpers that get no spawn prompt.
+ */
+export const AGENT_SCRATCH_RULE =
+  'Scratch: heavy copies and builds on the remote server if set up; one store copy at a time. Evidence: a text with `cleo docs add` (synced), the rest and private texts into the folder of `cleo save --evidence <taskId>`; no secrets, no customer data, no store copies. State: `cleo save "<state>"`, no file. At the end clean up your own scratch folder, and report what stays.';
+
 /** Per-level rule paragraph (`off` has none). */
 const LEVEL_LINES: Readonly<Record<Exclude<LeanLevel, 'off'>, string>> = {
   lite: `Lean (lite): build what was asked. When a smaller option fully works, name it in one line and let the owner pick; do not switch to it on your own. ${NEVER_CUT} End with one line on what you skipped or did not check. Full rules: the \`ct-lean\` skill.`,

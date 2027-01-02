@@ -126,6 +126,7 @@ describe('startup barrel ratchet reaches required CI', () => {
       NEEDS_JSON: JSON.stringify({
         [JOB]: { result: 'failure' },
         'forge-ts-check': { result: 'success' },
+        'continuity-gate': { result: 'success' },
       }),
       ADVISORY_RESULT: 'success',
       GITHUB_STEP_SUMMARY: join(directory, 'step-summary.md'),
@@ -147,6 +148,7 @@ describe('startup barrel ratchet reaches required CI', () => {
       NEEDS_JSON: JSON.stringify({
         [JOB]: { result: 'success' },
         'forge-ts-check': { result: 'success' },
+        'continuity-gate': { result: 'success' },
       }),
       ADVISORY_RESULT: 'success',
       GITHUB_STEP_SUMMARY: join(directory, 'step-summary.md'),

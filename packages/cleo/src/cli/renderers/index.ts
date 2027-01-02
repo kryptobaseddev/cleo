@@ -43,7 +43,12 @@ import {
   serializePointerValue,
 } from '@cleocode/core/dispatch/projection';
 import { resolveErrorRecovery } from '@cleocode/core/errors';
-import { drainWarnings, type FormatOptions, formatSuccess } from '@cleocode/core/output';
+import {
+  drainWarnings,
+  type FormatOptions,
+  formatSuccess,
+  takeWarningReceipt,
+} from '@cleocode/core/output';
 import type * as CoreRender from '@cleocode/core/render/index';
 import type { CliEnvelope, CliMeta, Warning } from '@cleocode/lafs';
 import { applyFieldFilter, extractFieldFromResult } from '@cleocode/lafs/fieldExtraction';
@@ -131,7 +136,8 @@ function humanRenderers(): Record<string, HumanRenderer> {
     doctor: r.renderDoctor,
     stats: r.renderStats,
     next: r.renderNext,
-    plan: r.renderPlan,
+    'next --all': r.renderPlan,
+    plan: r.renderPlans,
     blockers: r.renderBlockers,
     tree: r.renderTree,
     depends: r.renderTree,
@@ -140,6 +146,8 @@ function humanRenderers(): Record<string, HumanRenderer> {
     // which renderTree handles via its data.waves branch (T1194/T1195).
     orchestrate: r.renderTree,
     session: r.renderSession,
+    'session job list': r.renderJobList,
+    'session board': r.renderJobList,
     version: r.renderVersion,
     // T1593 — `cleo briefing` reads tasks.db + brain.db (NEVER markdown handoffs).
     briefing: r.renderBriefing,
@@ -407,6 +415,8 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   const fieldCtx = getFieldContext();
   const outputMode = getOutputMode();
   const summary = getSummaryMode();
+  if (outputMode !== 'envelope' || summary || fieldCtx.field)
+    showWarningsWithoutEnvelope(ctx.quiet);
   const matching = formatTaskMatching(data);
   if (
     matching &&
@@ -468,7 +478,7 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
   //   `--output {id|table|count|silent}` wins (handled above)
   //   `--summary` runs here, BEFORE the default JSON/human paths.
   if (summary && !fieldCtx.field) {
-    const out = renderSummary(data);
+    const out = renderSummary(data, opts.operation);
     if (out.text !== null) {
       writeMachineOutput(out.text, out.emptyReason);
     }
@@ -770,7 +780,17 @@ export function cliOutput(data: unknown, opts: CliOutputOptions): void {
     }
   }
 
-  process.stdout.write(envelopeString + '\n');
+  writeEnvelope(process.stdout, envelopeString);
+}
+
+/** Write an envelope, then confirm the warnings it carries (T15942). */
+function writeEnvelope(stream: NodeJS.WriteStream, envelope: string): void {
+  const shown = takeWarningReceipt();
+  if (!shown) stream.write(`${envelope}\n`);
+  else
+    stream.write(`${envelope}\n`, (error) => {
+      if (!error) shown();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +840,19 @@ function showPushedWarningsToHumans(): void {
   const pushed = drainWarnings();
   if (!pushed) return;
   for (const w of pushed) humanWarn(`warning: ${w.message}`);
+  if (humanEnabled()) takeWarningReceipt()?.();
+}
+
+/**
+ * Print the queued warnings on stderr for an answer that has no envelope to carry them
+ * (`--field`, `--output id`, ...); stdout is unchanged. `--quiet` keeps only the ones that say
+ * which session the command acted in (T15876).
+ */
+function showWarningsWithoutEnvelope(quiet: boolean): void {
+  for (const w of drainWarnings() ?? [])
+    if (!quiet || /^W_SESSION_(ACTING|DISPUTED|CONVERSATION)$/.test(w.code))
+      process.stderr.write(`warning: ${w.message}\n`);
+  if (!quiet) takeWarningReceipt()?.();
 }
 
 /** Warning to stderr. Silent in --json / --quiet. Use for non-fatal chrome. */
@@ -876,6 +909,29 @@ export interface CliErrorDetails {
   alternatives?: Array<{ action: string; command: string }>;
 }
 
+/**
+ * Whether the caller asked for a scalar form (`--field`, or `--output` `id`, `count`, `table`
+ * or `silent`). Such stdout is made for a shell variable, and a variable must never hold an error
+ * as a value: a failure then leaves stdout empty and reports on stderr (ADR-086 §2.2, T16627).
+ *
+ * @returns `true` when stdout is reserved for the value asked for.
+ */
+export function scalarOutputAsked(): boolean {
+  return getFieldContext().field !== undefined || getOutputMode() !== 'envelope';
+}
+
+/**
+ * Print the envelope a command built itself, on the stream its outcome belongs on: a failure
+ * goes to stderr when a scalar form was asked for, everything else to stdout.
+ *
+ * @param envelope - The complete envelope.
+ * @param failed - Whether the command exits with a failure.
+ */
+export function writeOwnEnvelope(envelope: object, failed: boolean): void {
+  const stream = failed && scalarOutputAsked() ? process.stderr : process.stdout;
+  stream.write(`${JSON.stringify(envelope)}\n`);
+}
+
 /** Options for {@link cliError}. */
 export interface CliErrorOptions {
   /** Take the complete JSON line for a caller that must await pipe writes before exiting. */
@@ -898,8 +954,8 @@ export interface CliErrorOptions {
  * Output an error in the resolved format.
  *
  * In JSON format (default / agent mode): emits a canonical `CliEnvelope` error
- * envelope to stdout (to stderr with `options.stderr`). The envelope always
- * includes `meta` (ADR-039).
+ * envelope to stdout (to stderr with `options.stderr`, or when a scalar form was
+ * asked for: {@link scalarOutputAsked}). The envelope always includes `meta` (ADR-039).
  * `error.retryable` (boolean) and `error.fix` (string, or `null` when none is
  * known) are ALWAYS present (T14867). Other optional fields (`codeName`,
  * `alternatives`, `details`) are included only when actually present — no
@@ -908,11 +964,17 @@ export interface CliErrorOptions {
  * In human format: prints a plain error line to stderr and, when a fix is
  * known, a `Fix: <hint>` line carrying exactly the envelope's `error.fix`.
  *
+ * Also sets `process.exitCode` when no failure is set yet: `code` when it is an
+ * exit code, else 1. A command that prints an error and returns therefore never
+ * exits 0 (T16410); one that needs another code sets it itself, before or after.
+ *
  * @param message - Human-readable error message.
  * @param code    - Numeric exit code or string error code.
  * @param details - Optional structured details (codeName, fix, alternatives, …).
  * @param meta    - Optional partial meta to merge into the error envelope.
  * @param options - Where the envelope goes; see {@link CliErrorOptions}.
+ * @returns The code that was printed when it is numeric, for the caller to exit
+ *   with: a damaged store is reported as 3 whatever `code` was given (T16481).
  *
  * @task T4666
  * @task T4813
@@ -925,15 +987,24 @@ export function cliError(
   details?: CliErrorDetails,
   meta?: Partial<CliMeta>,
   options?: CliErrorOptions,
-): void {
+): number | undefined {
   if (
     details?.name !== 'E_STORE_IN_USE' &&
     /E_DB_CORRUPT|SQLITE_CORRUPT|database.*malformed|malformed.*(?:database|schema)/i.test(message)
   ) {
     code = 3;
     // @sync-invariant none:local-only normalize local SQLite failure output without a row write
-    details = { ...details, name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' };
+    // Keep a fix that says what to close first; otherwise callers' generic hints are replaced.
+    const repair = 'cleo doctor repair-store';
+    const given = details?.fix;
+    const fix = typeof given === 'string' && given.includes(repair) ? given : repair;
+    details = { ...details, name: 'E_DB_CORRUPT', fix };
   }
+  if (!process.exitCode) {
+    process.exitCode =
+      typeof code === 'number' && Number.isInteger(code) && code > 0 && code < 256 ? code : 1;
+  }
+  const printed = typeof code === 'number' ? code : undefined;
   const ctx = getFormatContext();
   const outputMode = getOutputMode();
 
@@ -942,7 +1013,7 @@ export function cliError(
   // would normally go to stdout) so the silent contract is preserved.
   if (outputMode === 'silent') {
     process.stderr.write(`Error: ${message}${code ? ` (${code})` : ''}\n`);
-    return;
+    return printed;
   }
 
   // T14867: every error says whether an unchanged retry can work and the exact
@@ -960,10 +1031,9 @@ export function cliError(
       process.stderr.write(`Fix: ${recovery.fix}\n`);
     }
     showPushedWarningsToHumans();
-    return;
+    return printed;
   }
 
-  // JSON envelope always goes to stdout for consistent machine-readable output.
   // Build the error object incrementally so that absent optional fields are
   // never serialised as `undefined` (which JSON.stringify would strip anyway,
   // but being explicit keeps the intent clear and avoids lint warnings).
@@ -1017,11 +1087,13 @@ export function cliError(
 
   if (options?.writeJson) {
     options.writeJson(JSON.stringify(envelope) + '\n');
-    return;
+    takeWarningReceipt()?.();
+    return printed;
   }
-  if (options?.stderr === true) {
-    process.stderr.write(`${JSON.stringify(envelope)}\n`);
-    return;
+  if (options?.stderr === true || scalarOutputAsked()) {
+    writeEnvelope(process.stderr, JSON.stringify(envelope));
+    return printed;
   }
-  process.stdout.write(JSON.stringify(envelope) + '\n');
+  writeEnvelope(process.stdout, JSON.stringify(envelope));
+  return printed;
 }

@@ -8,9 +8,11 @@ import { dirname, join } from 'node:path';
 import type { AcceptanceGate, AcRow, Task } from '@cleocode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CleoError } from '../../errors.js';
+import { drainWarnings } from '../../output.js';
 import { captureProjectScope, worktreeScope } from '../../project-scope.js';
 import { _forceSystemdRunAvailable } from '../../resources/spawn-wrapper.js';
 import { awaitBackgroundOps, createOperationExecutionContext } from '../../store/background-ops.js';
+import { acceptanceOfRows } from '../../store/converters.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { closeDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { createSqliteDataAccessor } from '../../store/sqlite-data-accessor.js';
@@ -110,6 +112,61 @@ describe('typed requirement persistence', () => {
     vi.unstubAllEnvs();
     _forceSystemdRunAvailable(undefined);
     await rm(root, { recursive: true, force: true });
+  });
+
+  it('add and replace warn when merged CI can never prove the vitest gate (T16394)', async () => {
+    const vitest = (req: string, ...tail: string[]): AcceptanceGate => ({
+      kind: 'test',
+      command: 'pnpm',
+      args: ['exec', 'vitest', 'run', 'src/a.test.ts', ...tail],
+      expect: 'pass',
+      description: 'Named tests pass',
+      req,
+    });
+    const warned = () =>
+      (drainWarnings() ?? []).filter((w) => w.code === 'W_GATE_NOT_PROVABLE_BY_CI');
+    warned();
+    // Without evidence.ciSatisfies no merged CI stands in for a run.
+    await reqAdd(root, 'T121', vitest('CI-1', '-t', 'one'), accessor);
+    expect(warned()).toEqual([]);
+    await writeFile(
+      join(root, '.cleo', 'project-context.json'),
+      JSON.stringify({ evidence: { ciSatisfies: true } }),
+    );
+    await reqAdd(root, 'T121', vitest('CI-2'), accessor);
+    await reqAdd(root, 'T121', gate(), accessor);
+    expect(warned()).toEqual([]);
+    await reqAdd(root, 'T121', vitest('CI-3', '-t', 'one'), accessor);
+    await reqReplace(root, 'T121', 'CI-2', vitest('CI-2', '--config', 'x.ts'), { accessor });
+    expect(warned().map((w) => w.message)).toEqual([
+      expect.stringMatching(/"CI-3".*its argument "-t".*CI can prove "pnpm/),
+      expect.stringMatching(/"CI-2".*its argument "--config"/),
+    ]);
+  });
+
+  it('keeps a criterion the acceptance text lacks when it adds a gate (T16188)', async () => {
+    await accessor.transaction((tx) =>
+      tx.updateTaskFields('T121', { acceptanceJson: JSON.stringify(original.slice(1)) }),
+    );
+    const typed = gate();
+    const { task } = await reqAdd(root, 'T121', typed, accessor);
+    expect(task.acceptance).toEqual([...original, typed]);
+    expect((await accessor.getAcRows('T121')).slice(0, 2).map((r) => r.text)).toEqual(original);
+  });
+
+  it('rebuilds the text from the rows and keeps what no row holds unless it was removed (T16188)', () => {
+    const rows = [
+      { text: 'tests pass', kind: 'text', sourceKey: 'text:1' },
+      { text: 'Complete child T2: new title', kind: 'child_task', sourceKey: 'child:T2' },
+    ] as const;
+    const stored = ['never had a row', 'Complete child T2: old title', 'removed', 'tests pass'];
+    expect(acceptanceOfRows(stored, rows, (item) => item === 'removed')).toEqual([
+      'tests pass',
+      'Complete child T2: new title',
+      'never had a row',
+    ]);
+    const same = rows.map((r) => r.text);
+    expect(acceptanceOfRows(same, rows)).toBe(same);
   });
 
   it('preserves every gate field, literal text and canonical AC projection in a fresh process', async () => {
@@ -251,6 +308,145 @@ describe('typed requirement persistence', () => {
       );
       expect(audit).toHaveLength(1);
       expect(JSON.parse(audit[0]!.before_json).gate).toEqual(old);
+    });
+
+    it('names the stored AC4 after an ordinal gap and keeps its history and stale evidence (T15785)', async () => {
+      const { req: _req, ...old } = gate();
+      await reqAdd(root, 'T121', old, accessor);
+      const target = (await accessor.getAcRows('T121'))[2]!;
+      expect(target.uid).toBeTruthy();
+      await accessor.transaction(async (tx) => {
+        // Removing an earlier criterion can leave AC4 third in the acceptance array.
+        await tx.updateAcRows([{ ...target, ordinal: 4 }]);
+        await tx.insertAcBindings([
+          { id: 'proof', acId: target.id, evidenceAtomId: 'tool:test', bindingType: 'direct' },
+        ]);
+      });
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      const next = relative('NEW-1');
+      await expect(reqReplace(root, 'T121', 'AC3', next, { accessor })).rejects.toThrow(/AC3/);
+      const out = await reqReplace(root, 'T121', 'AC4', next, { accessor });
+      expect(out).toMatchObject({ index: 2, req: 'NEW-1', changed: true, superseded: old });
+      expect(out.task.acceptance).toEqual([...original, next, gate('OTHER-1')]);
+      const after = await accessor.getAcRows('T121');
+      expect(after.filter((r) => r.ordinal !== 4)).toEqual(before.filter((r) => r.ordinal !== 4));
+      const named = after[2]!;
+      expect(named).toMatchObject({
+        ordinal: 4,
+        uid: target.uid,
+        birthFp: target.birthFp,
+        sourceKey: 'evidence:NEW-1',
+      });
+      expect(await accessor.getAcBindings([named.id])).toMatchObject([
+        { id: 'proof', acId: named.id, stale: true },
+      ]);
+      expect(
+        JSON.parse(
+          persisted(
+            root,
+            'SELECT ac_uid,previous_text,reason FROM tasks_task_acceptance_criteria_history',
+          ),
+        ),
+      ).toEqual([{ ac_uid: target.uid, previous_text: target.text, reason: 'replace' }]);
+      expect((await reqReplace(root, 'T121', 'NEW-1', next, { accessor })).changed).toBe(false);
+      expect((await reqReplace(root, 'T121', 'NEW-1', gate('NEW-1'), { accessor })).index).toBe(2);
+    });
+
+    it('refuses missing or occupied IDs, text, renames and reserved ordinals without a write', async () => {
+      const { req: _req, ...unnamed } = gate();
+      await reqAdd(root, 'T121', unnamed, accessor);
+      await reqAdd(root, 'T121', gate('OTHER-1'), accessor);
+      const before = await accessor.getAcRows('T121');
+      for (const candidate of [unnamed, gate(''), gate('  '), gate('OTHER-1')]) {
+        await expect(reqReplace(root, 'T121', 'AC3', candidate, { accessor })).rejects.toThrow(
+          /REQ-ID/,
+        );
+      }
+      for (const name of ['AC4', 'ac4', 'Ac03', 'AC0']) {
+        await expect(reqAdd(root, 'T121', gate(name), accessor)).rejects.toThrow(/reserved/);
+        await expect(reqReplace(root, 'T121', 'AC3', gate(name), { accessor })).rejects.toThrow(
+          /reserved/,
+        );
+      }
+      for (const selector of ['AC1', 'AC4']) {
+        await expect(
+          reqReplace(root, 'T121', selector, gate('NEW-1'), { accessor }),
+        ).rejects.toThrow(/unnamed/);
+      }
+      expect(await accessor.getAcRows('T121')).toEqual(before);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance).toEqual([
+        ...original,
+        unnamed,
+        gate('OTHER-1'),
+      ]);
+    });
+
+    it('requires an explicit matching REQ-ID for a legacy name that shadows another AC', async () => {
+      const { req: _req, ...unnamed } = gate();
+      const task = (await accessor.loadSingleTask('T121'))!;
+      const acceptance = [...original, gate('AC4'), unnamed];
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, id: 'T122', acceptance });
+        await tx.insertAcRows(buildFreshAcRows('T122', acceptance));
+      });
+      const before = await accessor.getAcRows('T122');
+      for (const selector of ['AC4', 'ac4']) {
+        for (const candidate of [unnamed, gate('NEW-1')]) {
+          await expect(reqReplace(root, 'T122', selector, candidate, { accessor })).rejects.toThrow(
+            /Ambiguous/,
+          );
+        }
+      }
+      expect(await accessor.getAcRows('T122')).toEqual(before);
+      const out = await reqReplace(root, 'T122', 'AC4', relative('AC4'), { accessor });
+      expect(out.index).toBe(2);
+      expect(out.task.acceptance[3]).toEqual(unnamed);
+    });
+
+    it.each([
+      ['HOOK-1035', 'test/hook-connection.test.ts', 12],
+      ['SEAT-1036', 'test/identity-seat-epoch.test.ts', 8],
+    ] as const)('repairs and runs the AgentMBX %s shell assignment at AC4', async (req, file, minCount) => {
+      await verificationFixture('noop.mjs', 'process.exit(0);');
+      await mkdir(join(root, 'test'));
+      await writeFile(
+        join(root, file),
+        `
+        import { test } from 'node:test';
+        import assert from 'node:assert/strict';
+        for (let i = 0; i < ${minCount}; i++) {
+          test('environment ' + i, () => assert.equal(process.env.AGENTMBX_DEV, '1'));
+        }
+      `,
+      );
+      const old = {
+        kind: 'test',
+        command: `AGENTMBX_DEV=1 node --test ${file}`,
+        expect: 'pass',
+        description: 'Verify recovery',
+      } as const;
+      await reqAdd(root, 'T121', old, accessor);
+      const repaired = {
+        ...old,
+        req,
+        command: 'node',
+        args: [
+          '--test',
+          '--test-reporter=tap',
+          '--test-concurrency=1',
+          '--test-timeout=240000',
+          '--test-force-exit',
+          file,
+        ],
+        env: { AGENTMBX_DEV: '1' },
+        minCount,
+      };
+      const out = await reqReplace(root, 'T121', 'ac4', repaired, { accessor });
+      expect(out.superseded).toEqual(old);
+      expect((await accessor.loadSingleTask('T121'))?.acceptance?.[3]).toEqual(repaired);
+      const preview = await previewTaskGates(root, { taskId: 'T121', req });
+      expect(preview.results).toMatchObject([{ req, result: 'pass' }]);
     });
 
     it('is a no-op for an identical gate', async () => {
@@ -564,12 +760,14 @@ describe('typed requirement persistence', () => {
     });
 
     it('migrate proposes the executable in cmd and its arguments in args', async () => {
+      const command = 'pnpm run check returns exit 0';
       const task = (await accessor.loadSingleTask('T121'))!;
       await accessor.transaction(async (tx) => {
-        await tx.upsertSingleTask({ ...task, acceptance: ['pnpm run check returns exit 0'] });
+        await tx.upsertSingleTask({ ...task, acceptance: [command] });
       });
       const preview = await reqMigrate(root, 'T121', false, accessor);
-      expect(preview.proposals[0]!.proposed).toMatchObject({
+      // The criteria the text no longer names are listed too (T16188).
+      expect(preview.proposals.find((p) => p.original === command)?.proposed).toMatchObject({
         kind: 'command',
         cmd: 'pnpm',
         args: ['run', 'check'],
@@ -958,6 +1156,9 @@ describe('typed requirement persistence', () => {
     );
     const before = persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks');
     const beforeBindings = persisted(root, 'SELECT * FROM tasks_evidence_ac_bindings');
+    const runner = await import('../gate-runner.js');
+    const run = runner.runTaskGates;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const context = createOperationExecutionContext(
       {
         projectId: 'requirement-verifier',
@@ -968,7 +1169,12 @@ describe('typed requirement persistence', () => {
       },
       { deadlineAt: Date.now() + 100 },
     );
-    const startedAt = Date.now();
+    // Expire at gate entry, independent of how long task validation takes on this host.
+    const gates = vi.spyOn(runner, 'runTaskGates').mockImplementationOnce((...args) => {
+      clock.mockReturnValue(context.deadlineAt);
+      return run(...args);
+    });
+    const startedAt = performance.now();
     try {
       const result = await worktreeScope.run(
         captureProjectScope(root, { ...captureProjectScope(root, undefined), execution: context }),
@@ -983,17 +1189,13 @@ describe('typed requirement persistence', () => {
           }),
       );
       expect(result.success).toBe(false);
-      // T12621: the deadline names the phase that ran out and the remedy.
-      // T14082: which phase it is depends on the runner's speed (a slow macOS
-      // runner ran out before the gate started), so the test asserts what
-      // retention means instead: the admitted 100 ms lifetime ended the write
-      // long before the 10 s gate could finish, never its 30 min timeout.
+      expect(gates.mock.calls[0]?.[2].execution).toBe(context);
       if (result.success) throw new Error('expected a deadline refusal');
       expect(result.error.code).toBe('E_OPERATION_DEADLINE');
-      expect(result.error.message).toMatch(
-        /reached its operation deadline during (task and evidence validation|typed gate execution)\./,
+      expect(result.error.message).toContain(
+        'reached its operation deadline during typed gate execution.',
       );
-      expect(Date.now() - startedAt).toBeLessThan(9_000);
+      expect(performance.now() - startedAt).toBeLessThan(9_000);
       expect(result.error.message).toContain('timeoutMs');
       expect(result.error.message).toContain('cleo verify T121 --run');
       expect(persisted(root, 'SELECT verification_json,updated_at FROM tasks_tasks')).toBe(before);
@@ -1003,6 +1205,8 @@ describe('typed requirement persistence', () => {
       ).toBe('[]');
       expect(() => context.assertActive()).toThrow();
     } finally {
+      gates.mockRestore();
+      clock.mockRestore();
       context.close();
     }
   });
@@ -1516,6 +1720,75 @@ describe('typed requirement persistence', () => {
         ['VERIFY-121', true],
         ['COUNTED-121', true],
       ]);
+    });
+
+    it('T14574 T15858 refuses the external interpreter script without dropping a valid sibling', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const script = join(dirname(counter), 'outside.mjs');
+      await writeFile(
+        script,
+        `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(counter)}, 'x');`,
+      );
+      await reqAdd(
+        root,
+        'T121',
+        {
+          kind: 'test',
+          command: process.execPath,
+          args: [script],
+          req: 'OUTSIDE-121',
+          description: 'Script outside the gate tree',
+          expect: 'exit0',
+        },
+        accessor,
+      );
+
+      const preview = await previewTaskGates(root, {
+        taskId: 'T121',
+        req: 'VERIFY-121,OUTSIDE-121',
+      });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[1]).toMatchObject({
+        index: 4,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo req replace'),
+      });
+      expect(preview.cache?.entries).toEqual([
+        { index: 2, req: 'VERIFY-121', cached: true },
+        {
+          index: 4,
+          req: 'OUTSIDE-121',
+          cached: false,
+          reason: expect.stringContaining(`Typed input escapes the captured project: ${script}`),
+          fix: expect.stringMatching(/inside the gate tree.*cleo req replace.*repo-relative/),
+        },
+      ]);
+    });
+
+    it('T14574 T15858 refuses a task directory before a counted check can run', async () => {
+      await cachedGateFixture('process.exit(0);');
+      const task = await accessor.loadSingleTask('T121');
+      if (!task) throw new Error('missing task fixture');
+      await mkdir(join(root, 'inputs'));
+      await accessor.transaction(async (tx) => {
+        await tx.upsertSingleTask({ ...task, files: ['inputs'] });
+      });
+      const preview = await previewTaskGates(root, { taskId: 'T121', req: 'COUNTED-121' });
+      expect(preview.passed).toBe(false);
+      expect(runs()).toBe(0);
+      expect(preview.results[0]).toMatchObject({
+        index: 3,
+        result: 'error',
+        durationMs: 0,
+        errorMessage: expect.stringContaining('cleo update --files'),
+      });
+      expect(preview.cache?.entries[0]).toMatchObject({
+        cached: false,
+        reason: expect.stringContaining(`not an unambiguous regular file: ${join(root, 'inputs')}`),
+        fix: expect.stringMatching(/cleo update.*--files.*individual files/),
+      });
     });
 
     it('T13512: a failing gate is reported as not cached, with the reason', async () => {

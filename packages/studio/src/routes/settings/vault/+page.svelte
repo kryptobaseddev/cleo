@@ -88,12 +88,12 @@
 <section class="vault-page">
   <header class="page-header">
     <div>
-      <span class="eyebrow">SERVICE VAULT</span>
-      <h1>Connected services</h1>
+      <span class="eyebrow">VAULT</span>
+      <h1>Services &amp; grants</h1>
       <p class="muted">
-        Read-only view of the global service vault — connections + per-agent grants. Secrets never
-        leave core; this dashboard shows identity, scopes, and status only. Manage connections via
-        <code>cleo service connect</code> / <code>cleo service revoke</code>.
+        Review connected accounts and which agents can use them. Connect or revoke a service
+        with <code>cleo service connect</code> or <code>cleo service revoke</code>.
+        Manage model credentials under <a href="/keys">Provider keys</a>.
       </p>
     </div>
   </header>

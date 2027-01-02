@@ -99,7 +99,7 @@
 
   function onNodeClick(node: GraphNode): void {
     if (node.id === selectedFlow?.id) return;
-    void goto(`/code/symbol/${encodeURIComponent(node.label)}`);
+    void goto(`/code/symbol/${encodeURIComponent(node.id)}`);
   }
 
   const MACRO_EDGES: readonly EdgeKind[] = [

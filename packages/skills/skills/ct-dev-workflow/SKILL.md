@@ -1,7 +1,7 @@
 ---
 name: ct-dev-workflow
 description: Development workflow orchestration for task-driven development with atomic commits, conventional commit messages, and systematic release processes. Enforces task traceability, branch discipline, smart test scope selection, and GitHub Actions integration. Use when committing code, creating releases, managing branches, or following contribution protocols. Triggers on commit operations, release preparation, or workflow compliance needs.
-version: 3.27.0
+version: 3.40.0
 protocol: contribution
 dependencies: []
 sharedResources:
@@ -14,7 +14,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.27.0
+  version: 3.40.0
   tier: core
   install: harness
   covers:
@@ -28,7 +28,7 @@ metadata:
     - packages/contracts/src/git-hooks.ts
     - packages/core/src/tasks/merge-train.ts
     - packages/cleo/src/cli/commands/merge.ts
-  lastReviewed: 2026-12-22
+  lastReviewed: 2026-12-29
   stability: stable
 ---
 
@@ -116,11 +116,19 @@ commit-msg also stamps `Cleo-Session:` / `Cleo-Agent:` trailers from `CLEO_SESSI
 authors for `cleo review verdict`, alongside the task's claimants. Commit with your own
 session exported, or the delivering session must `cleo claim` the task.
 
+Make a worktree with `cleo worktree create <taskId> [--base <ref>] [--purpose "..."]` (T16743), never
+with `git worktree add`: it lies at the one known place and its task, maker and purpose are recorded.
+It starts from the default branch of the remote, fetched now; without an answer it says which local commit it took
+and how old that is. A second call names the existing one; `--finish` completes one that a kill left half-made.
+
 A branch is bound to its task when it is created (T14995): `createWorktree`,
 `cleo worktree adopt` (never a detached HEAD) and `post-checkout` (on `git checkout -b` of a
 branch naming a task: the first word-bounded `T####` under any prefix, `docs/T1-x` too) set `git config branch.<name>.cleoTask` (hooks add `cleoSession` from
 `CLEO_SESSION_ID`); a branch made by plain `git branch` is bound by commit-msg on its first
 commit. An existing binding is never overwritten and git carries it across `git branch -m`.
+`post-checkout` also records who made a new branch (`cleoAgent`, `cleoConversation`) and logs every
+hand-made `git worktree add` with its caller (T16296). What it missed is logged when CLEO next lists
+worktrees; `cleo worktree list --unexplained` shows each worktree and branch with no known maker or task.
 commit-msg writes the current binding as a `Cleo-Task:` trailer on every commit git runs
 it for, merges, reverts and fixups included (a revert or fixup that already has one keeps it).
 Commits git makes without the hook (`git revert --no-edit`, `--no-verify`, some cherry-picks)
@@ -143,6 +151,10 @@ The managed pre-commit refuses CLEO runtime state staged at ANY path (T14189):
 naming a `"projectId"`, and `.cleo/config.json` or a byte-identical copy. It lists the
 paths and `git reset -q -- <paths>`; `cleo doctor` runs the same rule (`staged_cleo_state`).
 This repository's `.githooks/pre-commit` calls the template rather than copying it.
+A project may keep all of `.cleo/` out of git by its own rule (T16780): the hook accepts that, and
+`cleo init`, `cleo upgrade` and `cleo doctor --fix` leave the rule. The hook refuses only when
+`.cleo/.gitignore` itself hides CLEO's shared files. `/.cleo/` hides everything; under `/.cleo/*` the
+allow lines of `.cleo/.gitignore` still show files. `cleo upgrade --track-cleo-files` removes the rule.
 
 It also refuses any added or modified `.cleo/` path the shipped `.cleo/.gitignore` EXPLICIT
 DENY rules name (backups, quarantine, logs, caches; T14549). The rules are embedded in the
@@ -158,7 +170,8 @@ the commit) and `cleo init`, `cleo upgrade` and `cleo session start` warn about 
 
 `cleo init` and `cleo upgrade` no longer seed the CleoOS hub (Pi extensions, CANT
 workflows, justfile) into the global CLEO home (T13994, ADR-098); only the deprecated
-`cleo admin scaffold-hub` still does.
+`cleo admin scaffold-hub` still does. `cleo init` no longer looks for `CLEOOS-IDENTITY.md`, which
+the package stopped shipping; a file of your own is still read (T16623).
 `cleo init` and `cleo upgrade` write the canonical `cleo-lead` and `cleo-worker` agent files
 (`@cleocode/agents` `definitions/`) for every detected provider whose CAAMP registry entry
 declares `agentDefinitions` (Claude Code `.claude/agents/`, OpenCode `.opencode/agents/`); other
@@ -182,7 +195,9 @@ prompts when `--lead-mbx` is not given. Without `agentmbx`, both warn and write 
 with the flag off they neither probe nor name one (T14379, T14448).
 `cleo init` and `cleo upgrade` also install or re-pin the machine's steward unit (a launchd
 LaunchAgent or a systemd user timer running `cleo maintain` every six hours, with the absolute
-node and CLI paths of the running CLI) and return it as `stewardUnit`. Only a global install
+node and CLI paths of the running CLI) and return it as `stewardUnit`. That pass checks every
+registered store and changes no memory; `cleo maintain --consolidate` says what consolidating
+would change and starts only with `--yes` (T15928). Only a global install
 (the package under `npm root -g`, `pnpm root -g`, the node prefix or Volta, outside any CLEO
 worktree or source checkout) with the real `HOME` touches the unit, so a worktree build or a
 sandbox test never does; CI jobs and `CLEO_STEWARD_UNIT_DISABLE=1` skip it too. Refusals are
@@ -333,7 +348,10 @@ git status --porcelain
 
 ### G2: Testing (Smart Scope)
 
-**NOT always full test suite.** CI runs full tests on push.
+On main pushes, CLEO runs the full Linux unit suite on the Node floor and
+type-checks both the floor and Node 26. Nightly CI and release preparation
+run the Node 26 shards. Reusing a verified main run skips only the floor
+shards in release preflight (T15792).
 
 | Change Type | Test Scope | Command |
 |-------------|------------|---------|
@@ -453,6 +471,14 @@ in PR number order. Detailed resume uses the same preview. It can read migration
 files from the exact local commit for a same-repository PR. Branch tips and
 unavailable files still come from GitHub.
 
+After a restart, check `duplicateSessions` on `cleo resume` or
+`cleo session board --lead`. Only the named holder should claim work, send
+mail, record a verdict or run `cleo merge train --execute`. A duplicate with
+its own ID can run `cleo session end` or `cleo session suspend <id>`. For a
+shared ID, use `holderBinding` and `duplicateBinding` to stop only the extra
+conversation. A holder without a live process binding yields after 24 hours
+without a heartbeat. Retry `cleo session resume <id>` to take the vacant role.
+
 `cleo merge train --execute` handles one PR at a time and checks the lock
 before each PR. It merges only the exact head that was reviewed (pinned with
 `--match-head-commit`), when the required checks are green on that sha in each
@@ -476,6 +502,11 @@ Commits never bump versions or tag. Each user-facing change carries a
 cleo release cut v2026.MM.N --dry-run   # green sha, notes, packages, task report
 cleo release cut v2026.MM.N             # tags; release.yml builds and publishes
 ```
+
+The full macOS unit suite checks main once a night and on demand in
+`macos-main.yml`; a pull request runs only its Mac-specific tests on macOS.
+A stable release publishes only after such a run of the last 24 hours, with no
+Mac-relevant change after it, is green; `release.yml` starts one when there is none.
 
 ---
 
@@ -524,6 +555,21 @@ task to PR to release (spec: `cleo docs fetch pr-cadence`):
   do not. The `PR Task Lines` workflow flags a PR with a `Ledger:` or
   `Durability:` line whose ledger is missing, malformed or unpaired
   (`scripts/lint-pr-ledger.mjs`).
+- **CLEO's own repository: draft plus entry check (T16451).** Open the PR as a
+  draft and keep it one; a draft runs lint only. Then run its entry check, which
+  runs the nearest tests, the module budgets and the type check on one machine:
+  `gh workflow run repeat-run.yml -f commit=<head sha> -f base=main`. The result
+  is the status `Member tests` on that commit; every new head needs a new check.
+  A change to Studio, the packing scripts or the install smoke also runs that smoke.
+  With more than 300 test files near the change it runs only the changed ones, and
+  the group's full run is the proof.
+  Only a joint branch (`train/…`), which the lead's builder makes from green
+  members, and a PR the lead names as an exception leave draft and get the full
+  run. Never mark another PR ready yourself. A head that stands on another branch
+  names that branch's commit as `base`: with `main` that branch's files count too
+  (the log says `Own change: n files, tests: m`). At most three entry checks run
+  at once; the others wait. The lead's builder adds `-f extra=true` for three more
+  while no joint run or release waits for a machine.
 - **Batch at release time, not in PRs.** PRs merge one at a time on green
   `CI`; `cleo release cut` ships everything merged since the last tag.
 
@@ -666,8 +712,17 @@ Adapters do not acquire a runtime dependency on core for these utilities.
 
 CLEO's own harness hooks are separate from project hooks: `cleo hook heavy-command`
 (PreToolUse), `cleo hook stop` (Stop; it runs ask-enforce) and, for Claude Code, `cleo hook session-end`
-(SessionEnd) and `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) are installed together by
+(SessionEnd), `cleo hook subagent-start` (SubagentStart, the ct-lean rules for Agent-tool subagents) and `cleo hook side-file`
+(PreToolUse, stores a state, handoff, plan or to-do file in CLEO before it is written and refuses the clear ones with the id of the record;
+`cleo config set sideFiles.mode enforce|observe|off` (observe only counts), `CLEO_SIDE_FILES` on top; turning it off is recorded; `cleo config set sideFiles.exclude '["<folder>"]'` leaves folders alone; its copies stay on this computer, listed by `cleo save --list` and removed by `cleo save --forget <id>` or `--forget-folder <path>`; `cleo hook stop` and `session-end` take in what a script wrote, and the pre-commit hook holds such a file back in an agent's commit) are installed together by
 `cleo init`/`cleo upgrade` or `cleo doctor heavy-command-hook --fix`, and fail open.
+Claude Code's `AskUserQuestion` has a separate PreToolUse guard. `cleo hook ask-enforce --provider claude-code --park`
+saves the question or finds its existing decision before display. A failed write or a subagent
+blocks the dialog. Without a bound main session or available CLI, the hook warns and allows
+display without recovery. PostToolUse records only exact choices for that call. Check unmatched
+answers with `cleo ask show <decisionId>`. After a crash, follow `pendingQuestions.read` on the
+lead board. On other providers, run `cleo ask` before invoking the ask tool.
+
 Codex's PreToolUse and Stop hooks live in the user-global `$CODEX_HOME/hooks.json` (default
 `~/.codex/hooks.json`, T14999): Codex keys hook trust by the declaring file's path, so a project
 `.codex/hooks.json` was asked about again in every new worktree. They act only inside a CLEO project
@@ -702,7 +757,7 @@ Launcher faults allow locally regardless of checker error policy. File inputs an
 provider records use bounded regular-file reads; FIFOs are rejected. Unsupported
 provider bindings remain unsupported in delivery summaries, including mixed bindings.
 
-The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi`
+The Stop event has ONE CLEO entry per provider, `cleo hook stop --provider claude-code|codex|kimi|antigravity`
 (T13796), in order goal tick → ask-enforce. Stop fires at every turn end, so it NEVER ends the CLEO
 session (T13913): ending there deleted the terminal binding every turn. Claude Code's `SessionEnd`
 hook (`cleo hook session-end`, always installed) runs `cleo session end --quiet` detached, waited for
@@ -715,9 +770,19 @@ below the home directory (`~/.cleo` is never a project). The tick runs in the di
 (`CLEO_GOAL_TICK_TIMEOUT_MS`, default 30 s, maximum 60 s), it sends the group SIGTERM and
 allows 250 ms for cleanup before SIGKILL. Two consecutive interruptions can block a session.
 The third warns and falls through to ask-enforce, as do missing and failed ticks.
-For Kimi, run `cleo goal install --harness kimi` and use the receipt's launch command.
+`cleo goal start <slug>` installs this Stop hook itself and reports it under `data.wiring`;
+`cleo goal install --harness <h>` only repairs it. Follow `wiring.nextStep` when present: Codex
+skips a new hook until a person trusts it in `/hooks`. For an unfinished run, `cleo goal status`
+says under `data.driver` whether a host drives it, when its last turn ended and the next step
+(T16503); follow `driver.fix`. `cleo doctor hooks` lists the same Stop hook under `goalStop`.
+For Kimi, the first start prepares the launch home and refuses with the launch command.
 It selects a separate project `KIMI_CODE_HOME` with its own login and history. Kimi allows
 one continuation. Check `cleo goal status` for goals that need another prompt.
+For Antigravity, the start adds a project Stop command to
+`.agents/hooks.json`. Live continuation still needs confirmation. If open-goal refuses
+independent verification, a lead or orchestrator can delegate the goal with
+`cleo goal start <slug> --session <id>` using an active Claude Code or Codex harness
+session bound to this project. Keep the verifier criteria intact.
 `CLEO_GOAL_TICK=off` skips the tick. `CLEO_ASK_ENFORCE=off` or heavy-command
 mode `off` (`CLEO_HEAVY_COMMAND_HOOK` / `resources.heavyCommandHook`, read at run time) skips the
 ask check, as they removed its separate hook before.

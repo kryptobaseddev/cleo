@@ -25,6 +25,7 @@ import { UID_COLUMN } from '../../row-identity-registry.js';
 import { type CaptureTableDef, enc } from '../capture.js';
 import { decodeEnc } from '../sealer-values.js';
 import { resolveRef, uidOfKey } from './refs.js';
+import { wireToSql } from './write-api.js';
 
 /**
  * What a guard or a check reads beyond the op's own row:
@@ -239,14 +240,64 @@ function uniqueKeyFootprint(db: DatabaseSync, def: CaptureTableDef, op: LedgerOp
       // A U that sets part of the key: the rest is the row's current value
       // (T13274). The op left those parts as they were, so its before-image key
       // holds them too, unless a later op moved them: that op claims its own key.
-      const missing = op.o === 'U' ? cols.filter((c) => !(image !== undefined && c in image)) : [];
+      // A local key that never travels is claimed by the uid it stands for (T15944).
+      // A row that stores no such uid claims its local key.
+      const named = cols.map((c) => {
+        const uidColumn = def.refSources?.get(c)?.uidColumn;
+        if (uidColumn === undefined || (image !== undefined && c in image)) return c;
+        const held = image?.[uidColumn] ?? currentWire(db, def, op.u, [uidColumn])[uidColumn];
+        return held === undefined || held === null ? c : uidColumn;
+      });
+      const missing = op.o === 'U' ? named.filter((c) => !(image !== undefined && c in image)) : [];
       if (missing.length === cols.length) continue; // the key does not move
       const current = missing.length > 0 ? currentWire(db, def, op.u, missing) : {};
-      const values = cols.map((c) => (image !== undefined && c in image ? image[c] : current[c]));
+      const values = named.map((c) => (image !== undefined && c in image ? image[c] : current[c]));
       if (values.some((v) => v === undefined || v === null)) continue;
       add(def.table, `#${cols.join(',')}=${JSON.stringify(values)}`);
     }
   }
+}
+
+/** A row holding a UNIQUE key another row is about to take, and the key's columns. */
+export interface UniqueKeyHolder {
+  readonly uid: string;
+  readonly columns: readonly string[];
+}
+
+/**
+ * The other rows holding a UNIQUE key that writing `values` to the row `uid`
+ * would give it (T15958). A key with a NULL part never collides.
+ *
+ * @param db - The store.
+ * @param def - The table's capture definition.
+ * @param uid - The row about to be written (it may not exist yet).
+ * @param values - Its new values, references as local keys.
+ * @returns One entry per index whose key is taken.
+ */
+export function uniqueKeyHolders(
+  db: DatabaseSync,
+  def: CaptureTableDef,
+  uid: string,
+  values: Readonly<Record<string, LedgerWireValue>>,
+): UniqueKeyHolder[] {
+  const out: UniqueKeyHolder[] = [];
+  const [table, id] = [ident(def.table), ident(UID_COLUMN)];
+  for (const columns of uniqueIndexes(db, def)) {
+    if (!columns.some((c) => c in values)) continue;
+    const key = columns.map((c) =>
+      c in values
+        ? `${ident(c)} = ?`
+        : `${ident(c)} = (SELECT ${ident(c)} FROM main.${table} WHERE ${id} = ?)`,
+    );
+    const row = db
+      .prepare(`SELECT ${id} AS uid FROM main.${table} WHERE ${key.join(' AND ')} AND ${id} <> ?`)
+      .get(
+        ...columns.map((c) => (c in values ? wireToSql(values[c] as LedgerWireValue) : uid)),
+        uid,
+      ) as { uid: string } | undefined;
+    if (row) out.push({ uid: row.uid, columns });
+  }
+  return out;
 }
 
 /**

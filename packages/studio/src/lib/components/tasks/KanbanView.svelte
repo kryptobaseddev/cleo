@@ -78,13 +78,11 @@
   // ---- Saga-board rune store (T11789) — the live, gateway-backed data layer ----
   const board = createSagaBoard();
   /** True once the store has completed its first hydration (takes over from SSR). */
-  let hydrated = $state(false);
+  const hydrated = $derived(board.hydrated);
 
   $effect(() => {
     // Hydrate once + open the SINGLE live subscription; tear it down on unmount.
-    void board.hydrate().then(() => {
-      hydrated = true;
-    });
+    void board.hydrate();
     board.connect();
     return () => board.disconnect();
   });
@@ -243,18 +241,21 @@
 <div class="kanban-view">
   <HeroHeader
     eyebrow="DISPATCHER"
-    title="Agent Lifecycle Board"
-    subtitle="Drag cards between lanes to transition · Dispatch Backlog/Ready cards to spawn a worker · watch Running cards live."
+    title="Agent dispatch"
+    subtitle="Assign agents to queued tasks and track active runs. Drag a card to change its stage."
     meta={metaLine}
     liveIndicator={liveConnected}
   >
     {#snippet actions()}
-      <Button variant="ghost" size="sm" href="/tasks">← Tasks</Button>
+      <Button variant="ghost" size="sm" href="/tasks?view=kanban">← Tasks</Button>
       <Button variant="ghost" size="sm" href="/tasks/pipeline">Pipeline</Button>
     {/snippet}
   </HeroHeader>
 
-  {#if error}
+  {#if board.error}
+    <div class="board-error" role="alert">Refresh failed. Showing the last available board. {board.error}</div>
+  {/if}
+  {#if error && !hydrated}
     <div class="board-error" role="alert">
       <p>Could not load the board: {error}</p>
     </div>

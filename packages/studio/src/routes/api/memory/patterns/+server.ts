@@ -1,54 +1,28 @@
-/**
- * Memory patterns API endpoint.
- *
- * GET /api/memory/patterns
- *   Query params (all optional):
- *     - type: 'workflow' | 'blocker' | 'success' | 'failure' | 'optimization'
- *     - limit
- *
- * Delegates to `@cleocode/core` public memory API (T9615/T9616).
- * Zero raw SQL in this handler.
- *
- * @remarks
- * The CORE `getPatterns` API supports `type` and `limit` filtering.
- * The `impact`, `min_quality`, `sort`, and `offset` parameters are not
- * yet exposed in the CORE public API — they are documented as a follow-up
- * (see T9616 notes). Client-side filtering can be applied until CORE
- * exposes these options.
- */
-
-// T9766 — `PatternRecord` is now centralized in `@cleocode/contracts`.
-import type { PatternRecord } from '@cleocode/contracts';
-import { getPatterns } from '@cleocode/core';
+import type { PatternDetail } from '@cleocode/contracts/memory';
+import { browseMemoryRecords } from '@cleocode/core/memory/brain-search';
 import { json } from '@sveltejs/kit';
+import { withStudioReadSnapshot } from '$lib/server/db/connections.js';
 import type { RequestHandler } from './$types';
 
-export type { PatternRecord };
+export type { PatternRecord } from '@cleocode/contracts';
 
-/** Response shape for GET /api/memory/patterns. */
+/** One filtered, ordered page of patterns from the selected project. */
 export interface BrainPatternsResponse {
-  patterns: PatternRecord[];
+  patterns: PatternDetail[];
   total: number;
   filtered: number;
 }
 
-export const GET: RequestHandler = async ({ locals, url }) => {
-  const patternType = url.searchParams.get('type') ?? undefined;
-  const limitRaw = url.searchParams.get('limit');
-  const limit = Math.max(1, Math.min(200, Number.parseInt(limitRaw ?? '50', 10) || 50));
-
+/** Only read the selected project's existing memory store. */
+export const GET: RequestHandler = ({ locals, url }) => {
+  const empty: BrainPatternsResponse = { patterns: [], total: 0, filtered: 0 };
   try {
-    const result = await getPatterns({
-      patternType,
-      limit,
-      projectPath: locals.projectCtx.projectPath,
+    const result = withStudioReadSnapshot(locals.projectCtx.brainDbPath, (db) => {
+      db.exec('BEGIN');
+      return browseMemoryRecords(db, 'patterns', new Map(url.searchParams));
     });
-    return json({
-      patterns: result.patterns,
-      total: result.patterns.length,
-      filtered: result.patterns.length,
-    } satisfies BrainPatternsResponse);
+    return json(result ?? empty);
   } catch {
-    return json({ patterns: [], total: 0, filtered: 0 } satisfies BrainPatternsResponse);
+    return json(empty, { status: 503 });
   }
 };

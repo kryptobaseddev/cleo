@@ -5,6 +5,7 @@
  */
 
 import type { Task } from '@cleocode/contracts';
+import type { OpenPlans } from '@cleocode/contracts/resume.js';
 import { type EngineResult, engineSuccess } from '../engine-result.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
@@ -57,6 +58,8 @@ export interface PlanMetrics {
 
 /** Composite planning view result. */
 export interface PlanResult {
+  /** The open plan documents, with the goal and the next step of the first (T16683). */
+  plans?: OpenPlans;
   inProgress: InProgressEpic[];
   ready: ReadyTask[];
   blocked: BlockedTask[];
@@ -326,8 +329,9 @@ export async function coreTaskPlan(projectRoot: string): Promise<PlanResult> {
  */
 export async function taskPlan(projectRoot: string): Promise<EngineResult> {
   try {
-    const result = await coreTaskPlan(projectRoot);
-    return engineSuccess(result);
+    const { openPlansOrUnknown } = await import('../docs/open-plans.js');
+    const plans = await openPlansOrUnknown(projectRoot);
+    return engineSuccess({ ...(plans && { plans }), ...(await coreTaskPlan(projectRoot)) });
   } catch (err: unknown) {
     // T9940: preserve CleoError LAFS codes; non-CleoError → E_INTERNAL,
     // never the misleading E_NOT_INITIALIZED blanket label.

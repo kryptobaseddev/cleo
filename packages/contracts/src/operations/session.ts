@@ -11,8 +11,10 @@
  */
 
 import type { WorktreeRecoverySummary } from '../doctor.js';
-import type { LeadDirective } from '../resume.js';
+import type { MeaningSearchStatus } from '../memory/search.js';
+import type { LeadDirective, LeadOutsideHolds } from '../resume.js';
 import type { Session, SessionStartResult } from '../session.js';
+import type { SessionJournalMemorySummary } from '../session-journal.js';
 import type { MemoryCompactHit, RetrievalBundle } from './memory.js';
 
 // ---------------------------------------------------------------------------
@@ -55,7 +57,23 @@ export interface SessionStatusParams {
  */
 export interface SessionStatusResult {
   /** Evidence identifying the caller, omitted for an explicit selection or an unbound read. */
-  bindingSource?: 'connection' | 'env' | 'terminal' | 'agent' | 'seat' | 'mailbox';
+  bindingSource?:
+    | 'connection'
+    | 'env'
+    | 'terminal'
+    | 'agent'
+    | 'seat'
+    | 'mailbox'
+    | 'worktree'
+    | 'conversation'
+    | 'pane'
+    | 'harness';
+  /** No session belongs to this caller. */
+  unbound?: true;
+  /** Unbound, while another caller's session is active in the project. */
+  otherSessionActive?: true;
+  /** How to establish a binding before attempting a write. */
+  fix?: string;
   /** True when the selected session is active. */
   hasActiveSession: boolean;
   /** On explicit reads, the caller's own session ID, or null when unbound. */
@@ -64,6 +82,8 @@ export interface SessionStatusResult {
   session?: Session | null;
   /** Current task work state from `meta.focus_state`. */
   taskWork?: import('../task.js').TaskWorkState | null;
+  /** What the end of the selected session did with its memory items, when known (T16269). */
+  memory?: SessionJournalMemorySummary;
 }
 
 // session.list
@@ -151,6 +171,7 @@ export type SessionShowResult = Session | SessionDebriefData;
 export interface SessionFindParams {
   status?: string;
   scope?: string;
+  /** Substring of name or session ID, or exact agent handle or identifier. */
   query?: string;
   limit?: number;
 }
@@ -159,6 +180,17 @@ export interface SessionFindResult {
   sessions: Array<{
     id: string;
     name: string;
+    /** First match only, when an active parent and child both match. Check live authority separately. */
+    leadCheckpoint?: {
+      /** Present only when a matching parent wrote the saved checkpoint. */
+      sessionId?: string;
+      state: 'recorded' | 'unconfirmed';
+      transferAuthorized: false;
+    };
+    parentSessionId?: string;
+    agentHandle?: string;
+    /** Omitted when identical to agentHandle. */
+    agentIdentifier?: string;
     status: string;
     startedAt: string;
     /** When the session ended; present once it has (T15479). */
@@ -463,6 +495,8 @@ export interface SessionBriefingMemoryContext {
   recentLearnings: MemoryCompactHit[];
   /** Estimated token weight of this context block. */
   tokensEstimated: number;
+  /** What became of the stored vectors; absent when the context could not be read (T16150). */
+  meaningSearch?: MeaningSearchStatus;
 }
 
 /** Info about the last ended session, for session-start continuity. */
@@ -670,6 +704,15 @@ export interface SessionEndParams {
   /** With `stale`: end the selected sessions. Without it the call is a dry run. */
   apply?: boolean;
 }
+/** The instructions one end carries to the next session. */
+export type SessionEndInputs = Pick<SessionEndParams, 'note' | 'nextAction' | 'continuation'>;
+/** What `session.end` saves before it commits, so an end killed in between keeps its note. */
+export interface SessionEndSaved {
+  /** The instructions as given. */
+  inputs: SessionEndInputs;
+  /** When they were given, ISO-8601. Absent on an end saved before T16277. */
+  savedAt?: string;
+}
 /**
  * Why a session idle past the `stale` age was still kept (T14708): the
  * caller's own; a live claim lease; a live worker pid or agent lease; an
@@ -709,16 +752,21 @@ export interface SessionEndStaleResult {
 /**
  * What a session end did with the harness's AgentMBX mailbox (T15648).
  * `unchecked` means nothing was released; `reason` says why. `unresolved` fails
- * the end: a release was started and the mailbox is gone, but no receipt proves
- * it, so each later end looks the receipt up again.
+ * the end: a release was sent, the mailbox is still held under the same claim and
+ * no receipt proves the outcome, so each later end looks the receipt up again.
+ * `open` ends the session but leaves its own mailbox held: AgentMBX cannot verify
+ * the calling conversation (T16186), has no proof of the claim, or refuses the
+ * release (T16738). `reason` names the conversation, and only that one can give it up.
  */
 export interface SessionEndMailbox {
-  state: 'released' | 'not-held' | 'unchecked' | 'unresolved';
-  /** The mailbox released (several are comma-separated), or left unproven when `unchecked`. */
+  state: 'released' | 'not-held' | 'unchecked' | 'unresolved' | 'open';
+  /** The mailbox released (several are comma-separated), or left held or unproven. */
   name?: string;
   reason?: string;
   /** AgentMBX's id for the release still to be proven, when it returned one. */
   receiptId?: string;
+  /** What this end did not touch because it is not provably this session's, and why (T16738). */
+  left?: string[];
 }
 
 /** A job the ended session registered, for its successor to re-arm (T15648). */
@@ -775,6 +823,11 @@ export interface SessionEndResult {
   /** Follow-up work that failed after the end committed (T15648). */
   warnings?: string[];
   /**
+   * What became of the session's memory items (T15626); the session journal keeps
+   * the same counts. Absent when there was nothing to store.
+   */
+  memory?: SessionJournalMemorySummary;
+  /**
    * A summarization prompt built from this session's debrief data.
    * Populated when `brain.summarization.enabled` is true.
    * @task T140 @epic T134
@@ -830,8 +883,8 @@ export interface SessionBackgroundJob {
   sessionId: string;
   /** ISO time of registration. */
   registeredAt: string;
-  /** ISO boot time of the machine at registration. */
-  bootAt: string;
+  /** ISO boot time of the machine at registration, or null when the host did not say. */
+  bootAt: string | null;
   /** Set for a server started under supervision by `cleo run --class server` (T15059). */
   server?: SessionSupervisedServer;
 }
@@ -840,8 +893,10 @@ export interface SessionBackgroundJob {
  * Why a supervised server stopped (T15059): `ceiling` its process tree went over
  * its memory ceiling, `ttl` it reached its maximum lifetime, `idle` it wrote no
  * output for its idle window, `owner-exited` the agent process that started it
- * is gone, `dispatch-ended` its worker's task or session ended (completed,
- * worker_done, session end, or its claim no longer live), `unmeasured` its
+ * is gone, `dispatch-ended` its supervisor was told to stop it (task completed,
+ * worker_done, session end, or a signal), `session-ended`, `task-closed` and
+ * `task-taken-over` its supervisor found the session over, the task done or
+ * cancelled, or the task claimed by another session (T16320), `unmeasured` its
  * footprint could not be read for several samples in a row, `supervisor-lost`
  * its supervisor died and the janitor stopped it, `exited` it exited by itself.
  */
@@ -851,6 +906,9 @@ export type SupervisedServerStopReason =
   | 'idle'
   | 'owner-exited'
   | 'dispatch-ended'
+  | 'session-ended'
+  | 'task-closed'
+  | 'task-taken-over'
   | 'unmeasured'
   | 'supervisor-lost'
   | 'exited';
@@ -897,12 +955,33 @@ export interface SessionBackgroundJobStatus extends SessionBackgroundJob {
   state: 'running' | 'gone' | 'unknown';
   /** Evidence that the original process is gone. */
   goneReason: 'reboot' | 'exited' | 'pid-reused' | null;
+  /** Why an `unknown` state is not settled, when the pid itself is alive (T16097). */
+  unknownReason?: string;
   /**
    * `true` when the job's command or restart hint names a session scratchpad
    * or temp directory, which a reboot or temp cleanup deletes: move the script
    * into the project before relying on the restart (T14996).
    */
   nonDurable: boolean;
+}
+
+/**
+ * What a job read may show without its launch arguments, restart hint or log paths.
+ * The optional fields are set for a job on hold only (T16039).
+ */
+export interface SessionJobInspection
+  extends Pick<
+      SessionBackgroundJobStatus,
+      'id' | 'purpose' | 'pid' | 'sessionId' | 'state' | 'goneReason' | 'nonDurable' | 'restartHold'
+    >,
+    Partial<
+      Pick<
+        SessionBackgroundJobStatus,
+        'unknownReason' | 'kind' | 'owner' | 'target' | 'host' | 'remoteId' | 'registeredAt'
+      >
+    > {
+  /** Lifts the hold once its reason no longer applies. Never starts the job. */
+  releaseCommand?: string;
 }
 
 /** Local job recovery status from a single registry snapshot. */
@@ -931,6 +1010,12 @@ export interface SessionRegisteredJobs {
  * background jobs whose process is gone (T14923).
  */
 export type SessionResumeResult = Session & {
+  /** Last focused task and an independent lease observation. An unavailable read is unknown. */
+  focusClaim?: {
+    taskId: string;
+    state: import('./tasks.js').TasksClaimShowResult['callerState'];
+    check: string;
+  };
   /** Job counts and explicit restart holds from this project. */
   registeredJobs?: SessionRegisteredJobs;
   /**
@@ -1091,24 +1176,7 @@ export interface SessionLintResult {
  */
 export type SessionOps = {
   /** Local inspection excludes command lines, server arguments and restart hints. */
-  readonly 'job.list': readonly [
-    { id?: string; gone?: boolean },
-    {
-      jobs: Array<
-        Pick<
-          SessionBackgroundJobStatus,
-          | 'id'
-          | 'purpose'
-          | 'pid'
-          | 'sessionId'
-          | 'state'
-          | 'goneReason'
-          | 'nonDurable'
-          | 'restartHold'
-        >
-      >;
-    },
-  ];
+  readonly 'job.list': readonly [{ id?: string; gone?: boolean }, { jobs: SessionJobInspection[] }];
   /** Withhold recovery suggestions until the condition has been checked. */
   readonly 'job.hold': readonly [
     { id: string; reason: string },
@@ -1119,8 +1187,20 @@ export type SessionOps = {
     { id: string; holdId: string },
     { id: string; released: string },
   ];
-  /** Every standing directive with its state, superseded and retired ones included (T15642). */
-  readonly 'directive.list': readonly [{ taskId?: string }, { directives: LeadDirective[] }];
+  /**
+   * Every standing directive with its state, superseded and retired ones included (T15642),
+   * then every STOP and HOLD in the notes of that task, or of the lead's roots (T15688).
+   */
+  readonly 'directive.list': readonly [
+    { taskId?: string },
+    {
+      directives: LeadDirective[];
+      /** Unretired holds outside the lead's roots. `directives` has none of them. */
+      outside?: LeadOutsideHolds;
+      /** Tasks whose notes could not all be read, so their holds are unknown. */
+      unreadableTasks?: string[];
+    },
+  ];
   /** Record a standing directive on a root task. */
   readonly 'directive.add': readonly [
     { text: string; taskId?: string },
@@ -1128,10 +1208,10 @@ export type SessionOps = {
   ];
   /** Replace a current directive; the old one stays recorded as superseded. */
   readonly 'directive.replace': readonly [
-    { id: string; text: string; reason?: string },
+    { id: string; text: string; reason: string },
     { directive: LeadDirective; superseded: LeadDirective },
   ];
-  /** Withdraw a current directive; it stays recorded as retired. */
+  /** Withdraw a current directive or one task note's hold (`<taskId>#<note>`); it stays recorded as retired. */
   readonly 'directive.retire': readonly [
     { id: string; reason: string },
     { directive: LeadDirective },

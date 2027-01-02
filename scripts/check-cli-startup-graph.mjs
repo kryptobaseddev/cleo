@@ -22,6 +22,7 @@
  *    load tracer, and fails when a probe:
  *      - loads a module matching one of its `forbid` patterns,
  *      - loads more file modules than its `maxModules` budget, or
+ *      - exceeds a recovery read's first or repeat elapsed-time budget, or
  *      - peaks above its `maxRssMb` ceiling.
  *
  * ## The ratchet
@@ -97,6 +98,7 @@ export const FORBIDDEN_STATIC_EXTERNALS = Object.freeze([
 /** Loaded-module URL patterns that mean "a barrel or a heavy subsystem loaded". */
 const CORE_BARREL = /\/core\/dist\/(index|internal)\.js$/;
 const CONTRACTS_BARREL = /\/contracts\/dist\/index\.js$/;
+const RUNTIME_MCP_BARREL = /\/runtime\/dist\/gateway\/mcp\/index\.js$/;
 const STORE_STACK = /\/drizzle-orm\/|^node:sqlite$/;
 const MODEL_SDKS = /\/(@anthropic-ai|openai|@ai-sdk|@aws-sdk|@google|js-tiktoken)\//;
 /** CORE's human-renderer entry point: JSON output (`--version`, agents) never needs it. */
@@ -111,11 +113,22 @@ const OUTPUT_CONTRACTS = /\/core\/dist\/dispatch\/contracts\/output-contracts\.j
 const DRIZZLE_ESM_DRIVER = /\/drizzle-orm\/node-sqlite\/driver\.js$/;
 /** Any file of drizzle's CommonJS build: the store falls back to it only when require(esm) fails. */
 const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
-/** A second YAML parser beside core's `yaml`: js-yaml, or gray-matter (which
- * bundles js-yaml 3). `docs fetch` loaded all three through the CAAMP skill
- * library until T15077.
- */
-const SECOND_YAML = /\/(js-yaml|gray-matter)\//;
+/** Read-only commands that need no hook, skill or release registrations (T15800). */
+const CORE_REGISTRATIONS = /\/core\/dist\/registrations\.js$/;
+/** Document reads need neither changeset frontmatter nor CAAMP's skill parsers. */
+const YAML_PARSERS = /\/(yaml|js-yaml|gray-matter)\//;
+const DOC_WRITERS = /\/core\/dist\/docs\/(docs-update|projection)\.js$/;
+const DOC_READ_FORBIDDEN = [
+  CORE_BARREL,
+  CONTRACTS_BARREL,
+  MODEL_SDKS,
+  DRIZZLE_CJS,
+  CORE_REGISTRATIONS,
+  YAML_PARSERS,
+  DOC_WRITERS,
+];
+/** Reads the goal records of a Claude Code session file at every turn end (T16589). */
+const HARNESS_GOAL = /\/core\/dist\/goal\/harness-goal\.js$/;
 /** Lead handoff / crash-checkpoint modules plain `update --note` must never load (T15739). */
 const RESUME_LEAD = /\/core\/dist\/sessions\/resume-lead\.js$/;
 const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
@@ -155,6 +168,8 @@ const LEAD_CHECKPOINT = /\/core\/dist\/sessions\/lead-checkpoint\.js$/;
  *   root holds a typed lead handoff (T15646).
  * @property {number} maxModules - Budget of loaded `file:` modules (the ratchet).
  * @property {number} maxRssMb - Ceiling on peak resident set size, in MB.
+ * @property {number} [maxMs] - Wall time including process startup.
+ * @property {number} [maxRepeatMs] - Run again in a new process against the same project.
  */
 
 /**
@@ -285,7 +300,8 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     require: [DRIZZLE_ESM_DRIVER],
-    maxModules: 400,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 401,
     maxRssMb: 200,
   },
   {
@@ -340,8 +356,35 @@ export const PROBES = Object.freeze([
     args: ['briefing'],
     needsProject: true,
     forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 780,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 781,
     maxRssMb: 260,
+  },
+  // T16248: use a seeded project and require a real continuation. Setup is outside the clock.
+  {
+    name: 'briefing-lead',
+    args: ['briefing', '--field', '/data/resume/projectAnchors/leadRead/cli'],
+    env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 820,
+    maxRssMb: 260,
+    maxMs: 3000,
+  },
+  {
+    name: 'board-lead',
+    args: ['session', 'board', '--lead', '--field', '/data/continuation'],
+    env: { CLEO_AGENTMBX_BIN: './agentmbx', CLAUDE_CODE_SESSION_ID: 'probe-lead' },
+    needsProject: true,
+    seedLeadHandoff: true,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 0,
+    maxModules: 790,
+    maxRssMb: 225,
+    maxMs: 2000,
+    maxRepeatMs: 2000,
   },
   {
     // T15646: a bare `cleo resume` prints the typed lead handoff to the session a stub
@@ -356,13 +399,15 @@ export const PROBES = Object.freeze([
     expectExit: 0,
     maxModules: 560,
     maxRssMb: 200,
+    maxMs: 2400,
+    maxRepeatMs: 2000,
   },
   {
     name: 'next',
     args: ['next'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
-    maxModules: 710,
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
+    maxModules: 535,
     maxRssMb: 215,
   },
   {
@@ -506,6 +551,25 @@ export const PROBES = Object.freeze([
     maxRssMb: 295,
   },
   {
+    // T15740: in advisory mode, `cleo complete` with unmet verification gates exits 45
+    // (E_CLEO_GATE_DEPENDENCY) and projects a task/v1 refusal through
+    // `@cleocode/runtime/gateway/mcp/task-v1-emitter`. When
+    // `runtime/gateway/mcp/server.ts` imported `getLogger` from `@cleocode/core`
+    // and `task-v1-projection.ts` imported the whole `@cleocode/runtime/gateway/mcp`
+    // barrel, this path loaded 2,054 modules and ~271-282 MiB RSS (with the CORE
+    // barrel, contracts barrel, and model SDKs). Pin `PATH` empty so a dev machine's
+    // npm-global `agentmbx` cannot inject +107 modules into the measurement.
+    name: 'complete-gate-fail',
+    args: ['complete', 'T001'],
+    needsProject: true,
+    session: true,
+    env: { PATH: '', CLEO_LIFECYCLE_MODE: 'advisory' },
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, RUNTIME_MCP_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    expectExit: 45,
+    maxModules: 900,
+    maxRssMb: 240,
+  },
+  {
     name: 'deps-show',
     args: ['deps', 'show', 'T001'],
     needsProject: true,
@@ -536,9 +600,9 @@ export const PROBES = Object.freeze([
     name: 'docs-list',
     args: ['docs', 'list'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: DOC_READ_FORBIDDEN,
     expectExit: 0,
-    maxModules: 890,
+    maxModules: 525,
     maxRssMb: 260,
   },
   {
@@ -549,20 +613,19 @@ export const PROBES = Object.freeze([
     name: 'worktree-list',
     args: ['worktree', 'list', '--json'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, CORE_REGISTRATIONS],
     expectExit: 0,
-    maxModules: 695,
+    maxModules: 440,
     maxRssMb: 260,
   },
   {
-    // T15077: a doc read loads one YAML library. The throwaway project has no
-    // docs, so the handler runs and answers ExitCode.NOT_FOUND.
+    // The empty project exercises the read model's missing-slug suggestions.
     name: 'docs-fetch',
     args: ['docs', 'fetch', 'no-such-doc'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, SECOND_YAML],
+    forbid: DOC_READ_FORBIDDEN,
     expectExit: 4,
-    maxModules: 700,
+    maxModules: 525,
     maxRssMb: 245,
   },
   {
@@ -574,7 +637,8 @@ export const PROBES = Object.freeze([
     // T14909: +1, resources/safe-signal.js (spawn-wrapper's two group kills go through the one guard
     // that refuses 0, 1, this process and its own group; the module is 120 lines, node:fs and
     // node:child_process only).
-    maxModules: 706,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 707,
     maxRssMb: 250,
   },
   {
@@ -589,7 +653,38 @@ export const PROBES = Object.freeze([
     needsProject: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
     expectExit: 0,
+    // T16578: the look for side files at the end of a turn, `harness/side-file*` and what it reads with.
+    maxModules: 45,
+    maxRssMb: 120,
+  },
+  {
+    // T16578: Claude Code runs `cleo hook side-file` before a text file is
+    // written. A file that is only counted opens no store.
+    name: 'hook-side-file',
+    entry: 'bin',
+    args: ['hook', 'side-file', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","cwd":"{project}","hook_event_name":"PreToolUse","tool_name":"Write","tool_input":{"file_path":"{project}/findings.md","content":"x"}}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    expectExit: 0,
     maxModules: 30,
+    maxRssMb: 120,
+  },
+  {
+    // T16589: the same turn end of a real session, whose file is searched for a goal
+    // set with `/goal`. The probe above names no file, so it skips that search.
+    name: 'hook-stop-with-transcript',
+    entry: 'bin',
+    args: ['hook', 'stop', '--provider', 'claude-code'],
+    input:
+      '{"session_id":"probe","transcript_path":"{project}/probe-session.jsonl","cwd":"{project}","hook_event_name":"Stop","stop_hook_active":false}',
+    needsProject: true,
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, STORE_STACK, MODEL_SDKS, CORE_RENDER],
+    require: [HARNESS_GOAL],
+    expectExit: 0,
+    // T16578: with the look for side files, as in the probe above.
+    maxModules: 45,
     maxRssMb: 120,
   },
   {
@@ -620,7 +715,9 @@ export const PROBES = Object.freeze([
     // T14909: +1, resources/safe-signal.js (the shared group-kill guard; see nexus-status).
     // T14876: +2 for the stuck_processes check: doctor/stuck-processes.js and the
     // ps reader it shares with `cleo doctor system`, doctor/system-health.js.
-    maxModules: 1023,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    // T16727: +1 for store/sync/retire.js, where collision-settle.js now takes heirOf from.
+    maxModules: 1025,
     maxRssMb: 310,
   },
   {
@@ -634,7 +731,8 @@ export const PROBES = Object.freeze([
     ownSession: true,
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 800,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 801,
     maxRssMb: 240,
   },
   {
@@ -696,7 +794,8 @@ export const PROBES = Object.freeze([
     },
     forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
     expectExit: 0,
-    maxModules: 800,
+    // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
+    maxModules: 801,
     maxRssMb: 300,
   },
 ]);
@@ -776,6 +875,7 @@ process.on('exit', () => {
  * @property {number | null} exitCode
  * @property {number} modules - Loaded `file:` modules.
  * @property {number} maxRssMb
+ * @property {number} ms
  * @property {string[]} urls - Every loaded module URL.
  * @property {string} stderr - The command's stderr, for failure reports.
  */
@@ -790,6 +890,7 @@ process.on('exit', () => {
 function runProbe(probe, env) {
   const traceOut = join(env.sandbox, `${probe.name}.trace.json`);
   const home = join(env.sandbox, 'home');
+  const start = performance.now();
   const child = spawnSync(
     process.execPath,
     [
@@ -814,6 +915,7 @@ function runProbe(probe, env) {
       },
     },
   );
+  const ms = Math.ceil(performance.now() - start);
   if (!existsSync(traceOut)) {
     throw new Error(
       `probe ${probe.name}: the CLI wrote no trace (exit ${child.status}).\n${child.stderr}`,
@@ -824,6 +926,7 @@ function runProbe(probe, env) {
   return {
     name: probe.name,
     exitCode: child.status,
+    ms,
     modules: urls.filter((url) => url.startsWith('file:')).length,
     maxRssMb: trace.maxRssMb,
     urls,
@@ -877,6 +980,8 @@ function initSandboxProject(sandbox, name = 'project') {
   if (init.status !== 0) {
     throw new Error(`cleo init failed in the sandbox (exit ${init.status}):\n${init.stderr}`);
   }
+  // The session file the hook-stop-with-transcript probe names.
+  writeFileSync(join(project, 'probe-session.jsonl'), '{"type":"user"}\n');
   return project;
 }
 
@@ -1106,11 +1211,20 @@ function startSandboxSession(sandbox, project, name = 'probe') {
  * Judge one probe against its budgets.
  *
  * @param {Probe} probe
- * @param {Pick<ProbeResult, 'modules' | 'maxRssMb' | 'urls'> & Partial<Pick<ProbeResult, 'exitCode' | 'stderr'>>} result
+ * @param {Pick<ProbeResult, 'modules' | 'maxRssMb' | 'urls'> & Partial<Pick<ProbeResult, 'exitCode' | 'stderr' | 'ms'>>} result
  * @returns {string[]} Failure reasons; empty when the probe passes.
  */
 export function judgeProbe(probe, result) {
   const reasons = [];
+  if (
+    probe.maxMs !== undefined &&
+    (result.ms === undefined ||
+      !Number.isFinite(result.ms) ||
+      result.ms < 0 ||
+      result.ms > probe.maxMs)
+  ) {
+    reasons.push(`${probe.name}: ${result.ms} ms, expected at most ${probe.maxMs} ms`);
+  }
   if (probe.expectExit !== undefined && result.exitCode !== probe.expectExit) {
     const stderr = (result.stderr ?? '').trim().slice(-600);
     reasons.push(
@@ -1338,14 +1452,20 @@ export function main({
       const probeSession = probe.ownSession
         ? startSandboxSession(sandbox, probeProject, `probe-${probe.name}`)
         : sessionId;
-      const result = probeRunner(probe, {
+      const env = {
         sandbox,
         tracer,
         project: probeProject,
         sessionId: probeSession,
-      });
-      results.push(result);
+      };
+      const result = probeRunner(probe, env);
       const reasons = judgeProbe(probe, result);
+      if (probe.maxRepeatMs !== undefined) {
+        const repeat = { ...probe, name: probe.name + '-repeat', maxMs: probe.maxRepeatMs };
+        const second = probeRunner(repeat, env);
+        reasons.push(...judgeProbe(repeat, second));
+        results.push({ ...result, repeatMs: second.ms });
+      } else results.push(result);
       if (probe.noMoreModulesThan !== undefined) {
         const peer = results.find((r) => r.name === probe.noMoreModulesThan);
         if (peer === undefined) {
@@ -1372,11 +1492,13 @@ export function main({
       bytes: graphResult.bytes,
       externals: graphResult.externals,
     },
-    probes: results.map(({ name, exitCode, modules, maxRssMb }) => ({
+    probes: results.map(({ name, exitCode, modules, maxRssMb, ms, repeatMs }) => ({
       name,
       exitCode,
       modules,
       maxRssMb,
+      ms,
+      repeatMs,
     })),
   };
   if (json) {
@@ -1390,7 +1512,8 @@ export function main({
       const budget = probes.find((entry) => entry.name === probe.name);
       console.log(
         `  ${probe.name.padEnd(8)} ${String(probe.modules).padStart(5)} modules (budget ${budget?.maxModules}), ` +
-          `${probe.maxRssMb} MB peak RSS (ceiling ${budget?.maxRssMb}), exit ${probe.exitCode}`,
+          `${probe.maxRssMb} MB peak RSS (ceiling ${budget?.maxRssMb}), exit ${probe.exitCode}, ${probe.ms} ms` +
+          (probe.repeatMs === undefined ? '' : `, repeat ${probe.repeatMs} ms`),
       );
     }
   }

@@ -30,7 +30,7 @@ import { expect, type Page, test } from '@playwright/test';
  * tab list. Anchored to `role="tab"` so it never matches the higher-level
  * `/tasks ↔ /tasks/pipeline` page nav.
  */
-function tabSelector(name: 'Hierarchy' | 'Graph' | 'Kanban'): string {
+function tabSelector(name: 'Hierarchy' | 'Graph' | 'Board'): string {
   return `[role="tab"]:has-text("${name}")`;
 }
 
@@ -104,21 +104,31 @@ test.describe('SSR rendering', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('Tab buttons', () => {
+  test('Tasks in primary navigation opens the status board and keeps agent dispatch separate', async ({
+    page,
+  }) => {
+    await page.goto('/brain/overview');
+    const primary = page.getByRole('navigation', { name: 'Primary' });
+    await primary.getByRole('link', { name: 'Tasks', exact: true }).click();
+    await expect(page.locator(tabSelector('Board'))).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('link', { name: 'Agent dispatch' })).toHaveAttribute(
+      'href',
+      '/tasks/kanban',
+    );
+  });
+
   test('three role=tab buttons exist with correct labels', async ({ page }) => {
     await page.goto('/tasks');
     await expect(page.locator(tabSelector('Hierarchy'))).toBeVisible();
     await expect(page.locator(tabSelector('Graph'))).toBeVisible();
-    await expect(page.locator(tabSelector('Kanban'))).toBeVisible();
+    await expect(page.locator(tabSelector('Board'))).toBeVisible();
   });
 
-  test('Hierarchy tab is active by default after hydration', async ({ page }) => {
+  test('the original /tasks URL still opens the hierarchy after hydration', async ({ page }) => {
     await page.goto('/tasks');
-    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute('aria-selected', 'true');
     await expect(page.locator(tabSelector('Graph'))).toHaveAttribute('aria-selected', 'false');
-    await expect(page.locator(tabSelector('Kanban'))).toHaveAttribute('aria-selected', 'false');
+    await expect(page.locator(tabSelector('Board'))).toHaveAttribute('aria-selected', 'false');
   });
 
   test('clicking Graph tab activates it and updates URL', async ({ page }) => {
@@ -129,11 +139,11 @@ test.describe('Tab buttons', () => {
     await expect(page).toHaveURL(/[?&]view=graph/);
   });
 
-  test('clicking Kanban tab activates it and updates URL', async ({ page }) => {
+  test('clicking Board tab activates it and updates URL', async ({ page }) => {
     await page.goto('/tasks');
     await waitForHydration(page);
-    await page.locator(tabSelector('Kanban')).click();
-    await expect(page.locator(tabSelector('Kanban'))).toHaveAttribute('aria-selected', 'true');
+    await page.locator(tabSelector('Board')).click();
+    await expect(page.locator(tabSelector('Board'))).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(/[?&]view=kanban/);
   });
 });
@@ -159,22 +169,19 @@ test.describe('Keyboard shortcut tab switching', () => {
     await waitForHydration(page);
     await page.locator('body').click({ position: { x: 1, y: 1 } });
     await page.keyboard.press('1');
-    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute('aria-selected', 'true');
     // Hierarchy is the default view so `?view=` is stripped from the URL
     // (see `writeToUrl` in task-filters.svelte.ts). The hash still reflects
     // the active tab for shareable deep-links.
     await expect(page).toHaveURL(/#hierarchy/);
   });
 
-  test('pressing "3" switches to Kanban tab', async ({ page }) => {
+  test('pressing "3" switches to Board tab', async ({ page }) => {
     await page.goto('/tasks');
     await waitForHydration(page);
     await page.locator('body').click({ position: { x: 1, y: 1 } });
     await page.keyboard.press('3');
-    await expect(page.locator(tabSelector('Kanban'))).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator(tabSelector('Board'))).toHaveAttribute('aria-selected', 'true');
     await expect(page).toHaveURL(/[?&]view=kanban/);
   });
 
@@ -182,16 +189,11 @@ test.describe('Keyboard shortcut tab switching', () => {
     await page.goto('/tasks');
     await waitForHydration(page);
     // Use the explorer toolbar's TaskSearchBox specifically (filters by id/title).
-    const explorerSearch = page.locator(
-      'input[aria-label="Filter explorer by id or title..."]',
-    );
+    const explorerSearch = page.locator('input[aria-label="Filter explorer by id or title..."]');
     await explorerSearch.click();
     await explorerSearch.fill('2');
     // Hierarchy should still be the active tab — the "2" went into the input.
-    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute('aria-selected', 'true');
     await expect(explorerSearch).toHaveValue('2');
   });
 });
@@ -201,18 +203,14 @@ test.describe('Keyboard shortcut tab switching', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('URL round-trip', () => {
-  test('navigating to /tasks?view=graph activates the Graph tab on arrival', async ({
-    page,
-  }) => {
+  test('navigating to /tasks?view=graph activates the Graph tab on arrival', async ({ page }) => {
     await page.goto('/tasks?view=graph');
     await expect(page.locator(tabSelector('Graph'))).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('navigating to /tasks?view=kanban activates the Kanban tab on arrival', async ({
-    page,
-  }) => {
+  test('navigating to /tasks?view=kanban activates the Board tab on arrival', async ({ page }) => {
     await page.goto('/tasks?view=kanban');
-    await expect(page.locator(tabSelector('Kanban'))).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator(tabSelector('Board'))).toHaveAttribute('aria-selected', 'true');
   });
 
   test('hash fragment overrides ?view= query (hash wins) — graph beats hierarchy', async ({
@@ -224,12 +222,10 @@ test.describe('URL round-trip', () => {
     await expect(page.locator(tabSelector('Graph'))).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('clicking a tab writes the view back to URL hash for shareable links', async ({
-    page,
-  }) => {
+  test('clicking a tab writes the view back to URL hash for shareable links', async ({ page }) => {
     await page.goto('/tasks');
     await waitForHydration(page);
-    await page.locator(tabSelector('Kanban')).click();
+    await page.locator(tabSelector('Board')).click();
     // switchView in +page.svelte writes both ?view= and #hash via replaceState.
     await expect(page).toHaveURL(/#kanban/);
   });
@@ -264,15 +260,10 @@ test.describe('301 redirects from deprecated routes', () => {
     await expect(page.locator(tabSelector('Graph'))).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('navigating /tasks/tree/T949 lands on Hierarchy tab with epic filter', async ({
-    page,
-  }) => {
+  test('navigating /tasks/tree/T949 lands on Hierarchy tab with epic filter', async ({ page }) => {
     await page.goto('/tasks/tree/T949');
     await expect(page).toHaveURL(/\/tasks\?view=hierarchy&epic=T949/);
-    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
+    await expect(page.locator(tabSelector('Hierarchy'))).toHaveAttribute('aria-selected', 'true');
   });
 
   test('GET /tasks/graph?archived=1 preserves the archived filter in the redirect', async ({
@@ -305,17 +296,13 @@ test.describe('301 redirects from deprecated routes', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('Search box `/` focus shortcut', () => {
-  test('pressing "/" anywhere on the page focuses the explorer search input', async ({
-    page,
-  }) => {
+  test('pressing "/" anywhere on the page focuses the explorer search input', async ({ page }) => {
     await page.goto('/tasks');
     await waitForHydration(page);
     // Click body to ensure focus is not on an input.
     await page.locator('body').click({ position: { x: 1, y: 1 } });
     await page.keyboard.press('/');
-    const explorerSearch = page.locator(
-      'input[aria-label="Filter explorer by id or title..."]',
-    );
+    const explorerSearch = page.locator('input[aria-label="Filter explorer by id or title..."]');
     await expect(explorerSearch).toBeFocused();
   });
 
@@ -365,9 +352,7 @@ test.describe('Dashboard panel preservation', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('T958 Cancelled epics filter rename', () => {
-  test('toggle chip text reads "Cancelled epics" (NOT legacy "Deferred")', async ({
-    page,
-  }) => {
+  test('toggle chip text reads "Cancelled epics" (NOT legacy "Deferred")', async ({ page }) => {
     await page.goto('/tasks');
     // The chip is rendered as an `<a>` inside `aria-label="Dashboard filters"`.
     // We scope to that region so matches on "deferred" inside task content
@@ -404,9 +389,7 @@ test.describe('T958 Cancelled epics filter rename', () => {
 // ---------------------------------------------------------------------------
 
 test.describe('Regression sentinels (commit 9d67aa890)', () => {
-  test('Graph tab opens without fatal errors (each_key_duplicate sentinel)', async ({
-    page,
-  }) => {
+  test('Graph tab opens without fatal errors (each_key_duplicate sentinel)', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (err) => errors.push(err.message));
     page.on('console', (msg) => {

@@ -82,6 +82,7 @@ import {
   rowIdentityColumns,
   UID_COLUMN,
 } from '../packages/core/src/store/row-identity-registry.ts';
+import { allowSandboxStores } from './lib/sandbox-env.mjs';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CORE_DIST = join(REPO, 'packages', 'core', 'dist');
@@ -441,7 +442,7 @@ export function main() {
       TZ: tz,
       CLEO_ROW_UID_FILL: fill ? '1' : '0',
       // The copy is a sandbox file this build may migrate (T12687 guard).
-      CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
+      ...allowSandboxStores({ CLEO_DIR: cleoDir, CLEO_HOME: join(home, '.cleo') }),
       CLEO_LOG_LEVEL: 'silent',
     };
     const r = spawnSync(

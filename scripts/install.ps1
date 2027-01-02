@@ -1,7 +1,7 @@
 ﻿# install.ps1 — CLEO one-line installer for Windows (PowerShell 5.1+ or PowerShell 7+)
 #
 # Usage (one-liner from an elevated or user PowerShell terminal):
-#   iwr -useb https://raw.githubusercontent.com/kryptobaseddev/cleocode/main/scripts/install.ps1 | iex
+#   iwr -useb https://raw.githubusercontent.com/kryptobaseddev/cleo/main/scripts/install.ps1 | iex
 #
 # Local invocation:
 #   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [options]
@@ -252,7 +252,7 @@ if ($DryRun) {
         Write-Err "cleo not found in PATH after install."
         Write-Err ""
         Write-Err "Your npm global bin directory may not be in PATH."
-        Write-Err "Find it with:  npm bin -g"
+        Write-Err "Find it with:  npm prefix -g"
         Write-Err "Then add it to your user PATH environment variable."
         Write-Err ""
         Write-Err "Open a new PowerShell window and try: cleo --version"

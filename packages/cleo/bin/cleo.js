@@ -145,18 +145,20 @@ if (warmExitCode !== null) {
     args[1] === 'ask-enforce' ||
     args[1] === 'stop' ||
     args[1] === 'session-end' ||
-    args[1] === 'subagent-start') &&
+    args[1] === 'subagent-start' ||
+    args[1] === 'side-file') &&
   !args.includes('--help') &&
   !args.includes('-h')
 ) {
   // T12983: `cleo hook heavy-command` runs before every shell command an agent
   // issues, so it skips the re-exec and the CLI bootstrap and loads only the
   // hook runtime (`cleo hook --help` still goes through the CLI). Hooks are
-  // fail-open: a failure here exits 0 and the agent's command runs unchanged.
+  // fail-open except when an owner dialog explicitly requires a durable park.
   try {
     const { runHookCli } = await import(resolve(__dirname, '../dist/cli/hook-entry.js'));
     process.exitCode = await runHookCli(args.slice(1));
   } catch (err) {
+    if (args[1] === 'ask-enforce' && args.includes('--park')) process.exitCode = 2;
     process.stderr.write(`[cleo hook] skipped: ${err instanceof Error ? err.message : err}\n`);
   }
 } else if (args[0] === 'hook' && args[1] === 'run' && !args.includes('--help') && !args.includes('-h')) {
@@ -195,6 +197,20 @@ async function goalStatusAnswered() {
 }
 
 /**
+ * Whether stdout is made for a shell variable (`--field`, or an `--output` that is no envelope):
+ * a failure then leaves it empty (ADR-086 §2.2, T16627). launcher.sh and the native client agree.
+ */
+function scalarFormAsked() {
+  const end = args.indexOf('--');
+  const own = end === -1 ? args : args.slice(0, end);
+  return own.some(
+    (arg, i) =>
+      /^--field(=|$)/.test(arg) ||
+      /^--output=(id|table|count|silent)$/.test(own[i - 1] === '--output' ? `--output=${arg}` : arg),
+  );
+}
+
+/**
  * Run the CLI in a child process and relay its exit. A child SIGABRT becomes
  * the typed E_CLI_ABORTED envelope (exit 1), never exit 134 (T14856).
  *
@@ -207,7 +223,12 @@ async function runCliChild(capArgs) {
   const child = spawn(
     process.execPath,
     [...capArgs, '--disable-warning=ExperimentalWarning', cliPath, ...args],
-    { stdio: 'inherit', cwd: process.cwd() },
+    {
+      stdio: 'inherit',
+      cwd: process.cwd(),
+      // T16024: this process hides the caller from the child when `ps` fails.
+      env: { ...process.env, CLEO_LAUNCHER_PARENT: `${process.pid}:${process.ppid}` },
+    },
   );
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(signal, () => {
@@ -233,7 +254,7 @@ async function runCliChild(capArgs) {
           'Run "cleo doctor" to check the project store size; if it reports a bloated store, ' +
           'run "cleo session archive" to move old session payloads out of the database ' +
           '(reversible with "cleo session archive-restore <file>"), then retry.';
-        process.stdout.write(
+        (scalarFormAsked() ? process.stderr : process.stdout).write(
           `${JSON.stringify({ success: false, error: { code: 1, codeName: 'E_CLI_ABORTED', message, fix, retryable: false } })}\n`,
         );
         process.stderr.write(`cleo: E_CLI_ABORTED: ${message} ${fix}\n`);

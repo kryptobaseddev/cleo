@@ -7,7 +7,7 @@
  * @task T14867
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cliOutput } from '../index.js';
+import { cliError, cliOutput } from '../index.js';
 import { emitLafsViolation, LafsViolationError, validateLafsShape } from '../lafs-validator.js';
 
 afterEach(() => {
@@ -88,5 +88,33 @@ describe('emitLafsViolation carries retryable and fix (T14867 AC1)', () => {
     expect(error['codeName']).toBe('E_LAFS_VIOLATION');
     expect(typeof error['retryable']).toBe('boolean');
     expect('fix' in error).toBe(true);
+  });
+});
+
+describe('a printed error fails the process (T16410)', () => {
+  it.each([
+    ['its numeric code', () => cliError('refused', 6), 6],
+    ['1 for a string code', () => cliError('refused', 'E_VALIDATION'), 1],
+    ['1 without a code', () => cliError('refused'), 1],
+    ['1 for a number that is no exit code', () => cliError('refused', -32600), 1],
+    [
+      '1 for a failure payload',
+      () =>
+        cliOutput(
+          { success: false, error: { code: 'E_NOT_FOUND', message: 'gone' } },
+          { command: 'classify' },
+        ),
+      1,
+    ],
+  ])('sets %s', (_name, print, expected) => {
+    process.exitCode = undefined;
+    capture(process.stdout, print);
+    expect(process.exitCode).toBe(expected);
+  });
+
+  it('keeps a failure code the command set first', () => {
+    process.exitCode = 124;
+    capture(process.stdout, () => cliError('refused', 6));
+    expect(process.exitCode).toBe(124);
   });
 });

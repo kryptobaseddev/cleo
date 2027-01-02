@@ -10,7 +10,11 @@ import {
   resolveWorktreeRootsForHash,
 } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ensureProjectWorktreeRoot, excludeFromIndexing } from '../worktree-root.js';
+import {
+  ensureProjectWorktreeRoot,
+  excludeFromIndexing,
+  isMacosTempFolder,
+} from '../worktree-root.js';
 
 describe('ensureProjectWorktreeRoot (T14803)', () => {
   let home: string;
@@ -67,6 +71,26 @@ describe('ensureProjectWorktreeRoot (T14803)', () => {
     expect(excludeFromIndexing(home, { platform: 'linux', tmutil: () => 0 }).timeMachine).toBe(
       'skipped',
     );
+  });
+
+  it('runs no tmutil for a folder in a macOS temp folder (T16445)', () => {
+    for (const path of [
+      '/private/var/folders/a/T/x',
+      '/var/folders/a/T/x',
+      '/tmp/x',
+      '/private/tmp/x',
+    ])
+      expect(isMacosTempFolder(path), path).toBe(true);
+    for (const path of ['/Users/me/Worktrees.noindex', '/Users/me/tmp/x', '/Volumes/a/tmp/x'])
+      expect(isMacosTempFolder(path), path).toBe(false);
+    const calls: string[][] = [];
+    const out = excludeFromIndexing(home, {
+      platform: 'darwin',
+      tmutil: (a) => (calls.push(a), 0),
+      throwaway: () => true,
+    });
+    expect(calls).toEqual([]);
+    expect(out).toEqual({ path: home, spotlightMarker: true, timeMachine: 'skipped' });
   });
 
   it('a second project with the same folder name gets <name>-<hash8>', () => {

@@ -36,12 +36,13 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { gateParts } from '../lead-recovery-rehearsal.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CI_YML = path.join(REPO_ROOT, '.github/workflows/ci.yml');
@@ -171,7 +172,7 @@ describe('T14368 — the built-CLI gates restore the shared build, never rebuild
     for (const gone of ['manual-write-sweep', 'canon-drift', 'canon-check', 'docs-drift'])
       expect(workflow.jobs[gone], gone).toBeUndefined();
     expect(job.needs).toContain('build');
-    expect(runs()).not.toMatch(/pnpm run build|scripts\/build\.mjs|node build\.mjs/);
+    expect(runs()).not.toMatch(/pnpm (run )?build|scripts\/build\.mjs|node build\.mjs/);
     const restore = job.steps.findIndex((step) => step.run?.includes('build-output.tgz'));
     const download = job.steps.findIndex((step) => step.uses === 'actions/download-artifact@v4');
     expect(download).toBeGreaterThan(-1);
@@ -192,19 +193,104 @@ describe('T14368 — the built-CLI gates restore the shared build, never rebuild
     }
   });
 
-  it('runs wherever `build` runs, which no longer requires a code change', () => {
-    // T14385 added the draft skip to both; neither is gated on `code`.
+  it('runs wherever `build` runs, except on a session draft, without requiring a code change', () => {
+    // T14385 added the draft skip to both; neither is gated on `code`. T16428: a draft
+    // that changes session reads needs the build for its scenarios, not these gates.
     expect(workflow.jobs.build.if).toBe(
+      "needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true')",
+    );
+    expect(job.if).toBe(
       "needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'",
     );
-    expect(job.if).toBe(workflow.jobs.build.if);
     expect(workflow.jobs.ci.needs).toContain('post-build-checks');
   });
 
-  it('leaves Build & Verify a cold build', () => {
+  it('runs release readiness on the restored Linux output without a standalone build (T15793)', () => {
+    expect(existsSync(path.join(REPO_ROOT, '.github/workflows/release-readiness.yml'))).toBe(false);
+    const restore = job.steps.findIndex((s) => s.run?.includes('build-output.tgz'));
+    const install = job.steps.findIndex((s) => s.run === 'pnpm install --frozen-lockfile');
+    const doctor = job.steps.findIndex(
+      (s) => s.run === 'node packages/cleo/bin/cleo.js doctor release-readiness',
+    );
+    expect(install).toBeGreaterThan(restore);
+    expect(doctor).toBeGreaterThan(install);
+    expect(job.steps[doctor].if).toContain('!cancelled()');
+    expect(job.steps[doctor].if).toContain("github.event_name == 'pull_request'");
+    expect(job.steps[doctor].if).toContain("github.event_name == 'merge_group'");
+  });
+
+  it('leaves the macOS Build & Verify a cold build', () => {
     const verify = workflow.jobs['build-verify'];
     expect(verify.needs).not.toContain('build');
     expect(verify.steps.some((s) => s.uses === 'actions/download-artifact@v4')).toBe(false);
+  });
+});
+
+describe('T15793 — verify the Linux build before sharing it', () => {
+  const { jobs } = parseYaml(ci);
+
+  it.each(['build', 'build-verify'])('%s verifies the output of one cold build', (id) => {
+    const { steps } = jobs[id];
+    const builds = steps.filter((s) => /^(pnpm (run )?build|node build\.mjs)$/.test(s.run));
+    expect(builds).toHaveLength(1);
+    const build = steps.indexOf(builds[0]);
+    const cleanup = steps.findIndex((s) => s.run?.includes('rm -rf packages/*/dist'));
+    expect(cleanup).toBeGreaterThanOrEqual(0);
+    expect(cleanup).toBeLessThan(build);
+    const end =
+      id === 'build' ? steps.findIndex((s) => s.name === 'Pack build output') : steps.length;
+    expect(end).toBeGreaterThan(build);
+    const checks = steps.slice(build + 1, end);
+    const linux = "runner.os == 'Linux' && needs.changes.outputs.code == 'true'";
+    for (const command of [
+      'packages/core/dist/index.js',
+      'packages/lafs/dist/src/index.js',
+      'packages/caamp/dist/index.js',
+      'packages/cant/dist/index.js',
+      'packages/runtime/dist/index.js',
+      'packages/runtime/dist/gateway/mcp/index.js',
+      'node packages/cleo/dist/cli/index.js version',
+      './packages/cleo/bin/cleo.js --version',
+    ]) {
+      const step = checks.find((s) => s.run?.includes(command));
+      expect(step, command).toBeDefined();
+      expect(step.if).toBe(id === 'build' ? linux : undefined);
+      expect(step['continue-on-error']).toBeUndefined();
+    }
+  });
+
+  it('gate 39 fails its own required job, and no test waits for it (T16610)', () => {
+    const gate = 'node scripts/check-cli-startup-graph.mjs';
+    const users = Object.keys(jobs).filter((id) => jobs[id].steps?.some((s) => s.run === gate));
+    expect(users).toEqual(['cli-budgets']);
+    const { steps, needs } = jobs['cli-budgets'];
+    expect(needs).toEqual(['changes', 'build']);
+    expect(steps.at(-1)).toEqual({ name: expect.stringContaining('gate 39'), run: gate });
+    // The gate refuses a build older than its sources, and the checkout is newer than the artifact.
+    expect(steps.find((s) => s.name === 'Restore shared build output').run).toContain('tar -xzmf');
+    const waiting = Object.keys(jobs).filter((id) => jobs[id].needs?.includes('cli-budgets'));
+    expect(waiting.sort()).toEqual(['ci', 'stop-failed-main']);
+  });
+
+  it('keeps the required checks and evidence jobs in the CI aggregate', () => {
+    expect(jobs.ci.name).toMatch(/\|\| 'CI' \}\}$/);
+    expect(jobs['contracts-dep-lint'].name).toBe('Contracts Dep Lint');
+    expect(jobs.biome.name).toBe('Lint & Format');
+    expect(jobs.typecheck.name).toMatch(/^Type Check/);
+    expect(jobs['unit-tests'].name).toMatch(/^Unit Tests/);
+    for (const id of [
+      'contracts-dep-lint',
+      'biome',
+      'typecheck',
+      'unit-tests',
+      'build',
+      'cli-budgets',
+      'build-verify',
+      'post-build-checks',
+    ]) {
+      expect(jobs.ci.needs).toContain(id);
+      expect(jobs[id]['continue-on-error']).toBeUndefined();
+    }
   });
 });
 
@@ -298,6 +384,100 @@ describe('T14367 — folded sub-minute gates still fail the required CI aggregat
       expect(run.error).toBeUndefined();
       expect(run.status, run.stdout + run.stderr).toBe(expected);
       if (expected !== 0) expect(run.stdout).toContain(job);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('T15656 — a red, skipped or missing Continuity Gate blocks the required CI aggregate', () => {
+  const { jobs } = parseYaml(ci);
+  const gate = jobs['continuity-parts'];
+  const verdict = jobs['continuity-gate'];
+  const command = 'node scripts/lead-recovery-rehearsal.mjs --synthetic';
+
+  it('is a job of its own on the shared build', () => {
+    expect(gate.if).toContain("needs.changes.outputs.code == 'true'");
+    expect(gate.needs).toEqual(['changes', 'build']);
+    expect(gate['timeout-minutes']).toBe(30);
+    expect(gate['continue-on-error']).toBeUndefined();
+    const at = (text) => gate.steps.findIndex((step) => step.run?.includes(text));
+    expect(at('build-output.tgz')).toBeGreaterThan(-1);
+    expect(at('pnpm install --frozen-lockfile')).toBeGreaterThan(at('build-output.tgz'));
+    const run = gate.steps.find((step) => step.run?.startsWith(command));
+    expect(run.run).toBe(command + ' --part ${{ matrix.part }}');
+    expect(run.if).toBeUndefined();
+    expect(run['continue-on-error']).toBeUndefined();
+    expect(ci.split(command)).toHaveLength(2);
+  });
+
+  it('runs every part, and is green only when all of them are (T16424)', () => {
+    const parts = JSON.stringify(gateParts.map((_, index) => index + 1)).replaceAll(',', ', ');
+    expect(gate.strategy).toEqual({
+      'fail-fast': false,
+      matrix: {
+        part: `\${{ fromJson(needs.changes.outputs.draft == 'true' && '[2]' || '${parts}') }}`,
+      },
+    });
+    // What a draft that changes a read has to show (T16428).
+    for (const name of ['buried', 'dense', 'quoted']) expect(gateParts[1]).toContain(name);
+    expect(verdict.name).toBe('Continuity Gate');
+    expect(verdict.needs).toEqual(['changes', 'continuity-parts']);
+    // The same reasons to skip as the parts, and no others: a part that never ran turns it red.
+    expect(verdict.if).toBe('always() && ' + gate.if);
+    const [step, ...others] = verdict.steps;
+    expect(others).toEqual([]);
+    for (const [result, status] of [
+      ['success', 0],
+      ['failure', 1],
+      ['cancelled', 1],
+      ['skipped', 1],
+      ['', 1],
+    ]) {
+      const script = step.run.replace('${{ needs.continuity-parts.result }}', result);
+      expect(spawnSync('bash', ['-e', '-c', script]).status, result).toBe(status);
+    }
+  });
+
+  const code = { code: 'true', scripts: 'false', version_only: 'false', draft: 'false' };
+  const docs = { ...code, code: 'false' };
+  it.each([
+    ['success on code', 'success', code, 0],
+    ['failure', 'failure', code, 1],
+    ['cancelled', 'cancelled', code, 1],
+    ['skipped on code', 'skipped', code, 1],
+    ['skipped on scripts', 'skipped', { ...docs, scripts: 'true' }, 1],
+    ['skipped without a reason', 'skipped', {}, 1],
+    ['missing', undefined, code, 1],
+    ['skipped on docs only', 'skipped', docs, 0],
+    ['skipped on a version bump', 'skipped', { ...code, version_only: 'true' }, 0],
+    ['skipped on a draft', 'skipped', { ...code, draft: 'true', session_draft: 'false' }, 0],
+    ['skipped on a session draft', 'skipped', { ...code, draft: 'true', session_draft: 'true' }, 1],
+    ['failure on a session draft', 'failure', { ...code, draft: 'true', session_draft: 'true' }, 1],
+  ])('aggregate: %s', (_what, result, outputs, expected) => {
+    const root = mkdtempSync(path.join(tmpdir(), 'continuity-aggregate-'));
+    try {
+      const needs = Object.fromEntries(jobs.ci.needs.map((name) => [name, { result: 'success' }]));
+      expect(needs).toHaveProperty('continuity-gate');
+      needs.changes.outputs = outputs;
+      if (result) needs['continuity-gate'].result = result;
+      else delete needs['continuity-gate'];
+      const aggregate = jobs.ci.steps.find((step) => step.env?.NEEDS_JSON);
+      const run = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', aggregate.run], {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          RESULTS: Object.values(needs)
+            .map((entry) => entry.result)
+            .join(','),
+          NEEDS_JSON: JSON.stringify(needs),
+          ADVISORY_RESULT: 'success',
+          GITHUB_STEP_SUMMARY: path.join(root, 'summary'),
+        },
+      });
+      expect(run.status, run.stdout + run.stderr).toBe(expected);
+      if (expected !== 0) expect(run.stdout).toContain('continuity-gate');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

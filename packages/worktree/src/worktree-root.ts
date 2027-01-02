@@ -32,7 +32,7 @@ export interface IndexingExclusion {
   path: string;
   /** Whether the Spotlight marker is present. */
   spotlightMarker: boolean;
-  /** Time Machine: excluded, failed (with why), or skipped (not macOS). */
+  /** Time Machine: excluded, failed (with why), or skipped (not macOS, or a throwaway folder). */
   timeMachine: 'excluded' | 'skipped' | string;
 }
 
@@ -42,6 +42,23 @@ export interface ExclusionDeps {
   platform: NodeJS.Platform;
   /** Run tmutil with args; returns the exit code (null when it could not run). */
   tmutil(args: string[]): number | null;
+  /** Whether the folder is a throwaway one that needs no Time Machine exclusion. */
+  throwaway?(path: string): boolean;
+}
+
+/** The temp folders of macOS, with and without their `/private` prefix. */
+const MACOS_TEMP = /^(\/private)?\/(tmp|var\/tmp|var\/folders)\//;
+
+/**
+ * Whether a folder lies in a macOS temp folder. On a CI runner tmutil never
+ * answers, so each worktree a test creates waited twice for its timeout (T16445).
+ *
+ * @param path - Absolute folder path.
+ * @returns True below `/tmp`, `/var/tmp` or `/var/folders`.
+ * @task T16445
+ */
+export function isMacosTempFolder(path: string): boolean {
+  return MACOS_TEMP.test(path);
 }
 
 const defaultDeps: ExclusionDeps = {
@@ -50,6 +67,7 @@ const defaultDeps: ExclusionDeps = {
     const out = spawnSync('tmutil', args, { timeout: 10_000, stdio: 'ignore' });
     return out.error ? null : out.status;
   },
+  throwaway: isMacosTempFolder,
 };
 
 /**
@@ -73,7 +91,7 @@ export function excludeFromIndexing(
     spotlightMarker = false;
   }
   let timeMachine = 'skipped';
-  if (deps.platform === 'darwin') {
+  if (deps.platform === 'darwin' && !deps.throwaway?.(path)) {
     try {
       // Sticky user exclusion (no sudo): follows the folder if it moves.
       const code = deps.tmutil(['addexclusion', path]);

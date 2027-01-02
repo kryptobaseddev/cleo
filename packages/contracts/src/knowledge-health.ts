@@ -767,6 +767,58 @@ export interface DecisionCodeEvidenceResult {
 }
 
 /**
+ * What the caller decided for one observation hidden behind a broken successor (T16390).
+ * CLEO never picks one: `restore` brings the row back, `end` keeps it hidden with an end
+ * date and no successor, `replace` names the current observation that replaces it.
+ */
+export type ObservationLinkChoice =
+  | { id: string; choice: 'restore' | 'end' }
+  | { id: string; choice: 'replace'; successorId: string };
+
+/**
+ * What a link repair does: one choice per named row, or `end-date` for every row that has a
+ * valid successor and no end date (T16458). Those are unambiguous, and the date comes from
+ * stored data, so every device writes the same.
+ */
+export type ObservationLinkChoices = readonly ObservationLinkChoice[] | 'end-date';
+
+/** The two columns that hide an observation. */
+export interface ObservationLinkState {
+  /** The successor it names. */
+  supersededBy: string | null;
+  /** When it ended. */
+  invalidAt: string | null;
+}
+
+/** One observation a link repair changes, before and after (T16390). */
+export interface ObservationLinkChange {
+  /** Observation id. */
+  id: string;
+  /** Its columns before the repair; undo puts them back. */
+  before: ObservationLinkState;
+  /** Its columns after the repair. */
+  after: ObservationLinkState;
+  /** Set when its successor is missing, which can mean that it has not synced yet. */
+  warning?: string;
+}
+
+/** Outcome of a preview or an applied repair of broken observation links (T16390). */
+export interface ObservationLinkRepairResult {
+  /** True when nothing was written. */
+  dryRun: boolean;
+  /** The store that holds the observations. */
+  store: 'project' | 'global';
+  /** How many rows the repair changes. */
+  total: number;
+  /** The rows it changes, and no other; of `end-date` only the first ones. The receipt keeps all. */
+  changes: ObservationLinkChange[];
+  /** Set when `changes` is cut short: where all rows are named. */
+  note?: string;
+  /** Receipt that `cleo memory supersede-rollback` undoes the repair from; absent in a preview. */
+  receipt?: string;
+}
+
+/**
  * Selection and provenance for staging a reversible derived graph-node repair.
  * @remarks An explicit selection must resolve completely to missing, eligible source-backed nodes.
  * @example

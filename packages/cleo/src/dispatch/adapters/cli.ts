@@ -37,6 +37,7 @@ import { createBudgetEnforcement } from '../middleware/budget-enforcement.js';
 import { createClaimHeartbeat, isPureReadClaimOp } from '../middleware/claim-heartbeat.js';
 import { createFieldFilter } from '../middleware/field-filter.js';
 import { createIdempotency } from '../middleware/idempotency.js';
+import { createLeaseRefusal } from '../middleware/lease-refusal.js';
 import { createMutateMinimalEnvelope } from '../middleware/mutate-minimal-envelope.js';
 import { createMviRecordProjection } from '../middleware/mvi-record-projection.js';
 import { createSanitizer } from '../middleware/sanitizer.js';
@@ -206,11 +207,15 @@ const BARREL_FREE_OPERATIONS: ReadonlySet<string> = new Set([
   'query:tasks.find',
   'query:tasks.list',
   'query:tasks.current',
+  // T15800: ranking (including --explain) and worktree classification read
+  // tasks, patterns or git state without hooks, release rules or skills.
+  'query:tasks.next',
+  'query:worktree.list',
   'query:session.status',
   'query:session.briefing.show',
-  // T15077: a read of one doc; without this the CAAMP skill library loaded
-  // gray-matter and two js-yaml copies beside core's `yaml`.
+  // Both read through DocsReadModel without the CAAMP skill catalog or its parsers.
   'query:docs.fetch',
+  'query:docs.list',
 ]);
 
 /**
@@ -323,33 +328,85 @@ export function createCliGatewayHandler(): GatewayHandler {
  * @task T12500
  */
 export async function lookupCliSession(
-  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation'>,
+  req?: Pick<DispatchRequest, 'gateway' | 'domain' | 'operation' | 'params'>,
 ): Promise<string | null> {
   try {
-    const { resolveBoundSessionId, takeCrashResumeNotices } = await import(
+    const { requireBoundSession, resolveBoundSessionId, takeCrashResumeNotices } = await import(
       '@cleocode/core/store/session-store'
     );
     // T14863: a pure-read claim op resolves its caller without writing a binding row.
     const status = req?.domain === 'session' && req.operation === 'status';
     const readOnly = status || (req !== undefined && isPureReadClaimOp(req));
-    const id = await resolveBoundSessionId(
-      undefined,
-      undefined,
-      readOnly ? { readOnly } : undefined,
-    );
+    // The role guard needs the actual caller, even when end names a different target.
+    const selected =
+      req?.domain === 'session' && req.operation === 'end' && req.params?.['sessionId'];
+    if (typeof selected === 'string' && selected) {
+      const options = { readOnly: true, skipRestart: true };
+      const caller = await resolveBoundSessionId(undefined, undefined, options);
+      if (caller) return caller;
+      const target = await resolveBoundSessionId(
+        undefined,
+        { ...process.env, CLEO_SESSION_ID: selected },
+        options,
+      );
+      return target === selected ? target : null;
+    }
+    const binding =
+      req?.domain === 'session' && (req.operation === 'start' || req.operation === 'resume');
+    const id =
+      req?.gateway === 'mutate' && !binding
+        ? ((await requireBoundSession(`run ${req.domain}.${req.operation}`))?.id ?? null)
+        : await resolveBoundSessionId(undefined, undefined, { readOnly, reportDispute: !binding });
     // T14996: a session resumed after a crash under the same provider id is reported once.
     for (const notice of takeCrashResumeNotices()) reportSessionNotice(req, notice);
     return id;
   } catch (error) {
     if (
       req?.gateway === 'mutate' &&
-      req.domain !== 'session' &&
       error instanceof CleoError &&
-      error.code === ExitCode.SESSION_AMBIGUOUS
-    )
+      (error.code === ExitCode.SESSION_UNBOUND ||
+        (req.domain !== 'session' && error.code === ExitCode.SESSION_AMBIGUOUS))
+    ) {
+      if (error.code === ExitCode.SESSION_UNBOUND && (await isUnidentified(req, error)))
+        return null;
       throw error;
+    }
     return null;
   }
+}
+
+/** Parameters that act on another session's claim or the lead's checkpoint. */
+const IDENTITY_PARAMS = ['takeOver', 'forceClaim', 'checkpointPr', 'checkpointTask'] as const;
+
+/**
+ * Whether nothing says an agent makes this call: a cron or launchd job, a git hook, a person's
+ * shell (T15876). It then goes on under no other session, warned as before.
+ *
+ * @throws CleoError naming the reason when the processes above the call cannot be read.
+ */
+async function isUnidentified(
+  req: Pick<DispatchRequest, 'operation' | 'params'>,
+  refusal: CleoError,
+): Promise<boolean> {
+  if (IDENTITY_PARAMS.some((name) => req.params?.[name] !== undefined)) return false;
+  // A decision binds other agents, so it needs an author.
+  if (['decision.store', 'record.decision'].includes(req.operation)) return false;
+  const [{ harnessAbove, resolveTerminalKeys }, { resolveSessionIdFromEnv }] = await Promise.all([
+    import('@cleocode/core/sessions/terminal-identity'),
+    import('@cleocode/core/sessions/session-id'),
+  ]);
+  const agent = ['agent', 'provider', 'harness', 'ambiguous'];
+  if (resolveSessionIdFromEnv() || resolveTerminalKeys().some((key) => agent.includes(key.kind)))
+    return false;
+  const above = harnessAbove();
+  // Where `ps` cannot run, no caller is ever told apart: it goes on as before.
+  if (above !== 'unread') return above !== 'harness';
+  // @sync-invariant none:local-only the caller cannot prove that no agent runs it
+  throw new CleoError(
+    ExitCode.SESSION_UNBOUND,
+    `${refusal.message} The processes above this command could not be read, so CLEO cannot tell whether an agent runs it.`,
+    { fix: refusal.fix, alternatives: refusal.alternatives },
+  );
 }
 
 /**
@@ -363,23 +420,43 @@ export async function lookupCliSession(
  *
  * @param req - The mutation that just succeeded, or the read about to run.
  * @param sessionId - The bound session that made it.
+ * @param output - Closed when this response can no longer take a heartbeat warning.
  * @task T12502
  * @task T12540
  * @task T14546
  */
-export async function heartbeatCliSession(req: DispatchRequest, sessionId: string): Promise<void> {
+export async function heartbeatCliSession(
+  req: DispatchRequest,
+  sessionId: string,
+  output?: AbortSignal,
+): Promise<void> {
   const projectRoot = getProjectRoot();
   if (req.gateway === 'query') {
     // The probe lives in a module every call already loads; the renewal is
-    // loaded only for the rare read that finds a stale lease (gate 39).
+    // loaded only for a stale lease or a potential lead (gate 39).
     const { sessionHoldsStaleClaim } = await import('@cleocode/core/store/session-store');
-    if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) return;
+    if (!(await sessionHoldsStaleClaim(sessionId, projectRoot))) {
+      // A lead can spend a whole turn reading without making a mutation or renewing a claim.
+      const role = process.env.CLEO_AGENT_ROLE;
+      if (role && role !== 'lead') return;
+      const { TERMINAL_KEY_SOURCES } = await import('@cleocode/core/sessions/terminal-identity');
+      if (
+        role === 'lead' ||
+        TERMINAL_KEY_SOURCES.some(({ kind, envVar }) => kind === 'provider' && process.env[envVar])
+      ) {
+        const { heartbeatLeadCheckpoint } = await import('@cleocode/core/task-work/claims');
+        await heartbeatLeadCheckpoint(projectRoot, sessionId, Date.now(), output);
+      }
+      return;
+    }
+    const { assertSessionHolder } = await import('@cleocode/core/sessions/role-guard.js');
+    await assertSessionHolder(projectRoot, sessionId);
     const { renewStaleSessionClaims } = await import('@cleocode/core/task-work/claims');
-    await renewStaleSessionClaims(projectRoot, sessionId);
+    await renewStaleSessionClaims(projectRoot, sessionId, Date.now(), output);
     return;
   }
   const { heartbeatProjectSession } = await import('@cleocode/core/task-work/claims');
-  await heartbeatProjectSession(projectRoot, sessionId);
+  await heartbeatProjectSession(projectRoot, sessionId, Date.now(), 'mutation', output);
 }
 
 /**
@@ -410,7 +487,7 @@ export async function warnUnboundMutation(req: DispatchRequest): Promise<void> {
     '.' +
     req.operation +
     " is not attributed to any session (bind: 'cleo session start' | " +
-    "'cleo session resume <id>', from your worktree when you have one | CLEO_SESSION_ID=<id>)";
+    "'cleo session resume <id>', from your worktree when you have one | in a script, CLEO_SESSION_ID=<id>)";
   if (ctx.format === 'human') {
     process.stderr.write('[cleo] warning: ' + message + '\n');
     return;
@@ -508,6 +585,7 @@ export function createCliDispatcher(): Dispatcher {
       createAudit(), // T4959: CLI now gets audit trail
       createIdempotency(), // T10600: duplicate retry protection after audit wraps the response
       createTelemetry(), // T624: opt-in self-improvement telemetry
+      createLeaseRefusal(), // T15932: a read that a lease holder kept data from fails instead of omitting it
     ],
   });
 }
@@ -595,7 +673,7 @@ export function maybeEmitDescribe(
  * - --mvi <level>    → envelope verbosity passed to field-filter middleware
  *
  * On success: calls cliOutput(response.data, outputOpts)
- * On error: calls cliError(message, exitCode) + process.exit(exitCode)
+ * On error: calls cliError(message, exitCode) + process.exit(the code it printed)
  *
  * @epic T4953
  * @task T4955
@@ -623,7 +701,14 @@ export async function dispatchFromCli(
       cliError(
         error.message,
         3,
-        { name: 'E_DB_CORRUPT', fix: 'cleo doctor repair-store' },
+        {
+          name: 'E_DB_CORRUPT',
+          // A store another process holds says what to close first (T15933).
+          fix:
+            'fix' in error && typeof error.fix === 'string'
+              ? error.fix
+              : 'cleo doctor repair-store',
+        },
         { operation: outputOpts?.operation ?? `${domain}.${operation}` },
       );
       process.exitCode = 3;
@@ -729,11 +814,22 @@ export async function dispatchFromCli(
       opts.responseMeta = response.meta;
     }
     cliOutput(response.data, opts);
+    // T16481: a health report whose overall result is an error is a failed check.
+    if (operation === 'health' && domain === 'admin' && !process.exitCode) {
+      const report: unknown = response.data;
+      if (
+        typeof report === 'object' &&
+        report !== null &&
+        'overall' in report &&
+        report.overall === 'error'
+      )
+        process.exitCode = 2;
+    }
   } else {
     // Derive exit code from the string error code when exitCode is not set
     const errorCode = response.error?.code ?? 'E_GENERAL';
     const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-    cliError(
+    const printed = cliError(
       response.error?.message ?? 'Unknown error',
       exitCode,
       {
@@ -759,7 +855,8 @@ export async function dispatchFromCli(
     );
     // T13164: settle best-effort writes (tracked hooks, buffered telemetry)
     // before exiting; a bare process.exit killed them.
-    await settleThenExit(exitCode);
+    // The printed code wins: a damaged store is always reported as 3 (T16481).
+    await settleThenExit(printed ?? exitCode);
   }
 }
 
@@ -778,19 +875,19 @@ export function reportRawError(
 ): number {
   const errorCode = response.error?.code ?? opts.fallbackCode ?? 'E_GENERAL';
   const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-  emitRawError(response, errorCode, exitCode, opts.operation);
-  process.exitCode = exitCode;
-  return exitCode;
+  const printed = emitRawError(response, errorCode, exitCode, opts.operation);
+  process.exitCode = printed;
+  return printed;
 }
 
-/** The shared error envelope for a failed dispatchRaw() response. */
+/** The shared error envelope for a failed dispatchRaw() response. Returns the code to exit with. */
 function emitRawError(
   response: DispatchResponse,
   errorCode: string,
   exitCode: number,
   operation: string,
-): void {
-  cliError(
+): number {
+  const printed = cliError(
     response.error?.message ?? 'Unknown error',
     exitCode,
     {
@@ -812,6 +909,7 @@ function emitRawError(
         : {}),
     },
   );
+  return printed ?? exitCode;
 }
 
 /**
@@ -827,8 +925,7 @@ export function handleRawError(
   if (response.success) return;
   const errorCode = response.error?.code ?? 'E_GENERAL';
   const exitCode = response.error?.exitCode ?? ERROR_CODE_TO_EXIT[errorCode] ?? 1;
-  emitRawError(response, errorCode, exitCode, _opts.operation);
-  process.exit(exitCode);
+  process.exit(emitRawError(response, errorCode, exitCode, _opts.operation));
 }
 
 /**

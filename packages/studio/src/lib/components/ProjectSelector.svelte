@@ -10,6 +10,7 @@
    */
 
   import { onMount } from 'svelte';
+  import { getProjectNavigation, switchDocsHref } from '$lib/navigation.js';
 
   /** Shape returned by listRegisteredProjects(). */
   export interface ProjectSummary {
@@ -36,7 +37,7 @@
   let searchQuery = $state('');
   let showTestProjects = $state(false);
   let highlightedIndex = $state(0);
-  let isSwitching = $state(false);
+  const navigation = getProjectNavigation();
 
   /** Root wrapper — used for click-outside detection. */
   let wrapperEl: HTMLDivElement | undefined = $state(undefined);
@@ -137,8 +138,8 @@
   }
 
   async function switchProject(projectId: string) {
-    if (projectId === activeProjectId || isSwitching) return;
-    isSwitching = true;
+    if (projectId === activeProjectId || navigation.switching || navigation.editing) return;
+    navigation.switching = true;
     try {
       const res = await fetch('/api/project/switch', {
         method: 'POST',
@@ -147,10 +148,12 @@
       });
       if (res.ok) {
         close();
-        window.location.reload();
+        const href = switchDocsHref(new URL(window.location.href), projectId);
+        if (href) window.location.assign(href);
+        else window.location.reload();
       }
     } finally {
-      isSwitching = false;
+      navigation.switching = false;
     }
   }
 
@@ -204,11 +207,12 @@
   <button
     type="button"
     class="trigger"
+    disabled={navigation.editing || navigation.switching}
     class:open={isOpen}
     onclick={toggle}
     aria-haspopup="listbox"
     aria-expanded={isOpen}
-    title={activeProject ? activeProject.projectPath : 'Select project'}
+    title={navigation.editing ? 'Save or cancel your edit before switching projects' : activeProject?.projectPath ?? 'Select project'}
   >
     {#if activeProject}
       <span
@@ -304,7 +308,7 @@
               onmouseenter={() => { highlightedIndex = idx; }}
               role="option"
               aria-selected={isActive}
-              disabled={isSwitching}
+              disabled={navigation.switching || navigation.editing}
             >
               <span
                 class="row-chip"

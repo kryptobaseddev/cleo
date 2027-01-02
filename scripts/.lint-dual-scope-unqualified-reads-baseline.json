@@ -2,7 +2,7 @@
   "generatedAt": "2026-09-12T20:31:14.008Z",
   "note": "Unqualified reads of tables resident in BOTH cleo.db scopes (gh#1283). Counts may only DECREASE. Regenerate with: node scripts/lint-dual-scope-unqualified-reads.mjs --update-baseline",
   "ambiguousTables": 27,
-  "totalFindings": 655,
+  "totalFindings": 653,
   "counts": {
     "crates/cleo-supervisor/src/lease_handler.rs": {
       "_writer_leases": 2
@@ -470,15 +470,6 @@
     "packages/studio/src/routes/api/brain/stream/+server.ts": {
       "brain_observations": 2,
       "brain_page_edges": 2
-    },
-    "packages/studio/src/routes/api/memory/decision-store/+server.ts": {
-      "brain_decisions": 2
-    },
-    "packages/studio/src/routes/api/memory/learning-store/+server.ts": {
-      "brain_learnings": 3
-    },
-    "packages/studio/src/routes/api/memory/pattern-store/+server.ts": {
-      "brain_patterns": 3
     },
     "packages/studio/src/routes/api/memory/quality/+server.ts": {
       "brain_decisions": 2,

@@ -41,6 +41,7 @@ import type {
   LegacyBackupScanResult,
 } from '@cleocode/contracts';
 import { getCleoHome } from '@cleocode/paths';
+import { keptFileTest, newestBackupsFirst, readHeldBackups } from '../store/backup-sidecar.js';
 
 /**
  * Number of `.cleo/backups/sqlite/<prefix>-*.db` rotation snapshots to
@@ -300,7 +301,7 @@ function mintEntry(
  * Mark `.cleo/backups/sqlite/<prefix>-YYYYMMDD-HHmmss.db` files that
  * exceed the rotation cap as `db-backup-rotation` overflow.
  *
- * Per-prefix sorting is by mtime (newest first); everything past index
+ * Per-prefix sorting is by age, newest first; everything past index
  * {@link SQLITE_BACKUP_ROTATION_CAP} is overflow.
  *
  * @param dir - Absolute path to `.cleo/backups/sqlite/`.
@@ -310,34 +311,27 @@ function mintEntry(
  */
 function collectSqliteRotationOverflow(dir: string): string[] {
   const entries = safeReaddir(dir);
-  const groups = new Map<string, Array<{ path: string; mtimeMs: number }>>();
+  const groups = new Map<string, string[]>();
+  const held = readHeldBackups(dir);
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     if (!entry.name.endsWith('.db')) continue;
     // <prefix>-YYYYMMDD-HHmmss.db — anchor the prefix on the first
     // hyphen-digit segment.
-    const match = entry.name.match(/^([A-Za-z0-9_]+)-\d{8}-\d{6}\.db$/);
-    if (!match) continue;
+    const match = entry.name.match(/^([A-Za-z0-9_]+)-(\d{8}-\d{6})\.db$/);
+    // A kept run is no overflow (T16713).
+    if (!match || held.reason(`session-end-${match[2]}`) !== null) continue;
     const prefix = match[1];
     if (prefix === undefined) continue;
-    const full = join(dir, entry.name);
-    let mtimeMs = 0;
-    try {
-      mtimeMs = statSync(full).mtimeMs;
-    } catch {
-      continue;
-    }
     const list = groups.get(prefix) ?? [];
-    list.push({ path: full, mtimeMs });
+    list.push(entry.name);
     groups.set(prefix, list);
   }
   const overflow: string[] = [];
   for (const list of groups.values()) {
-    list.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (let i = SQLITE_BACKUP_ROTATION_CAP; i < list.length; i += 1) {
-      const item = list[i];
-      if (item) overflow.push(item.path);
-    }
+    // A backup that stays for the tasks it holds is no overflow either (T16817).
+    for (const name of newestBackupsFirst(dir, list).slice(SQLITE_BACKUP_ROTATION_CAP))
+      if (held.lastContent(name) === null) overflow.push(join(dir, name));
   }
   return overflow;
 }
@@ -346,6 +340,11 @@ function collectSqliteRotationOverflow(dir: string): string[] {
  * Source paths the walker visits, in canonical order. Excludes the
  * worktree mirror under `<projectRoot>/.cleo/worktrees.json` (sentinel
  * file, not a directory) and the `.git/` tree.
+ *
+ * In the CLEO home only the folders CLEO writes backups into are walked: other
+ * folders there (`evidence`, `side-files`, …) hold files of agents, whose names
+ * may look like a backup (T16581). {@link scanLegacyBackups} reads the files
+ * that lie directly in the home on top.
  *
  * @param projectRoot - Absolute project root.
  * @param cleoHome    - Absolute CLEO home (`getCleoHome()`).
@@ -357,7 +356,7 @@ export function legacyBackupSearchRoots(projectRoot: string, cleoHome: string): 
     join(projectRoot, '.cleo', 'backups', 'safety'),
     join(projectRoot, '.cleo', 'backups', 'snapshot'),
     join(projectRoot, '.cleo', 'backups'),
-    cleoHome,
+    join(cleoHome, 'backups'),
     join(cleoHome, 'nexus'),
   ];
 }
@@ -389,11 +388,19 @@ export function scanLegacyBackups(
   const seen = new Set<string>();
   const entries: LegacyBackupEntry[] = [];
 
+  const isKept = keptFileTest();
   // Walk every search root and collect filename-pattern matches.
-  for (const root of legacyBackupSearchRoots(projectRoot, cleoHome)) {
-    for (const filePath of walkFiles(root)) {
+  const inHome = safeReaddir(cleoHome)
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(cleoHome, entry.name));
+  for (const files of [
+    inHome,
+    ...legacyBackupSearchRoots(projectRoot, cleoHome).map((root) => walkFiles(root)),
+  ]) {
+    for (const filePath of files) {
       if (seen.has(filePath)) continue;
       if (!isLegacyBackupFilename(basename(filePath))) continue;
+      if (isKept(filePath)) continue;
       const entry = mintEntry(filePath, nowMs, softRetentionDays, hardRetentionDays);
       if (entry === null) continue;
       seen.add(filePath);

@@ -44,11 +44,12 @@ export const pivotCommand = defineCommand({
     },
     'take-over': {
       type: 'boolean',
-      description: "Take over another session's EXPIRED claim on toTaskId (audited)",
+      description:
+        'Take over a lease that expired, or whose holder session ended or process is proven dead, on toTaskId (audited)',
     },
     'force-claim': {
       type: 'boolean',
-      description: "Take over another session's LIVE claim on toTaskId (audited)",
+      description: 'Override a live claim with an owner decision on toTaskId (audited)',
     },
   },
   async run({ args }) {

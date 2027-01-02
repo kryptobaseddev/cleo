@@ -6,7 +6,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
@@ -78,6 +78,44 @@ type SupersedeRepairModule = typeof SupersedeRepair;
 /** Load the supersede-repair module outside any transaction; its users are synchronous. */
 function loadSupersedeRepair(): Promise<SupersedeRepairModule> {
   return import('../memory/supersede-repair.js');
+}
+
+/** Observation links of one store that need a repair. */
+interface ObservationLinkScan {
+  links: ReturnType<SupersedeRepairModule['scanBrokenObservationLinks']>;
+  undated: ReturnType<SupersedeRepairModule['scanUndatedObservationLinks']>;
+}
+
+/** Those of the global store, or why they could not be read. */
+interface MainBrainLinkScan extends ObservationLinkScan {
+  unread?: string;
+}
+
+/** Scan one store for broken links (T14732) and for replaced rows without an end date (T16458). */
+const scanObservationLinks = (
+  repair: SupersedeRepairModule,
+  db: DatabaseSync,
+): ObservationLinkScan => ({
+  links: repair.scanBrokenObservationLinks(db),
+  undated: repair.scanUndatedObservationLinks(db),
+});
+
+/** Scan the global store through a read-only snapshot; it is never created, migrated or written. */
+async function readMainBrainLinks(repair: SupersedeRepairModule): Promise<MainBrainLinkScan> {
+  const path = resolveDualScopeDbPath('global');
+  if (!existsSync(path)) return { links: [], undated: [] };
+  try {
+    const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+    const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+    try {
+      return scanObservationLinks(repair, snapshot.db);
+    } finally {
+      snapshot.close();
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { links: [], undated: [], unread: `Global observations were not checked: ${reason}` };
+  }
 }
 
 const evidenceSchema = z.object({
@@ -2706,6 +2744,16 @@ async function assessKnowledge(
         : []),
     ];
     const emptySessionSummaries = repairModule.scanEmptySessionSummaryDuplicates(db);
+    const mainBrain: MainBrainLinkScan = repairsOnly
+      ? { links: [], undated: [] }
+      : await readMainBrainLinks(repairModule);
+    if (mainBrain.unread) partialScans.push(mainBrain.unread);
+    const observationLinks = [
+      { store: 'project', ...scanObservationLinks(repairModule, db) },
+      { store: 'global', links: mainBrain.links, undated: mainBrain.undated },
+    ];
+    const brokenObservationLinks = observationLinks.filter((entry) => entry.links.length > 0);
+    const undatedObservationLinks = observationLinks.filter((entry) => entry.undated.length > 0);
     const semanticReasons: string[] = [
       ...brokenLinks.map((item) => item.reason),
       ...questionableLinks.map((item) => item.reason),
@@ -2724,6 +2772,14 @@ async function assessKnowledge(
             `${observationEdges.totalCurrentObservations} current observation(s) sit on the older side of extractor-inferred supersedes edges; flagged for review and never retired automatically.`,
           ]
         : []),
+      ...brokenObservationLinks.map(
+        ({ store, links }) =>
+          `${links.length} ${store} observation(s) are hidden as replaced, but their replacements loop or end in a missing row.`,
+      ),
+      ...undatedObservationLinks.map(
+        ({ store, undated }) =>
+          `${undated.length} ${store} observation(s) are replaced but have no end date.`,
+      ),
     ];
     result.health.semantics = {
       status: semanticReasons.length ? 'findings' : 'unavailable',
@@ -3054,6 +3110,62 @@ async function assessKnowledge(
         proposedAction: null,
         verification: [
           'Extractor-inferred supersedes edges require explicit review before retiring any observation.',
+        ],
+        recovery: null,
+      });
+    }
+    for (const { store, links } of brokenObservationLinks) {
+      result.health.findings.push({
+        id: `supersede-broken-observation-links:${store === 'global' ? store : coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: links.map((link) => link.id),
+        description: `Observations in the ${store} store hidden as replaced, whose replacements loop or end in a missing row: ${links.map((link) => `${link.id} -> ${link.supersededBy}`).join(', ')}. Where the replacement is missing: ${repairModule.MISSING_SUCCESSOR_ADVICE}${store === 'global' ? ' Without an end date, another device may show the row as current; the choice "end" hides it there too.' : ''}`,
+        evidence: [
+          {
+            id: 'brain_observations',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          `Read each row with cleo memory fetch <id>, choose for each, and preview: cleo doctor knowledge --scope ${store} --links "<id>=restore,<id>=end,<id>=<successor id>". Add --fix --actor <name> to apply.`,
+        ],
+        recovery: null,
+      });
+    }
+    for (const { store, undated } of undatedObservationLinks) {
+      const cap = repairModule.MAX_LISTED_UNDATED;
+      const undatable = undated.filter((row) => row.endDate === null);
+      const confirm = undatable.slice(0, cap).map((row) => `${row.id}=${row.supersededBy}`);
+      result.health.findings.push({
+        id: `supersede-undated-observations:${store === 'global' ? store : coverage.projectId}`,
+        projectId: coverage.projectId,
+        affectedRecordIds: undated.slice(0, cap).map((row) => row.id),
+        description: `${undated.length} observation(s) of the ${store} store are replaced but have no end date${undated.length > cap ? ` (the first ${cap} are listed)` : ''}. They are hidden here, but another device may show them as current: an older CLEO release looks only at the end date${store === 'global' ? ', and sync drops a link to a missing row' : ''}.${undatable.length > 0 ? ` ${undatable.length} of them cannot be dated from the store, because a stored date cannot be read.` : ''}`,
+        evidence: [
+          {
+            id: 'brain_observations',
+            projectId: coverage.projectId,
+            source: 'memory',
+            revision: coverage.assessedRevision,
+            precision: 'project',
+          },
+        ],
+        repairClass: 'agent-resolvable',
+        state: 'unresolved',
+        proposedAction: null,
+        verification: [
+          `Preview: cleo doctor knowledge --scope ${store} --links "all=end-date". Each row gets the date its successor was created, or its own start if later, so every device writes the same. Add --fix --actor <name> to apply.`,
+          ...(confirm.length > 0
+            ? [
+                `Rows that cannot be dated: name the successor each already has to end it at the time of the repair, on one device only: --links "${confirm.join(',')}".`,
+              ]
+            : []),
         ],
         recovery: null,
       });

@@ -7,10 +7,12 @@
  * last evidence, branch or PR head, blocking dependency and waiting-on flag;
  * whole-store counts and epic rollups; the merge queue with heads, review and
  * CI state; owner questions; background jobs to restart; agents to respawn;
- * and the `cleo orchestrate spawn` commands that continue the work. Before it
- * reads, it closes orphaned sessions with a derived continuation, continues
- * the caller's crashed session (same harness and worktree) and releases
- * claims of agents offline past the threshold (T14996).
+ * and the `cleo orchestrate spawn` commands that continue the work. With
+ * `--board` or a page option it first closes orphaned sessions with a derived
+ * continuation, continues the caller's crashed session (same harness and
+ * worktree) and releases claims of agents offline past the threshold (T14996).
+ * Bare `cleo resume` only reads: it names crashed sessions, their unfinished
+ * tasks and the command that adopts them (T15912).
  *
  * Thin glue over `@cleocode/core/sessions/resume-board.js`.
  *
@@ -18,6 +20,7 @@
  */
 
 import type { ResumeStateClass } from '@cleocode/contracts';
+import type { ResumeGoal } from '@cleocode/contracts/resume.js';
 import { allowsCompactProjection } from '../field-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
@@ -38,12 +41,20 @@ const STATES: readonly ResumeStateClass[] = [
   'proposed',
 ];
 
+/** A goal ended with `cleo goal end` is named on one resume, then no more (T16589). */
+async function endsWereShown(goal: ResumeGoal | undefined, startedAt: number): Promise<void> {
+  if (!goal || !('line' in goal) || !goal.line?.includes(' ended by ')) return;
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const { markEndsShown } = await import('@cleocode/core/goal/end.js');
+  await markEndsShown(getProjectRoot(), startedAt);
+}
+
 /** `cleo resume` root command. */
 export const resumeCommand = defineCommand({
   meta: {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. " +
       'Otherwise, or with --board, the whole project board: every open task by state, merge queue, owner questions, jobs and agents to respawn',
   },
   args: {
@@ -94,6 +105,8 @@ export const resumeCommand = defineCommand({
     },
   },
   async run({ args }) {
+    const startedAt = Date.now();
+    const { withSavedStates } = await import('@cleocode/core/sessions/save-state.js');
     const state = args.state as string | undefined;
     const limit = args.limit === undefined ? undefined : Number(args.limit);
     const cursor = args.cursor as string | undefined;
@@ -179,15 +192,22 @@ export const resumeCommand = defineCommand({
       args['git-page'] === true ||
       skipGitPage ||
       [state, limit, cursor, gitCursor].some((option) => option !== undefined);
+    // Counted after the board's own reads: a large store blocks this process, and Git's time
+    // would run out before its answer is read (T16024).
+    const { warnUnsavedWork } = await import('@cleocode/core/sessions/lead-checkpoint.js');
     if (!wantsBoard) {
       const { computeLeadContinuity } = await import('@cleocode/core/sessions/resume-board.js');
       const view = await computeLeadContinuity(getProjectRoot(), {
         prs: !negatedFlag(args, 'prs'),
         mbx: !negatedFlag(args, 'mbx'),
-        reconcile: true,
       });
       if (view) {
-        cliOutput(view, { command: 'resume', operation: RESUME_BOARD_OPERATION });
+        await warnUnsavedWork(getProjectRoot());
+        cliOutput(await withSavedStates(getProjectRoot(), view), {
+          command: 'resume',
+          operation: RESUME_BOARD_OPERATION,
+        });
+        await endsWereShown(view.goal, startedAt);
         return;
       }
     }
@@ -205,13 +225,15 @@ export const resumeCommand = defineCommand({
       ...(skipGitPage ? { gitPage: false } : {}),
       prs: !negatedFlag(args, 'prs'),
       mbx: !negatedFlag(args, 'mbx'),
-      reconcile: true,
+      // T15912: bare `cleo resume` only reads. It names crashed sessions and how to adopt them.
+      reconcile: wantsBoard,
     }).catch((error: unknown) => {
       if (!(error instanceof ResumeCursorStaleError)) throw error;
       cliError(error.message, 6, { name: error.code, fix: error.restartFix(!!args.compact) });
       process.exitCode = 6;
     });
     if (!result) return;
+    await warnUnsavedWork(getProjectRoot());
     const served = result.board.tasks?.coverage.limit;
     if (!result.withinBudget) {
       cliError('Even a one-row resume page exceeds its token budget', 6, {
@@ -225,7 +247,8 @@ export const resumeCommand = defineCommand({
     const { board, ...budget } = compact
       ? (await import('@cleocode/core/dispatch/mvi-projection')).compactResumeBoard(result)
       : result;
-    cliOutput(board, {
+    const firstPage = cursor === undefined && gitCursor === undefined;
+    cliOutput(firstPage ? await withSavedStates(getProjectRoot(), board) : board, {
       command: 'resume',
       operation: RESUME_BOARD_OPERATION,
       extensions: {
@@ -236,5 +259,6 @@ export const resumeCommand = defineCommand({
         },
       },
     });
+    await endsWereShown(board.summary?.goal, startedAt);
   },
 });

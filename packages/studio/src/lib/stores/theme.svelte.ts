@@ -27,13 +27,14 @@
  */
 
 /** The catalogue of operator-console themes (mirrors `tokens.css` blocks). */
-export const STUDIO_THEMES = ['hermes', 'nous', 'bronze', 'slate', 'mono'] as const;
+export const STUDIO_THEMES = ['cleo', 'hermes', 'nous', 'bronze', 'slate', 'mono'] as const;
 
 /** One operator-console theme id. */
 export type StudioTheme = (typeof STUDIO_THEMES)[number];
 
 /** Human-readable labels for the theme switcher UI. */
 export const STUDIO_THEME_LABELS: Record<StudioTheme, string> = {
+  cleo: 'Cleo',
   hermes: 'Hermes',
   nous: 'Nous',
   bronze: 'Bronze',
@@ -42,7 +43,7 @@ export const STUDIO_THEME_LABELS: Record<StudioTheme, string> = {
 };
 
 /** The default theme when nothing is persisted. */
-export const DEFAULT_STUDIO_THEME: StudioTheme = 'hermes';
+export const DEFAULT_STUDIO_THEME: StudioTheme = 'cleo';
 
 /** `localStorage` keys the store reads / writes. */
 const THEME_KEY = 'cleo-studio-theme';

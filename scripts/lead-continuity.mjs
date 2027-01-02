@@ -606,7 +606,6 @@ export async function replayLeadContinuity() {
       CLEO_DISABLE_AUTO_SYNC: '1',
       CLEO_DAEMON_DISABLE: '1',
       CLEO_STEWARD_UNIT_DISABLE: '1',
-      CLEO_ALLOW_WORKTREE_BUILD_MIGRATIONS: '1',
       GIT_CONFIG_NOSYSTEM: '1',
     });
     if (spawnSync('git', ['init', '--quiet'], { env, cwd: env.CLEO_ROOT }).status !== 0)

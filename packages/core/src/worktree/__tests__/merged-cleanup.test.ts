@@ -141,6 +141,24 @@ describe('cleanupMergedWork', () => {
     expect(audit).toContain(`git push origin ${sha}:refs/heads/task/T1-x`);
   });
 
+  it('T16296: worktree.holdRemoval keeps the worktree and both branches; a dry run still lists them', async () => {
+    const path = taskWorktree('T1');
+    mergeTask('T1');
+    mkdirSync(join(project, '.cleo'), { recursive: true });
+    writeFileSync(
+      join(project, '.cleo', 'config.json'),
+      JSON.stringify({ worktree: { holdRemoval: true } }),
+    );
+    const opts = { projectRoot: project, taskIds: ['T1'], rescue: true };
+    const r = await cleanupMergedWork({ ...opts, dryRun: false }, noOpenPrs);
+    expect(r.skippedReason).toContain('worktree.holdRemoval is on');
+    expect(existsSync(path)).toBe(true);
+    expect(git(project, 'branch', '--list', 'task/T1-x')).not.toBe('');
+    expect(git(project, 'ls-remote', '--heads', 'origin', 'task/T1-x')).not.toBe('');
+    const preview = await cleanupMergedWork({ projectRoot: project, taskIds: ['T1'] }, noOpenPrs);
+    expect(preview.worktrees[0]?.removed).toBe(true);
+  });
+
   it('keeps a branch whose tip moved after the proof, locally and on origin', async () => {
     taskWorktree('T8');
     mergeTask('T8');

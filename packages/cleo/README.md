@@ -1,11 +1,12 @@
-# @cleocode/cleo
+# Cleo Code · `@cleocode/cleo`
 
-> Part of [CLEO](https://github.com/kryptobaseddev/cleo#readme). Start with the root README; run `cleo <command> --help` for any command.
+**The one plan and one memory for your coding agents.**
 
-The `cleo` command-line interface: tasks, evidence gates, pull-request closing,
-docs, memory (BRAIN), code intelligence (Nexus) and release, for AI coding
-agents and the people who work with them. Every call prints one JSON envelope
-on stdout; logs and progress go to stderr.
+Your coding agents don't share a plan or a memory. Every new tool or session starts from zero.
+
+Cleo is a provider-independent system of record for software projects. Set the plan in one place and give every coding agent the same tasks, decisions and evidence. Your agents keep working in the tools you choose.
+
+[Install and set up Cleo](https://cleocode.dev/#install) · [npm](https://www.npmjs.com/package/@cleocode/cleo) · [Source code](https://github.com/kryptobaseddev/cleo)
 
 ## Install
 
@@ -26,13 +27,11 @@ cleo saga create --title "Ship the auth hardening" --acceptance "login is rate l
 cleo next
 ```
 
-The full quick start, the pull-request flow and the docs workflow are in the
-[root README](https://github.com/kryptobaseddev/cleo#readme).
+To see your projects and coding agents on the web and on your phone, run `cleo login nexus` and open [Cleo Nexus](https://cleocode.dev/overview). Inside a project it asks whether to link that project and upload an encrypted copy to your Cleo Nexus account. The local CLI works without an account.
 
 ## Finding commands
 
-The command set changes between releases, so this README does not list it.
-Ask the CLI:
+Use the built-in help to see commands for your installed version.
 
 ```bash
 cleo <command> --help          # flags and usage for one command

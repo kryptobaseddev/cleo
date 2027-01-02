@@ -125,13 +125,15 @@ export const INTENT_TEXT_MAX = 240;
 /** Decisions kept per task. */
 const DECISIONS_PER_TASK = 5;
 
-/** Tasks the mbx reader searches per board page in one lease. */
+/** Maximum distinct IDs in one AgentMBX task-search request. */
 export const MBX_TASKS_MAX = 10;
 
 /** One line, collapsed and cut to {@link INTENT_TEXT_MAX}. */
 function line(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > INTENT_TEXT_MAX ? `${flat.slice(0, INTENT_TEXT_MAX - 1)}…` : flat;
+  if (flat.length <= INTENT_TEXT_MAX) return flat;
+  // Never half a surrogate pair: it is not valid UTF-8.
+  return `${flat.slice(0, INTENT_TEXT_MAX - 1).replace(/[\uD800-\uDBFF]$/, '')}…`;
 }
 
 /** A stored `YYYY-MM-DD HH:MM:SS` (UTC) or ISO stamp as ISO-8601; null when unreadable. */
@@ -167,9 +169,14 @@ export function holdQuote(text: string): string {
  * Keep the original position for tasks.show, even with blank trailing entries.
  * @param notesJson - Stored task note history, oldest first.
  * @param handoffNote - 1-based position of the saved handoff, included when later notes follow it.
+ * @param besides - 1-based positions of saves shown beside that handoff. They are never its later notes (T16164).
  * @returns The preview and its exclusive page boundary, or null without a usable note.
  */
-export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
+export function latestTaskNote(
+  notesJson: string | null,
+  handoffNote = 0,
+  besides: readonly number[] = [],
+) {
   let notes: unknown = [];
   try {
     notes = JSON.parse(notesJson ?? '[]');
@@ -177,7 +184,10 @@ export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
     return null;
   }
   if (!Array.isArray(notes)) return null;
-  const index = notes.findLastIndex((n) => typeof n === 'string' && n.trim() !== '');
+  const own = (_: unknown, i: number) => !besides.includes(i + 1);
+  const index = notes.findLastIndex(
+    (n, i) => typeof n === 'string' && n.trim() !== '' && own(n, i),
+  );
   if (index < 0) return null;
   const last: string = notes[index];
   const stamped = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC: ([\s\S]*)$/.exec(last);
@@ -193,13 +203,17 @@ export function latestTaskNote(notesJson: string | null, handoffNote = 0) {
     entry,
     beforeNote: index + 1,
     total: notes.length,
+    ...(notes.some((n, i) => i > index && own(n, i)) && { blankTail: true as const }),
     last,
     ...(checkpoint >= 0 &&
       checkpoint < index && {
         checkpoint: String(notes[checkpoint]),
         checkpointBeforeNote: checkpoint + 1,
         // Bound extra allocation independently of the size of the entire note history.
-        prior: index - checkpoint < 20 ? (notes.slice(checkpoint, index) as unknown[]) : undefined,
+        prior:
+          index - checkpoint < 20
+            ? (notes.slice(0, index).filter((n, i) => i >= checkpoint && own(n, i)) as unknown[])
+            : undefined,
       }),
   };
 }
@@ -580,14 +594,20 @@ function decodeTaskSearch(
   return entries;
 }
 
+/** Transient search failures do not revoke access to earlier results. */
+function mailboxRefused(result: MbxRunResult): boolean {
+  return (
+    result.exitCode === 6 ||
+    (result.exitCode === 1 &&
+      /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr))
+  );
+}
+
 /** Do not expose raw mailbox errors, which can include private details. */
 function mailboxFailure(result: MbxRunResult): string {
   if (result.missing) return 'agentmbx unavailable';
   if (result.exitCode === null) return 'agentmbx search timed out';
-  if (
-    result.exitCode === 1 &&
-    /no current identity lease|IDENTITY_NO_CALLER_LEASE/i.test(result.stderr)
-  )
+  if (result.exitCode === 1 && mailboxRefused(result))
     return 'no current mailbox lease. Run agentmbx identity list and resume in the provider session holding the lease';
   if (result.exitCode === 5)
     return 'AgentMBX store busy. Retry cleo resume after contention clears';
@@ -654,19 +674,29 @@ async function writeMbxNoTasksCache(identity: string): Promise<void> {
 }
 
 /** Recheck the current lease on each resume. A cached mailbox name cannot prove access. */
-async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
-  const unavailable = (why: string) => ({
+async function searchTaskMail(tasks: readonly string[], projectRoot: string, deadline?: number) {
+  const unavailable = (why: string | MbxRunResult) => ({
     byTask: new Map<string, ResumeIntentEntry>(),
-    warning: `mbx threads: not read (${why})`,
+    warning: `mbx threads: not read (${typeof why === 'string' ? why : mailboxFailure(why)})`,
     unavailable: true,
+    accessDenied: typeof why !== 'string' && mailboxRefused(why),
   });
   try {
     const { resolveAgentMbxBin, runAgentMbx, runnerOf } = await import(
       '../orchestrate/agentmbx.js'
     );
     // Keep the runner's bounded startup allowance above AgentMBX's store busy deadline.
-    const run = runnerOf();
-    const isRealRunner = run === runAgentMbx;
+    const runner = runnerOf();
+    const isRealRunner = runner === runAgentMbx;
+    // The board's outer timeout cannot stop a child process or a late legacy fallback.
+    const run = (args: string[]): Promise<MbxRunResult> => {
+      if (deadline === undefined) return runner(args);
+      const timeoutMs = deadline - Date.now();
+      if (timeoutMs <= 0) {
+        return Promise.resolve({ missing: false, exitCode: null, stdout: '', stderr: '' });
+      }
+      return runner(args, { timeoutMs });
+    };
     const root = resolve(projectRoot);
     const runLegacySearch = async () => {
       // Legacy searches are lease-checked but cannot attest to project scope.
@@ -675,11 +705,11 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
         return unavailable('invalid task ID for legacy search');
       const search = (id: string) => run(['search', id, '--project', root, '--json']);
       const first = await search(tasks[0]!);
-      if (first.exitCode !== 0) return unavailable(mailboxFailure(first));
+      if (first.exitCode !== 0) return unavailable(first);
       const byTask = new Map<string, ResumeIntentEntry>();
       const replies = [first, ...(await Promise.all(tasks.slice(1).map(search)))];
-      const denied = replies.find((reply) => reply.exitCode === 1 || reply.exitCode === 6);
-      if (denied) return unavailable(mailboxFailure(denied));
+      const denied = replies.find(mailboxRefused);
+      if (denied) return unavailable(denied);
       for (const [i, reply] of replies.entries()) {
         if (reply.exitCode !== 0) continue;
         const entry = mbxIntentFromSearch(reply.stdout);
@@ -701,7 +731,7 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
       if (identity) await writeMbxNoTasksCache(identity);
       return await runLegacySearch();
     }
-    if (result.exitCode !== 0) return unavailable(mailboxFailure(result));
+    if (result.exitCode !== 0) return unavailable(result);
     const byTask = decodeTaskSearch(result.stdout, tasks);
     return byTask
       ? { byTask, warning: null, unavailable: false }
@@ -715,33 +745,36 @@ async function searchTaskMail(tasks: readonly string[], projectRoot: string) {
 export type MbxIntentReader = (taskId: string) => Promise<ResumeIntentEntry | null>;
 
 /**
- * Read newest visible project mail once for the in-flight tasks on this page.
+ * Read newest visible project mail for one batch of up to {@link MBX_TASKS_MAX} tasks.
  * The injected per-task reader remains available for custom integrations.
  *
  * @param ids - In-flight task ids in page order.
  * @param reader - Optional per-task reader.
  * @param projectRoot - Root of the board being resumed.
+ * @param deadline - Absolute deadline in milliseconds shared by follow-up batches.
  * @returns Visible entries keyed by task, any warning, and whether the mailbox itself was unavailable.
  */
 export async function readMbxIntents(
   ids: readonly string[],
   reader?: MbxIntentReader,
   projectRoot?: string,
+  deadline?: number,
 ): Promise<{
   byTask: Map<string, ResumeIntentEntry>;
   warning: string | null;
   unavailable: boolean;
+  accessDenied?: boolean;
 }> {
   const byTask = new Map<string, ResumeIntentEntry>();
   const tasks = [...new Set(ids)].slice(0, MBX_TASKS_MAX);
   if (!tasks.length) return { byTask, warning: null, unavailable: false };
   if (!reader)
     return projectRoot
-      ? searchTaskMail(tasks, projectRoot)
+      ? searchTaskMail(tasks, projectRoot, deadline)
       : { byTask, warning: 'mbx threads: project root unavailable', unavailable: true };
-  const deadline = Date.now() + 2000;
+  const until = deadline ?? Date.now() + 2000;
   const results = await Promise.allSettled(
-    tasks.map(async (id) => withDeadline(reader(id), deadline)),
+    tasks.map(async (id) => withDeadline(reader(id), until)),
   );
   let warning: string | null = null;
   for (const [i, result] of results.entries()) {

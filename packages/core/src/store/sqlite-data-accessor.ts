@@ -94,6 +94,7 @@ import {
   insertNewTask,
   loadDependenciesForTasks,
   loadRelationsForTasks,
+  loadRelationsMapForTaskIds,
   noteSessionStatusWritten,
   parseLabels,
   taskWriteError,
@@ -126,6 +127,7 @@ import {
   isClaimExpired,
   leaseExpiresAtFrom,
   liveClaimSqlParts,
+  sameClaimAgent,
   type TaskClaimColumns,
   taskClaimedError,
   taskClaimLeaseMs,
@@ -136,7 +138,6 @@ import {
   taskConflictError,
   taskVersion,
 } from './task-version.js';
-import type { TaskRow } from './tasks-schema.js';
 import * as schema from './tasks-schema.js';
 import { assertTwinCollapseWritable, bareCounterOf, mirrorCounterToBare } from './twin-collapse.js';
 import { runHeartbeatWrite, withWriteRetry } from './with-retry.js';
@@ -684,6 +685,34 @@ export function rederiveAcIdsNative(
   return count;
 }
 
+/**
+ * Move a criterion to the next free place on its task (T16060), above every
+ * place taken there.
+ *
+ * @param nativeDb - The project `cleo.db` handle, inside the caller's transaction.
+ * @param uid - The criterion; must exist.
+ * @returns The ordinal it had and its new one.
+ * @task T16060
+ * @sync-side-effect identity.local-minting a criterion that lost its place to another device's takes the next one (T16060)
+ */
+export function moveAcOrdinalNative(
+  nativeDb: DatabaseSync,
+  uid: string,
+): { readonly from: number; readonly to: number } {
+  const { own, top } = nativeDb
+    .prepare(
+      `SELECT c.ordinal AS own, (SELECT max(o.ordinal) FROM main.tasks_task_acceptance_criteria o
+          WHERE o.task_id = c.task_id) AS top
+         FROM main.tasks_task_acceptance_criteria c WHERE c.uid = ?`,
+    )
+    .get(uid) as { own: number; top: number };
+  const to = Math.max(0, top) + 1;
+  nativeDb
+    .prepare('UPDATE main.tasks_task_acceptance_criteria SET ordinal = ? WHERE uid = ?')
+    .run(to, uid);
+  return { from: own, to };
+}
+
 /** One row of `tasks_display_id_aliases`. */
 export interface DisplayIdAliasRow {
   readonly uid: string;
@@ -1156,13 +1185,15 @@ export function insertIdentityRowNative(
 
 /**
  * Give the row of `table` identified by (`oldUid`, `birthFp`) the uid
- * `newUid` (a uid re-key; the birth fingerprint never changes).
+ * `newUid` (a uid re-key). The birth fingerprint changes only when the row
+ * becomes another device's row of the same entity (T16251).
  *
  * @param nativeDb - The project `cleo.db` handle.
  * @param table - Declared minted table.
  * @param oldUid - The colliding uid.
  * @param birthFp - The row's birth fingerprint.
  * @param newUid - Its new uid.
+ * @param newBirthFp - Its new birth fingerprint, when that changes too.
  * @returns Rows changed (0 or 1).
  * @task T12341
  */
@@ -1172,11 +1203,14 @@ export function setRowUidNative(
   oldUid: string,
   birthFp: string,
   newUid: string,
+  newBirthFp: string = birthFp,
 ): number {
   return Number(
     nativeDb
-      .prepare(`UPDATE main.${quoteIdent(table)} SET uid = ? WHERE uid = ? AND birth_fp = ?`)
-      .run(newUid, oldUid, birthFp).changes,
+      .prepare(
+        `UPDATE main.${quoteIdent(table)} SET uid = ?, birth_fp = ? WHERE uid = ? AND birth_fp = ?`,
+      )
+      .run(newUid, newBirthFp, oldUid, birthFp).changes,
   );
 }
 
@@ -1265,6 +1299,7 @@ export function renameBrainDisplayKeyNative(
  * @param toId - Its new key.
  * @param onlyOrigin - Limit edges and atoms to those this replica wrote.
  * @param renameNode - Rename the decision's page node (default: when unlimited).
+ * @param before - Limit edges and atoms to those written before this time (epoch ms).
  * @returns Rows changed per `table.column`.
  * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its local references (T13405)
  * @task T13405
@@ -1275,25 +1310,88 @@ export function repointDecisionReferencesNative(
   toId: string,
   onlyOrigin?: string,
   renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
+): Record<string, number> {
+  const oldNode = `decision:${fromId}`;
+  const newNode = `decision:${toId}`;
+  const out = repointPageNodeNative(nativeDb, oldNode, newNode, onlyOrigin, renameNode, before);
+  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
+    const atom = new RegExp(
+      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
+      'g',
+    );
+    const mine = writtenBy(onlyOrigin, 'tasks_tasks', 'verification_json', before);
+    const rows = nativeDb
+      .prepare(
+        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
+      )
+      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
+    const write = nativeDb.prepare(
+      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
+    );
+    let changed = 0;
+    for (const r of rows) {
+      const next = r.v.replace(atom, newNode);
+      if (next !== r.v) changed += Number(write.run(next, r.rid).changes);
+    }
+    if (changed > 0) out['tasks_tasks.verification_json'] = changed;
+  }
+  return out;
+}
+
+/**
+ * SQL limiting an UPDATE to rows whose `col` the replica `origin` wrote, or
+ * nothing when unlimited (T13456): the replica of the column's field HLC
+ * (`fhlc` entry, else the row HLC), never the row's newest origin, which a
+ * later edit of another column moves. A row with no sync meta was never
+ * replicated, so it is local text. The HLC wire form is
+ * `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22. With `before`
+ * (epoch ms), only writes known to be older (T16060).
+ */
+function writtenBy(
+  origin: string | undefined,
+  tbl: string,
+  col: string,
+  before?: number,
+): { sql: string; args: string[] } {
+  if (origin === undefined) return { sql: '', args: [] };
+  const hlc = `(SELECT coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid)`;
+  const own = { sql: ` AND coalesce(substr(${hlc}, 22), ?) = ?`, args: [origin, origin] };
+  return before === undefined
+    ? own
+    : {
+        sql: `${own.sql} AND substr(${hlc}, 1, 13) < ?`,
+        args: [...own.args, String(before).padStart(13, '0')],
+      };
+}
+
+/**
+ * Rename a page node (minted, so its uid stays) and re-insert the page edges
+ * that name it under their new natural key: the graph half of a counter-key
+ * re-mint, for `decision:<id>` (T13405) and `task:<id>` (T16060) nodes.
+ *
+ * @param nativeDb - The store handle (project or global).
+ * @param oldNode - The node's id.
+ * @param newNode - Its new id.
+ * @param onlyOrigin - Limit edges to those this replica wrote.
+ * @param renameNode - Rename the node itself (default: when unlimited).
+ * @param before - Limit edges to those written before this time (epoch ms).
+ * @returns Rows changed per `table.column`.
+ * @sync-side-effect identity.local-minting the re-mint of a colliding counter key renames its graph node (T16060)
+ * @task T16060
+ */
+export function repointPageNodeNative(
+  nativeDb: DatabaseSync,
+  oldNode: string,
+  newNode: string,
+  onlyOrigin?: string,
+  renameNode: boolean = onlyOrigin === undefined,
+  before?: number,
 ): Record<string, number> {
   const out: Record<string, number> = {};
   const add = (key: string, n: number): void => {
     if (n > 0) out[key] = (out[key] ?? 0) + n;
   };
-  const oldNode = `decision:${fromId}`;
-  const newNode = `decision:${toId}`;
-  // Rows of `tbl` whose `col` this replica wrote, when limited (T13456): the
-  // replica of the column's field HLC (`fhlc` entry, else the row HLC), never
-  // the row's newest origin, which a later edit of another column moves. A row
-  // with no sync meta was never replicated, so it is local text. The HLC wire
-  // form is `PPPPPPPPPPPPP-CCCCCC-<replica>`: the replica starts at 22.
-  const own = (tbl: string, col: string): { sql: string; args: string[] } =>
-    onlyOrigin === undefined
-      ? { sql: '', args: [] }
-      : {
-          sql: ` AND coalesce((SELECT substr(coalesce(json_extract(m.fhlc, '$.${col}'), m.hlc), 22) FROM main._sync_row_meta m WHERE m.tbl = '${tbl}' AND m.uid = main.${tbl}.uid), ?) = ?`,
-          args: [onlyOrigin, onlyOrigin],
-        };
   if (renameNode && hasMainColumn(nativeDb, 'brain_page_nodes', 'id')) {
     add(
       'brain_page_nodes.id',
@@ -1315,7 +1413,7 @@ export function repointDecisionReferencesNative(
     const list = cols.map(quoteIdent).join(', ');
     // The key columns are identity (no field HLC); created_at is written once,
     // at the edge's birth, so its field HLC names the edge's writer.
-    const mine = own('brain_page_edges', 'created_at');
+    const mine = writtenBy(onlyOrigin, 'brain_page_edges', 'created_at', before);
     for (const col of ['from_id', 'to_id']) {
       const values = cols.map((c) => (c === col ? '?' : quoteIdent(c))).join(', ');
       // The natural uid is a function of the raw key: a new key is a new row.
@@ -1330,26 +1428,6 @@ export function repointDecisionReferencesNative(
         .prepare(`DELETE FROM main.brain_page_edges WHERE ${quoteIdent(col)} = ?${mine.sql}`)
         .run(oldNode, ...mine.args);
       add(`brain_page_edges.${col}`, moved);
-    }
-  }
-  if (hasMainColumn(nativeDb, 'tasks_tasks', 'verification_json')) {
-    const atom = new RegExp(
-      `decision:${fromId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`,
-      'g',
-    );
-    const mine = own('tasks_tasks', 'verification_json');
-    const rows = nativeDb
-      .prepare(
-        `SELECT rowid AS rid, verification_json AS v FROM main.tasks_tasks WHERE instr(verification_json, ?) > 0${mine.sql}`,
-      )
-      .all(oldNode, ...mine.args) as Array<{ rid: number; v: string }>;
-    const write = nativeDb.prepare(
-      'UPDATE main.tasks_tasks SET verification_json = ? WHERE rowid = ?',
-    );
-    for (const r of rows) {
-      const next = r.v.replace(atom, newNode);
-      if (next !== r.v)
-        add('tasks_tasks.verification_json', Number(write.run(next, r.rid).changes));
     }
   }
   return out;
@@ -1524,10 +1602,10 @@ function activeTransactionScope(native: DatabaseSync): TaskTransactionScope | un
  * await scheduleTaskBackground(native, async () => applyFrame());
  * ```
  */
-export async function scheduleTaskBackground(
+export async function scheduleTaskBackground<T>(
   native: DatabaseSync,
-  work: () => Promise<unknown>,
-): Promise<unknown> {
+  work: () => Promise<T>,
+): Promise<T> {
   const previous = taskTransactionQueue.get(native) ?? Promise.resolve();
   const released = Promise.withResolvers<void>();
   const tail = previous.then(() => released.promise);
@@ -1542,6 +1620,21 @@ export async function scheduleTaskBackground(
     released.resolve();
     if (taskTransactionQueue.get(native) === tail) taskTransactionQueue.delete(native);
   }
+}
+
+/**
+ * Run `work` in its turn among the writers of one native handle: at once inside the
+ * caller's own transaction, else after every other caller's. A bare write that runs
+ * while another caller's transaction is open joins it, and is lost if it rolls back.
+ *
+ * @param native - The shared native handle.
+ * @param work - The write, with the reads it decides on.
+ * @returns What `work` returned.
+ * @task T15876
+ */
+export async function inWriteTurn<T>(native: DatabaseSync, work: () => Promise<T>): Promise<T> {
+  if (activeTransactionScope(native)) return work();
+  return scheduleTaskBackground(native, work);
 }
 
 /**
@@ -1570,7 +1663,7 @@ const CLAIM_COLUMNS = {
  *
  * @param guard - The claim guard.
  * @param allowedHolders - Holders `acquire` / `take-over` may replace even
- *   while live (hand-off source, spawn-edge parent and children).
+ *   while live (spawn family, or a closed session for explicit takeover).
  */
 function claimPredicate(
   guard: TaskClaimGuard,
@@ -1691,15 +1784,6 @@ const {
 
 /** Ids bound per query by `loadTaskText` (T15079), under SQLite's variable cap. */
 const TASK_TEXT_CHUNK = 500;
-
-/** The left-out text of a summary row, read back as empty. */
-const SUMMARY_TASK_TEXT = {
-  description: null,
-  notesJson: null,
-  acceptanceJson: null,
-  filesJson: null,
-  verificationJson: null,
-} as const satisfies Partial<TaskRow>;
 
 /**
  * Session columns without the debrief and handoff blobs (T14888): a list of
@@ -1841,6 +1925,7 @@ function assertClaimAllowed(
   row: TaskClaimColumns,
   guard: TaskClaimGuard,
   allowedHolders: readonly string[],
+  holderSession?: Pick<Session, 'name' | 'status'>,
 ): void {
   const stored = claimFromColumns(row);
   if (guard.expectedEpoch !== undefined) {
@@ -1878,8 +1963,10 @@ function assertClaimAllowed(
     stored,
     { sessionId: guard.sessionId, agentId: guard.agentId ?? null },
     guard.now,
-    'start',
+    'claim',
     guard.mode === 'renew',
+    holderSession,
+    guard.holderLiveness,
   );
 }
 
@@ -2655,15 +2742,51 @@ async function createOwnedSqliteDataAccessor(
         conditions.push(inArray(schema.tasks.id, labelMatchIds));
       }
 
-      const where = conditions.length > 0 ? and(...conditions) : undefined;
+      // T15805: push safe candidate filters into SQL so unneeded summary rows
+      // are filtered before Drizzle materializes and maps them.
+      if (filters.urgent) {
+        conditions.push(
+          or(
+            inArray(schema.tasks.priority, ['critical', 'high']),
+            inArray(schema.tasks.severity, ['P0', 'P1']),
+          )!,
+        );
+      }
 
-      // Count total matching rows (before pagination)
-      const countResult = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(schema.tasks)
-        .where(where)
-        .get();
-      const total = countResult?.count ?? 0;
+      if (filters.exactTitle !== undefined) {
+        conditions.push(eq(schema.tasks.title, filters.exactTitle));
+      }
+
+      if (filters.idContains !== undefined) {
+        const needle = filters.idContains.toLowerCase();
+        conditions.push(sql`INSTR(LOWER(${schema.tasks.id}), ${needle}) > 0`);
+      }
+
+      if (
+        filters.anyTerms &&
+        filters.anyTerms.terms.length > 0 &&
+        filters.anyTerms.fields.length > 0
+      ) {
+        const termChecks: ReturnType<typeof sql>[] = [];
+        for (const field of filters.anyTerms.fields) {
+          const col =
+            field === 'id'
+              ? schema.tasks.id
+              : field === 'title'
+                ? schema.tasks.title
+                : field === 'description'
+                  ? schema.tasks.description
+                  : schema.tasks.notesJson;
+          for (const term of filters.anyTerms.terms) {
+            termChecks.push(sql`INSTR(LOWER(COALESCE(${col}, '')), ${term}) > 0`);
+          }
+        }
+        if (termChecks.length > 0) {
+          conditions.push(or(...termChecks)!);
+        }
+      }
+
+      const where = conditions.length > 0 ? and(...conditions) : undefined;
 
       // Build ordered query
       let orderClause: ReturnType<typeof sql>;
@@ -2691,7 +2814,15 @@ async function createOwnedSqliteDataAccessor(
       const limit = filters.limit ?? -1;
       const offset = filters.offset ?? 0;
       const keep = filters.summaryKeep ?? [];
-      const rows: TaskRow[] = filters.summary
+      // T15805: avoid running a separate COUNT(*) scan when the query already
+      // returns every matching row (no pagination window), and map summary rows
+      // directly through rowToTask without an intermediate per-row spread copy.
+      const needsCountQuery = filters.limit !== undefined || offset > 0;
+      const countTotal = needsCountQuery
+        ? ((await db.select({ count: sql<number>`count(*)` }).from(schema.tasks).where(where).get())
+            ?.count ?? 0)
+        : undefined;
+      const tasks = filters.summary
         ? (
             await db
               .select({
@@ -2705,22 +2836,26 @@ async function createOwnedSqliteDataAccessor(
               .limit(limit)
               .offset(offset)
               .all()
-          ).map((row) => ({ ...SUMMARY_TASK_TEXT, ...row }))
-        : await db
-            .select()
-            .from(schema.tasks)
-            .where(where)
-            .orderBy(orderClause)
-            .limit(limit)
-            .offset(offset)
-            .all();
-      const tasks = rows.map(rowToTask);
+          ).map(rowToTask)
+        : (
+            await db
+              .select()
+              .from(schema.tasks)
+              .where(where)
+              .orderBy(orderClause)
+              .limit(limit)
+              .offset(offset)
+              .all()
+          ).map(rowToTask);
+      const total = countTotal ?? tasks.length;
 
       // Load dependencies and relations with full ID set for cross-task refs
       if (tasks.length > 0) {
         const allIds = await getAllTaskIds();
         await loadDependenciesForTasks(db, tasks, allIds);
-        await loadRelationsForTasks(db, tasks);
+        if (!filters.skipRelations) {
+          await loadRelationsForTasks(db, tasks);
+        }
       }
 
       return { tasks, total };
@@ -3000,9 +3135,30 @@ async function createOwnedSqliteDataAccessor(
       return text;
     },
 
-    async loadTasks(taskIds: string[]): Promise<Task[]> {
+    async loadTaskRelations(
+      taskIds: readonly string[],
+    ): Promise<Map<string, NonNullable<Task['relates']>>> {
+      if (taskIds.length === 0) return new Map();
+      const db = await getDb(cwd);
+      return loadRelationsMapForTaskIds(db, taskIds);
+    },
+
+    async loadTasks(taskIds: string[], options?: { summary?: boolean }): Promise<Task[]> {
       if (taskIds.length === 0) return [];
       const db = await getDb(cwd);
+      if (options?.summary) {
+        const tasks: Task[] = [];
+        for (let i = 0; i < taskIds.length; i += TASK_TEXT_CHUNK) {
+          const chunk = taskIds.slice(i, i + TASK_TEXT_CHUNK);
+          const rows = await db
+            .select(SUMMARY_TASK_COLUMNS)
+            .from(schema.tasks)
+            .where(inArray(schema.tasks.id, chunk))
+            .all();
+          for (const row of rows) tasks.push(rowToTask(row));
+        }
+        return tasks;
+      }
       const rows = await db
         .select()
         .from(schema.tasks)
@@ -3115,7 +3271,37 @@ async function createOwnedSqliteDataAccessor(
         // repeats the predicate, so the write itself is the compare-and-set.
         const claimGuard = guard?.claim;
         const allowedHolders = claimGuard ? await claimAllowedHolders(db, claimGuard) : [];
-        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders);
+        const holder =
+          current.claimedBySession &&
+          (claimGuard?.mode === 'acquire' ||
+            claimGuard?.mode === 'take-over' ||
+            (claimGuard?.mode === 'renew' &&
+              !sameClaimAgent(current.claimedByAgent, claimGuard.agentId ?? null)))
+            ? await db
+                .select({
+                  id: schema.sessions.id,
+                  name: schema.sessions.name,
+                  status: schema.sessions.status,
+                })
+                .from(schema.sessions)
+                .where(eq(schema.sessions.id, current.claimedBySession))
+                .get()
+            : undefined;
+        // BEGIN IMMEDIATE keeps this proof stable through both the guard and the SQL compare-and-set.
+        if (claimGuard?.mode === 'take-over' && claimGuard.holderLiveness?.state === 'gone') {
+          if (current.claimedBySession) allowedHolders.push(current.claimedBySession);
+        } else if (
+          claimGuard?.mode === 'acquire' &&
+          holder?.status === 'ended' &&
+          claimGuard.sessionId &&
+          claimGuard.sessionId !== holder.id &&
+          fields.claimedBySession === claimGuard.sessionId &&
+          Date.parse(current.leaseExpiresAt ?? '') <= Date.parse(claimGuard.now)
+        ) {
+          // A restored lease can outlive the end trigger. Only a new bound acquisition may replace it.
+          allowedHolders.push(holder.id);
+        }
+        if (claimGuard) assertClaimAllowed(taskId, current, claimGuard, allowedHolders, holder);
         const expected = guard?.expectedUpdatedAt;
         if (expected !== undefined && taskVersion(current) !== expected) {
           throw taskConflictError(
@@ -3177,7 +3363,7 @@ async function createOwnedSqliteDataAccessor(
               assertClaimEpoch(taskId, currentClaim, guard.expectedEpoch, 'write');
             }
             if (currentClaim && claimGuard) {
-              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders);
+              assertClaimAllowed(taskId, currentClaim, claimGuard, allowedHolders, holder);
             }
           }
           throw taskConflictError(
@@ -3727,6 +3913,9 @@ async function createOwnedSqliteDataAccessor(
     // ---- Agent task claiming (leased, T12502) ----
 
     async claimTask(taskId: string, request: TaskClaimRequest): Promise<TaskClaim | null> {
+      // Loaded for such a text only, before the transaction: every startup reads this module.
+      if (request.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(request.note);
       const now = request.now ?? new Date().toISOString();
       const guard: TaskClaimGuard = {
         sessionId: request.sessionId,
@@ -3779,15 +3968,26 @@ async function createOwnedSqliteDataAccessor(
             return null;
           }
           const renewing = before?.sessionId === request.sessionId;
+          if (
+            before &&
+            !renewing &&
+            (request.mode === 'acquire' || request.mode === 'take-over') &&
+            !isClaimExpired(before, now) &&
+            !(await claimAllowedHolders(await getDb(cwd), guard)).includes(before.sessionId)
+          ) {
+            // T15922: judged under this write lock, so a holder that comes back is seen or waits.
+            const { judgeClaimHolder } = await import('../sessions/orphan-recovery.js');
+            guard.holderLiveness = await judgeClaimHolder(cwd ?? getProjectRoot(), before);
+          }
+          const agentId = request.agentId ?? (renewing ? (before?.agentId ?? null) : null);
+          const epoch = before?.epoch ?? task.claimEpoch ?? 0;
+          const nextEpoch = request.mode === 'renew' ? epoch : epoch + 1;
           const lease: TaskClaim = {
             sessionId: request.sessionId,
-            agentId: request.agentId ?? (renewing ? (before?.agentId ?? null) : null),
+            agentId,
             claimedAt: renewing && before ? before.claimedAt : now,
             leaseExpiresAt: leaseExpiresAtFrom(now, request.leaseMs ?? taskClaimLeaseMs()),
-            epoch:
-              request.mode === 'renew'
-                ? (before?.epoch ?? task.claimEpoch ?? 0)
-                : (before?.epoch ?? task.claimEpoch ?? 0) + 1,
+            epoch: nextEpoch,
           };
           await accessor.updateTaskFields(
             taskId,
@@ -3802,6 +4002,18 @@ async function createOwnedSqliteDataAccessor(
             // move the version another writer holds for --if-match.
             { claim: guard, keepVersion: renewing },
           );
+          // Fence stale writers on every acquire, but keep this live dispatch able to report.
+          if (
+            request.mode === 'acquire' &&
+            renewing &&
+            before?.agentId === agentId &&
+            agentId !== null &&
+            epoch > 0 &&
+            !isClaimExpired(before, now)
+          ) {
+            const { advanceWorkerClaimEpoch } = await import('../orchestrate/worker-records.js');
+            advanceWorkerClaimEpoch(await getDb(cwd), taskId, before, nextEpoch);
+          }
           if (request.mode !== 'renew') {
             getNativeTasksDb(cwd)
               ?.prepare(
@@ -3820,9 +4032,8 @@ async function createOwnedSqliteDataAccessor(
           }
           const replaced = before && before.sessionId !== request.sessionId ? before : undefined;
           if (replaced) {
-            // A write the predicate allowed over a LIVE lease without `force` is
-            // a claim-family hand-off (spawn source, spawn-edge parent or child).
-            const handoff = request.mode !== 'force' && !isClaimExpired(replaced, now);
+            // An explicit takeover can also recover a running lease whose holder is proven gone.
+            const handoff = request.mode === 'acquire' && !isClaimExpired(replaced, now);
             await accessor.appendLog({
               action: handoff
                 ? 'task_claim_handoff'
@@ -3836,6 +4047,8 @@ async function createOwnedSqliteDataAccessor(
               details: {
                 mode: request.mode,
                 leaseExpired: replaced.leaseExpiresAt <= now,
+                ...(request.mode === 'take-over' &&
+                  guard.holderLiveness && { proof: guard.holderLiveness }),
               },
               before: replaced,
               after: lease,
@@ -3869,6 +4082,8 @@ async function createOwnedSqliteDataAccessor(
         note?: string;
       },
     ): Promise<boolean> {
+      if (release.note?.includes('"leadHandoff"'))
+        (await import('../tasks/handoff-guard.js')).refuseHandoffText(release.note);
       const now = new Date().toISOString();
       return accessor.transaction(
         // @sync-side-effect task.claim.reservation a release and its reservation commit atomically

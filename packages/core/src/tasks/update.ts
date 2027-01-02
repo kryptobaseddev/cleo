@@ -14,6 +14,7 @@ import type {
   TaskSize,
   TaskStatus,
   TasksUpdateQueryParams,
+  TasksUpdateQueryResult,
   TaskType,
   TaskWaitingOn,
 } from '@cleocode/contracts';
@@ -27,11 +28,12 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { pushWarning } from '../output.js';
 import { resolveOrCwd } from '../paths.js';
 import type { OwnerCaller } from '../security/override-cap-setting.js';
-import { isHandoffNote, newestLeadHandoff } from '../sessions/handoff-note.js';
+import { type HandoffSeat, newestLeadHandoff } from '../sessions/handoff-note.js';
 import type { PreparedLeadCheckpoint } from '../sessions/lead-checkpoint.js';
 import { requireActiveSession } from '../sessions/session-enforcement.js';
-import type { DataAccessor } from '../store/data-accessor.js';
+import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import { assertTaskVersion, nextTaskVersion } from '../store/task-version.js';
 import { enforceAcceptanceImmutability } from './ac-immutability.js';
 import { applyAcPlan, planAcUpdate, rebuildChildProjectionAc } from './ac-table.js';
@@ -91,6 +93,7 @@ const NON_STATUS_DONE_FIELDS: Array<keyof Omit<UpdateTaskOptions, 'taskId' | 'st
   'removeDepends',
   'notes',
   'checkpointPr',
+  'confirmDirection',
   'checkpointTask',
   'checkpointBlockers',
   'retireHandoff',
@@ -137,6 +140,8 @@ export interface UpdateTaskOptions {
   notes?: TasksUpdateQueryParams['notes'];
   /** Save the note as a lead action, bound to a current linked PR receipt. */
   checkpointPr?: number;
+  /** Pin the exact ambiguous checkpoint before confirming its PR for review. */
+  confirmDirection?: TasksUpdateQueryParams['confirmDirection'];
   /** Bind to a distinct unclaimed task on the same project board. */
   checkpointTask?: string;
   /** Holds to retain without changing the task's blocked status. */
@@ -222,8 +227,19 @@ export interface UpdateTaskOptions {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
+  /**
+   * The agent session writing this note: the update is refused once it is closed (T15947).
+   * CLEO's own notices leave it out, since some report exactly that a session ended.
+   */
+  progressSession?: string | null;
 }
 
 /**
@@ -343,11 +359,25 @@ function rebaseTaskUpdate(
   return next;
 }
 
+/** A STOP or HOLD that still stands and that the checkpoint just saved does not name (T16632). */
+export interface KeptHold {
+  /** The id `cleo session directive retire` takes. */
+  id: string;
+  /** The hold, cut like task intent. */
+  text: string;
+}
+
 /** Result of updating a task. */
 export interface UpdateTaskResult {
+  /** Holds a new checkpoint left standing. Listed before anything else in the reply. */
+  keptHolds?: KeptHold[];
+  noteHolds?: TasksUpdateQueryResult['noteHolds'];
   task: Task;
   changes: string[];
-  /** What this update did to the task's saved lead handoff. Absent when it has none. */
+  /**
+   * What this update did to the task's saved lead handoff. Absent when it has none. `kept` also
+   * for a checkpoint that is not the lead's: it is stored beside the handoff in force.
+   */
   handoff?: 'saved' | 'kept' | 'replaced' | 'retired';
 }
 
@@ -365,6 +395,7 @@ export async function updateTask(
   }
   const checkpoint =
     options.checkpointPr !== undefined ||
+    options.confirmDirection !== undefined ||
     options.checkpointTask !== undefined ||
     options.checkpointBlockers !== undefined;
   const notes = Array.isArray(options.notes)
@@ -380,6 +411,23 @@ export async function updateTask(
   ) {
     // @sync-invariant none:input-shape Refuse the complete batch before changing the task.
     throw new CleoError(ExitCode.VALIDATION_ERROR, 'Provide one or more nonblank notes.');
+  }
+  if (options.confirmDirection !== undefined) {
+    if (
+      !options.checkpointPr ||
+      options.checkpointTask !== undefined ||
+      options.notes !== undefined
+    ) {
+      // @sync-invariant none:input-shape A confirmation only selects a PR for review.
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        'Use --confirm-direction with --checkpoint-pr alone.',
+        {
+          fix: 'Review the direction and run the command from cleo resume.',
+        },
+      );
+    }
+    notes.push(`Review PR #${options.checkpointPr} against the saved direction and all holds.`);
   }
   if (checkpoint && notes.length !== 1) {
     // @sync-invariant none:input-shape Each checkpoint binds exactly one action.
@@ -430,6 +478,8 @@ export async function updateTask(
     return {
       task,
       changes: [...(written?.changes ?? []), 'status'],
+      ...(written?.keptHolds && { keptHolds: written.keptHolds }),
+      ...(written?.noteHolds && { noteHolds: written.noteHolds }),
       ...(written?.handoff && { handoff: written.handoff }),
     };
   }
@@ -444,25 +494,28 @@ export async function updateTask(
   await requireActiveSession('tasks.update', cwd);
 
   let durableCheckpoint: PreparedLeadCheckpoint | null = null;
+  /** Store the checkpoint note as an unverified save, and say whether it took force. */
+  const markSave = async (seat: HandoffSeat) => {
+    const { markUnverified } = await import('../sessions/resume-lead.js');
+    notes[0] = markUnverified(notes[0] ?? '', seat);
+    if (newestLeadHandoff(options.taskId, [...history, notes[0]])?.newer) handoff = 'kept';
+  };
   // Only an explicit flag replaces or retires a saved lead handoff (T15639).
   let handoff: UpdateTaskResult['handoff'];
   const history = task.notes ?? [];
-  if (!checkpoint && !options.retireHandoff && notes.some(isHandoffNote)) {
-    // @sync-invariant none:input-shape A plain note never replaces or retires a handoff.
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      'A plain note cannot save or retire a lead handoff.',
-      {
-        fix: 'Use --checkpoint-pr <number> or --checkpoint-task <id> to save one, --retire-handoff to retire it.',
-      },
-    );
+  let saved: ReturnType<typeof newestLeadHandoff> = null;
+  let holds: boolean[] | undefined;
+  if (!checkpoint && !options.retireHandoff && notes.length) {
+    (await import('./handoff-guard.js')).refuseHandoffText(...notes);
+    const { isSessionHold } = await import('../sessions/handoff.js');
+    holds = notes.map(isSessionHold);
   }
   if (
     checkpoint ||
     options.retireHandoff ||
     (notes.length > 0 && history.some((note) => note.includes('"leadHandoff"')))
   ) {
-    const saved = newestLeadHandoff(options.taskId, history);
+    saved = newestLeadHandoff(options.taskId, history);
     if (options.retireHandoff) {
       if (checkpoint || !saved) {
         // @sync-invariant none:input-shape Retire exactly one saved handoff, never while saving another.
@@ -478,15 +531,31 @@ export async function updateTask(
           },
         );
       }
+      const { unprovenWriter } = await import('../sessions/lead-checkpoint.js');
+      const writer = await unprovenWriter(resolveOrCwd(cwd));
+      if (writer && writer.seat !== 'none') {
+        // @sync-invariant none:local-only Only the verified lead withdraws a handoff (T16164).
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `Only the verified lead retires the handoff on ${options.taskId}. This call is not verified: ${writer.why}.`,
+          { fix: `${writer.fix} Then retry --retire-handoff. Use --note alone to add a note.` },
+        );
+      }
+      if (!options.reason?.trim()) {
+        // @sync-invariant none:input-shape a withdrawal without a reason is refused before anything is written
+        throw new CleoError(ExitCode.VALIDATION_ERROR, '--retire-handoff needs a reason.', {
+          fix: `cleo update ${options.taskId} --retire-handoff --reason "<why it no longer applies>"`,
+          details: { field: 'reason' },
+        });
+      }
+      await refuseHeldHandoff(resolveOrCwd(cwd), options.taskId, history);
+      const { markUnverified } = await import('../sessions/resume-lead.js');
       options = {
         ...options,
         expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
       };
-      notes.splice(
-        0,
-        notes.length,
-        JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined }),
-      );
+      const retired = JSON.stringify({ leadHandoff: null, note: notes.join('\n') || undefined });
+      notes.splice(0, notes.length, writer ? markUnverified(retired, writer.seat) : retired);
       handoff = 'retired';
     } else if (checkpoint) {
       handoff = saved ? 'replaced' : 'saved';
@@ -508,11 +577,14 @@ export async function updateTask(
     }
     notes[0] = action;
     const { prepareLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-    const prepared = await prepareLeadCrashCheckpoint(resolveOrCwd(cwd), options.taskId, action);
-    if (prepared === 'unverified') {
-      const { markUnverified } = await import('../sessions/resume-lead.js');
-      notes[0] = markUnverified(action);
-    } else durableCheckpoint = prepared;
+    const prepared = await prepareLeadCrashCheckpoint(
+      resolveOrCwd(cwd),
+      options.taskId,
+      action,
+      history.length + 1,
+    );
+    if (typeof prepared === 'string') await markSave(prepared);
+    else durableCheckpoint = prepared;
     options = {
       ...options,
       expectedUpdatedAt: options.expectedUpdatedAt ?? task.updatedAt ?? undefined,
@@ -531,7 +603,7 @@ export async function updateTask(
     | 'task_cancelled'
     | 'task_uncancelled'
     | null = null;
-  let lifecycleBeforeStatus: string | null = null;
+  let lifecycleBeforeStatus: TaskStatus | null = null;
   let lifecycleAfterStatus: string | null = null;
 
   const isStatusOnlyDoneTransition =
@@ -545,6 +617,7 @@ export async function updateTask(
         taskId: options.taskId,
         expectedUpdatedAt: options.expectedUpdatedAt,
         expectedEpoch: options.expectedEpoch,
+        fencedEpoch: options.fencedEpoch,
       },
       cwd,
       accessor,
@@ -712,8 +785,15 @@ export async function updateTask(
   if (options.removeDepends?.length) changes.push('depends');
 
   const stamp = now.replace('T', ' ').replace(/\.\d+Z$/, ' UTC');
-  const timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+  let timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
   applyCollectionOps(task, options, timestampedNotes);
+  // A checkpoint retires no hold, and a withdrawn handoff must not carry one (T16632).
+  const keptHolds = checkpoint
+    ? await holdsBesideSave(resolveOrCwd(cwd), options.taskId, history, timestampedNotes)
+    : [];
+  let noteAuthor = timestampedNotes.length
+    ? await noteAuthorOf(cwd, options.taskId, timestampedNotes)
+    : undefined;
 
   validateDependencyWaiver(options.priority, options.dependsWaiver, task.depends ?? []);
 
@@ -935,10 +1015,16 @@ export async function updateTask(
   // T12693 (D11161): who is changing ranking inputs — resolved before the
   // write transaction, recorded inside it.
   const rankingActor = await resolveRankingActor(cwd);
+  const auditSession = noteAuthor
+    ? noteAuthor.sessionId
+    : await (await import('../store/session-store.js')).resolveBoundSessionId(cwd, undefined, {
+        readOnly: true,
+        skipRestart: true,
+      });
   let rankingRecorded = false;
 
   // Wrap writes in a transaction for TOCTOU safety (T023)
-  await acc.transaction(async (tx) => {
+  const persist = async (tx: TransactionAccessor): Promise<void> => {
     // T12503 — optimistic concurrency. BEGIN IMMEDIATE holds the write lock
     // from here to COMMIT, so this read is the row no other process can
     // change before our write. Reject a stale expected version, then rebase
@@ -949,6 +1035,15 @@ export async function updateTask(
       throw new CleoError(ExitCode.NOT_FOUND, `Task not found: ${options.taskId}`, {
         fix: `Use 'cleo find "${options.taskId}"' to search`,
       });
+    }
+    if (options.progressSession) {
+      const { recordSessionActivity } = await import('../task-work/claims.js');
+      await recordSessionActivity(
+        resolveOrCwd(cwd),
+        options.progressSession,
+        Date.now(),
+        'progress',
+      );
     }
     assertTaskVersion(options.taskId, current, options.expectedUpdatedAt, baseline);
     if (options.expectedEpoch !== undefined) {
@@ -970,6 +1065,21 @@ export async function updateTask(
           keepVersion: true,
         },
       );
+    }
+    if (options.fencedEpoch !== undefined) {
+      const { fencedClaimGuard } = await import('../store/task-claim.js');
+      const guard = await fencedClaimGuard(current, options.fencedEpoch, cwd);
+      // @sync-side-effect task.claim.stale-epoch the update is refused when somebody took the task since the fence
+      await tx.updateTaskFields(options.taskId, {}, guard);
+    }
+    if (durableCheckpoint) {
+      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
+      if (!(await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint))) {
+        // Another session leads now, so this save stays beside (T16164).
+        await markSave('beside');
+        timestampedNotes = notes.map((note) => `${stamp}: ${note}`);
+        noteAuthor = await noteAuthorOf(cwd, options.taskId, timestampedNotes);
+      }
     }
     written = rebaseTaskUpdate(current, task, changes, options, timestampedNotes);
     written.updatedAt = nextTaskVersion(current, now);
@@ -1020,11 +1130,6 @@ export async function updateTask(
           );
 
     await tx.upsertSingleTask(written);
-
-    if (durableCheckpoint) {
-      const { commitLeadCrashCheckpoint } = await import('../sessions/lead-checkpoint.js');
-      await commitLeadCrashCheckpoint(acc, tx, durableCheckpoint);
-    }
 
     // T13474: every gate profile change is audited in the same write.
     if (gateProfileOf(current) !== gateProfileOf(written)) {
@@ -1134,6 +1239,7 @@ export async function updateTask(
         id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
         timestamp: new Date().toISOString(),
         action: lifecycleEvent,
+        sessionId: auditSession,
         taskId: options.taskId,
         actor: 'system',
         details: { title: written.title, changes },
@@ -1146,6 +1252,7 @@ export async function updateTask(
       id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
       timestamp: new Date().toISOString(),
       action: 'task_updated',
+      sessionId: auditSession,
       taskId: options.taskId,
       actor: 'system',
       details: {
@@ -1158,6 +1265,7 @@ export async function updateTask(
           ? { severityAttestation: { ...severityAttestation, status: 'committed' } }
           : {}),
         ...(options.reason !== undefined ? { reason: options.reason } : {}),
+        ...(noteAuthor && { noteAuthor }),
         ...(acceptanceAuthorization
           ? { acceptanceOverride: { ...acceptanceAuthorization, status: 'committed' } }
           : {}),
@@ -1166,7 +1274,13 @@ export async function updateTask(
       before: null,
       after: { changes, title: written.title },
     });
-  });
+  };
+  // T16357: sync keeps a reopen only under its own name. The status is the one
+  // read before the transaction: a task closed by another process in between is
+  // reopened without the name, and sync then closes it again.
+  const reopenedFrom =
+    options.status === 'pending' && lifecycleBeforeStatus ? [lifecycleBeforeStatus] : [];
+  await runAsReopen(reopenedFrom, () => acc.transaction(persist));
 
   if (lifecycleEvent === 'task_cancelled') {
     const { releaseTaskWorktrees } = await import('../worktree/prune.js');
@@ -1188,7 +1302,94 @@ export async function updateTask(
     if (agentTitle) pushWarning({ code: 'W_AGENT_NAME_IN_TITLE', message: agentTitle });
   }
 
-  return { task: written, changes, ...(handoff && { handoff }) };
+  let noteHolds: UpdateTaskResult['noteHolds'];
+  if (holds) {
+    // A racing append can change the note numbers before the transaction rebases.
+    const first = (written.notes?.length ?? 0) - holds.length + 1;
+    const recognized: number[] = [];
+    const notesOnly: number[] = [];
+    for (const [i, hold] of holds.entries()) (hold ? recognized : notesOnly).push(first + i);
+    noteHolds = { recognized, notesOnly };
+    // Only a hint. This test never turns prose into a standing instruction.
+    const restriction =
+      /\b(?:hold|stop|(?:do|must)\s+not|don['’]t|(?:wait|blocked)\s+until|no\b[^.!?\r\n]{1,96}\b(?:until|for|before|after))\b/i;
+    if (holds.some((hold, i) => !hold && restriction.test(notes[i] ?? '')))
+      noteHolds.ifHold = `cleo session directive add 'HOLD: <restriction and expiry>' --task ${written.id}`;
+  }
+  return {
+    ...(keptHolds.length && { keptHolds }),
+    ...(noteHolds && { noteHolds }),
+    task: written,
+    changes,
+    ...(handoff && { handoff }),
+  };
+}
+
+/** Who adds these notes, for the update's own audit row. The digests tie each note to it. */
+async function noteAuthorOf(cwd: string | undefined, taskId: string, notes: readonly string[]) {
+  const { resolveBoundSession } = await import('../store/session-store.js');
+  const { noteDigest } = await import('../sessions/task-holds.js');
+  const session = (await resolveBoundSession(cwd))?.session;
+  return {
+    sessionId: session?.id ?? null,
+    agent: process.env['CLEO_AGENT_ID'] || session?.agentIdentifier || session?.agent || null,
+    digests: notes.map((note) => noteDigest(taskId, note)),
+  };
+}
+
+/** The task's notes replayed after `added`. */
+async function holdsAfter(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+  added: readonly string[],
+) {
+  const { replayTaskHolds } = await import('../sessions/task-holds.js');
+  const { readNoteRetirements } = await import('../store/lead-directives.js');
+  return replayTaskHolds(taskId, [...history, ...added], await readNoteRetirements(projectRoot));
+}
+
+/** The holds that stand beside the checkpoint `added` saves, because it does not name them. */
+async function holdsBesideSave(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+  added: readonly string[],
+): Promise<KeptHold[]> {
+  const { holdId } = await import('../sessions/task-holds.js');
+  const { holdQuote } = await import('../sessions/resume-intent.js');
+  const { standing } = await holdsAfter(projectRoot, taskId, history, added);
+  return standing
+    .filter((hold) => (hold.keptBy ?? hold.noteNumber) <= history.length)
+    .map((hold) => ({ id: holdId(hold), text: holdQuote(hold.text) }));
+}
+
+/**
+ * Refuse to withdraw a handoff while a STOP or HOLD of its own still stands (T16632). Nothing
+ * stored says whose a hold is, so each one is treated as the owner's and is ended by name.
+ */
+async function refuseHeldHandoff(
+  projectRoot: string,
+  taskId: string,
+  history: readonly string[],
+): Promise<void> {
+  const { holdId } = await import('../sessions/task-holds.js');
+  const { standing } = await holdsAfter(projectRoot, taskId, history, []);
+  const [first, ...others] = standing.filter((hold) => hold.field);
+  if (!first) return;
+  // @sync-invariant none:local-only a handoff that still holds something is not withdrawn
+  throw new CleoError(
+    ExitCode.VALIDATION_ERROR,
+    `The handoff on ${taskId} still carries ${others.length + 1} hold(s). Nothing was changed. ${[
+      first,
+      ...others,
+    ]
+      .map((hold) => `${holdId(hold)}: ${hold.text}`)
+      .join('\n')}`,
+    {
+      fix: `Retire each one that is settled first: cleo session directive retire ${holdId(first)} --reason "<the decision that ends it>". Then retry.`,
+    },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,10 +1412,11 @@ export async function updateTask(
  * ```
  */
 export function toTaskUpdateOptions(params: TasksUpdateQueryParams): UpdateTaskOptions {
-  const { parent, ...fields } = params;
+  const { parent, confirmDirection, ...fields } = params;
   return {
     ...fields,
     parentId: parent,
+    ...(confirmDirection !== undefined && { confirmDirection }),
     status: params.status as TaskStatus | undefined,
     priority: params.priority as TaskPriority | undefined,
     size: params.size as TaskSize | undefined,
@@ -1243,16 +1445,28 @@ export async function taskUpdate(
   taskId: string,
   updates: Omit<TasksUpdateQueryParams, 'taskId'>,
 ): Promise<
-  EngineResult<{ task: TaskRecord; changes?: string[]; handoff?: UpdateTaskResult['handoff'] }>
+  EngineResult<
+    Pick<UpdateTaskResult, 'keptHolds' | 'noteHolds' | 'handoff'> & {
+      task: TaskRecord;
+      changes?: string[];
+    }
+  >
 > {
   try {
+    const options = toTaskUpdateOptions({ ...updates, taskId });
+    if (options.notes !== undefined) {
+      // Captured first: a competing close can unbind the terminal.
+      const { resolveBoundSessionId } = await import('../store/session-store.js');
+      options.progressSession = await resolveBoundSessionId(projectRoot, undefined, {
+        readOnly: true,
+        skipRestart: true,
+      });
+    }
     const accessor = await getTaskAccessor(projectRoot);
-    const result = await updateTask(
-      toTaskUpdateOptions({ ...updates, taskId }),
-      projectRoot,
-      accessor,
-    );
+    const result = await updateTask(options, projectRoot, accessor);
     return engineSuccess({
+      ...(result.keptHolds && { keptHolds: result.keptHolds }),
+      ...(result.noteHolds && { noteHolds: result.noteHolds }),
       task: taskToRecord(result.task),
       changes: result.changes,
       ...(result.handoff && { handoff: result.handoff }),

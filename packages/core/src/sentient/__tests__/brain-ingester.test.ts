@@ -32,7 +32,8 @@ function createBrainDb(): DatabaseSync {
       quality_score REAL NOT NULL DEFAULT 0.5,
       created_at TEXT NOT NULL,
       verified INTEGER NOT NULL DEFAULT 0,
-      invalid_at TEXT
+      invalid_at TEXT,
+      superseded_by TEXT
     )
   `);
   return db;
@@ -108,6 +109,16 @@ describe('runBrainIngester', () => {
     });
     const result = runBrainIngester(db);
     expect(result.map((r) => r.title)).toEqual(['[T2-BRAIN] Recurring issue: Observation O-real']);
+  });
+
+  it('excludes invalidated and replaced observations whatever their citations (T14732)', () => {
+    const db = createBrainDb();
+    for (const id of ['O-current', 'O-invalid', 'O-replaced'])
+      insertObservation(db, id, { citationCount: 9 });
+    db.exec(`UPDATE brain_observations SET invalid_at = '2026-01-01' WHERE id = 'O-invalid';
+      UPDATE brain_observations SET superseded_by = 'O-current' WHERE id = 'O-replaced'`);
+    expect(runBrainIngester(db).map((r) => r.sourceId)).toEqual(['O-current']);
+    db.close();
   });
 
   it('excludes entries older than 7 days even if citation_count >= 3', () => {

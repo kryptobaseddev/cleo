@@ -61,16 +61,17 @@ import type {
   TaskStatus,
   TaskType,
 } from '@cleocode/contracts';
+import { type GatewayReply, gatewayResult } from '@cleocode/core/gateway-client/result';
 import { computeTaskRollups } from '@cleocode/core/lifecycle/rollup';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { computeTaskViews, type TaskView } from '@cleocode/core/tasks';
 import { addTask } from '@cleocode/core/tasks/add';
 import { listTasks } from '@cleocode/core/tasks/list';
 import { json } from '@sveltejs/kit';
+import { withStudioProjectScope } from '$lib/server/cleo-home.js';
 import {
   err,
   gatewayClient,
-  isGatewayUnreachable,
   isParseError,
   ok,
   optionalString,
@@ -100,6 +101,8 @@ export interface TaskRow {
   completed_at: string | null;
   verification_json: string | null;
   acceptance_json: string | null;
+  blocked_by?: Task['blockedBy'];
+  depends?: Task['depends'];
 }
 
 /** Envelope returned by GET /api/tasks. */
@@ -165,6 +168,8 @@ export function _toLegacyRow(task: Task): TaskRow {
     priority: task.priority,
     type: task.type ?? 'task',
     parent_id: task.parentId ?? null,
+    blocked_by: task.blockedBy,
+    depends: task.depends,
     pipeline_stage: task.pipelineStage ?? null,
     size: task.size ?? null,
     created_at: task.createdAt,
@@ -251,13 +256,9 @@ interface AddBody {
 }
 
 /** The bound `tasks.add` method, re-typed to the success envelope we read. */
-type AddInvoker = (opts: { body: AddBody }) => Promise<{
-  data?: {
-    success?: boolean;
-    data?: { created?: string[]; ids?: string[] };
-    error?: { message?: string };
-  };
-}>;
+type AddInvoker = (opts: {
+  body: AddBody;
+}) => Promise<GatewayReply<{ created?: string[]; ids?: string[] }>>;
 
 const VALID_PRIORITY_W: ReadonlySet<TaskPriority> = new Set(['critical', 'high', 'medium', 'low']);
 
@@ -316,36 +317,26 @@ export const POST: RequestHandler = async ({ locals, request }) => {
   };
 
   // 1) Gateway-first.
-  try {
-    const cleo = gatewayClient();
-    const add = cleo.tasks.add as unknown as AddInvoker;
-    const res = await add({ body: addBody });
-    const envelope = res.data;
-    if (envelope && envelope.success === false) {
-      return json(err('E_GATEWAY_REJECTED', envelope.error?.message ?? 'Create rejected'), {
-        status: 409,
-      });
-    }
-    const createdId = envelope?.data?.created?.[0] ?? envelope?.data?.ids?.[0] ?? '';
-    return json(ok<CreateTaskData>({ taskId: createdId, via: 'gateway' }));
-  } catch (gatewayErr) {
-    if (!isGatewayUnreachable(gatewayErr)) {
-      const msg = gatewayErr instanceof Error ? gatewayErr.message : 'Gateway create failed';
-      return json(err('E_GATEWAY_ERROR', msg), { status: 502 });
-    }
-    // Gateway down → in-process core fallback.
+  const add = gatewayClient(ctx.projectPath).tasks.add as unknown as AddInvoker;
+  const res = await gatewayResult(add({ body: addBody }));
+  if (res.kind === 'failed') return json(err('E_GATEWAY_REJECTED', res.message), { status: 409 });
+  if (res.kind === 'ok') {
+    const taskId = res.data?.created?.[0] ?? res.data?.ids?.[0] ?? '';
+    return json(ok<CreateTaskData>({ taskId, via: 'gateway' }));
   }
 
   // 2) Core fallback — same engine the gateway dispatches into.
   try {
-    const result = await addTask(
-      {
-        title: titleR.value,
-        acceptance,
-        ...(parent !== undefined ? { parentId: parent } : {}),
-        ...(priority !== undefined ? { priority } : {}),
-      },
-      ctx.projectPath,
+    const result = await withStudioProjectScope(ctx.projectPath, () =>
+      addTask(
+        {
+          title: titleR.value,
+          acceptance,
+          ...(parent !== undefined ? { parentId: parent } : {}),
+          ...(priority !== undefined ? { priority } : {}),
+        },
+        ctx.projectPath,
+      ),
     );
     return json(ok<CreateTaskData>({ taskId: result.task.id, via: 'core' }));
   } catch (coreErr) {

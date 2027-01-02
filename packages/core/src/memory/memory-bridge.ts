@@ -29,7 +29,7 @@ import { pushWarning } from '@cleocode/lafs';
 import { assertLiveProjectRoot } from '../paths.js';
 import { getLastHandoff } from '../sessions/handoff.js';
 import { resolveBridgeMode } from '../system/bridge-mode.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 
 /** Configuration for memory bridge content generation. */
 export interface MemoryBridgeConfig {
@@ -427,7 +427,8 @@ function queryRecentDecisions(db: DatabaseSync, limit: number): DecisionRow[] {
   try {
     return typedAll<DecisionRow>(
       db,
-      'SELECT id, decision, created_at FROM brain_decisions ORDER BY created_at DESC LIMIT ?',
+      `SELECT id, decision, created_at FROM brain_decisions
+         WHERE 1=1${memoryEligibilityClause('decisions')} ORDER BY created_at DESC LIMIT ?`,
       limit,
     );
   } catch {
@@ -514,7 +515,7 @@ function queryRecentObservations(db: DatabaseSync, limit: number): ObservationRo
            AND title NOT LIKE 'File changed:%'
            AND title NOT LIKE 'Task start:%'
            AND title NOT LIKE 'Task complete:%'
-           AND title NOT LIKE '[hook]%'${autoRowExclusionClause('observations')}
+           AND title NOT LIKE '[hook]%'${memoryEligibilityClause('observations')}${autoRowExclusionClause('observations')}
          ORDER BY created_at DESC LIMIT ?`,
       limit,
     );

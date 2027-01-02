@@ -398,20 +398,16 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
     });
     expect(r.exit).toBe(0);
     expect(r.stderr).toBe('');
-    const parsed = JSON.parse(r.stdout) as {
-      success: boolean;
+    expect(JSON.parse(r.stdout)).toMatchObject({
+      success: true,
       data: {
         session: {
-          hasActiveSession: boolean;
-          session: { id: string };
-          taskWork: { currentTask: string | null };
-        };
-      };
-    };
-    expect(parsed.success).toBe(true);
-    expect(parsed.data.session.hasActiveSession).toBe(true);
-    expect(parsed.data.session.session.id).toBe(activeId);
-    expect(parsed.data.session.taskWork.currentTask).toBe('T1');
+          hasActiveSession: true,
+          session: { id: activeId, stats: { taskCountCoverage: 'lower-bound' } },
+          taskWork: { currentTask: 'T1' },
+        },
+      },
+    });
 
     // End-to-end `cleo start T1` -> native `cleo session status` (verifies tasks_schema_meta).
     const started = runDirect(['start', 'T1'], { CLEO_SESSION_ID: startedViaCliId });
@@ -587,6 +583,13 @@ describe.skipIf(!nativeBin || !nodeCli)('native session status parity (T15801)',
 
   it('AC3: preserves legacy focus adoption write, stale claim heartbeat write, and CLEO_AGENT_ID isolation', () => {
     // 1. Mismatched CLEO_AGENT_ID falls back rather than misattributing session.
+    const isoSpy = runNative(['session', 'status'], {
+      CLEO_SESSION_ID: activeId,
+      CLEO_AGENT_ID: 'other-agent',
+      PATH: `${fakeNodeDir}:/bin:/usr/bin`,
+    });
+    expect(isoSpy.exit).toBe(97);
+    expect(isoSpy.stdout).toBe('');
     const isoDirect = runDirect(['session', 'status'], {
       CLEO_SESSION_ID: activeId,
       CLEO_AGENT_ID: 'other-agent',

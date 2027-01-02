@@ -286,6 +286,28 @@ describe('scanUnsaved on the Axiom fixtures (T14777)', () => {
     expect(rows[0]?.save).toBe('cleo worktree publish T3892 --path ' + wt);
   });
 
+  it('T15353 AC5: without a remote every row stays, and no save command pushes', () => {
+    const local = join(base, 'local');
+    mkdirSync(local);
+    git(local, 'init', '-q', '-b', 'main');
+    commit(local, 'a.txt', 'a\n', 'init');
+    git(local, 'worktree', 'add', '-q', '-b', 'task/T15353', join(base, 'T15353'), 'main');
+    writeFileSync(join(base, 'T15353', 'wip.txt'), 'wip\n');
+    const detached = join(base, 'local-detached');
+    git(local, 'worktree', 'add', '-q', '--detach', detached, 'main');
+    commit(detached, 'd.txt', 'd\n', 'detached work');
+    writeFileSync(join(detached, 'wip.txt'), 'wip\n');
+    writeFileSync(join(local, 'a.txt'), 'changed\n');
+    git(local, 'stash', 'push', '-q', '-m', 'parked');
+
+    const { rows } = scanUnsaved(local);
+    expect(new Set(rows.map((r) => r.kind))).toEqual(
+      new Set(['unpushed-branch', 'dirty-worktree', 'stash', 'detached-commits']),
+    );
+    for (const row of rows) expect(row.save).not.toMatch(/push|publish/);
+    expect(rows.find((r) => r.ref === 'task/T15353')?.save).toContain('bundle create');
+  });
+
   it('a non-task branch, or one not checked out, is saved with a plain push', () => {
     expect(unpushedSaveCommand('feat/coa-publish-unpublish', '/wt/x')).toBe(
       'git push -u origin feat/coa-publish-unpublish',

@@ -146,6 +146,12 @@ async function loadDrizzle(): Promise<NonNullable<typeof _drizzleCtor>> {
   return _drizzleCtor;
 }
 
+/** The calls this store makes on the native manifest handle it owns. */
+interface ManifestDb {
+  close(): void;
+  prepare(sql: string): { all(): Array<{ owner: string }> };
+}
+
 /**
  * Content-addressed blob store backed by `llmtxt/blob.BlobFsAdapter`.
  *
@@ -184,7 +190,7 @@ export class CleoBlobStore {
    * can release the file descriptor. `null` when the caller injected a
    * pre-constructed DB (ownership stays with the caller).
    */
-  private ownedNativeDb: { close(): void } | null = null;
+  private ownedNativeDb: ManifestDb | null = null;
 
   /**
    * Construct a new store. Call {@link open} to initialize the backing
@@ -218,7 +224,7 @@ export class CleoBlobStore {
       const { mkdir } = await import('node:fs/promises');
       await mkdir(path.dirname(manifestDbPath), { recursive: true });
       const nativeDb = new NodeSqliteDatabase(manifestDbPath);
-      this.ownedNativeDb = nativeDb as { close(): void };
+      this.ownedNativeDb = nativeDb as ManifestDb;
       // Apply pragma SSoT (T9045) — NodeSqliteDatabase is DatabaseSync under the hood
       const { applyPerfPragmas } = await import('./sqlite-pragmas.js');
       applyPerfPragmas(nativeDb as Parameters<typeof applyPerfPragmas>[0]);
@@ -312,6 +318,20 @@ export class CleoBlobStore {
   async list(taskId: string): Promise<BlobAttachment[]> {
     const adapter = this.ensureOpen();
     return adapter.listBlobs(taskId);
+  }
+
+  /**
+   * Every owner with an active attachment, read from the manifest this store opened itself.
+   * Left out are the `slug:<slug>` entries `docs update` writes for a document without an owner.
+   */
+  async owners(): Promise<string[]> {
+    this.ensureOpen();
+    const rows = this.ownedNativeDb
+      ?.prepare(
+        "SELECT DISTINCT doc_slug AS owner FROM blob_attachments WHERE deleted_at IS NULL AND doc_slug NOT LIKE 'slug:%'",
+      )
+      .all();
+    return (rows ?? []).map((row) => row.owner);
   }
 
   /**

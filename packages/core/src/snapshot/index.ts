@@ -12,13 +12,16 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { Task } from '@cleocode/contracts';
+import type { Task, TaskStatus } from '@cleocode/contracts';
+import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { resolveCleoDir } from '../paths.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { SameRowPresentError } from '../store/db-helpers.js';
 import { markProjectIdentityShared } from '../store/identity-share.js';
 import { queryTasksIncludingArchived } from '../store/import-remap.js';
 import { rowUidFillEnabled } from '../store/row-identity-flag.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 
 /** Snapshot format version. */
 /** 1.1.0 (T12806): tasks may carry `uid` / `birthFp` (row uids on). */
@@ -247,7 +250,7 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
   // minted elsewhere (T13249).
   let receivedUids = 0;
   // One transaction: a collision on any task leaves nothing half-imported (T12724).
-  await accessor.transaction(async (tx) => {
+  const writeAll = async (tx: TransactionAccessor): Promise<void> => {
     for (const snapshotTask of snapshot.tasks) {
       const localTask = localTaskMap.get(snapshotTask.id);
 
@@ -335,7 +338,18 @@ export async function importSnapshot(snapshot: Snapshot, cwd?: string): Promise<
         }
       }
     }
+  };
+  // T16357: sync keeps a reopen only under its own name. Only the tasks the
+  // loop above overwrites count: the same row, and newer in the snapshot.
+  const reopened = snapshot.tasks.flatMap((s): TaskStatus[] => {
+    const local = localTaskMap.get(s.id);
+    if (!local || TERMINAL_TASK_STATUSES.has(s.status as TaskStatus)) return [];
+    const uid = localUids.get(s.id);
+    if (s.uid && uid && uid !== s.uid) return [];
+    const newer = (s.updatedAt ?? s.createdAt) > (local.updatedAt ?? local.createdAt);
+    return newer ? [local.status] : [];
   });
+  await runAsReopen(reopened, () => accessor.transaction(writeAll));
   if (receivedUids > 0) await markProjectIdentityShared(cwd, 'receive');
 
   return result;

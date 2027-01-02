@@ -112,13 +112,46 @@ const storeCommand = defineCommand({
       type: 'string',
       description: 'Task ID to link this memory to',
     },
+    doc: {
+      type: 'string',
+      description:
+        'Source document by slug, id or SHA-256; an unknown one is refused and nothing is stored',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
     },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
     const memType = args.type;
+    const linkedTask = args['linked-task'];
+    // The parser keeps only the last value of a repeated flag (T16179).
+    const { readFlags } = await import('../repeated-flags.js');
+    for (const [name, ...aliases] of [['linked-task', 'linkedTask'], ['doc']]) {
+      if (readFlags(rawArgs, name, ...aliases).count > 1) {
+        cliError(
+          `Give --${name} once; an entry is linked to one. Nothing was stored.`,
+          ExitCode.VALIDATION_ERROR,
+          { name: 'E_VALIDATION', fix: `Store the entry with a single --${name}.` },
+        );
+        process.exit(ExitCode.VALIDATION_ERROR);
+      }
+    }
+    if (linkedTask !== undefined) {
+      // Checked here: core gets it in a field that also holds free text, so it only reports (T16078).
+      const { requireOriginTask } = await import('@cleocode/core/memory/origin-links');
+      try {
+        await requireOriginTask(getProjectRoot(), linkedTask);
+      } catch (err) {
+        const typed = asCleoErrorLike(err);
+        cliError(
+          err instanceof Error ? err.message : String(err),
+          typed ? typed.code : 'E_INTERNAL',
+          typed ? { name: cleoErrorCodeName(typed), fix: typed.fix } : { name: 'E_INTERNAL' },
+        );
+        process.exit(typed ? typed.code : 1);
+      }
+    }
 
     if (memType === 'pattern') {
       await dispatchFromCli(
@@ -130,7 +163,8 @@ const storeCommand = defineCommand({
           pattern: args.content,
           context: args.context || 'Unspecified context',
           impact: args.impact as string | undefined,
-          examples: args['linked-task'] ? [args['linked-task']] : [],
+          examples: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.pattern.store' },
       );
@@ -144,7 +178,8 @@ const storeCommand = defineCommand({
           source: args.source || 'manual',
           confidence: args.confidence !== undefined ? parseFloat(args.confidence) : 0.5,
           actionable: !!args.actionable,
-          applicableTypes: args['linked-task'] ? [args['linked-task']] : [],
+          applicableTypes: linkedTask ? [linkedTask] : [],
+          linkedDoc: args.doc,
         },
         { command: 'memory', operation: 'memory.learning.store' },
       );
@@ -182,7 +217,7 @@ const findCommand = defineCommand({
   meta: {
     name: 'find',
     description:
-      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits',
+      'Search BRAIN memory (all tables, or filter by --type decision|pattern|learning|observation|lesson|doc); --docs adds current docs ranked with the BRAIN hits. wordsCovered counts the words of the question that the best hit holds; common words and words of one or two letters (CI, DB, UI) are not counted. weakMatch marks a reply where every hit is partial and none holds enough: ask again in other words, or treat the hits as unproven. Both only compare words: they cannot tell an answer in other words, a missing detail or a missing source. searchedInstead names misspelled words that were replaced because the question found nothing as written; wordsCovered does not count those. Very large stores are searched for such words only in part (the first 100,000 words of each index, the 2,000 newest main-brain entries). --exact-only never replaces a word. When the words find nothing or only a weak match, stored vectors are searched too: up to five near entries come back marked byMeaning, always as a weakMatch, because near is not an answer. meaningSearch says whether that was used, not-needed, or why it was not possible',
   },
   args: {
     query: {
@@ -619,6 +654,10 @@ const decisionFindCommand = defineCommand({
       type: 'string',
       description: 'Only decisions linked to this epic or a task under it (T14930)',
     },
+    task: {
+      type: 'string',
+      description: 'Only decisions linked to this task',
+    },
     json: {
       type: 'boolean',
       description: 'Output as JSON',
@@ -635,6 +674,7 @@ const decisionFindCommand = defineCommand({
         // T1830: pass flag so the engine can filter by decision_category
         includeAgentDispatch: args['include-agent-dispatch'] === true,
         ...(args.epic !== undefined && { epicId: args.epic }),
+        ...(args.task !== undefined && { taskId: args.task }),
       },
       { command: 'memory', operation: 'memory.decision.find' },
     );
@@ -1570,7 +1610,7 @@ const supersedeRollbackCommand = defineCommand({
   meta: {
     name: 'supersede-rollback',
     description:
-      'Reverse a consolidation dedup or summary run from its receipt (.cleo/backups/brain-supersede/*.json): ' +
+      'Reverse a consolidation dedup or summary run, or a doctor --links repair, from its receipt (.cleo/backups/brain-supersede/*.json): ' +
       'superseded observations get their pre-run state back and created summaries are deleted. Idempotent.',
   },
   args: {
@@ -1585,10 +1625,23 @@ const supersedeRollbackCommand = defineCommand({
     const s = await import('@cleocode/core/memory/observation-supersede');
     try {
       const result = await s.rollbackObservationSupersede(getProjectRoot(), String(args.receipt));
-      cliOutput({ receipt: String(args.receipt), ...result }, output);
+      const data = { receipt: String(args.receipt), ...result };
+      if (result.skipped?.length) {
+        cliError(
+          `Only partly taken back: ${result.restored} row(s) restored; ${result.skipped.join(', ')} changed since the repair and stay as they are.`,
+          6,
+          { name: 'E_SUPERSEDE_PARTIAL' },
+          { operation: output.operation },
+          { data },
+        );
+        process.exitCode = 6;
+        return;
+      }
+      cliOutput(data, output);
     } catch (err) {
       const code = err instanceof s.ObservationSupersedeError ? err.code : 'E_SUPERSEDE';
       cliError(err instanceof Error ? err.message : String(err), 6, { name: code });
+      process.exitCode = 6;
     }
   },
 });
@@ -1944,16 +1997,20 @@ const importCommand = defineCommand({
     const projectRoot = getProjectRoot();
 
     try {
-      const result = await importMemoryFiles({
-        sourceDir,
-        dryRun: isDryRun,
-        projectRoot,
-        cleoDirName: CLEO_DIR_NAME,
-        hasheFileName: MIGRATE_MEMORY_HASHES_JSON,
-        // dispatchRaw: one failing (or duplicate) entry must not print an
-        // envelope or exit the whole import (T13949).
-        dispatch: dispatchRaw,
-      });
+      const { withoutCallerSession } = await import('@cleocode/core/memory/origin-links');
+      // Imported files were written earlier, elsewhere: credit no session with them (T16078).
+      const result = await withoutCallerSession(() =>
+        importMemoryFiles({
+          sourceDir,
+          dryRun: isDryRun,
+          projectRoot,
+          cleoDirName: CLEO_DIR_NAME,
+          hasheFileName: MIGRATE_MEMORY_HASHES_JSON,
+          // dispatchRaw: one failing (or duplicate) entry must not print an
+          // envelope or exit the whole import (T13949).
+          dispatch: dispatchRaw,
+        }),
+      );
 
       cliOutput(
         {
@@ -2368,10 +2425,7 @@ function makeMemorySubcommand(opts: {
 /**
  * cleo memory precompact-flush — T1004.
  *
- * Thin wrapper around `precompactFlush()` that unblocks the bash-shim
- * `precompact-safestop.sh` hook path. This is the CRITICAL runtime bug
- * fix called out in T1013: without this command, the shim's
- * `cleo memory precompact-flush` invocation resolves to E_NO_HANDLER.
+ * Thin wrapper around `precompactFlush()`.
  */
 const precompactFlushCommand = makeMemorySubcommand({
   name: 'precompact-flush',

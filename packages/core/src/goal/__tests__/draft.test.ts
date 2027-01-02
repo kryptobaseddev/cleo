@@ -19,12 +19,16 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AcceptanceGate, GoalCommandCheck } from '@cleocode/contracts';
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { resetDbState } from '../../store/sqlite.js';
+import { getDb, resetDbState } from '../../store/sqlite.js';
+import { taskAcceptanceCriteria } from '../../store/tasks-schema.js';
 import { addTask } from '../../tasks/add.js';
 import { reqAdd } from '../../tasks/req.js';
+import { updateTask } from '../../tasks/update.js';
+import { criterionChanges } from '../criterion-changes.js';
 import { buildGoalDraft, draftGoal } from '../draft.js';
 
 let env: TestDbEnv;
@@ -71,6 +75,53 @@ async function rowIds(id: string): Promise<string[]> {
 }
 
 describe('draftGoal (T13793)', () => {
+  it('T16670 follows actual task edits and ignores pre-existing rows outside a partial goal', async () => {
+    const id = await seed('Axiom recovery', ['First', 'Second', 'Outside scope', 'Remove'], []);
+    const [one, two, , four] = await rowIds(id);
+    const locked = [one, two, one, four].map((row) => ({
+      statement: 'A custom check',
+      proves: [`${id}#${row}`],
+    }));
+    const before = structuredClone(locked);
+    const run = { startedAt: Date.now() };
+    const check = () => criterionChanges(env.tempDir, 'ship-a', locked, run);
+    const edit = async (acceptance: string[]) =>
+      updateTask(
+        { taskId: id, acceptance, reason: 'Exercise edits during recovery' },
+        env.tempDir,
+        env.accessor,
+      );
+    expect(await check()).toBeUndefined();
+    const old = (await env.accessor.getAcRows(id)).find((r) => r.id === two);
+    expect(old?.uid).toBeTruthy();
+    await edit(['First', 'Revised', 'Outside scope', 'Remove']);
+    const revised = (await env.accessor.getAcRows(id)).find((r) => r.uid === old?.uid);
+    expect(revised?.id).not.toBe(two);
+    expect(revised?.text).toBe('Revised');
+    expect(await check()).toContain('0 unlinked, 1 changed, 0 missing');
+    await edit(['First', 'Second', 'Outside scope', 'Remove']);
+    expect(await check()).toBeUndefined();
+    await edit(['First', 'New wording', 'Outside scope']);
+    await edit(['First', 'New wording', 'Outside scope', 'Late']);
+    const atRead = await rowIds(id);
+    const difference = await check();
+    expect(difference).toContain('1 unlinked, 1 changed, 1 missing');
+    expect(difference).toContain('cleo-goal amend ship-a');
+    expect(locked).toEqual(before);
+    expect(await rowIds(id)).toEqual(atRead);
+    // A migrated row can predate both its assigned UID and the goal.
+    const db = await getDb(env.tempDir);
+    await db
+      .update(taskAcceptanceCriteria)
+      .set({ createdAt: '2020-01-01 00:00:00' })
+      .where(eq(taskAcceptanceCriteria.id, atRead[3] ?? ''))
+      .run();
+    expect(await check()).toContain('0 unlinked, 1 changed, 1 missing');
+    expect(await criterionChanges(env.tempDir, 'ship-a', [{ proves: ['bad'] }], run)).toContain(
+      'could not be compared',
+    );
+  });
+
   it('maps expressible gates to host checks, others to the gate itself, proving by uuid', async () => {
     const id = await seed(
       'goal draft fixture',
@@ -98,13 +149,20 @@ describe('draftGoal (T13793)', () => {
     const result = await draftGoal([id, other], { projectRoot: env.tempDir });
     if (!result.success) throw new Error(result.error.message);
     const { contract, path } = result.data;
+    expect(
+      await criterionChanges(env.tempDir, contract.id, contract.criteria, {
+        startedAt: Date.now(),
+      }),
+    ).toBeUndefined();
     const [ac1, ac2, ac3, ac4, ac5] = await rowIds(id);
     const [otherAc1] = await rowIds(other);
 
-    expect(
-      path.endsWith(join('.opencode', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml')),
-    ).toBe(true);
+    expect(path.endsWith(join('.cleo', 'goals', `${id}-${other}`.toLowerCase(), 'goal.yaml'))).toBe(
+      true,
+    );
+    expect(existsSync(join(env.tempDir, '.opencode'))).toBe(false);
     expect(contract.cleo).toEqual({ tasks: [{ id }, { id: other }] });
+    expect(contract.outcome).toBe(`${id}: goal draft fixture\n${other}: second task`);
     expect(contract.criteria.map((c) => [c.check.kind, c.proves])).toEqual([
       ['verifier', [`${id}#${ac1}`]],
       ['command', [`${id}#${ac2}`]],
@@ -137,7 +195,8 @@ describe('draftGoal (T13793)', () => {
       'biome check',
       'tsc -b',
     ]);
-    expect(contract.protect).toContain('.cleo/**');
+    // CLEO writes in .cleo itself: protected, such a goal could never finish (T16662).
+    expect(contract.protect).toEqual([]);
     expect(contract.budget).toEqual({ turns: 20, wallMs: 3_600_000 });
 
     const yaml = parse(readFileSync(path, 'utf8'));
@@ -229,8 +288,7 @@ describe('draftGoal (T13793)', () => {
     }
     const outside = mkdtempSync(join(tmpdir(), 'goal-outside-'));
     try {
-      mkdirSync(join(env.tempDir, '.opencode'), { recursive: true });
-      symlinkSync(outside, join(env.tempDir, '.opencode', 'goals'));
+      symlinkSync(outside, join(env.cleoDir, 'goals'));
       const linked = await draftGoal([id], { projectRoot: env.tempDir });
       expect(linked.success).toBe(false);
       if (!linked.success) expect(linked.error.message).toMatch(/outside the project/);
@@ -252,6 +310,99 @@ describe('draftGoal (T13793)', () => {
     expect(slug.split('-').every((part) => ids.map((i) => i.toLowerCase()).includes(part))).toBe(
       true,
     );
+  });
+
+  it('uses the configured store and rejects an invalid pin without falling back', async () => {
+    const id = await seed('pinned', ['Something holds'], []);
+    const config = join(env.cleoDir, 'goal-store.json');
+    const projectRoot = env.tempDir;
+    for (const goalsDir of [
+      '../outside',
+      '.',
+      '.git',
+      '.opencode/goals/nested',
+      '.cleo/goals-archive',
+      'custom/goals/',
+    ]) {
+      writeFileSync(config, JSON.stringify({ goalsDir }));
+      const result = await draftGoal([id], { projectRoot });
+      if (goalsDir === 'custom/goals/') {
+        expect(result).toMatchObject({
+          success: true,
+          data: {
+            path: expect.stringContaining(join('custom', 'goals', id.toLowerCase(), 'goal.yaml')),
+          },
+        });
+      } else expect(result.success).toBe(false);
+    }
+    expect(existsSync(join(projectRoot, '.opencode'))).toBe(false);
+    expect(existsSync(join(env.cleoDir, 'goals'))).toBe(false);
+  });
+
+  it.each(['goal.yaml', 'run.json'])('never shadows a legacy %s', async (name) => {
+    const id = await seed('legacy', ['Something holds'], []);
+    const slug = id.toLowerCase();
+    const dir = join(env.tempDir, '.opencode', 'goals', slug);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, name), 'original');
+    expect((await draftGoal([id], { projectRoot: env.tempDir })).success).toBe(false);
+    expect(readFileSync(join(dir, name), 'utf8')).toBe('original');
+    expect(existsSync(join(env.cleoDir, 'goals', slug))).toBe(false);
+    if (name === 'run.json') expect(existsSync(join(dir, 'goal.yaml'))).toBe(false);
+  });
+
+  const STORES = ['.cleo/goals', '.opencode/goals'] as const;
+  it.each(
+    STORES.flatMap((to) => ['goal.yaml', 'run.json'].map((name) => ({ to, name }))),
+  )('--out into $to refuses an id whose $name lies in the other store', async ({ to, name }) => {
+    const id = await seed('two stores', ['Something holds'], []);
+    const projectRoot = env.tempDir;
+    const slug = id.toLowerCase();
+    const from = STORES.find((store) => store !== to) ?? '';
+    const held = join(projectRoot, from, slug);
+    mkdirSync(held, { recursive: true });
+    writeFileSync(join(held, name), 'original');
+    // The second way in is a link to the same store.
+    mkdirSync(join(projectRoot, to), { recursive: true });
+    symlinkSync(join(projectRoot, to), join(projectRoot, 'link'));
+    for (const store of [to, 'link']) {
+      const out = `${store}/${slug}/goal.yaml`;
+      const refused = await draftGoal([id], { projectRoot, out });
+      expect(refused).toMatchObject({
+        success: false,
+        error: {
+          message: expect.stringMatching(
+            new RegExp(`${join(from, slug)}\\. .*cleo-goal migrate --confirm`),
+          ),
+          fix: 'cleo goal status --open',
+        },
+      });
+    }
+    expect(existsSync(join(projectRoot, to, slug))).toBe(false);
+    expect(readFileSync(join(held, name), 'utf8')).toBe('original');
+    // Another id is free there, and so is the same one outside both stores.
+    for (const out of [`${to}/${slug}-b/goal.yaml`, `drafts/${slug}/goal.yaml`])
+      expect((await draftGoal([id], { projectRoot, out })).success).toBe(true);
+  });
+
+  it('--out refuses such an id also when the store does not exist yet, through a link or another spelling', async () => {
+    const id = await seed('no store yet', ['Something holds'], []);
+    const projectRoot = env.tempDir;
+    const slug = id.toLowerCase();
+    const held = join(projectRoot, '.opencode', 'goals', slug);
+    mkdirSync(held, { recursive: true });
+    writeFileSync(join(held, 'run.json'), 'original');
+    symlinkSync(env.cleoDir, join(projectRoot, 'link'));
+    for (const store of ['link/goals', '.CLEO/Goals', '.cleo/Goals']) {
+      // Where case matters, .CLEO is another folder, and no session starts a goal from it.
+      if (!existsSync(join(projectRoot, store, '..'))) continue;
+      const out = `${store}/${slug}/goal.yaml`;
+      expect(await draftGoal([id], { projectRoot, out }), store).toMatchObject({
+        success: false,
+        error: { message: expect.stringContaining(join('.opencode', 'goals', slug)) },
+      });
+    }
+    expect(existsSync(join(env.cleoDir, 'goals'))).toBe(false);
   });
 
   it('refuses to overwrite an existing goal.yaml and never touches it', async () => {

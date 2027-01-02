@@ -14,7 +14,7 @@
  * @packageDocumentation
  */
 
-import type { CommandDef } from 'citty';
+import type { ArgsDef, CommandDef } from 'citty';
 
 /**
  * Resolve a lazily-defined value (function, promise, or plain) — mirrors
@@ -33,7 +33,8 @@ async function resolveLazyValue<T>(input: T | (() => T | Promise<T>) | Promise<T
 
 /**
  * Walk the subcommand tree to locate the leaf command referenced by `rawArgs`,
- * returning `[leafCmd, parentCmd]` for citty's `showUsage`.
+ * returning `[leafCmd, parentCmd]` for citty's `showUsage`, then the command words
+ * that led there.
  *
  * Mirrors citty 0.2.1's internal `resolveSubCommand` (which is NOT re-exported)
  * so we can render verb-specific `--help` for nested groups like
@@ -51,34 +52,66 @@ async function resolveLazyValue<T>(input: T | (() => T | Promise<T>) | Promise<T
  *
  * @param cmd     - The root command definition.
  * @param rawArgs - Argument vector to inspect (typically `process.argv.slice(2)`).
- * @returns Tuple of `[matched-command, its-immediate-parent | undefined]`.
+ * @returns Tuple of `[matched-command, its-immediate-parent | undefined, command-words]`.
  *          The parent is `undefined` when the match is the root itself.
  */
 export async function resolveSubCommandForHelp(
   cmd: CommandDef,
   rawArgs: string[],
-): Promise<[CommandDef, CommandDef | undefined]> {
+): Promise<[CommandDef, CommandDef | undefined, string[]]> {
   let current: CommandDef = cmd;
   let parent: CommandDef | undefined;
   let remaining: string[] = [...rawArgs];
+  const path: string[] = [];
 
   while (true) {
     const subCommands = (await resolveLazyValue(current.subCommands)) as
       | Record<string, CommandDef>
       | undefined;
-    if (!subCommands || Object.keys(subCommands).length === 0) return [current, parent];
+    if (!subCommands || Object.keys(subCommands).length === 0) return [current, parent, path];
 
     const subIndex = remaining.findIndex((arg) => !arg.startsWith('-'));
-    if (subIndex < 0) return [current, parent];
+    if (subIndex < 0) return [current, parent, path];
 
     const subName = remaining[subIndex];
-    if (subName === undefined || !(subName in subCommands)) return [current, parent];
+    if (subName === undefined || !(subName in subCommands)) return [current, parent, path];
 
     const next = (await resolveLazyValue(subCommands[subName])) as CommandDef | undefined;
-    if (!next) return [current, parent];
+    if (!next) return [current, parent, path];
 
     parent = current;
     current = next;
+    path.push(subName);
     remaining = remaining.slice(subIndex + 1);
   }
+}
+
+/**
+ * The one-line usage of the command `rawArgs` names, for the `fix` of an
+ * argument error: every required argument, and the one the error names (a
+ * command may need it only in some modes and so declare it optional).
+ *
+ * @param cmd     - The root command definition.
+ * @param rawArgs - argv after `cleo`.
+ * @param message - The argument error's message.
+ * @returns For example `Usage: cleo import <file> [options]`.
+ *
+ * @task T16410
+ */
+export async function usageLine(
+  cmd: CommandDef,
+  rawArgs: string[],
+  message: string,
+): Promise<string> {
+  const [leaf, , path] = await resolveSubCommandForHelp(cmd, rawArgs);
+  const schema = ((await resolveLazyValue(leaf.args)) as ArgsDef | undefined) ?? {};
+  const missing = /positional argument: (\S+)$/.exec(message)?.[1];
+  const words = Object.entries(schema).flatMap(([name, def]) => {
+    if (def.type === 'positional') {
+      const required = def.required !== false && def.default === undefined;
+      return required || name.toUpperCase() === missing ? [`<${name}>`] : [`[${name}]`];
+    }
+    return def.required ? [`--${name} <${def.valueHint ?? name}>`] : [];
+  });
+  return ['Usage: cleo', ...path, ...words, '[options]'].join(' ');
 }

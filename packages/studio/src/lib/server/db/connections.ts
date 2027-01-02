@@ -196,10 +196,10 @@ export function getDbStatus(ctx: ProjectContext): {
 }
 
 /**
- * Run a synchronous health read using one owned, read-only canonical snapshot.
+ * Run a read using one owned, read-only canonical snapshot.
  * @typeParam T - Result produced before the snapshot is closed.
  * @param dbPath - Explicit project or global database path selected by the caller.
- * @param read - Synchronous probe; must not retain the borrowed connection.
+ * @param read - Probe that releases the borrowed connection when it returns or settles.
  * @returns Probe result, or null when the file is absent.
  * @throws When opening or probing an existing database fails.
  * @remarks The handle is closed in finally on both success and failure. It is
@@ -210,12 +210,18 @@ export function getDbStatus(ctx: ProjectContext): {
  * const count = withStudioReadSnapshot(path, db => db.prepare('SELECT 1').get());
  * ```
  */
-export function withStudioReadSnapshot<T>(dbPath: string, read: (db: DatabaseSync) => T): T | null {
+export function withStudioReadSnapshot<T>(dbPath: string, read: (db: DatabaseSync) => T): T | null;
+export function withStudioReadSnapshot<T>(
+  dbPath: string,
+  read: (db: DatabaseSync) => T | Promise<T>,
+): T | Promise<T> | null {
   if (!existsSync(dbPath)) return null;
   const snapshot = openCleoDbSnapshot(dbPath, { readOnly: true, applyPragmas: false });
+  let result: T | Promise<T> | undefined;
   try {
-    return read(snapshot.db);
+    result = read(snapshot.db);
+    return result instanceof Promise ? result.finally(() => snapshot.close()) : result;
   } finally {
-    snapshot.close();
+    if (!(result instanceof Promise)) snapshot.close();
   }
 }

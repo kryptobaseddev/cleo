@@ -193,6 +193,37 @@ describe('main', () => {
     expect(exits).toEqual([1]);
   });
 
+  it('T16248 fails a slow repeat against the same project even when the first read passes', () => {
+    const version = PROBES.find((probe) => probe.name === 'version');
+    const exits = [];
+    const run = vi.fn((probe) => ({
+      name: probe.name,
+      exitCode: 0,
+      modules: 1,
+      maxRssMb: 60,
+      urls: [],
+      ms: 51,
+    }));
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      main({
+        precondition: { action: 'measure' },
+        graph: { files: [], bytes: 0, externals: [] },
+        probes: [{ ...version, maxMs: 100, maxRepeatMs: 50 }],
+        probeRunner: run,
+        exit: (code) => exits.push(code),
+      });
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(run.mock.calls[1][1]).toBe(run.mock.calls[0][1]);
+      expect(error.mock.calls.flat().join(' ')).toContain('version-repeat: 51 ms');
+      expect(exits).toEqual([1]);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it('keeps exit 0 when every probe passes and cleanup warns', () => {
     const version = PROBES.find((probe) => probe.name === 'version');
     const warnings = [];
@@ -306,10 +337,74 @@ describe('judgeProbe', () => {
     });
   });
 
+  it('T16248 bounds the first briefing, repeat resume and both lead board reads', () => {
+    const probe = (name) => PROBES.find((entry) => entry.name === name);
+    const briefing = probe('briefing-lead');
+    const resume = probe('resume-lead');
+    const board = probe('board-lead');
+    expect(briefing?.args[0]).toBe('briefing');
+    expect(resume?.args[0]).toBe('resume');
+    expect(board?.args.slice(0, 3)).toEqual(['session', 'board', '--lead']);
+    expect(briefing?.maxMs).toBeGreaterThan(0);
+    expect(resume?.maxRepeatMs).toBeGreaterThan(0);
+    expect(board?.maxMs).toBeGreaterThan(0);
+    expect(board?.maxRepeatMs).toBeGreaterThan(0);
+    for (const read of [briefing, resume, board]) {
+      expect(read.seedLeadHandoff).toBe(true);
+      expect(read.expectExit).toBe(0);
+      const result = { exitCode: 0, modules: 1, maxRssMb: 1, urls: [], ms: read.maxMs };
+      expect(judgeProbe(read, result)).toEqual([]);
+      expect(judgeProbe(read, { ...result, ms: read.maxMs + 1 })[0]).toContain('ms');
+      for (const ms of [NaN, undefined, -1]) {
+        expect(judgeProbe(read, { ...result, ms })[0]).toContain('ms');
+      }
+    }
+  });
+
   it('keeps every probe budget positive and the startup probes under 120 MB', () => {
     for (const probe of PROBES) expect(probe.maxModules).toBeGreaterThan(0);
     for (const name of ['version', 'help']) {
       expect(PROBES.find((probe) => probe.name === name)?.maxRssMb).toBeLessThanOrEqual(120);
+    }
+  });
+
+  it.each([
+    'docs-fetch',
+    'docs-list',
+    'next',
+    'worktree-list',
+  ])('keeps unrelated registrations off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    const urls = ['file:///repo/packages/core/dist/registrations.js'];
+    const reasons = judgeProbe(probe, {
+      modules: 1,
+      maxRssMb: 60,
+      urls,
+      exitCode: probe.expectExit,
+    });
+    expect(reasons.join(' ')).toContain('forbidden module');
+  });
+
+  it.each([
+    'docs-fetch',
+    'docs-list',
+  ])('keeps parsers and write handlers off %s (T15800)', (name) => {
+    const probe = PROBES.find((entry) => entry.name === name);
+    for (const url of [
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/node_modules/yaml/dist/index.js',
+      'file:///repo/node_modules/js-yaml/index.js',
+      'file:///repo/node_modules/gray-matter/index.js',
+      'file:///repo/packages/core/dist/docs/docs-update.js',
+      'file:///repo/packages/core/dist/docs/projection.js',
+    ]) {
+      const reasons = judgeProbe(probe, {
+        modules: 1,
+        maxRssMb: 60,
+        urls: [url],
+        exitCode: probe.expectExit,
+      });
+      expect(reasons.join(' '), url).toContain('forbidden module');
     }
   });
 
@@ -355,6 +450,24 @@ describe('judgeProbe', () => {
     expect(probe?.seedEndedSessions?.sessions).toBeGreaterThanOrEqual(2000);
     expect(probe?.seedEndedSessions?.debriefKb).toBeGreaterThanOrEqual(64);
     expect(probe?.maxRssMb).toBeLessThanOrEqual(300);
+  });
+
+  it('guards complete gate-fail against CORE/contracts/MCP barrels and model SDKs (T15740)', () => {
+    const probe = PROBES.find((entry) => entry.name === 'complete-gate-fail');
+    expect(probe?.args).toEqual(['complete', 'T001']);
+    expect(probe?.session).toBe(true);
+    expect(probe?.expectExit).toBe(45);
+    expect(probe?.env).toEqual({ PATH: '', CLEO_LIFECYCLE_MODE: 'advisory' });
+    for (const url of [
+      'file:///repo/packages/core/dist/index.js',
+      'file:///repo/packages/contracts/dist/index.js',
+      'file:///repo/packages/runtime/dist/gateway/mcp/index.js',
+      'file:///repo/node_modules/@anthropic-ai/sdk/index.mjs',
+    ]) {
+      const reasons = judgeProbe(probe, { modules: 1, maxRssMb: 60, urls: [url], exitCode: 45 });
+      expect(reasons).toHaveLength(1);
+      expect(reasons[0]).toContain('forbidden');
+    }
   });
 });
 

@@ -28,6 +28,7 @@ import {
   readMbxIntents,
   waitOf,
 } from '../resume-intent.js';
+import { TERMINAL_KEY_SOURCES } from '../terminal-identity.js';
 
 const AT = '2026-12-01T00:00:00.000Z';
 const PAST = '2026-12-02T00:00:00.000Z';
@@ -206,8 +207,53 @@ afterEach(async () => {
 describe('project mail on first resume (T14983)', () => {
   const counts = { deliveries: 4, messages: 3, urgent: 1, unknownScope: 2, digestCovered: null };
   const options = { prs: false, gitPage: false, limit: 1 };
+  beforeEach(() => {
+    for (const source of TERMINAL_KEY_SOURCES) {
+      if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+    }
+  });
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('scopes backlog to the calling conversation and never retries a refused lease unscoped', async () => {
+    const project = await realpath(root);
+    const run = vi.fn<mbx.MbxRunner>().mockResolvedValue({
+      exitCode: 1,
+      missing: false,
+      stdout: '',
+      stderr: 'IDENTITY_NO_CALLER_LEASE',
+    });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    vi.stubEnv('CODEX_THREAD_ID', 'current-thread');
+    vi.stubEnv('CLEO_AGENT_ID', 'other-name');
+    // The runner may be a child of a different provider.
+    const terminal = await import('../terminal-identity.js');
+    const resolve = terminal.resolveTerminalKeys;
+    vi.spyOn(terminal, 'resolveTerminalKeys').mockImplementation(() =>
+      resolve({ cwd: null, ppid: 0, env: { CODEX_THREAD_ID: process.env['CODEX_THREAD_ID'] } }),
+    );
+    const { readResumeMail } = await import('../resume-mail.js');
+    const mail = await readResumeMail(root);
+    expect(run).toHaveBeenCalledWith(
+      [
+        'inbox',
+        '--backlog',
+        '--json',
+        '--project',
+        project,
+        '--cli',
+        'codex',
+        '--session',
+        'current-thread',
+      ],
+      { timeoutMs: 1500 },
+    );
+    expect(mail.backlog).toEqual({ state: 'unknown', reason: 'unbound' });
+    expect(JSON.stringify(mail)).not.toContain('current-thread');
+    vi.stubEnv('CODEX_THREAD_ID', '--as');
+    expect((await readResumeMail(root)).backlog.state).toBe('unknown');
+    expect(run).toHaveBeenCalledTimes(1);
   });
 
   it('returns only project counts and the same catch-up order in a new reader', async () => {
@@ -371,6 +417,20 @@ describe('project task search on resume (T15267)', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  });
+
+  it('does not start a legacy fallback once the board deadline passes (T16001)', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const run = vi.fn<mbx.MbxRunner>().mockImplementation(async () => {
+      now.mockReturnValue(1200);
+      return { ...ok(''), exitCode: 2, stderr: "Unknown option '--tasks'" };
+    });
+    vi.spyOn(mbx, 'runnerOf').mockReturnValue(run);
+    const page = await readMbxIntents(['T123'], undefined, root, 1200);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[1]).toEqual({ timeoutMs: 200 });
+    expect(page.unavailable).toBe(true);
+    expect(page.warning).toMatch(/agentmbx search timed out/);
   });
 
   it('uses one scoped call, pairs only matching tasks and rechecks every lease', async () => {

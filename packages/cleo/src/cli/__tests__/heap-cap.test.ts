@@ -204,11 +204,11 @@ describe('bin/cleo.js re-exec (T14856)', () => {
     return join(dir, 'bin', 'cleo.js');
   }
 
-  function runShim(shim: string) {
+  function runShim(shim: string, ...flags: string[]) {
     const env = { ...process.env };
     delete env.NODE_OPTIONS;
     delete env.CLEO_MAX_OLD_SPACE_MB;
-    return spawnSync(process.execPath, [shim, 'version'], {
+    return spawnSync(process.execPath, [shim, 'version', ...flags], {
       env,
       encoding: 'utf8',
       timeout: 30_000,
@@ -284,6 +284,18 @@ describe('bin/cleo.js re-exec (T14856)', () => {
     // An unchanged retry aborts the same way: say so, so agents run the fix instead.
     expect(envelope.error.retryable).toBe(false);
   });
+  it.each([
+    ['--field', '/data/version'],
+    ['--field=/data/version'],
+    ['--output', 'id'],
+    ['--output=silent'],
+  ])('leaves stdout empty on an abort when a scalar form was asked for: %s %s (T16627)', (...form) => {
+    const run = runShim(shimWithCli("process.kill(process.pid, 'SIGABRT');\n"), ...form);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('');
+    expect(run.stderr).toContain('"codeName":"E_CLI_ABORTED"');
+  });
+
   it('reports an abort under an operator NODE_OPTIONS heap cap as E_CLI_ABORTED, exit 1 (T14856)', () => {
     const shim = shimWithCli(
       "process.stdout.write(JSON.stringify(process.execArgv) + '\\n');\nprocess.kill(process.pid, 'SIGABRT');\n",

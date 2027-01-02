@@ -178,6 +178,7 @@ function setupMockAccessor(tasks = makeTasks()) {
     }),
     resolveCurrentSession: vi.fn().mockResolvedValue({
       id: 'sess-001',
+      status: 'active',
       activePeerId: 'global',
     }),
     upsertSingleSession: vi.fn().mockResolvedValue(undefined),

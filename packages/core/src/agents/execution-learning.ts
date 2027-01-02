@@ -330,19 +330,14 @@ export async function _getAgentPerformanceHistoryWithAccessor(
     existing.total += 1;
 
     const outcome = d.outcome;
-    if (outcome === 'success') {
-      existing.successes += 1;
-      existing.lastOutcome = 'success';
-    } else if (outcome === 'failure') {
-      existing.failures += 1;
-      existing.lastOutcome = 'failure';
-    } else if (outcome === 'mixed') {
-      existing.lastOutcome = 'partial';
-    }
+    if (outcome === 'success') existing.successes += 1;
+    if (outcome === 'failure') existing.failures += 1;
 
-    // Track most-recent timestamp
-    if (!existing.lastSeenAt || (d.createdAt && d.createdAt > existing.lastSeenAt)) {
+    // findDecisions returns the newest row first, including same-second ties.
+    if (existing.total === 1) {
       existing.lastSeenAt = d.createdAt;
+      existing.lastOutcome =
+        outcome === 'mixed' ? 'partial' : outcome === 'pending' ? null : outcome;
     }
 
     buckets.set(key, existing);

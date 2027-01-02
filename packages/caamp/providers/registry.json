@@ -13,7 +13,7 @@
         "goals": { "contracts": [1], "features": ["install", "status"], "reason": "Turn-end ticks and continuation require a verified host hook", "fallback": "Use cleo-goal directly" },
         "identity": { "contracts": [], "features": [], "reason": "One OpenCode server cannot yet distinguish concurrent sessions safely", "fallback": "Set CLEO_SESSION_ID explicitly" },
         "presence": { "contracts": [1], "features": ["last-activity"], "reason": "A shared server cannot provide verified per-session live state", "fallback": "Use the CLEO CLI directly" },
-        "hooks": { "contracts": [1], "features": ["pre-tool", "post-tool", "pre-compact"], "reason": "Prompt-submit, session lifecycle and blocking turn-end hooks are not installed", "fallback": "Use the CLEO CLI for lifecycle operations" },
+        "hooks": { "contracts": [1], "features": ["pre-tool", "post-tool"], "reason": "Prompt-submit, session lifecycle, compaction and blocking turn-end hooks are not installed", "fallback": "Use the CLEO CLI for lifecycle operations" },
         "spawn": { "contracts": [1], "features": ["observe", "parallel"], "reason": "Worker isolation, lead tool stripping, exact stop, MCP profiles and model choice are not proven", "fallback": "Refuse launches that require those safety features", "task": "T14306" },
         "resume": { "contracts": [1], "features": ["after-compact"], "reason": "Automatic session-start resume is not wired", "fallback": "Run cleo briefing at session start" },
         "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "agent-definitions"], "reason": "OpenCode exposes no CLEO usage monitor or transcript reader", "fallback": "Use the CLEO CLI directly" }
@@ -30,7 +30,7 @@
         "goals": { "contracts": [1], "features": ["install", "status"], "reason": "Goal ticks and continuation require a verified OpenCode-Goal installation", "fallback": "Use cleo-goal directly" },
         "identity": { "contracts": [1], "features": ["native-session-id", "resumable-id", "subagent-key", "mailbox-claim"] },
         "presence": { "contracts": [1], "features": ["live-state", "last-activity"] },
-        "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "pre-tool", "pre-tool-rewrite", "post-tool", "turn-end", "turn-end-block", "session-end", "subagent-start", "pre-compact"] },
+        "hooks": { "contracts": [1], "features": ["session-start", "prompt-submit", "pre-tool", "pre-tool-rewrite", "post-tool", "turn-end", "turn-end-block", "session-end", "subagent-start"], "reason": "A pre-compact hook is not installed", "fallback": "Run cleo resume after a compaction" },
         "spawn": { "contracts": [1], "features": ["distinct-worker-session", "lead-tool-strip", "exact-stop", "observe", "mcp-profile", "parallel"], "reason": "The spawn provider does not expose model choice", "fallback": "Use the CLEO-selected model" },
         "resume": { "contracts": [1], "features": ["after-compact"], "reason": "Automatic session-start resume is not wired", "fallback": "Run cleo briefing at session start" },
         "context": { "contracts": [1], "features": ["instruction-file", "reference-expansion", "skills", "agent-definitions", "usage", "transcript"] }

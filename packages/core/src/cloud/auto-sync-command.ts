@@ -8,7 +8,8 @@
  * The check on the command's path is one `stat` of a per-project stamp under
  * the CLEO home, so one busy project cannot starve another's sync (T13556).
  * The stamp is written before the spawn, so a failing child is retried a
- * window later, not on every command. Everything else (the config opt-out
+ * window later, not on every command. A busy or deferred worker releases
+ * its stamp for the next command. Everything else (the config opt-out
  * `cloud.autoSync`, flags, login, the network) runs in the child, where
  * `autoCloudSync` adds its own throttle and the cross-process lock that keeps
  * this, session end and the sentient tick from syncing twice.
@@ -24,7 +25,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { CloudWarning } from '@cleocode/contracts';
@@ -92,7 +93,7 @@ export interface CommandAutoSyncOptions {
 /** The throttle stamp of a project root under the CLEO home (T13556). */
 function stampPath(cleoHome: string, projectRoot: string): string {
   const key = createHash('sha256').update(projectRoot).digest('hex').slice(0, 16);
-  return join(cleoHome, 'auto-sync-command', `${key}.stamp`);
+  return join(cleoHome, 'cache', 'auto-sync-command', `${key}.stamp`);
 }
 
 /** One `CLEO_DEBUG` line for a failure that would otherwise be silent (T13556). */
@@ -190,7 +191,20 @@ export async function runCommandAutoSync(
         return getConfigValue<boolean>('cloud.autoSync', { projectRoot: root });
       });
     if ((await readConfig(projectRoot)) === false) return 'disabled';
-    return await (seams.sync ?? ((root: string) => autoCloudSync(root, 'command')))(projectRoot);
+    const stamp = stampPath(getCleoHome(), projectRoot);
+    const reserved = statSync(stamp, { throwIfNoEntry: false })?.mtimeMs;
+    const outcome = await (seams.sync ?? ((root: string) => autoCloudSync(root, 'command')))(
+      projectRoot,
+    );
+    if (reserved !== undefined && (outcome === 'busy' || outcome === 'deferred')) {
+      // Never release a newer command's reservation if this worker ran long.
+      try {
+        if (statSync(stamp).mtimeMs === reserved) unlinkSync(stamp);
+      } catch {
+        // A missing stamp is already eligible. Other failures expire with the window.
+      }
+    }
+    return outcome;
   } catch {
     return 'failed';
   }

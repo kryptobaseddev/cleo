@@ -26,6 +26,9 @@ import {
   DEFAULT_BACKUP_MAX_BYTES_FACTOR,
   EMPTY_COPY,
   enforceBackupByteCap,
+  keepBackupSet,
+  keptBackupUsage,
+  releaseBackupSet,
   resolveBackupMaxBytes,
   rotateBackupDir,
 } from '../backup-sidecar.js';
@@ -372,4 +375,95 @@ it('does not pin a damaged checkpoint when the live store is unreadable', () => 
   expect(snapshotRecoveryReason(live, source)).toBeUndefined();
   writeFileSync(source, original);
   expect(snapshotRecoveryReason(live, source)).toContain('Live recovery ancestry unavailable');
+});
+
+describe('kept backups (T16713)', () => {
+  it('the size limit and the count limit pass a kept set by until it is released', () => {
+    snapshotSet('20260101-000000');
+    fakeDb(join(dir, 'tasks-20260102-000000.db'));
+    snapshotSet('20260103-000000');
+    snapshotSet('20260104-000000');
+    expect(keepBackupSet(dir, 'snapshot-20260101-000000', 'sync fault open')).toBe(
+      'sync fault open',
+    );
+    expect(keepBackupSet(dir, 'session-end-20260102-000000', 'rollback')).toBe('rollback');
+    // The first reason stays; an unknown id is no backup.
+    expect(keepBackupSet(dir, 'session-end-20260102-000000', 'other')).toBe('rollback');
+    expect(keepBackupSet(dir, 'snapshot-20250101-000000', 'x')).toBeNull();
+
+    const capped = enforceBackupByteCap(dir, 1);
+    expect(capped.removed.map((r) => r.set)).toEqual(['snapshot-20260103-000000']);
+    expect(capped.kept).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ set: 'snapshot-20260101-000000', reason: 'pinned' }),
+        expect.objectContaining({ set: 'vacuum-20260102-000000', reason: 'kept: rollback' }),
+      ]),
+    );
+    expect(rotateBackupDir(dir, 0, 'snapshot').deleted).not.toContain(
+      'cleo.db.snapshot-20260101-000000',
+    );
+
+    snapshotSet('20260105-000000');
+    expect(releaseBackupSet(dir, 'snapshot-20260101-000000', 'settled')).toBe('released');
+    expect(releaseBackupSet(dir, 'session-end-20260102-000000', 'settled')).toBe('released');
+    expect(releaseBackupSet(dir, 'session-end-20260102-000000', 'settled')).toBe('not-kept');
+    expect(enforceBackupByteCap(dir, 1).removed.map((r) => r.set)).toEqual([
+      'snapshot-20260101-000000',
+      'vacuum-20260102-000000',
+    ]);
+  });
+
+  it('kept sets leave the room of the normal history alone, and are counted', () => {
+    snapshotSet('20260101-000000');
+    snapshotSet('20260102-000000');
+    for (const day of ['03', '04', '05']) fakeDb(join(dir, `tasks-202601${day}-000000.db`));
+    const copy = readFileSync(join(dir, 'tasks-20260105-000000.db')).length;
+    const cap = 3 * copy + 64;
+    expect(keptBackupUsage(dir)).toEqual({ sets: 0, bytes: 0, oldest: null });
+    keepBackupSet(dir, 'snapshot-20260101-000000', 'sync fault');
+    keepBackupSet(dir, 'snapshot-20260102-000000', 'sync fault');
+    const usage = keptBackupUsage(dir);
+    expect(usage).toMatchObject({ sets: 2, oldest: '20260101-000000' });
+    expect(usage.bytes).toBeGreaterThan(2 * copy);
+
+    const capped = enforceBackupByteCap(dir, cap);
+    expect(capped).toMatchObject({ removed: [], overCap: false, totalBefore: 3 * copy });
+    fakeDb(join(dir, 'tasks-20260106-000000.db'));
+    expect(enforceBackupByteCap(dir, cap).removed.map((r) => r.set)).toEqual([
+      'vacuum-20260103-000000',
+    ]);
+    keepBackupSet(dir, 'session-end-20260104-000000', 'x');
+    expect(keptBackupUsage(dir).sets).toBe(3);
+  });
+
+  it('keeps the newest readable copy from before the first open sync conflict', () => {
+    fakeDb(join(dir, 'tasks-20260101-000000.db'));
+    fakeDb(join(dir, 'tasks-20260102-000000.db'));
+    writeFileSync(join(dir, 'tasks-20260103-000000.db'), 'damaged');
+    fakeDb(join(dir, 'tasks-20260105-000000.db'));
+    fakeDb(join(dir, 'tasks-20260106-000000.db'));
+    const db = new DatabaseSync(join(cleoDir, 'cleo.db'));
+    db.exec('CREATE TABLE _sync_conflict (created_at TEXT NOT NULL, resolved_at TEXT)');
+    const add = db.prepare('INSERT INTO _sync_conflict VALUES (?, ?)');
+    // Settled long ago, then two open ones: the first open one counts.
+    add.run(new Date(2026, 0, 1, 12).toISOString(), new Date(2026, 0, 2).toISOString());
+    add.run(new Date(2026, 0, 4).toISOString(), null);
+    add.run(new Date(2026, 0, 6, 12).toISOString(), null);
+
+    const capped = enforceBackupByteCap(dir, 1);
+    expect(existsSync(join(dir, 'tasks-20260102-000000.db'))).toBe(true);
+    expect(capped.kept).toContainEqual(
+      expect.objectContaining({
+        set: 'vacuum-20260102-000000',
+        reason: 'newest copy from before the first open sync conflict',
+      }),
+    );
+    expect(existsSync(join(dir, 'tasks-20260101-000000.db'))).toBe(false);
+    expect(existsSync(join(dir, 'tasks-20260105-000000.db'))).toBe(false);
+
+    db.exec("UPDATE _sync_conflict SET resolved_at = 'now'");
+    db.close();
+    enforceBackupByteCap(dir, 1);
+    expect(existsSync(join(dir, 'tasks-20260102-000000.db'))).toBe(false);
+  });
 });

@@ -20,10 +20,9 @@
  * @task gh#1462
  */
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync } from '@cleocode/paths';
 
 /**
  * Error code for "no git work tree at or above the evidence execution root".
@@ -100,7 +99,7 @@ export function discoveryEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proce
 /** Run a `git` probe in `dir`, returning trimmed stdout or `null` on any failure. */
 function gitProbe(dir: string, args: readonly string[]): string | null {
   try {
-    const out = execFileSync(
+    const out = execQuerySync(
       'git',
       ['--no-optional-locks', ...args],
       boundedExecOptions({
@@ -114,6 +113,25 @@ function gitProbe(dir: string, args: readonly string[]): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether `root` is a local-only git repository (inside a git work tree with
+ * zero configured remotes and zero remote-tracking refs, T15353).
+ *
+ * Fails closed: returns `false` outside git, when git fails, or when any
+ * remote or remote-tracking ref exists.
+ *
+ * @param root - Directory to inspect.
+ * @returns True only for a git repository with no remotes.
+ * @task T15353
+ */
+export function isLocalOnlyGitRepo(root: string): boolean {
+  if (gitProbe(root, ['rev-parse', '--is-inside-work-tree']) !== 'true') return false;
+  const remotes = gitProbe(root, ['remote']);
+  if (remotes === null || remotes !== '') return false;
+  const remoteRefs = gitProbe(root, ['for-each-ref', '--count=1', 'refs/remotes']);
+  return remoteRefs === '';
 }
 
 /** Resolve symlinks where possible, falling back to a plain absolute path. */

@@ -338,6 +338,8 @@ export type {
   SessionSummaryInput,
   SharingConfig,
   SharingMode,
+  SideFileMode,
+  SideFilesConfig,
   SignalDockConfig,
   SignalDockMode,
   SystemBinding,
@@ -391,6 +393,7 @@ export type {
   AcRow,
   ArchiveFields,
   ArchiveFile,
+  ClaimHolderLiveness,
   DataAccessor,
   DataAccessorAgentInstance,
   QueryTasksResult,
@@ -818,12 +821,16 @@ export {
 } from './facade.js';
 // === CLEO-native Goal System (T11376 · Epic T11290 · Saga T11283) ===
 export type {
+  ContractGoal,
   FuzzyGoal,
+  GoalFileCopy,
   GoalJudgeVerdict,
   GoalKind,
   GoalKindTag,
   GoalRecord,
+  GoalRunCopy,
   GoalStatus,
+  HarnessSetGoal,
   TaskCompletionGoal,
 } from './goal.js';
 export {
@@ -854,14 +861,20 @@ export type {
   GoalContractIssue,
   GoalCriterion,
   GoalCriterionOutcome,
+  GoalDecisionClass,
   GoalDelegableAct,
   GoalDiffCheck,
   GoalDraftEntry,
+  GoalDriver,
   GoalFileCheck,
+  GoalHarnessHook,
+  GoalHookState,
   GoalHumanCheck,
   GoalHumanEvidence,
   GoalOutcome,
   GoalPathEvidence,
+  GoalPlanLink,
+  GoalPlanView,
   GoalPriority,
   GoalRuntimeHandoff,
   GoalStatusReport,
@@ -873,6 +886,11 @@ export type {
   GoalVerifierEvidence,
   GoalVerifierQuote,
   GoalWorkstream,
+  PlanStartResult,
+  TracedGoal,
+  TracedGoalCriterion,
+  TracedTask,
+  TraceResult,
 } from './goal-contract.js';
 export {
   GOAL_AMEND_CLASSES,
@@ -881,9 +899,11 @@ export {
   GOAL_CHECK_KINDS,
   GOAL_CLEO_GATES,
   GOAL_CONTRACT_SCHEMA,
+  GOAL_CORE_DIRECTION,
   GOAL_DELEGABLE_ACTS,
   GOAL_HOST_CHECK_KINDS,
   GOAL_PRIORITIES,
+  GOAL_ROUTINE_DECISIONS,
 } from './goal-contract.js';
 // === CLEO Goal runtime bin wire shapes (T13819 / T13820 / T13821) ===
 export type {
@@ -900,8 +920,34 @@ export type {
   GoalStartRecord,
   GoalStartRefusalRecord,
   GoalStartRole,
+  GoalStartWiring,
+  GoalTakeoverRecord,
 } from './goal-runtime.js';
 export { GOAL_RUNTIME_SCHEMA_VERSION } from './goal-runtime.js';
+// === Durable external goal waits (T15869) ===
+export type {
+  GoalCheckWait,
+  GoalCiWait,
+  GoalDecisionWait,
+  GoalExternalWait,
+  GoalExternalWaitKind,
+  GoalIssueWait,
+  GoalMbxWait,
+  GoalPrWait,
+  GoalReleaseWait,
+  GoalReviewWait,
+  GoalTaskWait,
+  GoalTimerWait,
+  GoalUnknownWait,
+  GoalWaitBase,
+  GoalWaitCadence,
+  GoalWaitContractVersion,
+  GoalWaitDescriptor,
+  GoalWaitHolder,
+  GoalWaitOutcome,
+  GoalWaitResumeRefusal,
+  GoalWaitResumeRequest,
+} from './goal-wait.js';
 // === Graph Intelligence Types (T512, T529, T1862, T9145) ===
 export type {
   AmbiguousProvenance,
@@ -1024,6 +1070,11 @@ export type {
   KnowledgeReplacement,
   KnowledgeSymbolCandidate,
   KnowledgeWithheldRepair,
+  ObservationLinkChange,
+  ObservationLinkChoice,
+  ObservationLinkChoices,
+  ObservationLinkRepairResult,
+  ObservationLinkState,
   TaskKnowledgeEvidence,
 } from './knowledge-health.js';
 export type {
@@ -1323,6 +1374,14 @@ export type {
   SearchBrainCompactParams,
   SearchBrainCompactResult,
 } from './memory/search.js';
+// === AKB memory pilot: where each table lives (T16114) ===
+export type {
+  MemoryDateForm,
+  MemoryRebuild,
+  MemoryRowsThatStay,
+  MemoryTableHome,
+  MemoryTablePlan,
+} from './memory/table-plan.js';
 export type {
   BrainAnchor,
   TimelineBrainParams,
@@ -1517,6 +1576,7 @@ export type {
   AdminRuntimeParams,
   AdminRuntimeResult,
   AdminSafestopParams,
+  AdminSafestopResult,
   AdminScaffoldHubParams,
   AdminSequenceParams,
   AdminSmokeParams,
@@ -1905,6 +1965,7 @@ export type {
 export { USER_PROFILE_SCOPES } from './operations/nexus-user-profile.js';
 // Commonly used ops types re-exported at top level for convenience
 export type {
+  AgentLifetime,
   BrainState,
   LeadCommandBinary,
   LeadCommandRule,
@@ -1917,6 +1978,8 @@ export type {
   OrchestrateReportEntry,
   OrchestrateReportGroup,
   OrchestrateReportParams,
+  OrchestrateSessionWorker,
+  WorkerMailReport,
   WorkerMcpReport,
   WorkerProof,
   WorkerReport,
@@ -2008,10 +2071,12 @@ export type {
   SessionContextDriftResult,
   SessionDecisionLogParams,
   SessionDecisionLogResult,
+  SessionEndInputs,
   SessionEndMailbox,
   SessionEndParams,
   SessionEndRearmJob,
   SessionEndResult,
+  SessionEndSaved,
   SessionEndStaleExclusion,
   SessionEndStaleResult,
   SessionEndStep,
@@ -2245,6 +2310,9 @@ export type {
 export type {
   AdoptWorktreeOpts,
   AdoptWorktreeResult,
+  BranchMaker,
+  CreateTaskWorktreeOpts,
+  CreateTaskWorktreeResult,
   CreateWorktreeFailure,
   CreateWorktreeOptions,
   CreateWorktreeResult,
@@ -2269,7 +2337,11 @@ export type {
   PruneOrphanedWorktreesResult,
   PruneWorktreesOptions,
   PruneWorktreesResult,
+  UnexplainedBranch,
+  UnexplainedWorktreesResult,
   WorktreeArchiveReceipt,
+  WorktreeAutoRemoval,
+  WorktreeAutoRemovals,
   WorktreeBinding,
   WorktreeDependentsScan,
   WorktreeDisposalBlockers,
@@ -2289,9 +2361,11 @@ export type {
   WorktreeLockSessionProbe,
   WorktreeLockSessionState,
   WorktreeProofReads,
+  WorktreeRecord,
   WorktreeScannedCheckout,
   WorktreeSource,
   WorktreeStatusCategory,
+  WorktreeUnexplainedReason,
 } from './operations/worktree.js';
 // === Orchestration Roll-up Types (T9082, ADR-070) ===
 export type {
@@ -2309,6 +2383,21 @@ export {
   type PeerIdentity,
   type PeerKind,
 } from './peer.js';
+// === Plans (T16617) ===
+export type {
+  PlanChange,
+  PlanEvent,
+  PlanGoal,
+  PlanHolder,
+  PlanLine,
+  PlanLogEntry,
+  PlanNext,
+  PlanState,
+  PlanStep,
+  PlansParams,
+  PlansResult,
+  PlanView,
+} from './plan.js';
 // === Playbook DSL Types (T889 / T904 / W4-6) ===
 export type {
   ContractViolationRecord,
@@ -2613,8 +2702,11 @@ export type {
   TaskSummary,
 } from './results.js';
 export type {
+  CurrentPlanWork,
   ImplicitSessionStart,
   LeadDirective,
+  LeadOutsideHolds,
+  OpenPlans,
   OrphanCloseReason,
   ProjectHandoff,
   ProjectHandoffWorkstream,
@@ -2624,6 +2716,7 @@ export type {
   ResumeBudgetFit,
   ResumeClaim,
   ResumeCoverage,
+  ResumeCrashedSessions,
   ResumeDirectives,
   ResumeEpicRollup,
   ResumeEvidence,
@@ -2654,6 +2747,7 @@ export type {
   ResumeSummary,
   ResumeTask,
   ResumeTaskDecision,
+  ResumeUnknownHolders,
   ResumeWait,
   ResumeWaitingOnGroups,
   SessionContinuation,
@@ -2672,6 +2766,19 @@ export type {
   StoredRefUid,
   SymmetricEdge,
 } from './row-identity.js';
+// === Saved agent state (T16577) ===
+export type {
+  ResumeSavedStates,
+  SavedCopy,
+  SavedState,
+  SavedStateLine,
+  SavedStateLinks,
+  SavedStateOrigin,
+  SavedStatePart,
+  SaveStateInput,
+  SaveStatePart,
+  SaveStateResult,
+} from './saved-state.js';
 // === Scaffold + Diagnostic Result Types (SG-ARCH-SOLID T9831 / E-CONTRACTS-FOUNDATION T9832) ===
 export type {
   CheckResult,
@@ -2703,6 +2810,7 @@ export type {
   SessionJournalDebriefSummary,
   SessionJournalDoctorSummary,
   SessionJournalEntry,
+  SessionJournalMemorySummary,
 } from './session-journal.js';
 // === Session Journal Types (T1263 PSYCHE E6) ===
 export {
@@ -2710,7 +2818,15 @@ export {
   sessionJournalDebriefSummarySchema,
   sessionJournalDoctorSummarySchema,
   sessionJournalEntrySchema,
+  sessionJournalMemorySummarySchema,
 } from './session-journal.js';
+// === Whether a fresh session could go on (T16612) ===
+export type {
+  SessionReady,
+  SessionReadyItem,
+  SessionReadySeat,
+  SessionReadyState,
+} from './session-ready.js';
 // === Skills Hermes Import (T9691 — SG-CLEO-SKILLS Sphere B) ===
 export type {
   SkillImportHermesRequest,
@@ -2976,6 +3092,7 @@ export type {
   RecordProjectionDisclosure,
   TaskMatch,
   TaskRecord,
+  TaskRecordGoalMove,
   TaskRecordRelation,
   TaskRecordRelationCounts,
   ValidationHistoryEntry,
@@ -3417,6 +3534,7 @@ export type {
   NexusAccountUser,
   NexusAgentMbxLinkResult,
   NexusAgentMbxPresenceResult,
+  NexusAgentMbxSetupResult,
   NexusDeviceEndOutcome,
   NexusDeviceLogoutResult,
   NexusDeviceLogoutRow,
@@ -3446,16 +3564,21 @@ export type {
   CloudPaging,
   CloudProjectShowResult,
   CloudProjectsResult,
+  CloudRecoveryStatus,
   CloudRetiredReplica,
   CloudStatusGlobalStore,
   CloudStatusHolder,
+  CloudStatusIncoming,
   CloudStatusLocal,
   CloudStatusOfflineDetails,
   CloudStatusResult,
   CloudStatusSummary,
   CloudStatusSync,
   CloudStatusSyncStream,
+  CloudStatusUndoBudget,
+  CloudStatusUndoWaiting,
   CloudStatusVerdict,
+  CloudSyncDisabled,
   CloudSyncFact,
   CloudSyncFlags,
   CloudSyncKnown,
@@ -3532,6 +3655,7 @@ export {
   type CloudConflictField,
   type CloudConflictResolveResult,
   type CloudConflictsResult,
+  type CloudConflictsRetryResult,
   type CloudDeviceOverviewResult,
   type CloudDeviceOverviewRow,
   type CloudJournalActivityDevice,
@@ -3539,6 +3663,8 @@ export {
   type CloudJournalActivityResult,
   type CloudJournalTableOps,
   type CloudLeaseReleaseResult,
+  type CloudNumberReport,
+  type CloudOldReopen,
   type CloudPushResult,
   type CloudRestoreNext,
   type CloudRestoreResult,

@@ -153,6 +153,25 @@ describe('CLEO-INJECTION CLI-only template', () => {
 
   describe('Mandatory protocol semantics survive compact delivery', () => {
     it.each([
+      injectionPath,
+      referencePath,
+      ...[
+        'ct-cleo/SKILL.md',
+        'ct-lead/SKILL.md',
+        'ct-orchestrator/SKILL.md',
+        'ct-orchestrator/references/autonomous-operation.md',
+        'ct-orchestrator/references/SUBAGENT-PROTOCOL-BLOCK.md',
+      ].map((path) => join(corePackageRoot, '..', 'skills', 'skills', path)),
+    ])('reserves only live force-claims for the owner in %s (T15810)', (path) => {
+      const text = readFileSync(path, 'utf8').replace(/\s+/g, ' ');
+      expect(text).not.toContain('force/takeOver');
+      expect(text).toContain('cleo claim <id> --take-over');
+      expect(text).toMatch(/expired lease.*ended or provably dead/i);
+      expect(text).toMatch(/record why.*without asking the owner/i);
+      expect(text).toMatch(/--force-claim.*live lease.*live (holder|session).*owner decision/i);
+    });
+
+    it.each([
       {
         rule: 'authority and static-analysis limitations',
         clauses: [
@@ -214,11 +233,14 @@ describe('CLEO-INJECTION CLI-only template', () => {
         rule: 'agents decide routine choices; closed-list owner questions use the ask tool (T12481, T15553)',
         clauses: [
           /Decide routine choices yourself with a decision tool .*record why and proceed/,
-          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: force\/takeOver grants \(never self-issued\), branch-protection or deploy bypasses/,
+          /Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included \(force or destructive operations, [^)]*\); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses/,
           /goes through the ask tool \(`AskUserQuestion` or the provider equivalent\) with concrete selectable options, recommended first/,
           /Never ask in prose or bury a question in a response/,
           /Subagents never ask the human; they return the question and options to their orchestrator, which asks/,
-          /park it with `cleo ask <taskId> --request '<question JSON>'` and continue with `cleo next`/,
+          /First park it with `cleo ask <taskId> --request '<question JSON>'`/,
+          /Await its ID before display/,
+          /No reply\? `cleo next`/,
+          /cleo ask answer <decisionId> --option <label> --via ask-tool/,
         ],
       },
     ])('retains $rule', ({ clauses }) => {
@@ -239,9 +261,25 @@ describe('CLEO-INJECTION CLI-only template', () => {
       /Deletion is a soft archive/,
       /Record `testsPassed` and `qaPassed` separately/,
       /--limit 0` means EVERY match/,
+      // T16351: which mail reaches another agent, and the one report that takes another way.
+      /Subagents and teammates of one harness: built-in tool or return the result\. Other agents: project AgentMBX \(`mbx_\*`\) first; no mailbox: read the task result, then assign a newly named agent/,
+      /Running in Orca is no request for Orca mail\. Orca workers' final report: CLEO bridge only/,
     ])('keeps %s in the always-loaded core', (clause) => {
       expect(content.replace(/\s+/g, ' ')).toMatch(clause);
     });
+  });
+
+  it('the ct-cleo description matches a request to message another agent (T16351)', () => {
+    const skill = readFileSync(
+      join(corePackageRoot, '..', 'skills', 'skills', 'ct-cleo', 'SKILL.md'),
+      'utf-8',
+    );
+    const description = /^description: (.*)$/m.exec(skill)?.[1] ?? '';
+    expect(description).toMatch(/ask, tell, message.*another agent.*project AgentMBX first/);
+    expect(skill).toMatch(
+      /subagents and teammates of one harness session .* built-in message tool or return the result/,
+    );
+    expect(skill).toMatch(/Orca workers still hand their final report to the CLEO bridge/);
   });
 
   describe('Core / on-demand split (T12580)', () => {

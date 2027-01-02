@@ -51,7 +51,7 @@ import { buildAliasMap, createCustomShowUsage } from './help-renderer.js';
 import { extractIdempotencyKeyArg, setIdempotencyKeyContext } from './idempotency-context.js';
 import { lazyCommand, preflightCommand } from './lazy-command.js';
 import { releaseCliThreadpoolEnv } from './lib/cli-threadpool-env.js';
-import { didYouMean, suggestCommands } from './lib/did-you-mean.js';
+import { didYouMean, unknownCommandText } from './lib/did-you-mean.js';
 import {
   type ExitPath,
   exitPath,
@@ -61,13 +61,17 @@ import {
 import { maybePromptFirstRun } from './lib/first-run-detection.js';
 import { isInteractiveInvocation } from './lib/interactive-commands.js';
 import { isWarmDaemonProcess, settleThenExit } from './lib/settle-then-exit.js';
-import { DESCRIBE_SENTINEL, normalizeGlobalValueFlags } from './lib/strict-args.js';
+import {
+  bindDashedSaveText,
+  DESCRIBE_SENTINEL,
+  normalizeGlobalValueFlags,
+} from './lib/strict-args.js';
 import { isSyncProbeInvocation } from './lib/sync-probe-commands.js';
 import { resolveFormat } from './middleware/output-format.js';
 import { installModuleResolveFastPath } from './module-resolve-fast-path.js';
 import { resolveOutputMode, setOutputMode } from './output-context.js';
 import { setProjectionOptOut } from './projection-context.js';
-import { resolveSubCommandForHelp } from './resolve-subcommand.js';
+import { resolveSubCommandForHelp, usageLine } from './resolve-subcommand.js';
 import { setSummaryMode } from './summary-context.js';
 
 // Node version guard — first executable statement. Runs before any command
@@ -79,6 +83,15 @@ enforceNodeVersion();
 // T13122: the shim's UV_THREADPOOL_SIZE=64 is for this process. Once its pool
 // exists, drop it from the environment so no spawned tool inherits it.
 releaseCliThreadpoolEnv();
+
+// T16024: who started this process's launcher, for the identity walk when `ps` fails
+// (LAUNCHER_PARENT_KEY in core terminal-identity.ts). No child inherits it.
+Reflect.set(
+  globalThis,
+  Symbol.for('cleocode.sessions.launcherParent'),
+  process.env['CLEO_LAUNCHER_PARENT'],
+);
+delete process.env['CLEO_LAUNCHER_PARENT'];
 
 // T13126 — answer the module resolutions that dominate CLI startup without
 // Node re-parsing each package's whole `exports` map per import edge
@@ -149,6 +162,8 @@ alias('ls', 'listCommand');
 alias('tags', 'labelsCommand');
 alias('pipeline', 'phaseCommand');
 
+const PLAN_OPT_OUT = new Set(['--', '--no-plan']);
+
 /**
  * Core CLI startup: resolves global flags, optionally runs startup maintenance,
  * wires the main command, and hands off to citty's `runMain`.
@@ -159,7 +174,21 @@ alias('pipeline', 'phaseCommand');
 async function startCli(): Promise<void> {
   const { argv, idempotencyKey } = extractIdempotencyKeyArg(process.argv.slice(2));
   setIdempotencyKeyContext(idempotencyKey);
+  // Include checkout discovery during startup in the command's read snapshot.
+  const plan =
+    argv[0] === 'done' &&
+    argv.includes('--plan') &&
+    !argv.some(
+      (arg) => PLAN_OPT_OUT.has(arg) || arg.startsWith('--plan=') || arg.startsWith('--from-merge'),
+    );
+  if (argv[0] === 'resume' || plan) {
+    const { withQueryCache } = await import('@cleocode/paths');
+    return withQueryCache(() => runCli(argv));
+  }
+  return runCli(argv);
+}
 
+async function runCli(argv: string[]): Promise<void> {
   // Parse global format + field flags from argv.
   const rawOpts: Record<string, unknown> = {};
   let verboseFlag = false;
@@ -174,12 +203,18 @@ async function startCli(): Promise<void> {
     else if (arg === '--human') rawOpts['human'] = true;
     else if (arg === '--quiet') rawOpts['quiet'] = true;
     else if (arg === '--field' && i + 1 < argv.length) rawOpts['field'] = argv[++i];
+    else if (arg.startsWith('--field=')) rawOpts['field'] = arg.slice('--field='.length);
     else if (arg === '--fields' && i + 1 < argv.length) rawOpts['fields'] = argv[++i];
     else if (arg === '--mvi' && i + 1 < argv.length) rawOpts['mvi'] = argv[++i];
     // T9922: MVI record projection opt-out. --full is an alias for --verbose.
     else if (arg === '--verbose' || arg === '--full') verboseFlag = true;
     // T9930 — global --output {envelope|id|table|count|silent} flag.
     else if (arg === '--output' && i + 1 < argv.length) outputModeRaw = argv[++i];
+    // T16627: `--output=<mode>`; any other value is the file path export, inject and snapshot take.
+    else if (arg.startsWith('--output=')) {
+      const value = arg.slice('--output='.length);
+      if (resolveOutputMode(value) !== undefined) outputModeRaw = value;
+    }
     // T9932 — global --summary flag: 1-line-per-record re-render.
     else if (arg === '--summary') summaryFlag = true;
     // T11692 (DHQ-057) — global --describe flag: print the operation's INPUT +
@@ -319,14 +354,18 @@ async function startCli(): Promise<void> {
 
   // T15084: the binding-only worktree read opens no store, so it skips startup
   // maintenance and the command tree (the Orca launch hook calls it per launch).
+  // T16296: so does the read of the unexplained ones.
   if (
     argv[0] === 'worktree' &&
     argv[1] === 'list' &&
-    argv.includes('--bindings') &&
+    (argv.includes('--bindings') || argv.includes('--unexplained')) &&
     !argv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe')
   ) {
-    const { bindingsConflicts, emitWorktreeBindings } = await import('./lib/worktree-bindings.js');
-    await emitWorktreeBindings(bindingsConflicts(argv));
+    const { bindingsConflicts, emitUnexplainedWorktrees, emitWorktreeBindings } = await import(
+      './lib/worktree-bindings.js'
+    );
+    const emit = argv.includes('--unexplained') ? emitUnexplainedWorktrees : emitWorktreeBindings;
+    await emit(bindingsConflicts(argv));
     return;
   }
 
@@ -336,7 +375,7 @@ async function startCli(): Promise<void> {
   // `cleo find --status pending --output id` searched for "id" and returned a
   // confident subset. Hand citty the `--flag=value` form so the value binds to
   // the flag; the scan still sees the original vector.
-  const normalizedArgv = normalizeGlobalValueFlags(argv);
+  const normalizedArgv = bindDashedSaveText(normalizeGlobalValueFlags(argv));
   // Recovery must work without opening a store or writing to the checkout.
   const [group, action] = normalizedArgv.filter((arg) => !arg.startsWith('-'));
   const worktreeInventory = group === 'worktrees' || (group === 'doctor' && action === 'worktrees');
@@ -412,14 +451,7 @@ async function startCli(): Promise<void> {
     if (firstArg && !firstArg.startsWith('-')) {
       const availableCommands = Object.keys(subCommands);
       if (!availableCommands.includes(firstArg)) {
-        const suggestions = suggestCommands(firstArg, availableCommands);
-        process.stderr.write(`Unknown command ${firstArg}\n`);
-        if (suggestions.length > 0) {
-          process.stderr.write('\nDid you mean one of:\n');
-          for (const suggestion of suggestions) {
-            process.stderr.write(`  cleo ${suggestion}\n`);
-          }
-        }
+        process.stderr.write(unknownCommandText(firstArg, availableCommands));
         process.exit(127);
       }
     }
@@ -458,6 +490,29 @@ function asCittyCliError(value: unknown): CittyCliError | null {
   if (typeof code !== 'string') return null;
   return value as CittyCliError;
 }
+
+/**
+ * Commands that still run while the damaged global store is stopped (T15933): they inspect or
+ * recover a store, install a fixed CLEO, or (`hook`, `run`) serve a harness or a build and
+ * report no store data.
+ */
+const STOPPED_STORE_COMMANDS = new Set([
+  'doctor',
+  'backup',
+  'restore',
+  'self-update',
+  'upgrade',
+  'hook',
+  'run',
+  'version',
+]);
+
+/**
+ * Commands that still show recovery information while another process holds the damaged global
+ * store, with a `W_DB_DAMAGED` warning (T15933). Closing the holders can take a while, and a
+ * recovering agent needs its own project's records meanwhile.
+ */
+const HELD_STORE_READS = new Set(['briefing', 'resume', 'show', 'session board', 'session status']);
 
 /**
  * Drop-in replacement for citty's `runMain` that ALWAYS emits a LAFS envelope
@@ -687,6 +742,13 @@ async function runMainWithLafsEnvelope(
   await withWarningCollector(collector, async () => {
     await prepareCommand();
     try {
+      // T15933: the startup writes above opened the global store. If it is damaged, stop here,
+      // except for the commands that inspect or recover a store and for harness hooks.
+      const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
+      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+        (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
+          HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
+        );
       await runCommand(cmd, { rawArgs });
     } catch (err) {
       // NOTE: every branch in this catch ends in `settleThenExit`, which exits
@@ -714,9 +776,12 @@ async function runMainWithLafsEnvelope(
         // `console.log` (stdout), which would corrupt the JSON envelope below.
         // The envelope's `fix` field tells humans how to recover; agents key
         // off `codeName`. Help is one `cleo <cmd> --help` away.
-        cliError(stripAnsi(cittyCliError.message), 1, {
+        const message = stripAnsi(cittyCliError.message);
+        const usage =
+          cittyCliError.code === 'EARG' ? await usageLine(cmd, rawArgs, message) : undefined;
+        cliError(message, 1, {
           name: cittyErrorCodeName(cittyCliError.code),
-          fix: cittyErrorFix(cittyCliError.code),
+          fix: cittyErrorFix(cittyCliError.code, usage),
         });
         await settleThenExit(1);
       }

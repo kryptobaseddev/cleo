@@ -1,6 +1,7 @@
 /**
  * Low-level scaffolding primitives: file-existence checks, CLEO block
- * stripping, .gitignore cleanup, and git-identity helpers.
+ * stripping, protocol section parsing, .gitignore cleanup, and git-identity
+ * helpers.
  */
 
 import { execFile } from 'node:child_process';
@@ -8,6 +9,7 @@ import { existsSync, constants as fsConstants } from 'node:fs';
 import { access, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import type { UpgradeFileJournal } from './upgrade-file-journal.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -40,13 +42,16 @@ export async function stripCLEOBlocks(filePath: string): Promise<void> {
 }
 
 /**
- * Remove .cleo/ or .cleo entries from the project root .gitignore.
+ * Remove .cleo/ or .cleo entries from the project root .gitignore. The project's own rule is its
+ * setting, so only an explicit `cleo upgrade --track-cleo-files` calls this (T16780).
  *
  * @param projectRoot - Absolute path to the project root directory
+ * @param journal - Journal that backs the file up before it changes
  * @returns Whether any lines were removed from the .gitignore
  */
 export async function removeCleoFromRootGitignore(
   projectRoot: string,
+  journal?: UpgradeFileJournal,
 ): Promise<{ removed: boolean }> {
   const rootGitignorePath = join(projectRoot, '.gitignore');
   if (!(await fileExists(rootGitignorePath))) {
@@ -54,14 +59,13 @@ export async function removeCleoFromRootGitignore(
   }
   const content = await readFile(rootGitignorePath, 'utf-8');
   const lines = content.split('\n');
-  const filtered = lines.filter((line) => {
-    const trimmed = line.trim();
-    return !/^\/?\.cleo\/?(\*)?$/.test(trimmed);
-  });
+  const { isCleoDirRule } = await import('../doctor/cleo-runtime-tracking.js');
+  const filtered = lines.filter((line) => !isCleoDirRule(line));
   if (filtered.length === lines.length) {
     return { removed: false };
   }
-  await writeFile(rootGitignorePath, filtered.join('\n'));
+  const { writeIfChanged } = await import('./upgrade-file-journal.js');
+  await writeIfChanged(rootGitignorePath, filtered.join('\n'), journal);
   return { removed: true };
 }
 
@@ -87,4 +91,50 @@ export async function hasGitIdentity(
   } catch {
     return false;
   }
+}
+
+/**
+ * File name of the on-demand protocol reference shipped beside
+ * `CLEO-INJECTION.md` in the package `templates/` directory.
+ *
+ * `CLEO-INJECTION.md` is the always-loaded core that every session and
+ * tier-1 spawn prompt carries. Reference sections (task creation, sagas,
+ * nexus, orchestration, docs, evidence detail, …) live in this file, which is
+ * never `@`-referenced — agents print one section on demand with
+ * `cleo briefing inject --section <name>`, and tier-2 spawn prompts embed it.
+ *
+ * @task T12580
+ */
+export const CLEO_REFERENCE_TEMPLATE = 'CLEO-REFERENCE.md';
+
+/**
+ * Extract a named section delimited by
+ * `<!-- CLEO-INJECTION:section=NAME -->` … `<!-- /CLEO-INJECTION:section=NAME -->`.
+ *
+ * @param content - Template text (core or reference).
+ * @param sectionName - Section anchor name.
+ * @returns The trimmed content between the anchors, or null when absent.
+ */
+export function extractInjectionSection(content: string, sectionName: string): string | null {
+  const openTag = `<!-- CLEO-INJECTION:section=${sectionName} -->`;
+  const closeTag = `<!-- /CLEO-INJECTION:section=${sectionName} -->`;
+  const start = content.indexOf(openTag);
+  if (start === -1) return null;
+  const contentStart = start + openTag.length;
+  const end = content.indexOf(closeTag, contentStart);
+  if (end === -1) return null;
+  return content.slice(contentStart, end).trim();
+}
+
+/**
+ * List every section anchor name declared in a template, in document order.
+ *
+ * @param content - Template text (core or reference).
+ * @returns Section names; duplicates are dropped.
+ */
+export function listInjectionSections(content: string): string[] {
+  const names = [...content.matchAll(/<!-- CLEO-INJECTION:section=([a-z0-9-]+) -->/g)].map(
+    (m) => m[1] as string,
+  );
+  return [...new Set(names)];
 }

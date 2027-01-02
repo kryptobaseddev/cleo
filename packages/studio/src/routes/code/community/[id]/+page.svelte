@@ -92,7 +92,7 @@
   function onNodeClick(node: GraphNode): void {
     selectedNode = node;
     if (node.kind !== 'community') {
-      void goto(`/code/symbol/${encodeURIComponent(node.label)}`);
+      void goto(`/code/symbol/${encodeURIComponent(node.id)}`);
     }
   }
 
@@ -230,7 +230,7 @@
                   <li>
                     <a
                       class="member-row"
-                      href="/code/symbol/{encodeURIComponent(m.label)}"
+                      href="/code/symbol/{encodeURIComponent(m.id)}"
                       onmouseenter={() => { highlightedNodeId = m.id; }}
                       onmouseleave={() => { highlightedNodeId = null; }}
                       onfocus={() => { highlightedNodeId = m.id; }}

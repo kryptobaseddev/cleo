@@ -15,7 +15,7 @@ import { getBrainAccessor } from '../store/memory-accessor.js';
 import { scheduleEmbedding } from './embedding-backfill.js';
 import { upsertGraphNode } from './graph-auto-populate.js';
 import { computeLearningQuality } from './quality-scoring.js';
-import { typedStoreError } from './typed-store-error.js';
+import { NORMALIZED_DUPLICATE, typedStoreError } from './typed-store-error.js';
 
 /** Parameters for storing a new learning. */
 export interface StoreLearningParams {
@@ -128,7 +128,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
       throw typedStoreError('learning', {
         action: 'merged',
         id: duplicate.id,
-        reason: 'normalized-duplicate',
+        reason: NORMALIZED_DUPLICATE,
       });
     }
 
@@ -149,7 +149,7 @@ export async function storeLearning(projectRoot: string, params: StoreLearningPa
       ...updated,
       stored: false as const,
       gateAction: 'merged' as const,
-      gateReason: 'normalized-duplicate',
+      gateReason: NORMALIZED_DUPLICATE,
       applicableTypes: JSON.parse(updated.applicableTypesJson || '[]'),
     };
   }

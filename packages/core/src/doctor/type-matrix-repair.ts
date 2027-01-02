@@ -42,7 +42,9 @@ import {
   isAllowedWorkGraphParentType,
 } from '@cleocode/contracts/workgraph.js';
 import { CleoError } from '../errors.js';
+import type { TransactionAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import { nextTaskVersion } from '../store/task-version.js';
 import { assertParentNotIrreversiblyTerminal } from '../tasks/child-disposition.js';
 import { exceedsMaxDepth } from '../tasks/hierarchy.js';
@@ -662,7 +664,7 @@ export async function applyTypeMatrixRepair(
   }
   const receiptId = `type-matrix-${randomUUID()}`;
   const stamp = new Date().toISOString();
-  const rows = await accessor.transaction(async (tx) => {
+  const repair = async (tx: TransactionAccessor): Promise<TypeMatrixRowImage[]> => {
     const current = new Map<string, string>();
     const write = async (id: string, fields: TaskFieldUpdates): Promise<string> => {
       const task = byId.get(id);
@@ -726,7 +728,11 @@ export async function applyTypeMatrixRepair(
       })),
     });
     return final;
-  });
+  };
+  // T16357: sync keeps a reopen only under its own name.
+  const rows = await runAsReopen(reopen.size > 0 ? ['done'] : [], () =>
+    accessor.transaction(repair),
+  );
   return {
     ...report,
     receiptId,

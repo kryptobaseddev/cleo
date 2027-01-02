@@ -28,7 +28,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -41,6 +41,7 @@ import {
   runMigrationSteps,
 } from '../migration-safety.js';
 import { getDb, getNativeDb, resetDbState } from '../sqlite.js';
+import { setCaptureEnabled } from '../sync/capture.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
 
 /** node:sqlite-only loader for the sqlite-vec extension (ESM-safe, gate 34). */
@@ -411,6 +412,52 @@ describe('runMigrationSteps (T13448)', () => {
     expect(step.tables.length).toBeGreaterThan(0);
   });
 
+  it('halts on journal rows that do not belong to the declared writes (T16739)', async () => {
+    setCaptureEnabled(db, 'project', true, {
+      schemaRoot: resolve(import.meta.dirname, '../../../migrations/sync-journal'),
+    });
+    db.exec("UPDATE tasks_tasks SET title = 'journaled before the step' WHERE id = 'T001'");
+    const count = (): number =>
+      (db.prepare('SELECT COUNT(*) AS n FROM _sync_capture').get() as { n: number }).n;
+    const before = count();
+    expect(before).toBeGreaterThan(0);
+    const receipt =
+      "INSERT INTO conduit_doc_migration_ledger (slug, status, reason) VALUES ('gone-doc', 'dangling', 'path-missing')";
+    const run = async (also: string): Promise<string> => {
+      const step: MigrationStep = {
+        name: 'add-receipt',
+        verify: { expectedDelta: { conduit_doc_migration_ledger: 1 } },
+        run: ({ db: fixture }) => fixture.exec(`${receipt}; ${also}`),
+      };
+      const report = await runMigrationSteps([step], {
+        db,
+        projectRoot: env.tempDir,
+        cwd: env.tempDir,
+      });
+      return report.status === 'completed' ? 'completed' : lastStep(report).failures.join('\n');
+    };
+
+    // A write to a table the step does not declare.
+    expect(await run("UPDATE tasks_tasks SET title = 'x' WHERE id = 'T002'")).toContain(
+      '_sync_capture: 1 row(s) record tasks_tasks',
+    );
+    // An earlier journal row removed, or changed.
+    expect(await run('DELETE FROM _sync_capture WHERE seq = 1')).toContain('_sync_capture');
+    expect(await run("UPDATE _sync_capture SET img = '{}' WHERE seq = 1")).toContain(
+      '_sync_capture: content hash changed',
+    );
+    // A journal row for a write that did not happen.
+    expect(
+      await run(
+        "INSERT INTO _sync_capture (tbl, op, rk, img, at_ms) VALUES ('conduit_doc_migration_ledger', 'I', '[]', '{}', 0)",
+      ),
+    ).toContain('2 added row(s) of conduit_doc_migration_ledger recorded, 1 declared');
+    expect(count()).toBe(before);
+
+    expect(await run('')).toBe('completed');
+    expect(count()).toBe(before + 1);
+  });
+
   it('halts when a step throws, naming the step (AC4)', async () => {
     const boom: MigrationStep = {
       name: 'exploding-step',
@@ -768,6 +815,64 @@ describe('rollbackMigrationStep (T13448, AC3)', () => {
       .prepare(`SELECT content_hash FROM conduit_attachments WHERE slug = 'doc-0'`)
       .get() as { content_hash: string };
     expect(doc0.content_hash).toBe(beforeDoc0Hash);
+  });
+
+  /** A store with one plain table and one old lock record, after a step that changed nothing. */
+  async function unchangedStep(): Promise<MigrationStepReport> {
+    db.exec(
+      `CREATE TABLE plain (id INTEGER PRIMARY KEY, v TEXT);
+       INSERT INTO plain VALUES (1, 'a'), (2, 'b');
+       INSERT INTO _writer_leases
+         (scope, lane, holder_id, holder_pid, epoch, acquired_at, heartbeat_at, ttl_ms, active)
+       VALUES ('project', 'bulk', 'pid-1:bulk', 1, 1, 1, 1, 1, 0)`,
+    );
+    const run = await runMigrationSteps([{ name: 'nothing', run() {} }], {
+      db,
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+    });
+    expect(run.status).toBe('completed');
+    return lastStep(run);
+  }
+  const rollBack = (step: MigrationStepReport) => {
+    if (!step.backup) throw new Error('expected a backup receipt');
+    return rollbackMigrationStep({
+      projectRoot: env.tempDir,
+      cwd: env.tempDir,
+      step: step.step,
+      backup: step.backup,
+      before: step.tables.map((t) => t.before),
+    });
+  };
+
+  it('names the two tables of lock records as skipped, and no other readable table', async () => {
+    const rollback = await rollBack(await unchangedStep());
+    expect(rollback).toMatchObject({ verified: true, failures: [] });
+    const skipped = rollback.tables.filter(
+      (t) => t.skipped !== null && !t.skipped.includes('no such module'),
+    );
+    expect(skipped.map((t) => [t.table, t.skipped])).toEqual([
+      ['_writer_leases', expect.stringContaining('lock records')],
+      ['_writer_queue', expect.stringContaining('lock records')],
+    ]);
+    // Why: the store had such a record, and the copy has none.
+    expect(skipped[0]?.expected.count).toBeGreaterThan(0);
+    expect(skipped[0]?.actual?.count).toBe(0);
+  });
+
+  it('does not verify a rollback that misses one row of any other table', async () => {
+    const step = await unchangedStep();
+    const copy = new DatabaseSync(step.backup?.snapshotPath ?? '');
+    copy.exec('DELETE FROM plain WHERE id = 2');
+    copy.close();
+    expect(await rollBack(step)).toMatchObject({
+      restored: true,
+      verified: false,
+      failures: [
+        'rollback verify: plain row count 1 != pre-step 2',
+        'rollback verify: plain content hash differs from the pre-step snapshot',
+      ],
+    });
   });
 
   it('rolls back a failed step: the halted run report is the rollback input', async () => {

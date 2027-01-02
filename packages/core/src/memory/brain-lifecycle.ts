@@ -25,7 +25,7 @@ import type { PruneSweepReceipt, PruneSweepResult } from './brain-maintenance.js
 import type { BrainConsolidationObservationRow } from './brain-row-types.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
 import { EDGE_TYPES } from './edge-types.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 
 /** Result from applying temporal decay. */
 export interface DecayResult {
@@ -479,8 +479,7 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         nativeDb.prepare(`
           SELECT id, citation_count, quality_score, verified
           FROM ${table}
-          WHERE memory_tier = 'short'
-            AND invalid_at IS NULL
+          WHERE memory_tier = 'short'${memoryEligibilityClause(kind)}
             AND ${dateCol} < ?${notAuto}
             AND (
               citation_count >= 3
@@ -527,8 +526,7 @@ export async function runTierPromotion(projectRoot: string): Promise<PromotionRe
         nativeDb.prepare(`
           SELECT id, citation_count, quality_score, verified
           FROM ${table}
-          WHERE memory_tier = 'medium'
-            AND invalid_at IS NULL
+          WHERE memory_tier = 'medium'${memoryEligibilityClause(kind)}
             AND ${dateCol} < ?${notAuto}
             AND (citation_count >= 5 OR verified = 1)
         `),
@@ -712,8 +710,7 @@ export async function promoteObservationsToTyped(
           o.memory_tier,
           o.invalid_at
         FROM brain_observations o
-        WHERE o.invalid_at IS NULL
-          AND (o.memory_tier IS NULL OR o.memory_tier != 'long')
+        WHERE (o.memory_tier IS NULL OR o.memory_tier != 'long')${memoryEligibilityClause('observations', 'o')}
           AND NOT EXISTS (
             SELECT 1 FROM brain_promotion_log p
             WHERE p.observation_id = o.id
@@ -841,6 +838,12 @@ export interface RunConsolidationOptions {
    * result's `stoppedBefore` names the step and the reason.
    */
   shouldStop?: () => string | null;
+  /**
+   * Whether Step 10 may call the configured AI model. Default true; a run nobody
+   * started sets false, because it would spend money and send memory text to a
+   * provider without anyone asking for it (T15926).
+   */
+  callModels?: boolean;
 }
 
 /** Extended result returned by runConsolidation. */
@@ -1417,7 +1420,11 @@ export async function runConsolidation(
   // except a SleepMergeAbortedError (T14653).
   try {
     const { runSleepConsolidation } = await import('./sleep-consolidation.js');
-    const sleepResult = await runSleepConsolidation(projectRoot);
+    const sleepResult = await runSleepConsolidation(
+      projectRoot,
+      undefined,
+      options.callModels !== false,
+    );
     result.sleepConsolidation = {
       ran: sleepResult.ran,
       degraded: sleepResult.degraded,
@@ -1562,7 +1569,7 @@ export async function fulfillPromotionLog(projectRoot: string): Promise<AutoExtr
       nativeDb.prepare(
         `SELECT id, type, title, narrative, created_at, citation_count
          FROM brain_observations
-         WHERE id IN (${placeholders}) AND invalid_at IS NULL`,
+         WHERE id IN (${placeholders})${memoryEligibilityClause('observations')}`,
       ),
       ...obsIds,
     );

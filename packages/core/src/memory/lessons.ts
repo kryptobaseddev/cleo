@@ -18,6 +18,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import type { ResumeBoard } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { CleoError } from '../errors.js';
+import { memoryEligibilityClause } from './eligibility.js';
 
 /** Longest one-line rule a lesson title may hold. */
 export const LESSON_RULE_MAX = 200;
@@ -59,7 +60,7 @@ export function lessonRuleError(title: string | undefined): string | null {
 }
 
 const CURRENT_LESSONS = `FROM main.brain_observations
-  WHERE type = 'lesson' AND invalid_at IS NULL
+  WHERE type = 'lesson'${memoryEligibilityClause('observations')}
   ORDER BY created_at DESC, id DESC LIMIT ?`;
 
 /**
@@ -97,6 +98,8 @@ function preview(row: Record<string, SQLOutputValue>) {
  * Read a bounded project preview by explicit context, link or whole task id.
  *
  * @remarks Match private incident text in SQLite without returning it to the board.
+ * A whole task ID must occur in one column because the fields are joined with a space.
+ * Check the live columns first. FTS5 can miss IDs next to non-ASCII letters or after a missed update.
  *
  * @param db - The open project connection.
  * @param taskId - The live focus, continuation or first task on the board.
@@ -118,12 +121,12 @@ export function readTaskMemoryPreview(
   for (const type of ['decision', 'lesson'] as const) {
     const source =
       type === 'decision'
-        ? `SELECT id, decision AS title, decision || ' ' || rationale AS body,
+        ? `SELECT id, decision AS title, rationale AS detail,
            context_task_id AS task, context_epic_id AS epic, created_at,
            confirmation_state = 'proposed' AS proposed,
            superseded_by IS NOT NULL OR confirmation_state = 'superseded' AS superseded
          FROM main.brain_decisions WHERE (invalid_at IS NULL OR superseded_by IS NOT NULL)`
-        : `SELECT id, title, title || ' ' || COALESCE(narrative, '') AS body,
+        : `SELECT id, title, COALESCE(narrative, '') AS detail,
            NULL AS task, NULL AS epic, created_at, 0 AS proposed, superseded_by IS NOT NULL AS superseded
          FROM main.brain_observations WHERE type = 'lesson' AND (invalid_at IS NULL OR superseded_by IS NOT NULL)`;
     const rows = db
@@ -135,9 +138,11 @@ export function readTaskMemoryPreview(
         SELECT id, title, proposed, superseded, created_at,
           CASE
             WHEN task = :task OR epic = :task OR id IN (SELECT memory_id FROM links WHERE task_id = :task)
-              OR (' ' || body || ' ') GLOB :taskMention THEN 1
+              OR (:taskMention IS NOT NULL AND (INSTR(title, :task) OR INSTR(detail, :task))
+                  AND (' ' || title || ' ' || detail || ' ') GLOB :taskMention) THEN 1
             WHEN epic = :epic OR task = :epic OR id IN (SELECT memory_id FROM links WHERE task_id = :epic)
-              OR (' ' || body || ' ') GLOB :epicMention THEN 2
+              OR (:epicMention IS NOT NULL AND (INSTR(title, :epic) OR INSTR(detail, :epic))
+                  AND (' ' || title || ' ' || detail || ' ') GLOB :epicMention) THEN 2
           END AS relevance
         FROM candidates
       )
@@ -218,7 +223,7 @@ export async function requireCurrentLesson(
       .prepare("SELECT * FROM main.brain_observations WHERE id = ? AND type = 'lesson'")
       .get(id);
     if (!row) continue;
-    if (row.invalid_at === null) return store;
+    if (row.invalid_at === null && row.superseded_by === null) return store;
     // @sync-invariant none:input-shape a stale lesson id is refused before any write
     throw lessonRetiredError(id, row.superseded_by);
   }

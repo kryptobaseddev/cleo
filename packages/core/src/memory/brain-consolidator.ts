@@ -237,6 +237,7 @@ export async function detectContradictions(projectRoot: string): Promise<Contrad
     defaultContradictionReceiptPath,
     penaliseContradictionsWithReceipt,
   } = await import('./contradiction-penalty.js');
+  const { memoryEligibilityClause } = await import('./eligibility.js');
 
   const results: ContradictionResult[] = [];
   const planned: ContradictionPenalty[] = [];
@@ -255,8 +256,7 @@ export async function detectContradictions(projectRoot: string): Promise<Contrad
         nativeDb.prepare(`
           SELECT id, COALESCE(${textCol}, '') AS text, quality_score, updated_at
           FROM ${table}
-          WHERE invalid_at IS NULL
-            AND verified = 1
+          WHERE verified = 1${memoryEligibilityClause(table)}
           LIMIT 200
         `),
       );

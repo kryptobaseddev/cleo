@@ -34,15 +34,7 @@
  * @epic T14451
  */
 
-import { type ChildProcess, spawn } from 'node:child_process';
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OrcaExecutionBackend } from '@cleocode/adapters/orca-execution';
@@ -65,8 +57,9 @@ import {
   runOrcaFixture,
 } from '../../../../adapters/src/__tests__/orca-execution-fixture.js';
 import { requireSpawnSession } from '../../spawn/agent-identity.js';
+import { runRacingChildren } from '../../store/__tests__/race-store-children.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
-import { resetDbState } from '../../store/sqlite.js';
+import { getDbPath, resetDbState } from '../../store/sqlite.js';
 import { launchOrcaWorker } from '../orca-execution.js';
 import { listWorkerRecords, type WorkerRecord } from '../worker-records.js';
 
@@ -82,12 +75,6 @@ if (DIST_MISSING) {
       '(run `pnpm --filter @cleocode/adapters... run build`).\n',
   );
 }
-
-/** Bound on each child's lifetime. */
-const CHILD_TIMEOUT_MS = 45_000;
-
-/** Bound on every barrier wait; below the lifetime so a stuck child reports its barrier. */
-const BARRIER_TIMEOUT_MS = 20_000;
 
 /** The reservation fence in `recordWorker`: another process won the predecessor. */
 const RESERVATION_REFUSAL = 'Orca retry reservation lost; no new launch is authorized.';
@@ -111,14 +98,6 @@ const CUSTODY_REFUSALS: readonly string[] = [
   'Orca predecessor changed; reload its exact worker record before retry.',
   RESERVATION_REFUSAL,
 ];
-
-/** One child's exit and output. */
-interface ChildOutcome {
-  readonly code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
 
 /** The result a child prints after its retry. */
 interface RetryResult {
@@ -154,7 +133,7 @@ const CHILD = `
   const { pathToFileURL } = require('node:url');
   const env = process.env;
   const responses = JSON.parse(fs.readFileSync(env.ORCA_RESPONSES, 'utf8'));
-  const limit = Number(env.BARRIER_TIMEOUT_MS);
+  const limit = 20_000;
   const waitFor = (files) => new Promise((res, rej) => {
     const deadline = Date.now() + limit;
     const tick = () => {
@@ -191,13 +170,21 @@ const CHILD = `
       pathToFileURL(path.join(path.dirname(env.ORCA_EXECUTION_DIST), 'worker-records.js')).href
     );
     await listWorkerRecords(env.PROJECT_ROOT);
-    fs.writeFileSync(path.join(env.READY_DIR, String(process.pid)), '');
-    await waitFor([env.GO_FILE]);
+    await waitForGo();
     const role = env.ROLE || 'free';
     if (env.ROLE) {
       // Park inside the reservation transaction, just before the CAS, until
       // both processes are there.
       setRetryReservationProbe(() => {
+        if (env.UNRELATED_WRITE) {
+          // Invalidate even the latest reader's WAL snapshot without changing custody.
+          const other = new (require('node:sqlite').DatabaseSync)(env.UNRELATED_WRITE);
+          try {
+            other.exec('CREATE TABLE unrelated_write (id INTEGER)');
+          } finally {
+            other.close();
+          }
+        }
         fs.writeFileSync(marker(role), '');
         waitForSync([marker('first'), marker('second')]);
       });
@@ -235,62 +222,9 @@ const CHILD = `
   );
 `;
 
-/** Spawn one child per env, release them together once all are ready, collect outcomes. */
-async function raceChildren(
-  childEnvs: readonly NodeJS.ProcessEnv[],
-  workDir: string,
-): Promise<ChildOutcome[]> {
-  const readyDir = join(workDir, 'ready');
-  const goFile = join(workDir, 'go');
-  mkdirSync(readyDir, { recursive: true });
-  const procs: ChildProcess[] = [];
-  const outcomes = childEnvs.map(
-    (env) =>
-      new Promise<ChildOutcome>((res) => {
-        const child = spawn(process.execPath, ['-e', CHILD], {
-          cwd: workDir,
-          env: {
-            ...env,
-            READY_DIR: readyDir,
-            GO_FILE: goFile,
-            BARRIER_TIMEOUT_MS: String(BARRIER_TIMEOUT_MS),
-          },
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: CHILD_TIMEOUT_MS,
-        });
-        procs.push(child);
-        let stdout = '';
-        let stderr = '';
-        child.stdout?.on('data', (d: Buffer) => {
-          stdout += d.toString();
-        });
-        child.stderr?.on('data', (d: Buffer) => {
-          stderr += d.toString();
-        });
-        child.on('close', (code, signal) => res({ code, signal, stdout, stderr }));
-      }),
-  );
-  const deadline = Date.now() + CHILD_TIMEOUT_MS;
-  while (readdirSync(readyDir).length < childEnvs.length) {
-    if (Date.now() > deadline) {
-      for (const c of procs) c.kill();
-      throw new Error('children never became ready');
-    }
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  writeFileSync(goFile, '');
-  const settled = await Promise.all(outcomes);
-  for (const o of settled) {
-    if (o.code !== 0) {
-      throw new Error(`child failed (code ${o.code}, signal ${o.signal}): ${o.stderr}`);
-    }
-  }
-  return settled;
-}
-
 /** The last JSON line a child printed. */
-function lastJson(outcome: ChildOutcome): RetryResult {
-  const lines = outcome.stdout.trim().split('\n');
+function lastJson(stdout: string): RetryResult {
+  const lines = stdout.trim().split('\n');
   return JSON.parse(lines[lines.length - 1] ?? '{}') as RetryResult;
 }
 
@@ -396,6 +330,8 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
       childEnv: {
         ...process.env,
         PROJECT_ROOT: env.tempDir,
+        ROLE: undefined,
+        UNRELATED_WRITE: undefined,
         RECORD_ID: predecessor.recordId,
         ORCA_RESPONSES: responsesFile,
         LAUNCH_LOG: launchLog,
@@ -414,7 +350,7 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
   ): Promise<{ winner: RetryResult; loser: RetryResult }> {
     const winners = results.filter((r) => r.ok);
     const losers = results.filter((r) => !r.ok);
-    expect(winners).toHaveLength(1);
+    expect(winners, JSON.stringify(results)).toHaveLength(1);
     expect(losers).toHaveLength(1);
     const winner = winners[0] as RetryResult;
     const loser = losers[0] as RetryResult;
@@ -449,19 +385,32 @@ describe.skipIf(DIST_MISSING)('Orca retry reservation — real processes (T14494
     1, 2, 3,
   ])('free race %i: two processes retry one Dispatch at once; exactly one reserves and launches', async (round) => {
     const { predecessor, childEnv, workDir, launchLog } = await prepareRace(`free-${round}`);
-    const outcomes = await raceChildren([childEnv, childEnv], workDir);
+    const outcomes = await runRacingChildren(
+      [childEnv, childEnv].map((env) => ({ script: CHILD, env })),
+      workDir,
+    );
     const { loser } = await expectSingleReservation(outcomes.map(lastJson), launchLog, predecessor);
     expect(CUSTODY_REFUSALS, `loser errcodes ${JSON.stringify(loser.errcodes)}`).toContain(
       loser.message,
     );
   }, 90_000);
 
-  it('staged race: both processes park at the reservation CAS; exactly one UPDATE wins', async () => {
+  it.each([
+    false,
+    true,
+  ])('staged race: both processes park at the reservation CAS; exactly one UPDATE wins (unrelated write: %s)', async (interfere) => {
     const { predecessor, childEnv, workDir, launchLog } = await prepareRace('staged');
-    const outcomes = await raceChildren(
+    const outcomes = await runRacingChildren(
       [
-        { ...childEnv, ROLE: 'first' },
-        { ...childEnv, ROLE: 'second' },
+        { script: CHILD, env: { ...childEnv, ROLE: 'first' } },
+        {
+          script: CHILD,
+          env: {
+            ...childEnv,
+            ROLE: 'second',
+            UNRELATED_WRITE: interfere ? getDbPath(env.tempDir) : undefined,
+          },
+        },
       ],
       workDir,
     );

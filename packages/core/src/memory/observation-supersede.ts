@@ -16,6 +16,10 @@
  *   the first write. {@link rollbackObservationSupersede} restores that image
  *   and deletes the rows the run created (`cleo memory supersede-rollback`).
  *
+ * {@link repairObservationLinks} repairs the rows whose successor is missing or loops
+ * (T16390) or that lack only an end date (T16458), in either store, and leaves a receipt that
+ * the same rollback reads.
+ *
  * Modelled on the receipted repairs of `cleo doctor knowledge` and the
  * auto-row quarantine receipt (memory/auto-row-quarantine.ts).
  *
@@ -25,17 +29,25 @@
  * @task T13061
  */
 
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type {
+  ObservationLinkChange,
+  ObservationLinkChoices,
+  ObservationLinkRepairResult,
+} from '@cleocode/contracts/knowledge-health';
 import { z } from 'zod';
 import { writeJsonFileAtomic } from '../store/file-utils.js';
 import {
+  inGlobalCaptureFrame,
+  inProjectCaptureFrame,
   type ObservationSupersedeImage,
   type ObservationSupersedeLink,
   readObservationSupersedeImages,
   restoreObservationSupersedesNative,
   supersedeObservationsNative,
+  writeObservationLinksNative,
 } from '../store/memory-accessor.js';
 
 /** What retired the observations. */
@@ -61,6 +73,19 @@ export interface ObservationSupersedeReceipt {
   applied?: ObservationSupersedeLink[];
 }
 
+/** Durable record of one repair of broken links (T16390), written before its first write. */
+interface ObservationLinkReceipt {
+  version: 1;
+  kind: 'links';
+  store: ObservationLinkRepairResult['store'];
+  repairedAt: string;
+  /** Who applied it, as the caller says. */
+  actor: string;
+  /** `started` until the repair committed, then `complete`. */
+  status: 'started' | 'complete';
+  changes: ObservationLinkChange[];
+}
+
 /** Error with a stable code for the CLI envelope. */
 export class ObservationSupersedeError extends Error {
   /**
@@ -68,7 +93,7 @@ export class ObservationSupersedeError extends Error {
    * @param message - Human-readable explanation.
    */
   constructor(
-    readonly code: 'E_SUPERSEDE_RECEIPT',
+    readonly code: 'E_SUPERSEDE_RECEIPT' | 'E_SUPERSEDE_LINKS' | 'E_SUPERSEDE_ROLLBACK',
     message: string,
   ) {
     super(message);
@@ -90,7 +115,7 @@ export class ObservationSupersedeError extends Error {
  */
 export function defaultSupersedeReceiptPath(
   projectRoot: string,
-  kind: ObservationSupersedeKind,
+  kind: ObservationSupersedeKind | 'links',
   supersededAt: string,
 ): string {
   return join(
@@ -103,7 +128,10 @@ export function defaultSupersedeReceiptPath(
 }
 
 /** Write a receipt atomically, creating its directory. */
-function writeReceipt(path: string, receipt: ObservationSupersedeReceipt): void {
+function writeReceipt(
+  path: string,
+  receipt: ObservationSupersedeReceipt | ObservationLinkReceipt,
+): void {
   mkdirSync(dirname(path), { recursive: true });
   writeJsonFileAtomic(path, receipt);
 }
@@ -155,6 +183,120 @@ export async function supersedeWithReceipt(
   return complete;
 }
 
+/** Run one write on the named store, in one transaction that syncs as one. */
+function inStore<T>(
+  store: ObservationLinkReceipt['store'],
+  projectRoot: string,
+  write: (db: DatabaseSync) => T,
+): Promise<T> {
+  return store === 'global'
+    ? inGlobalCaptureFrame(write)
+    : inProjectCaptureFrame(projectRoot, write);
+}
+
+/**
+ * Preview or apply the caller's choices for observations hidden behind a successor that is
+ * missing or loops (T16390). An apply checks every row again inside its one transaction and
+ * changes all of them or none. No row is deleted and no text is written.
+ *
+ * @param projectRoot - Project whose store, or whose backups folder for the global store, is used.
+ * @param options - The store, the choices, and `actor` to apply; without it nothing is written.
+ *   While received changes wait to be applied, an apply brings a row whose successor is
+ *   missing back only with `confirmMissing`: that successor may be among them.
+ * @returns The changed rows before and after, their number, and the receipt of an apply, which
+ *   names every row.
+ * @throws ObservationSupersedeError when a row is not broken or a successor is not current.
+ * @example
+ * ```ts
+ * await repairObservationLinks(root, { store: 'project', choices: [{ id: 'O-1', choice: 'end' }] });
+ * ```
+ */
+export async function repairObservationLinks(
+  projectRoot: string,
+  options: {
+    store: ObservationLinkRepairResult['store'];
+    choices: ObservationLinkChoices;
+    actor?: string;
+    confirmMissing?: boolean;
+  },
+): Promise<ObservationLinkRepairResult> {
+  const { store, choices, actor } = options;
+  const { MAX_LISTED_UNDATED, planObservationLinkRepairs } = await import('./supersede-repair.js');
+  const { unappliedCount } = await import('../store/sync/inbox.js');
+  const repairedAt = new Date().toISOString();
+  const planOn = (db: DatabaseSync): ObservationLinkChange[] => {
+    const plan = planObservationLinkRepairs(db, choices, repairedAt);
+    // @sync-invariant none:input-shape a row that is not broken refuses the whole repair before any write
+    if (!plan.ok) throw new ObservationSupersedeError('E_SUPERSEDE_LINKS', plan.reason);
+    return plan.changes;
+  };
+  /** The rows to print: all the caller named, or the first of a bulk repair. */
+  const listed = (
+    changes: ObservationLinkChange[],
+    where: string,
+  ): Pick<ObservationLinkRepairResult, 'total' | 'changes' | 'note'> =>
+    choices === 'end-date' && changes.length > MAX_LISTED_UNDATED
+      ? {
+          total: changes.length,
+          changes: changes.slice(0, MAX_LISTED_UNDATED),
+          note: `Only the first ${MAX_LISTED_UNDATED} of ${changes.length} rows are shown. ${where}`,
+        }
+      : { total: changes.length, changes };
+  const { resolveDualScopeDbPath } = await import('../store/dual-scope-db.js');
+  const path = resolveDualScopeDbPath(store, projectRoot);
+  if (!existsSync(path))
+    // @sync-invariant none:local-only a store that does not exist is not created
+    throw new ObservationSupersedeError('E_SUPERSEDE_LINKS', `There is no ${store} store yet.`);
+  if (actor === undefined) {
+    const { openCleoDbSnapshot } = await import('../store/open-cleo-db.js');
+    const snapshot = openCleoDbSnapshot(path, { readOnly: true, applyPragmas: false });
+    try {
+      return {
+        dryRun: true,
+        store,
+        ...listed(planOn(snapshot.db), 'The receipt of an apply names all of them.'),
+      };
+    } finally {
+      snapshot.close();
+    }
+  }
+  const receiptPath = defaultSupersedeReceiptPath(projectRoot, 'links', repairedAt);
+  const receipt = await inStore(store, projectRoot, (db) => {
+    const changes = planOn(db);
+    const early = changes.filter(
+      ({ warning, after }) => warning && after.supersededBy === null && after.invalidAt === null,
+    );
+    const waiting = early.length > 0 && !options.confirmMissing ? unappliedCount(db) : 0;
+    if (waiting > 0)
+      // @sync-invariant none:local-only a restore waits for received changes unless the caller confirms it
+      throw new ObservationSupersedeError(
+        'E_SUPERSEDE_LINKS',
+        `${waiting} received sync change(s) are not applied yet, and the missing successor of ${early.map(({ id }) => id).join(', ')} may be among them. Nothing was changed. Run cleo cloud status, sync, then try again; or add --confirm-missing to restore anyway.`,
+      );
+    const started: ObservationLinkReceipt = {
+      version: 1,
+      kind: 'links',
+      store,
+      repairedAt,
+      actor,
+      status: 'started',
+      changes,
+    };
+    writeReceipt(receiptPath, started);
+    if (writeObservationLinksNative(db, changes).length !== changes.length)
+      // @sync-invariant none:local-only a row that did not change rolls the whole repair back
+      throw new ObservationSupersedeError('E_SUPERSEDE_LINKS', 'Not every row changed.');
+    return started;
+  });
+  writeReceipt(receiptPath, { ...receipt, status: 'complete' });
+  return {
+    dryRun: false,
+    store,
+    ...listed(receipt.changes, 'The receipt names all of them.'),
+    receipt: receiptPath,
+  };
+}
+
 const linkSchema = z.object({ id: z.string(), survivorId: z.string() });
 const receiptSchema = z.object({
   version: z.literal(1),
@@ -175,8 +317,22 @@ const receiptSchema = z.object({
   applied: z.array(linkSchema).optional(),
 });
 
+const linkStateSchema = z.object({
+  supersededBy: z.string().nullable(),
+  invalidAt: z.string().nullable(),
+});
+const linkReceiptSchema = z.object({
+  version: z.literal(1),
+  kind: z.literal('links'),
+  store: z.enum(['project', 'global']),
+  repairedAt: z.string(),
+  actor: z.string(),
+  status: z.enum(['started', 'complete']),
+  changes: z.array(z.object({ id: z.string(), before: linkStateSchema, after: linkStateSchema })),
+});
+
 /** Read and validate a receipt. */
-function readReceipt(path: string): ObservationSupersedeReceipt {
+function readReceipt(path: string): ObservationSupersedeReceipt | ObservationLinkReceipt {
   let json: unknown;
   try {
     json = JSON.parse(readFileSync(path, 'utf8'));
@@ -187,7 +343,7 @@ function readReceipt(path: string): ObservationSupersedeReceipt {
       `Cannot read supersede receipt ${path}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  const parsed = receiptSchema.safeParse(json);
+  const parsed = z.union([receiptSchema, linkReceiptSchema]).safeParse(json);
   if (!parsed.success) {
     // @sync-invariant none:input-shape a malformed receipt is refused before any write
     throw new ObservationSupersedeError('E_SUPERSEDE_RECEIPT', `Not a supersede receipt: ${path}`);
@@ -201,12 +357,14 @@ function readReceipt(path: string): ObservationSupersedeReceipt {
  * survivors return the citations they received, and rows the run created are
  * deleted. Idempotent; a receipt left `started` by a crash rolls back too
  * (every planned link is tried, and only rows carrying the run's pointer and
- * timestamp change).
+ * timestamp change). A receipt of {@link repairObservationLinks} puts both columns of its
+ * rows back, except where one was changed again since: those are named in `skipped`.
  *
  * @param projectRoot - Project whose brain the run changed.
  * @param receiptPath - The receipt the run wrote.
- * @returns Rows restored and created rows deleted.
- * @throws ObservationSupersedeError when the receipt is unreadable or malformed.
+ * @returns Rows restored, created rows deleted, and for a link repair the rows left alone.
+ * @throws ObservationSupersedeError when the receipt is unreadable or malformed, or when a
+ *   link repair has no row left to take back.
  * @example
  * ```ts
  * await rollbackObservationSupersede(root, '.cleo/backups/brain-supersede/dedup-….json');
@@ -215,8 +373,26 @@ function readReceipt(path: string): ObservationSupersedeReceipt {
 export async function rollbackObservationSupersede(
   projectRoot: string,
   receiptPath: string,
-): Promise<{ restored: number; deleted: number }> {
+): Promise<{ restored: number; deleted: number; skipped?: string[] }> {
   const receipt = readReceipt(receiptPath);
+  if (receipt.kind === 'links') {
+    const undo = receipt.changes.map(({ id, before, after }) => ({
+      id,
+      before: after,
+      after: before,
+    }));
+    const restored = await inStore(receipt.store, projectRoot, (db) =>
+      writeObservationLinksNative(db, undo),
+    );
+    const skipped = undo.map(({ id }) => id).filter((id) => !restored.includes(id));
+    if (restored.length === 0)
+      // @sync-invariant none:local-only an undo that finds no row as the repair left it changed nothing
+      throw new ObservationSupersedeError(
+        'E_SUPERSEDE_ROLLBACK',
+        `Nothing was taken back: no row still is as the repair left it (${skipped.join(', ')}).`,
+      );
+    return { restored: restored.length, deleted: 0, skipped };
+  }
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
   await getBrainDb(projectRoot);
   const nativeDb = getBrainNativeDb(projectRoot);

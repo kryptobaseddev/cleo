@@ -21,7 +21,17 @@
 
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import type {
   PathExistsInput,
@@ -156,7 +166,7 @@ export async function readJson<T>(path: string): Promise<T> {
  * parent directories by default. Accepts UTF-8 text or raw bytes
  * (binary-safe, byte length reported in the result).
  *
- * @param input - {@link WriteFileInput} (absolute path + content + createDirs).
+ * @param input - {@link WriteFileInput} (absolute path + content + createDirs + mode).
  * @returns the path and the number of bytes written.
  */
 export async function writeFileAtomic(input: WriteFileInput): Promise<WriteFileResult> {
@@ -170,7 +180,9 @@ export async function writeFileAtomic(input: WriteFileInput): Promise<WriteFileR
       : input.content.byteLength;
   const tmpPath = join(dir, `${basename(input.path)}.tmp.${process.pid}.${randomUUID()}`);
   try {
-    await writeFile(tmpPath, input.content);
+    // Created with the mode, less the umask; chmod then restores any bit the umask took.
+    await writeFile(tmpPath, input.content, { mode: input.mode });
+    if (input.mode !== undefined) await chmod(tmpPath, input.mode);
     await rename(tmpPath, input.path);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {

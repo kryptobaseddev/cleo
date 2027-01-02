@@ -68,4 +68,22 @@ describe('incoming-blob embedding is hoisted out of the candidate loop', () => {
     // And the total is 1 + N, not 2N.
     expect(embedCalls).toHaveLength(1 + CANDIDATES);
   });
+
+  it('says when the count limit made it compare the rest by letters (T16150)', async () => {
+    const { checkDuplicates } = await import('../duplicate-detector.js');
+    const check = (count: number) => {
+      const tasks = Array.from({ length: count }, (_, i) => ({
+        id: `T${1000 + i}`,
+        title: `Candidate task number ${i}`,
+        description: '',
+        status: 'pending',
+      }));
+      const accessor = { queryTasks: async () => ({ tasks, total: count }) };
+      return checkDuplicates('New', '', accessor as Parameters<typeof checkDuplicates>[2]);
+    };
+    expect(await check(25)).not.toHaveProperty('vectorUnavailable');
+    expect(await check(26)).toMatchObject({
+      vectorUnavailable: 'the limit of 25 tasks was reached',
+    });
+  });
 });

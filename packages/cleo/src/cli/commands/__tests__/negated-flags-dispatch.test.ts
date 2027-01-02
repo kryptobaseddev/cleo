@@ -133,6 +133,13 @@ describe('cleo safestop --no-session-end', () => {
     await runParsed(safestopCommand, [], ['--reason', 'ctx']);
     expect(dispatchedParams()['noSessionEnd']).toBe(false);
   });
+
+  it('T16408: --handoff without --reason reaches the operation, and a bare call does not', async () => {
+    await runParsed(safestopCommand, [], []);
+    expect(mockDispatchFromCli).not.toHaveBeenCalled();
+    await runParsed(safestopCommand, [], ['--handoff', 'note']);
+    expect(dispatchedParams()).toMatchObject({ handoff: 'note', noSessionEnd: false });
+  });
 });
 
 describe('cleo relates list --no-depends', () => {

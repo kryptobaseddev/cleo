@@ -1,5 +1,5 @@
 /**
- * REQ-ID acceptance gate operations for `cleo req add|list|migrate`.
+ * REQ-ID acceptance gate operations for `cleo req add|replace|move|list|migrate`.
  *
  * Each operation reads/writes the `Task.acceptance` mixed array
  * (`(string | AcceptanceGate)[]`) via the DataAccessor without touching
@@ -15,6 +15,8 @@ import { acceptanceGateSchema } from '@cleocode/contracts/acceptance-gate-schema
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { TERMINAL_TASK_STATUSES } from '@cleocode/contracts/status-registry.js';
 import { CleoError } from '../errors.js';
+import { pushWarning } from '../output.js';
+import { acceptanceOfRows } from '../store/converters.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
@@ -87,7 +89,9 @@ async function loadTask(accessor: DataAccessor, taskId: string) {
       fix: `Run 'cleo find "${taskId}"' to verify the task ID`,
     });
   }
-  return task;
+  // The rows decide: a list written back from a text that lacks one would delete it (T16188).
+  const acceptance = acceptanceOfRows(task.acceptance ?? [], await accessor.getAcRows(taskId));
+  return { ...task, acceptance: [...acceptance] };
 }
 
 async function persistAcceptanceProjection(
@@ -199,6 +203,26 @@ function heuristicClassify(text: string, reqId: string): MigrationProposal['prop
   };
 }
 
+/**
+ * Warn when a stored vitest gate can never be proven by merged CI (T16394): the
+ * merge sweep would leave its task open until someone runs the gate. Only a
+ * project that lets CI satisfy evidence is told.
+ */
+async function warnIfCiCannotProve(projectRoot: string, gate: AcceptanceGate): Promise<void> {
+  if (gate.kind !== 'test' || !/\bvitest\b/.test([gate.command, ...(gate.args ?? [])].join(' ')))
+    return;
+  const { typedGateCiObstacle } = await import('./typed-gate-ci.js');
+  const obstacle = typedGateCiObstacle(gate);
+  if (!obstacle) return;
+  const { readCiSatisfies } = await import('../release/ci-evidence.js');
+  if (!readCiSatisfies(projectRoot)) return;
+  pushWarning({
+    // @sync-invariant none:local-only a hint after the write; nothing is refused
+    code: 'W_GATE_NOT_PROVABLE_BY_CI',
+    message: `Merged CI cannot prove gate "${gate.req ?? gate.description}", so its task waits for a local run: ${obstacle}.`,
+  });
+}
+
 // ─── Public operations ────────────────────────────────────────────────────────
 
 /**
@@ -237,10 +261,11 @@ export async function reqAdd(
   accessor?: DataAccessor,
 ): Promise<{ task: { id: string; acceptance: AcceptanceItem[] } }> {
   const validated = validateGate(gate);
+  if (validated.req) refuseOrdinalName(validated.req);
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
   const acc = accessor ?? (await getTaskAccessor(projectRoot));
-  return acc.transaction(async (tx) => {
+  const result = await acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
 
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
@@ -266,6 +291,8 @@ export async function reqAdd(
 
     return { task: { id: taskId, acceptance: updated } };
   });
+  await warnIfCiCannotProve(projectRoot, validated);
+  return result;
 }
 
 /** Result of {@link reqReplace}. */
@@ -283,12 +310,11 @@ export interface ReqReplaceResult {
 }
 
 /**
- * Replace the typed gate that carries `req` with `gate`, in place (T12988).
+ * Replace a typed gate by REQ-ID or give an unnamed gate its first ID by AC number.
  *
  * @remarks
- * The gate keeps its index, its AC row (id and ordinal: a REQ-ID row's id
- * derives from the REQ-ID, `evidenceBoundSourceKey`) and therefore its
- * evidence bindings, which go stale rather than being re-pointed: typed results
+ * The gate keeps its index, stored ordinal, UID and evidence bindings.
+ * Assigning its first REQ-ID changes the derived row ID. Typed results
  * and criterion links are pinned to the criterion text hash, so the replaced
  * gate must be verified again. The superseded gate is kept as an AC history row
  * (reason `replace`) and in the task audit row, with its last typed result. In
@@ -297,8 +323,8 @@ export interface ReqReplaceResult {
  *
  * @param projectRoot - Absolute path to the project root.
  * @param taskId - Target task ID.
- * @param req - REQ-ID of the gate to replace.
- * @param gate - The new gate. Its `req` must be absent or equal `req`.
+ * @param req - Existing REQ-ID or the stored AC number of an unnamed gate.
+ * @param gate - Supply a unique `req` for an unnamed gate. Otherwise omit it or repeat the ID.
  * @param options - `reason` for a locked stage; `accessor` for tests.
  * @returns The committed acceptance array and the superseded gate.
  * @throws CleoError E_NOT_FOUND for an unknown task or REQ-ID, E_VALIDATION for
@@ -319,25 +345,69 @@ export async function reqReplace(
   gate: AcceptanceGate,
   options: { reason?: string; accessor?: DataAccessor } = {},
 ): Promise<ReqReplaceResult> {
-  const reqId = req.trim();
-  if (gate.req !== undefined && gate.req !== reqId) {
-    // @sync-invariant none:input-shape a gate naming another REQ-ID is refused before any read; nothing is written
-    throw new CleoError(
-      ExitCode.VALIDATION_ERROR,
-      `Gate JSON names REQ-ID "${gate.req}", but it replaces "${reqId}"`,
-      { fix: `Set "req":"${reqId}" in the gate JSON, or omit it` },
-    );
-  }
+  const selector = req.trim();
+  const ordinal = /^AC([1-9]\d*)$/i.exec(selector)?.[1];
+  const reqId = gate.req === undefined ? selector : gate.req;
   const validated = validateGate({ ...gate, req: reqId });
   refuseArgsInCmd(validated, projectRoot);
   refuseUncountableMinCount(validated);
   const acc = options.accessor ?? (await getTaskAccessor(projectRoot));
-  return acc.transaction(async (tx) => {
+  const result = await acc.transaction(async (tx) => {
     const task = await loadTask(acc, taskId);
     const existing = (task.acceptance ?? []) as AcceptanceItem[];
-    const index = existing.findIndex(
-      (item): item is AcceptanceGate => typeof item === 'object' && item.req === reqId,
-    );
+    const rows = await tx.getAcRows(taskId);
+    const named = existing.findIndex((item) => typeof item === 'object' && item.req === selector);
+    // Rows are ordered by stored ordinal, with gaps after a criterion moves.
+    const position = ordinal ? rows.findIndex((row) => String(row.ordinal) === ordinal) : -1;
+    const naming = ordinal !== undefined && named < 0;
+    const index = naming ? position : named;
+    if (position >= 0 && !(named >= 0 && gate.req === selector)) {
+      const legacy = existing.find(
+        (item, i): item is AcceptanceGate =>
+          i !== position &&
+          typeof item === 'object' &&
+          item.req?.trim().toUpperCase() === selector.toUpperCase(),
+      );
+      if (legacy) {
+        // @sync-invariant none:input-shape an AC alias cannot silently select a different legacy gate
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `Ambiguous ${selector} on ${taskId}: a different gate has REQ-ID "${legacy.req}"`,
+          {
+            fix: `For the legacy gate use ${legacy.req} and repeat "req":"${legacy.req}". Check cleo show ${taskId} --full before selecting another gate.`,
+          },
+        );
+      }
+    }
+    if (naming) {
+      if (!gate.req?.trim() || gate.req !== gate.req.trim()) {
+        // @sync-invariant none:input-shape naming a gate requires an explicit nonblank REQ-ID
+        throw new CleoError(ExitCode.VALIDATION_ERROR, `Naming ${selector} requires a new REQ-ID`, {
+          fix: 'Set "req" in the gate JSON to a unique ID such as "HOOK-01" without surrounding spaces',
+        });
+      }
+      refuseOrdinalName(reqId);
+      const target = existing[index];
+      if (
+        typeof target !== 'object' ||
+        target.req?.trim() ||
+        existing.some((item) => typeof item === 'object' && item.req?.trim() === reqId)
+      ) {
+        // @sync-invariant none:input-shape only an unnamed typed gate can acquire an unused name
+        throw new CleoError(
+          ExitCode.VALIDATION_ERROR,
+          `Cannot assign REQ-ID "${reqId}" to ${selector} on ${taskId}. Choose an unnamed gate and an unused REQ-ID.`,
+          { fix: `Run cleo show ${taskId} --full. Replace named gates by their existing REQ-ID.` },
+        );
+      }
+    } else if (reqId !== selector) {
+      // @sync-invariant none:input-shape replacing a named gate cannot rename it
+      throw new CleoError(
+        ExitCode.VALIDATION_ERROR,
+        `Gate JSON names REQ-ID "${gate.req}", but it replaces "${selector}"`,
+        { fix: `Set "req":"${selector}" in the gate JSON, or omit it` },
+      );
+    }
     if (index < 0) {
       const known = existing.flatMap((item) =>
         typeof item === 'object' && item.req ? [item.req] : [],
@@ -367,10 +437,10 @@ export async function reqReplace(
       reason: options.reason,
       projectRoot,
     });
+    const plan = replaceAcRowPlan(taskId, rows, index, validated, naming ? superseded : undefined);
     const now = new Date().toISOString();
     await tx.updateTaskFields(taskId, { acceptanceJson: JSON.stringify(updated), updatedAt: now });
-    const rows = await tx.getAcRows(taskId);
-    await applyAcPlan(tx, taskId, replaceAcRowPlan(taskId, rows, index, validated));
+    await applyAcPlan(tx, taskId, plan);
     const lastResult = task.verification?.gateResults?.find((r) => r.index === index);
     await tx.appendLog({
       timestamp: now,
@@ -394,6 +464,8 @@ export async function reqReplace(
       changed: true,
     };
   });
+  if (result.changed) await warnIfCiCannotProve(projectRoot, validated);
+  return result;
 }
 
 /** Result of {@link reqMove}. */
@@ -907,6 +979,16 @@ export function parseGateJson(raw: string): AcceptanceGate {
   }
 
   return validateGate(parsed);
+}
+
+// Existing AC-shaped names remain usable, but new names must not hide AC selectors.
+function refuseOrdinalName(name: string): void {
+  if (/^AC\d+$/i.test(name.trim())) {
+    // @sync-invariant none:input-shape reserved names are refused before any write
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `REQ-ID "${name}" is reserved for AC numbers`, {
+      fix: 'Choose a distinct REQ-ID such as "HOOK-01"',
+    });
+  }
 }
 
 /**

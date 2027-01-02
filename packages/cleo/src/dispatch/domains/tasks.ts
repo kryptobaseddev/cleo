@@ -67,6 +67,9 @@ const coreSagaRollup = lazyOperation(async () => (await import('@cleocode/core/s
 const taskCurrentGet = lazyOperation(
   async () => (await import('@cleocode/core/session/task-current')).taskCurrentGet,
 );
+const checkClaimFence = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/claim-fence')).checkClaimFence,
+);
 const taskStart = lazyOperation(
   async () => (await import('@cleocode/core/session/engine-ops')).taskStart,
 );
@@ -150,6 +153,27 @@ const taskRestore = lazyOperation(
 const taskContainmentTree = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskContainmentTree,
 );
+const taskGraphRollup = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphRollup,
+);
+const taskGraphFrontier = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphFrontier,
+);
+const taskGraphTraverse = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphTraverse,
+);
+const taskGraphAudit = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskGraphAudit,
+);
+const taskCompletionList = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionList,
+);
+const taskCompletionExplain = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionExplain,
+);
+const taskCompletionEvaluate = lazyOperation(
+  async () => (await import('@cleocode/core/tasks/engine-wrap')).taskCompletionEvaluate,
+);
 const taskUnarchive = lazyOperation(
   async () => (await import('@cleocode/core/tasks/engine-wrap')).taskUnarchive,
 );
@@ -201,6 +225,7 @@ const taskLabelList = lazyOperation(
 );
 const taskList = lazyOperation(async () => (await import('@cleocode/core/tasks/list')).taskList);
 const taskPlan = lazyOperation(async () => (await import('@cleocode/core/tasks/plan')).taskPlan);
+const readPlans = lazyOperation(async () => (await import('@cleocode/core/plan/view')).readPlans);
 const taskReconcileScope = lazyOperation(
   async () => (await import('@cleocode/core/tasks/reconcile-scope')).taskReconcileScope,
 );
@@ -321,6 +346,21 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
     return wrapCoreResult(await taskContainmentTree(projectRoot, params), 'tree');
   },
 
+  rollup: async (params) =>
+    wrapCoreResult(await taskGraphRollup(getProjectRoot(), params), 'rollup'),
+  frontier: async (params) =>
+    wrapCoreResult(await taskGraphFrontier(getProjectRoot(), params), 'frontier'),
+  traverse: async (params) =>
+    wrapCoreResult(await taskGraphTraverse(getProjectRoot(), params), 'traverse'),
+  'workgraph.audit': async (params) =>
+    wrapCoreResult(await taskGraphAudit(getProjectRoot(), params), 'workgraph.audit'),
+  'completion.list': async (params) =>
+    wrapCoreResult(await taskCompletionList(getProjectRoot(), params), 'completion.list'),
+  'completion.explain': async (params) =>
+    wrapCoreResult(await taskCompletionExplain(getProjectRoot(), params), 'completion.explain'),
+  'completion.evaluate': async (params) =>
+    wrapCoreResult(await taskCompletionEvaluate(getProjectRoot(), params), 'completion.evaluate'),
+
   blockers: async (params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskBlockers(projectRoot, params), 'blockers');
@@ -409,6 +449,11 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
   plan: async (_params) => {
     const projectRoot = getProjectRoot();
     return wrapCoreResult(await taskPlan(projectRoot), 'plan');
+  },
+
+  plans: async (params) => {
+    const projectRoot = getProjectRoot();
+    return wrapCoreResult(await readPlans(projectRoot, params), 'plans');
   },
 
   relates: async (params) => {
@@ -534,6 +579,7 @@ const _tasksTypedHandler = defineTypedHandler<TasksOps>('tasks', {
       // T12503 — optimistic concurrency (--if-match)
       expectedUpdatedAt: params.expectedUpdatedAt,
       expectedEpoch: params.expectedEpoch,
+      fencedEpoch: params.fencedEpoch,
       // T13637 — the PR `cleo done --pr` named
       prNumber: params.prNumber,
       // T14053 — `--no-integrate`
@@ -786,7 +832,14 @@ const QUERY_OPS = new Set<string>([
   'show',
   'list',
   'find',
+  'traverse',
   'tree',
+  'rollup',
+  'frontier',
+  'workgraph.audit',
+  'completion.list',
+  'completion.evaluate',
+  'completion.explain',
   'blockers',
   'claim.show',
   'depends',
@@ -802,6 +855,7 @@ const QUERY_OPS = new Set<string>([
   'impact',
   'next',
   'plan',
+  'plans',
   'relates',
   'complexity.estimate',
   'history',
@@ -1230,9 +1284,9 @@ export class TasksHandler implements DomainHandler {
               'mutate',
               'tasks',
               operation,
-              // @sync-invariant none:input-shape a missing REQ-ID or gate is refused before any read; nothing is written
+              // @sync-invariant none:input-shape a missing selector or gate is refused before any read; nothing is written
               'E_INVALID_INPUT',
-              'req (REQ-ID) and gate (AcceptanceGate JSON text) are required; use req replace <task> <REQ-ID> --gate',
+              'Use req replace <task> <REQ-ID|ACn> --gate with gate JSON. For an unnamed gate, supply a unique "req" such as "HOOK-01".',
               startTime,
             );
           }
@@ -1340,13 +1394,16 @@ export class TasksHandler implements DomainHandler {
     }
 
     try {
+      // T16850: a session that lost its claim cannot finish the task or change its status.
+      const fence = await checkClaimFence(getProjectRoot(), operation, params ?? {});
+      if (!fence.success) return wrapResult(fence, 'mutate', 'tasks', operation, startTime);
       // operation is validated above — cast to the typed key is safe.
       // This is the single documented trust boundary: the registry guarantees
       // `operation` is a valid tasks mutate op name at this point.
       const envelope = await typedDispatch(
         _tasksTypedHandler,
         operation as keyof TasksOps & string,
-        params ?? {},
+        { ...params, ...fence.data },
       );
       const response = wrapResult(
         envelopeToEngineResult(envelope),
@@ -1371,74 +1428,6 @@ export class TasksHandler implements DomainHandler {
 
   /** Declared operations for introspection and validation. */
   getSupportedOperations(): { query: string[]; mutate: string[] } {
-    return {
-      query: [
-        'show',
-        'list',
-        'find',
-        'tree',
-        'blockers',
-        'claim.show',
-        'depends',
-        // T11787 (epic T11556) — slice/context: registered + implemented; now gated-in.
-        'slice',
-        'context',
-        'deps.validate',
-        'deps.tree',
-        'analyze',
-        'impact',
-        'next',
-        'plan',
-        'relates',
-        'complexity.estimate',
-        'history',
-        'current',
-        'label.list',
-        'sync.links',
-        // Saga sub-domain (ADR-073)
-        'saga.list',
-        'saga.members',
-        'saga.rollup',
-        'req.list',
-        'req.migrate.preview',
-      ],
-      mutate: [
-        'add',
-        'update',
-        'complete',
-        'cancel',
-        'delete',
-        'archive',
-        'restore',
-        'reparent',
-        'reorder',
-        // T11786 (epic T11556) — bulk task mutate ops Studio's Kanban binds to.
-        'reorder-rank',
-        'bulk-move',
-        'assignee',
-        'relates.add',
-        'relates.remove',
-        'ranking.revert',
-        'start',
-        'stop',
-        'sync.reconcile',
-        'sync.links.remove',
-        'claim',
-        'unclaim',
-        // Saga sub-domain (ADR-073)
-        'saga.create',
-        'saga.add',
-        // T10117 — repair an I5-violating saga.
-        'saga.repair',
-        // T10118 — repair verb for ADR-073 §1.2 I7 violations
-        'saga.detach',
-        // T10121 — idempotent cron-safe auto-close repair.
-        'saga.reconcile',
-        'req.add',
-        'req.replace',
-        'req.move',
-        'req.migrate',
-      ],
-    };
+    return { query: [...QUERY_OPS], mutate: [...MUTATE_OPS] };
   }
 }

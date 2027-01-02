@@ -452,11 +452,15 @@ describe('Brain Search', () => {
       const { hybridSearch } = await import('../brain-search.js');
       const collector = new WarningCollector();
       const hits = await withWarningCollector(collector, () =>
-        hybridSearch('worktree cleanup', tempDir, { limit: 5 }),
+        // One word of four: a weak match, so the vectors are asked for.
+        hybridSearch('worktree forsaken scratch folders', tempDir, { limit: 5 }),
       );
       expect(hits.length).toBeGreaterThan(0);
       const warning = collector.drain()?.find((w) => w.code === 'W_MEMORY_VECTOR_UNAVAILABLE');
-      expect(warning?.context?.['reason']).toEqual(expect.any(String));
+      expect(warning?.severity).toBe('warn');
+      expect(warning?.context?.['reason']).toMatch(
+        /^(no embeddings stored|sqlite-vec extension not loaded|SQLite built without extension loading)$/,
+      );
       expect(hits.every((hit) => !hit.sources.includes('vec'))).toBe(true);
     });
   });

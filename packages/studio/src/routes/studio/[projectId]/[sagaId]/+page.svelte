@@ -7,16 +7,15 @@
 
     - workgraph → {@link WorkGraphView}, the saga-scoped graph (containment +
       depends edges) over `$lib/graph` — SSR-rendered from the server bundle.
-    - kanban    → {@link SagaKanbanPane}, the live dispatcher board scoped to
-      the saga, mounted CLIENT-ONLY (`{#if browser}`) so the `EventSource`
-      SSE pane never runs during SSR (the opencode `/s/[id]` pattern).
+    - kanban    → {@link SagaKanbanPane}, a saga snapshot. Only the selected
+      project's board connects to the live dispatcher after hydration.
 
   Both panes project the SAME server bundle (`data.explorer`) — one round
   trip, two views. The toggle round-trips through the URL (`?view=`) so a
   deep link is shareable.
 
   Operator-console aesthetic: a compact mono command bar (project ▸ saga
-  breadcrumb · live indicator · theme switcher) over a full-bleed canvas.
+  breadcrumb · live indicator) over a full-bleed canvas.
   This is a RESKIN — it reuses every existing token + component, forks no
   design system, and stays Svelte-5 runes throughout.
 
@@ -29,13 +28,10 @@
   @saga T11555
 -->
 <script lang="ts">
-  import { browser } from '$app/environment';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
   import { Badge } from '$lib/ui';
   import WorkGraphView from '$lib/components/WorkGraphView.svelte';
-  import ThemeSwitcher from '$lib/components/shell/ThemeSwitcher.svelte';
-  import { createThemeStore } from '$lib/stores/theme.svelte.js';
   import SagaKanbanPane from './SagaKanbanPane.svelte';
   import type { PageData } from './$types';
 
@@ -44,12 +40,6 @@
   }
 
   let { data }: Props = $props();
-
-  // ---- Theme rune (client-only hydrate) ----
-  const theme = createThemeStore();
-  $effect(() => {
-    theme.hydrate();
-  });
 
   // ---- View toggle (workgraph | kanban), URL-round-tripped ----
   type ShellView = 'workgraph' | 'kanban';
@@ -101,7 +91,7 @@
   <!-- Operator command bar -->
   <header class="command-bar">
     <nav class="crumbs" aria-label="Breadcrumb">
-      <a class="crumb" href="/projects">{data.projectName}</a>
+      <a class="crumb" href={'/studio/' + encodeURIComponent(data.projectId)}>{data.projectName}</a>
       <span class="sep" aria-hidden="true">▸</span>
       <span class="crumb current" title={sagaTitle}>
         <code>{data.sagaId}</code>
@@ -135,9 +125,6 @@
       </button>
     </div>
 
-    <div class="bar-right">
-      <ThemeSwitcher {theme} />
-    </div>
   </header>
 
   <!-- Canvas -->
@@ -158,14 +145,14 @@
         sagaId={data.sagaId}
       />
     {:else}
-      <!-- Kanban pane is the LIVE SSE board — client-only mount. -->
-      {#if browser}
-        <SagaKanbanPane sagaId={data.sagaId} {subtreeIds} />
-      {:else}
-        <div class="ssr-placeholder">
-          <p>Loading the live board…</p>
-        </div>
-      {/if}
+      {#key data.explorer}
+        <SagaKanbanPane
+          sagaId={data.sagaId}
+          {subtreeIds}
+          tasks={data.explorer.tasks}
+          snapshotOnly={data.snapshotOnly || data.activeProjectId !== data.projectId}
+        />
+      {/key}
     {/if}
   </div>
 
@@ -280,11 +267,6 @@
     box-shadow: var(--shadow-focus);
   }
 
-  .bar-right {
-    display: inline-flex;
-    align-items: center;
-  }
-
   .canvas {
     flex: 1;
     min-height: 0;
@@ -302,15 +284,6 @@
     border-radius: var(--radius-md);
     padding: var(--space-6);
     text-align: center;
-  }
-
-  .ssr-placeholder {
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-faint);
-    font-size: var(--text-sm);
   }
 
   .shell-foot {

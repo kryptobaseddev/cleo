@@ -2164,7 +2164,7 @@ const doctorCommand = defineCommand({
 });
 
 /**
- * Root agent command group — agent lifecycle, credentials, and messaging.
+ * Root agent command group — agent lifecycle and credentials.
  *
  * Registers all agent subcommands. See file-level TSDoc for the full
  * command surface and daemon vs. Pi session architectural distinction.
@@ -2174,7 +2174,7 @@ const doctorCommand = defineCommand({
  * @task T178
  */
 export const agentCommand = defineCommand({
-  meta: { name: 'agent', description: 'Agent lifecycle, credentials, and messaging' },
+  meta: { name: 'agent', description: 'Agent lifecycle and credentials' },
   subCommands: {
     doctor: doctorCommand,
     'prune-orphans': pruneOrphansCommand,

@@ -67,10 +67,14 @@ export function cittyErrorCodeName(code: string): string {
  * asymmetry that caused the mistake, which is why a wrong `--field` now costs
  * one read instead of a guessing round.
  *
+ * T16410: an argument error (`EARG`) gets the command's one-line usage instead.
+ *
  * @param code - Citty's `CLIError.code`.
+ * @param usage - The one-line usage of the command that was called.
  * @returns A hint matched to the failure.
  */
-export function cittyErrorFix(code: string): string {
+export function cittyErrorFix(code: string, usage?: string): string {
+  if (code === 'EARG' && usage !== undefined) return usage;
   if (code === 'E_UNKNOWN_COMMAND') {
     return (
       `That is not a subcommand of the command you named. ` +

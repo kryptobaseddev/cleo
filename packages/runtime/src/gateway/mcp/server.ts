@@ -32,8 +32,8 @@
 import { randomUUID } from 'node:crypto';
 import * as readline from 'node:readline';
 import type { DispatchRequest, DispatchResponse } from '@cleocode/contracts/gateway';
-import { getLogger } from '@cleocode/core';
 import { withErrorRecovery } from '@cleocode/core/errors';
+import { getLogger } from '@cleocode/core/logger';
 import { useBrainWriterThread } from '@cleocode/core/memory/brain-writer-thread';
 import type { GatewayHandler } from '../index.js';
 import { toolNameToOperationKey } from './tool-naming.js';
@@ -279,6 +279,13 @@ export function startMcpServer(handler: GatewayHandler, opts?: McpServerOptions)
       output.write(`${JSON.stringify(rpcError(null, -32700, 'Parse error: invalid JSON'))}\n`);
       return;
     }
+
+    if (req?.jsonrpc !== '2.0' || typeof req.method !== 'string') {
+      output.write(`${JSON.stringify(rpcError(null, -32600, 'Invalid Request'))}\n`);
+      return;
+    }
+    // MCP notifications have no id and never receive a reply, even for an unknown method.
+    if (!Object.hasOwn(req, 'id')) return;
 
     handleRequest(handler, req)
       .then((response) => {

@@ -74,8 +74,10 @@ describe('DocsReadModel.fetchDecoded (T10970)', () => {
     const model = new DocsReadModel({ projectRoot: '/tmp/x' });
     vi.spyOn(model, 'resolveBySlug').mockResolvedValue(null);
     vi.spyOn(model, 'resolveByAttachmentId').mockResolvedValue(null);
-    // T14872: a miss consults the listed slugs for nearest-slug hints.
-    vi.spyOn(model, 'listProjectDocs').mockResolvedValue([makeDoc({ slug: 'missing-doc' })]);
+    // T14872: a miss consults the listed slugs for nearest-slug hints. A lookup reads the list
+    // together with the file entries that the list itself leaves out (T16544).
+    const listing = model as unknown as { projectDocs(): Promise<ResolvedDoc[]> };
+    vi.spyOn(listing, 'projectDocs').mockResolvedValue([makeDoc({ slug: 'missing-doc' })]);
     const fetchSpy = vi.spyOn(model, 'fetchContent');
 
     const result = await model.fetchDecoded('missing');

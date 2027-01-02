@@ -21,13 +21,27 @@
  */
 
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ResumeBoard, Session } from '@cleocode/contracts';
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import { eq, getTableName, sql } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sessionComputeDebrief, sessionEnd, sessionStart } from '../../session/engine-ops.js';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createGoal } from '../../goal/store.js';
+import { createAgentMbxClient } from '../../orchestrate/agentmbx.js';
+import { drainWarnings } from '../../output.js';
+import {
+  readAgentLeasesForCleanup,
+  setAgentLeaseProcess,
+  writeAgentLease,
+} from '../../resources/agent-lease.js';
+import {
+  sessionComputeDebrief,
+  sessionEnd,
+  sessionResume,
+  sessionStart,
+} from '../../session/engine-ops.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import { sessionTerminalBindings } from '../../store/session-binding-schema.js';
 import * as sessionStore from '../../store/session-store.js';
@@ -40,13 +54,18 @@ import {
 } from '../../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../../store/sqlite.js';
 import { auditLog, sessions, tasks } from '../../store/tasks-schema.js';
+import { taskClaim } from '../../tasks/engine-wrap-ops.js';
+import { runMergeTrain } from '../../tasks/merge-train.js';
 import { linkTaskPr } from '../../tasks/pr-link.js';
+import { resolveReviewer } from '../../tasks/review-verdict.js';
 import {
+  hostBackgroundJobProbe,
   isNonDurableJob,
   listGoneBackgroundJobs,
   registerBackgroundJob,
 } from '../background-jobs.js';
 import { endSession, startSession } from '../index.js';
+import { LEAD_CHECKPOINT_KEY, type LeadCrashCheckpoint } from '../lead-checkpoint.js';
 import {
   adoptOrphanClaims,
   adoptSessionClaims,
@@ -58,8 +77,8 @@ import {
   reconcileOnResume,
   startImplicitSession,
 } from '../orphan-recovery.js';
-import { computeResumeBoard } from '../resume-board.js';
-import { readProcessEntry, type TerminalKey } from '../terminal-identity.js';
+import { computeResumeBoard, readResumeLead } from '../resume-board.js';
+import { readProcessEntry, TERMINAL_KEY_SOURCES, type TerminalKey } from '../terminal-identity.js';
 
 vi.mock('../../injection.js', () => ({
   refreshStaleGlobalInstructions: vi.fn().mockResolvedValue({
@@ -112,13 +131,14 @@ function session(id: string, lastSeenMs: number): Session {
 }
 
 /** A claude harness in worktree /w/T1, last seen at `lastSeenMs`, that held T001 and T002 and died. */
-async function crash(env: TestDbEnv, lastSeenMs: number): Promise<void> {
+async function crash(env: TestDbEnv, lastSeenMs: number, bound = true): Promise<void> {
   await env.accessor.upsertSingleSession(session(CRASHED, lastSeenMs));
-  await bindTerminalToSession(
-    CRASHED,
-    env.tempDir,
-    harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
-  );
+  if (bound)
+    await bindTerminalToSession(
+      CRASHED,
+      env.tempDir,
+      harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
+    );
   for (const taskId of ['T001', 'T002']) {
     await env.accessor.claimTask(taskId, { sessionId: CRASHED, agentId: null, mode: 'acquire' });
   }
@@ -151,12 +171,341 @@ describe('crash-safe sessions (T14996)', () => {
     vi.stubEnv('CLEO_SESSION_ID', '');
     vi.stubEnv('CLEO_AGENT_ID', '');
     vi.stubEnv('CLEO_IMPLICIT_SESSION', '');
+    // Explicit clean ends must not run as an unrelated conversation inherited from Vitest.
+    for (const source of TERMINAL_KEY_SOURCES) {
+      if (source.kind === 'provider') vi.stubEnv(source.envVar, undefined);
+    }
     await seedTasks(env.accessor, TASKS);
   });
 
   afterEach(async () => {
     vi.unstubAllEnvs();
     await env.cleanup();
+  });
+
+  it('T15875: concurrent resumes of one role admit one claimant, even with explicit session ids', async () => {
+    const ids = [CRASHED, 'ses_20261216100001_crash2'];
+    for (const id of ids) {
+      await env.accessor.upsertSingleSession({
+        ...session(id, now),
+        status: 'ended',
+        endedAt: new Date(now).toISOString(),
+        agentHandle: 'helpdesk-lead',
+      });
+    }
+    const results = await Promise.all(ids.map((id) => sessionResume(env.tempDir, id)));
+    const winners = results.filter((result) => result.success);
+    expect(winners).toHaveLength(1);
+    const holder = winners[0]!.data!.id;
+    const other = ids.find((id) => id !== holder)!;
+    expect(results.find((result) => !result.success)?.error).toMatchObject({
+      message: expect.stringContaining(holder),
+      fix: expect.stringContaining('cleo session board --lead'),
+    });
+    vi.stubEnv('CLEO_SESSION_ID', holder);
+    expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(holder);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
+  });
+
+  it('T15875: a fresh heartbeat protects an unbound holder until expiry, then resume renews the winner', async () => {
+    const other = 'ses_20261216100001_crash2';
+    const expired = now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE;
+    const incumbent = { ...session(CRASHED, expired), agentHandle: 'secretary' };
+    await env.accessor.upsertSingleSession({
+      ...incumbent,
+      lastActivity: new Date(now).toISOString(),
+    });
+    await env.accessor.upsertSingleSession({
+      ...session(other, expired),
+      agentHandle: 'secretary',
+    });
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    const refused = await sessionResume(env.tempDir, other);
+    expect(refused.error?.message).toContain(CRASHED);
+    expect(refused.error?.fix).toContain(`cleo session resume ${other}`);
+
+    await env.accessor.upsertSingleSession(incumbent);
+    expect((await sessionResume(env.tempDir, other)).success).toBe(true);
+    const winner = await getSession(other, env.tempDir);
+    expect(Date.parse(winner?.lastActivity ?? '')).toBeGreaterThanOrEqual(now);
+    expect((await taskClaim(env.tempDir, { taskId: 'T001' })).success).toBe(true);
+    vi.stubEnv('CLEO_SESSION_ID', CRASHED);
+    expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(other);
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+  });
+
+  it('T15875: a pre-existing copy stays visible but cannot claim, send, review or execute a merge', async () => {
+    const other = 'ses_20261216100001_crash2';
+    await env.accessor.upsertSingleSession({
+      ...session(CRASHED, now - MINUTE),
+      agentHandle: 'secretary',
+    });
+    await env.accessor.upsertSingleSession({
+      ...session(other, now),
+      agentHandle: 'secretary-copy',
+      agentIdentifier: 'secretary',
+    });
+    vi.stubEnv('CLEO_ROOT', env.tempDir);
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    const duplicate = { role: 'agent:secretary', holder: CRASHED, duplicate: other };
+    const board = await computeResumeBoard(env.tempDir, {
+      prs: false,
+      mbx: false,
+      reconcile: true,
+    });
+    expect(board.duplicateSessions).toEqual([duplicate]);
+    expect(board.recovery).toBeUndefined();
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([duplicate]);
+    expect((await sessionResume(env.tempDir, other)).error?.message).toContain(CRASHED);
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(CRASHED);
+    await expect(resolveReviewer(env.tempDir, process.env)).rejects.toThrow(CRASHED);
+    const runner = vi.fn();
+    const mbx = createAgentMbxClient(runner);
+    expect(
+      await mbx.send({ as: 'secretary', to: 'lead', subject: 'reply', body: 'test' }),
+    ).toMatchObject({ ok: false, warning: expect.stringContaining(CRASHED) });
+    expect(runner).not.toHaveBeenCalled();
+    await expect(runMergeTrain(env.tempDir, { execute: true })).rejects.toThrow(CRASHED);
+    await env.accessor.upsertSingleSession({ ...session(CRASHED, now), status: 'ended' });
+    expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+  });
+
+  it('T15875: the recorded lead keeps the seat even when an older copy is active', async () => {
+    const lead = 'ses_20261216100001_lead01';
+    const agent = 'helpdesk-lead';
+    await env.accessor.upsertSingleSession({ ...session(CRASHED, now - MINUTE), agent });
+    await env.accessor.upsertSingleSession({ ...session(lead, now), agentHandle: agent });
+    await env.accessor.setMetaValue(LEAD_CHECKPOINT_KEY, {
+      version: 1,
+      phase: 'active',
+      at: new Date(now).toISOString(),
+      externalAt: null,
+      sessionId: lead,
+      agent,
+      officeEpoch: null,
+      taskId: null,
+      intent: null,
+      tasks: [],
+      prs: [],
+      workers: [],
+      jobs: [],
+      openPrHeads: [],
+      mail: [],
+      omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
+      warnings: [],
+    } satisfies LeadCrashCheckpoint);
+    expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(lead);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+      { role: 'agent:helpdesk-lead', holder: lead, duplicate: CRASHED },
+    ]);
+  });
+
+  it('T15875: a shared active goal conflicts across handles, but a dead harness cannot hold it', async () => {
+    const other = 'ses_20261216100001_crash2';
+    for (const id of [CRASHED, other]) {
+      await env.accessor.upsertSingleSession({ ...session(id, now), agentHandle: id });
+      await createGoal(
+        {
+          goalKind: { kind: 'task-completion', targetTaskId: 'T001' },
+          intent: id,
+          turnBudget: 10,
+          owner: { sessionId: id, agentId: id },
+        },
+        env.tempDir,
+      );
+    }
+    vi.stubEnv('CLEO_SESSION_ID', other);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+      { role: 'goal:T001', holder: CRASHED, duplicate: other },
+    ]);
+    expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toContain(CRASHED);
+    await bindTerminalToSession(
+      CRASHED,
+      env.tempDir,
+      harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900001, '/w/T1'),
+    );
+    expect((await taskClaim(env.tempDir, { taskId: 'T003' })).success).toBe(true);
+    expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toBeUndefined();
+  });
+
+  it.each([
+    true,
+    false,
+  ])('T15947: worker with terminal binding %s, running then killed', async (bound) => {
+    await crash(env, now - 10 * MINUTE, bound);
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    writeAgentLease({
+      id: 'L1',
+      taskId: 'T001',
+      projectRoot: env.tempDir,
+      sessionId: CRASHED,
+      takenAtMs: now - 10 * MINUTE,
+      expiresAtMs: now + 20 * MINUTE,
+    });
+    const close = async () =>
+      (
+        await closeOrphanedSessions(env.tempDir, {
+          now: now + 10 * MINUTE,
+          isHarnessLive: DEAD,
+          keys: [],
+        })
+      ).closed;
+    // Still starting: no process is recorded.
+    expect(await close()).toEqual([]);
+    setAgentLeaseProcess('L1', { pid: child.pid as number, pgid: null, procStartedAtMs: now });
+    expect(await close()).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeDefined();
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+    expect((await closeOrphanedSessions(env.tempDir, { now, keys: [] })).closed).toEqual([]);
+    if (!bound) {
+      // A recent, expired or unrelated lease cannot establish death for this session.
+      const [lease] = readAgentLeasesForCleanup();
+      assert.isDefined(lease);
+      for (const change of [
+        { projectRoot: join(env.tempDir, 'other') },
+        { expiresAtMs: now },
+        { procHost: 'other-host' },
+        { procStartedAtMs: null },
+        { pid: process.pid },
+      ]) {
+        writeAgentLease({ ...lease, ...change });
+        expect(await close()).toEqual([]);
+      }
+      writeAgentLease(lease);
+      // An unverified terminal cannot be overruled by a worker lease.
+      await bindTerminalToSession(CRASHED, env.tempDir, [
+        { key: 'env:CODEX_THREAD_ID=new', source: 'CODEX_THREAD_ID', kind: 'provider' },
+      ]);
+      expect(await close()).toEqual([]);
+      expect(await sessionStore.unbindSessionTerminals(CRASHED, env.tempDir)).toBeGreaterThan(0);
+      // A worker reconnects while the continuation is being saved.
+      const save = sessionStore.insertHandoffEntry;
+      const restart = vi
+        .spyOn(sessionStore, 'insertHandoffEntry')
+        .mockImplementationOnce(async (...args) => {
+          const result = await save(...args);
+          setAgentLeaseProcess('L1', { pid: process.pid, pgid: null, procStartedAtMs: now });
+          return result;
+        });
+      try {
+        expect(await close()).toEqual([]);
+        expect(restart).toHaveBeenCalledOnce();
+        expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+      } finally {
+        restart.mockRestore();
+      }
+      expect((await getSession(CRASHED, env.tempDir))?.handoffJson).toBeFalsy();
+      await env.accessor.claimTask('T003', { sessionId: CRASHED, agentId: null, mode: 'acquire' });
+      expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(CRASHED);
+      writeAgentLease(lease);
+    }
+    const latest = await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(latest.failed).toEqual([]);
+    expect(latest.closed.map((o) => o.sessionId)).toEqual([CRASHED]);
+    if (!bound) expect(latest.closed[0]?.claims).toContain('T003');
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+  });
+
+  /** The lease of a spawned worker of the crashed session, whose real process was killed. */
+  async function killedWorkerLease(): Promise<void> {
+    const child = spawn('sleep', ['120'], { stdio: 'ignore' });
+    await once(child, 'spawn');
+    writeAgentLease({
+      id: 'L1',
+      taskId: 'T001',
+      projectRoot: env.tempDir,
+      sessionId: CRASHED,
+      takenAtMs: now - 10 * MINUTE,
+      expiresAtMs: now + 20 * MINUTE,
+    });
+    setAgentLeaseProcess('L1', { pid: child.pid as number, pgid: null, procStartedAtMs: now });
+    const exited = once(child, 'exit');
+    child.kill('SIGKILL');
+    await exited;
+  }
+
+  it('T15947: a killed worker whose earlier close saved the handoff but never ended is closed from it', async () => {
+    await crash(env, now - 10 * MINUTE, false);
+    await killedWorkerLease();
+    const orphan = {
+      reason: 'harness-gone',
+      closedAt: new Date(now).toISOString(),
+      claims: ['T001', 'T002'],
+      signature: {},
+    };
+    await insertHandoffEntry(CRASHED, JSON.stringify({ orphan }), env.tempDir);
+    const { closed, failed } = await closeOrphanedSessions(env.tempDir, {
+      now: now + 10 * MINUTE,
+      isHarnessLive: DEAD,
+      keys: [],
+    });
+    expect(failed).toEqual([]);
+    expect(closed.map((o) => [o.sessionId, o.claims])).toEqual([[CRASHED, ['T001', 'T002']]]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+  });
+
+  it.each([
+    'bound lease',
+    'bound provider',
+    'bound recent',
+    'unbound lease',
+    'late renewal',
+  ])('T15947: preserves claims and handoff slot on %s', async (scenario) => {
+    await crash(env, now - 10 * MINUTE, scenario.startsWith('bound'));
+    await killedWorkerLease();
+    const reconnect = () =>
+      setAgentLeaseProcess('L1', { pid: process.pid, pgid: null, procStartedAtMs: now });
+    const save = sessionStore.insertHandoffEntry;
+    const end = sessionStore.updateSession;
+    let injected = false;
+    const insert = vi
+      .spyOn(sessionStore, 'insertHandoffEntry')
+      .mockImplementationOnce(async (...args) => {
+        await save(...args);
+        if (scenario === 'bound lease') injected = reconnect();
+        if (scenario === 'bound provider') {
+          const added = await bindTerminalToSession(CRASHED, env.tempDir, [
+            { key: 'env:CODEX_THREAD_ID=new', source: 'CODEX_THREAD_ID', kind: 'provider' },
+          ]);
+          injected = added.length > 0;
+        }
+      });
+    const update = vi
+      .spyOn(sessionStore, 'updateSession')
+      .mockImplementationOnce(async (...args) => {
+        if (scenario === 'unbound lease') injected = reconnect();
+        const result = await end(...args);
+        if (scenario === 'late renewal') injected = reconnect();
+        return result;
+      });
+    try {
+      const outcome = await closeOrphanedSessions(env.tempDir, {
+        now: now + (scenario === 'bound recent' ? 1 : 10) * MINUTE,
+        isHarnessLive: DEAD,
+        keys: [],
+      });
+      expect(injected).toBe(scenario !== 'bound recent');
+      expect(outcome.failed).toEqual([]);
+      expect(outcome.closed).toEqual([]);
+      const fresh = await getSession(CRASHED, env.tempDir);
+      expect(fresh?.status).toBe('active');
+      expect(fresh?.handoffJson).toBeFalsy();
+      expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
+      if (scenario.endsWith('lease') || scenario === 'late renewal')
+        expect(readAgentLeasesForCleanup()[0]?.pid).toBe(process.pid);
+    } finally {
+      insert.mockRestore();
+      update.mockRestore();
+    }
   });
 
   it('AC1: a killed harness yields the same resume board as a clean session end', async () => {
@@ -207,7 +556,7 @@ describe('crash-safe sessions (T14996)', () => {
     const { closed } = await closeOrphanedSessions(env.tempDir, {
       now,
       isHarnessLive: DEAD,
-      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 900003, '/w/T1'),
+      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900003, '/w/T1'),
     });
 
     expect(closed).toHaveLength(1);
@@ -316,6 +665,182 @@ describe('crash-safe sessions (T14996)', () => {
     expect(adoptedRow?.details).toContain(implicitId);
   });
 
+  describe('a start after the computer restarted (T16742)', () => {
+    const AGENT = 'shop-lead';
+    const HOUR = 60 * MINUTE;
+    const id = (end: string) => `ses_20261216100000_${end}`;
+    const agentKey = (conversation: string): TerminalKey => ({
+      key: `env:CLAUDE_CODE_SESSION_ID=${conversation}|agent:${AGENT}`,
+      source: 'CLAUDE_CODE_SESSION_ID',
+      kind: 'agent',
+    });
+    const save = (sessionId: string, seen: number, more: Partial<Session> = {}) =>
+      env.accessor.upsertSingleSession({
+        ...session(sessionId, seen),
+        agentHandle: AGENT,
+        agentIdentifier: AGENT,
+        ...more,
+      });
+    const start = () =>
+      sessionStart(env.tempDir, { scope: 'global', name: AGENT, agentHandle: AGENT });
+    const status = async (sessionId: string) => (await getSession(sessionId, env.tempDir))?.status;
+    const said = () =>
+      (drainWarnings() ?? []).find(({ code }) => code === 'W_EARLIER_SESSIONS')?.message ?? '';
+
+    beforeEach(() => {
+      vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t16742');
+      vi.spyOn(hostBackgroundJobProbe, 'bootAtMs').mockReturnValue(now - MINUTE);
+      drainWarnings();
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('starts beside three old sessions of the name, ends only the one whose process is gone, and can work', async () => {
+      const [gone, unchecked, unbound, live] = [id('gone'), id('open'), id('none'), id('live')];
+      const claim = (taskId: string, sessionId: string) =>
+        env.accessor.claimTask(taskId, { sessionId, agentId: AGENT, mode: 'acquire' });
+      await save(gone, now - 3 * MINUTE);
+      const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'one', 900001, '/w/T1');
+      await bindTerminalToSession(gone, env.tempDir, keys);
+      await claim('T001', gone);
+      await save(unchecked, now - 2 * HOUR);
+      await bindTerminalToSession(unchecked, env.tempDir, [agentKey('two')]);
+      await claim('T002', unchecked);
+      await save(unbound, now - 40 * HOUR);
+      const own = readProcessEntry(process.pid);
+      assert(own);
+      await save(live, now - 2 * HOUR, { agentHandle: 'helper', agentIdentifier: 'helper' });
+      await bindTerminalToSession(live, env.tempDir, [
+        { key: `harness:claude:${own.pid}@${own.startedAt}`, source: 'process', kind: 'harness' },
+      ]);
+
+      const started = await start();
+      expect(started.error?.message).toBeUndefined();
+      const mine = started.data?.id ?? '';
+      expect(await Promise.all([gone, unchecked, unbound, live].map(status))).toEqual([
+        'ended',
+        'active',
+        'active',
+        'active',
+      ]);
+      const message = said();
+      for (const text of [
+        `cleo claim adopt ${gone}`,
+        `cleo session resume ${unchecked}`,
+        `cleo session resume ${unbound}`,
+      ])
+        expect(message).toContain(text);
+      expect(message).not.toContain(live);
+
+      // The new session works under the name. A lease of an old one stays with it.
+      vi.stubEnv('CLEO_SESSION_ID', mine);
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toBeUndefined();
+      expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(false);
+      expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(unchecked);
+      const claimant = { sessionId: mine, agentId: AGENT };
+      expect((await adoptOrphanClaims(env.tempDir, gone, claimant)).adopted).toEqual(['T001']);
+
+      // The first sign of life of an old one brings the usual check back.
+      await save(unchecked, now - 2 * HOUR, { lastActivity: new Date().toISOString() });
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toContain(
+        unchecked,
+      );
+    });
+
+    it('ends no session for a process that is no known harness, such as the sshd of one call', async () => {
+      const old = id('remo');
+      const remote = 'env:CLAUDE_CODE_SESSION_ID=laptop';
+      for (const key of [
+        `harness:sshd:900001@Thu Jan 1 00:00:00 1970#agent=${AGENT}`,
+        `harness:cron:900001@Thu Jan 1 00:00:00 1970|${remote}`,
+        'proc:900001@Thu Jan 1 00:00:00 1970',
+      ]) {
+        await save(old, now - 2 * HOUR);
+        const kind = key.startsWith('proc:') ? 'process' : 'harness';
+        await bindTerminalToSession(old, env.tempDir, [{ key, source: 'process', kind }]);
+        const started = await start();
+        expect(started.error?.message, key).toBeUndefined();
+        expect(await status(old), key).toBe('active');
+        expect(said()).toContain(`cleo session resume ${old}`);
+        const ended = await sessionEnd(env.tempDir, undefined, {
+          sessionId: started.data?.id ?? '',
+        });
+        expect(ended.error?.message).toBeUndefined();
+        const left = getNativeTasksDb(env.tempDir)
+          ?.prepare("SELECT count(*) AS n FROM tasks_schema_meta WHERE key LIKE 'silent_holders:%'")
+          .get();
+        expect(left).toEqual({ n: 0 });
+      }
+    });
+
+    it('is refused beside a session that may still run', async () => {
+      const old = id('keep');
+      const refused = async () => {
+        expect((await start()).error).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+        expect(await status(old)).toBe('active');
+      };
+      // It showed a sign of life since the start of the computer.
+      await save(old, now);
+      await refused();
+      // Nobody knows when the computer started.
+      await save(old, now - 2 * HOUR);
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(null);
+      await refused();
+      vi.mocked(hostBackgroundJobProbe.bootAtMs).mockReturnValue(now - MINUTE);
+      // Its process exists, but it is another user's or cannot be probed.
+      const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'one', 900001, '/w/T1');
+      await bindTerminalToSession(old, env.tempDir, keys);
+      const kill = process.kill.bind(process);
+      for (const code of ['EPERM', 'EINVAL']) {
+        const probe = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+          if (pid === 900001) throw Object.assign(new Error(code), { code });
+          return kill(pid, signal);
+        });
+        await refused();
+        probe.mockRestore();
+      }
+    });
+
+    it('lets only one of two starts at the same moment pass', async () => {
+      const old = id('old1');
+      await save(old, now - 2 * HOUR);
+      const both = await Promise.all([start(), start()]);
+      expect(both.filter(({ success }) => success)).toHaveLength(1);
+      const winner = both.find(({ success }) => success)?.data?.id;
+      const loser = both.find(({ success }) => !success)?.error;
+      expect(loser).toMatchObject({ code: 'E_SESSION_CONFLICT' });
+      expect(loser?.message).toContain(winner);
+      expect(await status(old)).toBe('active');
+    });
+
+    it('stays the child its old session was after the same conversation was opened again (T16745)', async () => {
+      const [old, above] = [id('chld'), id('prnt')];
+      await save(above, now - 3 * HOUR, { agentHandle: 'boss', agentIdentifier: 'boss' });
+      vi.stubEnv('TERM_SESSION_ID', undefined);
+      vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'back');
+      vi.stubEnv('CLEO_AGENT_ID', AGENT);
+      await save(old, now - 2 * HOUR, { parentSessionId: above });
+      await bindTerminalToSession(old, env.tempDir, [agentKey('back')]);
+      const started = await start();
+      expect(started.error?.message).toBeUndefined();
+      // Only its own root or AgentMBX's proof of the lead sets the origin aside.
+      expect(started.data?.parentSessionId).toBe(above);
+      expect(await status(old)).toBe('active');
+      expect((await taskClaim(env.tempDir, { taskId: 'T003' })).error?.message).toBeUndefined();
+      expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(started.data?.id);
+    });
+
+    it('names a few old sessions and the number of the rest', async () => {
+      for (let i = 0; i < 9; i++) await save(id(`old${i}`), now - (i + 2) * HOUR);
+      expect((await start()).success).toBe(true);
+      const message = said();
+      expect(message.match(/cleo session resume/g)).toHaveLength(3);
+      expect(message).toContain('and 6 more');
+      expect(message).toContain(id('old0'));
+    });
+  });
+
   it('AC4: an explicit session is never replaced by a second explicit start', async () => {
     vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t14996-explicit');
     const first = await sessionStart(env.tempDir, { scope: 'global', name: 'first' });
@@ -325,7 +850,7 @@ describe('crash-safe sessions (T14996)', () => {
     expect(second.error?.code).toBe('E_SESSION_CONFLICT');
   });
 
-  it('AC5: the same harness and worktree continues the crash silently; another harness adopts explicitly', async () => {
+  it('AC5: only the same conversation in the same worktree continues a closed crash', async () => {
     await crash(env, now);
     const elsewhere = await startImplicitSession(env.tempDir, {
       now,
@@ -336,12 +861,10 @@ describe('crash-safe sessions (T14996)', () => {
     expect(elsewhere?.closed).toEqual([]);
     expect(elsewhere?.continuedFrom).toBeNull();
 
-    const same = await startImplicitSession(env.tempDir, {
-      now,
-      isHarnessLive: DEAD,
-      keys: harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'new', 900005, '/w/T1'),
-    });
-    expect(same?.closed).toEqual([CRASHED]);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900005, '/w/T1');
+    const { closed } = await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    expect(closed.map((row) => row.sessionId)).toEqual([CRASHED]);
+    const same = await startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
     expect(same?.continuedFrom).toBe(CRASHED);
     expect(same?.adopted).toEqual(['T001', 'T002']);
     expect(same?.notice).toBe(`resumed orphan ${CRASHED}, adopted claims T001, T002`);
@@ -584,6 +1107,21 @@ describe('crash-safe sessions (T14996)', () => {
     expect(stored.map((row) => row.body)).toEqual(bodies);
   });
 
+  it('T15876: a live pid with another start time is a reused pid: its session is closed', async () => {
+    const start = readProcessEntry(process.pid)?.startedAt ?? 'unknown';
+    for (const [id, startedAt] of [
+      ['ses_20261216080000_alive2', start],
+      ['ses_20261216080000_reused', 'Thu Jan 1 00:00:00 1970'],
+    ] as const) {
+      await env.accessor.upsertSingleSession(session(id, now - 3 * 60 * MINUTE));
+      await bindTerminalToSession(id, env.tempDir, [
+        { key: `harness:claude:${process.pid}@${startedAt}`, source: 'process', kind: 'harness' },
+      ]);
+    }
+    const { closed } = await closeOrphanedSessions(env.tempDir, { now, callerSessionId: null });
+    expect(closed.map((row) => row.sessionId)).toEqual(['ses_20261216080000_reused']);
+  });
+
   it('AC6: resume releases claims of offline agents whose harness is gone, never a live one', async () => {
     const live = 'ses_20261216080000_alive1';
     await env.accessor.upsertSingleSession(session(live, now - 3 * 60 * MINUTE));
@@ -660,13 +1198,19 @@ describe('crash-safe sessions (T14996)', () => {
       worktree: 'worktree:/w/T1',
       harness: 'claude',
       agent: null,
+      conversation: expect.stringMatching(/^[a-f0-9]{32}$/),
     });
     expect(
       harnessSignature([
         { key: 'env:CLAUDE_CODE_SESSION_ID=a|agent:worker-1', kind: 'agent' },
         { key: 'env:CLAUDE_CODE_SESSION_ID=a', kind: 'provider' },
       ]),
-    ).toEqual({ worktree: null, harness: 'CLAUDE_CODE_SESSION_ID', agent: 'worker-1' });
+    ).toEqual({
+      worktree: null,
+      harness: 'CLAUDE_CODE_SESSION_ID',
+      agent: 'worker-1',
+      conversation: expect.stringMatching(/^[a-f0-9]{32}$/),
+    });
   });
   // ── Review of e9097c46 (safety before coverage) ─────────────────────────
 
@@ -836,14 +1380,15 @@ describe('crash-safe sessions (T14996)', () => {
     expect(again?.adopted).toEqual([]);
   });
 
-  it('review 6: a crashed worktree binding no longer captures a new harness; same harness continues, another adopts', async () => {
+  it('T15876: a new conversation in the same harness and worktree cannot inherit a crash', async () => {
     await crash(env, now);
     const sameHarness = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'fresh', 900012, '/w/T1');
     // The worktree still names the crashed session, but it is proven gone.
     expect(await resolveTerminalBinding(env.tempDir, sameHarness)).toBeNull();
     const same = await startImplicitSession(env.tempDir, { now, keys: sameHarness });
-    expect(same?.continuedFrom).toBe(CRASHED);
-    expect(same?.notice).toBe(`resumed orphan ${CRASHED}, adopted claims T001, T002`);
+    expect(same?.continuedFrom).toBeNull();
+    expect(same?.adopted).toEqual([]);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(CRASHED);
     expect((await resolveTerminalBinding(env.tempDir, sameHarness))?.session.id).toBe(
       same?.sessionId,
     );
@@ -857,7 +1402,12 @@ describe('crash-safe sessions (T14996)', () => {
     expect(fresh?.continuedFrom).toBeNull();
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
 
+    vi.stubEnv('CODEX_THREAD_ID', 'cx');
     vi.stubEnv('CLEO_SESSION_ID', fresh?.sessionId ?? '');
+    // Its work may outlive the harness, so adoption waits for the grace window (T15912).
+    await expect(adoptSessionClaims(env.tempDir, CRASHED)).rejects.toThrow('was active');
+    expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
+    await env.accessor.upsertSingleSession(session(CRASHED, Date.now() - 6 * MINUTE));
     const adopted = await adoptSessionClaims(env.tempDir, CRASHED);
     expect(adopted.adopted).toEqual(['T001', 'T002']);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('ended');
@@ -957,7 +1507,7 @@ describe('crash-safe sessions (T14996)', () => {
     // Sections excluded from the equality, each asserted on its own below:
     // - generatedAt and the end/close stamps: wall clock of two separate runs;
     // - recovery: only the crash path has something to recover (the close it did);
-    // - orphans: only a crash leaves claims to adopt (a clean end gave them up);
+    // - orphans and summary.crashedSessions: only a crash leaves claims to adopt (a clean end gave them up);
     // - continuity[].continuation, its PR label and projectHandoff: a clean end with no note
     //   records none; a crash derives one (AC2), so the crash board holds MORE.
     // - anchor source identity: each fixture's actual identity is checked above.
@@ -981,6 +1531,7 @@ describe('crash-safe sessions (T14996)', () => {
           ),
           summary: {
             ...board.summary,
+            crashedSessions: undefined,
             projectAnchors: {
               ...board.summary.projectAnchors,
               projectRoot: '<fixture-root>',
@@ -994,6 +1545,11 @@ describe('crash-safe sessions (T14996)', () => {
 
     expect(clean.recovery?.closed).toEqual([]);
     expect(clean.orphans).toEqual([]);
+    expect(clean.summary.crashedSessions).toBeUndefined();
+    expect(crashed.summary.crashedSessions).toMatchObject({
+      count: 1,
+      sessions: [{ sessionId: HOLDER, tasks: ['T001', 'T002'] }],
+    });
     expect(crashed.recovery?.closed.map((o) => [o.sessionId, o.reason, o.claims])).toEqual([
       [HOLDER, 'harness-gone', ['T001', 'T002']],
     ]);
@@ -1053,6 +1609,82 @@ describe('crash-safe sessions (T14996)', () => {
     expect(failed.map((f) => [f.sessionId, f.claims])).toEqual([[CRASHED, ['T001', 'T002']]]);
     expect((await getSession(CRASHED, env.tempDir))?.status).toBe('active');
     expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(CRASHED);
+  });
+
+  it('T15876: a fresh unbound agent adopts only the crashed session it names', async () => {
+    await crash(env, now - 10 * MINUTE);
+    const other = 'ses_20261216100000_crash2';
+    await env.accessor.upsertSingleSession(session(other, now - 10 * MINUTE));
+    await bindTerminalToSession(
+      other,
+      env.tempDir,
+      harnessKeys('codex', 'CODEX_THREAD_ID', 'other', 900021, '/w/T2'),
+    );
+    await env.accessor.claimTask('T003', { sessionId: other, agentId: null, mode: 'acquire' });
+
+    vi.stubEnv('TERM_SESSION_ID', 'w0t0p0:t15876-fresh');
+    expect((await adoptSessionClaims(env.tempDir, CRASHED)).adopted).toEqual(['T001', 'T002']);
+    const holder = (await env.accessor.loadSingleTask('T001'))?.claim?.sessionId ?? '';
+    expect((await getSession(holder, env.tempDir))?.notes).toContain(IMPLICIT_SESSION_NOTE);
+    expect((await env.accessor.loadSingleTask('T002'))?.claim?.sessionId).toBe(holder);
+    expect((await env.accessor.loadSingleTask('T003'))?.claim?.sessionId).toBe(other);
+    expect(await getSession(other, env.tempDir)).toMatchObject({ status: 'active' });
+  });
+
+  it.each([
+    'implicit start',
+    'explicit adoption',
+  ] as const)('T15876: an implicit start and an adoption race for one orphan; %s runs first', async (first) => {
+    await crash(env, now - 10 * MINUTE);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900022, '/w/T1');
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    const rival = 'ses_20261216100500_rival1';
+    await env.accessor.upsertSingleSession(session(rival, now));
+    const start = () => startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    const adopt = () =>
+      adoptOrphanClaims(env.tempDir, CRASHED, { sessionId: rival, agentId: null }).catch(
+        (err: Error) => err,
+      );
+    const runs = first === 'implicit start' ? ([start(), adopt()] as const) : null;
+    const [adopted, started] = runs
+      ? [await runs[1], await runs[0]]
+      : await Promise.all([adopt(), start()]);
+    const startWon = started?.continuedFrom === CRASHED;
+    const winner = startWon ? started.sessionId : rival;
+    expect(adopted instanceof Error).toBe(startWon);
+    expect(started?.adopted).toEqual(startWon ? ['T001', 'T002'] : []);
+    for (const id of ['T001', 'T002'])
+      expect((await env.accessor.loadSingleTask(id))?.claim?.sessionId).toBe(winner);
+    const successor = startWon ? winner : null;
+    expect((await getSession(CRASHED, env.tempDir))?.nextSessionId ?? null).toBe(successor);
+    expect(
+      (await getSession(started?.sessionId ?? '', env.tempDir))?.previousSessionId ?? null,
+    ).toBe(startWon ? CRASHED : null);
+  });
+
+  it.each([
+    ['adopted', `notes_json = '["[orphan-adopted-by:ses_rival]"]'`],
+    ['given a successor', `next_session_id = 'ses_20261216100500_rival2'`],
+  ])('T15876: an implicit start takes nothing from an orphan %s after it chose it', async (_label, change) => {
+    await crash(env, now - 10 * MINUTE);
+    const keys = harnessKeys('claude', 'CLAUDE_CODE_SESSION_ID', 'old', 900023, '/w/T1');
+    await closeOrphanedSessions(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    await env.accessor.upsertSingleSession(session('ses_20261216100500_rival2', now));
+    const db = await getDb(env.tempDir);
+    const table = `main."${getTableName(sessions)}"`;
+    // The rival commits between the choice of the orphan and its adoption.
+    db.run(
+      sql.raw(
+        `CREATE TEMP TRIGGER rival_first AFTER INSERT ON ${table} BEGIN UPDATE "${getTableName(sessions)}" SET ${change} WHERE id = '${CRASHED}'; END`,
+      ),
+    );
+    const started = await startImplicitSession(env.tempDir, { now, isHarnessLive: DEAD, keys });
+    expect(started).toMatchObject({ continuedFrom: null, adopted: [], notice: '' });
+    const own = await getSession(started?.sessionId ?? '', env.tempDir);
+    expect(own?.status).toBe('active');
+    expect(own?.previousSessionId ?? null).toBeNull();
+    expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
+    expect((await env.accessor.loadSingleTask('T002'))?.claim).toBeUndefined();
   });
 
   it('re-review AC4: two concurrent starts never both take a free worktree', async () => {
@@ -1157,6 +1789,137 @@ describe('crash-safe sessions (T14996)', () => {
         .from(auditLog)
         .where(eq(auditLog.action, 'session_crash_resumed'))
         .all();
+
+    it('T16711: a helper in its own worktree leaves the conversation with the lead whose process ended', async () => {
+      await crashedConversation();
+      const helper = 'ses_20261216120000_helper';
+      await env.accessor.upsertSingleSession(session(helper, now));
+      const own = harness('claude', process.pid, liveStart());
+      const bound = await sessionStore.claimTerminalForSession(
+        helper,
+        env.tempDir,
+        [tree('/w/T4'), provider, own],
+        DEAD,
+      );
+      expect(bound?.map((k) => k.key)).toEqual([tree('/w/T4').key, own.key]);
+      const lead = (await sessionStore.listSessionBindingKeys([RESUMED], env.tempDir)).get(RESUMED);
+      expect(lead?.map((k) => k.key)).toContain(provider.key);
+      // In the lead's own worktree the new session follows it, and takes the conversation too.
+      const next = 'ses_20261216120500_next01';
+      await env.accessor.upsertSingleSession(session(next, now));
+      const taken = await sessionStore.claimTerminalForSession(
+        next,
+        env.tempDir,
+        [tree('/w/T3'), provider],
+        DEAD,
+      );
+      expect(taken?.map((k) => k.key)).toEqual([tree('/w/T3').key, provider.key]);
+    });
+
+    it('T15875: heartbeat expiry never displaces a live harness', async () => {
+      const agentHandle = 'secretary';
+      await env.accessor.upsertSingleSession({
+        ...session(RESUMED, now - sessionStore.SESSION_LIVE_TTL_MS - MINUTE),
+        agentHandle,
+      });
+      await bindTerminalToSession(RESUMED, env.tempDir, [
+        provider,
+        harness('claude', process.pid, liveStart()),
+      ]);
+      await env.accessor.upsertSingleSession({ ...session(CRASHED, now), agentHandle });
+      expect((await sessionResume(env.tempDir, CRASHED)).error?.message).toContain(RESUMED);
+    });
+
+    it('T15875: two provider conversations cannot adopt a role when no process identity is available', async () => {
+      await env.accessor.upsertSingleSession({ ...session(RESUMED, now), agentHandle: 'helpdesk' });
+      const identity = vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys');
+      try {
+        identity.mockReturnValue([provider]);
+        expect((await sessionResume(env.tempDir, RESUMED)).success).toBe(true);
+        identity.mockReturnValue([{ ...provider, key: provider.key + '-copy' }]);
+        const refused = await sessionResume(env.tempDir, RESUMED);
+        expect(refused.error?.message).toContain(RESUMED);
+        expect(refused.error?.message).not.toContain(provider.key);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
+          RESUMED,
+        );
+        identity.mockReturnValue([provider]);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).success).toBe(true);
+      } finally {
+        identity.mockRestore();
+      }
+    });
+
+    it('T15875: two live harnesses on one provider session cannot both claim', async () => {
+      await env.accessor.upsertSingleSession({ ...session(RESUMED, now), agentHandle: 'helpdesk' });
+      const first = harness('claude', process.pid, liveStart());
+      const second = harness(
+        'claude',
+        process.ppid,
+        readProcessEntry(process.ppid)?.startedAt ?? 'unknown',
+      );
+      for (const key of [first, second, first]) {
+        await bindTerminalToSession(RESUMED, env.tempDir, [provider, key]);
+      }
+      const identity = vi.spyOn(await import('../terminal-identity.js'), 'resolveTerminalKeys');
+      try {
+        identity.mockReturnValue([provider, second]);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        expect((await readResumeLead(env.tempDir, false)).duplicateSessions).toEqual([
+          {
+            role: 'agent:helpdesk',
+            holder: RESUMED,
+            duplicate: RESUMED,
+            holderBinding: `pid ${process.pid}`,
+            duplicateBinding: `pid ${process.ppid}`,
+          },
+        ]);
+        expect((await taskClaim(env.tempDir, { taskId: 'T002' })).error?.message).toContain(
+          `pid ${process.pid}`,
+        );
+        // The first process moved on to a new conversation (/clear). It was recorded first, so it
+        // still holds the session (T15997): the copy must not lock it out, nor get in itself.
+        const cleared = [
+          { ...provider, key: provider.key + '-cleared' },
+          { ...first, key: first.key + '-cleared' },
+        ];
+        const claimant = async () =>
+          (await env.accessor.loadSingleTask('T002'))?.claim?.sessionId ?? null;
+        /** The copy, in the old conversation: refused for resume and claim, by the holder's pid. */
+        const copyIsRefused = async (held: string | null) => {
+          identity.mockReturnValue([provider, second]);
+          for (const act of [
+            () => sessionResume(env.tempDir, RESUMED),
+            () => taskClaim(env.tempDir, { taskId: 'T002' }),
+          ]) {
+            const { success, error } = await act();
+            expect(success).toBe(false);
+            expect(`${error?.message} ${error?.fix}`).toContain(`pid ${process.pid}`);
+          }
+          expect(await claimant()).toBe(held);
+        };
+        // Without the exported id the first is offered its session, not continued in it.
+        vi.stubEnv('CLEO_SESSION_ID', undefined);
+        identity.mockReturnValue(cleared);
+        expect(await sessionStore.resolveBoundSessionId(env.tempDir)).toBeNull();
+        expect(await sessionStore.requireBoundSession('claim', env.tempDir)).toBeNull();
+        const left = await getSession(RESUMED, env.tempDir);
+        expect(left && (await sessionStore.callerMayTake(left, env.tempDir))).toBe('resume');
+        await copyIsRefused(null);
+        vi.stubEnv('CLEO_SESSION_ID', RESUMED);
+        await copyIsRefused(null);
+        // With it, the first resumes and claims, and the copy stays out.
+        identity.mockReturnValue(cleared);
+        const resumed = await sessionResume(env.tempDir, RESUMED);
+        expect(resumed.success, resumed.error?.message).toBe(true);
+        const claimed = await taskClaim(env.tempDir, { taskId: 'T002' });
+        expect(claimed.success, claimed.error?.message).toBe(true);
+        await copyIsRefused(RESUMED);
+      } finally {
+        identity.mockRestore();
+      }
+    });
 
     it('resumes the same conversation only through recovery: a receipt and a once-only notice', async () => {
       await crashedConversation();

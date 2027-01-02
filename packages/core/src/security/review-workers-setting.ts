@@ -102,8 +102,9 @@ export async function refuseReviewWorkersCountedWrite(
   projectRoot: string,
   value: unknown,
 ): Promise<string> {
+  const { checkedEnvSessionId } = await import('../store/session-store.js');
   audit(projectRoot, 'review-workers-counted-set-refused', {
-    sessionId: process.env['CLEO_SESSION_ID'] ?? null,
+    sessionId: await checkedEnvSessionId(projectRoot),
     old: await resolveReviewWorkersCounted(projectRoot),
     ...(typeof value === 'boolean' ? { next: value } : {}),
     reason: 'plain config write refused',

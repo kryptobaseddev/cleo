@@ -9,10 +9,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { boundedExecOptions } from '@cleocode/paths';
+import { redactJsonText } from '@cleocode/utils';
 import { BUILD_CONFIG } from '../config/build-config.js';
 import { CleoError } from '../errors.js';
+import { redactSecrets } from '../worktree/publish.js';
 import { collectDiagnostics, formatDiagnosticsTable } from './diagnostics.js';
 import { getTemplateForSubcommand } from './template-parser.js';
 
@@ -129,6 +132,35 @@ function addGhIssue(title: string, body: string, labels: string): string {
   }
 }
 
+/** Replace home folders, which contain the user name, with `~` in public text (T16064). */
+function hideHomePaths(text: string): string {
+  const home = homedir();
+  let hidden = text;
+  // Some containers set HOME=/, which must not replace every slash.
+  if (home.length > 1) {
+    const exact = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Agents name folders after the path: `-Users-jane-app`.
+    const dashed = home.replace(/[^A-Za-z0-9]/g, '-');
+    hidden = text.replace(new RegExp(`(?:${exact}|(?<!\\w)${dashed})(?!\\w)`, 'gi'), '~');
+  }
+  // Drives can be `C:`, `/c` (Git Bash), `/mnt/c` or `\\wsl$\Ubuntu` (WSL).
+  // Backslashes are doubled in pasted JSON.
+  return hidden
+    .replace(
+      /(?<![\w.])(?:[a-z]:|(?:\/mnt)?\/[a-z]|\\+wsl[$.\w]*\\+[^\\\s]+)?(?:\/|\\+)(?:users|home)(?:\/|\\+)[^\\/\s"'`|)]+/gi,
+      '~',
+    )
+    .replace(/(?<!\w)-Users-[^-\\/\s"'`|)]+/g, '~');
+}
+
+/**
+ * What may stand in a public issue: no home folder, no token, no login in a URL (T16064). File
+ * names such as `.env` stay, because `process.env` can be what the report is about.
+ */
+function publicText(text: string): string {
+  return redactSecrets(redactJsonText(hideHomePaths(text)));
+}
+
 export interface AddIssueParams {
   issueType: string;
   title: string;
@@ -136,6 +168,8 @@ export interface AddIssueParams {
   severity?: string;
   area?: string;
   dryRun?: boolean;
+  /** Called with the exact public text right before it is sent; not called on a dry run. */
+  beforeSend?: (issue: { repo: string; title: string; labels: string; body: string }) => void;
 }
 
 export interface AddIssueResult {
@@ -170,10 +204,10 @@ export function addIssue(params: AddIssueParams): AddIssueResult {
   const template = getTemplateForSubcommand(issueType);
   const labels = template?.labels?.join(',') ?? issueType;
   const titlePrefix = template?.title ?? '';
-  const fullTitle = titlePrefix ? `${titlePrefix}${title}` : title;
+  const fullTitle = publicText(titlePrefix ? `${titlePrefix}${title}` : title);
 
   // Build structured body
-  const fullBody = buildIssueBody(issueType, body, severity, area);
+  const fullBody = publicText(buildIssueBody(issueType, body, severity, area));
 
   if (dryRun) {
     return {
@@ -187,6 +221,7 @@ export function addIssue(params: AddIssueParams): AddIssueResult {
   }
 
   checkGhCli();
+  params.beforeSend?.({ repo: CLEO_REPO, title: fullTitle, labels, body: fullBody });
   const issueUrl = addGhIssue(fullTitle, fullBody, labels);
   const issueNumber = issueUrl.match(/(\d+)$/)?.[1] ?? 'unknown';
 

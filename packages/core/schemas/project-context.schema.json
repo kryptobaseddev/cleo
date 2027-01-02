@@ -81,6 +81,11 @@
           "minLength": 1,
           "description": "Affected-scope test command template for tool:test-affected (D11150) and a scope-aware tool:test (T12959). {projects}, {filters}, {workspaces} and {packages} expand per affected package, e.g. \"pnpm exec vitest run {projects}\". When absent, one is derived from a workspace-wide command where that is mechanical (T13125)."
         },
+        "remoteCommand": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Command that runs tests, the type check or a build of a commit on another machine; spawn prompts tell workers to use it first (T16289)."
+        },
         "preferAffected": {
           "type": "boolean",
           "description": "false makes tool:test always run the full suite instead of the affected scope (T12959)."
@@ -330,7 +335,7 @@
         "scopeExcludes": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
-          "description": "Repo-relative paths or globs that never count as part of a change when evidence decides its scope (runtime state, e.g. .opencode/goals/**). CLEO's own installed hook files are always excluded (T13135)."
+          "description": "Repo-relative paths or globs that never count as part of a change when evidence decides its scope (runtime state, e.g. .cleo/goals/**). CLEO's own installed hook files are always excluded (T13135)."
         },
         "typecheckOnlyDependents": {
           "type": "array",
@@ -354,7 +359,7 @@
         "runtimePaths": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
-          "description": "Globs of tracked files a harness rewrites during a run (e.g. .opencode/goals/*/run.json), left out of the evidence tree hash and kept tracked (T13554). Read from the default branch only; a glob matching the project context, a goal.yaml, an oracle or a typed gate input is refused."
+          "description": "Globs of tracked files a harness rewrites during a run (e.g. .cleo/goals/*/run.json), left out of the evidence tree hash and kept tracked (T13554). Read from the default branch only; a glob matching the project context, a goal.yaml, an oracle or a typed gate input is refused."
         },
         "ciChecks": {
           "type": "object",

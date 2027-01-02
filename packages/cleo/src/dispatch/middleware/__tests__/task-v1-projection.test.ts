@@ -1,3 +1,4 @@
+import { drainWarnings } from '@cleocode/core/output';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DispatchRequest, DispatchResponse } from '../../types.js';
 import { createTaskV1Projection } from '../task-v1-projection.js';
@@ -7,7 +8,7 @@ const { mockEmitLocal, mockMcpFactory } = vi.hoisted(() => ({
   mockMcpFactory: vi.fn(),
 }));
 
-vi.mock('@cleocode/runtime/gateway/mcp', () => {
+vi.mock('@cleocode/runtime/gateway/mcp/task-v1-emitter', () => {
   mockMcpFactory();
   return { emitLocalTaskV1Projection: mockEmitLocal };
 });
@@ -58,6 +59,32 @@ describe('task/v1 dispatch middleware', () => {
     expect(emit.mock.calls[0]?.[1]).toBe(res);
   });
 
+  it('shows a refused notice with its reason in the answer, and the command still succeeds', async () => {
+    drainWarnings();
+    const middleware = createTaskV1Projection(async () => {
+      throw new Error('agentmbx/core send failed: TASK_PROJECT_REQUIRED: needs one project');
+    });
+    const req = request('complete');
+    const res = response(req);
+    expect(await middleware(req, async () => res)).toBe(res);
+    expect(drainWarnings()).toEqual([
+      {
+        code: 'W_TASK_NOTICE_FAILED',
+        message: expect.stringContaining('TASK_PROJECT_REQUIRED: needs one project'),
+      },
+    ]);
+  });
+
+  it('does not warn when a claim holder has no address, so that no notice was made', async () => {
+    drainWarnings();
+    const middleware = createTaskV1Projection(async () => {
+      throw Object.assign(new Error('no address'), { name: 'UnaddressedHolderError' });
+    });
+    const req = request('claim');
+    await middleware(req, async () => response(req));
+    expect(drainWarnings()).toBeUndefined();
+  });
+
   it('does not emit an operation outside the task/v1 matrix', async () => {
     const emit = vi.fn(async () => undefined);
     const middleware = createTaskV1Projection(emit);
@@ -66,7 +93,7 @@ describe('task/v1 dispatch middleware', () => {
     expect(emit).not.toHaveBeenCalled();
   });
 
-  it('skips loading @cleocode/runtime/gateway/mcp for plain tasks.update notes (T15739)', async () => {
+  it('skips loading @cleocode/runtime/gateway/mcp/task-v1-emitter for plain tasks.update notes (T15739)', async () => {
     const prev = process.env['CLEO_AGENTMBX_DISABLE'];
     delete process.env['CLEO_AGENTMBX_DISABLE'];
     try {

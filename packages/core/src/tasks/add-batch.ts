@@ -25,13 +25,16 @@
  * @epic T9813
  */
 
+import type { Task } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { CleoError } from '../errors.js';
 import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import type { DataAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
+import { runAsReopen } from '../store/sync/write-actor.js';
 import { parseAcceptanceCriteria } from './acceptance-input.js';
 import { type AddTaskOptions, type AddTaskResult, addTask } from './add.js';
+import { doneAncestors } from './child-disposition.js';
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -200,7 +203,7 @@ export async function addBatchTasks(
   // Any throw causes the outer SAVEPOINT to roll back ALL writes.
   const results: AddTaskResult[] = [];
 
-  await dataAccessor.transaction(async () => {
+  const insertAll = async (): Promise<void> => {
     if (defaultParent && opts.expectedEpoch !== undefined) {
       const parent = await dataAccessor.loadSingleTask(defaultParent);
       const claim = parent?.claim
@@ -251,7 +254,18 @@ export async function addBatchTasks(
         throw new Error(contextMessage);
       }
     }
-  });
+  };
+  // T16357: a child reopens its done ancestors, which sync keeps only under a
+  // reopen's name, and this outer transaction is the one that names the write.
+  const reopened: Task[] = [];
+  for (const id of new Set(taskSpecs.map((spec) => spec.parentId ?? defaultParent))) {
+    const parent = id ? await dataAccessor.loadSingleTask(id) : null;
+    if (parent) reopened.push(...(await doneAncestors(dataAccessor, parent)));
+  }
+  await runAsReopen(
+    reopened.map((t) => t.status),
+    () => dataAccessor.transaction(insertAll),
+  );
 
   return { created: results.length, tasks: results, insertedCount: results.length };
 }

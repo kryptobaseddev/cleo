@@ -1874,6 +1874,8 @@ describe('admit (one ledger, real critical section)', () => {
         ).toEqual(['admitted', 'waiting']),
       { interval: 5 },
     );
+    // Until it sleeps, the waiter's first pass could still end on the moved clock, and never be due again.
+    await vi.waitFor(() => expect(sleeps).toBe(1), { interval: 5 });
     // The ledger's last verdict says ok, but it is stale; memory is now critical.
     clock += 60_000;
     memSome = 90;

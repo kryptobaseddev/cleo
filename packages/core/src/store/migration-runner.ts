@@ -62,7 +62,10 @@ import {
 } from './migration-manager.js';
 import { schemaObjectExists, tableColumns } from './sqlite-native.js';
 import { isSqliteBusy } from './with-retry.js';
-import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
+import {
+  assertNoPendingMigrationsForWorktreeBuild,
+  recordMigrationRun,
+} from './worktree-build-guard.js';
 
 /** The drizzle-orm version the runner's journal parity was proven against. */
 export const PINNED_DRIZZLE_VERSION = '1.0.0-rc.4';
@@ -142,8 +145,8 @@ export interface MigrationRunReport {
 }
 
 /**
- * A pending migration set with data DML could not be snapshotted first, so it
- * was not run (T14268). Nothing was written.
+ * A pending migration set could not be snapshotted first, so it was not run (T14268, T15931). No
+ * migration changed the store, and the next open tries again.
  */
 export class MigrationSnapshotRequiredError extends Error {
   readonly code = 'E_MIGRATION_SNAPSHOT_REQUIRED';
@@ -153,8 +156,9 @@ export class MigrationSnapshotRequiredError extends Error {
     reason: string,
   ) {
     super(
-      `Refusing to run ${migrations.length} pending migration(s) with data DML (${migrations.join(', ')}) ` +
-        `without a pre-migration snapshot: ${reason}`,
+      `Refusing to run ${migrations.length} pending migration(s) (${migrations.join(', ')}) ` +
+        `without a pre-migration snapshot: ${reason}. No migration ran. ` +
+        'Free disk space, or make the backup folder writable, then run the same command again.',
     );
     this.name = 'MigrationSnapshotRequiredError';
   }
@@ -801,10 +805,12 @@ export function runBracketedMigrations(
           leadingBracket(nativeDb, db, lineage, migrations);
           continue;
         }
+        recordMigrationRun(nativeDb, applied); // the ones before this failure are committed
         throw err;
       }
     }
   }
+  recordMigrationRun(nativeDb, applied);
   return { applied, rebuilds };
 }
 

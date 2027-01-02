@@ -25,14 +25,16 @@
  * @task T-PROJECT-HEALTH
  */
 
-import { access as fsAccess, readFile, stat } from 'node:fs/promises';
+import { constants, access as fsAccess, readFile, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync as _DatabaseSyncType } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { runWithConcurrency } from '../lib/concurrency.js';
 import { getLogger } from '../logger.js';
 import type { NexusIndexHealth } from '../nexus/index-health.js';
 import { getCleoHome, tryResolveCleoDir } from '../paths.js';
+import { assertStoreKeepsWal } from '../store/restore-marker.js';
 
 // Cross-OS correct: createRequire for node:sqlite (Vitest/Vite cannot resolve
 // the `node:` prefix as a bare ESM specifier). Matches the pattern used in
@@ -154,6 +156,10 @@ export interface DbProbeResult {
   sizeBytes: number;
   /** First error encountered during the probe (null when the probe succeeded). */
   error?: string;
+  /** This process may not write the file or its folder, so a store in WAL mode cannot be opened as usual. */
+  readOnly?: boolean;
+  /** The integrity check could not run: {@link error} is no sign of damage (T16481). */
+  unchecked?: boolean;
 }
 
 /** Presence + parseability check for a JSON file (config.json, project-info.json). */
@@ -536,6 +542,11 @@ function deriveGlobalStatus(dbs: GlobalHealthReport['dbs']): ProjectHealthStatus
  *   8. When `expectedVersion` is provided: compares `migrationCount` against
  *      it and sets `schemaDrift`.
  *
+ * A store that this process may not write (T16481) is read immutably when the
+ * ordinary open fails, because WAL mode needs a writable sidecar. With commits
+ * waiting in a WAL that reading would be of an older state, so the probe then
+ * says `unchecked`.
+ *
  * @param dbPath - Absolute path to the SQLite DB file.
  * @param expectedVersion - Optional expected migration count for this database.
  *   When provided, {@link DbProbeResult.expectedVersion} and
@@ -551,6 +562,31 @@ function deriveGlobalStatus(dbs: GlobalHealthReport['dbs']): ProjectHealthStatus
  * ```
  */
 export async function probeDb(dbPath: string, expectedVersion?: number): Promise<DbProbeResult> {
+  const probe = await probeWith(dbPath, expectedVersion, false);
+  if (!probe.readable || (await isWritable(dbPath))) return probe;
+  if (probe.integrityOk) return { ...probe, readOnly: true };
+  const wal = await stat(`${dbPath}-wal`).catch(() => null);
+  if (wal && wal.size > 0) return { ...probe, readOnly: true, unchecked: true };
+  return { ...(await probeWith(dbPath, expectedVersion, true)), readOnly: true };
+}
+
+/** Whether this process may write the file and create its sidecars. */
+async function isWritable(dbPath: string): Promise<boolean> {
+  try {
+    await fsAccess(dbPath, constants.W_OK);
+    await fsAccess(dirname(dbPath), constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One pass of {@link probeDb}, through an ordinary or an immutable read-only handle. */
+async function probeWith(
+  dbPath: string,
+  expectedVersion: number | undefined,
+  immutable: boolean,
+): Promise<DbProbeResult> {
   const result: DbProbeResult = {
     path: dbPath,
     exists: false,
@@ -606,7 +642,11 @@ export async function probeDb(dbPath: string, expectedVersion?: number): Promise
 
   let db: DatabaseSync | null = null;
   try {
-    db = new DatabaseSyncCtor(dbPath, { readOnly: true, timeout: 5000 });
+    assertStoreKeepsWal(dbPath);
+    db = new DatabaseSyncCtor(immutable ? `${pathToFileURL(dbPath).href}?immutable=1` : dbPath, {
+      readOnly: true,
+      timeout: 5000,
+    });
     result.sqliteOpenable = true;
 
     // 5. Integrity check

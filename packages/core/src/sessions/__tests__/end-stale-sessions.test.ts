@@ -160,8 +160,9 @@ describe('cleo session end --stale (T14708)', () => {
     // PROVIDER: an idle Claude Code tab, bound with the keys the real resolver
     // gives there. The env is passed whole, so the host's own terminal or CI
     // variables (GITHUB_RUN_ID, TERM_SESSION_ID, TMUX_PANE...) never leak in.
-    // No key records a process, so nothing can prove the tab gone.
+    // These tabs have no process record. Do not inherit a different harness from Vitest.
     const providerKeys = resolveTerminalKeys({
+      ppid: 1,
       env: { CLAUDE_CODE_SESSION_ID: 'claude-tab-idle' },
     });
     expect(providerKeys.some((k) => k.kind === 'provider')).toBe(true);
@@ -169,6 +170,7 @@ describe('cleo session end --stale (T14708)', () => {
     // PROVIDER_TAB: the same inside a terminal tab (or a CI job): a provider
     // key AND a tab key, neither naming a process.
     const tabbedKeys = resolveTerminalKeys({
+      ppid: 1,
       env: {
         CLAUDE_CODE_SESSION_ID: 'claude-tab-in-terminal',
         TERM_SESSION_ID: 'w0t1p0:claude-terminal',

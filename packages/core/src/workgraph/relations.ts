@@ -147,6 +147,7 @@ function directionWhere(
     case 'both':
       return { clause: `(${sourceColumn} = ? OR ${targetColumn} = ?)`, params: [0, 0] };
     default:
+      // @sync-invariant none:input-shape reject an invalid query direction before reading any edges
       throw new Error(`Unsupported WorkGraph edge direction: ${String(direction)}`);
   }
 }
@@ -287,29 +288,38 @@ export class SqliteWorkGraphRelationQueryService implements WorkGraphRelationQue
    */
   listRelationEdges(options: WorkGraphRelationEdgesOptions): WorkGraphRelationEdgesResult {
     const direction = normalizeDirection(options.direction);
+    const { limit } = options;
+    const bound = limit === undefined ? '' : ' LIMIT ?';
+    const extra = (count: number) => (limit === undefined ? [] : [limit + 1 - count]);
     const relationFilter = directionWhere(direction, 'task_id', 'related_to');
     const relationSql = `SELECT task_id, related_to, relation_type, reason
 FROM tasks_task_relations
 WHERE ${relationFilter.clause}
-ORDER BY task_id ASC, related_to ASC, relation_type ASC`;
+ORDER BY task_id ASC, related_to ASC, relation_type ASC${bound}`;
 
     const relationRows = this.#db
       .prepare(relationSql)
-      .all(...queryParams(options.rootId, relationFilter.params)) as RelationRow[];
+      .all(...queryParams(options.rootId, relationFilter.params), ...extra(0)) as RelationRow[];
     const edges: WorkGraphDirectEdge[] = relationRows.map(relationEdge);
 
-    if (options.includeDependencies === true) {
+    if (options.includeDependencies === true && (limit === undefined || edges.length <= limit)) {
       const dependencyFilter = directionWhere(direction, 'task_id', 'depends_on');
       const dependencySql = `SELECT task_id, depends_on
 FROM tasks_task_dependencies
 WHERE ${dependencyFilter.clause}
-ORDER BY task_id ASC, depends_on ASC`;
+ORDER BY task_id ASC, depends_on ASC${bound}`;
       const dependencyRows = this.#db
         .prepare(dependencySql)
-        .all(...queryParams(options.rootId, dependencyFilter.params)) as DependencyRow[];
+        .all(
+          ...queryParams(options.rootId, dependencyFilter.params),
+          ...extra(edges.length),
+        ) as DependencyRow[];
       edges.push(...dependencyRows.map(dependencyEdge));
     }
 
+    if (limit !== undefined && edges.length > limit) {
+      return { rootId: options.rootId, direction, edges: edges.slice(0, limit), truncated: true };
+    }
     return { rootId: options.rootId, direction, edges };
   }
 }

@@ -679,8 +679,8 @@ function isInside(path: string, dir: string): boolean {
 
 /**
  * Why an mbx entry is unsafe to hand a lead, or `null` when it is safe: it
- * must run the `agentmbx` binary from an absolute path outside the project,
- * with arguments starting `mcp`, over stdio.
+ * must run the `agentmbx` binary (or node with its installed script) from an
+ * absolute path outside the project, with arguments starting `mcp`, over stdio.
  */
 function mbxEntryProblem(
   entry: Readonly<Record<string, unknown>>,
@@ -697,11 +697,22 @@ function mbxEntryProblem(
   // Symlinks resolved: a link outside the project pointing inside it, or named
   // agentmbx but pointing at a shell, is refused.
   const real = realpathSync(command);
-  if (basename(command) !== 'agentmbx' || basename(real) !== 'agentmbx') {
+  const argv: readonly unknown[] = Array.isArray(args) ? args : [];
+  // An npm install may run the package's script with node instead of the binary (T15081).
+  const script = basename(command) === 'node' ? argv[0] : undefined;
+  const viaNode = typeof script === 'string' && isAbsolute(script) && existsSync(script);
+  const realScript = viaNode ? realpathSync(script) : null;
+  if (realScript !== null) {
+    if (!realScript.replaceAll('\\', '/').endsWith('/agentmbx/bin/agentmbx.js')) {
+      return `its script '${script}' is not the agentmbx binary`;
+    }
+  } else if (basename(command) !== 'agentmbx' || basename(real) !== 'agentmbx') {
     return `its command '${command}' is not the agentmbx binary`;
   }
-  if (isInside(real, projectDir)) return `its command '${command}' lives inside the project`;
-  if (!Array.isArray(args) || args[0] !== 'mcp') return "its arguments do not start with 'mcp'";
+  if (isInside(real, projectDir) || (realScript !== null && isInside(realScript, projectDir))) {
+    return `its command '${command}' lives inside the project`;
+  }
+  if (argv[realScript === null ? 0 : 1] !== 'mcp') return "its arguments do not start with 'mcp'";
   return null;
 }
 

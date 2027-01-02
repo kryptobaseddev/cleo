@@ -413,6 +413,24 @@ function agentSessionKeysHint(opts: BudgetOptions): string {
   return `; raise it with ${AGENT_SESSION_CONFIG_KEYS.maxSessions} (now ${opts.agentMaxSessions ?? 'unset: cpus - 2'})`;
 }
 
+/** Most lease holders a deferral names. */
+const NAMED_HOLDERS = 5;
+
+/** Who holds the spawned-session slots, for how long, and when the next one is freed (T15947). */
+async function agentLeaseHoldersHint(): Promise<string> {
+  const { agentLeaseFreesAtMs, liveAgentLeases } = await import('./agent-lease.js');
+  const now = Date.now();
+  const leases = liveAgentLeases(now).sort((a, b) => a.takenAtMs - b.takenAtMs);
+  if (leases.length === 0) return '';
+  const minutes = (ms: number): number => Math.max(0, Math.round(ms / 60_000));
+  const names = leases
+    .slice(0, NAMED_HOLDERS)
+    .map((l) => `${l.taskId} (${l.sessionId ?? 'starting'}, ${minutes(now - l.takenAtMs)} min)`);
+  if (leases.length > NAMED_HOLDERS) names.push(`${leases.length - NAMED_HOLDERS} more`);
+  const next = new Date(Math.min(...leases.map(agentLeaseFreesAtMs))).toISOString();
+  return `; held by ${names.join(', ')}; the next slot is freed at ${next}, or when a session ends, unless its session renews it`;
+}
+
 // ---------------------------------------------------------------------------
 // Local-mode slot engine (classes outside the admission ledger)
 // ---------------------------------------------------------------------------
@@ -537,13 +555,21 @@ export async function takeAgentSessionLease(
     }
 > {
   // Loaded here, not at module load: only spawns and admission read leases (gate 39).
-  const { liveAgentLeases, updateAgentLease, writeAgentLease } = await import('./agent-lease.js');
+  const {
+    isAgentLeaseProcessGone,
+    liveAgentLeases,
+    NO_PROCESS,
+    updateAgentLease,
+    writeAgentLease,
+  } = await import('./agent-lease.js');
   // T14154: leases store an absolute root, so a removed project can be detected.
   const root = resolve(projectRoot);
   const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
   if (held !== undefined) {
     const renewed = updateAgentLease(held.id, (cur) => ({
       ...cur,
+      // The worker being started has recorded no process yet (T15947).
+      ...(isAgentLeaseProcessGone(cur) ? { ...NO_PROCESS, procProbed: false } : {}),
       expiresAtMs: Math.max(cur.expiresAtMs, Date.now() + ttlMs),
     }));
     return { lease: renewed ?? held, reused: true };
@@ -583,7 +609,7 @@ export async function takeAgentSessionLease(
       return {
         deferral: deferral(
           'agent-session',
-          `class 'agent-session' is at capacity: ${leases} spawned session lease(s) hold the budget of ${budget}${agentSessionKeysHint(opts)}`,
+          `class 'agent-session' is at capacity: ${leases} spawned session lease(s) hold the budget of ${budget}${await agentLeaseHoldersHint()}${agentSessionKeysHint(opts)}`,
           DEFAULT_RESOURCE_RETRY_AFTER_MS,
         ),
       };
@@ -767,7 +793,9 @@ export class ResourceGovernor {
         (leases > 0
           ? `class '${cls}' is at capacity: ${leases} spawned session lease(s) hold the budget of ${budget + leases} (${budgetSignal(cls, sample).label})`
           : `class '${cls}' budget is 0 under current pressure (${budgetSignal(cls, sample).label})`) +
-          (cls === 'agent-session' ? agentSessionKeysHint(opts) : ''),
+          (cls === 'agent-session'
+            ? (await agentLeaseHoldersHint()) + agentSessionKeysHint(opts)
+            : ''),
         DEFAULT_RESOURCE_RETRY_AFTER_MS,
       );
     }

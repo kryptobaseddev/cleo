@@ -13,9 +13,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import type { PortableImportResult } from '@cleocode/contracts';
 import { resolveErrorRecovery } from '@cleocode/core/errors';
 import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { allowsCompactProjection } from '../field-context.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import {
   CLEO_DIR_NAME,
@@ -98,6 +100,11 @@ const addCommand = defineCommand({
       type: 'string',
       description: 'Attach a human-readable note to the backup (recorded in the meta sidecar)',
     },
+    keep: {
+      type: 'string',
+      description:
+        'Keep this backup from every rotation until cleo backup release, and say why (T16713)',
+    },
     global: {
       type: 'boolean',
       description:
@@ -105,6 +112,11 @@ const addCommand = defineCommand({
     },
   },
   async run({ args }) {
+    if (args.keep !== undefined && args.keep.trim() === '') {
+      cliError('--keep needs the reason why the backup is kept', 6, { name: 'E_VALIDATION' });
+      process.exitCode = 6;
+      return;
+    }
     await dispatchFromCli(
       'mutate',
       'admin',
@@ -113,10 +125,72 @@ const addCommand = defineCommand({
         type: 'snapshot',
         note: args.note ?? (args.destination ? `destination:${args.destination}` : undefined),
         includeGlobal: args.global === true,
+        ...(args.keep !== undefined ? { keep: args.keep } : {}),
         ...(typeof args.destination === 'string' ? { destination: args.destination } : {}),
       },
       { command: 'backup' },
     );
+  },
+});
+
+/** The arguments `cleo backup keep` and `cleo backup release` share. */
+const keepArgs = {
+  id: {
+    type: 'positional',
+    description: 'Backup id, as cleo backup list shows it',
+    required: true,
+  },
+  reason: { type: 'string', description: 'Why', required: true },
+  scope: {
+    type: 'string',
+    description: 'project (default) or global: which store the backup is of',
+    default: 'project',
+  },
+} as const;
+
+/** Dispatch `keep` or `release` of one backup (T16713). */
+async function dispatchKeep(
+  action: 'keep' | 'release',
+  args: { id: string; reason: string; scope: string },
+): Promise<void> {
+  await dispatchFromCli(
+    'mutate',
+    'admin',
+    'backup',
+    { action, backupId: args.id, reason: args.reason, scope: args.scope },
+    { command: 'backup' },
+  );
+}
+
+/**
+ * `cleo backup keep <id> --reason "<why>"` — keep a backup from every rotation.
+ *
+ * @task T16713
+ */
+const keepCommand = defineCommand({
+  meta: {
+    name: 'keep',
+    description: 'Keep a backup from every rotation until cleo backup release',
+  },
+  args: keepArgs,
+  async run({ args }) {
+    await dispatchKeep('keep', args);
+  },
+});
+
+/**
+ * `cleo backup release <id> --reason "<why>"` — give a kept backup back to the rotation.
+ *
+ * @task T16713
+ */
+const releaseCommand = defineCommand({
+  meta: {
+    name: 'release',
+    description: 'Give a kept backup back to the rotation; deletes nothing itself',
+  },
+  args: keepArgs,
+  async run({ args }) {
+    await dispatchKeep('release', args);
   },
 });
 
@@ -240,9 +314,7 @@ const exportCommand = defineCommand({
       process.exitCode = 6;
       return;
     }
-    const { exportPortableBundle, PortableBundleError } = await import(
-      '@cleocode/core/store/portable-bundle.js'
-    );
+    const { exportPortableBundle } = await import('@cleocode/core/store/portable-bundle.js');
     const { getProjectRoot } = await import('@cleocode/core');
     const passphrase = args.encrypt === true ? await resolvePassphrase() : undefined;
     if (args.encrypt === true && passphrase === undefined) return;
@@ -260,7 +332,7 @@ const exportCommand = defineCommand({
       humanInfo(`Bundle written to ${result.bundlePath} (${result.size} bytes)`);
       humanInfo(result.memory.notice);
     } catch (err) {
-      reportBundleError(err, err instanceof PortableBundleError ? err : null, 'E_EXPORT_FAILED');
+      await reportBundleError(err, 'E_EXPORT_FAILED');
     }
   },
 });
@@ -350,7 +422,7 @@ const importCommand = defineCommand({
         confirmOwnerStore,
       });
     } catch (err) {
-      reportBundleError(err, null, 'E_IMPORT_FAILED');
+      await reportBundleError(err, 'E_IMPORT_FAILED');
       return;
     }
 
@@ -612,6 +684,8 @@ export const backupCommand = defineCommand({
     // 'create' is an alias for 'add' (citty duplicate-key pattern)
     create: addCommand,
     list: listCommand,
+    keep: keepCommand,
+    release: releaseCommand,
     export: exportCommand,
     import: importCommand,
     inspect: backupInspectSubCommand,
@@ -697,7 +771,6 @@ async function portableImport(
   confirmOwnerStore: boolean,
 ): Promise<void> {
   const core = await import('@cleocode/core/store/portable-bundle-import.js');
-  const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
   try {
     const needsPass = isBundleEncrypted(bundlePath);
     const passphrase = needsPass ? await resolvePassphrase() : undefined;
@@ -714,30 +787,40 @@ async function portableImport(
       cwd: process.cwd(),
       confirmOwnerStore,
     });
-    cliOutput(result, { command: 'backup', operation: 'backup.import' });
+    cliOutput(await importReport(result), { command: 'backup', operation: 'backup.import' });
   } catch (err) {
-    reportBundleError(err, err instanceof PortableBundleError ? err : null, 'E_IMPORT_FAILED');
+    await reportBundleError(err, 'E_IMPORT_FAILED');
   }
+}
+
+async function importReport(result: PortableImportResult) {
+  if (!allowsCompactProjection()) return result;
+  const { projectPortableImport } = await import('@cleocode/core/store/portable-import-report.js');
+  return projectPortableImport(result);
 }
 
 /**
  * Emit a LAFS error for a failed export/import and set the exit code.
  *
  * @param err - The thrown value.
- * @param bundleErr - The same value when it is a `PortableBundleError`, else null.
  * @param fallbackName - Code name for unexpected errors.
  *
  * @task T12318
  */
-function reportBundleError(
-  err: unknown,
-  bundleErr: { code: string; exitCode: number; details?: unknown } | null,
-  fallbackName: string,
-): void {
+async function reportBundleError(err: unknown, fallbackName: string): Promise<void> {
+  const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
+  const bundleErr = err instanceof PortableBundleError ? err : null;
   const exitCode = bundleErr?.exitCode ?? 1;
-  cliError(err instanceof Error ? err.message : String(err), exitCode, {
+  const details = bundleErr?.details && (await importReport(bundleErr.details));
+  const message =
+    details && 'receipt' in details
+      ? 'Restored data differs from the bundle. Read details.receipt.path for mismatches.'
+      : err instanceof Error
+        ? err.message
+        : String(err);
+  cliError(message, exitCode, {
     name: bundleErr?.code ?? fallbackName,
-    ...(bundleErr?.details !== undefined ? { details: bundleErr.details } : {}),
+    ...(details && { details }),
   });
   process.exitCode = exitCode;
 }

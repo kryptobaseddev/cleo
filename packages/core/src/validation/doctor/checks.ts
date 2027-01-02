@@ -19,7 +19,10 @@ import {
   checkRuntimeFileHistory,
   checkTrackedCleoRuntime,
   isCleoRuntimePath,
+  ownCleoIgnoreNotice,
+  ownCleoIgnoreRule,
   runtimeDenyPatterns,
+  uncoveredStoreWarning,
 } from '../../doctor/cleo-runtime-tracking.js';
 import { checkCloudSyncedProject } from '../../doctor/cloud-sync-folder.js';
 import { inspectProjectIdentity, inspectProjectNameDrift } from '../../doctor/project-identity.js';
@@ -304,65 +307,24 @@ export function checkAgentsMdHub(projectRoot?: string): CheckResult {
 // ============================================================================
 
 /**
- * Check if project root .gitignore is blocking the entire .cleo/ directory.
- * This prevents core CLEO data from being tracked by git.
+ * Report the project's own rule that keeps `.cleo/` out of git (T4641). It is the project's
+ * setting, so it passes; the message says what a tracked identity would give. A warning only
+ * when git shows files in spite of it (T16780).
  * @task T4641
  * @epic T4637
  */
 export function checkRootGitignore(projectRoot?: string): CheckResult {
   const root = getProjectRoot(projectRoot);
-  const gitignorePath = join(root, '.gitignore');
-
-  if (!existsSync(gitignorePath)) {
-    return {
-      id: 'root_gitignore',
-      category: 'configuration',
-      status: 'passed',
-      message: 'No root .gitignore found (no conflict)',
-      details: { path: gitignorePath, exists: false },
-      fix: null,
-    };
-  }
-
-  let content: string;
-  try {
-    content = readFileSync(gitignorePath, 'utf-8');
-  } catch {
-    return {
-      id: 'root_gitignore',
-      category: 'configuration',
-      status: 'warning',
-      message: 'Could not read root .gitignore',
-      details: { path: gitignorePath, readable: false },
-      fix: null,
-    };
-  }
-
-  const lines = content.split('\n');
-  const blockingLines = lines.filter((line) => {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('#') || trimmed === '') return false;
-    return /^\/?\.cleo\/?(\*)?$/.test(trimmed);
-  });
-
-  if (blockingLines.length > 0) {
-    return {
-      id: 'root_gitignore',
-      category: 'configuration',
-      status: 'warning',
-      message: `.cleo/ is ignored in root .gitignore. Run 'cleo init' to fix.`,
-      details: { path: gitignorePath, blockingLines },
-      fix: `cleo init`,
-    };
-  }
-
+  const path = join(root, '.gitignore');
+  const rule = ownCleoIgnoreRule(root);
+  const notice = rule ? ownCleoIgnoreNotice(root, rule) : null;
   return {
     id: 'root_gitignore',
     category: 'configuration',
-    status: 'passed',
-    message: 'Root .gitignore does not block .cleo/',
-    details: { path: gitignorePath },
-    fix: null,
+    status: notice?.shown ? 'warning' : 'passed',
+    message: notice?.text ?? 'No project rule keeps .cleo/ out of git',
+    details: { path, ...(rule && { rule }) },
+    fix: notice?.shown ? 'Write `/.cleo/` in place of the rule in .gitignore' : null,
   };
 }
 
@@ -378,6 +340,18 @@ export function checkCleoGitignore(projectRoot?: string): CheckResult {
   const root = getProjectRoot(projectRoot);
   const gitignorePath = join(root, '.cleo', '.gitignore');
 
+  const ownRule = ownCleoIgnoreRule(root);
+  if (ownRule) {
+    return {
+      id: 'cleo_gitignore',
+      category: 'configuration',
+      status: 'passed',
+      message: 'The project keeps .cleo/ out of git by its own rule',
+      details: { rule: ownRule },
+      fix: null,
+    };
+  }
+
   if (!existsSync(gitignorePath)) {
     return {
       id: 'cleo_gitignore',
@@ -386,6 +360,18 @@ export function checkCleoGitignore(projectRoot?: string): CheckResult {
       message: '.cleo/.gitignore not found',
       details: { path: gitignorePath, exists: false },
       fix: 'cleo init --force',
+    };
+  }
+
+  const uncovered = uncoveredStoreWarning(root);
+  if (uncovered) {
+    return {
+      id: 'cleo_gitignore',
+      category: 'configuration',
+      status: 'warning',
+      message: uncovered,
+      details: { path: gitignorePath },
+      fix: 'cleo doctor --fix',
     };
   }
 
@@ -503,6 +489,18 @@ export function checkVitalFilesTracked(projectRoot?: string): CheckResult {
       status: 'info',
       message: 'Not a git repository (skipping vital file tracking check)',
       details: { gitDir, isGitRepo: false },
+      fix: null,
+    };
+  }
+
+  const ownRule = ownCleoIgnoreRule(root);
+  if (ownRule) {
+    return {
+      id: 'vital_files_tracked',
+      category: 'configuration',
+      status: 'passed',
+      message: 'The project keeps .cleo/ out of git by its own rule',
+      details: { rule: ownRule },
       fix: null,
     };
   }
@@ -693,6 +691,18 @@ export function checkCoreFilesNotIgnored(projectRoot?: string): CheckResult {
       status: 'info',
       message: 'Not a git repository (skipping gitignore check)',
       details: { isGitRepo: false },
+      fix: null,
+    };
+  }
+
+  const ownRule = ownCleoIgnoreRule(root);
+  if (ownRule) {
+    return {
+      id: 'core_files_not_ignored',
+      category: 'configuration',
+      status: 'passed',
+      message: 'The project keeps .cleo/ out of git by its own rule',
+      details: { rule: ownRule },
       fix: null,
     };
   }

@@ -16,6 +16,7 @@ import { DiagnosticsHandler } from './diagnostics.js';
 import { DocsHandler } from './docs.js';
 import { AccountHandler, ModelHandler, ProfileHandler, ProviderHandler } from './entities.js';
 import { FocusHandler } from './focus.js';
+import { GoalHandler } from './goal.js';
 import { IntelligenceHandler } from './intelligence.js';
 import { LlmHandler } from './llm/index.js';
 import { MemoryHandler } from './memory.js';
@@ -43,6 +44,7 @@ export {
   DiagnosticsHandler,
   DocsHandler,
   FocusHandler,
+  GoalHandler,
   IntelligenceHandler,
   LlmHandler,
   MemoryHandler,
@@ -123,5 +125,7 @@ export function createDomainHandlers(): Map<string, DomainHandler> {
   // workflow templates and report drift with 3-way merge against
   // .workflow-overrides.yml (Phase 4 / 4 of 4 of T9497).
   handlers.set('upgrade', new UpgradeHandler());
+  // T16332: goal domain, read-only goal status, progress and drafts.
+  handlers.set('goal', new GoalHandler());
   return handlers;
 }

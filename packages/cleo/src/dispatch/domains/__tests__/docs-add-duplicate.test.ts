@@ -179,6 +179,55 @@ describe('docs.list --limit 0 returns every match (T14115)', () => {
     await rm(tempDir, { recursive: true, force: true });
   });
 
+  it('gives each row a title, owner and state, current docs before older ones (T16616)', async () => {
+    const handler = new DocsHandler();
+    const add = async (slug: string, title: string) => {
+      const res = await handler.mutate('add', {
+        ownerId: 'T980',
+        content: `# ${title}\n\n${slug} words of its own\n`,
+        slug,
+        type: 'plan',
+        attachedBy: 'list-test',
+      });
+      expect(res.success, JSON.stringify(res.error)).toBe(true);
+    };
+    await add('kept', 'The kept plan');
+    await add('retired', 'A retired plan');
+    const res = await handler.mutate('update', {
+      slug: 'retired',
+      status: 'superseded',
+      supersededBy: 'kept',
+    });
+    expect(res.success, JSON.stringify(res.error)).toBe(true);
+    const updated = await handler.mutate('update', {
+      slug: 'kept',
+      content: '# The kept plan, revised\n\nnew steps\n',
+    });
+    expect(updated.success, JSON.stringify(updated.error)).toBe(true);
+
+    for (const scope of [{ project: true }, { task: 'T980' }]) {
+      const listed = await handler.query('list', { ...scope, type: 'plan' });
+      const { attachments, hint } = listed.data as DocsListResult;
+      expect(attachments[0]).toMatchObject({
+        slug: 'kept',
+        title: 'The kept plan, revised',
+        ownerId: 'T980',
+        status: expect.any(String),
+        createdAt: expect.any(String),
+      });
+      expect(attachments[0]).not.toHaveProperty('older');
+      const older = attachments.slice(1);
+      expect(older).toHaveLength(2);
+      expect(older.every((row) => row.older === true)).toBe(true);
+      expect(older.find((row) => row.slug === 'retired')).toMatchObject({ status: 'superseded' });
+      expect(older.find((row) => row.slug === undefined)).toMatchObject({
+        title: 'The kept plan',
+        revisionOf: 'kept',
+      });
+      expect(hint).toContain('2 row(s) are marked older');
+    }
+  });
+
   it('returns all 205 docs with and without --type, and reports the population', async () => {
     await seed(205, (i) => (i % 2 === 0 ? 'note' : 'spec'));
     const handler = new DocsHandler();

@@ -316,6 +316,47 @@ describe('undo of a frame that netted to nothing', () => {
   });
 });
 
+describe('undo of unframed writes (T16102)', () => {
+  const unlabelled = (db: DatabaseSync) =>
+    n(db, 'SELECT count(*) AS n FROM _sync_undo WHERE txn_local IS NULL');
+
+  it.each([
+    'apply',
+    'write',
+  ] as const)('a frame of kind %s opened on an empty queue touches only its own undo', async (kind) => {
+    const db = await store();
+    db.exec(addTask('U', 'u'));
+    const before = unlabelled(db);
+    expect(before).toBeGreaterThan(0);
+    seal(db);
+    expect(n(db, 'SELECT count(*) AS n FROM _sync_capture')).toBe(0);
+    db.exec('BEGIN IMMEDIATE');
+    const frame = openCaptureFrame(db, kind, null);
+    db.exec(addTask('F', 'f'));
+    finishCaptureFrame(db, frame);
+    db.exec('COMMIT');
+    expect(unlabelled(db)).toBe(before);
+    expect(
+      n(db, "SELECT count(*) AS n FROM _sync_undo WHERE txn_local IS NOT NULL AND uid = 'u'"),
+    ).toBe(0);
+  });
+
+  it('is dropped at the next sequencing once sealed, and kept while its capture waits', async () => {
+    const db = await store();
+    db.exec(addTask('U', 'u'));
+    write(db, addTask('A', 'a'));
+    seal(db);
+    const l1 = lastTxn(db);
+    db.exec(addTask('W', 'w'));
+    stage(db, LOCAL, own(db, [l1]));
+    // No `seal`: W's capture still waits when L1 is sequenced.
+    applyStagedTxns(db, { scope: 'project', stream: STREAM, replica: LOCAL });
+    expect(sequenced(db, l1)).toBe(true);
+    expect(n(db, "SELECT count(*) AS n FROM _sync_undo WHERE uid = 'u'")).toBe(0);
+    expect(n(db, "SELECT count(*) AS n FROM _sync_undo WHERE uid = 'w'")).toBeGreaterThan(0);
+  });
+});
+
 describe('row undo: the merge state a local op moved (§3.5 Rule 2)', () => {
   it("snapshots the row's prior meta for each sealed local op while undo is on", async () => {
     const db = await store();

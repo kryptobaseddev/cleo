@@ -30,7 +30,7 @@
 
 import type { DatabaseSync } from 'node:sqlite';
 import type { TableScope } from '@cleocode/contracts';
-import { SERVER_CLOCK_KEY } from './clock-store.js';
+import { SERVER_CLOCK_KEY, withImmediateTransaction } from './clock-store.js';
 import { isSyncFlagOn } from './flags.js';
 import { genesisCutOf, genesisPending } from './genesis.js';
 import { syncEnablePushCommand } from './repair.js';
@@ -41,11 +41,20 @@ import { type SecretSeals, sealPending } from './sealer.js';
 import {
   type BuildSegmentOptions,
   buildSegment,
+  deviceOnlyRowsIn,
   markSegmentPushed,
   type PersistedSegment,
   type SegmentSealer,
   unpushedSegments,
+  withCountedRetire,
 } from './segments.js';
+import {
+  countDeletes,
+  describeHeld,
+  type HeldDeletes,
+  holdUnrecordedDeletes,
+  unrecordedDeletes,
+} from './unrecorded-deletes.js';
 
 /** `MAX_DRIFT` (§1.3, Q6): how far this device's clock may run ahead of the server's. */
 export const MAX_DRIFT_MS = 5 * 60 * 1000;
@@ -56,10 +65,15 @@ const SEAL_PASSES = 8;
 /** `_sync_meta` key set while push is paused for a clock ahead of the server's (`cleo doctor`). */
 export const CLOCK_AHEAD_KEY = 'sync.clock_ahead';
 
-/** Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already. */
+/**
+ * Uploads one persisted segment; resolves with the server's seq, `duplicate` when it was stored already, or with
+ * `planRefused`: the server takes nothing new until the workspace has a plan.
+ */
 export type SegmentUploader = (
   segment: PersistedSegment,
-) => Promise<{ readonly seq: number; readonly duplicate: boolean }>;
+) => Promise<
+  { readonly seq: number; readonly duplicate: boolean } | { readonly planRefused: string }
+>;
 
 /** Options for {@link pushStream}. */
 export interface PushStreamOptions {
@@ -89,6 +103,8 @@ export interface PushStreamOptions {
   readonly allowUnreleased?: boolean;
   /** Override {@link MAX_DRIFT_MS} (tests). */
   readonly maxDriftMs?: number;
+  /** ` --api-url …` for the commands a refusal names, when the project is linked to another server. */
+  readonly atServer?: string;
   /** Phase A's sealed secrets for the sealer (§2.5, T13467); without them secret groups stay pending. */
   readonly secrets?: SecretSeals;
 }
@@ -102,7 +118,13 @@ export interface PushStreamOptions {
  * - `genesis-pending`: the genesis checkpoint is not stored yet;
  * - `store-behind`: the server holds a later segment of this replica;
  * - `reconcile-pending`: the store rebound at open and has not reconciled
- *   against the stream yet (§1.5 N7, T13335).
+ *   against the stream yet (§1.5 N7, T13335);
+ * - `plan`: the server takes no new changes without a running plan. Segments
+ *   before the refusal may be stored; the rest stay unsent;
+ * - `private-rows`: an older release packed rows that no longer leave this
+ *   device (T16694). That segment and every later one stay unsent;
+ * - `unrecorded-deletes`: an older release packed deletes of rows that were
+ *   only missing here (T16784). That segment and every later one stay unsent.
  */
 export type PushRefusal =
   | 'schema-missing'
@@ -110,7 +132,10 @@ export type PushRefusal =
   | 'no-genesis'
   | 'genesis-pending'
   | 'store-behind'
-  | 'reconcile-pending';
+  | 'reconcile-pending'
+  | 'plan'
+  | 'private-rows'
+  | 'unrecorded-deletes';
 
 /** What {@link pushStream} did. */
 export interface PushStreamReport {
@@ -130,6 +155,8 @@ export interface PushStreamReport {
   readonly lastServerSeq: number | null;
   /** Groups the last seal pass held back, and why: nothing after one seals before it (§2.9). */
   readonly held: ReadonlyArray<{ readonly firstSeq: number; readonly reason: string }>;
+  /** Deletes an older CLEO recorded for rows that were only missing here, taken out and not sent (T16784). */
+  readonly heldDeletes: readonly HeldDeletes[];
 }
 
 const empty = (stream: string, fields: Partial<PushStreamReport>): PushStreamReport => ({
@@ -143,6 +170,7 @@ const empty = (stream: string, fields: Partial<PushStreamReport>): PushStreamRep
   duplicates: 0,
   lastServerSeq: null,
   held: [],
+  heldDeletes: [],
   ...fields,
 });
 
@@ -248,6 +276,11 @@ export async function pushStream(
     held = r.pending;
     if (r.refused !== null || r.captures === 0 || r.pending.length > 0) break;
   }
+  // Before anything is packed: a package is signed and cannot be changed.
+  const heldDeletes = withImmediateTransaction(db, () =>
+    holdUnrecordedDeletes(db, o.scope, o.replica),
+  );
+  const packedDeletes = unrecordedDeletes(db);
   let built = 0;
   for (;;) {
     const seg = buildSegment(db, {
@@ -269,8 +302,54 @@ export async function pushStream(
   let pushed = 0;
   let duplicates = 0;
   let lastServerSeq: number | null = null;
-  for (const seg of unpushedSegments(db, o.stream, o.replica)) {
+  for (const packed of unpushedSegments(db, o.stream, o.replica)) {
+    // One the server already has is only confirmed. A sealed segment is never
+    // changed or skipped: its number and its bytes stand (§2.8), but for one
+    // the server's contract refuses for its count (T16699).
+    const onServer = o.serverLastReplicaSeq !== null && packed.replicaSeq <= o.serverLastReplicaSeq;
+    const seg = onServer ? packed : withCountedRetire(db, packed, o);
+    const kept = onServer ? 0 : deviceOnlyRowsIn(db, o.scope, seg);
+    if (kept > 0) {
+      return empty(o.stream, {
+        refused: `an older CLEO packed ${kept} row(s) of saves or goals into change package ${seg.replicaSeq} of ${o.stream}; they stay on this computer now, so this package and what follows it are not sent. To send the rest without these rows, run \`cleo project link --rebind${o.atServer ?? ''}\` and then \`cleo cloud sync${o.atServer ?? ''}\`. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost`,
+        refusedKind: 'private-rows',
+        sealed,
+        built,
+        pushed,
+        duplicates,
+        lastServerSeq,
+        held,
+        heldDeletes,
+      });
+    }
+    const wrong = onServer ? [] : packedDeletes.filter((d) => seg.txns.includes(d.txn));
+    if (wrong.length > 0) {
+      return empty(o.stream, {
+        refused: `an older CLEO packed deletes of rows that were only missing here into change package ${seg.replicaSeq} of ${o.stream} (${describeHeld(countDeletes(wrong))}); sent, they would delete these rows on every other computer, so this package and what follows it are not sent. To send the rest without them, run \`cleo project link --rebind${o.atServer ?? ''}\` and then \`cleo cloud sync${o.atServer ?? ''}\`, which also fetches the rows back. If you do nothing, sending stays stopped, changes of other computers still arrive, and nothing is lost`,
+        refusedKind: 'unrecorded-deletes',
+        sealed,
+        built,
+        pushed,
+        duplicates,
+        lastServerSeq,
+        held,
+        heldDeletes,
+      });
+    }
     const stored = await o.upload(seg);
+    if ('planRefused' in stored) {
+      return empty(o.stream, {
+        refused: stored.planRefused,
+        refusedKind: 'plan',
+        sealed,
+        built,
+        pushed,
+        duplicates,
+        lastServerSeq,
+        held,
+        heldDeletes,
+      });
+    }
     markSegmentPushed(db, {
       stream: o.stream,
       replica: o.replica,
@@ -282,5 +361,5 @@ export async function pushStream(
     if (stored.duplicate) duplicates += 1;
     lastServerSeq = stored.seq;
   }
-  return empty(o.stream, { sealed, built, pushed, duplicates, lastServerSeq, held });
+  return empty(o.stream, { sealed, built, pushed, duplicates, lastServerSeq, held, heldDeletes });
 }

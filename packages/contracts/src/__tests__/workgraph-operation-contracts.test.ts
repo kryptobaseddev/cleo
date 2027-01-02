@@ -90,6 +90,7 @@ describe('WorkGraph operation contract schemas', () => {
       tasksFrontierResultSchema.parse({
         rootId: 'T1',
         role: 'worker',
+        pageInfo: { total: 0, ready: 0, blocked: 0, hasMore: false },
         groups: { ready: [], blocked: [], blockedBy: [] },
       }).groups.ready,
     ).toEqual([]);
@@ -112,7 +113,11 @@ describe('WorkGraph operation contract schemas', () => {
           edges: [],
           pageInfo: { hasMore: false },
         },
-        frontier: { rootId: 'T1', groups: { ready: [], blocked: [], blockedBy: [] } },
+        frontier: {
+          rootId: 'T1',
+          pageInfo: { total: 0, ready: 0, blocked: 0, hasMore: false },
+          groups: { ready: [], blocked: [], blockedBy: [] },
+        },
         rollup: {
           rootId: 'T1',
           direct: { total: 0, byStatus: {}, byType: {} },

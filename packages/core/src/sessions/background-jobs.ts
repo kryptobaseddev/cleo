@@ -18,30 +18,26 @@
  * @task T14923
  */
 
-import { execFileSync } from 'node:child_process';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { hostname, uptime } from 'node:os';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type {
   SessionBackgroundJob,
   SessionBackgroundJobStatus,
+  SessionJobInspection,
   SessionRegisteredJobs,
 } from '@cleocode/contracts/operations/session.js';
 import type { ResumeBoard, ResumeHarnessJobs, ResumeSummary } from '@cleocode/contracts/resume.js';
-import {
-  BACKGROUND_JOBS_FILE,
-  boundedExecOptions,
-  resolveStableDeviceIdPath,
-} from '@cleocode/paths';
+import { BACKGROUND_JOBS_FILE } from '@cleocode/paths';
 import { redactCommand, redactJsonText } from '@cleocode/utils';
 import { CleoError } from '../errors.js';
 import { atomicWriteJson } from '../store/atomic.js';
 import { withLock } from '../store/lock.js';
-import { probePidLiveness } from '../store/pid-alive.js';
-import { readProcessEntry } from './terminal-identity.js';
+import { hostBootMs, probePidLiveness } from '../store/pid-alive.js';
+import { rawMachineId } from '../store/writer-lease.js';
+import { readProcessRow } from './terminal-identity.js';
 
 export { BACKGROUND_JOBS_FILE };
 
@@ -108,8 +104,8 @@ export interface BackgroundJobProbe {
   isAlive(pid: number): boolean | null;
   /** Stable start identity, or null when the host cannot supply one. */
   startedAt?(pid: number): string | null;
-  /** Current boot time, epoch ms. */
-  bootAtMs(): number;
+  /** Current boot time, epoch ms, or null when the host does not say. */
+  bootAtMs(): number | null;
 }
 
 /** On-disk shape of the registry. */
@@ -124,36 +120,23 @@ export const hostBackgroundJobProbe: BackgroundJobProbe = {
     return state === 'unknown' ? null : state === 'alive';
   },
   // shortcut: ps resolves starts to seconds, use kernel timestamps for subsecond PID recycling.
-  startedAt: (pid) => readProcessEntry(pid)?.startedAt ?? null,
-  bootAtMs() {
-    return Date.now() - uptime() * 1000;
-  },
+  // The row read waits once longer for a slow `ps`: a busy machine must not hide a live job (T16110).
+  startedAt: (pid) => readProcessRow(pid)?.entry.startedAt ?? null,
+  bootAtMs: hostBootMs,
 };
 
-// A host label can change during the same boot. Never expose the raw OS identifier.
 let machineId: string | undefined;
-function localMachineId(): string | undefined {
+/**
+ * A hash of this machine's own id. A host label can change during the same boot, and the
+ * raw OS identifier is never exposed.
+ *
+ * @returns The hash, or `undefined` when the machine gives no id.
+ */
+export function localMachineId(): string | undefined {
   if (machineId) return machineId;
-  try {
-    const id =
-      process.platform === 'darwin'
-        ? execFileSync(
-            '/usr/sbin/ioreg',
-            ['-rd1', '-c', 'IOPlatformExpertDevice'],
-            boundedExecOptions({
-              encoding: 'utf8',
-              timeout: 1000,
-              stdio: ['ignore', 'pipe', 'ignore'],
-            }),
-          ).match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1]
-        : readFileSync(
-            process.platform === 'linux' ? '/etc/machine-id' : resolveStableDeviceIdPath(),
-            'utf8',
-          ).trim();
-    if (id) machineId = hash('sha256', `cleo-background-jobs:${id}`);
-  } catch {
-    // A missing machine identity cannot verify a record that has one.
-  }
+  // A missing machine identity cannot verify a record that has one.
+  const id = rawMachineId();
+  if (id) machineId = hash('sha256', `cleo-background-jobs:${id}`);
   return machineId;
 }
 
@@ -278,7 +261,7 @@ export async function registerBackgroundJob(
     // @sync-invariant none:input-shape local job target
     throw new CleoError(ExitCode.INVALID_INPUT, '--target must name a task (T123) or PR (#123)');
   }
-  const owner = input.owner ?? input.sessionId;
+  const owner = input.owner ?? (input.sessionId || 'unbound');
   const remoteId = input.remoteId?.trim();
   const host = input.host?.trim() ?? (kind === 'remote' ? undefined : hostname());
   if (!owner.trim() || host === '' || remoteId === '' || (kind === 'remote' && !remoteId)) {
@@ -288,6 +271,7 @@ export async function registerBackgroundJob(
       'Provide --remote-id for remote jobs. Do not pass blank --owner, --host or --remote-id.',
     );
   }
+  const boot = probe.bootAtMs();
   const job: SessionBackgroundJob = {
     id: `job_${randomUUID().replace(/-/g, '').slice(0, 8)}`,
     kind,
@@ -302,7 +286,7 @@ export async function registerBackgroundJob(
     pid: input.pid ?? null,
     sessionId: input.sessionId,
     registeredAt: new Date().toISOString(),
-    bootAt: new Date(probe.bootAtMs()).toISOString(),
+    bootAt: boot === null ? null : new Date(boot).toISOString(),
     ...(input.server !== undefined ? { server: input.server } : {}),
   };
   if (job.pid !== null && isLocal(job)) job.pidStart = probe.startedAt?.(job.pid) ?? null;
@@ -335,10 +319,12 @@ export function probeBackgroundJob(
   const nonDurable = isNonDurableJob(job);
   const unverified = { ...job, state: 'unknown' as const, goneReason: null, nonDurable };
   if (!isLocal(job)) return unverified;
-  const registeredBoot = Date.parse(job.bootAt);
+  const registeredBoot = Date.parse(job.bootAt ?? '');
+  const boot = probe.bootAtMs();
   if (
+    boot !== null &&
     Number.isFinite(registeredBoot) &&
-    probe.bootAtMs() - registeredBoot > SAME_BOOT_TOLERANCE_MS
+    boot - registeredBoot > SAME_BOOT_TOLERANCE_MS
   ) {
     return { ...job, state: 'gone', goneReason: 'reboot', nonDurable };
   }
@@ -347,7 +333,13 @@ export function probeBackgroundJob(
   if (job.pid === null) return unverified;
   const alive = probe.isAlive(job.pid);
   if (alive === false) return { ...job, state: 'gone', goneReason: 'exited', nonDurable };
-  if (!alive || !job.pidStart) return unverified;
+  if (!alive) return unverified;
+  // v2026.12.19 stored no start time.
+  if (!job.pidStart)
+    return {
+      ...unverified,
+      unknownReason: `pid ${job.pid} is alive, but its start time was not recorded, so it may be another program`,
+    };
   const start = probe.startedAt?.(job.pid);
   if (!start) return unverified;
   return start === job.pidStart
@@ -538,6 +530,39 @@ export async function registeredJobRecovery(
  */
 export function isRestartCandidate(job: SessionBackgroundJobStatus): boolean {
   return job.state === 'gone' && job.restartHold === undefined;
+}
+
+/**
+ * The fields of a job that are safe to show an agent: no launch arguments,
+ * restart hint or log paths. A job on hold also names its owner and target and
+ * how to lift the hold.
+ *
+ * @param job - A probed registration.
+ * @returns The view; the registry keeps the stored values.
+ * @example
+ * ```ts
+ * const jobs = (await listBackgroundJobs(root)).map(inspectBackgroundJob);
+ * ```
+ * @task T16039
+ */
+export function inspectBackgroundJob(job: SessionBackgroundJobStatus): SessionJobInspection {
+  const { id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold } = job;
+  const view = {
+    ...{ id, purpose, pid, sessionId, state, goneReason, nonDurable, restartHold },
+    ...(job.unknownReason && { unknownReason: job.unknownReason }),
+  };
+  if (restartHold === undefined) return view;
+  const { kind, owner, target, host, remoteId, registeredAt } = job;
+  return {
+    ...view,
+    kind,
+    owner,
+    target,
+    host,
+    remoteId,
+    registeredAt,
+    releaseCommand: `cleo session job release ${id} --hold-id ${restartHold.id}`,
+  };
 }
 
 /** Persist an intentional restart hold without changing the process or its instructions. */

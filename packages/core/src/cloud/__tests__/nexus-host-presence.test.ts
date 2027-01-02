@@ -130,6 +130,63 @@ describe('postHostPresence', () => {
   });
 });
 
+describe('lifetime, role and task (T16374)', () => {
+  const worker = {
+    name: 'proj-t1',
+    status: 'online' as const,
+    lifetime: 'ephemeral' as const,
+    role: 'worker',
+    task: 'T1',
+  };
+  const plain = { name: 'proj-t1', status: 'online', ttl_seconds: 180 };
+  const target = { apiUrl: API, enrolmentId: ENROLMENT, sign: () => SIGNATURE };
+
+  it('posts them, and leaves out a role or task Nexus would refuse', () => {
+    expect(buildHostPresenceBody([worker]).agents).toEqual([{ ...worker, ttl_seconds: 180 }]);
+    expect(buildHostPresenceBody([{ ...worker, role: 'a\nb', task: 'proj-1' }]).agents).toEqual([
+      { ...plain, lifetime: 'ephemeral' },
+    ]);
+  });
+
+  it('repeats a refused post once without them, and never a second time', async () => {
+    const older = server([{ status: 400 }, { status: 200 }]);
+    const body = buildHostPresenceBody([worker]);
+    expect(await postHostPresence({ ...target, fetch: older.fetch }, body)).toEqual({
+      ok: true,
+      agents: 1,
+      plain: true,
+    });
+    expect(older.sent.map((s) => s.body)).toEqual([body, { agents: [plain] }]);
+
+    const refusing = server([{ status: 400 }]);
+    expect(await postHostPresence({ ...target, fetch: refusing.fetch }, body)).toMatchObject({
+      ok: false,
+      status: 400,
+    });
+    expect(refusing.sent).toHaveLength(2);
+  });
+
+  it('the listener stops sending them once they were refused', async () => {
+    vi.useFakeTimers();
+    const { sent, fetch } = server([{ status: 400 }, { status: 200 }]);
+    const ac = new AbortController();
+    startHostPresenceLoop({
+      ...target,
+      fetch,
+      listAgents: async () => [worker],
+      signal: ac.signal,
+    });
+    await vi.advanceTimersByTimeAsync(HOST_PRESENCE_INTERVAL_MS);
+    ac.abort();
+    vi.useRealTimers();
+    expect(sent.map((s) => s.body)).toEqual([
+      buildHostPresenceBody([worker]),
+      { agents: [plain] },
+      { agents: [plain] },
+    ]);
+  });
+});
+
 describe('startHostPresenceLoop', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -196,21 +253,38 @@ describe('startHostPresenceLoop', () => {
     ac.abort();
   });
 
-  it('a failed mailbox read backs off instead of posting an empty list', async () => {
+  it.each([
+    ['list-agents-timeout', new Error('killed', { cause: 'timeout' })],
+    ['list-agents-missing', new Error('not installed', { cause: 'missing' })],
+    ['list-agents-failed', new Error('exit 1', { cause: 'failed' })],
+    ['list-agents-failed', new Error('private text')],
+  ])('a failed mailbox read logs %s, posts no empty list and is retried every 60 s (T16395)', async (reason, error) => {
     const { sent, fetch } = server([{ status: 200 }]);
+    const logs: HostPresenceLogRecord[] = [];
     const ac = new AbortController();
+    const listAgents = vi.fn(async () => agents);
+    for (let i = 0; i < 3; i++) listAgents.mockRejectedValueOnce(error);
     startHostPresenceLoop({
       apiUrl: API,
       enrolmentId: ENROLMENT,
       sign: () => SIGNATURE,
-      listAgents: async () => {
-        throw new Error('agentmbx is not installed');
-      },
+      listAgents,
       fetch,
       signal: ac.signal,
+      log: (r) => logs.push(r),
     });
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(3 * HOST_PRESENCE_INTERVAL_MS - 1);
     expect(sent).toHaveLength(0);
+    const failed = {
+      level: 'warn',
+      event: 'presence.failed',
+      status: 0,
+      reason,
+      retryInMs: 60_000,
+    };
+    expect(logs).toEqual([failed, failed, failed]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent).toHaveLength(1);
     ac.abort();
   });
 

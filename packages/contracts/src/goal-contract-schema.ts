@@ -27,6 +27,7 @@ import {
   GOAL_CONTRACT_SCHEMA,
   GOAL_DELEGABLE_ACTS,
   GOAL_PRIORITIES,
+  GOAL_ROUTINE_DECISIONS,
 } from './goal-contract.js';
 
 /**
@@ -108,6 +109,7 @@ export const goalVerifierCheckSchema = z.strictObject({
 export const goalHumanCheckSchema = z.strictObject({
   kind: z.literal('human'),
   ask: z.string().min(1),
+  owner: z.literal(true).optional(),
 });
 
 /** Zod schema for any check, discriminated by `kind`. */
@@ -186,6 +188,8 @@ export const goalAutonomySchema = z.strictObject({
   visit_new_projects: z.literal(true).optional(),
   continue_past_budget: z.literal(true).optional(),
   delegate: z.array(z.enum(GOAL_DELEGABLE_ACTS)).min(1).optional(),
+  decide: z.array(z.enum(GOAL_ROUTINE_DECISIONS)).min(1).optional(),
+  decide_threshold: z.number().min(0.5).lt(1).optional(),
 });
 
 /** Zod schema for a CLEO task link. */

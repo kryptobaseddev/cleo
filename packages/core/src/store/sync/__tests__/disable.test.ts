@@ -16,8 +16,10 @@ import {
   disableSyncFlags,
   isSyncDisabledByOperator,
   markSyncDisabled,
+  readSyncDisabled,
   reenableSyncFlags,
   SYNC_DISABLE_FLAGS,
+  syncOffAdvice,
 } from '../disable.js';
 import { isSyncFlagOn, readSyncFlags, setSyncFlag } from '../flags.js';
 
@@ -131,6 +133,39 @@ describe('the operator-disable marker (T14905 follow-up)', () => {
     expect(isSyncDisabledByOperator(db)).toBe(true);
     clearSyncDisabled(db);
     expect(isSyncDisabledByOperator(db)).toBe(false);
+  });
+
+  it('records who, when and why, and says nothing while push and pull are on (T16333)', () => {
+    const now = new Date('2026-12-28T10:00:00.000Z');
+    const record = { by: 'agent-a', sessionId: 'ses-1', reason: 'large backlog' };
+    markSyncDisabled(db, { ...record, now });
+    expect(readSyncDisabled(db)).toBeNull();
+    disableSyncFlags(db);
+    expect(readSyncDisabled(db)).toEqual({ ...record, at: now.toISOString() });
+    // An older CLEO disables again: it renews the mark alone, so the old reason is not its own.
+    db.prepare("UPDATE _sync_meta SET updated_at = ? WHERE key = 'sync.disabled'").run('later');
+    expect(readSyncDisabled(db)).toEqual({ at: 'later', by: null, sessionId: null, reason: null });
+    clearSyncDisabled(db);
+    expect(readSyncDisabled(db)).toBeNull();
+    expect(
+      db.prepare("SELECT count(*) AS n FROM _sync_meta WHERE key LIKE 'sync.disabled%'").get(),
+    ).toMatchObject({ n: 0 });
+  });
+
+  it('the advice never enables sync, and names the dry run first when changes wait (T16333)', () => {
+    const disabled = { at: 't', by: 'agent-a', sessionId: null, reason: 'large backlog' };
+    const quiet = syncOffAdvice({ disabled, scope: 'project', waiting: 0, openConflicts: 0 });
+    expect(quiet).toContain('turned off on purpose by agent-a at t: large backlog');
+    expect(quiet).not.toContain('dry run');
+    const waiting = syncOffAdvice({ disabled, scope: 'project', waiting: 5, openConflicts: 2 });
+    expect(waiting).toMatch(
+      /First look .*`cleo cloud conflicts retry` \(a dry run.*5 received .*2 conflict/,
+    );
+    const home = syncOffAdvice({ disabled, scope: 'global', waiting: 1, openConflicts: 0 });
+    expect(home).toContain('`cleo cloud conflicts --scope global`');
+    // Retry refuses the global store.
+    expect(home).not.toContain('retry');
+    for (const text of [quiet, waiting, home]) expect(text).not.toContain('sync enable');
   });
 
   it('a store that never had sync still records the disable, with no flag turned on (T14911)', () => {

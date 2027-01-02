@@ -22,15 +22,32 @@
  * @task T14302
  */
 
+import { hash } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import type { ResumeLeadView } from '@cleocode/contracts/resume.js';
+import { z } from 'zod';
 import { CleoError } from '../errors.js';
 import { toIsoUtc } from '../memory/brain-dates.js';
+import { memoryEligibilityClause } from '../memory/eligibility.js';
 import type { MbxRunner } from '../orchestrate/agentmbx.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import type { BrainDecisionRow } from '../store/schema/memory-schema.js';
+import { subtreeWithClause } from './hierarchy.js';
 
 /** Label that parks a task on an open owner question. */
 export const OWNER_DECISION_LABEL = 'owner-decision';
+
+/**
+ * Exact task block linking a parked task to its current owner question.
+ *
+ * @param decisionId - The question's D-record id; empty for the prefix every such block has.
+ * @returns The text of `blockedBy`.
+ */
+export function ownerDecisionBlock(decisionId: string): string {
+  return `owner decision ${decisionId}`;
+}
 
 /** `contextPhase` of a stored owner question. */
 export const OWNER_QUESTION_PHASE = 'owner-question';
@@ -94,7 +111,7 @@ export interface OpenOwnerQuestion {
 export interface AnsweredOwnerQuestion {
   /** The answer's D-record id. */
   readonly decisionId: string;
-  /** The task the answer resumed. */
+  /** The task associated with the question, even if its block has since changed. */
   readonly taskId: string | null;
   /** The answer, as stored. */
   readonly answer: string;
@@ -118,8 +135,10 @@ export interface AnswerOwnerResult {
   readonly decisionId: string;
   /** The question it answers. */
   readonly questionId: string;
-  /** The resumed task, now `pending`; `null` for a question that parked no task. */
+  /** The resumed task, or `null` when the answer did not release a block. */
   readonly taskId: string | null;
+  /** The answer was recorded but a different or unidentified hold remains. */
+  readonly stillBlocked?: { taskId: string; blockedBy: string | null; afterOwnerClearance: string };
   /** The chosen option's label. */
   readonly option: string;
   /** Who the answer is attributed to and how it arrived. */
@@ -154,10 +173,25 @@ export interface ShowOwnerQuestionResult {
   readonly answeredAt: string | null;
   /** CLEO session that recorded the answer; null while open or recorded before T15597. */
   readonly sessionId: string | null;
+  /** When and why the question was withdrawn unanswered (T16299); absent otherwise. */
+  readonly withdrawn?: string;
+}
+
+/** An open question machine maintenance asked, as stored. */
+export interface OpenSubjectQuestion {
+  /** The question's D-record id. */
+  readonly decisionId: string;
+  /** ISO time it was asked. */
+  readonly askedAt: string;
+  /** The question text, as asked. */
+  readonly question: string;
 }
 
 /** Process env shape read for the caller's session and harness. */
 type Env = Readonly<Record<string, string | undefined>>;
+
+/** Prefix of the sentence {@link withdrawOwnerQuestion} adds to a question's rationale. */
+const WITHDRAWN = 'Withdrawn ';
 
 /** Rationale sentence marking a question asked with {@link askOwnerUnparked}: it parks no task. */
 const UNPARKED_MARK = 'Parks no task.';
@@ -293,6 +327,244 @@ export async function askOwnerUnparked(
 }
 
 /**
+ * The open questions one maintenance subject asked with {@link askOwnerUnparked}, as stored.
+ *
+ * @param projectRoot - Project root.
+ * @param subject - The subject given when asking, e.g. `gc`.
+ * @returns Each question without a recheck.
+ */
+export async function openQuestionsOn(
+  projectRoot: string,
+  subject: string,
+): Promise<OpenSubjectQuestion[]> {
+  return (await openQuestions(projectRoot)).flatMap((r) => {
+    const asked = askedOn(r);
+    return asked?.subject === subject ? [asked] : [];
+  });
+}
+
+/**
+ * Close an unanswered maintenance question that no longer needs an answer (T16299).
+ * The record stays, with the reason in its rationale. A question that parks a task,
+ * or that is already closed, is left alone, and an answer that lands meanwhile
+ * keeps its link and is still read by {@link ownerAnswerOption}.
+ *
+ * @param projectRoot - Project root.
+ * @param decisionId - The question's D-record id.
+ * @param reason - Why it needs no answer.
+ */
+export async function withdrawOwnerQuestion(
+  projectRoot: string,
+  decisionId: string,
+  reason: string,
+): Promise<void> {
+  const brain = await getBrainAccessor(projectRoot);
+  const asked = await brain.getDecision(decisionId);
+  if (
+    asked?.contextPhase !== OWNER_QUESTION_PHASE ||
+    asked.confirmationState !== 'proposed' ||
+    !asked.rationale.includes(UNPARKED_MARK)
+  )
+    return;
+  await brain.updateDecision(decisionId, {
+    confirmationState: 'superseded',
+    rationale: `${asked.rationale} ${WITHDRAWN}${new Date().toISOString()}: ${reason}.`,
+  });
+}
+
+const emptyAskToolInput = z.object({ questions: z.tuple([]).optional() }).nullish();
+const nativeQuestions = z.object({
+  questions: z
+    .array(
+      z.object({
+        question: z.string(),
+        options: z.array(z.object({ label: z.string(), description: z.string() })),
+      }),
+    )
+    .min(1)
+    .max(4),
+});
+
+async function askToolContext(cwd: string, env: Env, callId?: string) {
+  const { getProjectRoot } = await import('../paths.js');
+  let root: string;
+  try {
+    root = getProjectRoot(cwd);
+  } catch (error) {
+    if (
+      error instanceof CleoError &&
+      (error.code === ExitCode.NOT_FOUND || error.code === ExitCode.CONFIG_ERROR)
+    )
+      return null;
+    throw error;
+  }
+  const { resolveBoundSession, isChildSession } = await import('../store/session-store.js');
+  const session = (await resolveBoundSession(root, env, { readOnly: true }))?.session;
+  if (
+    (session && isChildSession(session) && env.CLEO_AGENT_ROLE !== 'lead') ||
+    env.CLEO_AGENT_ROLE === 'worker' ||
+    env.CLEO_AGENT_ROLE === 'subagent'
+  ) {
+    // @sync-invariant none:local-only only a main session may put a question to the owner
+    throw new CleoError(ExitCode.AUTONOMOUS_BOUNDARY, 'Subagents must relay owner questions');
+  }
+  if (
+    !session ||
+    session.status !== 'active' ||
+    !env.CLAUDE_CODE_SESSION_ID ||
+    (env.CLEO_SESSION_ID && env.CLEO_SESSION_ID !== session.id)
+  )
+    return null;
+  const { getTaskAccessor } = await import('../store/data-accessor.js');
+  // A cold brain bind can require its own schema lease before BEGIN IMMEDIATE.
+  if (callId) await getBrainAccessor(root);
+  // Claude asks serially. A new call or resumed session invalidates the old callback.
+  const key =
+    'owner_ask:' + hash('sha256', JSON.stringify([session.id, env.CLAUDE_CODE_SESSION_ID]));
+  const call = hash('sha256', JSON.stringify([session.resumeCount ?? 0, callId]));
+  return { root, key, call, sessionId: session.id, accessor: await getTaskAccessor(root) };
+}
+
+function matchesQuestion(row: BrainDecisionRow, sessionId: string, request: OwnerQuestionRequest) {
+  return (
+    row.recorderSessionId === sessionId &&
+    row.contextPhase === OWNER_QUESTION_PHASE &&
+    row.confirmationState === 'proposed' &&
+    questionText(row) === request.question &&
+    isDeepStrictEqual(parseOptions(row), request.options)
+  );
+}
+
+function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
+  return questions.map(({ question, options }) => ({
+    question: question.trim(),
+    options: options.map(({ label, description }) => ({
+      label: label.trim(),
+      description: description.trim(),
+    })),
+    recommended: options[0]?.label.trim() ?? '',
+  }));
+}
+
+/**
+ * Save the ordered decision IDs with the native call before display.
+ * @param cwd - Project directory.
+ * @param env - Native and CLEO session bindings.
+ * @param callId - Provider tool invocation ID.
+ * @param input - The question tool input.
+ * @returns True for a park, 'empty' for a lifecycle event without questions, false if unbound.
+ * @remarks The transaction reuses only exact pending questions from the same session.
+ * @example
+ * ```ts
+ * await parkAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input);
+ * ```
+ */
+export async function parkAskToolQuestions(cwd: string, env: Env, callId: string, input: unknown) {
+  if (emptyAskToolInput.safeParse(input).success) {
+    // Even a lifecycle-only call supersedes the previous dialog's callback.
+    await finishAskToolQuestions(cwd, env);
+    return 'empty' as const;
+  }
+  const context = await askToolContext(cwd, env, callId);
+  if (!context) return false;
+  const { root, sessionId, accessor, key, call } = context;
+  const dialog = nativeQuestions.parse(input);
+  const requests = askToolRequests(dialog);
+  for (const request of requests) validateRequest(request);
+  // Tasks and decisions share the project connection. BEGIN IMMEDIATE covers lookup and insert.
+  await accessor.transaction(async (tx) => {
+    const pending = await openQuestions(root);
+    const ids: string[] = [];
+    for (const request of requests) {
+      const matches = pending.filter((row) => matchesQuestion(row, sessionId, request));
+      if (matches.length > 1) {
+        // @sync-invariant none:input-shape identical task parks cannot be disambiguated by a native call
+        throw new CleoError(ExitCode.VALIDATION_ERROR, 'Ambiguous owner question');
+      }
+      const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
+      if (!matches.length) pending.push(row);
+      ids.push(row.id);
+    }
+    await tx.setMetaValue(key, { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) });
+  });
+  return true;
+}
+
+/**
+ * Consume only the current call. Cancellation or an unrecognized answer leaves
+ * the decision proposed. Never store the response, annotations or free text.
+ * @param cwd - Project directory.
+ * @param env - Native and CLEO session bindings.
+ * @param callId - Provider invocation ID, omitted on an interrupt or turn boundary.
+ * @param input - The original question tool input.
+ * @param response - The structured return value, omitted on cancellation.
+ * @returns True when every question received an exact answer.
+ * @remarks Only a matching call can close the original decision through the ask-tool relay.
+ * @example
+ * ```ts
+ * await finishAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input, event.tool_response);
+ * ```
+ */
+export async function finishAskToolQuestions(
+  cwd: string,
+  env: Env,
+  callId?: string,
+  input?: unknown,
+  response?: unknown,
+) {
+  const context = await askToolContext(cwd, env, callId);
+  if (!context) return false;
+  const { root, sessionId, accessor, key, call } = context;
+  // Ordinary Stop events should never acquire a write lock.
+  if (!callId && !(await accessor.getMetaValue(key))) return false;
+  return accessor.transaction(async (tx) => {
+    const saved = z
+      .object({ call: z.string(), ids: z.array(z.string()), dialog: z.string() })
+      .safeParse(await accessor.getMetaValue(key));
+    if (!saved.success || (callId && saved.data.call !== call)) return false;
+    await tx.setMetaValue(key, null);
+    if (!callId || !response) return false;
+    const result = z.object({ answers: z.record(z.string(), z.string()) }).safeParse(response);
+    const posted = nativeQuestions.safeParse(input);
+    if (
+      !result.success ||
+      !posted.success ||
+      hash('sha256', JSON.stringify(posted.data)) !== saved.data.dialog
+    )
+      return false;
+    if (typeof response === 'object' && 'questions' in response) {
+      const echoed = nativeQuestions.safeParse(response);
+      if (!echoed.success || !isDeepStrictEqual(echoed.data, posted.data)) return false;
+    }
+    const { ids } = saved.data;
+    const requests = askToolRequests(posted.data);
+    if (
+      ids.length !== requests.length ||
+      new Set(requests.map((r) => r.question)).size !== ids.length
+    )
+      return false;
+    const brain = await getBrainAccessor(root);
+    let complete = true;
+    for (const [index, request] of requests.entries()) {
+      const decisionId = ids[index]!;
+      const asked = await brain.getDecision(decisionId);
+      const option = result.data.answers[posted.data.questions[index]!.question];
+      if (
+        !asked ||
+        !matchesQuestion(asked, sessionId, request) ||
+        !option ||
+        !request.options.some((o) => o.label === option)
+      ) {
+        complete = false;
+        continue;
+      }
+      await answerOwner(root, { decisionId, option, via: 'ask-tool' }, env);
+    }
+    return complete;
+  });
+}
+
+/**
  * The option label the owner chose for a question, or `null` while it is
  * still open (or the id is not an answered owner question).
  *
@@ -344,12 +616,16 @@ export async function askOwner(
   }
   const stored = await storeOwnerQuestion(projectRoot, taskId, taskId, request, env);
   const { updateTask } = await import('./update.js');
+  // A task that is blocked already stays so: by an earlier question, which this one follows, or
+  // by something else, whose reason an answer of the owner must not clear.
+  const blocked = task.status === 'blocked';
+  const other = blocked && task.blockedBy && !task.blockedBy.startsWith(ownerDecisionBlock(''));
   await updateTask(
     {
       taskId,
-      status: 'blocked',
+      ...(!blocked && { status: 'blocked' }),
       addLabels: [OWNER_DECISION_LABEL],
-      blockedBy: `owner decision ${stored.id}`,
+      ...(!other && { blockedBy: ownerDecisionBlock(stored.id) }),
     },
     projectRoot,
   );
@@ -470,22 +746,49 @@ export async function answerOwner(
     confirmationState: 'superseded',
     supersededBy: stored.id,
   });
+  let resumed: string | null = null;
+  let stillBlocked: AnswerOwnerResult['stillBlocked'];
   if (taskId !== null) {
-    const { updateTask } = await import('./update.js');
-    await updateTask(
-      {
+    // A late answer still belongs in history. Only its own block can be released.
+    const { getTaskAccessor } = await import('../store/data-accessor.js');
+    const accessor = await getTaskAccessor(projectRoot);
+    let task = await accessor.loadSingleTask(taskId);
+    if (task?.status === 'blocked' && task.blockedBy === ownerDecisionBlock(asked.id)) {
+      const { updateTask } = await import('./update.js');
+      // Another open question on the task takes the block over (T16696).
+      const other = (await openQuestions(projectRoot)).find((q) => q.contextTaskId === taskId);
+      await updateTask(
+        {
+          taskId,
+          expectedUpdatedAt: task.updatedAt ?? undefined,
+          ...(other
+            ? { blockedBy: ownerDecisionBlock(other.id) }
+            : {
+                status: 'pending' as const,
+                removeLabels: [OWNER_DECISION_LABEL],
+                clearBlockedBy: true,
+              }),
+        },
+        projectRoot,
+      );
+      if (other) task = await accessor.loadSingleTask(taskId);
+      else resumed = taskId;
+    }
+    if (resumed === null && task?.status === 'blocked') {
+      stillBlocked = {
         taskId,
-        status: 'pending',
-        removeLabels: [OWNER_DECISION_LABEL],
-        clearBlockedBy: true,
-      },
-      projectRoot,
-    );
+        blockedBy: task.blockedBy ?? null,
+        afterOwnerClearance:
+          `cleo update ${taskId} --status pending --clear-blocked-by --remove-labels ${OWNER_DECISION_LABEL}` +
+          (task.updatedAt ? ` --if-match ${task.updatedAt}` : ''),
+      };
+    }
   }
   return {
     decisionId: stored.id,
     questionId: asked.id,
-    taskId,
+    taskId: resumed,
+    ...(stillBlocked && { stillBlocked }),
     option: chosen.label,
     answeredBy: { via, session },
   };
@@ -614,8 +917,41 @@ function parseOptions(row: BrainDecisionRow): OwnerQuestionOption[] {
 }
 
 /** The question as asked, without the subject and time its D-record adds. */
-function questionText(row: BrainDecisionRow): string {
+function questionText(row: Pick<BrainDecisionRow, 'decision'>): string {
   return row.decision.replace(/^Owner question on \S+ \([^)]*\): /, '');
+}
+
+/** The subject, time and text of a question, from its D-record. */
+function askedOn(row: {
+  readonly id: string;
+  readonly decision: string;
+}): (OpenSubjectQuestion & { readonly subject: string }) | null {
+  const m = row.decision.match(/^Owner question on (\S+) \(([^)]*)\): ([\s\S]*)$/);
+  return m === null
+    ? null
+    : { decisionId: row.id, subject: m[1]!, askedAt: m[2]!, question: m[3]! };
+}
+
+/**
+ * What a fresh look adds to an open question before it is shown (T16299).
+ *
+ * @param projectRoot - Project root.
+ * @param row - The question's D-record.
+ * @returns Text to append, empty when nothing is checked, or null when nothing it asks about is left.
+ */
+async function recheckNote(
+  projectRoot: string,
+  row: { readonly id: string; readonly decision: string },
+): Promise<string | null> {
+  const asked = askedOn(row);
+  if (asked?.subject !== 'gc') return '';
+  const { recheckGcQuestion } = await import('../gc/scheduled.js');
+  return recheckGcQuestion(projectRoot, asked);
+}
+
+/** The option label in an answer's decision text. */
+function answerLabel(decision: string): string {
+  return decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '');
 }
 
 /**
@@ -684,18 +1020,20 @@ export async function showOwnerQuestion(
     row.confirmationState === 'accepted' &&
     !row.supersededBy &&
     !row.invalidAt;
-  const label = current
-    ? row.decision.replace(/^Owner answer to \S+ on (?:no task|\S+): /, '')
-    : null;
+  const label = current ? answerLabel(row.decision) : null;
   const chosen = options.find((o) => o.label === label);
   const open = { answer: null, answeredBy: null, via: null, source: null };
   const provenance =
     row !== null && chosen !== undefined ? parseAnswerProvenance(row.rationale, chosen) : null;
   const decidedBy = row?.decidedBy === 'council' ? null : (row?.decidedBy ?? null);
+  const note = asked.confirmationState === 'proposed' ? await recheckNote(projectRoot, asked) : '';
+  const withdrawnAt = asked.supersededBy ? -1 : asked.rationale.lastIndexOf(WITHDRAWN);
   return {
     id: asked.id,
     task: asked.contextTaskId ?? null,
-    question: questionText(asked),
+    question: questionText(asked) + (note ?? ' Checked now: none of them is left.'),
+    ...(asked.confirmationState === 'superseded' &&
+      withdrawnAt >= 0 && { withdrawn: asked.rationale.slice(withdrawnAt) }),
     options,
     ...(chosen === undefined
       ? open
@@ -711,23 +1049,328 @@ export async function showOwnerQuestion(
 }
 
 /**
- * Owner questions still open, newest first.
+ * Read only pending decision IDs for the passive lead board. A cleanup question with none of
+ * its worktrees left is not pending (T16299).
+ * @param db - The existing project connection, without initializing the memory domain.
+ * @param projectRoot - Project root whose worktrees are looked at.
+ * @returns Ordered IDs or null when the store cannot be read.
+ * @remarks A null result prevents reuse of a lead cursor when question coverage is unknown.
+ * @example
+ * ```ts
+ * const ids = await openOwnerQuestionIds(db, projectRoot);
+ * ```
+ */
+export async function openOwnerQuestionIds(
+  db: DatabaseSync,
+  projectRoot: string,
+): Promise<string[] | null> {
+  try {
+    const rows = db
+      .prepare(`SELECT id, decision FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND decision_category != 'agent_dispatch'
+      ${memoryEligibilityClause('decisions')} ORDER BY id`)
+      .all(OWNER_QUESTION_PHASE)
+      .map((row) => ({ id: String(row.id), decision: String(row.decision) }));
+    const notes = await Promise.all(rows.map((row) => recheckNote(projectRoot, row)));
+    return rows.flatMap((row, i) => (notes[i] === null ? [] : [row.id]));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The tasks an open owner question parks, each with its questions, newest first (T16615).
+ *
+ * @param db - The existing project connection, without initializing the memory domain.
+ * @returns Task id to its questions as asked, or null when they cannot be read.
+ */
+export function openOwnerQuestionTasks(
+  db: DatabaseSync,
+): Map<string, { readonly id: string; readonly question: string }[]> | null {
+  try {
+    const rows = db
+      .prepare(`SELECT id, context_task_id, decision FROM main.brain_decisions WHERE context_phase = ?
+      AND confirmation_state = 'proposed' AND context_task_id IS NOT NULL
+      ${memoryEligibilityClause('decisions')} ORDER BY created_at DESC, id DESC`)
+      .all(OWNER_QUESTION_PHASE);
+    const byTask = new Map<string, { id: string; question: string }[]>();
+    for (const row of rows) {
+      const task = String(row.context_task_id);
+      const question = questionText({ decision: String(row.decision) });
+      byTask.set(task, [...(byTask.get(task) ?? []), { id: String(row.id), question }]);
+    }
+    return byTask;
+  } catch {
+    return null;
+  }
+}
+
+/** Read only project decisions on the roots or named by the handoff, following replacements. */
+export function leadDecisionRows(
+  db: DatabaseSync,
+  roots: readonly string[],
+  citations: readonly string[],
+  subtree = false,
+) {
+  // A store that has never opened the memory domain has no expiry column.
+  const expires = db
+    .prepare("SELECT 1 FROM pragma_table_info('brain_decisions', 'main') WHERE name = 'expired_at'")
+    .get();
+  const current = `AND d.confirmation_state = 'accepted' ${memoryEligibilityClause('decisions', 'd')}
+    ${expires ? 'AND d.expired_at IS NULL' : ''}`;
+  const scope = subtree
+    ? subtreeWithClause()
+    : 'WITH RECURSIVE tree(id) AS (SELECT value FROM json_each(?))';
+  // UNION terminates cycles in replacement chains.
+  const rows = db
+    .prepare(`${scope},
+      cited(id) AS (SELECT value FROM json_each(?)
+        UNION SELECT d.superseded_by FROM main.brain_decisions d JOIN cited ON d.id = cited.id
+          WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
+      selected(id) AS (
+        SELECT id FROM cited UNION
+        SELECT id FROM main.brain_decisions d WHERE d.decision_category != 'agent_dispatch'
+          AND (d.context_task_id IN tree ${subtree ? 'OR d.context_epic_id IN tree' : ''})
+          ${subtree ? '' : current}),
+      active AS NOT MATERIALIZED (
+        SELECT id, supersedes FROM main.brain_decisions d
+        WHERE d.decision_category != 'agent_dispatch' ${current}),
+      -- A one-sided replacement can itself be retired. Follow its successors
+      -- to the live endpoint before deciding whether two instructions conflict.
+      replacements(old, first, id) AS (
+        SELECT a.id, b.id, b.id FROM active a JOIN main.brain_decisions b ON b.supersedes = a.id
+        WHERE a.id != b.id AND b.decision_category != 'agent_dispatch'
+        UNION SELECT r.old, r.first, d.superseded_by
+        FROM replacements r JOIN main.brain_decisions d ON d.id = r.id
+        WHERE d.superseded_by IS NOT NULL AND d.decision_category != 'agent_dispatch'),
+      conflicts(old, first, newer) AS (
+        SELECT r.old, r.first, r.id FROM replacements r JOIN active a ON a.id = r.id
+        WHERE r.old != r.id AND (r.old IN selected OR r.id IN selected OR r.first IN selected)),
+      evidence(id) AS (SELECT id FROM selected UNION SELECT old FROM conflicts
+        UNION SELECT r.id FROM replacements r JOIN conflicts c ON c.old = r.old AND c.first = r.first)
+      SELECT s.id, d.context_task_id, d.context_epic_id, d.decision, d.superseded_by, d.supersedes,
+        CASE WHEN d.id IS NULL THEN 'unavailable'
+          WHEN s.id IN (SELECT old FROM conflicts) OR s.id IN (SELECT newer FROM conflicts)
+            THEN 'conflict'
+          WHEN d.superseded_by IS NOT NULL OR d.confirmation_state = 'superseded' THEN 'superseded'
+          WHEN d.invalid_at IS NOT NULL THEN 'withdrawn'
+          ${expires ? "WHEN d.expired_at IS NOT NULL THEN 'expired'" : ''}
+          ELSE d.confirmation_state END AS status
+      FROM evidence s LEFT JOIN main.brain_decisions d
+        ON s.id = d.id AND d.decision_category != 'agent_dispatch'
+      ORDER BY s.id IN cited DESC, julianday(d.created_at) DESC, d.rowid DESC, s.id`)
+    .all(JSON.stringify(roots), JSON.stringify(citations));
+  return rows.map((row) => ({
+    id: String(row.id),
+    taskId: row.context_task_id == null ? null : String(row.context_task_id),
+    epicId: row.context_epic_id == null ? null : String(row.context_epic_id),
+    status: String(row.status),
+    ...(row.supersedes != null && { supersedes: String(row.supersedes) }),
+    ...(row.superseded_by != null && { supersededBy: String(row.superseded_by) }),
+    text: String(row.decision ?? ''),
+  }));
+}
+
+/** Decisions in force on the lead's roots or cited in its checkpoint. */
+export interface RootDecisions {
+  count: number | null;
+  newest: { id: string; text: string }[];
+  read: string;
+  cited: boolean;
+  conflict?: string;
+  /** Bind rechecks to changes even outside the three previews. */
+  digest?: string;
+}
+
+/** Keep cited guidance ahead of unrelated root decisions, including on a cold start. */
+export function decisionsInForce(
+  db: DatabaseSync,
+  taskIds: readonly string[],
+  citations: readonly string[] = [],
+): RootDecisions | undefined {
+  const read = 'cleo session board --lead --cursor decisions.focus';
+  const cited = citations.length > 0;
+  try {
+    const rows = leadDecisionRows(db, taskIds, citations);
+    if (!rows.length) return undefined;
+    const current = rows.filter((row) => row.status === 'accepted');
+    const conflict = rows.find((row) => row.status === 'conflict');
+    return {
+      count: current.length,
+      newest: current.slice(0, 3).map(({ id, text }) => ({ id, text })),
+      read,
+      cited: cited || !!conflict,
+      ...(conflict && { conflict: conflict.id }),
+      digest: hash('sha256', JSON.stringify(rows), 'base64url'),
+    };
+  } catch {
+    return { count: null, newest: [], read, cited };
+  }
+}
+
+/** Changes a lead read lists before it only counts them, and the characters it quotes of each. */
+const CHANGES_SHOWN = 3;
+const CHANGE_TEXT = 160;
+const quoteChange = (text: string) =>
+  text.length > CHANGE_TEXT ? `${text.slice(0, CHANGE_TEXT)}…` : text;
+
+/** What {@link decisionsChangedSince} found. */
+export interface DecisionChanges {
+  /** The rows a lead read lists, those the saved action may rest on first. */
+  changed: NonNullable<ResumeLeadView['changedSinceSave']>;
+  /** Why the saved action is not current, judged over every change. */
+  outdated?: { message: string; fix: string; details: 'decision-replaced' };
+}
+
+/**
+ * Keep the first rows of a change list. While any is left out, the newest decisions in force
+ * name the ones they replaced.
+ * @param changed - The list with its full count.
+ * @param rows - How many rows to keep.
+ * @returns The shorter list, its count unchanged.
+ */
+export function cutChanges(changed: DecisionChanges['changed'], rows: number) {
+  const items = changed.items.slice(0, rows);
+  return {
+    count: changed.count,
+    items,
+    ...((changed.count ?? 0) > items.length && { more: 'cleo memory decision-find --limit 20' }),
+  };
+}
+
+/**
+ * Owner questions answered and decisions replaced since a lead saved its action (T16089), and
+ * any replaced one the saved text cites, whenever it was replaced. The action is outdated when
+ * it cites a replaced one without its successor, or when an owner question was answered since.
+ * @param db - The existing project connection.
+ * @param savedAt - When the action was saved, or null when unknown.
+ * @param saved - The saved action and blockers.
+ * @returns The changes, null-counted when unreadable, undefined for none.
+ * @example
+ * ```ts
+ * const changes = decisionsChangedSince(db, savedAt, 'Publish as D002 says.');
+ * ```
+ */
+export function decisionsChangedSince(
+  db: DatabaseSync,
+  savedAt: string | null,
+  saved: string,
+): DecisionChanges | undefined {
+  const named = new Set<string>(saved.toUpperCase().match(/\bD\d{3,}\b/g) ?? []);
+  const columns = `d.id, d.decision, d.context_phase AS phase, d.superseded_by AS next,
+    datetime(COALESCE(d.invalid_at, s.created_at)) >= datetime(?) AS since
+    FROM main.brain_decisions d LEFT JOIN main.brain_decisions s ON s.id = d.superseded_by`;
+  try {
+    const rows = db
+      .prepare(`SELECT ${columns}
+        WHERE d.superseded_by IS NOT NULL AND d.superseded_by != d.id
+          AND (d.id IN (SELECT value FROM json_each(?))
+            OR (since = 1 AND d.decision_category != 'agent_dispatch'))
+        ORDER BY datetime(COALESCE(d.invalid_at, s.created_at)) DESC, d.id DESC`)
+      .all(savedAt, JSON.stringify([...named]));
+    const read = db.prepare(`SELECT ${columns} WHERE d.id = ?`);
+    const changes = rows.flatMap((row) => {
+      const id = String(row.id);
+      const seen = new Set([id]);
+      let last = String(row.next);
+      let current = read.get(savedAt, last);
+      const answered = row.phase === OWNER_QUESTION_PHASE && current?.phase === OWNER_ANSWER_PHASE;
+      let since = row.since === 1;
+      // A replacement may itself be replaced. Name the one in force.
+      while (current?.next && !seen.has(last)) {
+        seen.add(last);
+        since ||= current.since === 1;
+        last = String(current.next);
+        current = read.get(savedAt, last);
+      }
+      // Citing a question whose answer still stands since before the save is a normal reference.
+      if (row.phase === OWNER_QUESTION_PHASE && !since) return [];
+      const known = named.has(last);
+      const text = String(current?.decision ?? '');
+      const answer =
+        answered && current?.phase === OWNER_ANSWER_PHASE
+          ? quoteChange(answerLabel(text))
+          : undefined;
+      const cited = named.has(id) && !known;
+      const item: DecisionChanges['changed']['items'][number] = {
+        id,
+        ...(cited && { cited: true as const }),
+        ...(answer !== undefined
+          ? { answer, read: `cleo ask show ${id}` }
+          : {
+              supersededBy: last,
+              decision: quoteChange(text),
+              read: `cleo memory decision-get ${last}`,
+            }),
+      };
+      return [{ item, rank: cited ? 0 : answered && !known ? 1 : 2 }];
+    });
+    if (!changes.length) return undefined;
+    changes.sort((a, b) => a.rank - b.rank);
+    const changed = cutChanges(
+      { count: changes.length, items: changes.map(({ item }) => item) },
+      CHANGES_SHOWN,
+    );
+    const stale = changes.filter(({ rank }) => rank < 2);
+    if (!stale.length) return { changed };
+    const shown = stale.slice(0, CHANGES_SHOWN);
+    const value = ({ answer, supersededBy }: (typeof shown)[number]['item']) =>
+      answer ?? `now ${supersededBy}`;
+    const reasons = shown.map(({ item, rank }) =>
+      rank === 1
+        ? `An owner question was answered after this was saved: ${item.id}, ${value(item)}.`
+        : item.answer === undefined
+          ? `${item.id} was replaced by ${item.supersededBy}.`
+          : `${item.id} was answered: ${item.answer}.`,
+    );
+    const rest = stale.length - shown.length;
+    return {
+      changed,
+      outdated: {
+        message: [
+          ...reasons,
+          ...(rest ? [`${stale.length} such changes in total.`] : []),
+          'Check the action, then save again.',
+        ].join(' '),
+        fix: `Run ${[...shown.map(({ item }) => item.read), ...(rest && changed.more ? [changed.more] : [])].join(' and ')}. The lead then saves a new checkpoint.`,
+        details: 'decision-replaced',
+      },
+    };
+  } catch {
+    return { changed: { count: null, items: [] } };
+  }
+}
+
+async function openQuestions(projectRoot: string) {
+  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
+  return rows.filter(
+    (r) => r.contextPhase === OWNER_QUESTION_PHASE && r.confirmationState === 'proposed',
+  );
+}
+
+/**
+ * Owner questions still open, newest first. A cleanup question says which of its worktrees
+ * are still there now, and is left out once none is (T16299).
  *
  * @param projectRoot - Project root.
  * @returns Each open question with its task and option labels.
  */
 export async function listOpenOwnerQuestions(projectRoot: string): Promise<OpenOwnerQuestion[]> {
-  const rows = await (await getBrainAccessor(projectRoot)).findDecisions({});
-  return rows
-    .filter((r) => r.contextPhase === OWNER_QUESTION_PHASE && r.confirmationState === 'proposed')
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map((r) => ({
-      decisionId: r.id,
-      taskId: r.contextTaskId ?? null,
-      question: questionText(r),
-      options: parseOptions(r).map((o) => o.label),
-      askedAt: r.createdAt,
-    }));
+  const rows = await openQuestions(projectRoot);
+  const notes = await Promise.all(rows.map((r) => recheckNote(projectRoot, r)));
+  return rows.flatMap((r, i) => {
+    const note = notes[i];
+    if (note === null) return [];
+    return [
+      {
+        decisionId: r.id,
+        taskId: r.contextTaskId ?? null,
+        question: questionText(r) + note,
+        options: parseOptions(r).map((o) => o.label),
+        askedAt: r.createdAt,
+      },
+    ];
+  });
 }
 
 /**

@@ -462,6 +462,9 @@ describe('orchestrateLead (T14363)', () => {
       mcp: { servers: ['cleo-lead', 'mbx'], mailbox: 'loaded' },
     });
     expect(ctx?.prompt).toContain(`"action":"register","name":"${EPIC_MAILBOX}","role":"lead"`);
+    expect(ctx?.prompt).toMatch(
+      /mbx_whoami first.*Only if mbx_whoami returns agent: null with no pending identity.*mbx_identity/s,
+    );
     expect(ctx?.prompt).toContain('owner-designated project lead');
     // No claim is attempted for a provider endpoint that does not exist yet.
     expect(provider.state.events).toEqual(['spawn', 'release']);
@@ -963,7 +966,9 @@ describe('orchestrateLead (T14363)', () => {
           mailbox: {
             claimed: false,
             name: EPIC_MAILBOX,
-            warning: expect.stringContaining('mbx_identity'),
+            warning: expect.stringMatching(
+              /mbx_whoami first.*agent: null with no pending identity.*mbx_identity/,
+            ),
           },
         },
       },

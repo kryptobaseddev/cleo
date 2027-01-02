@@ -20,6 +20,12 @@ export const doctorRepairStoreCommand = defineCommand({
       description: 'Salvage and validate temporary copies without writing to .cleo',
       default: false,
     },
+    'acknowledge-loss': {
+      type: 'boolean',
+      description:
+        'Acknowledge the possible loss an earlier repair reported (records who and when, repairs nothing)',
+      default: false,
+    },
     'confirm-owner-store': {
       type: 'boolean',
       description: 'Allow a worktree invocation to repair its owning project store',
@@ -35,11 +41,19 @@ export const doctorRepairStoreCommand = defineCommand({
         if (!isMissingProjectError(error)) throw error;
       }
     }
-    const { repairStoresFromDoctor } = await import('@cleocode/core/store/repair-store.js');
+    const { acknowledgeStoreLossFromDoctor, repairStoresFromDoctor } = await import(
+      '@cleocode/core/store/repair-store.js'
+    );
+    const scope = args.global ? 'global' : 'project';
+    if (args['acknowledge-loss']) {
+      const acknowledged = await acknowledgeStoreLossFromDoctor({ projectRoot, scope });
+      cliOutput({ acknowledged }, { command: 'doctor', operation: 'doctor.repair-store' });
+      return;
+    }
     const stores = await repairStoresFromDoctor({
       projectRoot,
       cwd: process.cwd(),
-      scope: args.global ? 'global' : 'project',
+      scope,
       dryRun: args['dry-run'] === true,
       confirmOwnerStore: args['confirm-owner-store'] === true,
     });

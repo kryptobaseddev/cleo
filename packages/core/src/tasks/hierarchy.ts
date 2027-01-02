@@ -312,6 +312,22 @@ export function flattenTree(nodes: TaskTreeNode[]): Task[] {
 }
 
 /**
+ * SQL `WITH RECURSIVE` clause for tasks and everything below them, at any depth. CTE `tree`
+ * yields each `id` once. Bind the starting ids as one JSON array.
+ *
+ * @returns The `WITH RECURSIVE tree AS (…)` prefix, with one parameter.
+ * @example
+ * ```ts
+ * db.prepare(`${subtreeWithClause()} SELECT id FROM tree`).all(JSON.stringify(['T001']));
+ * ```
+ */
+export function subtreeWithClause(): string {
+  return `WITH RECURSIVE tree(id) AS (
+      SELECT value FROM json_each(?)
+      UNION SELECT t.id FROM tasks_tasks t JOIN tree ON t.parent_id = tree.id)`;
+}
+
+/**
  * SQL `WITH RECURSIVE` clause naming each open task's nearest epic ancestor
  * (T14919 resume board): CTE `up` walks parents and stops at the first epic,
  * CTE `nearest` yields `(task_id, epic_id)`. `scope` narrows the starting

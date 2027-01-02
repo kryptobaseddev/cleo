@@ -21,6 +21,7 @@
 import type { WorktreeIntegrationOutcome } from '../branch-lock.js';
 import type { TaskPopulation } from '../data-accessor.js';
 import type { ImpactReport } from '../facade.js';
+import type { PlanChange, PlansParams, PlansResult } from '../plan.js';
 import type { TaskAnalysisResult, TaskRef } from '../results.js';
 /**
  * Common task types (API contract — matches CLI src/types/task.ts)
@@ -52,7 +53,17 @@ import type {
   TaskPlanResult,
   TaskView,
 } from '../tasks/index.js';
-import type { TasksTreeParamsInput, WorkGraphTreeResult } from '../workgraph.js';
+import type {
+  TasksFrontierParamsInput,
+  TasksTraverseParamsInput,
+  TasksTreeParamsInput,
+  TasksWorkGraphAuditParamsInput,
+  WorkGraphAuditResult,
+  WorkGraphReadyFrontierResult,
+  WorkGraphSubtreeSummaryResult,
+  WorkGraphTraversalResult,
+  WorkGraphTreeResult,
+} from '../workgraph.js';
 import type { DocsType } from './docs.js';
 import type { JsonSchema, OperationInputContract } from './input-contract.js';
 
@@ -361,6 +372,8 @@ export interface TasksShowResult extends RecordProjectionDisclosure {
    * @epic T10381
    */
   acRows?: TaskShowAcRowEntry[];
+  /** Set when the task's plan was edited after its running goal started (T16617). */
+  planChange?: PlanChange;
   /** The task's runbook (T15039); omitted when it carries none. */
   runbook?: TaskRunbook;
   /** Expanded relation/doc lists returned only when `cleo show --relations` is requested. */
@@ -1656,6 +1669,8 @@ export interface TasksUpdateQueryParams {
   notes?: string | string[];
   /** Bind the exact note as the next action to a PR linked to a project root. */
   checkpointPr?: number;
+  /** Digest of the ambiguous handoff to confirm for review with checkpointPr. */
+  confirmDirection?: string;
   /** Bind the action to a separate, open task in this project when no PR is in flight. */
   checkpointTask?: string;
   /** Explicit holds for this checkpoint, independent of task status. */
@@ -1727,6 +1742,8 @@ export interface TasksUpdateQueryParams {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Set by the claim fence only; a value a caller sends is dropped (T16850). */
+  fencedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
 }
@@ -1736,6 +1753,8 @@ export interface TasksUpdateQueryParams {
  * @task T1703
  */
 export interface TasksUpdateQueryResult extends TaskMutationEnvelope<[], TaskRecord[], []> {
+  /** One-based task note numbers classified by the same rule as session replay. */
+  noteHolds?: { recognized: number[]; notesOnly: number[]; ifHold?: string };
   /** Updated task record. */
   task: TaskRecord;
   /** Human-readable list of fields that were changed. @defaultValue undefined */
@@ -1835,6 +1854,8 @@ export interface TasksCompleteQueryParams {
   expectedUpdatedAt?: string;
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Set by the claim fence only; a value a caller sends is dropped (T16850). */
+  fencedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`): the task branch and worktree
    * are left untouched (T14053).
@@ -2000,7 +2021,7 @@ export interface TasksClaimParams {
   agentId?: string;
   /** Renew the caller's own lease instead of taking one (`--renew`). */
   renew?: boolean;
-  /** Take over an EXPIRED lease held by another session (`--take-over`, audited). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`, audited). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`, audited). */
   forceClaim?: boolean;
@@ -2052,6 +2073,8 @@ export interface TasksClaimShowResult {
   secondsRemaining: number;
   /** True when the caller's bound session holds the lease. Null when no session is bound or the task is unclaimed. */
   heldByCaller: boolean | null;
+  /** Live ownership for this agent. A session match alone can include a different worker. */
+  callerState: 'held' | 'other' | 'expired' | 'unclaimed' | 'unknown';
   /** The lease, absent when the task was never claimed or the claim was released. */
   claim?: TaskClaim;
 }
@@ -2101,7 +2124,7 @@ export interface TasksUnclaimResult {
 export interface TasksStartQueryParams {
   /** Task to start. */
   taskId: string;
-  /** Take over an EXPIRED lease held by another session (`--take-over`). */
+  /** Take over a lease that expired, or whose holder session ended or process is proven dead (`--take-over`). */
   takeOver?: boolean;
   /** Take over a LIVE lease held by another session (`--force-claim`). */
   forceClaim?: boolean;
@@ -2504,7 +2527,14 @@ export type TasksOps = {
   readonly show: readonly [TasksShowParams, TasksShowResult];
   readonly list: readonly [TasksListParams, TasksListResult];
   readonly find: readonly [TasksFindParams, TasksFindResult];
+  readonly traverse: readonly [TasksTraverseParamsInput, WorkGraphTraversalResult];
+  readonly 'workgraph.audit': readonly [TasksWorkGraphAuditParamsInput, WorkGraphAuditResult];
   readonly tree: readonly [TasksTreeDispatchParams, TasksTreeDispatchResult];
+  readonly rollup: readonly [
+    { rootId: string; expectedDirectRollup?: string },
+    WorkGraphSubtreeSummaryResult,
+  ];
+  readonly frontier: readonly [TasksFrontierParamsInput, WorkGraphReadyFrontierResult];
   readonly blockers: readonly [TasksBlockersQueryParams, TasksBlockersQueryResult];
   readonly depends: readonly [TasksDependsParams, TasksDependsResult];
   readonly slice: readonly [TasksSliceParams, TasksSliceResult];
@@ -2514,6 +2544,8 @@ export type TasksOps = {
   readonly impact: readonly [TasksImpactParams, TasksImpactResult];
   readonly next: readonly [TasksNextQueryParams, TasksNextQueryResult];
   readonly plan: readonly [TasksPlanParams, TasksPlanResult];
+  /** The plans of the project: `cleo plan` (T16617). */
+  readonly plans: readonly [PlansParams, PlansResult];
   readonly 'completion.list': readonly [CompletionListParams, CompletionListResult];
   readonly 'completion.evaluate': readonly [CompletionEvaluateParams, CompletionEvaluateResult];
   readonly 'completion.explain': readonly [CompletionExplainParams, CompletionExplainResult];
@@ -2846,6 +2878,7 @@ export const TASKS_UPDATE_INPUT_SCHEMA: JsonSchema = {
       items: { type: 'string', pattern: '\\S' },
     },
     checkpointPr: { type: 'integer', minimum: 1 },
+    confirmDirection: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     checkpointTask: { type: 'string', minLength: 1 },
     checkpointBlockers: { type: 'array', items: { type: 'string', minLength: 1 } },
     retireHandoff: { type: 'boolean' },

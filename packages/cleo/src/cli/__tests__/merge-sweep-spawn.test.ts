@@ -3,7 +3,15 @@
  * the lazy start on read commands still obeys the 5-minute claim.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +21,7 @@ vi.mock('@cleocode/core/tasks/merge-close.js', async (importOriginal) => ({
   lazySweepBlockedReason: async () => null,
 }));
 
+import { holdMergeRefresh } from '@cleocode/core/tasks/merge-close.js';
 import {
   reportMergeCloseNotRefreshed,
   reviewRefreshReceipt,
@@ -57,6 +66,23 @@ describe('startMergeSweep (T14817)', () => {
     expect(calls[0]?.args).toEqual(['/cli/index.js', 'done', '--from-merge', '3090', '--quiet']);
   });
 
+  it('T16493: starts nothing while a refresh of the same PR waits, and one again after it', async () => {
+    withCiSatisfies(true);
+    const refresh = (prNumber: number) =>
+      startMergeSweep(root, {
+        throttled: false,
+        command: 'review',
+        prNumber,
+        deps: deps({ GH_TOKEN: 'x' }),
+      });
+    expect(await refresh(7)).toEqual({ started: true });
+    expect(await refresh(7)).toMatchObject({ started: false, scheduled: true });
+    expect(await refresh(8)).toEqual({ started: true });
+    holdMergeRefresh(root, 7, calls[0]?.env['CLEO_MERGE_REFRESH_TOKEN'] ?? '')();
+    expect(await refresh(7)).toEqual({ started: true });
+    expect(calls.map((c) => c.args[3])).toEqual(['7', '8', '7']);
+  });
+
   it('T15300: a child that fails to spawn reports a skipped refresh', async () => {
     withCiSatisfies(true);
     const result = await startMergeSweep(root, {
@@ -75,6 +101,7 @@ describe('startMergeSweep (T14817)', () => {
       reason: 'could not start',
       fix: 'cleo merge-close --pr 7',
     });
+    expect(readdirSync(join(root, '.cleo'))).toEqual(['project-context.json']);
   });
 
   it('minIntervalMs coalesces refreshes of one PR and runs one trailing refresh (#3143 nit)', async () => {
@@ -87,7 +114,14 @@ describe('startMergeSweep (T14817)', () => {
           command: 'review',
           prNumber: pr,
           minIntervalMs: 15_000,
-          deps: deps({ GH_TOKEN: 'x' }),
+          deps: {
+            ...deps({ GH_TOKEN: 'x' }),
+            // Each refresh gets its turn at once.
+            spawnChild: (args: string[], cwd: string, childEnv: NodeJS.ProcessEnv) => {
+              calls.push({ args, cwd, env: childEnv });
+              holdMergeRefresh(cwd, pr, childEnv['CLEO_MERGE_REFRESH_TOKEN'] ?? '')();
+            },
+          },
         });
       expect(await refresh(5101)).toEqual({ started: true });
       expect(reviewRefreshReceipt(5101, await refresh(5101))).toMatchObject({

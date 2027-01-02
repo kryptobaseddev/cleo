@@ -78,6 +78,7 @@ export {
   addWorktreeToSentinelIndex,
   appendWorktreeAuditLog,
   isCleoProvisionedWorktree,
+  readRecordedWorktreeBase,
   readWorktreeProvisioning,
   removeWorktreeFromSentinelIndex,
   resolveWorktreeIndexPath,

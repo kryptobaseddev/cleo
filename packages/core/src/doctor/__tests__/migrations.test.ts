@@ -56,6 +56,13 @@ describe('inspectJournal', () => {
     ]);
     expect(r.drift).toEqual([]);
     expect(r.unknown).toEqual([]);
+    // T16107: the report names the program that ran the migrations.
+    expect(r.runs).toEqual([
+      expect.objectContaining({
+        pid: process.pid,
+        migrations: expect.arrayContaining([r.head?.name]),
+      }),
+    ]);
     // drizzle-cleo-global has files with the same NAMES as some project
     // migrations and different content: no false drift, no phantom pending.
     const both = inspectJournal('project', path, ['drizzle-cleo-project'], folderOf);

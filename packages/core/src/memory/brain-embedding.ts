@@ -99,6 +99,27 @@ export function isEmbeddingAvailable(): boolean {
 }
 
 /**
+ * Why this process has no vector for a text, for a write that must not load the
+ * model to get one (T16150). Ask only after {@link isEmbeddingAvailable} said no
+ * or {@link embedText} returned null.
+ *
+ * @param projectRoot - Project whose config decides `brain.embedding.enabled`.
+ * @returns The reason. Never throws, so it cannot lose a write.
+ * @task T16150
+ */
+export async function whyNoEmbedding(projectRoot?: string): Promise<string> {
+  if (currentProvider) return 'the embedding model failed in this process';
+  try {
+    const { loadConfig } = await import('../config.js');
+    if ((await loadConfig(projectRoot)).brain?.embedding?.enabled === false)
+      return 'brain.embedding.enabled is false';
+  } catch {
+    // An unreadable config does not change that nothing is loaded.
+  }
+  return 'no embedding model is loaded in this process';
+}
+
+/**
  * Initialize the default local embedding provider.
  *
  * Loads the LocalEmbeddingProvider dynamically and registers it via
@@ -121,8 +142,8 @@ export async function initDefaultProvider(): Promise<void> {
  *
  * ## Why a consumer must ask rather than assume (T12314)
  *
- * Registration is scheduled by a `setImmediate` in the brain DB open path and
- * its failures are swallowed, so a consumer that asks
+ * Registration is scheduled by a `setImmediate` in the brain DB open path, only in
+ * a long-lived host (T16150), and its failures are swallowed, so a consumer that asks
  * {@link isEmbeddingAvailable} can legitimately be told "no" for two unrelated
  * reasons: the provider failed, or it simply has not been registered yet. For
  * as long as the availability check was unsatisfiable (T12129) that difference

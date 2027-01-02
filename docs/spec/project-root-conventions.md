@@ -5,7 +5,7 @@
 
 CLEO is a monorepo that gets invoked from many directories — the repository root,
 a `packages/<pkg>/` subdirectory, a worktree under
-`~/.local/share/cleo/worktrees/...`, a CI tmpdir, or a freshly-cloned consumer
+`~/Worktrees.noindex/<project>/...`, a CI tmpdir, or a freshly-cloned consumer
 project. Every read and write that lands in `.cleo/` MUST agree on the same
 canonical project root, or two anti-patterns appear simultaneously:
 

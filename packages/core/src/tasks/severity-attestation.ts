@@ -121,6 +121,10 @@ export function canonicalAttestationJson(record: SeverityAttestation): string {
   return JSON.stringify(ordered);
 }
 
+/** What an agent without a signing identity can do: only a started lead or worker has one (T16145). */
+const NO_SIGNER_FIX =
+  'Leave out --severity and set --priority critical|high|medium|low instead. Severity can be set later with cleo update <id> --severity <P0-P3>: by a lead or worker that cleo orchestrate started, or by the enrolled owner in a terminal. A running session cannot register itself.';
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -298,13 +302,23 @@ export async function prepareSignedSeverityAttestation(
     !isAgentRoleForbidden() &&
     Boolean(process.stdin.isTTY) &&
     Boolean(process.stderr.isTTY);
-  const { resolveBrokerClientFromEnv } = await import('../identity/signing-broker.js');
+  const { resolveBrokerClientFromEnv, SigningBrokerError } = await import(
+    '../identity/signing-broker.js'
+  );
   const brokerClient =
     options?.brokerClient ??
     resolveBrokerClientFromEnv(process.env, { allowDefaultSocket: !isOwnerTtyCall });
 
   if (brokerClient !== null) {
-    const who = await brokerClient.whoami();
+    const who = await brokerClient.whoami().catch((err: Error) => {
+      if (!(err instanceof SigningBrokerError)) throw err;
+      // @sync-invariant none:local-only the signing broker does not know this process tree
+      throw new CleoError(ExitCode.NEXUS_PERMISSION_DENIED, err.message, {
+        details: { field: 'severity', code: err.code },
+        cause: err,
+        fix: NO_SIGNER_FIX,
+      });
+    });
     if (owners.length > 0 && !owners.includes(who.pubkeyHex)) {
       // @sync-invariant none:local-only owner pubkey allowlist check is device-local policy
       throw new CleoError(
@@ -337,7 +351,7 @@ export async function prepareSignedSeverityAttestation(
     'E_SIGNING_BROKER_REQUIRED: severity attestation requires an active signing broker or verified T15381 owner authentication; missing agent env is unattested (never owner) and never falls back to .cleo/keys/cleo-identity.json.',
     {
       details: { field: 'severity', code: 'E_SIGNING_BROKER_REQUIRED' },
-      fix: 'Start the signing broker (cleo orchestrate lead / warm daemon / startSigningBrokerServer) with CLEO_SIGNING_BROKER_SOCKET, or authenticate via the T15381 owner-approval path.',
+      fix: NO_SIGNER_FIX,
     },
   );
 }

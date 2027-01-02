@@ -40,14 +40,14 @@ export const GET: RequestHandler = ({ locals, params }) => {
   }
 
   try {
-    const name = decodeURIComponent(params.name);
+    const name = params.name;
 
     const centerRow = db
       .prepare(
         `SELECT id, label, kind, file_path, community_id
        FROM nexus_nodes
        WHERE label = ? OR id = ?
-       ORDER BY CASE WHEN label = ? THEN 0 ELSE 1 END
+       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id
        LIMIT 1`,
       )
       .get(name, name, name) as

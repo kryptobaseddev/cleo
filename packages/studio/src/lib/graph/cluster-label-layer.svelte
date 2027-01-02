@@ -7,13 +7,13 @@
   and displays `{SUBSTRATE} · —`.
 
   Label text uses real CLEO vocabulary — substrate name (BRAIN / NEXUS /
-  TASKS / CONDUIT / SIGNALDOCK) with the actual content noun stored in
+  TASKS / MESSAGES / AGENTS) with the actual content noun stored in
   that substrate:
     `BRAIN · 432 MEMORIES · 0.5% ACTIVE`
     `NEXUS · 1.0K SYMBOLS · 0.3% ACTIVE`
     `TASKS · 250 TASKS · 1.2% ACTIVE`
-    `CONDUIT · 758 MESSAGES · 0.0% ACTIVE`
-    `SIGNALDOCK · 3 AGENTS · 0.0% ACTIVE`
+    `MESSAGES · 758 MESSAGES · 0.0% ACTIVE`
+    `AGENTS · 3 AGENTS · 0.0% ACTIVE`
 
   No made-up neuroanatomy (no HIPPOCAMPUS / CORTEX / PREFRONTAL / etc.),
   no "NEURONS" — CLEO stores nodes, not neurons.  The "% ACTIVE" figure
@@ -39,7 +39,7 @@
     id: string;
     /**
      * Substrate name, upper-case. E.g. `BRAIN`, `NEXUS`, `TASKS`,
-     * `CONDUIT`, `SIGNALDOCK`.
+     * `MESSAGES`, `AGENTS`.
      *
      * When absent, falls back to {@link label} for backwards-compatibility
      * with pre-rename callers.
@@ -71,11 +71,11 @@
    * `CORTICAL_REGIONS` symbol too so existing importers keep working.
    */
   export const SUBSTRATE_LABELS: Record<string, string> = {
-    brain: 'BRAIN',
-    nexus: 'NEXUS',
+    brain: 'MEMORY',
+    nexus: 'CODE',
     tasks: 'TASKS',
-    conduit: 'CONDUIT',
-    'agent-registry': 'SIGNALDOCK',
+    conduit: 'MESSAGES',
+    'agent-registry': 'AGENTS',
   };
 
   /**

@@ -31,6 +31,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGatewayHandler, type GatewayHandler } from '../../index.js';
 import { parseHttpRoute, startHttpServer } from '../listen.js';
 
+/** The gateway token of these tests (T16144). */
+const TOKEN = 'test-token';
+
 /** A fake gateway handler that records each request and echoes a success envelope. */
 function fakeHandler(): { handler: GatewayHandler; calls: DispatchRequest[] } {
   const calls: DispatchRequest[] = [];
@@ -70,10 +73,13 @@ function httpRoundTrip(
         port,
         method,
         path,
-        headers:
-          payload !== undefined
-            ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-            : {},
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          ...(payload !== undefined && {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          }),
+        },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -171,9 +177,12 @@ it('tasks.tree production HTTP roundtrip reads a scoped page through both client
   );
   await withContainmentFixture(async () => {
     const gateway = createGatewayHandler({ handlers: new Map([['tasks', new TasksHandler()]]) });
-    const server = await startHttpServer(gateway, { port: 0 });
+    const server = await startHttpServer(gateway, { port: 0, token: TOKEN });
     try {
-      const client = createCleoClient({ baseUrl: 'http://127.0.0.1:' + server.port });
+      const client = createCleoClient({
+        baseUrl: 'http://127.0.0.1:' + server.port,
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
       const body = { rootId: 'T100', maxDepth: 1, limit: 1 };
       const first = await client.tasks.tree({ body });
       expect(first.response.status).toBe(200);
@@ -235,7 +244,7 @@ it('a decision POSTed to the daemon never records the session or agent that star
     });
 
     const gateway = createGatewayHandler({ handlers: new Map([['memory', new MemoryHandler()]]) });
-    const server = await startHttpServer(gateway, { port: 0 });
+    const server = await startHttpServer(gateway, { port: 0, token: TOKEN });
     try {
       const { status, body } = await httpRoundTrip(
         server.port,
@@ -262,7 +271,7 @@ describe('T11919 in-process /v1 round-trip (AC4)', () => {
 
   it('boots on an ephemeral port and round-trips POST /v1/tasks/show → a valid LAFS envelope', async () => {
     const { handler, calls } = fakeHandler();
-    const server = await startHttpServer(handler, { port: 0 });
+    const server = await startHttpServer(handler, { port: 0, token: TOKEN });
     closers.push(() => server.close());
     expect(typeof server.port).toBe('number');
     expect(server.port).toBeGreaterThan(0);
@@ -283,7 +292,7 @@ describe('T11919 in-process /v1 round-trip (AC4)', () => {
 
   it('serves GET /v1/health with a 200 health envelope (AC4)', async () => {
     const { handler } = fakeHandler();
-    const server = await startHttpServer(handler, { port: 0 });
+    const server = await startHttpServer(handler, { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     const { status, body } = await httpRoundTrip(server.port, 'GET', '/v1/health');
@@ -294,7 +303,7 @@ describe('T11919 in-process /v1 round-trip (AC4)', () => {
 
   it('preserves a 404 over the wire for an unknown /v1 operation (AC5)', async () => {
     const { handler } = fakeHandler();
-    const server = await startHttpServer(handler, { port: 0 });
+    const server = await startHttpServer(handler, { port: 0, token: TOKEN });
     closers.push(() => server.close());
 
     const { status, body } = await httpRoundTrip(server.port, 'POST', '/v1/tasks/nope', {});

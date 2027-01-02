@@ -68,12 +68,13 @@ const FALLBACK_TEMPLATES: IssueTemplate[] = [
 
 /**
  * Extract a YAML field value from template content.
- * Handles simple top-level scalar fields only (not nested).
+ * Handles simple top-level scalar fields only (not nested). A quoted value is
+ * kept as written: the space that ends `"[Bug]: "` belongs to the title.
  */
 function extractYamlField(content: string, field: string): string {
-  const regex = new RegExp(`^${field}:\\s*["']?(.+?)["']?\\s*$`, 'm');
+  const regex = new RegExp(`^${field}:[ \\t]*(?:"(.*)"|'(.*)'|(.+?))\\s*$`, 'm');
   const match = content.match(regex);
-  return match?.[1]?.trim() ?? '';
+  return match?.[1] ?? match?.[2] ?? match?.[3] ?? '';
 }
 
 /**
@@ -164,7 +165,14 @@ export function parseIssueTemplates(projectDir?: string): IssueTemplate[] {
   }
 
   // Strategy 2: Check project's .github/ISSUE_TEMPLATE/ (for contributors)
-  const dir = projectDir ?? getProjectRoot();
+  let dir = projectDir;
+  if (dir === undefined) {
+    try {
+      dir = getProjectRoot();
+    } catch {
+      return []; // Outside a project: a broken init or install must still be reportable (T16064).
+    }
+  }
   const templateDir = join(dir, TEMPLATE_DIR);
 
   if (!existsSync(templateDir)) return [];
@@ -186,8 +194,7 @@ export function parseIssueTemplates(projectDir?: string): IssueTemplate[] {
  */
 export function getTemplateConfig(cwd?: string): IssueTemplate[] {
   // Strategy 1: Live parse
-  const projectDir = cwd ?? getProjectRoot();
-  const liveTemplates = parseIssueTemplates(projectDir);
+  const liveTemplates = parseIssueTemplates(cwd);
   if (liveTemplates.length > 0) return liveTemplates;
 
   // Strategy 2: Cached config

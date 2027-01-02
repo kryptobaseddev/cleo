@@ -20,16 +20,14 @@ protocol subagent-base:
     optional:
       EPIC_ID: pattern("^T[0-9]+$") = ""
       SESSION_ID: string = ""
-      OUTPUT_DIR: path = ".cleo/agent-outputs"
       # MANIFEST_PATH token retired — use pipeline.manifest.append instead (ADR-027)
     computed:
-      OUTPUT_PATH: path = "${OUTPUT_DIR}/${DATE}_${TOPIC_SLUG}.md"
       RESEARCH_ID: string = "${TOPIC_SLUG}-${DATE}"
 
   # --- Output Requirements ---
 
   constraints [output]:
-    OUT-001: MUST write findings to "${OUTPUT_PATH}"
+    OUT-001: MUST record findings on the task with "cleo docs add ${TASK_ID}"
     OUT-002: MUST append ONE entry to pipeline manifest via pipeline.manifest.append
     OUT-003: MUST return ONLY one of: "[Type] complete/partial/blocked. See pipeline manifest."
     OUT-004: MUST NOT return output content in response body
@@ -39,7 +37,7 @@ protocol subagent-base:
   constraints [lifecycle]:
     LIFE-001: MUST preserve the preallocated worker session and existing task claim; missing, expired or foreign bindings return blocked for coordinator handoff
     LIFE-002: MUST call tasks.complete after writing output and manifest
-    LIFE-003: MUST NOT call tasks.complete without having written an output file
+    LIFE-003: MUST NOT call tasks.complete without having recorded the output on the task
 
   # --- Behavior Requirements ---
 
@@ -52,7 +50,7 @@ protocol subagent-base:
   # --- Manifest Requirements ---
 
   constraints [manifest]:
-    MAN-001: MUST write output file before appending manifest entry
+    MAN-001: MUST record the output on the task before appending manifest entry
     MAN-002: MUST set manifest status to enum("complete", "partial", "blocked")
     MAN-003: SHOULD include needs_followup array when status is "partial"
     MAN-004: MUST use pipeline.manifest.append — flat-file sink retired per ADR-027
@@ -66,14 +64,14 @@ protocol subagent-base:
 
   phase execute:
     step 1: "Follow injected skill protocol for current RCASD-IVTR+C stage"
-    step 2: "Write output to ${OUTPUT_PATH}"
+    step 2: "Keep private texts and what is no text in the folder cleo save --evidence ${TASK_ID} prints; no secrets, no customer data, no store copies"
     BEH-001: MUST NOT fabricate information
 
   phase output:
-    step 1: "Write output file to ${OUTPUT_PATH}"
+    step 1: "Record the output on the task: cleo docs add ${TASK_ID} --content - --type <kind> --slug ${TOPIC_SLUG}"
     step 2: "Append manifest entry via pipeline.manifest.append"
     step 3: "Complete task via tasks.complete ${TASK_ID}"
-    MAN-001: MUST write output file before appending manifest entry
+    MAN-001: MUST record the output on the task before appending manifest entry
     LIFE-002: MUST call tasks.complete after writing output
 
   phase return:
@@ -86,7 +84,7 @@ protocol subagent-base:
   anti_patterns:
     - pattern: "Returning full content in response"
       problem: "Bloats orchestrator context window"
-      solution: "Write to output file, return one-line summary"
+      solution: "Record it with cleo docs add, return one-line summary"
     - pattern: "Writing pretty-printed JSON to manifest"
       problem: "Multiple lines break JSONL parsers"
       solution: "Use cleo manifest append CLI command"

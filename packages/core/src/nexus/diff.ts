@@ -77,6 +77,7 @@ export interface NexusDiffResult {
  * @param repoPath - Absolute path to the repository.
  * @param opts     - Optional before/after git refs and project ID override.
  * @returns Diff result with health classification.
+ * @throws {Error} When a ref in `opts` does not name a commit.
  *
  * @example
  * const result = await diffNexusIndex('/home/user/myproject');
@@ -94,19 +95,26 @@ export async function diffNexusIndex(
   const beforeRef = opts.beforeRef ?? 'HEAD~1';
   const afterRef = opts.afterRef ?? 'HEAD';
 
-  const resolveSha = async (ref: string): Promise<string> => {
-    try {
-      const { stdout } = await execFileAsync('git', ['rev-parse', '--short', ref], {
-        timeout: 5_000,
-        cwd: repoPath,
-      });
-      return stdout.trim();
-    } catch {
-      return ref;
-    }
+  // A ref comes from the caller and could be an option of git, such as --output=<file> (T16144).
+  const resolveSha = async (ref: string, given: boolean): Promise<string> => {
+    const args = ['rev-parse', '--verify', '--short', '--end-of-options', `${ref}^{commit}`];
+    const sha = ref.startsWith('-')
+      ? ''
+      : await execFileAsync('git', args, { timeout: 5_000, cwd: repoPath }).then(
+          ({ stdout }) => stdout.trim(),
+          () => '',
+        );
+    // The default needs a second commit. Without one, the counts are compared without a file list.
+    if (sha === '' && !given) return ref;
+    // @sync-invariant none:input-shape a ref that names no commit; refused before the index is read
+    if (sha === '') throw new Error(`"${ref}" does not name a commit in ${repoPath}`);
+    return sha;
   };
 
-  const [beforeSha, afterSha] = await Promise.all([resolveSha(beforeRef), resolveSha(afterRef)]);
+  const [beforeSha, afterSha] = await Promise.all([
+    resolveSha(beforeRef, opts.beforeRef !== undefined),
+    resolveSha(afterRef, opts.afterRef !== undefined),
+  ]);
 
   let changedFiles: string[] = [];
   try {

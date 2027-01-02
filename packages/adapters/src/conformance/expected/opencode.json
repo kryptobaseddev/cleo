@@ -47,7 +47,8 @@
         "turn-end",
         "turn-end-block",
         "session-end",
-        "subagent-start"
+        "subagent-start",
+        "pre-compact"
       ]
     },
     "spawn": {

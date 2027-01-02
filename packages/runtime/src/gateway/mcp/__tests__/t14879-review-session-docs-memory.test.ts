@@ -166,9 +166,9 @@ describe('T14879 registry exposure', () => {
       expect.arrayContaining(['prNumber', 'taskId', 'ac', 'verdict', 'reason', 'packetSha256']),
     );
     expect(byKey.get('memory.find')?.requiredParams).toEqual(['query']);
-    // memory.find kept its --agent flag when it gained the other params (#3143 nit).
+    // The CLI adds the leading dashes to the registry flag.
     expect(byKey.get('memory.find')?.params?.find((p) => p.name === 'agent')?.cli).toEqual({
-      flag: '--agent <name>',
+      flag: 'agent',
     });
     expect(byKey.get('session.show')?.requiredParams).toEqual(['sessionId']);
   });

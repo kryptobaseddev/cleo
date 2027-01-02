@@ -31,9 +31,9 @@ import {
   AGENT_LIFECYCLE_LANE_LABELS,
   AGENT_LIFECYCLE_LANES,
   type AgentLifecycleLane,
-  type AgentLifecycleSignal,
   resolveAgentLifecycleLane,
 } from '$lib/components/tasks/agent-lifecycle-lane.js';
+import { boardSignal } from '$lib/stores/saga-board-client.js';
 import type { PageServerLoad } from './$types';
 
 /** A lane column shipped to the client: lane meta + its bucketed cards. */
@@ -63,51 +63,6 @@ function buildLanes(): BoardLane[] {
     label: AGENT_LIFECYCLE_LANE_LABELS[id],
     hint: AGENT_LIFECYCLE_LANE_HINTS[id],
   }));
-}
-
-/**
- * Project a core `Task` + its `TaskView` slice + the active-worker set onto
- * the framework-free {@link AgentLifecycleSignal} the resolver consumes.
- *
- * @param task - The core task row.
- * @param view - Aligned `TaskView` (gates, readyToComplete, nextAction), or undefined.
- * @param activeWorkerIds - Set of task ids currently claimed by an active session.
- * @returns The normalised signal bundle.
- */
-function toSignal(
-  task: Task,
-  view:
-    | {
-        gatesStatus: { implemented: boolean; testsPassed: boolean; qaPassed: boolean };
-        readyToComplete: boolean;
-        nextAction: string;
-      }
-    | undefined,
-  activeWorkerIds: ReadonlySet<string>,
-): AgentLifecycleSignal {
-  const depends = task.depends ?? [];
-  // `nextAction === 'blocked-on-deps'` is the canonical unmet-dep signal from
-  // computeTaskView. When present we know ≥1 dep is unsatisfied; otherwise (and
-  // when deps exist) they are resolved.
-  const blockedOnDeps = view?.nextAction === 'blocked-on-deps';
-  const unmetDependsCount = depends.length === 0 ? 0 : blockedOnDeps ? depends.length : 0;
-
-  return {
-    status: task.status,
-    blockedBy: task.blockedBy ?? null,
-    depends,
-    unmetDependsCount,
-    gates: view?.gatesStatus ?? null,
-    readyToComplete: view?.readyToComplete ?? false,
-    // PR-awaiting / HITL are M5-era orchestration signals not yet surfaced by
-    // the existing read-only data layer — left false here. The Review lane is
-    // still reached via gates / readyToComplete. Wire these in when the
-    // orchestrate metadata lands (see TODO(T11929) in the page component).
-    prAwaiting: false,
-    hitlPending: false,
-    workerActive: activeWorkerIds.has(task.id),
-    nextAction: view?.nextAction,
-  };
 }
 
 /** Project a core `Task` onto a presentational {@link BoardCard}. */
@@ -172,7 +127,7 @@ export const load: PageServerLoad = async ({ locals }): Promise<KanbanPageData> 
       if (!isSurfacedStatus(task.status)) continue;
       const view = viewById.get(task.id);
       const workerActive = activeWorkerIds.has(task.id);
-      const signal = toSignal(task, view, activeWorkerIds);
+      const signal = boardSignal(task, view, workerActive);
       const lane = resolveAgentLifecycleLane(signal);
       byLane.get(lane)?.push(toCard(task, workerActive));
       total += 1;

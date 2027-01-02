@@ -113,7 +113,6 @@ function deps(onList: () => void = () => undefined): MergeCloseDeps {
     rerunRun: async () => true,
     canRerun: () => false,
     listOpenPrs: async () => [],
-    getStatus: async () => null,
     setStatus: async () => true,
     repoTargets: async () => ({ gh: 'o/r', store: 'o/r' }),
   };

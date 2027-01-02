@@ -8,14 +8,20 @@
  * @module cloud/nexus-sync-switch
  */
 
-import type { CloudVaultScope, CloudWarning } from '@cleocode/contracts';
+import type { CloudSyncDisabled, CloudVaultScope, CloudWarning } from '@cleocode/contracts';
 import { getProjectRoot } from '../paths.js';
+import { reportedSessionIdFromEnv, resolveAgentIdFromEnv } from '../sessions/session-id.js';
 import {
   getDualScopeNativeDb,
   openDualScopeDbAtPath,
   resolveDualScopeDbPath,
 } from '../store/dual-scope-db.js';
-import { disableSyncFlags, markSyncDisabled, SYNC_DISABLE_FLAGS } from '../store/sync/disable.js';
+import {
+  disableSyncFlags,
+  markSyncDisabled,
+  readSyncDisabled,
+  SYNC_DISABLE_FLAGS,
+} from '../store/sync/disable.js';
 import { SYNC_FLAGS, type SyncFlag, type SyncFlagState } from '../store/sync/flags.js';
 
 /** What `cleo sync disable` did. */
@@ -27,6 +33,8 @@ export interface SyncDisableResult {
   changed: SyncFlag[];
   /** The saved flags afterwards (`sync.capture` stays as it was). */
   flags: SyncFlagState;
+  /** Who turned it off, when and why (T16333); `null` while push and pull are both on. */
+  disabled: CloudSyncDisabled | null;
   warnings: CloudWarning[];
 }
 
@@ -56,11 +64,17 @@ export function parseDisableFlags(raw: string | undefined): readonly SyncFlag[] 
 /**
  * Turn a store's saved sync flags off.
  *
- * @param opts - `scope` (default project), `projectRoot`, and the `flags` to turn off (default all four).
+ * @param opts - `scope` (default project), `projectRoot`, the `flags` to turn off (default all
+ *   four), and the `reason` to record (T16333).
  * @returns The flags changed and the saved flags afterwards.
  */
 export async function disableSyncStore(
-  opts: { scope?: CloudVaultScope; projectRoot?: string; flags?: readonly SyncFlag[] } = {},
+  opts: {
+    scope?: CloudVaultScope;
+    projectRoot?: string;
+    flags?: readonly SyncFlag[];
+    reason?: string;
+  } = {},
 ): Promise<SyncDisableResult> {
   const scope = opts.scope ?? 'project';
   const dbPath =
@@ -74,6 +88,25 @@ export async function disableSyncStore(
   );
   const { changed, flags } = disableSyncFlags(db, opts.flags);
   // Remember the operator's choice so login and cloud restore do not turn sync back on.
-  markSyncDisabled(db);
-  return { scope, dbPath, changed, flags, warnings: [] };
+  // A repeat that changes nothing and gives no reason keeps the first record.
+  if (changed.length > 0 || opts.reason !== undefined || readSyncDisabled(db) === null) {
+    markSyncDisabled(db, {
+      by: resolveAgentIdFromEnv(),
+      sessionId: await callerSession(opts.projectRoot),
+      reason: opts.reason ?? null,
+    });
+  }
+  return { scope, dbPath, changed, flags, disabled: readSyncDisabled(db), warnings: [] };
+}
+
+/** The caller's session, for the record; `null` when none is known. */
+async function callerSession(cwd: string | undefined): Promise<string | null> {
+  const fromEnv = reportedSessionIdFromEnv();
+  if (fromEnv !== null) return fromEnv;
+  try {
+    const { resolveBoundSessionId } = await import('../store/session-store.js');
+    return (await resolveBoundSessionId(cwd)) ?? null;
+  } catch {
+    return null;
+  }
 }

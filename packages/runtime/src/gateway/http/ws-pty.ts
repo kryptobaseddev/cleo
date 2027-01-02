@@ -56,6 +56,7 @@ import type { IncomingMessage } from 'node:http';
 import { delimiter } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { getLogger } from '@cleocode/core';
+import { refuseForeign, type TokenCheck } from './edge-guard.js';
 
 /** The canonical WS terminal/PTY endpoint path on the `/v1` facade. */
 export const WS_PTY_PATH = '/v1/terminal/pty';
@@ -366,9 +367,16 @@ export interface WsPtyOptions {
   /**
    * Optional bearer token an upgrade MUST present (as `Authorization: Bearer
    * <token>` or `?token=<token>`). When omitted, no token is required (loopback
-   * is still enforced unconditionally).
+   * is still enforced unconditionally). The gateway passes its own check, so
+   * that both accept the same token (T16144).
    */
-  token?: string;
+  token?: string | TokenCheck;
+  /**
+   * The host the server listens on. When given, the upgrade must pass the
+   * `Host` and `Origin` check of every other gateway request (T16144); an
+   * `allowedOrigins` list then decides about `Origin`.
+   */
+  host?: string;
   /**
    * Optional `Origin` allowlist. When non-empty, an upgrade MUST present an
    * `Origin` header whose value is in the set, else it is rejected `403`. When
@@ -412,18 +420,27 @@ export function authorizeUpgrade(
     return { ok: false, status: 403, reason: 'non-loopback connections are not permitted' };
   }
 
-  // 2. Origin allowlist (when configured).
-  if (opts.allowedOrigins !== undefined && opts.allowedOrigins.length > 0) {
+  // 2. Origin allowlist (when configured), and the Host/Origin check of the gateway.
+  const listed = opts.allowedOrigins !== undefined && opts.allowedOrigins.length > 0;
+  if (opts.host !== undefined) {
+    const { host, origin } = req.headers;
+    const foreign = refuseForeign({ headers: listed ? { host } : { host, origin } }, opts.host);
+    if (foreign !== undefined) return { ok: false, status: 403, reason: foreign.message };
+  }
+  if (listed) {
     const origin = req.headers.origin;
-    if (typeof origin !== 'string' || !opts.allowedOrigins.includes(origin)) {
+    if (typeof origin !== 'string' || !opts.allowedOrigins?.includes(origin)) {
       return { ok: false, status: 403, reason: 'origin not allowed' };
     }
   }
 
   // 3. Bearer token (when configured).
-  if (opts.token !== undefined && opts.token.length > 0) {
+  const { token } = opts;
+  if (token) {
     const presented = extractToken(req);
-    if (presented === undefined || !timingSafeEqualStr(presented, opts.token)) {
+    const accepts =
+      typeof token === 'string' ? (sent: string) => timingSafeEqualStr(sent, token) : token;
+    if (presented === undefined || !accepts(presented)) {
       return { ok: false, status: 401, reason: 'missing or invalid token' };
     }
   }

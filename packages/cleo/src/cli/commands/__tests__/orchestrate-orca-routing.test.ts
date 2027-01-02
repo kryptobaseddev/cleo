@@ -1,6 +1,6 @@
 /** Product dispatch and real custody stores with an injected, offline Orca process boundary. */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { OrcaExecutionBackend, OrcaExecutionError } from '@cleocode/adapters/orca-execution';
 import type { CLEOSpawnAdapter, CLEOSpawnContext } from '@cleocode/contracts';
@@ -136,6 +136,10 @@ vi.mock('../../../../../core/src/orchestrate/agentmbx.js', async (importOriginal
     createAgentMbxClient: () => client,
     resolveLeadMailbox: (root: string, explicit?: string) =>
       actual.resolveLeadMailbox(root, explicit, client),
+    planWorkerMailbox: (...[task, project]: Parameters<typeof actual.planWorkerMailbox>) =>
+      actual.planWorkerMailbox(task, { ...project, root: '/work/fixture-app' }, runMbxFixture),
+    workerMailReport: (...[task, start]: Parameters<typeof actual.workerMailReport>) =>
+      actual.workerMailReport(task, start, client),
   };
 });
 vi.mock('../../../../../core/src/orchestration/spawn.js', async (original) => ({
@@ -352,14 +356,32 @@ describe('Orca AC1 routing across product worker entry points', () => {
       leadMbx: 'fixture-lead',
       tier,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      // T16360: the lead's start message opened the mailbox; the worker still has to claim it.
+      data: {
+        backend: 'orca',
+        workerMail: {
+          address: 'fixture-app-t001@fixture-host',
+          state: 'registered_unclaimed',
+        },
+      },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBe('fixture-lead');
-    expect(record?.execution?.launch.prompt).toContain(
-      tier === 0
-        ? '**Report to your lead:** `mbx_send` to `fixture-lead`'
-        : "Your lead's mailbox: `fixture-lead`",
+    expect(record?.mailbox).toBe('fixture-app-t001');
+    expect(record?.execution?.launch.prompt).toContain('claim exactly `fixture-app-t001`');
+    expect(record?.execution?.launch.prompt).toContain('cleo orchestrate worker-exit --report');
+    expect(record?.execution?.launch.prompt).toContain("Your lead's mailbox: `fixture-lead`");
+    // T16372: CLEO passes the stored result on, so the worker is not asked to mail it as well.
+    expect(record?.execution?.launch.prompt).not.toMatch(
+      /Report to your lead|Native workers send reports/,
     );
+    // T16351: the text Orca hands over names the route for questions, and keeps the report bridge.
+    expect(record?.execution?.launch.prompt).toContain(
+      "never through Orca's messages. Send them with `mbx_send` to `fixture-lead`.",
+    );
+    expect(record?.execution?.launch.prompt).toContain('worker_done --report-path');
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
   });
 
@@ -389,7 +411,7 @@ describe('Orca AC1 routing across product worker entry points', () => {
       fixtureRunner.mock.invocationCallOrder[fixtureRunner.mock.calls.indexOf(start!)];
     expect(prepare.mock.invocationCallOrder[0]).toBeLessThan(startOrder ?? 0);
     expect(readFileSync(join(worktree, '.codex', 'config.toml'), 'utf8')).toContain(
-      '[mcp_servers.playwright]\nenabled = false',
+      '[mcp_servers.playwright]\ncommand = "false"\nenabled = false',
     );
   });
 
@@ -403,18 +425,23 @@ describe('Orca AC1 routing across product worker entry points', () => {
       taskId: 'T001',
       tier: 0,
     });
-    expect(result).toMatchObject({ success: true, data: { backend: 'orca' } });
+    expect(result).toMatchObject({
+      success: true,
+      data: { backend: 'orca', workerMail: { address: null, state: 'not_registered' } },
+    });
     const [record] = await listWorkerRecords(env.tempDir);
     expect(record?.leadMailbox).toBeNull();
     expect(starts()).toHaveLength(1);
     expect(starts()[0]?.[3]).toBe(record?.execution?.launch.prompt);
     expect(starts()[0]?.[3]).not.toContain('**Report to your lead:**');
+    expect(starts()[0]?.[3]).toContain('Without a lead address, put them on the task');
     expect(starts()[0]?.[3]).not.toContain('## Agent Coordination (AgentMBX)');
   });
 
   it.each([
     '',
     'bad mailbox',
+    'other@machine',
     'not-held',
     false,
   ])('refuses an invalid or unheld destination %j before worker-start', async (leadMbx) => {
@@ -427,13 +454,8 @@ describe('Orca AC1 routing across product worker entry points', () => {
     expect(starts()).toHaveLength(0);
     expect(await listWorkerRecords(env.tempDir)).toHaveLength(0);
     expect((await env.accessor.loadSingleTask('T001'))?.claim).toBeUndefined();
-    // Only a syntactically valid but unheld address reaches lane admission.
-    if (leadMbx === 'not-held') {
-      expect(JSON.parse(readFileSync(laneQueueFile(env.tempDir), 'utf8'))).toMatchObject({
-        entries: [],
-        reservations: [],
-      });
-    }
+    expect(governor.tryAcquire).not.toHaveBeenCalled();
+    expect(existsSync(laneQueueFile(env.tempDir))).toBe(false);
   });
 
   it('routes spawn-execute and lead-dispatched workers through one canonical preparation and persists before admitting', async () => {

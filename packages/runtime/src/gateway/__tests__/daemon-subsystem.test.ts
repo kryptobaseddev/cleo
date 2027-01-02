@@ -40,6 +40,9 @@ import { SubsystemRegistry } from '../../daemon/index.js';
 import { defineGatewaySubsystem, gatewaySubsystemName } from '../daemon-subsystem.js';
 import type { GatewayHandler } from '../index.js';
 
+/** The gateway token of these tests (T16144). */
+const TOKEN = 'test-token';
+
 /** A success-echoing gateway handler that records every request it routed. */
 function fakeHandler(): { handler: GatewayHandler; calls: DispatchRequest[] } {
   const calls: DispatchRequest[] = [];
@@ -106,7 +109,7 @@ describe('gateway subsystem lifecycle through the daemon registry (AC1)', () => 
         scope: 'project',
         handler,
         rpc: { socketPath },
-        http: { port: 0 }, // ephemeral port
+        http: { port: 0, token: TOKEN }, // ephemeral port
       }),
     );
 
@@ -144,7 +147,11 @@ describe('gateway subsystem lifecycle through the daemon registry (AC1)', () => 
   it('hosts the HTTP transport and routes POST /<gateway>/<domain>/<op> (AC: external clients)', async () => {
     const { handler, calls } = fakeHandler();
     const registry = new SubsystemRegistry();
-    const sub = defineGatewaySubsystem({ scope: 'global', handler, http: { port: 0 } });
+    const sub = defineGatewaySubsystem({
+      scope: 'global',
+      handler,
+      http: { port: 0, token: TOKEN },
+    });
     registry.register(sub);
 
     const started = await sub.start();
@@ -193,7 +200,7 @@ describe('mid-start rollback (no half-open listener)', () => {
       scope: 'project',
       handler,
       rpc: { socketPath },
-      http: { port: occupied.port, host: '127.0.0.1' },
+      http: { port: occupied.port, host: '127.0.0.1', token: TOKEN },
     });
 
     await expect(sub.start()).rejects.toBeDefined();
@@ -257,7 +264,11 @@ function httpRoundTrip(
         port,
         path,
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(data),
+        },
       },
       (res) => {
         let body = '';

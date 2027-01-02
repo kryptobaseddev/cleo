@@ -24,7 +24,6 @@ The `spawn` command returns:
 - `taskId`: Target task
 - `template`: Skill used
 - `topicSlug`: Slugified topic name
-- `outputFile`: Expected output filename
 - `prompt`: Complete prompt with base protocol + conditional protocol + task context + resolved tokens
 
 ### Step 2: Execute via Provider

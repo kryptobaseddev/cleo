@@ -32,6 +32,7 @@
  */
 
 import type { GatewayStreamEvent } from '@cleocode/contracts/gateway';
+import { gatewayAuthHeaders } from '@cleocode/core/gateway-client/token';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { listTasks } from '@cleocode/core/tasks/list';
 import { createSseStream, encodeStreamEvent, SSE_HEADERS } from '@cleocode/runtime/gateway/http';
@@ -51,12 +52,14 @@ const GATEWAY_CONNECT_TIMEOUT_MS = 1500;
  * board-change detector).
  *
  * @param baseUrl - The resolved gateway base URL.
+ * @param projectRoot - The project selected in the browser; a daemon of another one refuses.
  * @param root - Optional saga/parent scope forwarded as `?root=`.
  * @param signal - Abort signal tied to the client disconnect.
  * @returns The upstream SSE response, or `null` when unreachable.
  */
 async function tryProxyGatewayStream(
   baseUrl: string,
+  projectRoot: string,
   root: string | null,
   signal: AbortSignal,
 ): Promise<Response | null> {
@@ -70,7 +73,7 @@ async function tryProxyGatewayStream(
   signal.addEventListener('abort', onClientAbort);
   try {
     const res = await fetch(url, {
-      headers: { accept: 'text/event-stream' },
+      headers: { accept: 'text/event-stream', ...gatewayAuthHeaders(baseUrl, projectRoot) },
       signal: connectCtl.signal,
     });
     clearTimeout(timer);
@@ -90,7 +93,7 @@ export const GET: RequestHandler = async ({ locals, url, request }) => {
   const baseUrl = resolveGatewayBaseUrl();
 
   // 1) Gateway-first — proxy the daemon's real store-tailing stream verbatim.
-  const upstream = await tryProxyGatewayStream(baseUrl, root, request.signal);
+  const upstream = await tryProxyGatewayStream(baseUrl, ctx.projectPath, root, request.signal);
   if (upstream?.body) {
     return new Response(upstream.body, {
       status: 200,

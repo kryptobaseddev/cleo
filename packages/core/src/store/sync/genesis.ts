@@ -741,7 +741,7 @@ export function joinStream(
     }
     if (plan.skipped !== null) continue;
     const off =
-      plan.inserts.length + plan.updates.length + plan.deletes.length + plan.unbaselined.length;
+      plan.inserts.length + plan.updates.length + plan.missing.length + plan.unbaselined.length;
     if (off > 0) {
       return refuse(
         `${table}: ${off} row(s) without matching row meta; the store is not the journal checkpoint it restored (restore it again)`,

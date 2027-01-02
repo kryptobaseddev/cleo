@@ -20,9 +20,11 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  assertPackedInit,
   installedDependencyVersion,
   lockedRuntimeVersions,
   packedLockDrift,
+  packedReferenceSize,
   runPackedEmbedding,
   verifyPackedSchemas,
   verifyPackedSpawnAdapter,
@@ -60,6 +62,80 @@ importers:
         specifier: ^3.25.2
         version: 3.25.2(zod@4.3.6)
 `;
+
+describe('T15831 packed reference footprint', () => {
+  const stamp =
+    JSON.stringify(
+      { schema: 1, reference: { digest: 'payload', readerDigest: 'reader' } },
+      null,
+      2,
+    ) + '\n';
+  const files = [
+    { path: 'dist/akb-reference-LICENSE', bytes: 10 },
+    { path: 'dist/akb-reference-reader.mjs', bytes: 20 },
+    { path: 'dist/cleo-reference.akb', bytes: 30 },
+  ];
+
+  it('charges the pin and artifact bytes and enforces the unpacked limit', () => {
+    const { stampBytes, addedBytes } = packedReferenceSize(
+      [...files, { path: 'templates/CLEO-REFERENCE.md', bytes: 1000 }],
+      stamp,
+    );
+    expect(stampBytes).toBeGreaterThan(0);
+    expect(addedBytes).toBe(stampBytes + 60);
+    const at = (delta) => [
+      ...files.slice(0, 2),
+      { ...files[2], bytes: 1_000_000 - stampBytes - 30 + delta },
+    ];
+    expect(packedReferenceSize(at(0), stamp).addedBytes).toBe(1_000_000);
+    expect(() => packedReferenceSize(at(1), stamp)).toThrow(/budget/);
+  });
+
+  it('rejects missing or duplicate payloads, build inputs and extra stores', () => {
+    expect(() => packedReferenceSize(files.slice(1), stamp)).toThrow(/Missing/);
+    expect(() => packedReferenceSize([...files, files[0]], stamp)).toThrow(/Duplicate/);
+    for (const path of [
+      'vendor/akb/LICENSE',
+      'dist/engine-file.mjs',
+      'dist/build-reference.js',
+      'dist/akb-engine.mjs',
+      'dist/other.akb',
+    ]) {
+      expect(() => packedReferenceSize([...files, { path, bytes: 1 }], stamp)).toThrow(
+        /Unexpected/,
+      );
+    }
+  });
+});
+
+describe('T16481 packed init', () => {
+  const seeded = 'models-catalog: seeded 7 models (v1.0.0)';
+  const init = (warnings, created = [seeded]) =>
+    JSON.stringify({ success: true, data: { created, warnings } });
+
+  it('accepts warnings about the machine or the project', () => {
+    const warnings = [
+      'No git repository found, skipping git hook installation',
+      'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
+    ];
+    expect(assertPackedInit(init(warnings))).toEqual({ created: 1, warnings });
+    expect(
+      assertPackedInit(JSON.stringify({ success: true, data: { created: [seeded] } })),
+    ).toEqual({ created: 1, warnings: [] });
+  });
+
+  it.each([
+    "models_catalog seed failed: ENOENT: no such file or directory, open '/tmp/app/node_modules/@cleocode/core/dist/llm/curated-catalog.json'",
+    'skills package not found, skipping core skill installation',
+    'project-tier agent templates not found — ensure @cleocode/agents is installed',
+  ])('rejects %s', (warning) => {
+    expect(() => assertPackedInit(init([warning]))).toThrow(warning);
+  });
+
+  it('rejects an init that did not seed the catalog', () => {
+    expect(() => assertPackedInit(init([], ['config.json']))).toThrow('did not seed');
+  });
+});
 
 describe('T15591 packed embedding deadline', () => {
   const timeout = {

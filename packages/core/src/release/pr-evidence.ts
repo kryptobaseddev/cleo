@@ -38,7 +38,6 @@
  * @saga T9758
  */
 
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -61,7 +60,7 @@ import {
   PR_REQUIRED_WORKFLOWS_CONTEXT_KEY,
   PR_REQUIRED_WORKFLOWS_ENV_VAR,
 } from '@cleocode/contracts/release/evidence-atoms.js';
-import { boundedExecOptions } from '@cleocode/paths';
+import { boundedExecOptions, execQuerySync, forgetGhAnswers } from '@cleocode/paths';
 import {
   describeUnusableEvidenceGitRoot,
   discoveryEnv,
@@ -193,7 +192,7 @@ export function prRepoIdentity(executionRoot: string): string {
 export function originRepoSlug(root: string): string | null {
   let url: string;
   try {
-    url = execFileSync(
+    url = execQuerySync(
       'git',
       ['remote', 'get-url', 'origin'],
       boundedExecOptions({
@@ -424,7 +423,7 @@ export const defaultFetchGhPrPayload: FetchGhPrPayload = async (
     };
   }
   try {
-    const stdout = execFileSync(
+    const stdout = execQuerySync(
       'gh',
       [
         'pr',
@@ -536,7 +535,7 @@ export const defaultFetchGhPrFilesPage: FetchGhPrFilesPage = async (
   }
   let stdout: string;
   try {
-    stdout = execFileSync(
+    stdout = execQuerySync(
       'gh',
       [
         'api',
@@ -953,7 +952,7 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
   }
   try {
     const target = ghRepo(cwd);
-    const repoStdout = execFileSync(
+    const repoStdout = execQuerySync(
       'gh',
       ['repo', 'view', ...(target ? [target] : []), '--json', 'nameWithOwner,defaultBranchRef'],
       boundedExecOptions({
@@ -975,7 +974,7 @@ export const defaultFetchGhBranchProtection: FetchGhBranchProtection = async (cw
       typeof repoInfo.defaultBranchRef?.name === 'string' && repoInfo.defaultBranchRef.name !== ''
         ? repoInfo.defaultBranchRef.name
         : 'main';
-    const stdout = execFileSync(
+    const stdout = execQuerySync(
       'gh',
       ['api', `repos/${repo}/branches/${branch}/protection/required_status_checks`],
       boundedExecOptions({
@@ -1267,9 +1266,14 @@ export function latestCompletedRuns(
  * reality. To enforce stricter rules, narrow the required list via the
  * {@link PR_REQUIRED_WORKFLOWS_ENV_VAR} env var to specific job names.
  *
+ * A head that only had a draft run is never green (T16335): the workflow
+ * reports its aggregate as `"<required> (draft…"` and no check under the
+ * required name, so the draft's green lint jobs do not satisfy it.
+ *
  * @internal
  * @task T9764
  * @task T12104 (gh#1198)
+ * @task T16335
  */
 export function evaluateRollup(
   rollup: GhPrViewPayload['statusCheckRollup'],
@@ -1309,6 +1313,13 @@ export function evaluateRollup(
     ]),
   );
 
+  const names = rollup.map((check) => check.name ?? '');
+  const draftOnly = new Set(
+    requiredWorkflows.filter(
+      (req) => !names.includes(req) && names.some((name) => name.startsWith(`${req} (draft`)),
+    ),
+  );
+
   for (const check of latestCompletedRuns(rollup)) {
     if (check.conclusion === 'SUCCESS') successCount++;
     const workflow = check.workflowName ?? '';
@@ -1328,6 +1339,7 @@ export function evaluateRollup(
         entry.pending.push(qualifiedName || name || '(unnamed)');
         continue;
       }
+      if (draftOnly.has(req)) continue;
       // SUCCESS or SKIPPED (conditional skip) both count as satisfying
       // the gate. SKIPPED is what GitHub Actions emits when a job's `if:`
       // condition evaluates false — that's a legitimate "this didn't
@@ -1368,7 +1380,9 @@ export function evaluateRollup(
       if (entry.pending.length > 0) {
         pending.push(`${req} (${entry.pending.slice(0, 3).join(', ')})`);
       } else {
-        failures.push(`${req} (no SUCCESS check found)`);
+        failures.push(
+          `${req} (${draftOnly.has(req) ? 'only a draft run, which skips the tests' : 'no SUCCESS check found'})`,
+        );
       }
     }
   }
@@ -1510,7 +1524,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
   const repo = ghRepo(cwd) ?? '{owner}/{repo}';
   let stdout: string;
   try {
-    stdout = execFileSync(
+    stdout = execQuerySync(
       'gh',
       [
         'api',
@@ -1550,7 +1564,7 @@ export const defaultFetchGhCommitCheckRuns: FetchGhCommitCheckRuns = async (sha,
   // never appear as missing (T15241 AC3).
   let wfStdout: string;
   try {
-    wfStdout = execFileSync(
+    wfStdout = execQuerySync(
       'gh',
       [
         'api',
@@ -1841,6 +1855,8 @@ export async function resolvePrEvidenceAtom(
   // rather than checked here: an injected fetcher does not shell out to `gh`,
   // so it has no repository to discover and must keep bypassing the question
   // entirely (gh#1462's original split, and what 29 tests depend on).
+  // T16533: a caller that wants a fresh read gets one within a sweep too, once per PR.
+  if (opts.bypassCache) forgetGhAnswers(`"pr","view","${prNumber}"`);
   const fetched = await fetch(prNumber, executionRoot, projectRoot);
   if (!fetched.ok) {
     return {

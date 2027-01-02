@@ -29,6 +29,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { MEMORY_BACKEND_NAMES } from '@cleocode/contracts/memory/backend.js';
+import { getGlobalConfigPath } from '@cleocode/core/paths.js';
 import type { CommandDef } from 'citty';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setFormatContext } from '../../../format-context.js';
@@ -279,6 +281,38 @@ describe('cleo config set — integration', () => {
     const getData = getRes.envelope['data'] as { key: string; value: unknown };
     expect(getData.key).toBe('test.intKey');
     expect(getData.value).toBe(42);
+  });
+
+  it('refuses an unknown brain.backend, names the allowed ones and changes nothing (T16341)', async () => {
+    const set = (value: string, scope: string, key = 'brain.backend') =>
+      invokeCli(configSetCommand as CommandDef, { key, value, scope });
+    const files = {
+      project: join(projectRoot, '.cleo', 'config.json'),
+      global: getGlobalConfigPath(),
+    };
+    for (const scope of ['project', 'global'] as const) {
+      const refused = await set('banana', scope);
+      expect(refused.exitCode).not.toBeNull();
+      expect(refused.exitCode).not.toBe(0);
+      expect(refused.envelope['success']).toBe(false);
+      for (const name of MEMORY_BACKEND_NAMES)
+        expect(JSON.stringify(refused.envelope['error'])).toContain(name);
+      expect(existsSync(files[scope])).toBe(false);
+    }
+    for (const name of MEMORY_BACKEND_NAMES) {
+      const accepted = await set(name, 'project');
+      expect(accepted.exitCode).toBeNull();
+      expect(accepted.envelope['data']).toMatchObject({ key: 'brain.backend', value: name });
+    }
+    const before = readFileSync(files.project, 'utf8');
+    for (const value of ['banana', 'AKB', 'null', 'true', '["akb"]']) {
+      expect((await set(value, 'project')).envelope['success']).toBe(false);
+      expect(readFileSync(files.project, 'utf8')).toBe(before);
+    }
+    // Nor through the object around it.
+    expect((await set('{"backend":"banana"}', 'project', 'brain')).envelope['success']).toBe(false);
+    expect(readFileSync(files.project, 'utf8')).toBe(before);
+    expect((await set('{"backend":"akb"}', 'project', 'brain')).envelope['success']).toBe(true);
   });
 });
 

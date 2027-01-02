@@ -75,3 +75,36 @@ describe('docs.doctor named archive target dispatch (T14651)', () => {
     expect(runDocsDoctor.mock.calls[0]?.[1]).not.toHaveProperty('archiveInto');
   });
 });
+
+describe('docs.doctor --only (T16741)', () => {
+  const row = (kind: string, count: number) => ({
+    kind,
+    count,
+    severity: 'warn',
+    items: [],
+    truncated: false,
+  });
+  const diagnostics = [
+    row('dangling-pointers', 4),
+    row('returned-text', 1),
+    row('stale-drafts', 0),
+  ];
+
+  it('shows only the named classes, and says how much it left out', async () => {
+    const report = { diagnostics, only: ['returned-text'], repairs: [], summary: 'fixture' };
+    runDocsDoctor.mockResolvedValue({ ok: true, report });
+    const response = await doctor({ only: 'returned-text' });
+    expect(response.data).toMatchObject({
+      diagnostics: [{ kind: 'returned-text', count: 1 }],
+      leftOut: { classes: ['dangling-pointers'], findings: 4, read: 'cleo docs doctor' },
+    });
+  });
+
+  it('shows every class without it', async () => {
+    const report = { diagnostics, only: null, repairs: [], summary: 'fixture' };
+    runDocsDoctor.mockResolvedValue({ ok: true, report });
+    const response = await doctor({});
+    expect(response.data).toMatchObject({ diagnostics });
+    expect(response.data).not.toHaveProperty('leftOut');
+  });
+});

@@ -41,6 +41,8 @@ function cleo(args: readonly string[]) {
     cwd: project,
     env: {
       PATH: process.env.PATH,
+      // Keep 'current' from starting a detached worktree census in the fixture.
+      CI: 'true',
       HOME: join(dir, 'home'),
       CLEO_HOME: cleoHome,
       // Never install the machine's steward unit from a test (T14750).
@@ -91,6 +93,7 @@ describe('sync-state probes skip startup bookkeeping (compiled CLI)', () => {
 
       const used = cleo(['current']);
       expect(used.stderr).toContain('Device heartbeat: written');
+      expect(existsSync(join(cleoHome, 'hygiene', 'census'))).toBe(false);
       expect(heartbeats()[0]).not.toBe('2000-01-01T00:00:00.000Z');
     },
   );

@@ -17,6 +17,7 @@ import type {
   BrainEntrySummary,
   ContradictionDetail,
   ObserveBrainResult,
+  Session,
   SupersededEntry,
 } from '@cleocode/contracts';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
@@ -42,12 +43,11 @@ import { cleoErrorToEngineResult } from '../errors-to-engine.js';
 import { memoryFindHitNext } from '../mvi-helpers.js';
 import { pushWarning } from '../output.js';
 import { getProjectRoot } from '../paths.js';
-import { getCurrentConnectionSessionId } from '../sessions/connection-session-handle.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 // BRAIN accessor for direct table queries (T5241)
 import { getBrainAccessor } from '../store/memory-accessor.js';
-import type { BoundSessionResolution } from '../store/session-store.js';
-import { toIsoUtc } from './brain-dates.js';
+import { isoBound, toIsoUtc } from './brain-dates.js';
+import { isLongLivedBrainHost } from './brain-host.js';
 import { linkMemoryToTask, unlinkMemoryFromTask } from './brain-links.js';
 // BRAIN retrieval imports (T5131-T5135)
 import {
@@ -57,9 +57,11 @@ import {
   searchBrainCompact,
   timelineBrain,
 } from './brain-retrieval.js';
-import { isMemoryQuestion, isQuestionFiller } from './brain-search.js';
+import { isMemoryQuestion, recallEligibleDate, respellQuery } from './brain-search.js';
+import { MEANING_DISTANCE, MEANING_HITS, searchSimilarOnDemand } from './brain-similarity.js';
 // T545: Decision store with quality scoring and graph auto-population
 import { storeDecision } from './decisions.js';
+import { memoryEligibilityClause } from './eligibility.js';
 import {
   type DecisionGetRow,
   fetchGlobalBrain,
@@ -88,6 +90,7 @@ import {
   searchPatterns,
   storePattern,
 } from './patterns.js';
+import { countWordsHeld, isQuestionFiller, isWeakMatch, questionWords } from './recall-ranking.js';
 import { logGlobalRetrieval } from './retrieval/log-retrieval.js';
 import { applyPartialMatchPolicy } from './retrieval/search.js';
 import { scheduleRetrievalTelemetry } from './retrieval/telemetry.js';
@@ -376,22 +379,26 @@ export async function memoryDecisionFind(
     const root = resolveRoot(projectRoot);
     const accessor = await getBrainAccessor(root);
     const includeAgentDispatch = params.includeAgentDispatch === true;
+    const taskId = params.taskId?.trim();
+    const epicId = params.epicId?.trim();
+    if (taskId === '' || epicId === '') {
+      // @sync-invariant none:input-shape a read refuses an empty scope; nothing is written
+      return {
+        success: false,
+        error: {
+          code: 'E_INVALID_INPUT',
+          message: taskId === '' ? '--task needs a task id' : '--epic needs an epic id',
+          fix:
+            taskId === ''
+              ? 'cleo memory decision-find --task <taskId>'
+              : 'cleo memory decision-find --epic <epicId>',
+        },
+      };
+    }
 
     // T14930: an epic scopes the search to the decisions linked to its subtree.
     let withinEpic: { epicId: string; taskIds: string[] } | undefined;
-    if (params.epicId !== undefined) {
-      const epicId = params.epicId.trim();
-      if (!epicId) {
-        // @sync-invariant none:input-shape a read refuses an empty epic id; nothing is written
-        return {
-          success: false,
-          error: {
-            code: 'E_INVALID_INPUT',
-            message: '--epic needs an epic id',
-            fix: 'cleo memory decision-find --epic <epicId>',
-          },
-        };
-      }
+    if (epicId !== undefined) {
       // Ids and types only: the decisions filter needs nothing else.
       const { getSubtreeIdTypes } = await import('../store/tasks-sqlite.js');
       const subtree = await getSubtreeIdTypes(epicId, root);
@@ -420,12 +427,6 @@ export async function memoryDecisionFind(
       }
       withinEpic = { epicId, taskIds: subtree.map((t) => t.id) };
     }
-    // Both SQL paths below take the same epic clause; `col` prefixes the table alias.
-    const epicClause = (col: string): string =>
-      withinEpic
-        ? `AND (${col}context_epic_id = ? OR ${col}context_task_id IN (SELECT value FROM json_each(?)))`
-        : '';
-    const epicArgs = withinEpic ? [withinEpic.epicId, JSON.stringify(withinEpic.taskIds)] : [];
 
     // T13359 — attach each D#### decision's linked ADR slugs (spec §4: the
     // decision lookup surfaces the curated ADR records). Dynamic import, the
@@ -442,7 +443,7 @@ export async function memoryDecisionFind(
       const decisions = await attachLinkedAdrs(root, rows);
       const remaining = limit - decisions.length;
       const decisionObservations =
-        nativeDb && !withinEpic && !params.taskId && remaining > 0
+        nativeDb && !withinEpic && !taskId && remaining > 0
           ? findDecisionObservations(nativeDb, { query: params.query ?? '', limit: remaining })
           : [];
       return {
@@ -461,10 +462,21 @@ export async function memoryDecisionFind(
       }
 
       const likePattern = `%${params.query}%`;
-      // T1830: exclude agent_dispatch rows unless explicitly opted-in
-      const categoryClause = includeAgentDispatch
-        ? ''
-        : "AND (decision_category IS NULL OR decision_category != 'agent_dispatch')";
+      // Both searches must exclude historical and unrelated rows before ranking and limiting.
+      let filters = memoryEligibilityClause('decisions', 'd');
+      const bindings: string[] = [];
+      if (!includeAgentDispatch) {
+        filters += " AND (d.decision_category IS NULL OR d.decision_category != 'agent_dispatch')";
+      }
+      if (taskId) {
+        filters += ' AND d.context_task_id = ?';
+        bindings.push(taskId);
+      }
+      if (withinEpic) {
+        filters +=
+          ' AND (d.context_epic_id = ? OR d.context_task_id IN (SELECT value FROM json_each(?)))';
+        bindings.push(withinEpic.epicId, JSON.stringify(withinEpic.taskIds));
+      }
       // T12073: search the FTS index, not a single LIKE over the whole query.
       //
       // `LIKE '%<entire query>%'` treats the query as ONE literal substring, so
@@ -487,13 +499,12 @@ export async function memoryDecisionFind(
           `SELECT d.* FROM brain_decisions_fts f
         JOIN brain_decisions d ON d.rowid = f.rowid
         WHERE brain_decisions_fts MATCH ?
-        ${categoryClause.replace(/\bdecision_category\b/g, 'd.decision_category')}
-        ${epicClause('d.')}
+        ${filters}
         ORDER BY bm25(brain_decisions_fts)
         LIMIT ?`,
         );
         rows = matchConjunctiveFirst<unknown>(
-          (matchExpr) => ftsStmt.all(matchExpr, ...epicArgs, limit),
+          (matchExpr) => ftsStmt.all(matchExpr, ...bindings, limit),
           ftsQueries,
         );
       } catch {
@@ -504,14 +515,13 @@ export async function memoryDecisionFind(
       if (rows.length === 0) {
         rows = nativeDb
           .prepare(
-            `SELECT * FROM brain_decisions
-        WHERE (decision LIKE ? OR rationale LIKE ?)
-        ${categoryClause}
-        ${epicClause('')}
-        ORDER BY created_at DESC
+            `SELECT d.* FROM brain_decisions d
+        WHERE (d.decision LIKE ? OR d.rationale LIKE ?)
+        ${filters}
+        ORDER BY d.created_at DESC
         LIMIT ?`,
           )
-          .all(likePattern, likePattern, ...epicArgs, limit);
+          .all(likePattern, likePattern, ...bindings, limit);
       }
 
       const shaped = rows.filter(
@@ -521,7 +531,7 @@ export async function memoryDecisionFind(
     }
 
     const decisions = await accessor.findDecisions({
-      contextTaskId: params.taskId,
+      contextTaskId: taskId,
       limit,
       includeAgentDispatch,
       withinEpic,
@@ -731,6 +741,7 @@ export async function memoryDecisionStore(
         type: row.type,
         decision: row.decision,
         createdAt: row.createdAt,
+        ...(row.originLinks ? { originLinks: row.originLinks } : {}),
         ...(await supersedeOutcome(row.id, (id) => accessor.getDecision(id))),
       },
     };
@@ -905,6 +916,74 @@ function compactFindHits(hits: BrainCompactHit[]): BrainCompactHit[] {
   );
 }
 
+/** The columns that the search reads, of all four memory tables. */
+const SEARCHED_FIELDS = [
+  'decision',
+  'rationale',
+  'pattern',
+  'context',
+  'insight',
+  'source',
+  'title',
+  'narrative',
+];
+
+/**
+ * How many of the question's words the best of the returned hits holds in its
+ * stored text (T16268). A single word gets the mark only when every hit is there for
+ * the framing around it: "use of caching" finds "user" (T16150). It is often a task or a
+ * name that a link leads from, and the linked text need not repeat it.
+ * Only hits that the search itself calls partial can be weak. One without that
+ * sign matched whole, matched parts of words, or came by a link; and the current
+ * entry that stands for a replaced one need not repeat the words that were found.
+ * Words cannot tell another wording, a missing detail or a missing source.
+ *
+ * @param root - The project root.
+ * @param query - The find query.
+ * @param hits - The hits returned, before they are compacted.
+ * @returns The fields for the reply; none when there is nothing to compare or a
+ *   text cannot be read, because then nothing is known.
+ * @task T16268
+ */
+async function wordEvidence(
+  root: string,
+  query: string,
+  hits: BrainCompactHit[],
+): Promise<Pick<SearchBrainCompactResult, 'wordsCovered' | 'weakMatch'>> {
+  const words = questionWords(query);
+  if (!words.length || !hits.length) return {};
+  const idsOf = (wanted: (hit: BrainCompactHit) => boolean) =>
+    hits.filter(wanted).map((hit) => hit.id);
+  try {
+    const { getBrainDb } = await import('../store/memory-sqlite.js');
+    const project = idsOf((hit) => hit.type !== 'doc' && hit.scope !== 'global');
+    // The open handle makes this a plain read that is not logged as a fetch.
+    const { results } = await fetchBrainEntries(root, { ids: project }, await getBrainDb(root));
+    const global = await fetchGlobalBrain(idsOf((hit) => hit.scope === 'global'));
+    let best = 0;
+    for (const { id, data } of [...results, ...global]) {
+      const fields = new Map<string, unknown>(Object.entries(Object(data)));
+      const text = [id, ...SEARCHED_FIELDS.map((name) => fields.get(name) ?? '')].join(' ');
+      best = Math.max(best, countWordsHeld(words, text));
+    }
+    const docs = idsOf((hit) => hit.type === 'doc');
+    if (docs.length) {
+      const { bestDocWordCount } = await import('../docs/docs-fts.js');
+      best = Math.max(best, await bestDocWordCount(root, docs, words));
+    }
+    const allPartial = hits.every(
+      (hit) => hit.partial && !hit.replaces && !hit.matchedHistoricalIds,
+    );
+    return {
+      wordsCovered: { best, of: words.length },
+      ...(isWeakMatch(words, best, allPartial) ? { weakMatch: true as const } : {}),
+    };
+  } catch {
+    // The hits stand on their own: no count is better than no answer.
+    return {};
+  }
+}
+
 /** A query word naming the lesson type itself (`lesson`, `lessons`). */
 const LESSON_WORD = /^lessons?$/i;
 
@@ -1007,6 +1086,11 @@ async function lessonHits(
  * Designed for the cheapest-first retrieval pattern. Returns minimal fields
  * per hit to conserve tokens. Use memoryFetch for full entry details.
  *
+ * When partial matches are allowed and nothing is found, misspelled words are replaced
+ * by the nearest stored ones and the search runs once more; `searchedInstead` names
+ * them (T16467). When that finds nothing either, or only a weak match, a one-shot
+ * process searches the stored vectors too; `meaningSearch` says what became of it (T16150).
+ *
  * @example
  * ```typescript
  * const result = await memoryFind({ query: 'authentication', limit: 10 }, '/project');
@@ -1034,6 +1118,147 @@ export async function memoryFind(
   },
   projectRoot?: string,
 ): Promise<EngineResult> {
+  const found = await findByWords(params, projectRoot);
+  if (!found.success) return found;
+  // Every search that can use the vectors has done so in a long-lived host, and says it.
+  if (isLongLivedBrainHost())
+    return { success: true, data: { meaningSearch: 'unsupported', ...found.data } };
+  return {
+    success: true,
+    data: await addMeaningHits(resolveRoot(projectRoot), params, found.data),
+  };
+}
+
+/** Nearest entries read to fill {@link MEANING_HITS} after hidden and filtered ones are left out. */
+const MEANING_POOL = 50;
+
+/**
+ * Add the entries nearest in meaning when the words found nothing or a weak match (T16150).
+ *
+ * They follow the word hits, but keep up to half of the places: a weak match can fill
+ * the page. The model is loaded for this alone, so any other answer costs what it did.
+ * Nearness is no proof, so an answer with any of them is a weak match.
+ *
+ * @param root - The project root.
+ * @param params - The find as it was asked, with the user's own words.
+ * @param found - What the words found.
+ * @returns The answer with `meaningSearch`. A failure leaves the word hits as they are.
+ * @task T16150
+ */
+async function addMeaningHits(
+  root: string,
+  params: Parameters<typeof memoryFind>[0],
+  found: SearchBrainCompactResult,
+): Promise<SearchBrainCompactResult> {
+  if (!params.includePartial) return { meaningSearch: 'exact-only', ...found };
+  if (found.results.length && !found.weakMatch) return { meaningSearch: 'not-needed', ...found };
+  const docsOnly = params.tables?.length && params.tables.every((table) => table === 'docs');
+  if (docsOnly || params.lessons || params.includeHistory || params.agent !== undefined)
+    return { meaningSearch: 'unsupported', ...found };
+
+  const near = await searchSimilarOnDemand(params.query, root, MEANING_POOL);
+  if (near.unavailable) {
+    pushWarning({
+      // @sync-invariant none:local-only a read-path warning; nothing is written
+      code: 'W_MEMORY_VECTOR_UNAVAILABLE',
+      severity: 'warn',
+      message: `Not searched by meaning (${near.unavailable}); results come from full-text and graph only`,
+      context: { reason: near.unavailable },
+    });
+  }
+  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const db = getBrainNativeDb(root);
+  if (!db || !near.results.length) return { meaningSearch: near.status, ...found };
+
+  const start = isoBound(params.dateStart);
+  const end = isoBound(params.dateEnd);
+  const hits: BrainCompactHit[] = [];
+  for (const { id, type, title, distance } of near.results) {
+    // Nearest first, so every later one is too far as well.
+    if (hits.length === MEANING_HITS || distance > MEANING_DISTANCE) break;
+    if (type !== 'decision' && type !== 'pattern' && type !== 'learning' && type !== 'observation')
+      continue;
+    if (params.tables?.length && !params.tables.includes(`${type}s`)) continue;
+    const stored = recallEligibleDate(db, type, id);
+    if (stored === null) continue;
+    const date = toIsoUtc(stored);
+    if ((start && date < start) || (end && date > end)) continue;
+    hits.push({
+      id,
+      type,
+      title: title.slice(0, 80),
+      date,
+      byMeaning: true,
+      _next: memoryFindHitNext(id),
+    });
+  }
+
+  const limit = memoryFindLimit(params.limit) ?? 10;
+  const ids = new Set(hits.map((hit) => hit.id));
+  const isNear = (hit: BrainCompactHit) => hit.scope !== 'global' && ids.has(hit.id);
+  const byWords = found.results.map((hit) =>
+    isNear(hit) ? { ...hit, byMeaning: true as const } : hit,
+  );
+  const known = new Set(byWords.filter(isNear).map((hit) => hit.id));
+  const added = hits
+    .filter((hit) => !known.has(hit.id))
+    .slice(0, Math.max(limit - byWords.length, Math.floor(limit / 2)));
+  const kept = byWords.slice(0, limit - added.length);
+  const results = [...kept, ...added];
+  // A cut page may have dropped the same entry, so its count stays the lower bound it is.
+  const total = found.truncated ? found.total : found.total + added.length;
+  if (added.length) {
+    await scheduleRetrievalTelemetry(
+      root,
+      params.query,
+      added.map((hit) => hit.id),
+      'find-vec',
+      added.length * 50,
+    );
+  }
+  return {
+    meaningSearch: near.status,
+    ...found,
+    ...(added.length
+      ? { ...(await wordEvidence(root, params.query, results)), weakMatch: true as const }
+      : {}),
+    results,
+    total,
+    tokensEstimated: results.length * 50,
+    ...(found.truncated || kept.length < byWords.length
+      ? {
+          truncated: {
+            shown: results.length,
+            matched: total,
+            notice: `Showing ${results.length} of at least ${total} matches. Ask in other words, add --type, or raise --limit (0 = up to ${MEMORY_FIND_ALL_LIMIT}).`,
+          },
+        }
+      : {}),
+  };
+}
+
+/** The search of {@link memoryFind} by words, with its second try for misspelled ones. */
+async function findByWords(
+  params: Parameters<typeof memoryFind>[0],
+  projectRoot?: string,
+): Promise<EngineResult<SearchBrainCompactResult>> {
+  const first = await findOnce(params, projectRoot);
+  if (!first.success || first.data.results.length || !params.includePartial) return first;
+  const root = resolveRoot(projectRoot);
+  // The empty answer stands when the words cannot be read.
+  const other = await respellQuery(root, params.query, params).catch(() => null);
+  if (!other) return first;
+  const second = await findOnce({ ...params, query: other.query }, root, params.query);
+  if (!second.success || !second.data.results.length) return first;
+  return { success: true, data: { searchedInstead: other.replaced, ...second.data } };
+}
+
+/** One search of {@link memoryFind}. `wordsCovered` counts the words of `asked`, the user's own. */
+async function findOnce(
+  params: Parameters<typeof memoryFind>[0],
+  projectRoot?: string,
+  asked = params.query,
+): Promise<EngineResult<SearchBrainCompactResult>> {
   // T14320: `--limit 0` is every match, never none.
   params = { ...params, limit: memoryFindLimit(params.limit) };
   const unavailable = new Set<MemoryScope>();
@@ -1088,6 +1313,7 @@ export async function memoryFind(
       return {
         success: true,
         data: {
+          ...(await wordEvidence(root, asked, result.results)),
           ...result,
           results: params.compact ? compactFindHits(result.results) : result.results,
           ...(unavailable.size
@@ -1138,6 +1364,7 @@ export async function memoryFind(
           },
           'defer',
           'pool',
+          !isLongLivedBrainHost(),
         ).catch((error: unknown) => {
           if (!partialRecall) throw error;
           // @sync-invariant none:local-only do not expose the failed store's path
@@ -1232,6 +1459,7 @@ export async function memoryFind(
         projectHits.length * 50,
       );
     }
+    const evidence = await wordEvidence(root, asked, result.results);
     // Compact hits retain ranked docs but never carry attachments. Resolving
     // discarded attachments also emits a warning for every legacy document.
     if (params.compact) {
@@ -1246,7 +1474,11 @@ export async function memoryFind(
     }
     return {
       success: true,
-      data: { ...result, ...(await logGlobalRetrieval(root, 'find', result.results)) },
+      data: {
+        ...evidence,
+        ...result,
+        ...(await logGlobalRetrieval(root, 'find', result.results)),
+      },
     };
   } catch (error) {
     // @sync-invariant none:local-only a failed memory read, no mutation
@@ -1440,15 +1672,11 @@ export async function memoryObserve(
         const { readDeclaredProjectIdentity } = await import('@cleocode/paths');
         const identity = readDeclaredProjectIdentity(contextRoot);
         if (identity) {
-          const daemon = process.env['CLEO_SENTIENT_DAEMON'] === '1';
-          let bound: BoundSessionResolution | null = null;
-          if (
-            (params.sourceSessionId === undefined || params.agent === undefined) &&
-            (!daemon || getCurrentConnectionSessionId() !== null)
-          ) {
+          let caller: Session | undefined;
+          if (params.sourceSessionId === undefined || params.agent === undefined) {
             try {
-              const { resolveBoundSession } = await import('../store/session-store.js');
-              bound = await resolveBoundSession(contextRoot);
+              const { activeCallerSession } = await import('./origin-links.js');
+              caller = await activeCallerSession(contextRoot);
             } catch (error) {
               pushWarning({
                 // @sync-invariant none:local-only lookup warning; capture continues without inferred attribution
@@ -1458,10 +1686,6 @@ export async function memoryObserve(
               });
             }
           }
-          const caller =
-            bound?.session.status === 'active' && (!daemon || bound.via === 'connection')
-              ? bound.session
-              : undefined;
           captureParams = {
             ...params,
             project: params.project ?? identity.projectId,
@@ -1605,12 +1829,16 @@ export async function memoryLessonRetire(
 /**
  * Store a pattern to BRAIN memory.
  *
- * @param params - Pattern data including pattern string, type, and confidence
+ * @param params - Pattern data including pattern string, type, and confidence; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored pattern ID
+ * @returns EngineResult with the stored pattern ID and `originLinks`
  *
  * @remarks
  * Persists a detected pattern (success or failure) to brain.db for future scoring.
+ * Links it to the calling session, its current task, the task ids in `examples`
+ * and `linkedDoc` (T16078). An unknown `linkedDoc` is refused before the write; an
+ * unknown task id is reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1618,13 +1846,29 @@ export async function memoryLessonRetire(
  * ```
  */
 export async function memoryPatternStore(
-  params: StorePatternParams,
+  params: StorePatternParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storePattern(root, params);
-    return { success: true, data: result };
+    const { id, pattern, context, qualityScore, type, impact } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      {
+        kind: 'pattern',
+        id,
+        text: pattern,
+        content: pattern + context,
+        qualityScore,
+        metadata: { type, impact: impact ?? undefined },
+      },
+      { tasks: params.examples, document },
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_PATTERN_STORE', String(error));
   }
@@ -1701,12 +1945,17 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
 /**
  * Store a learning to BRAIN memory.
  *
- * @param params - Learning data including text and confidence level
+ * @param params - Learning data including text and confidence level; `linkedDoc`
+ *   names a source document by slug, id or SHA-256
  * @param projectRoot - Optional project root path; defaults to resolved root
- * @returns EngineResult with the stored learning ID
+ * @returns EngineResult with the stored learning ID and `originLinks`
  *
  * @remarks
  * Creates a new learning entry in brain.db with an L-prefixed ID.
+ * Links it to the calling session, its current task, the task ids in
+ * `applicableTypes` (where `--linked-task` puts them) and `linkedDoc` (T16078).
+ * An unknown `linkedDoc` is refused before the write; an unknown task id is
+ * reported in `originLinks.notLinked`.
  *
  * @example
  * ```typescript
@@ -1714,13 +1963,29 @@ export async function memoryPatternStats(projectRoot?: string): Promise<EngineRe
  * ```
  */
 export async function memoryLearningStore(
-  params: StoreLearningParams,
+  params: StoreLearningParams & { linkedDoc?: string },
   projectRoot?: string,
 ): Promise<EngineResult> {
   try {
     const root = resolveRoot(projectRoot);
+    // Loaded here, so that reading memory does not pay for it.
+    const { linkMemoryOrigins, resolveOriginDocument } = await import('./origin-links.js');
+    const document = await resolveOriginDocument(root, params.linkedDoc);
     const result = await storeLearning(root, params);
-    return { success: true, data: result };
+    const { id, insight, application, qualityScore, source, confidence, actionable } = result;
+    const originLinks = await linkMemoryOrigins(
+      root,
+      {
+        kind: 'learning',
+        id,
+        text: insight,
+        content: insight + (application ?? ''),
+        qualityScore,
+        metadata: { source, confidence, actionable },
+      },
+      { tasks: params.applicableTypes, document },
+    );
+    return { success: true, data: { ...result, originLinks } };
   } catch (error) {
     return cleoErrorToEngineResult(error, 'E_LEARNING_STORE', String(error));
   }
@@ -2544,9 +2809,9 @@ export async function memoryReasonSimilar(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { reasonSimilar } = await import('./brain-reasoning.js');
-    const results = await reasonSimilar(params.entryId, root, params.limit);
-    return { success: true, data: { results, total: results.length } };
+    const { reasonSimilarWithStatus } = await import('./brain-reasoning.js');
+    const found = await reasonSimilarWithStatus(params.entryId, root, params.limit);
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,
@@ -2605,11 +2870,11 @@ export async function memorySearchHybrid(
 
   try {
     const root = resolveRoot(projectRoot);
-    const { hybridSearch } = await import('./brain-search.js');
-    const results = await hybridSearch(params.query, root, {
+    const { hybridSearchWithStatus } = await import('./brain-search.js');
+    const found = await hybridSearchWithStatus(params.query, root, {
       limit: params.limit,
     });
-    return { success: true, data: { results, total: results.length } };
+    return { success: true, data: { ...found, total: found.results.length } };
   } catch (error) {
     return {
       success: false,

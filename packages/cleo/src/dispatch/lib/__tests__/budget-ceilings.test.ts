@@ -43,8 +43,9 @@ it('bounds session status without changing selection, binding or the stored debr
     vi.stubEnv('CLEO_DIR', join(project, '.cleo'));
     vi.stubEnv('CLEO_HOME', home);
     const accessor = await getTaskAccessor(project);
-    expect(parseSoleEnvelope(status(undefined, [], ExitCode.NO_DATA)).data).toEqual({
-      session: null,
+    const empty = parseSoleEnvelope(status(undefined, [], ExitCode.NO_DATA)).data;
+    expect(empty).toMatchObject({
+      session: { unbound: true, hasActiveSession: false, session: null },
     });
     const live: Session = {
       id: 'ses_live_0001',
@@ -67,8 +68,9 @@ it('bounds session status without changing selection, binding or the stored debr
     await awaitBackgroundOps();
     await closeAllDatabases();
     const unbound = parseSoleEnvelope(status()).data;
+    // Another caller's session is reported as active, never shown as this caller's.
     expect(unbound).toMatchObject({
-      session: { unbound: true, hasActiveSession: true, session: { id: live.id } },
+      session: { unbound: true, otherSessionActive: true, hasActiveSession: false, session: null },
     });
     expect(unbound).not.toHaveProperty('session._capped');
     const compact = status(id);

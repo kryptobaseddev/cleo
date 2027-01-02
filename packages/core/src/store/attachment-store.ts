@@ -27,6 +27,7 @@ import {
   extFromMime,
   fileBytesMatchSha256,
   pinBlob,
+  removedContents,
   restoreBlob,
   tombstoneBlob,
 } from './blob-keep.js';
@@ -67,7 +68,7 @@ export class AttachmentIntegrityError extends Error {
  * Discriminated union for the result of a `deref` operation.
  */
 export type DerefResult =
-  | { status: 'not-found' }
+  | { status: 'not-found' | 'not-attached'; linksCleared?: true }
   | { status: 'derefd'; refCountAfter: number }
   | { status: 'removed' };
 
@@ -205,6 +206,28 @@ function mimeFromAttachment(attachment: Attachment): string {
 
 // ─── Public interface ──────────────────────────────────────────────────────────
 
+/** `attached_by` of a version row that `deref` gave to an owner who stays (T16544). */
+const HANDED_OVER = 'docs-remove:handed-over';
+
+/**
+ * The registry rows an owner got only because the last other owner left the document. Read on
+ * its own: one more column in `listAllInProject` changes the index SQLite reads it from, and
+ * with it the order of the rows, which decides between equal names (T16544).
+ *
+ * @param cwd - Optional working directory for path resolution.
+ * @returns `<attachment id>|<owner type>|<owner id>` of each.
+ * @task T16544
+ */
+export async function listHandedOverRefs(cwd?: string): Promise<ReadonlySet<string>> {
+  const db = await getDb(cwd);
+  const refs = await db
+    .select()
+    .from(attachmentRefs)
+    .where(eq(attachmentRefs.attachedBy, HANDED_OVER))
+    .all();
+  return new Set(refs.map((ref) => `${ref.attachmentId}|${ref.ownerType}|${ref.ownerId}`));
+}
+
 /**
  * Content-addressed attachment store backed by tasks.db + the filesystem.
  *
@@ -293,7 +316,7 @@ export interface AttachmentStore {
   } | null>;
 
   /**
-   * List ALL attachments in the project DB, optionally filtered by `type`.
+   * List attachment bindings filtered by owner and type, optionally on a caller-owned snapshot.
    *
    * Returns one row per `attachment_refs` entry so callers see how the
    * attachment was bound to its owner. Use this for `cleo docs list --project`.
@@ -305,7 +328,8 @@ export interface AttachmentStore {
    */
   listAllInProject(
     cwd?: string,
-    filter?: { type?: string },
+    filter?: { type?: string; ownerId?: string },
+    snapshot?: DrizzleDb,
   ): Promise<
     Array<{
       metadata: AttachmentMetadata;
@@ -398,16 +422,25 @@ export interface AttachmentStore {
    * @param ownerType    - Entity type of the ref to remove
    * @param ownerId      - Entity ID of the ref to remove
    * @param cwd          - Optional working directory for path resolution
+   * @param opts         - `keepVersions`: a row that is a version of a document (it has no
+   *   slug, or the one it yielded) which still has an owner goes to that owner, in the same
+   *   transaction, instead of being deleted with its last ref (T16544). `docUid`: the document
+   *   being removed, whose owners come before those of another one that had the same text
    * @returns Discriminated union:
-   *   - `{ status: 'not-found' }` if the attachment does not exist
+   *   - `{ status: 'not-found' }` if the attachment does not exist, `{ status: 'not-attached' }`
+   *     if it does but this owner holds no ref to it, so nothing was removed (T16262);
+   *     `linksCleared: true` when graph links an earlier removal left to this owner were
+   *     removed now (T16080)
    *   - `{ status: 'derefd', refCountAfter: N }` when refCount decreased but blob remains
-   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0)
+   *   - `{ status: 'removed' }` when the blob was purged (refCount → 0); a doc it replaced
+   *     stays superseded (T16409)
    */
   deref(
     attachmentId: string,
     ownerType: string,
     ownerId: string,
     cwd?: string,
+    opts?: { keepVersions?: boolean; docUid?: string },
   ): Promise<DerefResult>;
 }
 
@@ -839,6 +872,19 @@ export function createAttachmentStore(): AttachmentStore {
               .set({ refCount: sql`ref_count + 1` })
               .where(eq(attachments.id, attachmentId))
               .run();
+          } else if (refExisting.attachedBy === HANDED_OVER) {
+            // The owner now adds the file itself, so its name is this owner's too (T16544).
+            await db
+              .update(attachmentRefs)
+              .set({ attachedBy: attachedBy ?? null })
+              .where(
+                and(
+                  eq(attachmentRefs.attachmentId, attachmentId),
+                  eq(attachmentRefs.ownerType, ownerTypeChecked),
+                  eq(attachmentRefs.ownerId, ownerId),
+                ),
+              )
+              .run();
           }
 
           // Write file BEFORE committing the transaction (T11997: tmp+rename ordering).
@@ -1010,52 +1056,35 @@ export function createAttachmentStore(): AttachmentStore {
       };
     },
 
-    async listAllInProject(cwd, filter) {
-      const db = await getDb(cwd);
-      // One row per attachment_refs binding, joined to attachments. We
-      // intentionally surface duplicates when one blob is referenced by
-      // multiple owners — callers wanting deduplication can collapse by id.
-      const rows = await db
+    async listAllInProject(cwd, filter, snapshot) {
+      const db = snapshot ?? (await getDb(cwd));
+      // Filter bindings before deduplication. One attachment can have several owners.
+      const rows = db
         .select({
-          attachmentId: attachmentRefs.attachmentId,
+          row: attachments,
           ownerType: attachmentRefs.ownerType,
           ownerId: attachmentRefs.ownerId,
         })
         .from(attachmentRefs)
+        .innerJoin(attachments, eq(attachments.id, attachmentRefs.attachmentId))
+        .where(
+          and(
+            filter?.type === undefined ? undefined : eq(attachments.type, filter.type),
+            filter?.ownerId === undefined ? undefined : eq(attachmentRefs.ownerId, filter.ownerId),
+          ),
+        )
         .all();
 
-      if (rows.length === 0) return [];
-
-      const out: Array<{
-        metadata: AttachmentMetadata;
-        slug: string | null;
-        type: string | null;
-        ownerType: AttachmentRef['ownerType'];
-        ownerId: string;
-        summary: string | null;
-        lifecycleStatus: AttachmentLifecycleStatus;
-        displayAlias: number | null;
-      }> = [];
-      for (const refRow of rows) {
-        const row = await db
-          .select()
-          .from(attachments)
-          .where(eq(attachments.id, refRow.attachmentId))
-          .get();
-        if (!row) continue;
-        if (filter?.type !== undefined && row.type !== filter.type) continue;
-        out.push({
-          metadata: rowToMetadata(row),
-          slug: row.slug ?? null,
-          type: row.type ?? null,
-          ownerType: refRow.ownerType,
-          ownerId: refRow.ownerId,
-          summary: row.summary ?? null,
-          lifecycleStatus: row.lifecycleStatus,
-          displayAlias: row.displayAlias ?? null,
-        });
-      }
-      return out;
+      return rows.map(({ row, ownerId, ownerType }) => ({
+        metadata: rowToMetadata(row),
+        slug: row.slug ?? null,
+        type: row.type ?? null,
+        ownerType,
+        ownerId,
+        summary: row.summary ?? null,
+        lifecycleStatus: row.lifecycleStatus,
+        displayAlias: row.displayAlias ?? null,
+      }));
     },
 
     async listOwnerIds(ownerType, cwd) {
@@ -1165,8 +1194,10 @@ export function createAttachmentStore(): AttachmentStore {
       });
     },
 
-    async deref(attachmentId, ownerType, ownerId, cwd): Promise<DerefResult> {
-      return withWriteLock(async () => {
+    async deref(attachmentId, ownerType, ownerId, cwd, opts): Promise<DerefResult> {
+      let contents: string[] = [];
+      // @sync-side-effect docs.version-row.follows-owner a version row that loses its last owner goes, in this transaction, to an owner who still has the doc; the version history keeps the text whatever another device does (T16544)
+      const result = await withWriteLock(async (): Promise<DerefResult> => {
         const db = await getDb(cwd);
         const nativeDb = getNativeTasksDb(cwd);
         if (!nativeDb) throw new Error('Database not initialized');
@@ -1179,26 +1210,54 @@ export function createAttachmentStore(): AttachmentStore {
           .from(attachments)
           .where(eq(attachments.id, attachmentId))
           .get();
-        if (!existing) return { status: 'not-found' };
+        if (!existing) {
+          contents = removedContents(resolveCleoDir(cwd), attachmentId);
+          return { status: 'not-found' };
+        }
+
+        // T16080: the bytes this owner's graph links may name, read while the row still
+        // tells: its own, and its doc's current ones when another row holds those.
+        contents = [existing.sha256];
+        if (existing.slug) {
+          try {
+            const { resolveDocRef } = await import('../docs/slug-rename.js');
+            const doc = await resolveDocRef(db, existing.slug, { quiet: true });
+            if (doc && doc.sha256 !== existing.sha256) contents.push(doc.sha256);
+          } catch {
+            // The row's own bytes are still known; a graph lookup never blocks the removal.
+          }
+        }
 
         try {
           nativeDb.prepare('BEGIN IMMEDIATE').run();
 
+          const ownRef = and(
+            eq(attachmentRefs.attachmentId, attachmentId),
+            eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
+            eq(attachmentRefs.ownerId, ownerId),
+          );
+          // T16262: an owner without a ref removes nothing, not even a doc no owner holds.
+          const removed = await db.select().from(attachmentRefs).where(ownRef).get();
+          if (!removed) {
+            nativeDb.prepare('ROLLBACK').run();
+            return { status: 'not-attached' };
+          }
+
           // Delete the ref row.
-          await db
-            .delete(attachmentRefs)
-            .where(
-              and(
-                eq(attachmentRefs.attachmentId, attachmentId),
-                eq(attachmentRefs.ownerType, assertOwnerType(ownerType)),
-                eq(attachmentRefs.ownerId, ownerId),
-              ),
-            )
-            .run();
+          await db.delete(attachmentRefs).where(ownRef).run();
+
+          // Read again: a `docs update` since the read above may have moved the slug (T16544).
+          const slug = (
+            await db
+              .select({ slug: attachments.slug })
+              .from(attachments)
+              .where(eq(attachments.id, attachmentId))
+              .get()
+          )?.slug;
 
           // T12535: count the refs that remain instead of trusting the stored
           // `ref_count` (a merge or an older build may have added refs).
-          const newCount =
+          let newCount =
             (
               await db
                 .select({ n: sql<number>`count(*)` })
@@ -1207,18 +1266,61 @@ export function createAttachmentStore(): AttachmentStore {
                 .get()
             )?.n ?? 0;
 
+          if (newCount === 0 && opts?.keepVersions) {
+            const { findOwnerOfVersion, resolveRegistryRowDocSlug } = await import(
+              './conduit-doc-history.js'
+            );
+            const isVersion = !slug || (await resolveRegistryRowDocSlug(db, attachmentId)) !== slug;
+            const heir = isVersion
+              ? await findOwnerOfVersion(db, existing.sha256, opts.docUid)
+              : undefined;
+            if (heir) {
+              const same = heir.ownerType === ownerType && heir.ownerId === ownerId;
+              await db
+                .insert(attachmentRefs)
+                .values(
+                  same
+                    ? removed
+                    : {
+                        ...heir,
+                        attachmentId,
+                        attachedAt: new Date().toISOString(),
+                        attachedBy: HANDED_OVER,
+                      },
+                )
+                .run();
+              newCount = 1;
+            }
+          }
+
           if (newCount === 0) {
+            // T16409: other docs' supersession pointers reference this row (a foreign key).
+            const { releaseSupersessionOfRemovedRow } = await import('../docs/supersede.js');
+            const { getProjectRoot } = await import('../paths.js');
+            const lostNames = await releaseSupersessionOfRemovedRow(
+              db,
+              cwd ?? getProjectRoot(),
+              attachmentId,
+            );
             // No refs remain — delete the registry row.
             await db.delete(attachments).where(eq(attachments.id, attachmentId)).run();
 
             nativeDb.prepare('COMMIT').run();
 
+            if (lostNames?.length) {
+              const { pushWarning } = await import('../output.js');
+              for (const warning of lostNames) pushWarning(warning);
+            }
+
             // T14113: a removed doc's body links leave the graph with it
             // (post-commit and best-effort, like the put-path graph refresh).
-            if (existing.slug) {
+            if (slug) {
               try {
-                const { syncDocBodyWikilinks } = await import('../docs/wikilinks.js');
-                await syncDocBodyWikilinks(existing.slug, [], { projectRoot: cwd });
+                const { rebuildDocsWikilinks, syncDocBodyWikilinks } = await import(
+                  '../docs/wikilinks.js'
+                );
+                await syncDocBodyWikilinks(slug, [], { projectRoot: cwd });
+                if (lostNames) await rebuildDocsWikilinks({ projectRoot: cwd });
               } catch {
                 // `cleo docs doctor` can re-derive the graph.
               }
@@ -1231,7 +1333,10 @@ export function createAttachmentStore(): AttachmentStore {
             const parsedAttachment = JSON.parse(existing.attachmentJson) as Attachment;
             const fileMime = mimeFromAttachment(parsedAttachment);
             const filePath = blobPath(existing.sha256, fileMime, cwd);
-            tombstoneBlob(resolveCleoDir(cwd), existing.sha256, filePath, Date.now());
+            tombstoneBlob(resolveCleoDir(cwd), existing.sha256, filePath, Date.now(), {
+              attachmentId,
+              contents,
+            });
 
             return { status: 'removed' };
           }
@@ -1254,6 +1359,12 @@ export function createAttachmentStore(): AttachmentStore {
           throw err;
         }
       });
+      // T16080: the owner's graph links go once the removal is committed; it never throws.
+      const { removeDocumentLinks } = await import('../docs/projection.js');
+      const unlinked = await removeDocumentLinks(cwd, { ownerType, ownerId }, contents);
+      return unlinked && (result.status === 'not-found' || result.status === 'not-attached')
+        ? { status: result.status, linksCleared: true }
+        : result;
     },
   };
 }

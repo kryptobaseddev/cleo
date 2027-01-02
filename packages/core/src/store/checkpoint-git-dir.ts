@@ -33,8 +33,7 @@
  *   - `git add -A` works in a fresh project;
  *   - selective tracking through `.cleo/.gitignore` keeps working (ADRs, specs
  *     and agent outputs stay trackable, which is why
- *     `removeCleoFromRootGitignore` deliberately refuses to blanket-ignore
- *     `.cleo/`);
+ *     CLEO never writes a blanket ignore rule for `.cleo/`);
  *   - nothing about the checkpoint repo's behaviour changes, because every
  *     access already goes through an explicit `GIT_DIR` / `--git-dir` rather
  *     than directory discovery.

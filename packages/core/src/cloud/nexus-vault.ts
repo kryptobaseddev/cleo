@@ -57,10 +57,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   CloudLeaseReleaseResult,
   CloudPushResult,
   CloudRestoreResult,
+  CloudSyncDisabled,
   CloudSyncPushEnableResult,
   CloudSyncResult,
   CloudSyncStreamResult,
@@ -82,6 +84,7 @@ import {
   type Manifest,
   ReplayPin,
 } from '@cleocode/contracts/cloud';
+import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
 import {
   NEXUS_CLOUD_MAX_PAGES,
   NEXUS_FEATURE_MANIFEST_SNAPSHOT_AUTHORITATIVE,
@@ -101,10 +104,16 @@ import { boundedExecOptions, readDeclaredProjectIdentity } from '@cleocode/paths
 import { extract as tarExtract } from 'tar';
 import { z } from 'zod';
 import { discoveryEnv } from '../git/work-tree.js';
+import { shellQuote } from '../lib/shell-quote.js';
 import { currentDeviceId } from '../nexus/path-map.js';
 import { allocateScratch, getCleoHome, releaseScratch, resolveOrCwd } from '../paths.js';
 import { acquireLock, withLock } from '../store/lock.js';
-import { exportPortableBundle, globalHomeRules } from '../store/portable-bundle.js';
+import {
+  exportPortableBundle,
+  globalHomeRules,
+  NewerBundleError,
+  PortableBundleError,
+} from '../store/portable-bundle.js';
 import {
   extractPortableBundle,
   importPortableBundle,
@@ -113,19 +122,25 @@ import {
 } from '../store/portable-bundle-import.js';
 import {
   integrityCheck,
-  PROJECT_SECTION_RULES,
+  isDeviceOnlyPath,
+  leftOutByRules,
+  PROJECT_SHARED_RULES,
+  type SectionRules,
   type SectionScan,
   scanSection,
   sha256File,
 } from '../store/portable-bundle-scan.js';
-import { writeRestoreMarker } from '../store/restore-marker.js';
+import { holdRestoreMarker, type RestoreMarkerHold } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
 import { FIRST_OPEN_LOCK_SUFFIX } from '../store/sqlite.js';
+import { localBacklog } from '../store/sync/apply-intent.js';
 import { setCaptureEnabled } from '../store/sync/capture.js';
 import {
   clearSyncDisabled,
   isSyncDisabledByOperator,
+  readSyncDisabled,
   reenableSyncFlags,
+  syncOffAdvice,
 } from '../store/sync/disable.js';
 import { isSyncFlagOn, setSyncFlag, UNRELEASED_FLAGS } from '../store/sync/flags.js';
 import {
@@ -138,7 +153,7 @@ import {
   joinStream,
   readGenesisCut,
 } from '../store/sync/genesis.js';
-import { UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
+import { inboxCounts, leftOutRows, UNRESOLVED_INBOX_STATUSES } from '../store/sync/inbox.js';
 import {
   type PullStreamReport,
   pullStream,
@@ -153,8 +168,14 @@ import {
   mergeKeyCollisions,
   type ReconcileCopyReport,
   reconcileCopy,
+  UnsealedRowError,
 } from '../store/sync/reconcile-copy.js';
-import { syncEnablePushCommand } from '../store/sync/repair.js';
+import {
+  missingRows,
+  planRepair,
+  repairSuspectTables,
+  syncEnablePushCommand,
+} from '../store/sync/repair.js';
 import { migrationJournalHash, replayPinOf } from '../store/sync/replay-pin.js';
 import {
   activeReplica,
@@ -163,13 +184,15 @@ import {
   rebindAfterVaultRestore,
   reconcileDue,
 } from '../store/sync/replica.js';
-import { ReplicaRegistry } from '../store/sync/replica-registry.js';
+import { readDeviceRegistry } from '../store/sync/replica-registry.js';
 import type { ServerRetirement } from '../store/sync/retire.js';
 import { hasTable } from '../store/sync/schema.js';
 import { sealBacklog } from '../store/sync/seal-backlog.js';
 import { sealPending } from '../store/sync/sealer.js';
 import { unpushedSegments } from '../store/sync/segments.js';
+import { suspectTables } from '../store/sync/structural.js';
 import { firstBadTxnSignature, signTxn } from '../store/sync/txn-signing.js';
+import { describeHeld, type HeldDeletes } from '../store/sync/unrecorded-deletes.js';
 import {
   buildVaultManifest,
   type CarriedMachineState,
@@ -183,6 +206,7 @@ import {
   VAULT_FILES_KEY,
   VAULT_FORK_KEY,
   VAULT_FORMAT_KEY,
+  VAULT_FORMAT_WITHOUT_LOCAL_ROWS,
   VAULT_GLOBAL_CONFIG_LOCAL_KEYS,
   VAULT_MANIFEST_FORMAT_VERSION,
   type VaultManifest,
@@ -196,16 +220,20 @@ import {
   vaultStripColumns,
 } from '../store/vault-manifest.js';
 import { foreignWriterLeases, storeOpenElsewhere } from '../store/writer-lease.js';
-import { autoSyncSuppressedBy } from './auto-sync.js';
+import { autoSyncSuppressedBy, OFFLINE_BEFORE_SYNC } from './auto-sync.js';
 import { deriveKey, uuidv7 } from './crypto.js';
-import { NexusError } from './http.js';
+import { type FetchLike, NexusError } from './http.js';
 import { cursorFromCheckpoint, initialPullCursor, Journal, type PullCursor } from './journal.js';
 import {
   type JournalTallies,
   type JournalWindow,
   journalTallies,
+  ownReplicaIds,
+  type RefusedInsert,
   readJournalWindow,
+  refusedInserts,
   settleShortfalls,
+  voidedLineage,
 } from './journal-tallies.js';
 import { signerKeys, type TrustedSigners } from './keys.js';
 import {
@@ -228,8 +256,24 @@ import {
   nexusProjectDataKey,
   unlockNexusAccountKey,
 } from './nexus-vault-keys.js';
-import type { VaultStreamState } from './nexus-vault-state.js';
+import {
+  filesMissingWarning,
+  missingSchema,
+  snapshotRefusedWarning,
+  type VaultStreamState,
+} from './nexus-vault-state.js';
 import { completeOwedRebinds } from './replica-rebind.js';
+import {
+  acceptSignedOutHistory,
+  type ConfirmSignedOutHistory,
+  hasPendingKeys,
+  needsSignedOutHistory,
+} from './revoked-history.js';
+import {
+  blobAddress,
+  documentBlobsWithoutBytes,
+  missingSnapshotDocumentBlobs,
+} from './snapshot-file-loss.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Default lease length of a push: long enough for a large upload, short enough to hand off. */
@@ -315,6 +359,10 @@ function machineLocalFile(relPath: string): 'keep' | 'skip' | null {
 
 /** A plain file outside the vault's hashed inventory ({@link machineLocalFile}). */
 const inventoryExcluded = (relPath: string): boolean => machineLocalFile(relPath) !== null;
+
+/** Whether a path of this store's section never leaves the device (T16694). */
+const staysHere = (t: VaultTarget, relPath: string): boolean =>
+  t.scope === 'project' && isDeviceOnlyPath(relPath);
 
 /** Options shared by the vault commands. */
 export interface NexusVaultCommandOptions extends NexusVaultOptions {
@@ -502,6 +550,433 @@ async function leasesOf(
   }
 }
 
+/**
+ * What Cleo Nexus says to do about its refusal (`details.fix`), or null when it says nothing.
+ * Its command is named only when it is one of ours.
+ */
+function serverAdvice(err: NexusError): string | null {
+  const fix = err.details?.['fix'] as { text?: unknown; command?: unknown } | null | undefined;
+  if (typeof fix?.text !== 'string') return null;
+  const { command } = fix;
+  return typeof command === 'string' && command.startsWith('cleo ')
+    ? `${fix.text} See \`${command}\`.`
+    : fix.text;
+}
+
+/** A store Cleo Nexus retired (E31), with the way that sends what it still holds, or null (T16797). */
+function retiredError(t: VaultTarget, err: unknown): NexusAccountError | null {
+  if (!(err instanceof NexusError) || err.details?.['reason'] !== 'replica-retired') return null;
+  return vaultError(
+    'E_NEXUS_SYNC_REFUSED',
+    `Cleo Nexus retired this copy (replica ${t.replicaId} on ${t.streamId}), so it takes nothing more from it: ${err.message}`,
+    RETIRED_REMEDY[t.scope],
+  );
+}
+
+/** The store and its stream name two replicas: what was not done, and the command that joins them. */
+function otherReplicaError(
+  t: VaultTarget,
+  bound: string | null,
+  replicaId: string,
+  left: string,
+): NexusAccountError {
+  return vaultError(
+    'E_NEXUS_SYNC_REFUSED',
+    `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
+    `${left}; run \`cleo project link\`, then \`cleo cloud sync\`. If that is refused too, \`cleo project link --rebind\` gives this copy a new id, keeps what was not sent, and retires the old id for good: if this copy is a clone of another computer that still uses the old id, that computer must then take a new id, too`,
+  );
+}
+
+/** Keep a refused snapshot for `cloud status` and `cloud verify` (T16797). */
+function recordRefusal(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  err: unknown,
+  files: readonly string[] = [],
+): void {
+  if (!(err instanceof NexusAccountError) || err.code !== 'E_NEXUS_VAULT_REFUSED') return;
+  conn.state.saveRefusal(conn.apiUrl, conn.userId, t.streamId, t.storeRoot, {
+    reason: err.message,
+    fix: err.fix ?? '',
+    ...(files.length > 0 ? { files: [...files].sort() } : {}),
+  });
+}
+
+/** A command as it reads for a store: without `--scope global` it would act on the project's. */
+const scoped = (command: string, scope: CloudVaultScope): string =>
+  `${command}${scope === 'global' ? ' --scope global' : ''}`;
+
+/** The command that brings lost files back; a store that syncs keeps everything it has (T16798). */
+const bringsFilesBack = (syncs: boolean, scope: CloudVaultScope): string =>
+  syncs
+    ? `\`${scoped('cleo cloud pull', scope)}\` brings the files back from the newest snapshot. It also takes what that snapshot changed since: it says first what it replaces here, and refuses where the same file was edited here, too`
+    : `\`${scoped('cleo cloud pull', scope)} --force\` brings the files back from the newest snapshot: it says first what it replaces, and saves this copy before`;
+
+/**
+ * Where a pull keeps the damaged copy of a document file it replaces, in the store's folder (T16798).
+ * No snapshot carries `backups/`.
+ */
+const DAMAGED_COPIES = 'backups/damaged-files';
+
+/** The command that says missing files were removed on purpose (T16798). */
+const confirmMissing = (scope: CloudVaultScope): string =>
+  `If they were removed on purpose, run \`${scoped('cleo cloud push', scope)} --confirm-missing\``;
+
+/**
+ * Of a snapshot's files, those only snapshots carry: not git's, not this machine's, and nothing that
+ * this CLEO leaves out of every snapshot though an older one did not (T16798).
+ */
+function snapshotsOwn(
+  t: VaultTarget,
+  git: GitTracking,
+  synced: VaultStreamState | null,
+  paths: readonly string[],
+): string[] {
+  const marked = new Set(syncedMarks(t, synced));
+  const rules = sectionRules(t);
+  return paths.filter(
+    (p) =>
+      !inventoryExcluded(p) &&
+      !leftOutByRules(p, rules) &&
+      !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
+  );
+}
+
+/**
+ * Whether a store that writes the journal lacks files of the snapshot it last
+ * synced, or has wrong bytes where a document's should be: a pull of that same
+ * snapshot brings them back (T16798).
+ */
+async function lacksFiles(t: VaultTarget, synced: VaultStreamState): Promise<boolean> {
+  if (synced.files === undefined || !fs.existsSync(t.dbPath)) return false;
+  if ((await readGenesisCut(t.dbPath, t.streamId)) === undefined) return false;
+  const git = gitTracking(t);
+  if (git.mode === 'unknown') return false;
+  const { sectionRoot } = sectionScan(t);
+  const { readRemovedFiles } = await import('../store/blob-keep.js');
+  const { documentsByContent } = await import('../store/snapshot-files.js');
+  const removed = readRemovedFiles(sectionRoot);
+  const own = snapshotsOwn(t, git, synced, Object.keys(synced.files));
+  if (own.some((p) => !removed.has(p) && !fs.existsSync(path.join(sectionRoot, p)))) return true;
+  const { openNativeDatabase } = await import('../store/sqlite-native.js');
+  const db = openNativeDatabase(t.dbPath, { readonly: true, enableWal: false });
+  let bodies: string[];
+  try {
+    const documentOf = documentsByContent(db);
+    bodies = own.filter((p) => {
+      const sha = blobAddress(p);
+      const good = sha !== null && synced.files?.[p] === sha.slice(0, SYNC_FILE_DIGEST_LENGTH);
+      return good && !removed.has(p) && documentOf(sha) !== null;
+    });
+  } finally {
+    db.close();
+  }
+  for (const p of bodies)
+    if ((await sha256File(path.join(sectionRoot, p))) !== blobAddress(p)) return true;
+  return false;
+}
+
+/** What {@link checkMissingFiles} found, for the snapshot that may go up. */
+interface MissingChecked {
+  /** What to record with the snapshot: the files it lacks, or null for none. */
+  readonly missing: NonNullable<VaultStreamState['missing']> | null;
+  /** The person confirmed that files are gone, so the server may take fewer. */
+  readonly confirmed: boolean;
+  /** Whether the files were compared; `false` says nothing about what is missing. */
+  readonly compared: boolean;
+}
+
+/** The saved bundle and record of a cut that waits for its upload. */
+type SavedCut = Pick<ReturnType<typeof genesisBundlePaths>, 'bundle' | 'meta'>;
+
+/** The way on for a saved cut that lacks files: nothing repairs its copy, so a new one is cut (T16798). */
+const cutsAgain = (saved: SavedCut, scope: CloudVaultScope): string =>
+  `This snapshot was cut and saved earlier, and nothing changes that saved copy. Bring the files back into this store first. Then move ${saved.bundle} and ${saved.meta} to another folder, keep them there, and run \`${syncEnablePushCommand(scope)}\` again: it cuts a new snapshot from this store as it is then`;
+
+/** The files a person was told are missing: only these does `--confirm-missing` confirm (T16798). */
+const toldMissing = (synced: VaultStreamState | null): string[] => [
+  ...new Set([...(synced?.missing?.files ?? []), ...(synced?.refused?.files ?? [])]),
+];
+
+/** Document files nobody could compare ({@link missingSchema}) whose bytes the snapshot still lacks. */
+function stillUnproven(
+  synced: VaultStreamState | null,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+): string[] {
+  const unproven = synced?.missing?.unproven ?? [];
+  if (unproven.length === 0) return [];
+  const lacking = new Set(documentBlobsWithoutBytes(dbPath, files));
+  return unproven.filter((p) => lacking.has(blobAddress(p) ?? ''));
+}
+
+/**
+ * What `--confirm-missing` leaves when the snapshot is the newest one already: only what documents
+ * still name stays missing.
+ */
+async function confirmUnchanged(
+  synced: VaultStreamState | null,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+  warnings: CloudWarning[],
+): Promise<Pick<MissingChecked, 'missing'>> {
+  const open = stillUnproven(synced, dbPath, files);
+  await sayConfirmed(
+    warnings,
+    toldMissing(synced).filter((p) => !files.has(p) && !open.includes(p)),
+  );
+  return {
+    missing:
+      synced?.missing && open.length > 0
+        ? { ...synced.missing, files: open, unproven: open }
+        : null,
+  };
+}
+
+/** Say which files `--confirm-missing` confirmed. */
+async function sayConfirmed(warnings: CloudWarning[], files: readonly string[]): Promise<void> {
+  const { namedByFolder } = await import('../store/snapshot-files.js');
+  warnings.push({
+    code: 'W_NEXUS_FILES_CONFIRMED',
+    message:
+      files.length > 0
+        ? `confirmed as removed on purpose: ${namedByFolder(files)}`
+        : 'nothing to confirm: no missing file was named before',
+  });
+}
+
+/** A file as a snapshot's own manifest lists it. */
+type BundledFile = PortableBundleManifest['projects'][number]['files'][number];
+
+/**
+ * Whether a download failed because the bundle is not there: Cleo Nexus answers 424 when its object
+ * store lost it, the object store itself 404 or 410 with its own `NoSuchKey`. Without that code the
+ * answer may be a proxy's, and `E_BLOB_MISSING` alone says nothing: every failed download has it.
+ */
+const bundleMissing = (err: NexusError): boolean =>
+  err.code === 'E_BLOB_MISSING' &&
+  (err.status === 424 ||
+    ([404, 410].includes(err.status) && err.details?.['storeCode'] === 'NoSuchKey'));
+
+/**
+ * Whether a snapshot is gone for good: nobody has it any more, or its content is wrong. Any other
+ * failure (no network, a server that is down, no access, a full disk) can pass.
+ */
+function goneForGood(err: unknown): boolean {
+  if (err instanceof PortableBundleError) return true;
+  if (!(err instanceof NexusError))
+    return err instanceof Error && 'code' in err && /^(?:TAR|Z)_/.test(String(err.code));
+  return (
+    bundleMissing(err) ||
+    (err.code === 'E_NOT_FOUND' && err.status === 404) ||
+    (err.code === 'E_BLOB_INTEGRITY' && err.status === 0)
+  );
+}
+
+/** The wait before a snapshot that could not be read is read again. */
+const READ_AGAIN_MS = 1_000;
+
+/**
+ * The files of a snapshot this store has no list of, read from the snapshot itself (T16798).
+ *
+ * @returns The files, or why the snapshot can never be read again (it failed so twice).
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED` when it could not be read now, or only by a newer CLEO.
+ */
+async function filesOfSnapshot(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint;
+}): Promise<{ readonly files: BundledFile[] } | { readonly gone: string }> {
+  const { conn, t, parent } = a;
+  const failures: unknown[] = [];
+  while (failures.length < 2) {
+    if (failures.length > 0) await new Promise((done) => setTimeout(done, READ_AGAIN_MS));
+    try {
+      return {
+        files: await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) =>
+          (
+            (t.scope === 'global' ? manifest.global?.home : manifest.projects[0])?.files ?? []
+          ).filter((f) => !f.secret),
+        ),
+      };
+    } catch (err) {
+      failures.push(err);
+      if (err instanceof NewerBundleError) break;
+    }
+  }
+  const last = failures.at(-1);
+  const newer = last instanceof NewerBundleError;
+  if (!newer && failures.every(goneForGood)) return { gone: failureText(last) };
+  const err = vaultError(
+    'E_NEXUS_VAULT_REFUSED',
+    newer
+      ? `this store has no list of the files in snapshot ${parent.checkpointId}, and a newer CLEO made that snapshot, so a lost file would go unnoticed`
+      : `this store has no list of the files in snapshot ${parent.checkpointId} and could not read it now (${failureText(last)}), so a lost file would go unnoticed`,
+    newer
+      ? 'no snapshot was written; upgrade CLEO on this computer, then run the same command again'
+      : 'no snapshot was written; run the same command again when Cleo Nexus can be reached',
+  );
+  recordRefusal(conn, t, err);
+  throw err;
+}
+
+/**
+ * Compare the files of the next snapshot by name with the last one this store
+ * synced (T16798), before anything is uploaded and after
+ * {@link assertKnownSnapshotDocumentBlobs}. Only the files of the next snapshot
+ * count: one that lies on disk but is not in it is missing like any other. Bytes
+ * the store still refers to stop the snapshot, whatever was confirmed or said to
+ * be removed, and so does a sudden large loss. Other missing files are a warning
+ * that is kept until they are back or `--confirm-missing` ends it. That confirms
+ * only what was named before; a file nobody was told about is judged as ever.
+ *
+ * @throws {NexusAccountError} `E_NEXUS_VAULT_REFUSED`, which names the files and the way back.
+ */
+async function checkMissingFiles(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint | null;
+  readonly synced: VaultStreamState | null;
+  readonly git: GitTracking;
+  /** The next snapshot's plain files with their digests, and its `cleo.db`, as extracted. */
+  readonly files: ReadonlyMap<string, string>;
+  readonly dbPath: string;
+  readonly confirm: boolean;
+  /** Set when that snapshot is a saved cut, which only a new cut replaces. */
+  readonly savedCut?: SavedCut;
+  readonly warnings: CloudWarning[];
+}): Promise<MissingChecked> {
+  const { conn, t, parent, synced, git, files: now } = a;
+  if (parent === null) return { missing: null, confirmed: false, compared: true };
+  const syncs = isJournalSnapshot(parent);
+  const before = synced?.missing;
+  let listed = synced?.files && Object.keys(synced.files);
+  if (listed === undefined) {
+    const read = await filesOfSnapshot({ conn, t, journal: a.journal, signers: a.signers, parent });
+    if ('gone' in read) {
+      // Nobody can compare any more, and that must not stop this store for ever: every document
+      // without bytes is named, as it may be one that snapshot still had.
+      a.warnings.push({
+        code: 'W_NEXUS_FILES_NOT_COMPARED',
+        message: `this store has no list of the files in snapshot ${parent.checkpointId}, and that snapshot cannot be read any more (${read.gone}), so files that are gone from here could not be compared`,
+      });
+      const named = new Set(before?.files.map(blobAddress));
+      const unproven = [
+        ...stillUnproven(synced, a.dbPath, now),
+        ...documentBlobsWithoutBytes(a.dbPath, now)
+          .filter((sha) => !named.has(sha))
+          .map((sha) => `blobs/blobs/${sha}`),
+      ];
+      if (unproven.length === 0)
+        return { missing: before ?? null, confirmed: false, compared: false };
+      const missing = {
+        since: before?.since ?? new Date().toISOString(),
+        snapshot: before?.snapshot ?? parent.checkpointId,
+        files: [...new Set([...(before?.files ?? []), ...unproven])].sort(),
+        unproven: unproven.sort(),
+        unread: [...new Set([...(before?.unread ?? []), parent.checkpointId])],
+      };
+      const warning = filesMissingWarning({ missing }, t.scope);
+      if (warning) a.warnings.push(warning);
+      return { missing, confirmed: false, compared: false };
+    }
+    const inParent = read.files;
+    // The export had no list to check the documents against: it has one now.
+    assertKnownSnapshotDocumentBlobs(
+      t,
+      {
+        lastCheckpointId: parent.checkpointId,
+        files: Object.fromEntries(inParent.map((f) => [f.relPath, f.sha256])),
+      },
+      a.dbPath,
+      now,
+      { conn, syncs, savedCut: a.savedCut },
+    );
+    listed = inParent.filter((f) => f.gitTracked !== true).map((f) => f.relPath);
+  }
+  const { sectionRoot } = sectionScan(t);
+  const own = snapshotsOwn(t, git, synced, listed);
+  const unproven = new Set(before?.unproven);
+  const open = stillUnproven(synced, a.dbPath, now);
+  const missedBefore = snapshotsOwn(t, git, synced, before?.files ?? []).filter(
+    (p) => !unproven.has(p),
+  );
+  const { readRemovedFiles } = await import('../store/blob-keep.js');
+  const { documentsByContent, missingFromSnapshot, namedByFolder } = await import(
+    '../store/snapshot-files.js'
+  );
+  const { openNativeDatabase } = await import('../store/sqlite-native.js');
+  const db = openNativeDatabase(a.dbPath, { readonly: true, enableWal: false });
+  const told = new Set(
+    a.confirm ? toldMissing(synced).filter((p) => !now.has(p) && !open.includes(p)) : [],
+  );
+  let all: ReturnType<typeof missingFromSnapshot>;
+  // What the store refers to is judged without the confirmation: that never covers it.
+  let referred: ReturnType<typeof missingFromSnapshot>['referred'];
+  let left: ReturnType<typeof missingFromSnapshot>;
+  try {
+    const removed = readRemovedFiles(sectionRoot);
+    const documentOf = documentsByContent(db);
+    const compare = (known: readonly string[]) =>
+      missingFromSnapshot({ known, now: new Set(now.keys()), documentOf, removed });
+    all = compare(own);
+    referred = compare([...new Set([...own, ...missedBefore])]).referred;
+    left = told.size > 0 ? compare(own.filter((p) => !told.has(p))) : all;
+  } finally {
+    db.close();
+  }
+  const { other, large } = left;
+  if (referred.length > 0 || large !== null) {
+    const documents = referred.slice(0, 10).map((r) => `${r.path} (document ${r.document})`);
+    const confirmable = other.length > 0 ? ` ${confirmMissing(t.scope)}` : '';
+    const err = vaultError(
+      'E_NEXUS_VAULT_REFUSED',
+      [
+        referred.length > 0
+          ? `${referred.length} file(s) this store still refers to are gone: ${documents.join(', ')}${referred.length > documents.length ? ', …' : ''}`
+          : '',
+        large !== null
+          ? `much of the last snapshot is gone at once: ${large}. ${namedByFolder([...referred.map((r) => r.path), ...other])}`
+          : other.length > 0
+            ? `also gone: ${namedByFolder(other)}`
+            : '',
+      ]
+        .filter(Boolean)
+        .join('. '),
+      a.savedCut
+        ? cutsAgain(a.savedCut, t.scope)
+        : `no snapshot was written${syncs ? ', and changes are still sent and received' : ''}. ${bringsFilesBack(syncs, t.scope)}.${confirmable}`,
+    );
+    recordRefusal(conn, t, err, [...new Set([...all.paths, ...referred.map((r) => r.path)])]);
+    throw err;
+  }
+  if (a.confirm) await sayConfirmed(a.warnings, [...told].sort());
+  const confirmed = told.size > 0;
+  const files = [...new Set([...missedBefore, ...open, ...other])].filter(
+    (p) => !now.has(p) && !told.has(p),
+  );
+  if (files.length === 0) return { missing: null, confirmed, compared: true };
+  const missing = {
+    since: before?.since ?? new Date().toISOString(),
+    snapshot: before?.snapshot ?? synced?.lastCheckpointId ?? parent.checkpointId,
+    files: files.sort(),
+    ...(open.length > 0 ? { unproven: open, unread: before?.unread } : {}),
+  };
+  const warning = filesMissingWarning({ missing }, t.scope);
+  if (warning) a.warnings.push(warning);
+  return { missing, confirmed, compared: true };
+}
+
+/** The stored snapshot has settled what CLEO commands said they removed (T16798). */
+async function forgetRemoved(t: VaultTarget): Promise<void> {
+  const { forgetRemovedFiles } = await import('../store/blob-keep.js');
+  forgetRemovedFiles(sectionScan(t).sectionRoot);
+}
+
 /** Take (or renew) the stream's writer lease; `force` takes it from a live holder (a labelled fork). */
 async function acquireLease(
   conn: NexusVaultConnection,
@@ -546,7 +1021,7 @@ async function acquireLease(
         'wait for it to push and release (`cleo cloud lease release` on that machine), then `cleo cloud pull`; or `--force` to take it, which labels this snapshot as a fork',
       );
     }
-    throw err;
+    throw retiredError(t, err) ?? err;
   }
 }
 
@@ -628,6 +1103,18 @@ export function syncDisabledRemedy(pushReleased = !UNRELEASED_FLAGS.has('sync.pu
   return `the change journal is off here and this CLEO cannot turn it on: ${SYNC_PUSH_UNRELEASED_CLAUSE}; \`cleo cloud pull\`, \`cleo cloud restore\` and \`cleo cloud verify\` keep working`;
 }
 
+/**
+ * The way on for a store Cleo Nexus retired (T16797). A project's copy can take a new id and send what
+ * waits. The global store has no such command.
+ */
+export const RETIRED_REMEDY: Readonly<Record<CloudVaultScope, string>> = {
+  project:
+    'Nothing is lost here. If you still work in this copy, run `cleo project link --rebind`, then `cleo cloud sync`: it gets a new id and sends what waits. If another copy took over, work there and leave this one.',
+  global:
+    'Nothing is lost while this store stays as it is. `cleo cloud pull --scope global --force` takes the cloud copy instead, but changes that were not sent are then only in the backup it makes first.',
+};
+
+const W_JOURNAL_UNREAD = 'W_NEXUS_VAULT_JOURNAL_UNREAD';
 /** What a store that reads only snapshots does about journal changes past the head (T13867). */
 const JOURNAL_UNREAD_REMEDY =
   'join the change journal with `cleo sync enable push` to receive them, or run `cleo cloud push` on a device that writes the journal (its push checkpoints the journal, T12999), then pull again';
@@ -657,6 +1144,36 @@ async function journalUnread(
     }
   }
   return headSeq - headCp.coversSeq;
+}
+
+/**
+ * The advice for a store whose sync was turned off on purpose (T16333), which takes the place of
+ * every remedy that would turn it on.
+ *
+ * @returns The record and the advice, or null when nobody turned it off.
+ */
+async function syncOff(
+  t: Pick<VaultTarget, 'scope' | 'dbPath' | 'streamId'>,
+): Promise<{ disabled: CloudSyncDisabled; advice: string } | null> {
+  if (!fs.existsSync(t.dbPath)) return null;
+  const [{ openNativeDatabase }, { conflictCounts }] = await Promise.all([
+    import('../store/sqlite-native.js'),
+    import('../store/sync/conflicts.js'),
+  ]);
+  const db = openNativeDatabase(t.dbPath, { readonly: true, enableWal: false });
+  try {
+    const disabled = readSyncDisabled(db);
+    if (disabled === null) return null;
+    const inbox = hasTable(db, '_sync_inbox') ? inboxCounts(db, t.streamId) : {};
+    const waiting = UNRESOLVED_INBOX_STATUSES.reduce((sum, s) => sum + (inbox[s] ?? 0), 0);
+    const openConflicts = hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
+    return {
+      disabled,
+      advice: syncOffAdvice({ disabled, scope: t.scope, waiting, openConflicts }),
+    };
+  } finally {
+    db.close();
+  }
 }
 
 /** Whether a snapshot is checkpoint/v3: the change journal writes its stream (T13034). */
@@ -727,7 +1244,7 @@ function formatWarning(t: VaultTarget, cp: Checkpoint | null | undefined): Cloud
   if (!cp) return null;
   const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
   // Format 2 is compared in its own terms (local rows counted, T13808).
-  if (format === VAULT_MANIFEST_FORMAT_VERSION || format === 2) return null;
+  if (format !== 'unknown' && format >= 2) return null;
   return {
     code: 'W_NEXUS_VAULT_FORMAT',
     message:
@@ -791,6 +1308,8 @@ function syncedState(
     // The mark carries the pushed snapshot's marks and digests (#1773 R6).
     const pushed = recorded.pushInFlight;
     const gitTracked = pushed.gitTracked ?? recorded.gitTracked;
+    // An older CLEO's mark says nothing of missing files: what was recorded stays (T16798).
+    const missing = pushed.missing === undefined ? recorded.missing : pushed.missing;
     return {
       state: {
         lastCheckpointId: head.checkpointId,
@@ -798,6 +1317,7 @@ function syncedState(
         updatedAt: head.createdAt,
         ...(gitTracked !== undefined ? { gitTracked } : {}),
         ...(pushed.files !== undefined ? { files: pushed.files } : {}),
+        ...(missing ? { missing } : {}),
       },
       adopted: head,
     };
@@ -811,6 +1331,10 @@ interface SyncRecord {
   gitTracked: readonly string[];
   /** The snapshot's plain files, path to digest prefix ({@link syncFiles}); absent when not known. */
   files?: Readonly<Record<string, string>>;
+  /** Only files were taken, so a refused snapshot of this store stays refused (T16797). */
+  keepRefused?: true;
+  /** What the snapshot lacks of earlier ones (T16798); null once confirmed. */
+  missing?: VaultStreamState['missing'] | null;
   /** Another stream key to record it under (the stream a project's link names). */
   streamId?: string;
 }
@@ -835,6 +1359,8 @@ function saveSynced(
     lastCoversSeq: cp.coversSeq,
     gitTracked: t.scope === 'project' ? record.gitTracked : [],
     ...(record.files !== undefined ? { files: record.files } : {}),
+    ...(record.keepRefused ? { keepRefused: true } : {}),
+    ...(record.missing !== undefined ? { missing: record.missing } : {}),
   });
 }
 
@@ -894,7 +1420,9 @@ function fileChangesSinceSync(
   const recorded = synced?.files;
   if (git.mode === 'unknown' || recorded === undefined) return null;
   const marked = new Set(syncedMarks(t, synced));
-  const skip = (p: string) => git.mode === 'known' && (git.tracked.has(p) || marked.has(p));
+  // An older CLEO recorded the goal folders too (T16694).
+  const skip = (p: string) =>
+    staysHere(t, p) || (git.mode === 'known' && (git.tracked.has(p) || marked.has(p)));
   const out = new Set<string>();
   for (const [p, digest] of local) {
     if (!skip(p) && recorded[p] !== digest.slice(0, SYNC_FILE_DIGEST_LENGTH)) out.add(p);
@@ -906,7 +1434,8 @@ function fileChangesSinceSync(
 /**
  * Compare this store with a snapshot it synced, table by table (T13038): the
  * file inventory is judged path by path when `changes` is known, else by its
- * hash (without it when git cannot say, {@link comparable}).
+ * hash (without it when git cannot say, {@link comparable}). A database only
+ * the snapshot has, in a goal folder, came from an older CLEO (T16694).
  */
 function compareWithSynced(
   local: Pick<VaultManifest, 'tables'>,
@@ -914,7 +1443,12 @@ function compareWithSynced(
   git: GitTracking,
   changes: readonly string[] | null,
 ): ReturnType<typeof compareVaultManifests> {
-  const rows = compareVaultManifests(local, comparable(snapshot, git));
+  const rows = compareVaultManifests(local, comparable(snapshot, git)).filter(
+    (r) =>
+      r.localRows !== null ||
+      r.table === vaultDatabaseKey('goals.db') ||
+      !r.table.startsWith(`${vaultDatabaseKey('goals/')}_`),
+  );
   if (changes === null) return rows;
   return rows.map((r) => (r.table === VAULT_FILES_KEY ? { ...r, match: changes.length === 0 } : r));
 }
@@ -1163,6 +1697,69 @@ async function snapshotManifest(
   return { vault, dbPath, files: digests, localRows: built.localRows };
 }
 
+/** What the document guard compares with: the last snapshot's files, and those missing since an earlier one. */
+type KnownFiles = Pick<VaultStreamState, 'lastCheckpointId' | 'files' | 'missing'>;
+
+/**
+ * Refuse known referenced-byte loss in the extracted, not the live, store. It comes before every
+ * other check of missing files, and neither `--force` nor `--confirm-missing` waives it. The refusal
+ * is kept for `cloud status` (T16797).
+ *
+ * @param how - The connection, and what decides the way to bring the bytes back: whether the store
+ *   syncs, and the saved cut when this is one.
+ */
+function assertKnownSnapshotDocumentBlobs(
+  t: VaultTarget,
+  previous: KnownFiles | null | undefined,
+  dbPath: string,
+  files: ReadonlyMap<string, string>,
+  how: {
+    readonly conn: NexusVaultConnection;
+    readonly syncs: boolean;
+    readonly savedCut?: SavedCut;
+  },
+): void {
+  if (previous && (previous.files !== undefined || previous.missing !== undefined)) {
+    // A later snapshot went up without these, so only the list of missing files still knows them.
+    const unproven = new Set(previous.missing?.unproven);
+    const earlier = (previous.missing?.files ?? [])
+      .filter((p) => !unproven.has(p))
+      .map((p) => [p, blobAddress(p) ?? ''] as const);
+    const missing = missingSnapshotDocumentBlobs(
+      dbPath,
+      { ...Object.fromEntries(earlier), ...previous.files },
+      files,
+    );
+    if (missing.length > 0) {
+      const preview = missing
+        .slice(0, 10)
+        .map(
+          (item) =>
+            `${item.paths[0]} (document ${JSON.stringify(item.documents[0]?.slice(0, 120))})`,
+        );
+      const inLast = missing.some((item) => item.paths.some((p) => previous.files?.[p]));
+      const source = inLast ? previous.lastCheckpointId : previous.missing?.snapshot;
+      const back = how.savedCut
+        ? ` ${cutsAgain(how.savedCut, t.scope)}.`
+        : inLast
+          ? ` ${bringsFilesBack(how.syncs, t.scope)}.`
+          : '';
+      const err = vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        `snapshot refused: ${missing.length} previously present document blob(s) are still referenced but their verified bytes are missing: ${preview.join('; ')}`,
+        `preserve the current checkout and recover the named bytes from the last known snapshot ${source}; run \`cleo cloud vault\` to list checkpoints.${back} Do not force this replacement snapshot.`,
+      );
+      recordRefusal(
+        how.conn,
+        t,
+        err,
+        missing.flatMap((item) => item.paths),
+      );
+      throw err;
+    }
+  }
+}
+
 /** Export and extract the store into `work`, returning its bundle and vault manifest. */
 async function exportAndRead(
   t: VaultTarget,
@@ -1170,6 +1767,8 @@ async function exportAndRead(
   label: string,
   tracked: ReadonlySet<string>,
   seal: VaultCredentialSeal | null,
+  previous: VaultStreamState | null,
+  how: { readonly conn: NexusVaultConnection; readonly syncs: boolean },
   inspect?: (snapshotPath: string) => Promise<void>,
 ): Promise<{
   bundlePath: string;
@@ -1188,6 +1787,7 @@ async function exportAndRead(
     fs.readFileSync(path.join(extractDir, 'manifest.json'), 'utf8'),
   ) as PortableBundleManifest;
   const { vault, files, dbPath } = await snapshotManifest(extractDir, bundleManifest, t);
+  assertKnownSnapshotDocumentBlobs(t, previous, dbPath, files, how);
   return {
     bundlePath,
     vault,
@@ -1283,6 +1883,10 @@ async function ownMachineRows(t: VaultTarget): Promise<Record<string, number>> {
   }
 }
 
+/** The walk rules of what this store's snapshots carry. */
+const sectionRules = (t: VaultTarget): SectionRules =>
+  t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SHARED_RULES;
+
 /**
  * This store's section as a vault snapshot walks it: the section root, the
  * export's walk rules (so secrets, excluded directories and machine-local
@@ -1294,11 +1898,9 @@ function sectionScan(t: VaultTarget): {
   primaryRel: string;
 } {
   const sectionRoot = t.scope === 'global' ? t.storeRoot : path.join(t.storeRoot, '.cleo');
-  const rules =
-    t.scope === 'global' ? globalHomeRules(VAULT_GLOBAL_EXCLUSIONS) : PROJECT_SECTION_RULES;
   return {
     sectionRoot,
-    scan: scanSection(sectionRoot, rules),
+    scan: scanSection(sectionRoot, sectionRules(t)),
     primaryRel: path.relative(sectionRoot, t.dbPath).split(path.sep).join('/'),
   };
 }
@@ -1328,12 +1930,23 @@ async function appendCheckpoint(a: {
   readonly manifest: Manifest;
   readonly bundlePath: string;
   readonly replicaId: string;
+  /** The paths of the bundle's plain files. */
+  readonly files: ReadonlySet<string>;
   /** Sees each replayed window before the delta and the checkpoint (a genesis refuses a schema rise). */
   readonly onReplay?: (replay: { readonly maxSchemaVersion: number }) => void;
   /** Mints each attempt's checkpoint id before its upload (a genesis records them, T13302). */
   readonly mintCheckpointId?: () => string;
+  /** The files the snapshot lacks, and whether the person confirmed any (T16798). */
+  readonly missing?: MissingChecked['missing'];
+  readonly confirmed?: boolean;
 }): Promise<{ cp: Checkpoint; deltaSegmentSeq: number | null; cursor: PullCursor }> {
   const { conn, t, journal, parent, manifest, bundlePath, replicaId } = a;
+  const meansToDrop = [
+    ...new Set([
+      ...(await goalPartsLeftOut({ ...a, tables: manifest.tables })),
+      ...(a.confirmed ? [VAULT_FILES_KEY] : []),
+    ]),
+  ];
   let deltaSegmentSeq: number | null = null;
   let cp: Checkpoint | null = null;
   let pushedWith: PullCursor | null = null;
@@ -1419,6 +2032,7 @@ async function appendCheckpoint(a: {
         manifest,
         cursor,
         parentCheckpointId: parent?.checkpointId ?? null,
+        meansToDrop,
         ...(a.mintCheckpointId ? { checkpointId: a.mintCheckpointId() } : {}),
       });
       pushedWith = cursor;
@@ -1442,10 +2056,7 @@ async function appendCheckpoint(a: {
         err instanceof NexusError && (err.code === 'E_REGRESSION' || err.code === 'E_VALIDATION');
       if (countRefusal && attempt === 0) continue;
       if (countRefusal) {
-        throw vaultError(
-          'E_NEXUS_VAULT_REFUSED',
-          `the server refused the snapshot: ${(err as Error).message}`,
-        );
+        throw snapshotRefusedError(err, undefined, false, t.scope, await namedMissing(a.missing));
       }
       throw err;
     }
@@ -1455,6 +2066,33 @@ async function appendCheckpoint(a: {
     throw new Error('appendCheckpoint: no checkpoint stored');
   }
   return { cp, deltaSegmentSeq, cursor: pushedWith };
+}
+
+/** The files a snapshot lacks, by name, or nothing. */
+async function namedMissing(missing: MissingChecked['missing'] | undefined): Promise<string> {
+  if (!missing) return '';
+  const { namedByFolder } = await import('../store/snapshot-files.js');
+  return namedByFolder(missing.files);
+}
+
+/** A snapshot Cleo Nexus refused: its own reason and advice, else `fallback` (T16797). */
+function snapshotRefusedError(
+  err: NexusError,
+  fallback: string | undefined,
+  syncs: boolean,
+  scope: CloudVaultScope,
+  gone: string,
+): NexusAccountError {
+  const advice = serverAdvice(err);
+  return vaultError(
+    'E_NEXUS_VAULT_REFUSED',
+    `the server refused the snapshot: ${err.message}${gone ? `. Gone from this store: ${gone}` : ''}`,
+    advice === null
+      ? fallback
+      : err.details?.['refusal'] === 'snapshot-drops'
+        ? `${advice} If this copy only lost files, ${bringsFilesBack(syncs, scope)}.${gone ? ` ${confirmMissing(scope)}.` : ''}`
+        : advice,
+  );
 }
 
 /**
@@ -1487,8 +2125,8 @@ function authoritativeOmitted(err: unknown): boolean {
  * travelled, so the journal declares no delete for them; the checkpoint names
  * them `pruned`, so the server's row rule takes them off the parent's count.
  * Per table, the shortfall against the tallies, capped by the local rows the
- * parent itself held ({@link parentLocalRows}); a parent in the current format
- * prunes nothing.
+ * parent itself held ({@link parentLocalRows}); a parent whose format already
+ * left them out prunes nothing.
  *
  * @param parentFormat - The parent's {@link vaultManifestFormat}.
  * @param tallies - The window's tallies.
@@ -1503,7 +2141,7 @@ export function formatTransitionPruned(
   localRows: Readonly<Record<string, number>>,
 ): { tallies: JournalTallies; pruned: Record<string, number> } {
   const pruned: Record<string, number> = {};
-  if (parentFormat === 'unknown' || parentFormat >= VAULT_MANIFEST_FORMAT_VERSION) {
+  if (parentFormat === 'unknown' || parentFormat >= VAULT_FORMAT_WITHOUT_LOCAL_ROWS) {
     return { tallies, pruned };
   }
   const rows = { ...tallies.rows };
@@ -1528,6 +2166,21 @@ async function parentLocalRows(
   signers: TrustedSigners,
   t: VaultTarget,
 ): Promise<Record<string, number>> {
+  return withParentBundle(
+    journal,
+    parent,
+    signers,
+    async (extractDir, manifest) => (await snapshotManifest(extractDir, manifest, t)).localRows,
+  );
+}
+
+/** Download, verify and extract a parent's bundle for `read`; nothing of it stays on disk. */
+async function withParentBundle<T>(
+  journal: Journal,
+  parent: Checkpoint,
+  signers: TrustedSigners,
+  read: (extractDir: string, manifest: PortableBundleManifest) => T | Promise<T>,
+): Promise<T> {
   const work = tempDir('cleo-vault-parent-');
   try {
     const bundlePath = path.join(work, 'parent.cleobundle.tar.gz');
@@ -1535,10 +2188,72 @@ async function parentLocalRows(
     const staging = path.join(work, 'staging');
     fs.mkdirSync(staging);
     const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
-    return (await snapshotManifest(extractDir, manifest, t)).localRows;
+    return await read(extractDir, manifest);
   } finally {
     releaseScratch(work);
   }
+}
+
+/**
+ * The manifest keys this snapshot has less of than its parent only because
+ * goals no longer leave the device (T16694). Cleo Nexus refuses a snapshot with
+ * less than another store's, unless the push names the part (cleo-nexus T540).
+ * It sees counts only, so the parent's own file list decides here: one other
+ * file or database missing, or a parent that cannot be read, names nothing, and
+ * the server's refusal stands.
+ *
+ * @param a - The parent, and what the snapshot to push holds: its manifest
+ *   entries and the paths of its plain files.
+ * @returns The keys to name; empty when there is nothing to explain.
+ */
+async function goalPartsLeftOut(a: {
+  readonly conn: NexusVaultConnection;
+  readonly t: VaultTarget;
+  readonly journal: Journal;
+  readonly signers: TrustedSigners;
+  readonly parent: Checkpoint | null;
+  readonly tables: Manifest['tables'];
+  readonly files: ReadonlySet<string>;
+}): Promise<string[]> {
+  const { conn, t, parent, tables, files } = a;
+  if (parent === null || t.scope !== 'project') return [];
+  // The server lets a store drop what it sent itself: no download for that.
+  if (parent.replicaId === t.replicaId && parent.deviceId === conn.deviceId) return [];
+  const format = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
+  if (format === 'unknown' || format >= VAULT_MANIFEST_FORMAT_VERSION) return [];
+  const less = Object.entries(parent.manifest.tables)
+    .filter(([k, e]) => isSnapshotAuthoritativeKey(k) && (tables[k]?.rows ?? 0) < e.rows)
+    .map(([k]) => k);
+  if (less.length === 0) return [];
+  try {
+    return await withParentBundle(a.journal, parent, a.signers, (_dir, manifest) => {
+      const section = manifest.projects[0];
+      if (!section) return [];
+      const counted = section.files.filter(
+        (f) => !f.secret && f.gitTracked !== true && !inventoryExcluded(f.relPath),
+      );
+      const goals = counted.filter((f) => isDeviceOnlyPath(f.relPath));
+      const lost = counted.some((f) => !isDeviceOnlyPath(f.relPath) && !files.has(f.relPath));
+      const goalKeys = new Set<string>(goals.length > 0 ? [VAULT_FILES_KEY] : []);
+      const otherKeys = new Set<string>();
+      for (const d of section.databases) {
+        (isDeviceOnlyPath(d.relPath) ? goalKeys : otherKeys).add(vaultDatabaseKey(d.relPath));
+      }
+      return lost || less.some((k) => !goalKeys.has(k) || otherKeys.has(k)) ? [] : less;
+    });
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether a release up to v2026.12.31 made the checkpoint: it named a loss by
+ * count (T16727). Those write vault format 3 at most; the first release that
+ * names the refused transaction writes format 4 (T16694).
+ */
+function namesLossByCount(cp: Checkpoint, t: VaultTarget): boolean {
+  const format = vaultManifestFormat(cp.manifest, hashKeyOf(t.dataKey));
+  return format !== 'unknown' && format <= 3;
 }
 
 /** Whether this store's `sync.push` is on: its vault push checkpoints the journal (T12999). */
@@ -1646,7 +2361,12 @@ async function snapshotAuthoritativeTables(
 async function pushJournalCheckpoint(
   conn: NexusVaultConnection,
   key: NexusAccountKey,
-  opts: NexusVaultCommandOptions & { force?: boolean; hold?: boolean; allowUnreleased?: boolean },
+  opts: NexusVaultCommandOptions & {
+    force?: boolean;
+    hold?: boolean;
+    allowUnreleased?: boolean;
+    confirmMissing?: boolean;
+  },
   scope: CloudVaultScope,
   warnings: CloudWarning[],
 ): Promise<CloudPushResult> {
@@ -1656,7 +2376,7 @@ async function pushJournalCheckpoint(
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
         `the change journal did not sync before the snapshot (${synced0.status}${synced0.refused ? `: ${synced0.refused}` : ''})`,
-        'nothing was snapshotted; run `cleo cloud sync`, then push again',
+        synced0.fix ?? 'nothing was snapshotted; run `cleo cloud sync`, then push again',
       );
     }
     // Resolved again: a pull that rebound at head moved the store to its successor replica.
@@ -1722,15 +2442,25 @@ async function pushJournalCheckpoint(
         cursor: StreamCursor | null;
         unsent: number;
         /** Read before the export prunes the snapshot's resolved inbox rows. */
-        read: { window: JournalWindow; tallies: JournalTallies; pin: ReplayPin } | null;
+        read: {
+          window: JournalWindow;
+          tallies: JournalTallies;
+          pin: ReplayPin;
+          leftOut: Array<{ readonly reason: string }>;
+          refused: RefusedInsert[];
+          /** The checkpoints this store made, under this replica id or one it succeeded. */
+          own: Set<string>;
+        } | null;
       };
       let snap: Taken | null = null;
-      const { bundlePath, vault, gitTracked, files } = await exportAndRead(
+      const { bundlePath, vault, gitTracked, files, dbPath } = await exportAndRead(
         t,
         work,
         `cloud-vault-${scope}`,
         trackedForPush(t, git, synced),
         { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
+        synced,
+        { conn, syncs: true },
         async (snapshotPath) => {
           const state = await snapshotJournalState(snapshotPath, t.streamId, replicaId);
           let read: Taken['read'] = null;
@@ -1748,9 +2478,29 @@ async function pushJournalCheckpoint(
             const { openNativeDatabase } = await import('../store/sqlite-native.js');
             const snapDb = openNativeDatabase(snapshotPath, { readonly: true, enableWal: false });
             try {
+              const isOwn = ownReplicaIds(
+                snapDb,
+                t.streamId,
+                replicaId,
+                readDeviceRegistry()?.retired({ dbRealpath: fs.realpathSync(t.dbPath) }) ?? [],
+              );
               read = {
                 window,
                 tallies: journalTallies(snapDb, t.streamId, parent, window),
+                leftOut: [
+                  ...leftOutRows(snapDb, t.streamId),
+                  ...missingRows(snapDb, tableScopeOf(t)).map((l) => ({
+                    reason: `${l.uids.map((uid) => `${l.table}/${uid}`).join(', ')}: ${l.why}`,
+                  })),
+                ],
+                refused: refusedInserts(snapDb, t.streamId),
+                own: new Set(
+                  checkpoints
+                    .filter((c) =>
+                      c.replicaId === replicaId ? c.deviceId === conn.deviceId : isOwn(c.replicaId),
+                    )
+                    .map((c) => c.checkpointId),
+                ),
                 // The journal in force from each rise: the snapshot's, which replays at the newest schema.
                 pin: replayPinOf(
                   snapDb,
@@ -1789,13 +2539,25 @@ async function pushJournalCheckpoint(
         // @sync-invariant none:local-only unreachable: a clean snapshot at or past the parent was read
         throw new Error('pushJournalCheckpoint: the snapshot was not read');
       }
-      const { window, pin } = taken.read;
+      const { window, pin, own, leftOut } = taken.read;
+      if (leftOut.length > 0) {
+        // T16721, T16720: a snapshot without them would tell every new device they are gone.
+        throw vaultError(
+          'E_NEXUS_SYNC_REFUSED',
+          `${leftOut.length} row(s) of ${t.streamId} are not in this store yet (${namedRows(leftOut)}), so this store cannot stand for the stream`,
+          'no snapshot was written, and changes are still sent and received; each row above says what it waits for',
+        );
+      }
       const names = await deviceNames(conn);
       if (
         window.txns.length === 0 &&
         compareVaultManifests(vault, comparable(parent.manifest, git)).every((r) => r.match)
       ) {
-        saveSynced(conn, t, parent, { gitTracked, files: syncFiles(files) });
+        saveSynced(conn, t, parent, {
+          gitTracked,
+          files: syncFiles(files),
+          ...(opts.confirmMissing ? await confirmUnchanged(synced, dbPath, files, warnings) : {}),
+        });
         warnings.push(...conn.state.drainWarnings());
         return {
           apiUrl: conn.apiUrl,
@@ -1810,6 +2572,19 @@ async function pushJournalCheckpoint(
           warnings,
         };
       }
+      const { missing, confirmed } = await checkMissingFiles({
+        conn,
+        t,
+        journal,
+        signers: key.signers,
+        parent,
+        synced,
+        git,
+        files,
+        dbPath,
+        confirm: opts.confirmMissing === true,
+        warnings,
+      });
       const tables: Manifest['tables'] = {
         ...vault.tables,
         [VAULT_FORMAT_KEY]: vaultFormatEntry(hashKeyOf(t.dataKey)),
@@ -1827,19 +2602,28 @@ async function pushJournalCheckpoint(
       // the manifest only to a server that takes the list; the list only shrinks along the lineage.
       const authoritative = await snapshotAuthoritativeTables(conn, t, keys, parent);
       const parentFormat = vaultManifestFormat(parent.manifest, hashKeyOf(t.dataKey));
-      const transition = parentFormat !== 'unknown' && parentFormat < VAULT_MANIFEST_FORMAT_VERSION;
+      const transition =
+        parentFormat !== 'unknown' && parentFormat < VAULT_FORMAT_WITHOUT_LOCAL_ROWS;
       const formatPruned = formatTransitionPruned(
         parentFormat,
         taken.read.tallies,
         local,
         transition ? await parentLocalRows(journal, parent, key.signers, t) : {},
       );
-      const { tallies, unexplained } = settleShortfalls(
+      const { tallies, revived, unexplained } = settleShortfalls(
         formatPruned.tallies,
         local,
         keys.filter(
           (k) => !isSnapshotAuthoritativeKey(k) && !(authoritative.list?.includes(k) ?? false),
         ),
+        {
+          ...voidedLineage(
+            parent,
+            trustedCheckpoints(journal, checkpoints, key.signers, null),
+            (c) => own.has(c.checkpointId) && namesLossByCount(c, t),
+          ),
+          refused: taken.read.refused,
+        },
       );
       if (unexplained.length > 0) {
         const exemptOnly =
@@ -1857,6 +2641,15 @@ async function pushJournalCheckpoint(
       const vaultOnlyChanged = keys.some(
         (k) => isSnapshotAuthoritativeKey(k) && local[k] !== (parent.manifest.tables[k]?.rows ?? 0),
       );
+      const meansToDrop = await goalPartsLeftOut({
+        conn,
+        t,
+        journal,
+        signers: key.signers,
+        parent,
+        tables,
+        files: new Set(files.keys()),
+      });
       const acquired = await acquireLease(
         conn,
         t,
@@ -1873,7 +2666,11 @@ async function pushJournalCheckpoint(
           t.streamId,
           t.storeRoot,
           parent.checkpointId,
-          { gitTracked: t.scope === 'project' ? gitTracked : [], files: syncFiles(files) },
+          {
+            gitTracked: t.scope === 'project' ? gitTracked : [],
+            files: syncFiles(files),
+            missing,
+          },
         );
         let cp: Checkpoint;
         try {
@@ -1884,8 +2681,8 @@ async function pushJournalCheckpoint(
               tables,
               pending: tallies.pending,
               voided: normalRefDeltas(tallies.voided),
-              revived: [],
-              pruned: formatPruned.pruned,
+              revived: normalRefDeltas(revived),
+              pruned: { ...tallies.pruned, ...formatPruned.pruned },
               replayPin: pin,
               ...(authoritative.list !== null ? { snapshotAuthoritative: authoritative.list } : {}),
             },
@@ -1895,13 +2692,14 @@ async function pushJournalCheckpoint(
               replicas: { ...cursor.replicas },
             },
             parentCheckpointId: parent.checkpointId,
+            meansToDrop: [...new Set([...meansToDrop, ...(confirmed ? [VAULT_FILES_KEY] : [])])],
           });
         } catch (err) {
           if (err instanceof NexusError && err.code === 'E_LINEAGE') {
             throw vaultError(
               'E_NEXUS_VAULT_BEHIND',
               'another device pushed a snapshot while this one was uploading',
-              'run `cleo cloud sync`, then push again',
+              'run `cleo cloud pull`, then push again',
             );
           }
           if (authoritativeOmitted(err)) {
@@ -1915,17 +2713,20 @@ async function pushJournalCheckpoint(
             err instanceof NexusError &&
             (err.code === 'E_REGRESSION' || err.code === 'E_VALIDATION')
           ) {
-            throw vaultError(
-              'E_NEXUS_VAULT_REFUSED',
-              `the server refused the snapshot: ${err.message}`,
+            throw snapshotRefusedError(
+              err,
               vaultOnlyChanged
                 ? 'nothing was written; this snapshot changed files or databases the journal never carries, and a Cleo Nexus server without snapshot-authoritative keys (T12999) reconciles them against the journal: upgrade the server, then push again (if another device wrote during the push, `cleo cloud sync` first)'
                 : 'nothing was written; another device may have written during the push: run `cleo cloud sync`, then push again',
+              true,
+              t.scope,
+              await namedMissing(missing),
             );
           }
           throw err;
         }
-        saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
+        saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files), missing });
+        await forgetRemoved(t);
         if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
         warnings.push(...conn.state.drainWarnings());
         return {
@@ -1942,6 +2743,7 @@ async function pushJournalCheckpoint(
         };
       } catch (err) {
         await releaseLeaseQuietly(conn, t);
+        recordRefusal(conn, t, err, missing?.files);
         throw err;
       }
     } finally {
@@ -1954,6 +2756,7 @@ async function pushNexusVaultImpl(
   opts: NexusVaultCommandOptions & {
     force?: boolean;
     hold?: boolean;
+    confirmMissing?: boolean;
     allowUnreleased?: boolean;
   } = {},
 ): Promise<CloudPushResult> {
@@ -2014,6 +2817,7 @@ async function pushNexusVaultImpl(
     saveSynced(conn, t, adopted, {
       gitTracked: syncedMarks(t, synced),
       ...(synced?.files !== undefined ? { files: synced.files } : {}),
+      missing: synced?.missing ?? null,
     });
   }
   // Another device pushed since this store last synced: only `--force` pushes
@@ -2034,12 +2838,14 @@ async function pushNexusVaultImpl(
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
   const work = tempDir('cleo-vault-push-');
   try {
-    const { bundlePath, vault, gitTracked, files } = await exportAndRead(
+    const { bundlePath, vault, gitTracked, files, dbPath } = await exportAndRead(
       t,
       work,
       `cloud-vault-${scope}`,
       trackedForPush(t, git, synced),
       { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
+      synced,
+      { conn, syncs: false },
     );
     const names = await deviceNames(conn);
     // Nothing changed since the head: no lease, no upload (T12971). Against the
@@ -2059,7 +2865,11 @@ async function pushNexusVaultImpl(
         r.table === VAULT_FILES_KEY && changes !== null ? changes.length === 0 : r.match,
       );
     if (parent && unchanged) {
-      saveSynced(conn, t, parent, { gitTracked, files: syncFiles(files) });
+      saveSynced(conn, t, parent, {
+        gitTracked,
+        files: syncFiles(files),
+        ...(opts.confirmMissing ? await confirmUnchanged(synced, dbPath, files, warnings) : {}),
+      });
       warnings.push(...conn.state.drainWarnings());
       return {
         apiUrl: conn.apiUrl,
@@ -2076,6 +2886,19 @@ async function pushNexusVaultImpl(
     }
     // A change onto a checkpoint/v3 head: refused before the lease (T13034).
     if (parent && isJournalSnapshot(parent)) throw journalStreamRefusal(t, parent);
+    const { missing, confirmed } = await checkMissingFiles({
+      conn,
+      t,
+      journal,
+      signers: key.signers,
+      parent,
+      synced,
+      git,
+      files,
+      dbPath,
+      confirm: opts.confirmMissing === true,
+      warnings,
+    });
 
     // A table the parent lists must stay listed (0 rows when it is gone); the
     // parent's annotations (fork label, format record) are not tables and are
@@ -2115,7 +2938,11 @@ async function pushNexusVaultImpl(
         t.streamId,
         t.storeRoot,
         parent?.checkpointId ?? null,
-        { gitTracked: t.scope === 'project' ? gitTracked : [], files: syncFiles(files) },
+        {
+          gitTracked: t.scope === 'project' ? gitTracked : [],
+          files: syncFiles(files),
+          missing,
+        },
       );
       const { cp, deltaSegmentSeq } = await appendCheckpoint({
         conn,
@@ -2126,8 +2953,12 @@ async function pushNexusVaultImpl(
         manifest,
         bundlePath,
         replicaId,
+        files: new Set(files.keys()),
+        missing,
+        confirmed,
       });
-      saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files) });
+      saveSynced(conn, t, cp, { gitTracked, files: syncFiles(files), missing });
+      await forgetRemoved(t);
       if (opts.hold !== true) await releaseLeaseQuietly(conn, t);
       warnings.push(...conn.state.drainWarnings());
       return {
@@ -2144,6 +2975,7 @@ async function pushNexusVaultImpl(
       };
     } catch (err) {
       await releaseLeaseQuietly(conn, t);
+      recordRefusal(conn, t, err, missing?.files);
       throw err;
     }
   } finally {
@@ -2175,12 +3007,132 @@ const GenesisSaved = z.object({
   replayPin: ReplayPin,
   gitTracked: z.array(z.string()),
   files: z.record(z.string(), z.string()),
+  /** What the snapshot lacks of earlier ones (T16798). */
+  missing: missingSchema.nullish(),
+  /** Whether its files were compared with the last snapshot's; absent from an older CLEO (T16798). */
+  compared: z.boolean().optional(),
   /** Every checkpoint id an upload of this genesis was attempted under (T13302). */
   checkpointIds: z.array(z.string()).default([]),
 });
 
+/**
+ * Revalidate an interrupted saved cut before upload. Older CLEO could save a
+ * loss-bearing bundle without the guard. Verify the saved archive itself, copy
+ * it to an owned scratch path (reflink when supported), rebuild its manifest
+ * from the extracted contents, and use exactly that copy for append. Never
+ * substitute the current live DB or delete/re-cut the pending state on refusal.
+ */
+async function inspectSavedGenesisLoss(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  saved: SavedCut,
+  previous: VaultStreamState | null,
+): Promise<{
+  work: string;
+  bundlePath: string;
+  /** The record with what {@link note} added; only `mint` writes it. */
+  readonly record: z.infer<typeof GenesisSaved>;
+  /** The saved snapshot itself: its plain files with their digests, and its `cleo.db`. */
+  files: ReadonlyMap<string, string>;
+  dbPath: string;
+  note: (found: Pick<MissingChecked, 'missing' | 'compared'>) => void;
+  assertCurrent: () => void;
+  mint: (id: string) => void;
+}> {
+  const work = tempDir('cleo-genesis-resume-verify-');
+  try {
+    const bundleBefore = fs.lstatSync(saved.bundle);
+    let metaBefore = fs.lstatSync(saved.meta);
+    const recordChanged = () =>
+      vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        'the pending genesis bundle or record changed while being checked',
+        'the pending cut was kept; retry only after the saved snapshot is stable',
+      );
+    if (!bundleBefore.isFile() || !metaBefore.isFile()) throw recordChanged();
+    let expectedMeta = fs.readFileSync(saved.meta);
+    let currentRecord = GenesisSaved.parse(JSON.parse(expectedMeta.toString('utf8')));
+    const record = currentRecord;
+    const bundlePath = path.join(work, 'saved.cleobundle.tar.gz');
+    fs.copyFileSync(saved.bundle, bundlePath, fs.constants.COPYFILE_FICLONE);
+    const sameFile = (before: fs.Stats, after: fs.Stats) =>
+      after.isFile() &&
+      before.dev === after.dev &&
+      before.ino === after.ino &&
+      before.size === after.size &&
+      before.mtimeMs === after.mtimeMs &&
+      before.ctimeMs === after.ctimeMs;
+    const assertCurrent = () => {
+      try {
+        // Check identity as well as exact metadata bytes. An atomic replacement with
+        // identical bytes is still a different generation, not ours to update.
+        if (
+          !sameFile(bundleBefore, fs.lstatSync(saved.bundle)) ||
+          !sameFile(metaBefore, fs.lstatSync(saved.meta)) ||
+          !fs.readFileSync(saved.meta).equals(expectedMeta) ||
+          !sameFile(metaBefore, fs.lstatSync(saved.meta))
+        )
+          throw recordChanged();
+      } catch {
+        throw recordChanged();
+      }
+    };
+    assertCurrent();
+    const staging = path.join(work, 'staging');
+    fs.mkdirSync(staging);
+    const { extractDir, manifest } = await extractPortableBundle(bundlePath, staging);
+    const actual = await snapshotManifest(extractDir, manifest, t);
+    assertKnownSnapshotDocumentBlobs(t, previous, actual.dbPath, actual.files, {
+      conn,
+      syncs: false,
+      savedCut: saved,
+    });
+    if (
+      !sameVaultManifest(record.vault, actual.vault) ||
+      !isDeepStrictEqual(record.files, syncFiles(actual.files)) ||
+      !isDeepStrictEqual([...record.gitTracked].sort(), snapshotGitTracked(manifest, t).sort())
+    ) {
+      throw vaultError(
+        'E_NEXUS_VAULT_REFUSED',
+        'the saved genesis bundle differs from its recorded snapshot manifest',
+        'the pending cut and its saved bundle were kept; do not replace them with the current live store',
+      );
+    }
+    assertCurrent();
+    return {
+      work,
+      bundlePath,
+      get record() {
+        return currentRecord;
+      },
+      files: actual.files,
+      dbPath: actual.dbPath,
+      note({ missing, compared }) {
+        currentRecord = { ...currentRecord, missing, compared };
+      },
+      assertCurrent,
+      mint(id) {
+        assertCurrent();
+        // Synchronous recheck and atomic replacement; track only our own generation.
+        // This is not a cross-process lock against a noncooperative path writer.
+        currentRecord = { ...currentRecord, checkpointIds: [...currentRecord.checkpointIds, id] };
+        expectedMeta = Buffer.from(`${JSON.stringify(currentRecord)}\n`);
+        replaceFile(saved.meta, { text: expectedMeta.toString('utf8') });
+        metaBefore = fs.lstatSync(saved.meta);
+        assertCurrent();
+      },
+    };
+  } catch (err) {
+    releaseScratch(work);
+    throw err;
+  }
+}
+
 /** Warning code: login or cloud restore left a store the operator disabled off (T14911). */
 export const W_SYNC_DISABLED_KEPT = 'W_SYNC_DISABLED_KEPT';
+
+/** Warning code: the undo kept for changes that wait fills its budget (T16418). */
+export const W_SYNC_UNDO_BUDGET = 'W_SYNC_UNDO_BUDGET';
 
 const SYNC_DISABLED_KEPT_MESSAGE =
   'sync stays off: this store was turned off with `cleo sync disable`; run `cleo sync enable push` to turn it back on';
@@ -2246,11 +3198,7 @@ async function enableSyncPushImpl(
   // The cut seals as the store's bound replica; the stream knows it by the link's.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
-    throw vaultError(
-      'E_NEXUS_SYNC_REFUSED',
-      `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
-      'nothing was cut; relink the project (`cleo project link`) so both name one replica',
-    );
+    throw otherReplicaError(t, bound, replicaId, 'nothing was cut');
   }
   const saved = genesisBundlePaths(t);
   const cutBefore = genesisCutOf(db, t.streamId);
@@ -2316,7 +3264,17 @@ async function enableSyncPushImpl(
     if (stored) {
       journal.verifyCheckpoint(stored, key.signers);
       const replicaSeqFloor = stored.replicas[replicaId]?.lastReplicaSeq ?? null;
-      saveSynced(conn, t, stored, { gitTracked: kept?.gitTracked ?? [], files: kept?.files ?? {} });
+      saveSynced(conn, t, stored, {
+        gitTracked: kept?.gitTracked ?? [],
+        files: kept?.files ?? {},
+        ...(kept?.missing !== undefined ? { missing: kept.missing } : {}),
+      });
+      if (kept?.compared === undefined && stored.parentCheckpointId !== null) {
+        warnings.push({
+          code: 'W_NEXUS_FILES_NOT_COMPARED',
+          message: `an older CLEO stored snapshot ${stored.checkpointId} without comparing its files with snapshot ${stored.parentCheckpointId}, so files that were gone by then are not named`,
+        });
+      }
       completeGenesis(db, {
         stream: t.streamId,
         replica: replicaId,
@@ -2423,12 +3381,7 @@ async function enableSyncPushImpl(
             .join(', ')}; the store as it was is kept at ${safetyBackup}`,
         });
       }
-      if (merged !== null && merged.unresolved > 0) {
-        warnings.push({
-          code: 'W_SYNC_MERGE_UNRESOLVED',
-          message: `${merged.unresolved} stream row(s) were not placed here (a key this store's own row already holds, or a reference that does not resolve); this store kept its own`,
-        });
-      }
+      if (merged !== null) warnings.push(...leftOutWarnings(merged.unresolved));
       warnings.push(...conn.state.drainWarnings());
       return {
         ...base,
@@ -2446,7 +3399,7 @@ async function enableSyncPushImpl(
             : {
                 adopted: merged.adoptedInserts,
                 emitted: merged.frame.inserts,
-                unresolved: merged.unresolved,
+                unresolved: merged.unresolved.length,
                 overwritten: [...merged.overwritten],
                 replaced: [...merged.replaced],
                 deleted: [...merged.deleted],
@@ -2469,7 +3422,7 @@ async function enableSyncPushImpl(
     const changed =
       local === null
         ? ['(no store)']
-        : compareVaultManifests(local.manifest, comparable(parent.manifest, git))
+        : compareWithSynced(local.manifest, parent.manifest, git, null)
             .filter(
               (r) => r.table !== VAULT_FILES_KEY && !isVaultAnnotationKey(r.table) && !r.match,
             )
@@ -2514,11 +3467,55 @@ async function enableSyncPushImpl(
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
 
-  // T13549: a released push turns on the capture and sealing its cut needs.
-  if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
-  if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
-  await acquireLease(conn, t, false, 'cleo sync enable push');
+  // A resumed cut is checked against its saved archive, not the current
+  // project. Refuse before acquiring the writer lease or creating a new cut.
+  const checked =
+    resuming && (parent !== null || synced?.files !== undefined)
+      ? await inspectSavedGenesisLoss(conn, t, saved, synced)
+      : null;
   try {
+    // An older CLEO cut it without comparing its files, or nobody could: now, and with that archive.
+    if (checked && checked.record.compared !== true) {
+      checked.note(
+        await checkMissingFiles({
+          conn,
+          t,
+          journal,
+          signers: key.signers,
+          parent,
+          synced,
+          git,
+          files: checked.files,
+          dbPath: checked.dbPath,
+          confirm: false,
+          savedCut: saved,
+          warnings,
+        }),
+      );
+    }
+    // T13549: a released push turns on the capture and sealing its cut needs.
+    if (!isSyncFlagOn(db, 'sync.capture')) setCaptureEnabled(db, tableScopeOf(t), true);
+    if (!isSyncFlagOn(db, 'sync.seal')) setSyncFlag(db, 'sync.seal', true);
+    await acquireLease(conn, t, false, 'cleo sync enable push');
+  } catch (err) {
+    if (checked) releaseScratch(checked.work);
+    throw err;
+  }
+  try {
+    const assertCheckedCut = () => {
+      if (!checked) return;
+      checked.assertCurrent();
+      if (!genesisPending(db, t.streamId) || genesisCutOf(db, t.streamId) !== checked.record.cut) {
+        throw vaultError(
+          'E_NEXUS_VAULT_REFUSED',
+          'the pending genesis cut changed while being checked',
+          'the successor cut was left alone; retry with its saved snapshot',
+        );
+      }
+    };
+    // The same device can acquire/renew a lease while another local run is waiting.
+    // Refuse before using the checked scratch copy or touching the successor's record.
+    assertCheckedCut();
     let cut = cutBefore ?? 0;
     let sealed = 0;
     let folded = 0;
@@ -2549,7 +3546,22 @@ async function enableSyncPushImpl(
               `sync-genesis-${t.scope}`,
               trackedForPush(t, git, synced),
               { masterKey: key.masterKey, warn: (w) => warnings.push(w) },
+              synced,
+              { conn, syncs: false },
             );
+            const { missing, compared } = await checkMissingFiles({
+              conn,
+              t,
+              journal,
+              signers: key.signers,
+              parent,
+              synced,
+              git,
+              files: exported.files,
+              dbPath: exported.dbPath,
+              confirm: false,
+              warnings,
+            });
             snap.taken = {
               bundlePath: exported.bundlePath,
               record: {
@@ -2558,6 +3570,8 @@ async function enableSyncPushImpl(
                 replayPin: replayPinOf(db),
                 gitTracked: exported.gitTracked,
                 files: syncFiles(exported.files),
+                missing,
+                compared,
                 checkpointIds: [],
               },
             };
@@ -2603,7 +3617,8 @@ async function enableSyncPushImpl(
       }
     }
 
-    const record = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
+    const record =
+      checked?.record ?? GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
     // checkpoint/v3 with empty accounting: genesis snapshots the store (§2.11 §10).
     const manifest: Manifest = {
       schemaVersion: SYNC_SCHEMA_VERSION,
@@ -2631,12 +3646,18 @@ async function enableSyncPushImpl(
       signers: key.signers,
       parent,
       manifest,
-      bundlePath: saved.bundle,
+      bundlePath: checked?.bundlePath ?? saved.bundle,
       replicaId,
+      files: new Set(Object.keys(record.files)),
       // Recorded before each upload, so a run that dies after the server
       // stored it adopts this checkpoint instead of cutting again (T13302).
       mintCheckpointId: () => {
         const id = uuidv7();
+        assertCheckedCut();
+        if (checked) {
+          checked.mint(id);
+          return id;
+        }
         const now = GenesisSaved.parse(JSON.parse(fs.readFileSync(saved.meta, 'utf8')));
         replaceFile(saved.meta, {
           text: `${JSON.stringify({ ...now, checkpointIds: [...now.checkpointIds, id] })}\n`,
@@ -2655,10 +3676,15 @@ async function enableSyncPushImpl(
         }
       },
     });
+    assertCheckedCut();
     const replicaSeqFloor = cursor.replicas[replicaId]?.replicaSeq ?? null;
     // Synced first: a crash before completeGenesis leaves the cut pending,
     // and the next run adopts this checkpoint by its recorded id (T13302).
-    saveSynced(conn, t, cp, { gitTracked: record.gitTracked, files: record.files });
+    saveSynced(conn, t, cp, {
+      gitTracked: record.gitTracked,
+      files: record.files,
+      ...(record.missing !== undefined ? { missing: record.missing } : {}),
+    });
     completeGenesis(db, {
       stream: t.streamId,
       replica: replicaId,
@@ -2686,6 +3712,8 @@ async function enableSyncPushImpl(
   } catch (err) {
     await releaseLeaseQuietly(conn, t);
     throw err;
+  } finally {
+    if (checked) releaseScratch(checked.work);
   }
 }
 
@@ -2705,9 +3733,9 @@ async function openStreamSession(opts: NexusVaultCommandOptions): Promise<Stream
 }
 
 /**
- * Complete a rebind's server half the store still owes (T13278): a crash, or
- * a refused call, after the store rebound at a pull's head, or the retire a
- * rollback or move rebind at open recorded (T13337). Until it is done
+ * Complete a rebind's server half the store still owes (T13278): the retire a
+ * rollback or move rebind at open recorded (T13337), or one a crash or a
+ * refused call left pending. Until it is done
  * the stream does not know the store's replica, so nothing is pushed or
  * pulled first. Returns the session with the replica the store is bound to.
  */
@@ -2723,12 +3751,59 @@ async function withCompletedRebind(session: StreamSession): Promise<StreamSessio
   const done = await completeOwedRebinds(conn, t, db);
   // §1.5 N7 (T13335): a store the open pass rebound reconciles before it
   // pushes or pulls; push stays refused until this commits.
-  await reconcileOwedCopy(session, db);
+  const reconciled = await reconcileOwedCopy(session, db);
+  if (reconciled !== null && reconciled.keptHere.length > 0) {
+    conn.warnings.push({
+      code: 'W_SYNC_KEPT_HERE',
+      message: `an older CLEO had prepared rows to send that stay on this computer now; they are still in the store and were left out: ${reconciled.keptHere.map((k) => `${k.table} ${k.rows}`).join(', ')}`,
+    });
+  }
+  if (reconciled !== null) conn.warnings.push(...heldDeleteWarnings(reconciled.heldDeletes));
+  if (reconciled !== null && reconciled.undecided > 0) {
+    conn.warnings.push({
+      code: 'W_SYNC_RECEIVED_UNDECIDED',
+      message: `${reconciled.undecided} row(s) hold values an older CLEO left that the stream does not explain; the stream's values stand, and this store's are kept as open conflicts: see \`cleo cloud conflicts\``,
+    });
+  }
   return done === null ? session : { ...session, t: { ...t, replicaId: done.to } };
 }
 
+/** At most this many waiting rows are named in one message; `cleo cloud status` lists all. */
+const NAMED_ROWS = 5;
+const namedRows = (rows: ReadonlyArray<{ readonly reason: string }>): string =>
+  rows
+    .slice(0, NAMED_ROWS)
+    .map((r) => r.reason)
+    .join('; ') + (rows.length > NAMED_ROWS ? `; and ${rows.length - NAMED_ROWS} more` : '');
+
+/** Rows of the stream that do not fit here yet, named until they do (T16721). */
+function leftOutWarnings(rows: ReadonlyArray<{ readonly reason: string }>): CloudWarning[] {
+  if (rows.length === 0) return [];
+  return [
+    {
+      code: 'W_SYNC_MERGE_UNRESOLVED',
+      message: `${rows.length} row(s) of the stream do not fit here yet and wait; every sync tries them again, and until then this store writes no snapshot: ${namedRows(rows)}. All of them: \`cleo cloud status\``,
+    },
+  ];
+}
+
+/** Deletes an older CLEO recorded for rows that were only missing here, held back and named (T16784). */
+function heldDeleteWarnings(held: readonly HeldDeletes[]): CloudWarning[] {
+  if (held.length === 0) return [];
+  return [
+    {
+      code: 'W_SYNC_DELETES_HELD',
+      message: `an older CLEO had recorded deletes for rows that were only missing here; they were not sent, other computers keep the rows, and they are brought back here: ${describeHeld(held)}. If one of them was meant, delete it again`,
+    },
+  ];
+}
+
 /** Pages the stream's verified segments for {@link pullStream}. */
-function journalPuller(journal: Journal, key: NexusAccountKey): SegmentPuller {
+function journalPuller(
+  conn: NexusVaultConnection,
+  journal: Journal,
+  key: NexusAccountKey,
+): SegmentPuller {
   return async (cursor) => {
     const page = await journal.pull(
       {
@@ -2738,6 +3813,15 @@ function journalPuller(journal: Journal, key: NexusAccountKey): SegmentPuller {
       },
       key.signers,
     );
+    // Another command may have learned of a revocation since `key` was read. Its trust is stored before
+    // any cursor moves, so reading it here keeps this pull from accepting more than it allows (T16325).
+    if (!isDeepStrictEqual(conn.state.trust(conn.apiUrl, conn.userId), key.trust)) {
+      throw new NexusAccountError(
+        'E_NEXUS_BUSY',
+        'another cleo command changed which devices this machine trusts while this one was reading',
+        'run the command again',
+      );
+    }
     return {
       segments: page.segments.map((s) => ({
         seq: s.seq,
@@ -2783,7 +3867,14 @@ async function reconcileOwedCopy(
   db: DatabaseSync,
 ): Promise<ReconcileCopyReport | null> {
   if (reconcileDue(db) === null) return null;
-  const { t } = session;
+  const { conn, key, t } = session;
+  // What waits to be sealed is sealed first, secret values included (T16418).
+  const { prepareSecretSeals, secretValuesKey } = await import('./secret-seal.js');
+  const secrets = await prepareSecretSeals(db, tableScopeOf(t), secretValuesKey(key.masterKey), {
+    warn: (w) => {
+      conn.warnings.push(w);
+    },
+  });
   return withMergedScratch(session, (scratch, mergedCursor, baseline) => {
     try {
       return reconcileCopy(db, scratch, {
@@ -2792,8 +3883,16 @@ async function reconcileOwedCopy(
         mergedCursor,
         baseline,
         adoptSecrets: t.scope === 'global',
+        secrets,
       });
     } catch (err) {
+      if (err instanceof UnsealedRowError) {
+        throw vaultError(
+          'E_NEXUS_SYNC_REFUSED',
+          err.message,
+          'nothing was merged or pushed, and push stays paused; run `cleo cloud sync` again once that change can be sealed',
+        );
+      }
       if (!(err instanceof MergeKeyCollisionError)) throw err;
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -2915,9 +4014,10 @@ async function withMergedScratch<T>(
         // No own echoes: the scratch is no replica.
         replica: randomUUID(),
         initialCursor: cursorFromCheckpoint(latest),
-        pull: journalPuller(journal, key),
+        pull: journalPuller(conn, journal, key),
         verify: txnVerifier(key, t.streamId),
-        seal: () => {},
+        // Its own captures are never sealed, so no page may wait for them (T16452).
+        seal: undefined,
         // Sealed secrets written after the cut open as the live pull opens them, so the
         // merged state holds their newest values, not the checkpoint's (T13592). One this
         // machine cannot open stays pending, as on the live pull.
@@ -2937,10 +4037,11 @@ async function withMergedScratch<T>(
           : {}),
         ...(serverRetirements !== undefined ? { serverRetirements } : {}),
       });
-      if (merged.refused !== null) {
+      const left = merged.apply?.deferred ?? 0;
+      if (merged.refused !== null || left > 0) {
         throw vaultError(
           'E_NEXUS_SYNC_REFUSED',
-          `the merged state this store reconciles against stopped short of ${t.streamId}'s head: ${merged.refused}`,
+          `the merged state this store reconciles against stopped short of ${t.streamId}'s head: ${merged.refused ?? `${left} received change(s) were not applied`}`,
           'nothing was pushed or pulled; run `cleo cloud sync` again',
         );
       }
@@ -2965,6 +4066,23 @@ async function pushSyncStreamImpl(
   } = {},
 ): Promise<PushStreamReport> {
   return pushWithSession(await openStreamSession(opts), opts);
+}
+
+/**
+ * What to tell the person when Nexus takes no new changes without a running
+ * plan (cleo-nexus T278), or null for any other failure. Only the push is
+ * refused: the pull still runs.
+ */
+function planRefusal(err: unknown): string | null {
+  if (!(err instanceof NexusError) || err.status !== 403) return null;
+  const { reason, fix } = err.details ?? {};
+  if (reason !== 'plan-required' && reason !== 'plan-lapsed') return null;
+  const text = (fix as { text?: unknown } | null | undefined)?.text;
+  const what =
+    typeof text === 'string'
+      ? text
+      : 'Your changes stay on this device. Choose a plan in Cleo Nexus under Settings, Billing, then run `cleo cloud sync`.';
+  return `${err.serverMessage} ${what}`;
 }
 
 async function pushWithSession(
@@ -3003,11 +4121,7 @@ async function pushWithSession(
   // must be bound to that same one, or its own txns would never be selected.
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
-    throw vaultError(
-      'E_NEXUS_SYNC_REFUSED',
-      `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
-      'nothing was sealed or sent; relink the project (`cleo project link`) so both name one replica',
-    );
+    throw otherReplicaError(t, bound, replicaId, 'nothing was sealed or sent');
   }
   // §2.5 phase A (T13467): seal the secret values the pending captures will
   // send; only here, where the master key is held, never at store open.
@@ -3027,10 +4141,22 @@ async function pushWithSession(
       project: t.projectId,
       sealer: (replicaSeq, plaintext, meta) => journal.sealSegment(replicaSeq, plaintext, meta),
       signTxn: (stream, txn) => signTxn(conn.keys.signing, stream, txn),
-      upload: async (seg) => journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed),
+      upload: async (seg) => {
+        try {
+          return await journal.push(seg.replicaSeq, new Uint8Array(0), seg.meta, seg.sealed);
+        } catch (err) {
+          const planRefused = planRefusal(err);
+          if (planRefused === null) throw err;
+          return { planRefused };
+        }
+      },
+      ...(conn.apiUrl !== NEXUS_DEFAULT_API_URL
+        ? { atServer: ` --api-url ${shellQuote(conn.apiUrl)}` }
+        : {}),
       serverOffsetMs: conn.http.lastServerOffsetMs,
       serverLastReplicaSeq: status?.replica?.lastReplicaSeq ?? null,
-      registry: ReplicaRegistry.forDevice(conn.deviceId),
+      // This computer's own, not the Nexus device's: a file put back is known by it (T16781).
+      registry: readDeviceRegistry() ?? undefined,
       ...(opts.allowUnreleased ? { allowUnreleased: true } : {}),
     });
     // A held group holds back every later capture (§2.9): name it, never stay silent.
@@ -3040,6 +4166,7 @@ async function pushWithSession(
         message: `${t.streamId}: capture ${h.firstSeq} is held (${h.reason}); later changes wait behind it`,
       });
     }
+    for (const w of heldDeleteWarnings(report.heldDeletes)) warn(w);
     // T13721: doc rows travel in segments, their bodies as stream blobs.
     if (t.scope === 'project' && report.refused === null) {
       const { pushDocBytes } = await import('./doc-bytes.js');
@@ -3053,6 +4180,8 @@ async function pushWithSession(
   } catch (err) {
     // The server holds a different segment at this replicaSeq, or a later one
     // than this store has: the store is behind (§1.5, §2.9).
+    const retired = retiredError(t, err);
+    if (retired !== null) throw retired;
     if (err instanceof NexusError && err.code === 'E_CONFLICT') {
       throw vaultError(
         'E_NEXUS_SYNC_REFUSED',
@@ -3149,6 +4278,60 @@ export async function confirmableRetirements(
   }
 }
 
+/**
+ * Bring back rows that damage took from this store, from the stream's merged
+ * state (T16720): the repair names them and sends nothing, but a row that came
+ * with a snapshot is in no journal here. What stays missing is named; a failure
+ * never fails the pull.
+ */
+async function bringBackMissing(
+  session: StreamSession,
+  db: DatabaseSync,
+  replica: string,
+): Promise<void> {
+  const { conn, t } = session;
+  const scope = tableScopeOf(t);
+  // Building the merged state costs a download: only for rows it can give back.
+  const tables = missingRows(db, scope).flatMap((l) => (l.fetchable ? [l.table] : []));
+  let cause = '';
+  if (tables.length > 0) {
+    try {
+      const { restoreMissingRows } = await import('../store/sync/apply/restore-missing.js');
+      const back = await withMergedScratch(session, (scratch) =>
+        restoreMissingRows(db, {
+          scope,
+          replica,
+          nowIso: new Date().toISOString(),
+          tables,
+          merged: { db: scratch, secrets: t.scope === 'global' },
+        }),
+      );
+      if (back.length > 0) {
+        conn.warnings.push({
+          code: 'W_SYNC_ROWS_RESTORED',
+          message: `${back.reduce((n, b) => n + b.uids.length, 0)} row(s) this store had lost came back from the stream: ${back.map((b) => `${b.table} ${b.uids.length}`).join(', ')}`,
+        });
+      }
+    } catch (err) {
+      cause = `; they could not be fetched: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+  // Clear the mark where nothing is left to repair, also where a reconcile brought the rows
+  // back (T16784): other repairs stay a command of their own.
+  const done = suspectTables(db).filter((table) => {
+    const plan = planRepair(db, scope, table);
+    return plan.inserts.length + plan.updates.length + plan.missing.length === 0;
+  });
+  if (done.length > 0) repairSuspectTables(db, { scope, tables: done });
+  const left = missingRows(db, scope);
+  if (left.length > 0) {
+    conn.warnings.push({
+      code: 'W_SYNC_ROWS_MISSING',
+      message: `${left.map((l) => `${l.table} (${l.uids.join(', ')}): ${l.why}`).join('; ')}${cause}`,
+    });
+  }
+}
+
 async function pullWithSession(opened: StreamSession): Promise<PullStreamReport> {
   const session = await withCompletedRebind(opened);
   const { conn, key, t } = session;
@@ -3170,14 +4353,11 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   // Own echoes are recognised by the bound replica: it must be the stream's (T13304).
   const bound = activeReplica(db, tableScopeOf(t))?.replicaId ?? null;
   if (bound !== replicaId) {
-    throw vaultError(
-      'E_NEXUS_SYNC_REFUSED',
-      `this store is bound to replica ${bound ?? '(none)'}, but ${t.streamId} knows it as ${replicaId}`,
-      'nothing was pulled; relink the project (`cleo project link`) so both name one replica',
-    );
+    throw otherReplicaError(t, bound, replicaId, 'nothing was pulled');
   }
   // With sync.pull off, pullStream refuses at once: no network round trip.
   if (!isSyncFlagOn(db, 'sync.pull')) {
+    conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
     return pullStream(db, {
       scope: tableScopeOf(t),
       stream: t.streamId,
@@ -3236,10 +4416,9 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
   // pull (T13318): an origin's transactions are first delivered in local_seq
   // order, so one at or below the floor with no seen row is refused loudly
   // (`below-floor`), never applied twice. No rebind path re-delivers a txn id
-  // (T13520): an identical upload retry is a server duplicate, a rebind marks
-  // server-held old segments pushed and inherits the rest (never uploaded under
-  // the new id; unpushedSegments filters by replica), its re-emits are new ids,
-  // and a retired replica's late segment carries ids never stored before.
+  // (T13520): an identical upload retry is a server duplicate, a reconcile sends
+  // only what the merged state does not hold, under ids of the new replica
+  // (T16418), and a retired replica's late segment carries ids never stored before.
   const serverRetirements = await confirmableRetirements(conn, t.scope, t.projectId);
   const report = await pullStream(db, {
     scope: tableScopeOf(t),
@@ -3247,22 +4426,19 @@ async function pullWithSession(opened: StreamSession): Promise<PullStreamReport>
     replica: replicaId,
     initialCursor,
     pruneSeen: true,
-    pull: journalPuller(journal, key),
+    pull: journalPuller(conn, journal, key),
     verify: txnVerifier(key, t.streamId),
     seal: () => {
       sealPending(db, { scope: tableScopeOf(t), replica: replicaId, secrets });
     },
     openSecrets: () => prepareSecretOpens(db, tableScopeOf(t), t.streamId, secretKey),
-    // D5: a pull that reaches head runs the rebind the undo budget scheduled
-    // (T13278). The canonical store's own binding: the stable device id.
-    rebind: { dbPath: t.dbPath, mode: 'live' },
     // T13366: a retire counts only once the server confirms it.
     ...(serverRetirements !== undefined ? { serverRetirements } : {}),
     // T15192: a bounded apply; the rest stays staged for the next sync.
     apply: { budgetMs: CLOUD_SYNC_APPLY_BUDGET_MS },
   });
-  // Its server half at once, so this run's next push announces the retire.
-  if (report.rebind !== null) await completeOwedRebinds(conn, t, db);
+  if (report.refused === null) await bringBackMissing(session, db, replicaId);
+  conn.warnings.push(...leftOutWarnings(leftOutRows(db, t.streamId)));
   // T13721: the bodies of doc rows this pull brought, from the stream's blobs.
   if (t.scope === 'project' && report.refused === null) {
     const { pullDocBytes } = await import('./doc-bytes.js');
@@ -3295,12 +4471,33 @@ const syncStreamResult = (
   staged: 0,
   redelivered: 0,
   applied: 0,
+  proven: 0,
+  rebased: 0,
   held: 0,
   conflicts: 0,
   after: null,
   head: null,
   ...fields,
 });
+
+/**
+ * What a stream that synced still leaves to do here (T16336): `synced` says the
+ * transfer reached the head, not that every received change is in the store.
+ *
+ * @param streams - The stream results of one sync.
+ * @returns One warning per stream with held changes or open conflicts.
+ */
+export function unsettledWarnings(streams: readonly CloudSyncStreamResult[]): CloudWarning[] {
+  return streams.flatMap((st) => {
+    const open = st.openConflicts ?? 0;
+    if (st.status !== 'synced' || (st.held === 0 && open === 0)) return [];
+    const scope = st.scope === 'global' ? ' --scope global' : '';
+    return {
+      code: 'W_NEXUS_SYNC_UNSETTLED',
+      message: `${st.streamId ?? st.scope} is not settled: ${st.held} received transaction(s) not applied, ${open} open conflict(s) in this store; see \`cleo cloud status\` and \`cleo cloud conflicts${scope}\``,
+    };
+  });
+}
 
 /** Codes meaning this machine has no store on the stream of a scope. */
 const NOT_ATTACHED_CODES: ReadonlySet<string> = new Set([
@@ -3362,6 +4559,12 @@ function failureText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** A failure as a stream result, with what to do about it when it says so (T16797). */
+function failed(err: unknown): Pick<CloudSyncStreamResult, 'status' | 'refused' | 'fix'> {
+  const fix = err instanceof NexusAccountError ? err.fix : undefined;
+  return { status: 'failed', refused: failureText(err), ...(fix !== undefined ? { fix } : {}) };
+}
+
 /**
  * Seal, push, pull and apply one scope's stream (T12996). The run's one
  * connection and account key serve both legs. A failure is reported on this stream
@@ -3395,33 +4598,21 @@ async function syncOneStream(
   }
   let push: PushStreamReport;
   try {
+    // Here, not in the push alone: the pull must know the store by its new id, too (T16793).
+    session = await withCompletedRebind(session);
     push = await pushWithSession(session, opts);
   } catch (err) {
-    return syncStreamResult(scope, { streamId, status: 'failed', refused: failureText(err) });
+    // What blocks the push is the reason the changes wait; the push error stays the result.
+    await warnUndoBudget(shared.conn, session.t, failureText(err)).catch(() => undefined);
+    return syncStreamResult(scope, { streamId, ...failed(err) });
   }
   let pull: PullStreamReport;
   try {
     pull = await pullWithSession(session);
-    // A pull that rebound at head (T13278): push again as the successor, so
-    // the retire and the reconcile leave in this run.
-    if (pull.rebind !== null) {
-      const again = await pushWithSession(
-        { ...session, t: { ...session.t, replicaId: pull.rebind.replicaId } },
-        opts,
-      );
-      push = {
-        ...again,
-        sealed: push.sealed + again.sealed,
-        built: push.built + again.built,
-        pushed: push.pushed + again.pushed,
-        duplicates: push.duplicates + again.duplicates,
-      };
-    }
   } catch (err) {
     return syncStreamResult(scope, {
       streamId,
-      status: 'failed',
-      refused: failureText(err),
+      ...failed(err),
       sealed: push.sealed,
       built: push.built,
       sent: push.pushed,
@@ -3435,7 +4626,10 @@ async function syncOneStream(
   if (mode === 'checkpoint' && apply?.deferred) {
     refused.push(`${apply.deferred} staged transactions still await apply`);
   }
-  return syncStreamResult(scope, {
+  if (apply?.undoBudget?.state !== 'ok') {
+    await warnUndoBudget(shared.conn, session.t, refused.length > 0 ? refused.join('; ') : null);
+  }
+  const result = syncStreamResult(scope, {
     streamId,
     status: legs.disabled
       ? 'disabled'
@@ -3454,40 +4648,174 @@ async function syncOneStream(
     staged: pull.staged,
     redelivered: pull.redelivered,
     applied: apply?.applied ?? 0,
+    proven: apply?.proven ?? 0,
+    rebased: apply?.rebased ?? 0,
     held:
       (apply?.pending ?? 0) +
       (apply?.heldSkew ?? 0) +
       (apply?.refusedSchema ?? 0) +
       (apply?.deferred ?? 0),
     conflicts: apply?.conflict ?? 0,
+    openConflicts: await openConflictsOf(session.t),
     after: legs.pullSkipped ? null : pull.after,
     head: legs.pullSkipped ? null : pull.head,
+    ...(apply?.numbers ? { numbers: apply.numbers } : {}),
   });
+  const replica = session.t.replicaId;
+  if (scope === 'project' && mode === 'sync' && replica) {
+    // A local receipt failure cannot invalidate a committed transfer.
+    await import('./project-sync-receipt.js')
+      .then(({ recordProjectSync }) =>
+        recordProjectSync(result, shared.conn.apiUrl, session.t.dbPath, replica),
+      )
+      .catch(() => undefined);
+  }
+  return result;
 }
+
+/**
+ * Warn while the undo this store keeps fills its budget (§3.5 Rule 2, D5;
+ * T16418): what waits, why (this sync's refusal first) and what to run.
+ */
+async function warnUndoBudget(
+  conn: NexusVaultConnection,
+  t: VaultTarget,
+  refused: string | null,
+): Promise<void> {
+  const [{ openDualScopeDbAtPath, getDualScopeNativeDb }, { readStoreSyncStream }, undoText] =
+    await Promise.all([
+      import('../store/dual-scope-db.js'),
+      import('./nexus-cloud-status.js'),
+      import('../store/sync/undo-waiting.js'),
+    ]);
+  const db = getDualScopeNativeDb(
+    t.scope === 'global'
+      ? await openDualScopeDbAtPath('global', t.dbPath)
+      : await openDualScopeDbAtPath('project', t.dbPath),
+  );
+  const { undo } = await readStoreSyncStream(db, t.scope, t.streamId, t.dbPath);
+  const message = undoText.describeUndoBudget(
+    refused !== null && undo.waiting
+      ? {
+          ...undo,
+          waiting: { ...undo.waiting, reason: `this sync did not go through: ${refused}` },
+        }
+      : undo,
+  );
+  if (message !== null) {
+    conn.warnings.push({ code: W_SYNC_UNDO_BUDGET, message: `${t.scope}: ${message}` });
+  }
+}
+
+/** Open conflicts of the target's stream in this store. */
+async function openConflictsOf(t: VaultTarget): Promise<number> {
+  const { openDualScopeDbAtPath, getDualScopeNativeDb } = await import('../store/dual-scope-db.js');
+  const { conflictCounts } = await import('../store/sync/conflicts.js');
+  const db = getDualScopeNativeDb(
+    t.scope === 'global'
+      ? await openDualScopeDbAtPath('global', t.dbPath)
+      : await openDualScopeDbAtPath('project', t.dbPath),
+  );
+  return hasTable(db, '_sync_conflict') ? conflictCounts(db, t.streamId).open : 0;
+}
+
+/** Transport codes of a host without a network: no route, or no name lookup. */
+const OFFLINE_CODES = new Set(['ENETUNREACH', 'ENETDOWN', 'ENOTFOUND', 'EAI_AGAIN']);
 
 async function cloudSyncImpl(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean } = {},
 ): Promise<CloudSyncResult> {
-  // One connection and one account-key unlock for every stream (LOW-2 on #1962).
-  const conn = await connectNexusVault(opts);
-  const key = await unlockNexusAccountKey(conn);
+  // HTTP maps all transport failures to the same account error. Only mark
+  // offline when every preflight attempt was a GET that found no network route
+  // or no address for the host, which is how a missing network usually shows.
+  // A response, a possible write, or an ambiguous failure rules this out.
+  const base = opts.fetch ?? globalThis.fetch;
+  let offline: boolean | undefined;
+  const fetch: FetchLike = async (input, init) => {
+    try {
+      const response = await base(input, init);
+      offline = false;
+      return response;
+    } catch (err) {
+      const cause = err instanceof TypeError ? err.cause : null;
+      if (offline !== false)
+        offline =
+          init?.method === 'GET' &&
+          cause instanceof Error &&
+          !(cause instanceof AggregateError) &&
+          'code' in cause &&
+          OFFLINE_CODES.has(String(cause.code));
+      throw err;
+    }
+  };
+  const conn = await connectNexusVault({ ...opts, fetch });
+  let key: NexusAccountKey;
+  try {
+    key = await unlockNexusAccountKey(conn);
+  } catch (err) {
+    if (offline && err instanceof NexusAccountError && err.code === 'E_NEXUS_UNREACHABLE')
+      err.cause = OFFLINE_BEFORE_SYNC;
+    throw err;
+  }
   const scopes: CloudVaultScope[] = opts.scope ? [opts.scope] : ['project', 'global'];
   const streams: CloudSyncStreamResult[] = [];
   for (const scope of scopes) streams.push(await syncOneStream({ conn, key }, opts, scope));
   const worked = streams.filter((r) => r.status !== 'disabled' && r.status !== 'not-attached');
   if (worked.length === 0 && streams.some((r) => r.status === 'disabled')) {
+    const advice: string[] = [];
+    for (const { scope } of streams.filter((r) => r.status === 'disabled')) {
+      const t = await resolveTarget(conn, key.masterKey, { ...opts, scope }, 'read');
+      const off = await syncOff(t);
+      if (off !== null) advice.push(`${scope}: ${off.advice}`);
+    }
     throw vaultError(
       'E_SYNC_DISABLED',
       'no attached stream has sync.push or sync.pull on',
-      syncDisabledRemedy(),
+      advice.length > 0 ? advice.join(' ') : syncDisabledRemedy(),
     );
   }
-  return { apiUrl: conn.apiUrl, streams, warnings: [...conn.warnings] };
+  return {
+    apiUrl: conn.apiUrl,
+    streams,
+    warnings: [...conn.warnings, ...unsettledWarnings(streams)],
+  };
 }
 
 /** The keyed hash of an empty table (a table the parent lists that this store no longer has). */
 function buildEmptyHash(t: VaultTarget, table: string): string {
   return emptyVaultTableHash(hashKeyOf(t.dataKey), table);
+}
+
+/** What a pull or restore is about to replace (T16797). */
+export interface VaultReplacement {
+  readonly scope: CloudVaultScope;
+  /** The project root, or the CLEO home. */
+  readonly target: string;
+  readonly snapshot: CloudVaultSnapshot;
+  /** Changes here that were never sent: only the safety backup keeps them. `null` when not readable. */
+  readonly unsent: number | null;
+  /**
+   * Set when not the whole store is replaced but these of its files and databases: how many, and up
+   * to ten by name.
+   */
+  readonly only?: { readonly count: number; readonly named: string };
+}
+
+/** Changes of this store that its stream does not have, or `null` when the store does not say. */
+async function unsentChanges(t: VaultTarget): Promise<number | null> {
+  try {
+    const { openNativeDatabase } = await import('../store/sqlite-native.js');
+    const { readStoreSyncStream } = await import('./nexus-cloud-status.js');
+    const db = openNativeDatabase(t.dbPath, { readonly: true, enableWal: false });
+    try {
+      const { unsentOps } = await readStoreSyncStream(db, t.scope, t.streamId, t.dbPath);
+      return unsentOps.known ? unsentOps.value : null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
 }
 
 /** Options of {@link restoreNexusVault}. */
@@ -3502,6 +4830,14 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   projectId?: string;
   /** Where to place a project restored onto this machine (default: the current directory). */
   into?: string;
+  /** Asks whether to accept history written by a signed-out device; without it such a restore is refused (T16325). */
+  confirmSignedOut?: ConfirmSignedOutHistory;
+  /** Hears how many streams are checked before that question. */
+  onSignedOutCheck?: (streams: number) => void;
+  /** Hears what the snapshot replaces, once the store is ours and before anything in it changes (T16797). */
+  onReplace?: (what: VaultReplacement) => void;
+  /** Has a process of ours that holds the store let go of it (the warm daemon); asked only when one does. */
+  releaseStore?: () => Promise<void>;
   /** Called after a project restore to attach this store (defaults to `linkProjectToNexus`). */
   relink?: (projectRoot: string) => Promise<string[]>;
 }
@@ -3534,7 +4870,10 @@ function carryWarnings(kept: CarriedMachineState): CloudWarning[] {
  * a process that opens a store between this check and the placement (a few
  * milliseconds, under the first-open lock that a store's first open also takes).
  */
-async function assertStoreQuiescent(t: VaultTarget): Promise<void> {
+async function assertStoreQuiescent(
+  t: VaultTarget,
+  releaseStore?: () => Promise<void>,
+): Promise<void> {
   const { closeAllDatabases } = await import('../store/sqlite.js');
   await closeAllDatabases();
   const { _resetDualScopeDbCache } = await import('../store/dual-scope-db.js');
@@ -3548,16 +4887,43 @@ async function assertStoreQuiescent(t: VaultTarget): Promise<void> {
     );
   }
   const { sectionRoot, scan, primaryRel } = sectionScan(t);
-  const open = [
+  const databases = [
     t.dbPath,
     ...scan.sqlite.filter((rel) => rel !== primaryRel).map((rel) => path.join(sectionRoot, rel)),
-  ].filter((db) => storeOpenElsewhere(db));
+  ];
+  let open = databases.filter((db) => storeOpenElsewhere(db));
+  if (open.length > 0 && releaseStore !== undefined) {
+    await releaseStore();
+    open = databases.filter((db) => storeOpenElsewhere(db));
+  }
   if (open.length > 0) {
     throw vaultError(
       'E_NEXUS_VAULT_STORE_BUSY',
       `another process has ${open.join(', ')} open (a CLEO session, daemon or tool); it would keep writing to the replaced store`,
       'close it (end the session, stop the daemon with `cleo daemon stop`), then run the command again',
     );
+  }
+}
+
+/**
+ * Take a store over for a restore (T16797): from here to the returned release every open elsewhere waits
+ * or refuses (T13258), so nothing is written after the safety backup read the store.
+ *
+ * @param t - The store.
+ * @param releaseStore - Has a process of ours that holds it let go.
+ * @returns The hold; `release` lets the store go again.
+ */
+async function holdStore(
+  t: VaultTarget,
+  releaseStore: (() => Promise<void>) | undefined,
+): Promise<RestoreMarkerHold> {
+  const marker = holdRestoreMarker(t.dbPath, 'vault');
+  try {
+    await assertStoreQuiescent(t, releaseStore);
+    return marker;
+  } catch (err) {
+    marker.release();
+    throw err;
   }
 }
 
@@ -3762,10 +5128,11 @@ function keepGlobalConfigLocalKeys(
  * them both ways), so only what snapshots alone carry is pulled: the head's
  * plain files and other databases (the snapshot-authoritative entries).
  * `cleo.db` is never touched. Refused when this store's own files or databases
- * changed since its last sync, unless each change already equals the head's
- * copy (a doc body the journal delivered, T13813); a store that never synced
- * keeps the files it has (T13020). The head is then recorded as synced, so a
- * journal push follows it.
+ * changed since its last sync and the head changed them, too, unless the change
+ * already equals the head's copy (a doc body the journal delivered, T13813). What
+ * only this store edited stays as it is, and what is only gone here is brought
+ * back (T16798). A store that never synced keeps the files it has (T13020). The
+ * head is then recorded as synced, so a journal push follows it.
  */
 async function pullVaultOnlyEntries(a: {
   readonly conn: NexusVaultConnection;
@@ -3778,8 +5145,13 @@ async function pullVaultOnlyEntries(a: {
   readonly synced: VaultStreamState | null;
   readonly warnings: CloudWarning[];
   readonly names: Map<string, string>;
+  readonly releaseStore?: () => Promise<void>;
+  readonly onReplace?: (what: VaultReplacement) => void;
 }): Promise<CloudRestoreResult> {
   const { conn, key, t, journal, target, last, git, synced, warnings } = a;
+  // The head's database is the one of this store's last sync: an edit here is the newer one.
+  const headKeeps = (k: string) =>
+    last?.manifest.tables[k]?.hash === target.manifest.tables[k]?.hash;
   const read = await localManifest(t, git, untrackedComparison(t, git, synced), last?.manifest);
   // Local changes since the last sync, judged against the head once its files are read (T13813).
   const fileChanges =
@@ -3793,10 +5165,14 @@ async function pullVaultOnlyEntries(a: {
           .filter(
             (k) =>
               k === VAULT_FILES_KEY ||
-              read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash,
+              // Gone here is no edit to protect: the pull brings it back (T16798).
+              (read.manifest.tables[k] !== undefined &&
+                !headKeeps(k) &&
+                read.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash),
           )
       : [];
   const work = tempDir('cleo-vault-pull-');
+  let marker: RestoreMarkerHold | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(
@@ -3818,10 +5194,30 @@ async function pullVaultOnlyEntries(a: {
       );
     }
     // A changed file the head holds byte for byte (a doc body the journal delivered) is no change to keep,
-    // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot.
-    const ownFiles = (fileChanges ?? []).filter(
-      (p) => staged.files.has(p) && read?.files.get(p) !== staged.files.get(p),
+    // nor is a path the head lacks: the pull never touches it, and it travels in the next snapshot. A file
+    // that is only gone here is brought back (T16798).
+    // Wrong bytes under the name of their content are no edit either, where the snapshot has the right ones.
+    const damaged = new Set(
+      [...staged.files.keys()].filter((p) => {
+        const sha = blobAddress(p);
+        const here = read?.files.get(p);
+        return sha !== null && staged.files.get(p) === sha && here !== undefined && here !== sha;
+      }),
     );
+    const edited = (fileChanges ?? []).filter(
+      (p) =>
+        staged.files.has(p) &&
+        read?.files.has(p) &&
+        read.files.get(p) !== staged.files.get(p) &&
+        !damaged.has(p),
+    );
+    // Edited here, and in the head as it was: the edit is the newer one, and stays.
+    const onlyHere = new Set(
+      edited.filter(
+        (p) => staged.files.get(p)?.slice(0, SYNC_FILE_DIGEST_LENGTH) === synced?.files?.[p],
+      ),
+    );
+    const ownFiles = edited.filter((p) => !onlyHere.has(p));
     const changed = changedKeys.flatMap((k) =>
       k !== VAULT_FILES_KEY
         ? [k]
@@ -3843,28 +5239,83 @@ async function pullVaultOnlyEntries(a: {
       throw vaultError('E_NEXUS_VAULT_VERIFY_FAILED', 'Missing verified snapshot section');
     const { sectionRoot, primaryRel } = sectionScan(t);
     const { section } = preparePortablePlacement(original, sectionRoot, t.scope === 'global');
-    await assertStoreQuiescent(t);
-    const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
+    marker = await holdStore(t, a.releaseStore);
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
       globalConfig !== null && fs.existsSync(globalConfig)
         ? readGlobalConfigLocalKeys(globalConfig)
         : new Map<string, string | null>();
+    const { readRemovedFiles } = await import('../store/blob-keep.js');
+    const { missingFromSnapshot, namedByFolder } = await import('../store/snapshot-files.js');
+    const removed = readRemovedFiles(sectionRoot);
+    const isHere = (rel: string) => fs.existsSync(path.join(sectionRoot, rel));
+    const known = snapshotsOwn(t, git, synced, Object.keys(synced?.files ?? {}));
+    // Files this store lost and the snapshot does not have either: only the list still knows them (T16798).
+    const lost = missingFromSnapshot({
+      known: known.filter((p) => !staged.files.has(p)),
+      now: new Set([...(read?.files.keys() ?? []), ...known.filter(isHere)]),
+      documentOf: () => null,
+      removed,
+    }).other;
+    const broughtBack = known.filter((p) => staged.files.has(p) && !isHere(p) && !removed.has(p));
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
+      !staysHere(t, rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
-      (last !== undefined || !fs.existsSync(path.join(sectionRoot, rel)));
-    for (const f of section?.files ?? []) {
-      if (!placeable(f.relPath, t.scope === 'project' && f.gitTracked === true)) continue;
+      // What a CLEO command removed here on purpose stays away (T16798).
+      (isHere(rel)
+        ? damaged.has(rel) || (last !== undefined && !onlyHere.has(rel))
+        : !removed.has(rel));
+    const files = (section?.files ?? []).filter((f) =>
+      placeable(f.relPath, t.scope === 'project' && f.gitTracked === true),
+    );
+    // The journal carries cleo.db's tables: never replaced here.
+    const databases = (section?.databases ?? []).filter(
+      (d) =>
+        d.relPath !== primaryRel &&
+        placeable(d.relPath, false) &&
+        !(isHere(d.relPath) && headKeeps(vaultDatabaseKey(d.relPath))),
+    );
+    // Said before the backup and the first write (T16797 AC4); equal content is no replacement.
+    const replaced = [
+      ...files.filter((f) => read?.files.get(f.relPath) !== staged.files.get(f.relPath)),
+      ...databases.filter((d) => {
+        const k = vaultDatabaseKey(d.relPath);
+        return read?.manifest.tables[k]?.hash !== target.manifest.tables[k]?.hash;
+      }),
+    ]
+      .map((x) => x.relPath)
+      .filter(isHere)
+      .sort();
+    if (replaced.length > 0) {
+      a.onReplace?.({
+        scope: t.scope,
+        target: t.storeRoot,
+        snapshot: snapshotOf(restored.checkpoint, a.names),
+        unsent: 0,
+        only: { count: replaced.length, named: namedByFolder(replaced) },
+      });
+    }
+    const safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
+    const repaired: string[] = [];
+    for (const f of files) {
       const dst = path.join(sectionRoot, f.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
+      if (damaged.has(f.relPath)) {
+        // The digest in the name keeps every damaged copy.
+        const copy = path.join(
+          sectionRoot,
+          `${DAMAGED_COPIES}/${f.relPath}.${read?.files.get(f.relPath)?.slice(0, 16)}`,
+        );
+        fs.mkdirSync(path.dirname(copy), { recursive: true });
+        fs.copyFileSync(dst, copy);
+        repaired.push(f.relPath);
+      }
       replaceFile(dst, { copyFrom: path.join(extractDir, f.bundlePath) });
     }
-    for (const d of section?.databases ?? []) {
-      // The journal carries cleo.db's tables: never replaced here.
-      if (d.relPath === primaryRel || !placeable(d.relPath, false)) continue;
+    for (const d of databases) {
       const dst = path.join(sectionRoot, d.relPath);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       replaceFile(dst, { copyFrom: path.join(extractDir, d.bundlePath) }, () => {
@@ -3877,7 +5328,31 @@ async function pullVaultOnlyEntries(a: {
     saveSynced(conn, t, restored.checkpoint, {
       gitTracked: snapshotGitTracked(manifest, t),
       files: syncFiles(staged.files),
+      keepRefused: true,
+      ...(lost.length > 0
+        ? {
+            missing: {
+              ...synced?.missing,
+              since: synced?.missing?.since ?? new Date().toISOString(),
+              snapshot:
+                synced?.missing?.snapshot ?? synced?.lastCheckpointId ?? target.checkpointId,
+              files: [...new Set([...(synced?.missing?.files ?? []), ...lost])].sort(),
+            },
+          }
+        : {}),
     });
+    if (repaired.length > 0) {
+      warnings.push({
+        code: 'W_NEXUS_FILES_REPAIRED',
+        message: `these document files had wrong bytes here and have the right ones from the snapshot again: ${namedByFolder(repaired)}. The damaged copies are kept in ${path.join(sectionRoot, DAMAGED_COPIES)}`,
+      });
+    }
+    if (broughtBack.length > 0) {
+      warnings.push({
+        code: 'W_NEXUS_FILES_BROUGHT_BACK',
+        message: `these files were gone from this store and are back from the snapshot: ${namedByFolder(broughtBack)}. If you deleted one on purpose, delete it again: the next \`cleo cloud push\` names it and says how to confirm`,
+      });
+    }
     return {
       apiUrl: conn.apiUrl,
       scope: t.scope,
@@ -3894,14 +5369,20 @@ async function pullVaultOnlyEntries(a: {
       warnings: [...warnings, ...conn.state.drainWarnings()],
     };
   } finally {
+    marker?.release();
     releaseScratch(work);
   }
 }
 
-async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<CloudRestoreResult> {
+/** @param seen - Receives the stream's head as the server gave it when the restore began. */
+async function restoreNexusVaultImpl(
+  opts: NexusVaultRestoreOptions,
+  seen: { headSeq: number },
+): Promise<CloudRestoreResult> {
   const conn = await connectNexusVault(opts);
-  // Read-only: a restore never mints, escrows or certifies (T12974).
-  const key = await unlockNexusAccountKey(conn, { readOnly: true });
+  // Read-only: a restore never mints or escrows, and certifies only to accept a signed-out device's
+  // history after a yes (T12974, T16325).
+  let key = await unlockNexusAccountKey(conn, { readOnly: true, includePending: true });
   const warnings: CloudWarning[] = [...conn.warnings];
   let t: VaultTarget;
   if (opts.scope !== 'global' && opts.projectId) {
@@ -3929,6 +5410,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   }
   const journal = journalFor(conn, t);
   const head = await streamHead(conn, t.streamId);
+  seen.headSeq = head.headSeq;
   const target = opts.checkpointId ?? head.headCheckpointId;
   if (!target) {
     throw vaultError(
@@ -3938,6 +5420,24 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     );
   }
   const cps = await listCheckpoints(conn, t.streamId);
+  if (hasPendingKeys(key.signers)) {
+    const wanted = cps.find((c) => c.checkpointId === target);
+    // Only a restore of the newest snapshot goes on to the changes after it.
+    const readsOn =
+      opts.mode === 'restore' && target === head.headCheckpointId && isJournalSnapshot(wanted);
+    if (
+      wanted &&
+      (await needsSignedOutHistory(journal, key.signers, wanted, readsOn ? head.headSeq : null))
+    ) {
+      await acceptSignedOutHistory(conn, key, {
+        ...opts,
+        confirm: opts.confirmSignedOut,
+        onCheck: opts.onSignedOutCheck,
+      });
+    }
+    // From here on only recorded trust counts: a pending key is never used to restore.
+    key = await unlockNexusAccountKey(conn, { readOnly: true });
+  }
   // Only a snapshot whose signature verifies says what this store holds (T13007).
   const trusted = trustedCheckpoints(journal, cps, key.signers, null);
   const { state: synced, adopted } = syncedState(conn, t, trusted, head.headCheckpointId);
@@ -3945,10 +5445,16 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     saveSynced(conn, t, adopted, {
       gitTracked: syncedMarks(t, synced),
       ...(synced?.files !== undefined ? { files: synced.files } : {}),
+      missing: synced?.missing ?? null,
     });
   }
   const names = await deviceNames(conn);
-  if (opts.mode === 'pull' && synced?.lastCheckpointId === target && opts.force !== true) {
+  if (
+    opts.mode === 'pull' &&
+    synced?.lastCheckpointId === target &&
+    opts.force !== true &&
+    !(await lacksFiles(t, synced))
+  ) {
     const cp = cps.find((c) => c.checkpointId === target) ?? null;
     const unread =
       target === head.headCheckpointId
@@ -3963,7 +5469,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       throw vaultError(
         'E_NEXUS_VAULT_BEHIND',
         `${t.streamId}: the change journal holds ${unread} segment(s) past snapshot ${target}, and this store reads snapshots only, so it is not up to date`,
-        JOURNAL_UNREAD_REMEDY,
+        (await syncOff(t))?.advice ?? JOURNAL_UNREAD_REMEDY,
       );
     }
     warnings.push(...conn.state.drainWarnings());
@@ -3986,7 +5492,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   const targetCp = trusted.find((c) => c.checkpointId === target);
   const format = targetCp ? vaultManifestFormat(targetCp.manifest, hashKeyOf(t.dataKey)) : null;
   // Format 2 is format 3 with local rows counted: a restore checks it that way (T13808).
-  if (format !== null && format !== VAULT_MANIFEST_FORMAT_VERSION && format !== 2) {
+  if (format === 'unknown' || (format !== null && format < 2)) {
     throw vaultError(
       'E_NEXUS_VAULT_VERIFY_FAILED',
       format === 'unknown'
@@ -4025,6 +5531,8 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       synced,
       warnings,
       names,
+      ...(opts.releaseStore ? { releaseStore: opts.releaseStore } : {}),
+      ...(opts.onReplace ? { onReplace: opts.onReplace } : {}),
     });
   }
   const local =
@@ -4061,12 +5569,23 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
   // are kept as they are without --force: never overwritten, never removed (T13020).
   const keepUnsynced = hasLocal && !force && !last;
   const work = tempDir('cleo-vault-restore-');
+  // T13258: the restore-in-progress marker, held from before the safety backup
+  // until the placement is done; every store open refuses meanwhile.
+  let marker: RestoreMarkerHold | null = null;
   try {
     const bundlePath = path.join(work, 'snapshot.cleobundle.tar.gz');
     const restored = await journal.restoreCheckpointTo(target, key.signers, bundlePath, {
       minCoversSeq: opts.checkpointId ? 0 : (synced?.lastCoversSeq ?? 0),
     });
-    if (hasLocal) await assertStoreQuiescent(t);
+    if (hasLocal) {
+      marker = await holdStore(t, opts.releaseStore);
+      opts.onReplace?.({
+        scope: t.scope,
+        target: t.storeRoot,
+        snapshot: snapshotOf(restored.checkpoint, names),
+        unsent: await unsentChanges(t),
+      });
+    }
     let safetyBackup: string | null = null;
     let safety: ReadonlyMap<string, string | null> = new Map();
     if (hasLocal) {
@@ -4083,7 +5602,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
     // Never-synced local files kept in place of the snapshot's copies (T13020).
     const keptUnsynced: string[] = [];
     const placement = (rel: string): 'keep' | 'skip' | null => {
-      const own = machineLocalFile(rel);
+      const own = staysHere(t, rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
       if (git.mode !== 'none' && (snapshotTracked.has(rel) || git.tracked.has(rel))) return 'skip';
       return git.mode === 'unknown' || keepUnsynced ? 'keep' : null;
@@ -4094,9 +5613,6 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
         ? readGlobalConfigLocalKeys(globalConfig)
         : new Map<string, string | null>();
     if (t.scope === 'project') fs.mkdirSync(t.storeRoot, { recursive: true });
-    // T13258: the restore-in-progress marker, held from the final liveness
-    // check until the placement is done; every store open refuses meanwhile.
-    let releaseMarker: (() => void) | null = null;
     const place = () =>
       importPortableBundle({
         bundlePath,
@@ -4171,8 +5687,15 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
           }
           // Checked again under the lock, with the marker held.
           fs.mkdirSync(path.dirname(t.dbPath), { recursive: true });
-          releaseMarker = writeRestoreMarker(t.dbPath, 'vault');
+          marker ??= holdRestoreMarker(t.dbPath, 'vault');
           if (hasLocal) await assertStoreQuiescent(t);
+          if (!marker.intact()) {
+            throw vaultError(
+              'E_NEXUS_VAULT_STORE_BUSY',
+              `the restore held ${t.dbPath} so long that others may have written to it since the safety backup; nothing was replaced`,
+              'run the command again while no other cleo works in this store',
+            );
+          }
           // Keep this machine's own state: local-only tables and columns,
           // credentials (T12966, T12967). A store new to this machine is
           // carried against none, so no machine state of the pusher's arrives
@@ -4242,8 +5765,8 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
           }
         }
       } finally {
-        releaseMarker?.();
-        releaseMarker = null;
+        marker?.release();
+        marker = null;
       }
       // Deletions propagate: what the snapshot no longer lists goes (T13004);
       // without a synced snapshot, only --force removes anything (T13020).
@@ -4292,8 +5815,8 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
         : 0;
     if (unread > 0) {
       warnings.push({
-        code: 'W_NEXUS_VAULT_JOURNAL_UNREAD',
-        message: `the change journal holds ${unread} segment(s) past snapshot ${restored.checkpoint.checkpointId}, which this store does not have: ${JOURNAL_UNREAD_REMEDY}`,
+        code: W_JOURNAL_UNREAD,
+        message: `the change journal holds ${unread} segment(s) past snapshot ${restored.checkpoint.checkpointId}, which this store does not have: ${(await syncOff(t))?.advice ?? JOURNAL_UNREAD_REMEDY}`,
       });
     }
     warnings.push(...conn.state.drainWarnings());
@@ -4311,6 +5834,7 @@ async function restoreNexusVaultImpl(opts: NexusVaultRestoreOptions): Promise<Cl
       warnings,
     };
   } finally {
+    marker?.release();
     releaseScratch(work);
   }
 }
@@ -4351,7 +5875,7 @@ async function nexusVaultStatusImpl(
   if (headCp && isJournalSnapshot(headCp) && pendingChanges.length > 0) {
     warnings.push({
       code: 'W_NEXUS_VAULT_JOURNAL_STREAM',
-      message: `${pendingChanges.length} table(s) changed since the last sync, and the newest snapshot ${headCp.checkpointId} is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`,
+      message: `${pendingChanges.length} table(s) changed since the last sync, and the newest snapshot ${headCp.checkpointId} is checkpoint/v3 (the change journal writes this stream): ${(await syncOff(t))?.advice ?? journalStreamRemedy()}`,
     });
   }
   return {
@@ -4435,7 +5959,10 @@ async function deepVerify(
       // A snapshot the server listed whose checkpoint or bundle then answers
       // 404 is unreadable: a finding about the cloud copy, not a transport
       // failure (#1947 review LOW-1). Timeouts, 5xx and auth still throw.
-      problem = err instanceof NexusError && err.status === 404 ? 'blob missing' : refusalOf(err);
+      problem =
+        err instanceof NexusError && (err.status === 404 || bundleMissing(err))
+          ? 'blob missing'
+          : refusalOf(err);
       if (problem === null) throw err;
     }
     checked.push({
@@ -4496,7 +6023,7 @@ async function journalVerifySide(
     return {
       rows,
       cloudAdvanced: after < window.head,
-      localChanged: unpushed > 0 || sealBacklog(db).live > 0,
+      localChanged: unpushed > 0 || localBacklog(db).live > 0,
       authoritative: new Set(Object.keys(ROW_IDENTITY_EXEMPT[tableScopeOf(t)])),
     };
   } finally {
@@ -4570,11 +6097,12 @@ async function verifyNexusVaultImpl(
   if (headUntrusted) verdict = 'untrusted';
   else if (!headCp) verdict = 'empty';
   else if (unread > 0) verdict = 'behind';
-  else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
-  else if (journalSide !== null) {
-    const { localChanged, cloudAdvanced } = journalSide;
-    verdict = localChanged && cloudAdvanced ? 'diverged' : cloudAdvanced ? 'behind' : 'ahead';
-  } else {
+  else if (journalSide?.localChanged && journalSide.cloudAdvanced) {
+    // The journal compares row counts: one row added on each side counts equal (T16346).
+    verdict = 'diverged';
+  } else if (tables.filter(decides).every((x) => x.match)) verdict = 'match';
+  else if (journalSide !== null) verdict = journalSide.cloudAdvanced ? 'behind' : 'ahead';
+  else {
     const localChanged = last
       ? compareWithSynced(local, last.manifest, git, fileChanges).some(
           (d) => !d.match && decides(d),
@@ -4582,6 +6110,14 @@ async function verifyNexusVaultImpl(
       : true;
     const cloudAdvanced = synced?.lastCheckpointId !== headCp.checkpointId;
     verdict = localChanged && cloudAdvanced ? 'diverged' : cloudAdvanced ? 'behind' : 'ahead';
+  }
+  // A refused snapshot differs from the newest one in what only snapshots carry, either way (T16797).
+  const refused = snapshotRefusedWarning(
+    conn.state.stream(conn.apiUrl, conn.userId, t.streamId, t.storeRoot),
+  );
+  if (refused !== null) {
+    warnings.push(refused);
+    if (verdict === 'match') verdict = 'diverged';
   }
   const newest = new Map<string, Checkpoint>();
   for (const cp of trusted) if (!newest.has(cp.deviceId)) newest.set(cp.deviceId, cp);
@@ -4637,6 +6173,7 @@ async function verifyNexusVaultImpl(
   // journal writes takes no push (T13034).
   const headFormat = formatWarning(t, headCp);
   if (headFormat) warnings.push(headFormat);
+  const off = await syncOff(t);
   const remedy =
     deepFailure !== null
       ? `the cloud copy failed the deep check (${deepFailure}): do not pull it; see which device pushed the newest snapshot with \`cleo cloud vault\` and \`cleo cloud activity\`, then push a fresh snapshot from a machine whose store passes \`cleo cloud verify\``
@@ -4644,29 +6181,34 @@ async function verifyNexusVaultImpl(
         ? `the newest snapshot ${head.headCheckpointId} is not signed by a device this account trusts: do not pull it; see which device pushed it with \`cleo cloud vault\` and \`cleo cloud activity\`, and revoke that device if you do not recognise it`
         : headCp && vaultManifestFormat(headCp.manifest, hashKeyOf(t.dataKey)) === 'unknown'
           ? `the newest snapshot records a vault manifest format this CLEO does not recognise (this CLEO hashes format ${VAULT_MANIFEST_FORMAT_VERSION}): if a newer CLEO pushed it, upgrade CLEO on this machine, then verify again`
-          : verdict === 'behind'
-            ? unread > 0
-              ? `the change journal holds ${unread} segment(s) past the newest snapshot, which this store reads snapshots only and does not have: ${JOURNAL_UNREAD_REMEDY}`
-              : 'run `cleo cloud pull` to bring this machine to the newest snapshot'
-            : verdict === 'ahead'
-              ? journalHead
-                ? `this machine changed since the newest snapshot, which is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`
-                : 'run `cleo cloud push` to back up the local changes'
-              : verdict === 'diverged'
-                ? journalHead
-                  ? `both sides changed, and the newest snapshot is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}; or \`cleo cloud pull --force\` to take the cloud (a safety backup is taken first)`
-                  : 'both sides changed: run `cleo cloud push --force` to keep this machine (a labelled fork), or `cleo cloud pull --force` to take the cloud (a safety backup is taken first)'
-                : verdict === 'empty'
-                  ? 'run `cleo cloud push` to make the first snapshot'
-                  : !localIntegrity
-                    ? 'the local store failed its integrity check: run `cleo doctor` and `cleo cloud restore`'
-                    : null;
+          : off !== null && journalHead && ['behind', 'ahead', 'diverged'].includes(verdict)
+            ? off.advice
+            : refused !== null && ['ahead', 'diverged'].includes(verdict)
+              ? refused.message
+              : verdict === 'behind'
+                ? unread > 0
+                  ? `the change journal holds ${unread} segment(s) past the newest snapshot, which this store reads snapshots only and does not have: ${JOURNAL_UNREAD_REMEDY}`
+                  : 'run `cleo cloud pull` to bring this machine to the newest snapshot'
+                : verdict === 'ahead'
+                  ? journalHead
+                    ? `this machine changed since the newest snapshot, which is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}`
+                    : 'run `cleo cloud push` to back up the local changes'
+                  : verdict === 'diverged'
+                    ? journalHead
+                      ? `both sides changed, and the newest snapshot is checkpoint/v3 (the change journal writes this stream): ${journalStreamRemedy()}; or \`cleo cloud pull --force\` to take the cloud (a safety backup is taken first)`
+                      : 'both sides changed: run `cleo cloud push --force` to keep this machine (a labelled fork), or `cleo cloud pull --force` to take the cloud (a safety backup is taken first)'
+                    : verdict === 'empty'
+                      ? 'run `cleo cloud push` to make the first snapshot'
+                      : !localIntegrity
+                        ? 'the local store failed its integrity check: run `cleo doctor` and `cleo cloud restore`'
+                        : null;
   return {
     apiUrl: conn.apiUrl,
     scope: t.scope,
     streamId: t.streamId,
     verdict,
     remedy,
+    syncDisabled: off?.disabled ?? null,
     localIntegrity,
     head: headCp ? snapshotOf(headCp, names) : null,
     lastSynced: synced?.lastCheckpointId ?? null,
@@ -4740,6 +6282,8 @@ export function pushNexusVault(
   opts: NexusVaultCommandOptions & {
     force?: boolean;
     hold?: boolean;
+    /** The files that are gone from this store were removed on purpose (T16798). */
+    confirmMissing?: boolean;
     /** Push the journal although `sync.push` is unreleased (tests and staging only). Never set from user input. */
     allowUnreleased?: boolean;
   } = {},
@@ -4887,13 +6431,94 @@ async function acquireCloudSyncLock(): Promise<() => Promise<void>> {
 export async function restoreNexusVault(
   opts: NexusVaultRestoreOptions & { allowUnreleased?: boolean },
 ): Promise<CloudRestoreResult> {
-  const result = await mapped(() => restoreNexusVaultImpl(opts));
+  const seen = { headSeq: 0 };
+  const result = await mapped(() => restoreNexusVaultImpl(opts, seen));
   if (opts.mode !== 'restore' || result.status !== 'restored') return result;
-  const { mode, checkpointId, force, projectId, into, relink, ...vault } = opts;
-  return {
-    ...result,
-    warnings: [...result.warnings, ...(await turnSyncOnAfterJoin(vault, result))],
-  };
+  const {
+    mode,
+    checkpointId,
+    force,
+    projectId,
+    into,
+    relink,
+    confirmSignedOut,
+    onSignedOutCheck,
+    ...vault
+  } = opts;
+  const sync = await turnSyncOnAfterJoin(vault, result);
+  const joined = { ...result, warnings: [...result.warnings, ...sync.warnings] };
+  const behind = result.warnings.some((w) => w.code === W_JOURNAL_UNREAD);
+  return sync.on && behind ? readJournalAfterRestore(vault, joined, seen.headSeq) : joined;
+}
+
+/**
+ * Pull until the store holds the stream up to `headSeq` (T16325). The apply works in turns with a time
+ * budget, so this goes on as long as it gets further, and counts conflicts over all turns.
+ *
+ * @param pull - One turn: pull and apply.
+ * @param headSeq - The head the server gave before; a lower one in a pull does not make the store current.
+ * @returns The changes applied, and what is missing (`null`: nothing).
+ */
+export async function pullToHead(
+  pull: () => Promise<PullStreamReport>,
+  headSeq: number,
+): Promise<{ applied: number; problem: string | null }> {
+  let applied = 0;
+  let conflicts = 0;
+  for (;;) {
+    let turn: PullStreamReport;
+    try {
+      turn = await pull();
+    } catch (err) {
+      return { applied, problem: failureText(err) };
+    }
+    const a = turn.apply;
+    applied += a?.applied ?? 0;
+    conflicts += a?.conflict ?? 0;
+    if (turn.refused === null && a && a.deferred > 0 && a.applied > 0) continue;
+    const waiting =
+      (a?.pending ?? 0) + (a?.heldSkew ?? 0) + (a?.refusedSchema ?? 0) + (a?.deferred ?? 0);
+    const missing = Math.max(turn.head, headSeq) - turn.after;
+    const left = [
+      turn.refused ?? a?.blocked,
+      missing > 0 && `${missing} segment(s) not read`,
+      waiting > 0 && `${waiting} change(s) waiting`,
+      conflicts > 0 && `${conflicts} change(s) in conflict`,
+    ].filter((s) => typeof s === 'string');
+    return { applied, problem: left.length > 0 ? left.join('; ') : null };
+  }
+}
+
+/**
+ * Bring a store a restore just placed up to the stream's head (T16325). The snapshot is only the
+ * newest checkpoint, and with every other device signed out nobody would tell this one that the
+ * journal holds more. Pull and apply only; nothing is pushed.
+ *
+ * @param opts - The restore's connection options.
+ * @param restored - The restore result, with its warning about unread segments.
+ * @param headSeq - The stream's head when the restore began.
+ * @returns The result with that warning gone, or replaced by what is still missing and the next step.
+ */
+async function readJournalAfterRestore(
+  opts: NexusVaultCommandOptions,
+  restored: CloudRestoreResult,
+  headSeq: number,
+): Promise<CloudRestoreResult> {
+  const projectRoot = restored.scope === 'project' ? restored.target : opts.projectRoot;
+  const warnings = restored.warnings.filter((w) => w.code !== W_JOURNAL_UNREAD);
+  const { applied, problem } = await withCloudSyncLock(() =>
+    pullToHead(
+      () => mapped(() => pullSyncStreamImpl({ ...opts, projectRoot, scope: restored.scope })),
+      headSeq,
+    ),
+  ).catch((err: unknown) => ({ applied: 0, problem: failureText(err) }));
+  if (problem !== null) {
+    warnings.push({
+      code: W_JOURNAL_UNREAD,
+      message: `this copy is not current yet: the snapshot is restored and ${applied} newer change(s) were applied, but not all of them (${problem}); run \`cleo cloud sync\` in it, then \`cleo cloud verify\``,
+    });
+  }
+  return { ...restored, newerChanges: applied, warnings };
 }
 
 /**
@@ -4909,36 +6534,39 @@ export async function restoreNexusVault(
 async function turnSyncOnAfterJoin(
   opts: NexusVaultCommandOptions & { allowUnreleased?: boolean },
   restored: CloudRestoreResult,
-): Promise<CloudWarning[]> {
-  if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) return [];
-  if (autoSyncSuppressedBy(process.env) !== null) return [];
-  if (process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return [];
+): Promise<{ on: boolean; warnings: CloudWarning[] }> {
+  const off = { on: false, warnings: [] };
+  if (UNRELEASED_FLAGS.has('sync.push') && opts.allowUnreleased !== true) return off;
+  if (autoSyncSuppressedBy(process.env) !== null) return off;
+  if (process.env['CLEO_DISABLE_AUTO_SYNC'] === '1') return off;
   const projectRoot =
     restored.scope === 'project' ? restored.target : (opts.projectRoot ?? process.cwd()); // CWD-OK: global restore, root only feeds the cloud.autoSync lookup
   try {
     const { getConfigValue } = await import('../config/registry.js');
-    if ((await getConfigValue<boolean>('cloud.autoSync', { projectRoot })) === false) return [];
+    if ((await getConfigValue<boolean>('cloud.autoSync', { projectRoot })) === false) return off;
   } catch {
     // An unreadable config is not an opt-out.
   }
   // Only the scope that was restored: the other store's sync state is not this restore's to change.
   const scopes: CloudVaultScope[] = [restored.scope];
   const warnings: CloudWarning[] = [];
+  let on = true;
   for (const scope of scopes) {
     try {
-      warnings.push(
-        ...keptOffWarnings(
-          await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
-        ),
+      const kept = keptOffWarnings(
+        await enableSyncPush({ ...opts, projectRoot, scope, keepDisabled: true }),
       );
+      warnings.push(...kept);
+      if (kept.length > 0) on = false;
     } catch (err) {
+      on = false;
       warnings.push({
         code: 'W_NEXUS_FIRST_RUN_SYNC',
         message: `restored, but sync is not on for the ${scope} store: ${err instanceof Error ? err.message : String(err)}; run \`cleo sync enable push --scope ${scope}\``,
       });
     }
   }
-  return warnings;
+  return { on, warnings };
 }
 
 /**

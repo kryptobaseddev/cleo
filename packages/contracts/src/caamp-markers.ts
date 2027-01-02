@@ -320,10 +320,13 @@ export interface GlobalInstructionSyncResult {
  */
 export interface GlobalInstructionRefreshReport {
   /**
-   * `current` when nothing needed a refresh, `refreshed` when a sync ran, `skipped`
+   * `current` when nothing needed a refresh, `missing` when an installed harness gets
+   * no CLEO instructions in this project (T16622), `refreshed` when a sync ran, `skipped`
    * when the refresh did not run, `failed` when it ran and could not complete.
    */
-  status: 'current' | 'refreshed' | 'skipped' | 'failed';
+  status: 'current' | 'missing' | 'refreshed' | 'skipped' | 'failed';
+  /** Ids of the installed harnesses that no CLEO instructions reach (T16622). */
+  missing?: string[];
   /** Files that were stale or unembedded before the refresh. */
   stale: string[];
   /** Files holding a hand-appended copy of managed content outside the block. */

@@ -22,15 +22,9 @@
  * @epic T11559
  */
 
+import { type GatewayReply, gatewayResult } from '@cleocode/core/gateway-client/result';
 import { json } from '@sveltejs/kit';
-import {
-  err,
-  gatewayClient,
-  isGatewayUnreachable,
-  isParseError,
-  ok,
-  parseJsonBody,
-} from '../../_dispatch.js';
+import { err, gatewayClient, isParseError, ok, parseJsonBody } from '../../_dispatch.js';
 import type { RequestHandler } from './$types';
 
 /** Data returned on a successful dispatch. */
@@ -60,11 +54,9 @@ interface SpawnBody {
 }
 
 /** The bound spawn method, re-typed to accept the runtime body params. */
-type SpawnInvoker = (opts: { body: SpawnBody }) => Promise<{
-  data?: { success?: boolean; data?: Record<string, unknown>; error?: { message?: string } };
-}>;
+type SpawnInvoker = (opts: { body: SpawnBody }) => Promise<GatewayReply<Record<string, unknown>>>;
 
-export const POST: RequestHandler = async ({ params, request }) => {
+export const POST: RequestHandler = async ({ locals, params, request }) => {
   const taskId = params.id;
 
   const body = await parseJsonBody(request);
@@ -76,30 +68,20 @@ export const POST: RequestHandler = async ({ params, request }) => {
   const rawTier = body.tier;
   const tier: 0 | 1 | 2 = rawTier === 0 || rawTier === 2 ? rawTier : 1;
 
-  try {
-    const cleo = gatewayClient();
-    // The wrapper forwards the options bag verbatim (injecting the client), so a
-    // body reaches the gateway as the operation params despite the `never` type.
-    const spawn = cleo.orchestrate.spawn as unknown as SpawnInvoker;
-    const res = await spawn({ body: { taskId, tier } });
-    const envelope = res.data;
-    if (envelope && envelope.success === false) {
-      return json(err('E_SPAWN_REJECTED', envelope.error?.message ?? 'Spawn rejected'), {
-        status: 409,
-      });
-    }
-    return json(ok<DispatchData>({ taskId, tier, spawn: envelope?.data ?? {} }));
-  } catch (e) {
-    if (isGatewayUnreachable(e)) {
-      return json(
-        err(
-          'E_GATEWAY_UNREACHABLE',
+  // The wrapper forwards the options bag verbatim (injecting the client), so a
+  // body reaches the gateway as the operation params despite the `never` type.
+  const spawn = gatewayClient(locals.projectCtx.projectPath).orchestrate
+    .spawn as unknown as SpawnInvoker;
+  const res = await gatewayResult(spawn({ body: { taskId, tier } }));
+  if (res.kind === 'unreachable')
+    return json(
+      err(
+        'E_GATEWAY_UNREACHABLE',
+        res.reason ??
           'The CLEO daemon is not running. Start it with `cleo daemon serve` to dispatch a worker.',
-        ),
-        { status: 503 },
-      );
-    }
-    const msg = e instanceof Error ? e.message : 'Spawn failed';
-    return json(err('E_SPAWN_ERROR', msg), { status: 502 });
-  }
+      ),
+      { status: 503 },
+    );
+  if (res.kind === 'failed') return json(err('E_SPAWN_REJECTED', res.message), { status: 409 });
+  return json(ok<DispatchData>({ taskId, tier, spawn: res.data ?? {} }));
 };

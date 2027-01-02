@@ -35,6 +35,7 @@ vi.mock('../../store/data-accessor.js', () => ({
       resolveCurrentSession: mockGetActiveSession,
       getMetaValue: mockGetMetaValue,
       setMetaValue: mockSetMetaValue,
+      transaction: (start: () => Promise<unknown>) => start(),
       loadSingleTask: mockLoadSingleTask,
     }),
   ),
@@ -79,6 +80,7 @@ vi.mock('../../store/session-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../store/session-store.js')>();
   return {
     ...actual,
+    bindStartedSession: vi.fn(async () => []),
     findSessionStartConflicts: vi.fn(async (candidates: readonly Session[]) => ({
       held: null,
       identified: false,

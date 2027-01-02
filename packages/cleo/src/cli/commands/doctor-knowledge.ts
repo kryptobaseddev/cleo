@@ -66,6 +66,22 @@ export const doctorKnowledgeSubcommand = defineCommand({
       type: 'string',
       description: 'Explicit stable repair actor; must match prepared work',
     },
+    links: {
+      type: 'string',
+      description:
+        'Preview your choice for each observation whose successor is missing or loops: ' +
+        '<id>=restore (bring back), <id>=end (keep hidden with an end date) or <id>=<successor id>, ' +
+        'separated by commas. Or all=end-date: give every observation that has a valid successor ' +
+        'but no end date the date its successor was created. Rows that ended long ago may lose their embedding at the ' +
+        'next cleo brain compact --apply; it can be made again. --fix applies all or none; cleo memory supersede-rollback undoes it. ' +
+        'A missing successor may not have synced yet: check cleo cloud status first',
+    },
+    'confirm-missing': {
+      type: 'boolean',
+      description:
+        'With --links: restore although the successor is missing and received sync changes still wait',
+    },
+    scope: { type: 'string', description: 'Store of --links: project (default) or global' },
     'proposal-id': {
       type: 'string',
       description: 'Immutable proposal identity for job operations or new rollback',
@@ -154,6 +170,39 @@ export const doctorKnowledgeSubcommand = defineCommand({
           'E_REPAIR_INPUT',
           '--proposal-id must identify the immutable prepared input or new rollback.',
         );
+      if ((args.scope !== undefined || args['confirm-missing']) && args.links === undefined)
+        throw new KnowledgeRepairError(
+          'E_REPAIR_INPUT',
+          '--scope and --confirm-missing require --links.',
+        );
+      if (args.links !== undefined) {
+        const store = args.scope ?? 'project';
+        if (store !== 'project' && store !== 'global')
+          throw new KnowledgeRepairError('E_REPAIR_INPUT', '--scope is project or global.');
+        if (actions.filter(Boolean).length > (args.fix ? 1 : 0) || args.task || args.decision)
+          throw new KnowledgeRepairError(
+            'E_REPAIR_INPUT',
+            '--links combines only with --scope, --confirm-missing, --fix, --actor and --dry-run.',
+          );
+        const { parseObservationLinkChoices } = await import(
+          '@cleocode/core/memory/supersede-repair'
+        );
+        const parsed = parseObservationLinkChoices(args.links);
+        if (!parsed.ok) throw new KnowledgeRepairError('E_REPAIR_INPUT', parsed.reason);
+        const { repairObservationLinks } = await import(
+          '@cleocode/core/memory/observation-supersede'
+        );
+        cliOutput(
+          await repairObservationLinks(root, {
+            store,
+            choices: parsed.choices,
+            actor: lifecycle ? args.actor : undefined,
+            confirmMissing: args['confirm-missing'],
+          }),
+          { command: 'doctor', operation: 'doctor.knowledge' },
+        );
+        return;
+      }
       if (args.cursor && !args.jobs)
         throw new KnowledgeRepairError('E_REPAIR_INPUT', '--cursor requires --jobs.');
       if (args.jobs) {

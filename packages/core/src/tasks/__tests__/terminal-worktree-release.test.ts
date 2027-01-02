@@ -7,6 +7,7 @@ import { acquireWorktreeTaskLock, readWorktreeTaskLock } from '@cleocode/worktre
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readProjectInfoAtDirectorySync } from '../../project-scope.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import { readWorktreeAutoRemovals } from '../../worktree/audit.js';
 import { completeTask } from '../complete.js';
 import { coreTaskCancel } from '../engine-wrap.js';
 import { updateTask } from '../update.js';
@@ -80,6 +81,18 @@ describe('terminal task worktree release', () => {
     expect(existsSync(path)).toBe(false);
     expect(readWorktreeTaskLock(hash, 'T001')).toBeNull();
     expect(git(env.tempDir, 'rev-parse', '--verify', 'refs/heads/task/T001')).toBeTruthy();
+  });
+
+  it('T16412: CLEO_MERGE_SWEEP_CLEANUP=0 does not cover a close; the removal is recorded for the lead', async () => {
+    vi.stubEnv('CLEO_MERGE_SWEEP_CLEANUP', '0');
+    const head = git(path, 'rev-parse', 'HEAD');
+    expect(readWorktreeAutoRemovals(env.tempDir, null)).toBeNull();
+    await completeTask({ taskId: 'T001', noIntegrate: true }, env.tempDir, env.accessor);
+    expect(existsSync(path)).toBe(false);
+    expect(readWorktreeAutoRemovals(env.tempDir, null)).toMatchObject({
+      count: 1,
+      newest: [{ taskId: 'T001', path, branch: 'task/T001', head, reason: 'done' }],
+    });
   });
 
   it('cancellation unlocks but keeps unpublished work, reports why, and retains the branch', async () => {

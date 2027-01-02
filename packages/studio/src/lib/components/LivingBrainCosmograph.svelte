@@ -148,6 +148,11 @@
   let container = $state<HTMLDivElement | null>(null);
   let cosmos: CosmosGraph | null = null;
 
+  /** Reframe the current graph without recreating its simulation. */
+  export function fitView(): void {
+    cosmos?.fitView(300, 0.18);
+  }
+
   /** Whether cosmos failed to initialise. */
   let initFailed = $state(false);
   /** Human-readable reason for the init failure. */
@@ -610,7 +615,7 @@
     <div class="lbc-fallback">
       <span class="lbc-fallback-icon">!</span>
       <span class="lbc-fallback-msg">
-        GPU renderer unavailable — using 3D
+        2D renderer unavailable
         {#if failureReason}
           <span class="lbc-fallback-reason">({failureReason})</span>
         {/if}

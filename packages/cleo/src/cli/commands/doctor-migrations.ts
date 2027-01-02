@@ -10,6 +10,8 @@
  * vault restore before T13104) is reported as `rebuilt`, with its stamped row
  * count.
  *
+ * `runs` lists the newest recorded migration runs per store folder (T16107).
+ *
  * Exits non-zero when a journal shows drift. Writes nothing.
  *
  * @task T12796
@@ -32,7 +34,8 @@ export const doctorMigrationsCommand = defineCommand({
     description:
       'Report the migration journal of the project and global stores: row count, head, applied ' +
       'and pending files per lineage, hash drift, and a journal rebuilt on a store that already ' +
-      'held its schema. Read-only.',
+      'held its schema, and which program (version, commit, path, pid) ran the newest ' +
+      'migrations. Read-only.',
   },
   args: {
     json: { type: 'boolean', description: 'Output as JSON' },

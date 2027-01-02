@@ -3,57 +3,56 @@
  * Decide which operating systems CI builds and tests on, and how the unit
  * tests shard on each (T13143).
  *
- * macOS shards take 32–42 min at 4 shards and are 10x the runner cost, so
+ * The five macOS runners are shared across workflows, so
  * they stay off ordinary pull requests (T12177, 2026-09-29). This script is
  * the one place that decides when they run:
  *
- * - `merge_group`: macOS always. The nightly macOS run lives in macos-main.yml
+ * - `merge_group`: macOS always. Scheduled macOS runs live in macos-main.yml
  *   (T14104), which also files a `macos-regression` issue when it fails, so
  *   ci.yml's `schedule` run is Linux only and nothing runs macOS twice.
- * - `pull_request`: a reduced macOS set ({@link MACOS_PR_SHARDS} shards) only
+ * - `pull_request`: macOS only
  *   when the pull request carries the {@link MACOS_LABEL} label (T14367, owner
  *   D11238). A darwin-specific change gets the label added by this run (the
  *   `changes` job, from `add_macos_label`) and runs the macOS legs at once;
  *   a person can add it to any other PR. The label is read when the
  *   `changes` job runs, so a hand-added label takes effect on the next push
- *   or re-run. macos-main.yml's main-push and nightly runs cover the rest: a
- *   platform-agnostic change that happens to break on macOS (realpath `/var`
- *   vs `/private/var`, spaces in "Application Support", the
- *   case-insensitive filesystem, BSD userland flags). A change is
- *   darwin-specific when:
+ *   or re-run. The macOS shards of a pull request run only the Mac-specific
+ *   test files ({@link macosTestFiles}, T16445). Once a night, macos-main.yml
+ *   runs the full suite on main, for a platform-agnostic change that happens
+ *   to break on macOS (realpath `/var` vs `/private/var`, spaces in
+ *   "Application Support", the case-insensitive filesystem, BSD userland
+ *   flags). A change is darwin-specific when:
  *   - a changed path names darwin or macOS (`resources/darwin-backend.ts`),
- *     outside `.changeset/`, `docs/` and `macos-main.yml`; or
- *   - a changed, non-comment line of a code or workflow file names macOS (a
+ *     outside `.changeset/`, `docs/`, `macos-main.yml`, `scripts/bench/` and
+ *     the benchmark tests; or
+ *   - a changed, non-comment line of any other code or workflow file names macOS (a
  *     `'darwin'` / `'macos'` literal, `Darwin`, `target_os`, `uname`,
  *     `macos-latest`), or adds or removes a platform check that is not only a
  *     `'win32'` comparison (see {@link touchesMacos}).
  * - Anything else (`push`, `schedule`, `workflow_dispatch`): Linux only.
  *
- * The free plan runs at most 5 macOS jobs at once, shared by every pull
- * request and every main push, so the full {@link MACOS_SHARDS}-shard set is
- * kept for the merge-group runs (and macos-main.yml); a labelled
- * pull request runs {@link MACOS_PR_SHARDS} shards, which start after its
- * macOS `build` and share the pool with `Build & Verify` only: one wave
- * (T13198, T14104).
- *
  * Usage (the `changes` job):
  *
  *   node scripts/ci-platform-matrix.mjs <event> [<base-ref> <head-ref>]
+ *   node scripts/ci-platform-matrix.mjs macos-tests <base-ref> <head-ref>
+ *
+ * The second form (a macOS unit shard of a pull request) writes the test files
+ * to run as `args`, and fails when it cannot read the change.
  *
  * `PR_LABELS` (env, a JSON array of label names) carries a pull request's
  * labels.
  *
  * Writes to `$GITHUB_OUTPUT`: `darwin`, `build_os` (a JSON array of runner
- * labels), `test_matrix` (a JSON array of `{os, shard, total, node}`) and
+ * labels), `test_matrix` and `macos_test_matrix` (JSON arrays of
+ * `{os, shard, total, node}`, one per OS, so that ci.yml can limit how many
+ * macOS shards run at once, T16231) and
  * `node_versions` (the Node versions Type Check runs on) and `add_macos_label`
  * (whether the `changes` job adds {@link MACOS_LABEL}, see {@link macosDecision}).
  * Always exits 0; a detection error on a pull request counts as
  * darwin-specific, so macOS runs: the safe direction.
  *
- * Node (T14055, owner decision D11196; T14367): Type Check and the Linux unit
- * shards run on the engines floor ({@link NODE_FLOOR}) and on Node 26 on every
- * event except `pull_request`, which runs the floor only (see
- * {@link nodeVersions}); macOS runs the floor only.
+ * Node (T14055, owner decision D11196): {@link nodeVersions} selects Linux
+ * unit and Type Check versions separately. macOS runs the floor only.
  * `scripts/lint-node-engine-ssot.mjs` holds every version here to the root
  * `engines.node` floor.
  *
@@ -62,8 +61,10 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { testFileArgs } from './ci-affected-test-projects.mjs';
 
 /**
  * Linux unit-test shards (keep in step with release-prepare's preflight
@@ -74,21 +75,13 @@ import { pathToFileURL } from 'node:url';
 export const LINUX_SHARDS = 8;
 
 /**
- * macOS unit-test shards in merge groups and in macos-main.yml. Also
- * 8: the free plan runs at most 5 macOS jobs at once, so more shards would
- * only add waves and setup.
+ * T12768: macOS run 51714927069 spent 304 minutes in Vitest. Ten shards
+ * leave room for setup under 40 minutes each. Three run at once (T16231).
  */
-export const MACOS_SHARDS = 8;
+export const MACOS_SHARDS = 10;
 
-/**
- * macOS unit-test shards on a darwin-specific pull request (T13198). The
- * shards start after the macOS `build` job, so they share the 5-job macOS
- * pool with `Build & Verify` only: four shards plus that job fit one wave.
- * T14104: two shards (half the suite each) hit ci.yml's 90-minute ceiling
- * on 2026-10-28 while still passing; four split the work instead. ci.yml
- * keeps these legs at 90 minutes.
- */
-export const MACOS_PR_SHARDS = 4;
+/** T16445: a pull request runs only {@link macosTestFiles} on macOS, so two shards do. */
+export const MACOS_PR_SHARDS = 2;
 
 /** The root `engines.node` floor CI runs on everywhere (gate 8 checks it against root). */
 export const NODE_FLOOR = '24.16.0';
@@ -104,17 +97,17 @@ export const NODE_VERSIONS = [NODE_FLOOR, '26'];
 export const MACOS_LABEL = 'macos';
 
 /**
- * The Node versions Type Check and the Linux unit shards run on for an event
- * (T14367): a pull request runs the floor only, since its Node 26 shards
- * duplicated the floor's at about 95 runner-minutes per run; main pushes, the
- * nightly schedule, merge groups and dispatches run every {@link NODE_VERSIONS}
- * entry, so a Node-26-only break still fails main's own CI.
+ * Pull requests use only the floor (T14367). Main pushes keep both type
+ * checks but leave the extra Linux unit shards to nightly CI and release
+ * preparation (T15792). Merge groups and dispatches retain both versions.
  *
  * @param {string} event - `github.event_name`.
+ * @param {'unit-tests' | 'typecheck'} job - Which matrix to populate.
  * @returns {string[]}
  */
-export function nodeVersions(event) {
-  return event === 'pull_request' ? [NODE_FLOOR] : [...NODE_VERSIONS];
+export function nodeVersions(event, job = 'unit-tests') {
+  if (event === 'pull_request' || (event === 'push' && job === 'unit-tests')) return [NODE_FLOOR];
+  return [...NODE_VERSIONS];
 }
 
 /**
@@ -122,8 +115,8 @@ export function nodeVersions(event) {
  * {@link MACOS_LABEL} label (T14367, owner D11238): a pull request runs them
  * when it carries the label or its change is darwin-specific, and a
  * darwin-specific pull request without the label gets it, so the PR shows
- * why macOS ran and keeps running it. Merge groups always run macOS; any
- * other event runs it in macos-main.yml, not here.
+ * why macOS ran and keeps running it. Merge groups always run macOS.
+ * macos-main.yml handles scheduled and manual validation of main.
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} darwin - Whether the change is darwin-specific ({@link detectDarwin}).
@@ -156,9 +149,12 @@ const DARWIN_PATH = /(^|[/._-])(darwin|macos)([/._-]|$)/i;
 
 /**
  * Paths never treated as darwin-specific: prose, and macos-main.yml, which a
- * pull request's CI does not run (its own main-push run validates it).
+ * pull request's CI does not run. The workflow checks main on its own schedule.
+ * T16399: nor the benchmarks and their tests, which no user runs. The tests are
+ * named one by one, because other tests share their prefixes.
  */
-const NOT_DARWIN_PATH = /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$)/;
+const NOT_DARWIN_PATH =
+  /^(\.changeset\/|docs\/|\.github\/workflows\/macos-main\.yml$|scripts\/bench\/|scripts\/__tests__\/(agentmbx-ab|agentmbx-transport-bench|akb-reference|brain-recall-bench|hot-commands-bench|memory-evidence|scorecard)\.test\.mjs$)/;
 
 /** The files whose changed lines are scanned for platform checks. */
 export const CODE_PATHSPECS = [
@@ -253,31 +249,61 @@ export function detectDarwin(paths, patch) {
   return { darwin: false, reason: 'no darwin-specific path or macOS-relevant line changed' };
 }
 
+/** A test file, by name. */
+const TEST_FILE = /\.(test|spec)\.(ts|tsx|mjs)$/;
+
+/** Whether a file is Mac-specific: by its path, or by a line of its text. */
+const isMacosFile = (/** @type {string} */ file, /** @type {string} */ text) =>
+  !NOT_DARWIN_PATH.test(file) && (DARWIN_PATH.test(file) || text.split('\n').some(touchesMacos));
+
+/**
+ * The test files the macOS shards of a pull request run (T16445): those with
+ * Mac-specific code, those the pull request changes, and those that name a
+ * changed Mac-specific module in an import. Everything else runs on macOS once
+ * a night on main (macos-main.yml).
+ *
+ * @param {readonly string[]} tracked - Every tracked repo-relative path.
+ * @param {readonly string[]} changed - The changed paths that still exist.
+ * @param {(file: string) => string} read - A file's text.
+ * @param {(file: string) => string} readBase - Its text before the change, so that removing a
+ *   module's last Mac check still runs that module's tests; empty for a new file.
+ * @returns {string[]} Sorted.
+ */
+export function macosTestFiles(tracked, changed, read, readBase) {
+  const isChanged = new Set(changed);
+  const modules = changed
+    .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f) && !TEST_FILE.test(f))
+    .filter((f) => isMacosFile(f, read(f)) || isMacosFile(f, readBase(f)))
+    .map((f) => `/${path.posix.basename(f).replace(/\.[^.]+$/, '')}.`);
+  return tracked
+    .filter((f) => TEST_FILE.test(f))
+    .filter((f) => {
+      if (isChanged.has(f)) return true;
+      const text = read(f);
+      return isMacosFile(f, text) || modules.some((m) => text.includes(m));
+    })
+    .sort();
+}
+
 /**
  * The OS list and unit-test matrix for an event.
  *
  * @param {string} event - `github.event_name`.
  * @param {boolean} runMacos - Whether a pull request runs the macOS legs
- *   ({@link macosDecision}). Such a pull request gets {@link MACOS_PR_SHARDS}
- *   macOS shards; the merge-group runs get {@link MACOS_SHARDS}.
- * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
+ *   ({@link macosDecision}).
+ * @returns {{ buildOs: string[], testMatrix: Array<{ os: string, shard: number, total: number, node: string }>, macosTestMatrix: Array<{ os: string, shard: number, total: number, node: string }> }}
  */
 export function platformMatrix(event, runMacos) {
   const macos = event === 'merge_group' || (event === 'pull_request' && runMacos);
   const buildOs = macos ? ['ubuntu-latest', 'macos-latest'] : ['ubuntu-latest'];
   const shards = (os, total, node) =>
     Array.from({ length: total }, (_, i) => ({ os, shard: i + 1, total, node }));
-  const testMatrix = [
-    ...nodeVersions(event).flatMap((node) => shards('ubuntu-latest', LINUX_SHARDS, node)),
-    ...(macos
-      ? shards(
-          'macos-latest',
-          event === 'pull_request' ? MACOS_PR_SHARDS : MACOS_SHARDS,
-          NODE_FLOOR,
-        )
-      : []),
-  ];
-  return { buildOs, testMatrix };
+  const testMatrix = nodeVersions(event).flatMap((node) =>
+    shards('ubuntu-latest', LINUX_SHARDS, node),
+  );
+  const macosShards = event === 'pull_request' ? MACOS_PR_SHARDS : MACOS_SHARDS;
+  const macosTestMatrix = macos ? shards('macos-latest', macosShards, NODE_FLOOR) : [];
+  return { buildOs, testMatrix, macosTestMatrix };
 }
 
 function git(/** @type {string[]} */ args) {
@@ -288,31 +314,68 @@ function git(/** @type {string[]} */ args) {
   });
 }
 
+/** `macos-tests`: write the test files of a pull request's macOS shards as `args`. */
+function writeMacosTests(/** @type {string} */ base, /** @type {string} */ head) {
+  const lines = (/** @type {string} */ text) => text.split('\n').filter(Boolean);
+  const changed = lines(git(['diff', '--name-only', '--no-renames', base, head]));
+  const added = new Set(
+    lines(git(['diff', '--name-only', '--no-renames', '--diff-filter=A', base, head])),
+  );
+  const files = macosTestFiles(
+    lines(git(['ls-files'])),
+    changed.filter((f) => existsSync(f)),
+    (f) => readFileSync(f, 'utf8'),
+    (f) => (added.has(f) ? '' : git(['show', `${base}:${f}`])),
+  );
+  console.log(`${files.length} Mac-specific or changed test files (T16445):\n${files.join('\n')}`);
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(process.env.GITHUB_OUTPUT, `args=${testFileArgs(files)}\n`);
+  return 0;
+}
+
+/**
+ * Whether the change between two commits is darwin-specific ({@link detectDarwin}).
+ * When git cannot tell, it is.
+ *
+ * @param {string} base - The older commit.
+ * @param {string} head - The newer commit.
+ * @param {readonly string[]} [roots] - Look only at changes inside these directories.
+ * @returns {{ darwin: boolean, reason: string }}
+ */
+export function darwinChange(base, head, roots = []) {
+  const code = roots.length
+    ? roots.flatMap((root) => CODE_PATHSPECS.map((spec) => `${root}/${spec}`))
+    : CODE_PATHSPECS;
+  try {
+    const paths = git(['diff', '--name-only', '--no-renames', base, head, '--', ...roots])
+      .split('\n')
+      .filter(Boolean);
+    const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...code]);
+    return detectDarwin(paths, patch);
+  } catch (err) {
+    return {
+      darwin: true,
+      reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
 function main() {
   const [event = '', base, head] = process.argv.slice(2);
-  let detection = { darwin: false, reason: 'not a pull request' };
-  if (event === 'pull_request') {
-    try {
-      const paths = git(['diff', '--name-only', '--no-renames', base, head])
-        .split('\n')
-        .filter(Boolean);
-      const patch = git(['diff', '-U0', '--no-renames', base, head, '--', ...CODE_PATHSPECS]);
-      detection = detectDarwin(paths, patch);
-    } catch (err) {
-      detection = {
-        darwin: true,
-        reason: `darwin detection failed, so the change counts as darwin-specific: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
+  if (event === 'macos-tests') return writeMacosTests(base, head);
+  const detection =
+    event === 'pull_request'
+      ? darwinChange(base, head)
+      : { darwin: false, reason: 'not a pull request' };
   const labelled = event === 'pull_request' && hasMacosLabel(process.env.PR_LABELS);
   const decision = macosDecision(event, detection.darwin, labelled);
-  const { buildOs, testMatrix } = platformMatrix(event, decision.runMacos);
+  const { buildOs, testMatrix, macosTestMatrix } = platformMatrix(event, decision.runMacos);
   const lines = [
     `darwin=${detection.darwin}`,
     `build_os=${JSON.stringify(buildOs)}`,
     `test_matrix=${JSON.stringify(testMatrix)}`,
-    `node_versions=${JSON.stringify(nodeVersions(event))}`,
+    `macos_test_matrix=${JSON.stringify(macosTestMatrix)}`,
+    `node_versions=${JSON.stringify(nodeVersions(event, 'typecheck'))}`,
     `add_macos_label=${decision.addLabel}`,
   ];
   console.log(`${detection.reason}\n${lines.join('\n')}`);

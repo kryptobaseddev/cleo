@@ -121,6 +121,17 @@ describe('pruneWorktree', () => {
   });
 
   describe('when worktree content or commits are not preserved (T13924)', () => {
+    it('T15353 AC5: names the local merge without a remote, and the push with one', () => {
+      commitIn(addWorktree('T9006'), 'w.ts');
+      const local = pruneWorktree('T9006', repo, { auditLogPath: audit }).error;
+      expect(local).toContain('merge it into the local default branch');
+      expect(local).not.toContain('push');
+      git(repo, 'remote', 'add', 'origin', 'https://example.invalid/r.git');
+      expect(pruneWorktree('T9006', repo, { auditLogPath: audit }).error).toContain(
+        'Commit and push the work',
+      );
+    });
+
     it.each([
       ['a tracked change', (wt: string) => writeFileSync(join(wt, 'a.ts'), 'changed\n')],
       ['an untracked file', (wt: string) => writeFileSync(join(wt, 'new.ts'), 'new\n')],

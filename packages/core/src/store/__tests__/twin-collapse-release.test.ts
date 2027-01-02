@@ -147,6 +147,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   closeBrainDb();
   resetDbState();
   vi.unstubAllEnvs();
@@ -247,7 +248,8 @@ describe('refused before a recovery', () => {
 
   it('a failed audit write refuses the release and restores the pin', async () => {
     collapsedWithoutLoss();
-    writeFileSync(join(projectDir, '.cleo', 'audit'), 'not a directory');
+    // Opening the store records its migrations in this folder, so block the release's own file.
+    mkdirSync(auditPath(), { recursive: true });
     await expect(
       releaseProjectTwinCollapseSnapshot(projectDir, ID, { ...opts(), confirm: true }),
     ).rejects.toThrow();
@@ -267,6 +269,7 @@ describe('released after a recovery, or when nothing needed recovering', () => {
     });
     expect(dry.plan).toMatchObject({ basis: 'recovered', receipts: [receipt?.id], blockers: [] });
     newerBackups(10);
+    vi.setSystemTime(new Date(2027, 0, 2)); // after the stamps of those backups, on any day this runs
     rotateBackupDir(backupDir(), 10, 'migration');
     expect(existsSync(snapshotPath())).toBe(true); // still pinned and referenced
 

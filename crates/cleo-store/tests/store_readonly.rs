@@ -11,7 +11,7 @@ use cleo_store::project::{
 };
 use cleo_store::session::{
     AncestorKind, ProcessRow, classify_ancestor_anchor, is_command_string_shell, program_name,
-    resolve_env_terminal_keys,
+    resolve_env_terminal_keys, resolve_session_readonly_with_hooks,
 };
 use cleo_store::session_status::{SessionStatusRequest, execute_session_status_with_hooks};
 use cleo_store::show::{
@@ -124,7 +124,9 @@ fn seed_migrated_project_db(path: &Path) -> Result<Connection, Box<dyn std::erro
             status TEXT NOT NULL,
             grade_mode INTEGER,
             agent_handle TEXT,
-            agent_identifier TEXT
+            agent_identifier TEXT,
+            started_at TEXT,
+            last_activity TEXT
         );
         CREATE TABLE main.session_terminal_bindings (
             binding_key TEXT PRIMARY KEY,
@@ -289,6 +291,87 @@ fn falls_back_on_structured_or_malformed_acceptance_gates() -> Result<(), Box<dy
 }
 
 #[test]
+fn falls_back_when_a_goal_of_the_task_was_split() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute_batch(
+            r#"INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Split', '', 'pending', 'medium', 'work', 'feature', '2026-12-30T00:00:00.000Z', 0),
+                    ('T2', 'Whole', '', 'pending', 'medium', 'work', 'feature', '2026-12-30T00:00:00.000Z', 0);
+             CREATE TABLE IF NOT EXISTS main.tasks_goal (goal_kind BLOB, run BLOB);
+             INSERT INTO main.tasks_goal (goal_kind, run)
+             VALUES (jsonb('{"kind":"contract","tasks":["T1"]}'), jsonb('{"became":["b"]}')),
+                    (jsonb('{"kind":"contract","tasks":["T2"]}'), jsonb('{"status":"running"}'));"#,
+        )?;
+    }
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let show = |id: &str| {
+        execute_show_with_env(
+            &store,
+            &ShowRequest {
+                raw_task_id: id,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                cleo_dir: &cleo_dir,
+                caller_worktree_root: None,
+            },
+            |_| None,
+        )
+    };
+    assert!(matches!(
+        show("T1"),
+        Err(StoreError::Unsupported("goal-moves"))
+    ));
+    assert!(show("T2").is_ok());
+    Ok(())
+}
+
+#[test]
+fn falls_back_when_the_number_was_two_tasks() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let cleo_dir = dir.path().join(".cleo");
+    std::fs::create_dir_all(&cleo_dir)?;
+    let db_path = cleo_dir.join("cleo.db");
+    {
+        let conn = seed_migrated_project_db(&db_path)?;
+        conn.execute_batch(
+            "INSERT INTO main.tasks_tasks (id, title, description, status, priority, role, scope, created_at, position_version)
+             VALUES ('T1', 'Kept it', '', 'pending', 'medium', 'work', 'feature', '2026-12-21T00:00:00.000Z', 0);
+             CREATE TABLE main.tasks_display_id_aliases (
+                uid TEXT PRIMARY KEY NOT NULL, entity_table TEXT NOT NULL, display_id TEXT NOT NULL,
+                entity_uid TEXT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL
+             );
+             INSERT INTO main.tasks_display_id_aliases (uid, entity_table, display_id, entity_uid, reason, created_at)
+             VALUES ('alias-1', 'tasks_tasks', 'T1', 'other-task', 'collision-remint', '2026-12-21T00:00:00.000Z');",
+        )?;
+    }
+    let store = ProjectStore::open_readonly(&db_path)?;
+    let err = execute_show_with_env(
+        &store,
+        &ShowRequest {
+            raw_task_id: "T1",
+            full: false,
+            field_pointer: None,
+            project_root_display: Some("~/fixture"),
+            cleo_dir: &cleo_dir,
+            caller_worktree_root: None,
+        },
+        |_| None,
+    )
+    .err();
+    assert!(matches!(
+        err,
+        Some(StoreError::Unsupported("sync-number-collision"))
+    ));
+    Ok(())
+}
+
+#[test]
 fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn std::error::Error>>
 {
     let dir = tempfile::tempdir()?;
@@ -317,10 +400,11 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             ("ses_gitlab", "active", None),
             ("ses_ended", "ended", None),
             ("ses_proc", "active", None),
+            ("ses_run", "active", Some("agent-2")),
         ] {
             conn.execute(
-                "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle)
-                 VALUES (?1, ?2, 0, ?3)",
+                "INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_handle, started_at)
+                 VALUES (?1, ?2, 0, ?3, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
                 rusqlite::params![sid, status, handle],
             )?;
         }
@@ -397,6 +481,21 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
                 "ses_proc",
                 1,
             ),
+            (
+                "env:CLAUDE_CODE_SESSION_ID=claude-2|agent:agent-2".to_owned(),
+                "CLAUDE_CODE_SESSION_ID",
+                "agent",
+                "ses_run",
+                1,
+            ),
+            (
+                "harness:claude:99998@Mon Dec 21 00:00:00 2026|env:CLAUDE_CODE_SESSION_ID=claude-2"
+                    .to_owned(),
+                "process",
+                "harness",
+                "ses_run",
+                1,
+            ),
         ];
         for (key, src, kind, sid, by_prov) in bindings {
             conn.execute(
@@ -429,7 +528,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
                     .find(|(ek, _)| *ek == k)
                     .map(|(_, v)| (*v).to_owned())
             },
-            || ancestor,
+            |_| ancestor,
             || {},
         )?;
         let parsed =
@@ -649,13 +748,15 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         run_session(
             None,
             &[
-                ("CLEO_SESSION_ID", "ses_agent"),
-                ("CLEO_AGENT_ID", "agent-1"),
+                // T16276: without its conversation and a program on record, Node may ask for a resume.
+                ("CLEO_SESSION_ID", "ses_run"),
+                ("CLEO_AGENT_ID", "agent-2"),
+                ("CLAUDE_CODE_SESSION_ID", "claude-2"),
             ],
             AncestorKind::None,
         )?
         .as_deref(),
-        Some("ses_agent")
+        Some("ses_run")
     );
     assert!(matches!(
         run_session(
@@ -687,7 +788,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
     assert!(is_command_string_shell("/bin/bash -lc 'cleo show T1'"));
     assert!(!is_command_string_shell("-zsh"));
     assert_eq!(
-        classify_ancestor_anchor(20, &[], &|pid| match pid {
+        classify_ancestor_anchor(20, &[], false, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -703,7 +804,7 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         AncestorKind::Harness
     );
     assert_eq!(
-        classify_ancestor_anchor(20, &[], &|pid| match pid {
+        classify_ancestor_anchor(20, &[], false, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "bash".to_owned(),
@@ -721,8 +822,8 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
 
     // T15661: the launcher's own shell is skipped, a script shell is not.
     // T15662: a shared harness server names no single agent.
-    let under = |harness: &str, launcher_pids: &[u32]| {
-        classify_ancestor_anchor(20, launcher_pids, &|pid| match pid {
+    let walk = |harness: &str, launcher_pids: &[u32], any_harness: bool| {
+        classify_ancestor_anchor(20, launcher_pids, any_harness, &|pid| match pid {
             20 => Some(ProcessRow {
                 ppid: 10,
                 command: "dash".to_owned(),
@@ -736,7 +837,13 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
             _ => None,
         })
     };
+    let under = |harness: &str, launcher_pids: &[u32]| walk(harness, launcher_pids, false);
     assert_eq!(under("kimi-code", &[]), AncestorKind::Shell);
+    // T15876: for a provider key, any harness above a shell may own the key.
+    for harness in ["kimi-code", "opencode serve --service"] {
+        assert_eq!(walk(harness, &[], true), AncestorKind::Harness, "{harness}");
+    }
+    assert_eq!(walk("launchd", &[], true), AncestorKind::None);
     for harness in ["kimi-code", "opencode --standalone", "agy --resume x"] {
         assert_eq!(under(harness, &[20]), AncestorKind::Harness, "{harness}");
     }
@@ -744,6 +851,309 @@ fn terminal_binding_precedence_and_fallbacks_match_node() -> Result<(), Box<dyn 
         assert_eq!(under(server, &[20]), AncestorKind::None, "{server}");
     }
 
+    Ok(())
+}
+
+/// T15876: a caller Node may refuse is never answered natively.
+#[test]
+fn unproven_callers_fall_back_to_node() -> Result<(), Box<dyn std::error::Error>> {
+    const CLAUDE: (&str, &str) = ("CLAUDE_CODE_SESSION_ID", "a");
+    const OTHER: (&str, &str) = ("CLAUDE_CODE_SESSION_ID", "b");
+    const TAB: (&str, &str) = ("TERM_SESSION_ID", "tab");
+    const FRESH: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    const IDLE: &str = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-61 minutes')";
+
+    let dir = tempfile::tempdir()?;
+    let db_path = dir.path().join("cleo.db");
+    let wt = Path::new("/w/T1");
+    let conn = seed_migrated_project_db(&db_path)?;
+    // One session `s` named `alpha`, seen at `seen`, with (key, kind, bound_by_provider) rows.
+    let ask = |env: &[(&str, &str)], worktree: Option<&Path>, ancestor: AncestorKind| {
+        resolve_session_readonly_with_hooks(
+            &conn,
+            std::time::SystemTime::now(),
+            "",
+            worktree,
+            &|k| {
+                env.iter()
+                    .find(|(name, _)| *name == k)
+                    .map(|(_, v)| (*v).to_owned())
+            },
+            &|_| ancestor,
+        )
+        .map(|session| session.bound_session_id)
+        .map_err(|e| e.to_string())
+    };
+    let resolve = |seen: &str,
+                   rows: &[(&str, &str, i64)],
+                   env: &[(&str, &str)],
+                   worktree: Option<&Path>,
+                   ancestor: AncestorKind|
+     -> Result<Result<Option<String>, String>, rusqlite::Error> {
+        conn.execute_batch(&format!(
+            "DELETE FROM main.session_terminal_bindings;
+             DELETE FROM main.tasks_sessions;
+             INSERT INTO main.tasks_sessions (id, status, grade_mode, agent_identifier, started_at)
+             VALUES ('s', 'active', 0, 'alpha', {seen});"
+        ))?;
+        for (key, kind, by_provider) in rows {
+            conn.execute(
+                "INSERT INTO main.session_terminal_bindings VALUES (?1, 'test', ?2, 's', ?3)",
+                rusqlite::params![key, kind, by_provider],
+            )?;
+        }
+        Ok(ask(env, worktree, ancestor))
+    };
+    let own = ("env:CLAUDE_CODE_SESSION_ID=a", "provider", 1);
+    let alpha = ("env:CLAUDE_CODE_SESSION_ID=a|agent:alpha", "agent", 1);
+    let starter = ("env:CLAUDE_CODE_SESSION_ID=a|agent:starter", "agent", 1);
+    let beta = ("env:CLAUDE_CODE_SESSION_ID=a|agent:beta", "agent", 1);
+    let tree = ("worktree:/w/T1", "worktree", 1);
+    let by_id = ("CLEO_SESSION_ID", "s");
+    let program = (
+        "harness:claude:9@Mon|env:CLAUDE_CODE_SESSION_ID=a",
+        "harness",
+        1,
+    );
+    let none = AncestorKind::None;
+
+    // The owner, on every tier, also when idle for a direct binding.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        &'a [(&'a str, &'a str, i64)],
+        &'a [(&'a str, &'a str)],
+        Option<&'a Path>,
+        AncestorKind,
+    );
+    let accepted: &[Case<'_>] = &[
+        (
+            "agent key",
+            IDLE,
+            &[alpha],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha")],
+            None,
+            none,
+        ),
+        ("conversation", IDLE, &[own], &[CLAUDE], None, none),
+        ("worktree", IDLE, &[own, tree], &[CLAUDE], Some(wt), none),
+        ("bare worktree", FRESH, &[tree], &[], Some(wt), none),
+        ("explicit id", IDLE, &[own], &[CLAUDE, by_id], None, none),
+        (
+            "explicit id, its program on record",
+            IDLE,
+            &[own, program],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id nobody ran yet",
+            IDLE,
+            &[],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id, plain script",
+            IDLE,
+            &[own],
+            &[by_id],
+            None,
+            none,
+        ),
+        (
+            "human tab",
+            IDLE,
+            &[("env:TERM_SESSION_ID=tab", "terminal", 0)],
+            &[TAB],
+            None,
+            none,
+        ),
+    ];
+    for (label, seen, rows, env, worktree, ancestor) in accepted {
+        let got = resolve(seen, rows, env, *worktree, *ancestor)?;
+        assert_eq!(got, Ok(Some("s".to_owned())), "{label}");
+    }
+
+    let refused: &[Case<'_>] = &[
+        (
+            "starter under another name",
+            IDLE,
+            &[starter],
+            &[CLAUDE, ("CLEO_AGENT_ID", "starter")],
+            None,
+            none,
+        ),
+        (
+            "crossed agent key",
+            FRESH,
+            &[beta],
+            &[CLAUDE, ("CLEO_AGENT_ID", "beta")],
+            None,
+            none,
+        ),
+        (
+            "other conversation, explicit id",
+            FRESH,
+            &[own],
+            &[OTHER, by_id],
+            None,
+            none,
+        ),
+        (
+            "other conversation, worktree",
+            FRESH,
+            &[own, tree],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        (
+            "other conversation, agent key only",
+            FRESH,
+            &[alpha, tree],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        (
+            "conversation proof row",
+            FRESH,
+            &[
+                ("env:CLAUDE_CODE_SESSION_ID=a|session:s", "provider", 1),
+                tree,
+            ],
+            &[OTHER],
+            Some(wt),
+            none,
+        ),
+        ("idle worktree", IDLE, &[tree], &[], Some(wt), none),
+        (
+            "idle agent tab",
+            IDLE,
+            &[("env:TERM_SESSION_ID=tab", "terminal", 1)],
+            &[TAB],
+            None,
+            none,
+        ),
+        (
+            "idle adopted key",
+            IDLE,
+            &[("env:CLAUDE_CODE_SESSION_ID=a", "provider", 0)],
+            &[CLAUDE],
+            None,
+            none,
+        ),
+        (
+            "maybe another harness",
+            FRESH,
+            &[own],
+            &[CLAUDE],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "unreadable ancestry",
+            FRESH,
+            &[own],
+            &[CLAUDE],
+            None,
+            AncestorKind::Unverifiable,
+        ),
+        (
+            "recorded process",
+            FRESH,
+            &[
+                alpha,
+                (
+                    "harness:claude:9@Mon#agent=alpha|env:CLAUDE_CODE_SESSION_ID=a",
+                    "harness",
+                    1,
+                ),
+            ],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha")],
+            None,
+            none,
+        ),
+        (
+            "explicit id, agent program without a conversation",
+            FRESH,
+            &[own, program],
+            &[by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id and name without a conversation",
+            FRESH,
+            &[alpha],
+            &[("CLEO_AGENT_ID", "alpha"), by_id],
+            None,
+            none,
+        ),
+        (
+            "explicit id and name, own conversation, no program on record",
+            FRESH,
+            &[own, alpha],
+            &[CLAUDE, ("CLEO_AGENT_ID", "alpha"), by_id],
+            None,
+            none,
+        ),
+        (
+            "explicit id, conversation without a program on record",
+            FRESH,
+            &[own],
+            &[CLAUDE, by_id],
+            None,
+            AncestorKind::Harness,
+        ),
+        (
+            "explicit id, only a program on record",
+            FRESH,
+            &[("harness:claude:9@Mon|session:s", "harness", 1)],
+            &[CLAUDE, by_id],
+            None,
+            none,
+        ),
+        (
+            "configured threshold",
+            FRESH,
+            &[tree],
+            &[("CLEO_UNOWNED_AFTER_MINUTES", "1")],
+            Some(wt),
+            none,
+        ),
+    ];
+    for (label, seen, rows, env, worktree, ancestor) in refused {
+        let got = resolve(seen, rows, env, *worktree, *ancestor)?;
+        assert!(got.is_err(), "{label}: {got:?}");
+    }
+
+    // Only an earlier session that is still active disputes the conversation.
+    for (started, status, disputed) in [
+        ("2020-01-01T00:00:00.000Z", "active", true),
+        ("2020-01-01T00:00:00.000Z", "ended", false),
+        ("2999-01-01T00:00:00.000Z", "active", false),
+    ] {
+        // Seeds `s` and clears the rest, so the earlier holder goes in after it.
+        assert_eq!(
+            resolve(IDLE, &[own], &[CLAUDE], None, none)?,
+            Ok(Some("s".to_owned()))
+        );
+        conn.execute(
+            "INSERT INTO main.tasks_sessions (id, status, started_at) VALUES ('lead', ?1, ?2)",
+            [status, started],
+        )?;
+        conn.execute(
+            "INSERT INTO main.session_terminal_bindings
+             VALUES ('env:CLAUDE_CODE_SESSION_ID=a|session:lead', 'test', 'provider', 'lead', 1)",
+            [],
+        )?;
+        let got = ask(&[CLAUDE], None, none);
+        assert_eq!(got.is_err(), disputed, "{started} {status}: {got:?}");
+    }
     Ok(())
 }
 
@@ -1333,6 +1743,18 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
              )",
             [legacy_id],
         )?;
+        conn.execute(
+            "INSERT INTO main.tasks_audit_log (id, action, task_id, session_id, operation, success) VALUES
+             ('a1', 'task_created', 'T1', ?1, NULL, NULL),
+             ('a2', 'task_created', 'T1', ?1, NULL, NULL),
+             ('a3', 'task_completed', 'T2', ?1, NULL, NULL),
+             ('a4', 'task_updated', 'T1', ?1, NULL, NULL),
+             ('a5', 'task_updated', 'T1', ?1, NULL, NULL),
+             ('a6', 'task_created', 'T2', ?1, 'add', NULL),
+             ('a7', 'task_updated', 'T1', ?1, NULL, 1),
+             ('a8', 'task_updated', 'T2', ?2, NULL, NULL)",
+            [active_id, ended_id],
+        )?;
         // Per-session focus in main.tasks_schema_meta (T12535 twin table):
         // active_id points to live T1; ended_id points to stale done T2.
         conn.execute(
@@ -1376,7 +1798,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         },
         now,
         &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-        &|| AncestorKind::None,
+        &|_| AncestorKind::None,
     )?;
     assert_eq!(active_res.exit_code, 0);
     let parsed = OrderedJson::parse(&active_res.stdout)?;
@@ -1396,6 +1818,15 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         extract_by_json_pointer(&parsed, "/data/session/overrideCount"),
         Some(&OrderedJson::uint(3))
     );
+    let stats =
+        extract_by_json_pointer(&parsed, "/data/session/session/stats").ok_or("missing stats")?;
+    assert_eq!(stats.get("tasksCreated"), Some(&OrderedJson::uint(1)));
+    assert_eq!(stats.get("tasksCompleted"), Some(&OrderedJson::uint(1)));
+    assert_eq!(stats.get("tasksUpdated"), Some(&OrderedJson::uint(2)));
+    assert_eq!(
+        stats.get("taskCountCoverage"),
+        Some(&OrderedJson::string("lower-bound"))
+    );
     // Empty arrays are omitted (matching safeParseJsonArray); non-empty notes stay.
     assert_eq!(
         extract_by_json_pointer(&parsed, "/data/session/session/tasksCompleted"),
@@ -1410,6 +1841,29 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         Some(&OrderedJson::string(active_id))
     );
 
+    // A conflicting conversation must never receive the active session's status.
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: None,
+                full: false,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| match k {
+                "CLEO_SESSION_ID" => Some(active_id.to_owned()),
+                "CLAUDE_CODE_SESSION_ID" => Some("different".to_owned()),
+                _ => None,
+            },
+            &|_| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("caller-identity-check"))
+    ));
+
     // 2. Explicit --session on ended row with stale focus pointer (T2 is done).
     let ended_res = execute_session_status_with_hooks(
         &store,
@@ -1423,7 +1877,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         },
         now,
         &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-        &|| AncestorKind::None,
+        &|_| AncestorKind::None,
     )?;
     let parsed_ended = OrderedJson::parse(&ended_res.stdout)?;
     assert_eq!(
@@ -1447,6 +1901,27 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         Some(&OrderedJson::string("done"))
     );
 
+    let journal = cleo_dir.join("session-journals");
+    std::fs::create_dir(&journal)?;
+    assert!(matches!(
+        execute_session_status_with_hooks(
+            &store,
+            &SessionStatusRequest {
+                explicit_session_id: Some(ended_id),
+                full: true,
+                field_pointer: None,
+                project_root_display: Some("~/fixture"),
+                project_root: dir.path(),
+                caller_worktree_root: None,
+            },
+            now,
+            &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
+            &|_| AncestorKind::None,
+        ),
+        Err(StoreError::Unsupported("session-end-memory"))
+    ));
+    std::fs::remove_dir(journal)?;
+
     // 3. Oversized (> 8192 B) session falls back on default, succeeds with --full and --field.
     assert!(matches!(
         execute_session_status_with_hooks(
@@ -1461,7 +1936,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("envelope-byte-cap"))
     ));
@@ -1477,7 +1952,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         },
         now,
         &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-        &|| AncestorKind::None,
+        &|_| AncestorKind::None,
     )?;
     assert!(full_huge.stdout.len() > 9500);
     let field_huge = execute_session_status_with_hooks(
@@ -1492,7 +1967,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
         },
         now,
         &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-        &|| AncestorKind::None,
+        &|_| AncestorKind::None,
     )?;
     assert_eq!(field_huge.stdout, format!("{huge_id}\n"));
 
@@ -1510,7 +1985,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| legacy_id.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("legacy-focus-adopt-write"))
     ));
@@ -1529,7 +2004,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|_| None,
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("unbound-session"))
     ));
@@ -1546,7 +2021,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("invalid-session-id"))
     ));
@@ -1563,7 +2038,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("invalid-session-id"))
     ));
@@ -1580,7 +2055,7 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| active_id.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         ),
         Err(StoreError::Unsupported("session-not-found"))
     ));
@@ -1597,9 +2072,9 @@ fn session_status_covers_bound_active_ended_focus_caps_and_write_guards()
             },
             now,
             &|k| (k == "CLAUDE_CODE_SESSION_ID").then(|| "prov-1".to_owned()),
-            &|| AncestorKind::Harness,
+            &|_| AncestorKind::Harness,
         ),
-        Err(StoreError::Unsupported("harness-record-write-check"))
+        Err(StoreError::Unsupported("provider-harness-check"))
     ));
 
     Ok(())
@@ -1730,7 +2205,7 @@ fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_
             },
             now,
             &|k| (k == "CLEO_SESSION_ID").then(|| sid.to_owned()),
-            &|| AncestorKind::None,
+            &|_| AncestorKind::None,
         )
     };
 
@@ -1798,7 +2273,7 @@ fn session_status_falls_back_on_bare_schema_meta_drain_surrogates_and_unsafe_js_
                 },
                 now,
                 &|k| (k == "CLEO_SESSION_ID").then(|| clean_id.to_owned()),
-                &|| AncestorKind::None,
+                &|_| AncestorKind::None,
             ),
             Err(StoreError::Unsupported("non-pointer-field"))
         ));

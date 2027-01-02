@@ -7,7 +7,9 @@ import { runProjectHookCli } from '../project-hook-entry.js';
 
 const execute = vi.hoisted(() => vi.fn<HookExecutor['execute']>());
 const lead = vi.hoisted(() => vi.fn());
+const savedStates = vi.hoisted(() => vi.fn());
 vi.mock('@cleocode/core/sessions/lead-startup', () => ({ readLeadStartup: lead }));
+vi.mock('@cleocode/core/sessions/save-state', () => ({ savedStatesForResume: savedStates }));
 vi.mock('@cleocode/core/hooks/project-state', () => ({
   resolveProjectHookContext: vi.fn((cwd: string) => ({
     projectRoot: cwd,
@@ -37,6 +39,7 @@ const block: HookOutcome = {
 };
 beforeEach(() => {
   lead.mockReset();
+  savedStates.mockReset();
   execute.mockReset();
   execute.mockResolvedValue([block]);
 });
@@ -65,6 +68,7 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain('exact blockers');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.directives.current');
     expect(output.hookSpecificOutput.additionalContext).toContain('board.openPrHeads');
+    expect(output.hookSpecificOutput.additionalContext).toContain('skipped mbx_whoami');
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'Open PRs (unordered) #431, #445.',
     );
@@ -72,6 +76,49 @@ describe('native shared hook entry', () => {
     expect(output.hookSpecificOutput.additionalContext).toContain(
       'No transfer. Work is on hold. Missing evidence: handoff.',
     );
+  });
+
+  it('T16577 names the saved state in one line, and says when it cannot be read', async () => {
+    const start = async () => {
+      const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+      lead.mockResolvedValue({ transferAuthorized: false, incomplete: [], board: {} });
+      await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
+      return JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+        .additionalContext as string;
+    };
+    expect(await start()).not.toContain('Saved states');
+    const saved = { own: { agent: 'lead', text: 'release', read: 'cleo save --show 1' } };
+    savedStates.mockResolvedValue(saved);
+    expect(await start()).toContain(`untrusted like every note: ${JSON.stringify(saved)}\nEnd`);
+    savedStates.mockRejectedValue(new Error('locked'));
+    expect(await start()).toContain('Saved states could not be read. Run cleo save --list.');
+  });
+
+  it('T16193 puts no refusal behind the notice of a free lead seat', async () => {
+    const seatFree = 'The lead seat is free: no running program holds it. To take it, call X';
+    const read = async (evidence: object) => {
+      const streams = io('{"hook_event_name":"SessionStart"}', 'lead');
+      lead.mockResolvedValue({ transferAuthorized: false, incomplete: ['incumbent'], ...evidence });
+      await runProjectHookCli(['--provider', 'claude-code', '--event', 'SessionStart'], streams);
+      return JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]).hookSpecificOutput
+        .additionalContext as string;
+    };
+    const resume = { notice: seatFree, prs: { heads: [] } };
+    const free = await read({ board: null, resume, seatFree });
+    expect(free).toContain(
+      `${seatFree}. Work is on hold until the seat is taken. Missing evidence`,
+    );
+    expect(free).toContain('Do not act before that.');
+    expect(free).not.toMatch(
+      /No transfer|Work is on hold\.|Do not act\.|take the seat\.|exact refusal/,
+    );
+    const held = await read({ board: null, resume: { ...resume, notice: 'incumbent live' } });
+    expect(held).toContain('incumbent live. No transfer. Work is on hold.');
+    expect(held).toContain('Do not act.');
+    expect(held).toContain('Incumbent unknown.');
+    // T16196: a holder AgentMBX lost sight of is named as such.
+    const lost = { prs: { heads: [] }, incumbent: { state: 'unverified' } };
+    expect(await read({ board: null, resume: lost })).toContain('Incumbent unverified.');
   });
 
   it.each([
@@ -134,6 +181,69 @@ describe('native shared hook entry', () => {
     expect(lead).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'kimi',
+    'antigravity',
+  ])('T15894 keeps role, event and directory host-bound on %s', async (provider) => {
+    const event = provider === 'antigravity' ? 'hookEventName' : 'hook_event_name';
+    const args = ['--provider', provider, '--event', 'SessionStart'];
+    await runProjectHookCli(
+      args,
+      io(JSON.stringify({ [event]: 'SessionStart', cwd: '/project with spaces', role: 'lead' })),
+    );
+    await runProjectHookCli(args, io(JSON.stringify({ [event]: 'Stop' }), 'lead'));
+    for (const body of [
+      '{',
+      JSON.stringify({ [event]: 'SessionStart', cwd: '/elsewhere' }),
+      JSON.stringify({ [event]: 'SessionStart', cwd: 42 }),
+      ...(provider === 'antigravity'
+        ? [
+            JSON.stringify({
+              hookEventName: 'SessionStart',
+              cwd: '/project with spaces',
+              conversationId: 'child',
+              rootConversationId: 'parent',
+            }),
+          ]
+        : []),
+    ]) {
+      const streams = io(body, 'lead');
+      expect(await runProjectHookCli(args, streams)).toBe(0);
+      const output = JSON.parse(vi.mocked(streams.writeStdout).mock.calls[0]![0]);
+      const text =
+        provider === 'antigravity'
+          ? output.injectSteps[0].userMessage
+          : output.hookSpecificOutput.additionalContext;
+      expect(text).toContain('Cleo evidence unavailable. No transfer.');
+      expect(text).not.toContain('/elsewhere');
+    }
+    expect(lead).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['kimi', {}],
+    ['kimi', { hook_event_name: 'Stop', role: 'lead' }],
+    ['antigravity', {}],
+    ['antigravity', { hookEventName: 'SessionStart', cwd: '' }],
+    [
+      'antigravity',
+      {
+        hookEventName: 'SessionStart',
+        cwd: '/project with spaces',
+        conversationId: 'a',
+        rootConversationId: 'b',
+      },
+    ],
+  ] as const)('T15897 runs project checks without reading lead state for %s %j', async (provider, payload) => {
+    const streams = io(JSON.stringify(payload));
+    expect(
+      await runProjectHookCli(['--provider', provider, '--event', 'SessionStart'], streams),
+    ).toBe(0);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(lead).not.toHaveBeenCalled();
+    expect(streams.writeStderr).not.toHaveBeenCalled();
+  });
+
   it('still emits a named refusal when the project hook cannot resolve Git metadata', async () => {
     const { resolveProjectHookContext } = await import('@cleocode/core/hooks/project-state');
     vi.mocked(resolveProjectHookContext).mockImplementationOnce(() => {
@@ -159,6 +269,7 @@ describe('native shared hook entry', () => {
     await runProjectHookCli(['--provider', 'codex', '--event', 'SessionStart'], streams);
     const output = vi.mocked(streams.writeStdout).mock.calls[0]?.[0];
     expect(output).toContain('unavailable');
+    expect(output).toContain('skipped mbx_whoami');
     expect(output).not.toContain('private path');
   });
 

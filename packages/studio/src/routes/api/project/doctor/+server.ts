@@ -139,6 +139,8 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     errorCode: 'E_DOCTOR_FAILED',
     meta: { projectId: body.projectId, path: targetPath },
     cwd: targetPath,
+    // Exit 2 is the verdict "overall: error"; the page shows the report (T16481).
+    okExits: [2],
   });
 
   recordAudit(locals.projectCtx.projectPath, {

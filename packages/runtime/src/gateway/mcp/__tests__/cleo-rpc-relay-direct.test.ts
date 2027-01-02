@@ -614,8 +614,8 @@ describe('createNexusHostGrantSource', () => {
       const g = await okThenFail.src.get();
       expect(g.grant).toBe(SECRET);
       okThenFail.advance(70_000);
-      // Still in date: the failed refresh keeps serving it.
-      expect((await okThenFail.src.get()).grant).toBe(SECRET);
+      // An authority refusal cuts the cache even while the old grant is in date.
+      await expect(okThenFail.src.get()).rejects.toMatchObject({ status: 403 });
       const failing = source([
         {
           status: 401,

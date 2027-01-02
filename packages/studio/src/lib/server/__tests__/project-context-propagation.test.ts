@@ -75,6 +75,10 @@ const OTHER_CTX = {
 // Hook handler import
 // ---------------------------------------------------------------------------
 
+// Sign-in and Host check have their own tests (T16144, access.test.ts).
+vi.mock('$app/environment', () => ({ dev: false }));
+vi.mock('$lib/server/access.js', () => ({ guardAccess: () => undefined }));
+
 interface StubEvent {
   cookies: {
     get: (name: string) => string | undefined;

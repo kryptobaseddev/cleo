@@ -18,7 +18,6 @@
  *   strictness?: 'strict' | 'standard' | 'minimal',
  *   harness?: 'pi' | 'claude-code',
  *   brainBridgeMode?: 'digest' | 'file' | 'disabled',
- *   projectRoot?: string,
  * }
  * ```
  *
@@ -212,8 +211,6 @@ function buildOptions(body: Record<string, unknown>): WizardOptions {
     options.brainBridgeMode = bridgeMode;
   }
 
-  if (typeof body['projectRoot'] === 'string') options.projectRoot = body['projectRoot'];
-
   return options;
 }
 
@@ -226,7 +223,7 @@ function buildOptions(body: Record<string, unknown>): WizardOptions {
  *
  * @task T9427
  */
-export const POST: RequestHandler = async ({ request, params }) => {
+export const POST: RequestHandler = async ({ request, params, locals }) => {
   const name = params.name;
   if (!name || typeof name !== 'string' || !ALLOWED_SECTIONS.has(name as WizardSection)) {
     return json(
@@ -245,7 +242,7 @@ export const POST: RequestHandler = async ({ request, params }) => {
     return json(err('E_VALIDATION', body._parseError), { status: 400 });
   }
 
-  const options = buildOptions(body);
+  const options = { ...buildOptions(body), projectRoot: locals.projectCtx.projectPath };
   const io = new HttpWizardIO();
 
   try {

@@ -524,7 +524,7 @@ Release Protocol                    Artifact Publish Protocol
  9. Generate checksums for all built artifacts
 10. Publish all artifacts sequentially (rollback on failure)
 11. Record provenance (record_release)
-12. Write output file
+12. Record the output with `cleo docs add`
 13. Append manifest entry
 14. Complete task (cleo complete T####)
 15. Return: "Artifact publish complete. Manifest appended to pipeline_manifest."

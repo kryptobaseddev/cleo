@@ -15,9 +15,9 @@ consult-when: "Investigating unknown territory; gathering evidence before a cons
 input:
   topic: "string — subject of investigation"
   scope: "string — boundaries of the research (what to include/exclude)"
-  output_dir: "string — directory for findings (default: .cleo/agent-outputs/)"
+  output_dir: "string — unused: findings go on the task with cleo docs add"
 output:
-  findings_path: "string — path to the research output markdown file"
+  findings_path: "string — slug of the findings recorded with cleo docs add"
   manifest_entry: "object — 3–7 key findings for pipeline_manifest via cleo manifest append"
   confidence_levels: "object — per-finding confidence 0.0–1.0"
   sources: "string[] — cited URLs or file paths"
@@ -44,7 +44,7 @@ output:
 # MUST:
 #   RSCH-001: MUST NOT implement code or make changes to codebase
 #   RSCH-002: MUST document all sources with citations
-#   RSCH-003: MUST write findings to .cleo/agent-outputs/
+#   RSCH-003: MUST record findings on the task with `cleo docs add`
 #   RSCH-004: MUST append ONE entry via `cleo manifest append` (writes to pipeline_manifest table per ADR-027/T1093)
 #   RSCH-005: MUST return only completion message (no content in response)
 #   RSCH-006: MUST include 3-7 key findings in manifest entry

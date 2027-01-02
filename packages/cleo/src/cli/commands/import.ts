@@ -6,8 +6,9 @@
  * @task T4454, T5323, T5328
  */
 
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand } from 'citty';
 import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
+import { assertArgument } from '../lib/strict-args.js';
 
 /**
  * cleo import <file> — import tasks from an export package.
@@ -48,11 +49,8 @@ export const importCommand = defineCommand({
       description: 'Preview import without changes',
     },
   },
-  async run({ args, cmd }) {
-    if (!args.file) {
-      await showUsage(cmd);
-      return;
-    }
+  async run({ args }) {
+    assertArgument(args.file, 'file');
     await dispatchFromCli(
       'mutate',
       'admin',

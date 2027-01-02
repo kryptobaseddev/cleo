@@ -882,8 +882,10 @@ async function assessCoverage(
   coverage: KnowledgeCoverage,
   inventory: NonNullable<KnowledgeCoverage['inventory']>,
 ): Promise<KnowledgeCoverage> {
+  // Once the foreground timer has fired, a lagging wall clock cannot admit another read.
+  const expired = () => coverage.maintenanceState === 'pending' || Date.now() >= deadline;
   const info = getProjectInfoSync(projectRoot);
-  if (Date.now() >= deadline) {
+  if (expired()) {
     markCoveragePending(coverage);
     return coverage;
   }
@@ -891,7 +893,7 @@ async function assessCoverage(
   const listing = new AbortController();
   try {
     const db = await getNexusDb(projectRoot);
-    if (Date.now() >= deadline) {
+    if (expired()) {
       markCoveragePending(coverage);
       return coverage;
     }
@@ -931,7 +933,7 @@ async function assessCoverage(
         coverage.capabilities.unassessedFiles = sourceFiles.length;
         coverage.capabilities.excludedFiles = assessment.files.length - sourceFiles.length;
       }
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
@@ -1046,7 +1048,7 @@ async function assessCoverage(
         coverage.nextAction = 'cleo nexus status';
       }
       for (const file of assessment.files) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }
@@ -1070,7 +1072,7 @@ async function assessCoverage(
       verified = openVerifiedContent(sourceRoot);
       const ownedPrefix = sourceRoot.endsWith(sep) ? sourceRoot : sourceRoot + sep;
       for (const file of sourceFiles) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }
@@ -1119,7 +1121,7 @@ async function assessCoverage(
               const content = await fs.readFile(absolute, {
                 signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
               });
-              if (Date.now() >= deadline) {
+              if (expired()) {
                 markCoveragePending(coverage);
                 return coverage;
               }
@@ -1155,7 +1157,7 @@ async function assessCoverage(
           }
           if (changed) inventory.changed++;
         } catch (error) {
-          if (Date.now() >= deadline) {
+          if (expired()) {
             markCoveragePending(coverage);
             return coverage;
           }
@@ -1184,7 +1186,7 @@ async function assessCoverage(
         inventory.completed++;
         inventory.unassessed--;
       }
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
@@ -1206,12 +1208,12 @@ async function assessCoverage(
             'Unindexed files exist in the configured source root.',
           );
       } catch {
-        if (Date.now() >= deadline) markCoveragePending(coverage);
+        if (expired()) markCoveragePending(coverage);
         else recordKnowledgeGap(coverage, 'partial', 'Unindexed-file detection was unavailable.');
       } finally {
         clearTimeout(timer);
       }
-      if (Date.now() >= deadline) markCoveragePending(coverage);
+      if (expired()) markCoveragePending(coverage);
       coverage.evidence.push({
         id: 'graph_assessment',
         projectId: coverage.projectId,
@@ -1238,7 +1240,7 @@ async function assessCoverage(
     // Legacy graph paths are relative to the project root.
     bindScopeRoots(coverage, root, root);
     for (const file of legacyFiles) {
-      if (Date.now() >= deadline) {
+      if (expired()) {
         markCoveragePending(coverage);
         return coverage;
       }
@@ -1271,7 +1273,7 @@ async function assessCoverage(
           coverage.reasons.push(`Index timestamp is missing or invalid: ${file.filePath}`);
         } else {
           const stat = await fs.stat(absolute);
-          if (Date.now() >= deadline) {
+          if (expired()) {
             markCoveragePending(coverage);
             return coverage;
           }
@@ -1287,7 +1289,7 @@ async function assessCoverage(
           }
         }
       } catch (error) {
-        if (Date.now() >= deadline) {
+        if (expired()) {
           markCoveragePending(coverage);
           return coverage;
         }

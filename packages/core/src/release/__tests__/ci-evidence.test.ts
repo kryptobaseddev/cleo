@@ -833,6 +833,37 @@ describe('resolveCiEvidenceAtom', () => {
     expect(!r.ok && r.reason).toMatch(/PR #42 does not cite task T999 and T999 declares no files/);
   });
 
+  it('T16532: reads the PR again when only its cached text does not name the task', async () => {
+    writeContext(optedIn);
+    const reads: boolean[] = [];
+    const run = (body: string) =>
+      resolve({
+        context: context('T999'),
+        resolvePr: async (_n, _roots, reread) => {
+          reads.push(reread);
+          return { ...merged, cacheHit: !reread, body: reread ? body : '' };
+        },
+      });
+    const linked = await run('Closes: T999 AC1');
+    expect(linked.ok, JSON.stringify(linked)).toBe(true);
+    expect((await run('')).ok).toBe(false);
+    expect(reads).toEqual([false, true, false, true]);
+
+    // A failed second reading leaves the cached copy's refusal standing.
+    const offline = await resolve({
+      context: context('T999'),
+      resolvePr: async (_n, _roots, reread) =>
+        reread
+          ? { ok: false, codeName: 'E_EVIDENCE_TOOL_FAILED', reason: 'gh is offline' }
+          : { ...merged, cacheHit: true, body: '' },
+    });
+    expect(offline).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/does not cite task T999[\s\S]*gh is offline/),
+    });
+    expect(!offline.ok && offline.codeName).not.toBe('E_EVIDENCE_TOOL_FAILED');
+  });
+
   it('ci:<component>@<integration> links the task through the component PR (T12671)', async () => {
     writeContext(optedIn);
     const viewed: number[] = [];

@@ -44,7 +44,7 @@ import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { derivedStatusSqlAt } from '@cleocode/core/store/task-claim';
 import { listTasks } from '@cleocode/core/tasks/list';
 import type { RecentTaskRow } from '$lib/components/tasks';
-import { getTasksDb } from '$lib/server/db/connections.js';
+import { closeDbHandle, getTasksDb } from '$lib/server/db/connections.js';
 import { type ExplorerBundle, loadExplorerBundle } from '$lib/server/tasks/explorer-loader.js';
 import type { PageServerLoad } from './$types';
 
@@ -499,7 +499,7 @@ export function _computeDashboardStats(db: EpicProgressDbLike): DashboardStats {
 
   const countByType = db
     .prepare(
-      `SELECT type, COUNT(*) as cnt FROM tasks_tasks WHERE status != 'archived' GROUP BY type`,
+      `SELECT COALESCE(type, 'task') AS type, COUNT(*) as cnt FROM tasks_tasks WHERE status != 'archived' GROUP BY 1`,
     )
     .all() as Array<{ type: string; cnt: number }>;
 
@@ -616,5 +616,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
   } catch {
     const explorer = await explorerPromise;
     return { stats: null, recentTasks: [], epicProgress: [], filters, explorer };
+  } finally {
+    closeDbHandle(db);
   }
 };

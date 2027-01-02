@@ -2,7 +2,7 @@
 # install.sh — one-line installer for @cleocode/cleo
 #
 # Usage (preferred — batteries-included curl pipe):
-#   curl -fsSL https://raw.githubusercontent.com/kryptobaseddev/cleocode/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/kryptobaseddev/cleo/main/scripts/install.sh | sh
 #
 # Local invocation (for --dry-run testing or CI):
 #   sh scripts/install.sh [OPTIONS]
@@ -302,9 +302,9 @@ else
     error "cleo not found in PATH after install."
     error "Your global bin directory may not be in PATH."
     error ""
-    error "Find your npm global bin with:  npm bin -g"
+    error "Find your npm global prefix with:  npm prefix -g"
     error "Then add it to your shell's PATH (in ~/.bashrc or ~/.zshrc):"
-    error "  export PATH=\"\$(npm bin -g):\$PATH\""
+    error "  export PATH=\"\$(npm prefix -g)/bin:\$PATH\""
     error ""
     error "After updating PATH, open a new terminal and run: cleo --version"
     exit 1

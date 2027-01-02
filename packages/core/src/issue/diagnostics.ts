@@ -9,7 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { findOnPath } from '@cleocode/paths';
 import { getCleoHome } from '../paths.js';
@@ -82,7 +82,30 @@ export function collectDiagnostics(): Record<string, string> {
 }
 
 /**
- * Format diagnostics as markdown table.
+ * The kind of installation a `cleo` location belongs to. A public issue names
+ * only this, never the location, which can contain the user name (T16064).
+ *
+ * @param location - Path of the `cleo` executable, empty when none was found.
+ * @returns `mise`, `Homebrew`, `npm` or `other`.
+ * @task T16064
+ */
+export function installKind(location: string): 'mise' | 'Homebrew' | 'npm' | 'other' {
+  let target = '';
+  try {
+    target = realpathSync(location);
+  } catch {
+    // Not on disk: judge the path as given.
+  }
+  const paths = `${location}\n${target}`.replaceAll('\\', '/');
+  if (paths.includes('/mise/')) return 'mise';
+  // npm under Homebrew's Node lives in /opt/homebrew too; only a Cellar keg is a formula.
+  if (paths.includes('/Cellar/cleo')) return 'Homebrew';
+  if (/\/node_modules\/|\/npm\//.test(paths)) return 'npm';
+  return 'other';
+}
+
+/**
+ * Format diagnostics as the markdown table of a public issue: no path in it (T16064).
  */
 export function formatDiagnosticsTable(diag: Record<string, string>): string {
   const rows = [
@@ -92,9 +115,9 @@ export function formatDiagnosticsTable(diag: Record<string, string>): string {
     `| CLEO | ${diag.cleoVersion} |`,
     `| Node.js | ${diag.nodeVersion} |`,
     `| OS | ${diag.os}${diag.arch ? ` (${diag.arch})` : ''} |`,
-    `| Shell | ${diag.shell} |`,
+    `| Shell | ${diag.shell?.split(/[\\/]/).pop()} |`,
     `| gh CLI | ${diag.ghVersion} |`,
-    `| Install | ${diag.installLocation} |`,
+    `| Install | ${installKind(diag.installLocation ?? '')} |`,
   ];
   return rows.join('\n');
 }

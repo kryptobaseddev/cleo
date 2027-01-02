@@ -27,7 +27,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse as parseYaml } from 'yaml';
 import {
   freeMemoryFraction,
@@ -68,6 +68,26 @@ describe('the hang reporter', () => {
     const state = JSON.parse(readFileSync(process.env.VITEST_HANG_STATE, 'utf8'));
     expect(state.running.map((x) => x.file)).toEqual(['b.test.ts']);
     expect(typeof state.running[0].startedAt).toBe('number');
+  });
+
+  it('records the whole worker time of a file, imports and hooks included', () => {
+    const out = path.join(dir, 'durations.json');
+    process.env.VITEST_FILE_DURATIONS = out;
+    vi.useFakeTimers();
+    try {
+      const mod = { moduleId: '/repo/a.test.ts', relativeModuleId: 'a.test.ts' };
+      const r = new HangStateReporter();
+      r.onTestModuleQueued(mod);
+      vi.advanceTimersByTime(1000);
+      r.onTestModuleStart(mod);
+      vi.advanceTimersByTime(60_000);
+      r.onTestModuleEnd(mod);
+      r.onTestRunEnd();
+      expect(JSON.parse(readFileSync(out, 'utf8'))).toEqual({ '/repo/a.test.ts': 61_000 });
+    } finally {
+      vi.useRealTimers();
+      delete process.env.VITEST_FILE_DURATIONS;
+    }
   });
 
   it('writes nothing, and does not throw, without a state file', () => {

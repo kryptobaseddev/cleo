@@ -78,16 +78,28 @@ async function inspectCheckout(entry: WorktreeRecoveryEntry, deadline: number) {
  * leaves the corresponding fields null and identifies the missing check in unassessed.
  *
  * @param root - Main checkout of the repository to inspect.
+ * @param options - `waitMs`: longest total wait; `select`: inspect only these checkouts, in this order.
  * @returns All registered checkouts, summary counts and elapsed milliseconds. Failed probes are listed per checkout.
  * @example
  * ```ts
  * const { summary } = await auditWorktrees(process.cwd());
  * ```
  */
-export async function auditWorktrees(root: string) {
+export async function auditWorktrees(
+  root: string,
+  options: {
+    waitMs?: number;
+    select?: (
+      checkouts: Awaited<ReturnType<typeof readResumeCheckouts>>['checkouts'],
+    ) => typeof checkouts;
+  } = {},
+) {
   const start = Date.now();
-  const deadline = start + 30_000;
-  const [{ checkouts }, raw] = await Promise.all([readResumeCheckouts(root), readResumeRefs(root)]);
+  const deadline = start + (options.waitMs ?? 30_000);
+  const [{ checkouts }, raw] = await Promise.all([
+    readResumeCheckouts(root, deadline),
+    readResumeRefs(root, deadline),
+  ]);
   const { heads, upstream } = parseResumeRefs(raw);
   const commits = new Map<string, Promise<string[] | null>>();
   async function localOnly(tips: string[]) {
@@ -99,7 +111,7 @@ export async function auditWorktrees(root: string) {
   }
 
   const worktrees = await runWithConcurrency(
-    checkouts,
+    options.select?.(checkouts) ?? checkouts,
     8,
     async (tree): Promise<WorktreeRecoveryEntry> => {
       const { head } = tree;
@@ -147,5 +159,11 @@ export async function auditWorktrees(root: string) {
     incomplete: worktrees.filter((t) => t.unassessed.length).length,
     command: 'cleo doctor worktrees',
   };
-  return { summary, worktrees, durationMs: Date.now() - start };
+  return {
+    summary,
+    worktrees,
+    registered: checkouts.length,
+    hasRemote: [...heads.keys()].some((ref) => ref.startsWith('refs/remotes/')),
+    durationMs: Date.now() - start,
+  };
 }

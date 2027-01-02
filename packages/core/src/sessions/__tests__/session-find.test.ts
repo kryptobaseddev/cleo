@@ -9,7 +9,11 @@
 import type { Session } from '@cleocode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DataAccessor } from '../../store/data-accessor.js';
+import { sessionsHeldByBindings } from '../../store/session-store.js';
 import { findSessions } from '../find.js';
+import { LEAD_CHECKPOINT_KEY } from '../lead-checkpoint.js';
+
+vi.mock('../../store/session-store.js', () => ({ sessionsHeldByBindings: vi.fn() }));
 
 vi.mock('../../store/data-accessor.js', () => ({
   getAccessor: vi.fn(),
@@ -36,6 +40,7 @@ function makeSession(overrides: Partial<Session> & { id: string }): Session {
 function mockAccessor(sessions: Session[]): DataAccessor {
   return {
     loadSessions: vi.fn().mockResolvedValue(sessions),
+    getMetaValue: vi.fn().mockResolvedValue(null),
   } as unknown as DataAccessor;
 }
 
@@ -144,6 +149,127 @@ describe('findSessions (T5119)', () => {
 
     expect(result).toHaveLength(1);
     expect(result[0]!.name).toBe('Beta');
+  });
+
+  it('finds a named agent before limiting and distinguishes its child from an older lead (T16307)', async () => {
+    const parent = makeSession({
+      id: 'original',
+      name: 'project-lead restart',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const child = makeSession({
+      id: 'child',
+      name: 'Intake cleanup',
+      agentHandle: 'project-lead',
+      parentSessionId: parent.id,
+      startedAt: '2026-01-02T00:00:00Z',
+    });
+    const accessor = mockAccessor([
+      makeSession({ id: 'other', agentHandle: 'project-lead-review' }),
+      makeSession({ id: 'past', status: 'ended', agentIdentifier: 'project-lead' }),
+      child,
+      parent,
+    ]);
+    vi.mocked(getTaskAccessor).mockResolvedValue(accessor);
+    const lookup = { status: 'active', query: 'project-lead' };
+    const matches = await findSessions(MOCK_ROOT, lookup);
+    expect(matches.map((row) => row.id)).toEqual(['child', 'original']);
+    expect(matches[0]).toMatchObject({ parentSessionId: 'original', agentHandle: 'project-lead' });
+    expect(matches[1]).not.toHaveProperty('parentSessionId');
+    expect(await findSessions(MOCK_ROOT, { ...lookup, limit: 1 })).toEqual([matches[0]]);
+    expect(await findSessions(MOCK_ROOT, { ...lookup, status: 'ended' })).toMatchObject([
+      { id: 'past', agentIdentifier: 'project-lead' },
+    ]);
+    expect(accessor.loadSessions).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'active', newestStarted: {}, lean: true }),
+    );
+  });
+
+  it('identifies the checkpoint parent before limiting a named search, without conferring authority (T16477)', async () => {
+    const parent = makeSession({
+      id: 'original',
+      name: 'project-lead work',
+      startedAt: '2026-01-01T00:00:00Z',
+    });
+    const child = makeSession({
+      id: 'child',
+      name: 'Intake',
+      agentHandle: 'project-lead',
+      parentSessionId: parent.id,
+      startedAt: '2026-01-02T00:00:00Z',
+    });
+    const accessor = mockAccessor([child, parent]);
+    vi.mocked(getTaskAccessor).mockResolvedValue(accessor);
+    const lookup = { query: 'project-lead', status: 'active' };
+    const checkpoint = {
+      version: 1,
+      phase: 'active',
+      sessionId: parent.id,
+      agent: null,
+      taskId: null,
+      officeEpoch: null,
+      at: new Date().toISOString(),
+      externalAt: null,
+      intent: null,
+      tasks: [],
+      prs: [],
+      workers: [],
+      jobs: [],
+      mail: [],
+      openPrHeads: [],
+      warnings: [],
+      omitted: { tasks: 0, prs: 0, workers: 0, jobs: 0, mail: 0, openPrHeads: 0 },
+    };
+    const query = () => findSessions(MOCK_ROOT, { ...lookup, limit: 1 });
+    const meta = vi.mocked(accessor.getMetaValue);
+    vi.mocked(sessionsHeldByBindings).mockResolvedValue(
+      new Map([[parent.id, 'live-harness' as const]]),
+    );
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await query()).toMatchObject([
+      {
+        id: parent.id,
+        leadCheckpoint: { sessionId: parent.id, state: 'recorded', transferAuthorized: false },
+      },
+    ]);
+    expect(meta).toHaveBeenCalledWith(LEAD_CHECKPOINT_KEY);
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await findSessions(MOCK_ROOT, lookup)).toMatchObject([
+      { id: parent.id },
+      { id: child.id, parentSessionId: parent.id },
+    ]);
+    for (const record of [
+      null,
+      {},
+      { ...checkpoint, phase: 'ending' },
+      { ...checkpoint, sessionId: 'other' },
+      { ...checkpoint, at: '2026-01-01T09:00:00Z' },
+    ]) {
+      meta.mockResolvedValueOnce(record);
+      const [first] = await query();
+      expect(first).toMatchObject({
+        id: child.id,
+        leadCheckpoint: { state: 'unconfirmed', transferAuthorized: false },
+      });
+      expect(JSON.stringify(first)).not.toContain('other');
+    }
+    meta.mockResolvedValueOnce(checkpoint).mockResolvedValueOnce(checkpoint.at);
+    expect(await query()).toMatchObject([
+      { id: child.id, leadCheckpoint: { state: 'unconfirmed' } },
+    ]);
+    vi.mocked(sessionsHeldByBindings).mockResolvedValue(new Map());
+    meta.mockResolvedValueOnce(checkpoint);
+    expect(await query()).toMatchObject([
+      { id: child.id, leadCheckpoint: { sessionId: parent.id, state: 'unconfirmed' } },
+    ]);
+    meta.mockClear();
+    await findSessions(MOCK_ROOT, { status: 'active' });
+    await findSessions(MOCK_ROOT, { query: 'Intake' });
+    expect((await findSessions(MOCK_ROOT, { query: 'i' })).map((row) => row.id)).toEqual([
+      child.id,
+      parent.id,
+    ]);
+    expect(meta).not.toHaveBeenCalled();
   });
 
   it('applies limit', async () => {

@@ -84,7 +84,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   },
   {
     name: 'agent',
-    description: 'Agent lifecycle, credentials, and messaging',
+    description: 'Agent lifecycle and credentials',
     dispatches: [],
     load: async () => (await import('../commands/agent.js')).agentCommand as CommandDef,
   },
@@ -234,7 +234,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'claim',
     description:
-      "Take, renew (--renew) or override (--take-over expired, --force-claim live) your session's leased claim on a task",
+      "Take, renew (--renew) or override (--take-over expired lease or ended or dead holder, --force-claim live holder) your session's leased claim on a task",
     dispatches: ['tasks.claim', 'tasks.claim.show'],
     load: async () => (await import('../commands/claim.js')).claimCommand as CommandDef,
   },
@@ -462,7 +462,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'agentmbx',
     description:
-      "Report the host's AgentMBX install against CLEO's tested range, with agentmbx doctor --json embedded as reported (read-only).",
+      "Only checks the host's AgentMBX installation against CLEO's tested range (read-only, agentmbx doctor --json embedded). Mail is read and sent with the mbx tools of your harness; a shell can send with agentmbx send.",
     dispatches: [],
     load: async () =>
       (await import('../commands/doctor-agentmbx.js')).doctorAgentMbxCommand as CommandDef,
@@ -884,7 +884,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'goal',
     description:
-      'Draft a goal/v1 contract from task ACs, review and start it, close a run, install CLEO Goal or show status.',
+      'Draft a goal/v1 contract from task ACs, review and start it, close a run, resume or end a goal, install CLEO Goal, show status or manage durable external waits.',
     dispatches: [],
     load: async () => (await import('../commands/goal.js')).goalCommand as CommandDef,
   },
@@ -939,7 +939,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'hook',
     description:
-      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start --provider <harness>',
+      'Agent-harness hooks installed by cleo init/upgrade; stdout is the harness hook protocol, not LAFS: cleo hook heavy-command|ask-enforce|stop|session-end|subagent-start|side-file --provider <harness>',
     dispatches: [],
     load: async () => (await import('../commands/hook.js')).hookCommand as CommandDef,
   },
@@ -1058,7 +1058,15 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'llm',
     description: 'Manage LLM credentials, role profiles, and resolver diagnostics',
-    dispatches: ['llm.add'],
+    dispatches: [
+      'llm.add',
+      'llm.list',
+      'llm.profile',
+      'llm.remove',
+      'llm.test',
+      'llm.use',
+      'llm.whoami',
+    ],
     load: async () => (await import('../commands/llm.js')).llmCommand as CommandDef,
   },
   {
@@ -1070,7 +1078,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'login',
     description:
-      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also links AgentMBX to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
+      'Log in to a Cleo Nexus account (cleo login nexus: device code, --api-url, --no-browser) or to an LLM provider, binding a usable profile in one step. The picker lists the Cleo Nexus account first, then the providers. Without a terminal and no target, cleo login signs in to Cleo Nexus (an agent needs no extra word); the picker and every prompt need stdin and stderr on a terminal; with stdin on a terminal but stderr redirected (cleo login 2>log) a person may be there who cannot see the question, so the run links nothing and only prints the next commands. After a Cleo Nexus sign-in inside an unlinked CLEO project it links the project and backs it up: a terminal is asked, --yes or a non-interactive run (an agent) does it, a restore over this copy is never done unasked, and CI only prints the next command; outside a project it lists your projects with the cleo cloud restore command for each. A Cleo Nexus sign-in also sets up the bundled AgentMBX where there is none (asked on a terminal, in CI only with --yes) and links it to the same account (a short-lived Nexus assertion handed to agentmbx login --from-cleo on stdin; a failure there only warns). For a provider it picks an auth method (browser OAuth or API key), selects a model, binds it, and validates the binding. cleo auth login and cleo llm login resolve to this same flow. Prompts/URLs go to stderr; the result is a human line on a terminal or a JSON envelope when piped / --json.',
     dispatches: [],
     load: async () => (await import('../commands/login.js')).loginCommand as CommandDef,
   },
@@ -1084,7 +1092,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'maintain',
     description:
-      'Run one bounded BRAIN maintenance pass across every registered project: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.',
+      "Check the integrity of CLEO itself and of every registered project store. Restores CLEO's own shipped schema and template files, with a backup, and reports everything else with its fix command. Changes no memory; this is what the scheduler runs. With --consolidate, run one bounded BRAIN maintenance pass instead: per store, take its dream lock, shared with every dream entry (a concurrent run skips it with E_MAINTAIN_LOCKED), record an attempt row before any change, run the reversible consolidation and close the attempt with success or a named failure. Never deletes from synced tables and never runs brain compact or purges.",
     dispatches: [],
     load: async () => (await import('../commands/maintain.js')).maintainCommand as CommandDef,
   },
@@ -1112,6 +1120,9 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description:
       'BRAIN memory operations (patterns, learnings, decisions — use decision-store/-find for architectural decisions; usage-report for explicit application)',
     dispatches: [
+      'memory.backfill.approve',
+      'memory.backfill.rollback',
+      'memory.backfill.run',
       'memory.code.auto-link',
       'memory.code.for-memory',
       'memory.code.links',
@@ -1119,6 +1130,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.decision.find',
       'memory.decision.get',
       'memory.decision.store',
+      'memory.diary',
+      'memory.diary.write',
       'memory.digest',
       'memory.doctor',
       'memory.fetch',
@@ -1133,14 +1146,19 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
       'memory.graph.trace',
       'memory.learning.find',
       'memory.learning.store',
+      'memory.lesson.replace',
+      'memory.lesson.retire',
+      'memory.lessons',
       'memory.link',
       'memory.llm-status',
       'memory.observe',
       'memory.pattern.find',
       'memory.pattern.store',
       'memory.pending-verify',
+      'memory.precompact-flush',
       'memory.reason.similar',
       'memory.reason.why',
+      'memory.recent',
       'memory.search.hybrid',
       'memory.timeline',
       'memory.usage.report',
@@ -1180,7 +1198,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'next',
     description: 'Suggest next task to work on based on priority and dependencies',
-    dispatches: ['tasks.next'],
+    dispatches: ['tasks.next', 'tasks.plan'],
     load: async () => (await import('../commands/next.js')).nextCommand as CommandDef,
   },
   {
@@ -1332,8 +1350,8 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'plan',
     description:
-      'Task prioritization view: in-progress epics, ready tasks, blocked tasks, open bugs with scoring. Use when deciding what to work on next.',
-    dispatches: ['tasks.plan'],
+      'Show the plans of this project with state, progress, people and next step; open one by task, slug or words; save one from stdin (plan save); make its goal (plan start); work on one together (plan join|leave|handoff|done). What to work on next is: cleo next --all',
+    dispatches: ['docs.add', 'tasks.plans'],
     load: async () => (await import('../commands/plan.js')).planCommand as CommandDef,
   },
   {
@@ -1492,7 +1510,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'resume',
     description:
-      "The lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
+      "Your last saved state first (cleo save). Then the lead's typed handoff in a few KB when the project has one: next action, holds, blockers, PR, directives and tasks in flight. ",
     dispatches: [],
     load: async () => (await import('../commands/resume.js')).resumeCommand as CommandDef,
   },
@@ -1505,7 +1523,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'review',
     description:
-      'Independent per-criterion PR review by a non-author, bound to the PR head (packet | verdict | add | check | request | dispatch | link | refresh | links)',
+      'Independent per-criterion review by a non-author, bound to a PR head or local evidence (packet | verdict | add | check | request | dispatch | link | refresh | links)',
     dispatches: [],
     load: async () => (await import('../commands/review.js')).reviewCommand as CommandDef,
   },
@@ -1545,6 +1563,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/saga.js')).sagaCommand as CommandDef,
   },
   {
+    name: 'save',
+    description:
+      'Save your whole present state in one step: what runs, what is next, what binds you. Any text, no session needed. The next save replaces it and keeps the history',
+    dispatches: [],
+    load: async () => (await import('../commands/save.js')).saveCommand as CommandDef,
+  },
+  {
     name: 'schema',
     description: 'Introspect a CLEO operation: show params, types, enums, and declared gates',
     dispatches: [],
@@ -1578,7 +1603,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'service',
     description: 'Connect, list, revoke, and inspect service-vault credentials (github, google, …)',
-    dispatches: [],
+    dispatches: ['service.connect', 'service.list', 'service.revoke', 'service.status'],
     load: async () => (await import('../commands/service.js')).serviceCommand as CommandDef,
   },
   {
@@ -1747,6 +1772,13 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     load: async () => (await import('../commands/token.js')).tokenCommand as CommandDef,
   },
   {
+    name: 'trace',
+    description:
+      'Show in one call what belongs to a task, criterion, goal or plan of this project, both ways: its tasks, criteria with what proves them, goals and plans, also across a split or combine. Read-only.',
+    dispatches: [],
+    load: async () => (await import('../commands/trace.js')).traceCommand as CommandDef,
+  },
+  {
     name: 'transcript',
     description: 'Transcript lifecycle management: scan, extract, and prune session transcripts',
     dispatches: [],
@@ -1788,7 +1820,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
   {
     name: 'workgraph',
     description: 'PM-Core V2 WorkGraph operations — validate, apply, plan, structure, status',
-    dispatches: [],
+    dispatches: ['tasks.completion.evaluate', 'tasks.frontier', 'tasks.rollup'],
     load: async () => (await import('../commands/workgraph.js')).workgraphCommand as CommandDef,
   },
   {
@@ -1796,6 +1828,7 @@ export const COMMAND_TOOL_INDEX: readonly CommandToolIndexEntry[] = [
     description: 'Inspect and manage CLEO-attached git worktrees. ',
     dispatches: [
       'worktree.adopt',
+      'worktree.create',
       'worktree.destroy',
       'worktree.forceUnlock',
       'worktree.list',

@@ -200,6 +200,30 @@ export function isServingConnection(): boolean {
   return connectionHandleStore.getStore() !== undefined;
 }
 
+/** Set per dispatched request: whether its answer stays on this computer (T16683). */
+const localAnswerStore = new AsyncLocalStorage<boolean>();
+
+/**
+ * Run a request, and say whether its answer stays on this computer.
+ *
+ * @param local - `true` only for a request of the CLI itself.
+ * @param fn - The request.
+ * @returns What it returns.
+ */
+export function runWithAnswerScope<T>(local: boolean, fn: () => T): T {
+  return localAnswerStore.run(local, fn);
+}
+
+/**
+ * Whether the answer stays on this computer, so that it may name other projects and their
+ * folders. A caller over a host is bound to one project. Nothing said means no.
+ *
+ * @returns `true` inside a request of the CLI.
+ */
+export function isForThisComputer(): boolean {
+  return localAnswerStore.getStore() === true;
+}
+
 /**
  * Test-only: clear every connection binding.
  *

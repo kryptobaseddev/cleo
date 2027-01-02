@@ -98,6 +98,14 @@ const GATED_WORKFLOWS = [
   },
 ];
 
+/**
+ * Jobs that only report and never fail, so the aggregate must not wait for
+ * them (T16270): each `needs:` hop queues once more behind every PR's jobs.
+ */
+const REPORT_ONLY_JOBS = {
+  'flaky-quarantine': 'files issues on main; a `gh` error is a warning (T13145)',
+};
+
 /** Workflows whose own check is a required context in branch protection. */
 const REQUIRED_CONTEXT_WORKFLOWS = ['.github/workflows/ci.yml'];
 
@@ -108,8 +116,6 @@ const REQUIRED_CONTEXT_WORKFLOWS = ['.github/workflows/ci.yml'];
 const ADVISORY_WORKFLOWS = {
   '.github/workflows/cleo-supervisor-prebuild.yml':
     'its 5-target build is covered on PRs by cleo-supervisor smoke (called from ci.yml); release.yml calls it on a release tag and attaches the binaries itself (T14179)',
-  '.github/workflows/release-readiness.yml':
-    'the full `cleo doctor release-readiness` preflight (needs a build); its gating part, changeset parsing, runs in required CI as the Changeset Lint job (T13281)',
   '.github/workflows/docs-reingest.yml': 'runs after a PR merges (docs re-ingest), not a gate',
   '.github/workflows/worktree-cleanup.yml': 'runs after a PR merges (worktree cleanup), not a gate',
   '.github/workflows/merge-close.yml':
@@ -217,7 +223,9 @@ function validateWorkflow(entry) {
   const siblings = jobIds.filter((j) => j !== aggId);
   const declaredNeeds = normalizeNeeds(aggJob.needs);
 
-  const missing = siblings.filter((s) => !declaredNeeds.includes(s));
+  const missing = siblings.filter(
+    (s) => !declaredNeeds.includes(s) && !Object.hasOwn(REPORT_ONLY_JOBS, s),
+  );
   for (const m of missing) {
     violations.push(
       `aggregate job '${aggId}' does not 'needs:' sibling job '${m}' — every job must gate the merge bar`,

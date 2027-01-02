@@ -35,6 +35,7 @@ import { eq } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
 import { CleoError } from '../errors.js';
 import { getLogger } from '../logger.js';
+import { forgetReleasedContent } from './backup-sidecar.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 // T11521: dual-scope chokepoint — all tasks.db opens now flow through here.
 // openDualScopeDb manages the DatabaseSync lifecycle, pragmas, and migrations
@@ -53,6 +54,7 @@ import {
   ensureColumns,
   isSqliteBusy,
   migrateWithRetry,
+  prefetchTableColumns,
   reconcileJournal,
   requiredColumnsPresent,
   tableExists,
@@ -472,6 +474,11 @@ export async function autoRecoverFromBackup(
 
         // Rename in place — on the same filesystem this is atomic
         renameSync(tempPath, dbPath);
+        try {
+          forgetReleasedContent(dirname(newestBackup.path));
+        } catch (err) {
+          log.warn({ err, dbPath }, 'Released backups stay released after the recovery.');
+        }
 
         log.info(
           { dbPath, backupPath: newestBackup.path, restoredTasks: backupTaskCount },
@@ -517,6 +524,19 @@ export async function autoRecoverFromBackup(
  */
 export async function getDb(cwd?: string): Promise<NodeSQLiteDatabase> {
   return (await bindTasksDomain(cwd)).db;
+}
+
+/**
+ * Whether a project has any saved record (`cleo save`), so that a caller loads
+ * `sessions/save-state.js` only when there is something to read.
+ *
+ * @param cwd - Project directory.
+ * @returns False for a store that never kept one.
+ * @task T16577
+ */
+export async function hasSavedRecords(cwd?: string): Promise<boolean> {
+  const { savedRecords } = schema;
+  return !!(await getDb(cwd)).select({ id: savedRecords.id }).from(savedRecords).limit(1).get();
 }
 
 /**
@@ -706,6 +726,10 @@ export function seedTasksMeta(nativeDb: DatabaseSync): void {
 export function tasksSchemaAtHead(nativeDb: DatabaseSync): boolean {
   try {
     if (!tableExists(nativeDb, 'tasks_schema_meta')) return false;
+    // T15807: prefetch only the 4 tables inspected by the tasks at-head and
+    // establish checks so the tasks bind never triggers a full-database
+    // pragma_table_info scan across unrelated tables and views.
+    prefetchTableColumns(nativeDb, ['__drizzle_migrations', 'sessions', 'tasks', 'attachments']);
     return (
       lineageAtHead(nativeDb, resolveMigrationsFolder()) &&
       requiredColumnsPresent(nativeDb, 'sessions', REQUIRED_SESSION_COLUMNS) &&
@@ -818,6 +842,7 @@ function runMigrations(
   cwd: string | undefined,
 ): void {
   const migrationsFolder = resolveMigrationsFolder();
+  prefetchTableColumns(nativeDb, ['__drizzle_migrations', 'sessions', 'tasks', 'attachments']);
 
   // Safety backup before any migration work. `dbPath` is passed explicitly
   // (T12037) — it used to be read from the module-global `_dbPath`, which was

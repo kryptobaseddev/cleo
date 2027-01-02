@@ -9,17 +9,24 @@
  * @task T13913
  */
 
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { askEnforceHookObject } from '../../shared/heavy-command-hook-install.js';
+import {
+  askEnforceHookObject,
+  NATIVE_SIDE_FILE_COMMAND,
+} from '../../shared/heavy-command-hook-install.js';
 import {
   ClaudeCodeHookProvider,
   LEGACY_NATIVE_STOP_HOOK_COMMAND,
   NATIVE_NEXUS_HOOK_COMMAND,
   NATIVE_OBSERVE_HOOK_COMMAND,
+  NATIVE_OWNER_ANSWER_COMMAND,
+  NATIVE_OWNER_PARK_COMMAND,
+  NATIVE_OWNER_WAIT_COMMAND,
+  NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SESSION_END_HOOK_COMMAND,
   NATIVE_STOP_HOOK_COMMAND,
 } from '../hooks.js';
@@ -52,6 +59,225 @@ const sessionEndCommands = (s: Settings) =>
   (s.hooks.SessionEnd ?? []).flatMap((e) => e.hooks.map((h) => h.command));
 
 describe('Claude Code Stop dispatcher hook (T13796)', () => {
+  it('T15705 observes only the native question and preserves a user hook on upgrade and removal', async () => {
+    const user = { matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: 'my-wait' }] };
+    writeFileSync(
+      join(projectDir, '.claude', 'settings.local.json'),
+      JSON.stringify({ hooks: { PreToolUse: [user] } }),
+    );
+    const provider = new ClaudeCodeHookProvider();
+    await provider.registerNativeHooks(projectDir);
+    await provider.registerNativeHooks(projectDir);
+    for (const key of ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionDenied']) {
+      const rows = read().hooks[key]?.filter((row) =>
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (key === 'PreToolUse'
+              ? NATIVE_OWNER_PARK_COMMAND
+              : key === 'PostToolUse'
+                ? NATIVE_OWNER_ANSWER_COMMAND
+                : NATIVE_OWNER_WAIT_COMMAND),
+        ),
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows?.[0]).toMatchObject({ matcher: 'AskUserQuestion' });
+    }
+    expect(NATIVE_OWNER_WAIT_COMMAND).toContain('>/dev/null 2>&1; exit 0');
+    expect(NATIVE_OWNER_PARK_COMMAND).toContain('>/dev/null || exit 2');
+    await provider.unregisterNativeHooks();
+    expect(read().hooks).toEqual({ PreToolUse: [user] });
+  });
+
+  it('T15872 warns on a missing CLI, allows main dialogs and still blocks subagents', () => {
+    const run = (input: string) =>
+      spawnSync('/bin/sh', ['-c', NATIVE_OWNER_PARK_COMMAND], {
+        env: { PATH: root },
+        input,
+        encoding: 'utf8',
+      });
+    const main = run('{}');
+    expect(main.status).toBe(0);
+    expect(main.stdout).toBe('');
+    expect(main.stderr).toMatch(/warning/);
+    expect(run('{"agent_id": "child"}').status).toBe(2);
+  });
+
+  it('T15705 skips the CLI on normal prompts and checks just the marked conversation', () => {
+    const bin = join(root, 'bin');
+    const markers = join(root, '.cache', 'cleo', 'owner-wait');
+    mkdirSync(bin);
+    mkdirSync(markers, { recursive: true });
+    const called = join(root, 'called');
+    writeFileSync(join(bin, 'cleo'), '#!/bin/sh\ntouch "$HOME/called"\nexit 1\n', { mode: 0o700 });
+    const submit = (session: string) =>
+      execFileSync('/bin/sh', ['-c', NATIVE_PROMPT_WAIT_COMMAND], {
+        env: { PATH: bin + ':/usr/bin:/bin', HOME: root, CLAUDE_CODE_SESSION_ID: session },
+        encoding: 'utf8',
+      });
+    expect(submit('other')).toBe('');
+    writeFileSync(join(markers, 'open'), '');
+    expect(submit('other')).toBe('');
+    expect(existsSync(called)).toBe(false);
+    expect(submit('open')).toBe('');
+    expect(existsSync(called)).toBe(true);
+  });
+
+  describe('the side-file hook in the shell (T16578)', () => {
+    const ran = (payload: object, env: Record<string, string> = {}) => {
+      const bin = join(root, 'bin');
+      mkdirSync(bin, { recursive: true });
+      const called = join(root, 'called');
+      rmSync(called, { force: true });
+      writeFileSync(
+        join(bin, 'cleo'),
+        '#!/bin/sh\ncat > "$HOME/called"\necho \'{"hookSpecificOutput":{}}\'\nexit 3\n',
+        { mode: 0o700 },
+      );
+      const input = JSON.stringify(payload);
+      const run = spawnSync('/bin/sh', ['-c', NATIVE_SIDE_FILE_COMMAND], {
+        env: { PATH: bin + ':/usr/bin:/bin', HOME: root, ...env },
+        input,
+        encoding: 'utf8',
+      });
+      expect(run.status).toBe(0);
+      const passed = existsSync(called) ? readFileSync(called, 'utf-8') : null;
+      if (passed !== null) expect(passed).toBe(input);
+      return { started: passed !== null, stdout: run.stdout };
+    };
+    const wrote = (file: string, content = '') =>
+      ran({ tool_name: 'Write', tool_input: { file_path: file, content } });
+    const shell = (command: string) => ran({ tool_name: 'Bash', tool_input: { command } });
+
+    it.each([
+      '/r/open-items.md',
+      '/r/OPEN_ITEMS.md',
+      '/r/TODO',
+      '/r/to-do.txt',
+      '/r/STATUS.md',
+      '/r/waiting-on-owner.md',
+      '/r/SESSION-HANDOFF-2026-05-08-v2026.5.51.md',
+      '/r/hand over.md',
+    ])('starts cleo for %s and forwards its answer', (file) => {
+      expect(wrote(file, 'a "quoted" \\ line\n')).toEqual({
+        started: true,
+        stdout: '{"hookSpecificOutput":{}}\n',
+      });
+    });
+
+    it.each([
+      '/r/src/status.ts',
+      '/r/package.lock',
+      '/r/index.svelte',
+    ])('does not start it for %s', (file) => {
+      expect(wrote(file, '{"file_path": "/r/STATUS.md"}')).toEqual({
+        started: false,
+        stdout: '',
+      });
+    });
+
+    it.each([
+      "cat > RESUME.md <<'E'\nx\nE",
+      'echo x | tee -a notes.txt',
+      'cp draft.md plan.md',
+      "python3 -c \"open('a.md', 'w')\"",
+    ])('starts cleo for the shell line %s', (command) => {
+      expect(shell(command).started).toBe(true);
+    });
+
+    it.each([
+      ['notes/RESUME.md', true],
+      ['TODO', true],
+      ['src/status.ts', false],
+      ['src/todo-list.svelte', false],
+    ])('reads the file of a Codex patch: %s', (file, started) => {
+      const command = `*** Begin Patch\n*** Add File: ${file}\n+see RESUME.md\n*** End Patch`;
+      expect(ran({ tool_name: 'apply_patch', tool_input: { command } }).started).toBe(started);
+    });
+
+    it.each([
+      'git status',
+      'cat README.md',
+      'pnpm test > /dev/null',
+    ])('does not start it for the shell line %s', (command) => {
+      expect(shell(command).started).toBe(false);
+    });
+
+    it('leaves it to cleo to record that it is turned off', () => {
+      const payload = { tool_input: { file_path: '/r/TODO.md' } };
+      expect(ran(payload, { CLEO_SIDE_FILES: 'off' }).started).toBe(true);
+    });
+
+    it('adds less than 200 ms to an ordinary write', () => {
+      const text = 'x'.repeat(200_000);
+      const times = Array.from({ length: 11 }, () => {
+        const start = performance.now();
+        wrote('/r/src/a.ts', text);
+        return performance.now() - start;
+      });
+      expect(times.sort((a, b) => a - b)[5]).toBeLessThan(200);
+    });
+  });
+
+  it('T15705 repairs partially installed observers and leaves unrelated prompts intact', async () => {
+    const observer = { type: 'command', command: NATIVE_OWNER_WAIT_COMMAND, timeout: 5 };
+    const user = { hooks: [{ type: 'command', command: 'user-prompt' }] };
+    writeFileSync(
+      join(projectDir, '.claude', 'settings.local.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: 'AskUserQuestion',
+              hooks: [
+                {
+                  type: 'command',
+                  command:
+                    'cleo hook ask-enforce --provider claude-code --park >/dev/null || exit 2 # cleo-owner-park',
+                },
+              ],
+            },
+          ],
+          PostToolUse: [{ matcher: 'AskUserQuestion', hooks: [observer] }],
+          Interrupt: [{ hooks: [observer] }],
+          UserPromptSubmit: [user, { hooks: [observer] }],
+        },
+      }),
+    );
+    const provider = new ClaudeCodeHookProvider();
+    await provider.registerNativeHooks(projectDir);
+    await provider.registerNativeHooks(projectDir);
+    for (const event of [
+      'PreToolUse',
+      'PostToolUse',
+      'PostToolUseFailure',
+      'PermissionDenied',
+      'Interrupt',
+      'UserPromptSubmit',
+    ]) {
+      const rows = read().hooks[event]?.filter((row) =>
+        row.hooks.some(
+          (h) =>
+            h.command ===
+            (event === 'PreToolUse'
+              ? NATIVE_OWNER_PARK_COMMAND
+              : event === 'PostToolUse'
+                ? NATIVE_OWNER_ANSWER_COMMAND
+                : event === 'UserPromptSubmit'
+                  ? NATIVE_PROMPT_WAIT_COMMAND
+                  : observer.command),
+        ),
+      );
+      expect(rows).toHaveLength(1);
+      if (event === 'PreToolUse' || event === 'PostToolUse')
+        expect(rows?.[0]?.hooks[0]).not.toHaveProperty('timeout');
+      if (event === 'Interrupt' || event === 'UserPromptSubmit')
+        expect(rows?.[0]).not.toHaveProperty('matcher');
+    }
+    await provider.unregisterNativeHooks();
+    expect(read().hooks).toEqual({ UserPromptSubmit: [user] });
+  });
+
   it('registers cleo hook stop as the Stop command', async () => {
     expect(NATIVE_STOP_HOOK_COMMAND).toContain('cleo hook stop --provider claude-code 2>/dev/null');
     expect(NATIVE_STOP_HOOK_COMMAND.endsWith('exit 0 # cleo-hook')).toBe(true);
@@ -102,11 +328,13 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     // A wired project gains the SessionEnd hook that replaces the Stop's session end.
     expect(sessionEndCommands(after)).toEqual([NATIVE_SESSION_END_HOOK_COMMAND]);
     expect(JSON.stringify(after)).not.toContain(LEGACY_NATIVE_STOP_HOOK_COMMAND);
-    expect(JSON.stringify(after)).not.toContain('cleo hook ask-enforce');
+    expect(JSON.stringify(after.hooks.Stop)).not.toContain('cleo hook ask-enforce');
     expect(after.hooks.PostToolUse?.flatMap((e) => e.hooks.map((h) => h.command))).toEqual([
       NATIVE_OBSERVE_HOOK_COMMAND,
       NATIVE_NEXUS_HOOK_COMMAND,
+      NATIVE_OWNER_ANSWER_COMMAND,
     ]);
+    expect(JSON.stringify(after.hooks.PreToolUse)).toContain('cleo hook side-file ');
     // Idempotent once migrated.
     const bytes = readFileSync(join(projectDir, '.claude', 'settings.local.json'), 'utf-8');
     await provider.registerNativeHooks(projectDir);

@@ -504,15 +504,15 @@ describe('T363 cleo backup inspect', () => {
         'project-A',
       ]);
       expect(process.exitCode).toBe(ExitCode.VALIDATION_ERROR);
-      if (mode !== 'human' && mode !== 'silent')
-        expect(JSON.parse(stdoutParts.join(''))).toMatchObject({
+      // ADR-086 §2.2 (T16627): only the JSON output keeps its envelope on stdout.
+      if (mode !== 'json') expect(stdoutParts).toEqual([]);
+      if (mode === 'human' || mode === 'silent')
+        expect(stderrParts.join('')).toContain('conflicts');
+      else
+        expect(JSON.parse((mode === 'json' ? stdoutParts : stderrParts).join(''))).toMatchObject({
           success: false,
           error: { codeName: 'E_BACKUP_INSPECT_PROJECT_MISMATCH' },
         });
-      else {
-        expect(stdoutParts).toEqual([]);
-        expect(stderrParts.join('')).toContain('conflicts');
-      }
     });
 
     it('rejects snapshot-only flags without an exact identity', async () => {

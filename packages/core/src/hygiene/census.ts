@@ -52,6 +52,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statfsSync,
   statSync,
   writeFileSync,
@@ -67,6 +68,7 @@ import {
   computeProjectHash,
   getCleoHome,
   getCleoWorktreesRoot,
+  worktreeRemovalHeld,
 } from '@cleocode/paths';
 import { gitDefaultBranchRefs } from '../git/work-tree.js';
 import { killProcessGroup } from '../resources/safe-signal.js';
@@ -219,6 +221,11 @@ export interface WorktreeCensusOptions {
   apply?: boolean;
   /** Projects `apply` may act on (default: none; the CLI passes the current project). */
   applyProjects?: readonly string[];
+  /**
+   * With `apply`: remove only these paths, which an earlier census announced.
+   * Another removable worktree is marked `selected` and stays (T16236).
+   */
+  announced?: readonly string[];
   /** Report every registered project; foreign projects remain ineligible for removal. */
   allProjects?: boolean;
   /** Minimum idle age in days (default: zero); a budget never overrides it. */
@@ -540,7 +547,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     if (expired) partial = true;
     return expired;
   };
-  const projects = [
+  const registered = [
     ...new Set(
       (
         opts.projects ??
@@ -551,7 +558,12 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       ).map(canonical),
     ),
   ];
-  if (opts.allProjects === true) for (const project of projects) applyProjects.add(project);
+  if (opts.allProjects === true) for (const project of registered) applyProjects.add(project);
+  // T16236: projects this run may clean come first, so a spent budget costs reports, not removals.
+  const projects = [
+    ...registered.filter((project) => applyProjects.has(project)),
+    ...registered.filter((project) => !applyProjects.has(project)),
+  ];
   const projectByHash = new Map<string, string>();
   for (const p of projects)
     if (existsSync(p)) projectByHash.set(computeProjectHash(p), canonical(p));
@@ -560,6 +572,72 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
   const meta = new Map<CensusRow, WorktreeInfo>();
   const statusReadByProject = new Map<string, string>();
   const seen = new Set<string>();
+  const dfFreeBefore = apply ? freeBytes(machineRoot) : null;
+  let reclaimed = 0;
+  let retainedBytes = 0;
+  // T16236: sizing hundreds of checkouts outlasts the lazy budget. Without a
+  // size target removal needs no total, so it runs before anything is sized.
+  const selectFirst = maxBytes === 0;
+  const announced = opts.announced === undefined ? null : new Set(opts.announced);
+  const measure = (row: CensusRow): void => {
+    row.apparentBytes = apparentBytes(row.path, deadline);
+    row.dirtyFiles = dirtyFileCount(row.path, deadline);
+    if (row.nodeModules === 'real')
+      row.nodeModulesBytes = apparentBytes(join(row.path, 'node_modules'), deadline);
+  };
+  /** Remove one row when it is eligible and re-proved; otherwise record why it stays. */
+  const removeIfEligible = async (row: CensusRow): Promise<void> => {
+    if (row.category !== 'redundant' || row.project === null) return;
+    if (row.taskId === null || (row.taskStatus !== 'done' && row.taskStatus !== 'cancelled'))
+      return;
+    if (!applyProjects.has(row.project)) return;
+    const age = Date.now() - Date.parse(row.lastActivity ?? '');
+    if (!Number.isFinite(age) || age < ttlDays * 86_400_000) return;
+    if (maxBytes > 0 && retainedBytes <= maxBytes) return;
+    row.selected = true;
+    if (!apply || announced?.has(row.path) === false) {
+      retainedBytes -= row.apparentBytes;
+      return;
+    }
+    // An active/reopened task or a store failure after listing cancels removal.
+    const lookup = await loadOwningTaskStatuses([row.taskId], row.project);
+    const status = lookup.success ? lookup.data.get(row.taskId) : undefined;
+    if (status === undefined || status !== row.taskStatus) {
+      row.category = 'unknown';
+      row.keepReason = 'owning task changed or could not be re-read; nothing removed';
+      return;
+    }
+    if (selectFirst) measure(row);
+    // Re-proved here, with the task's evidence: the listing was a dry run.
+    const disposal = disposeWorktree({
+      worktreePath: row.path,
+      projectRoot: row.project,
+      taskId: row.taskId,
+      reason: 'census',
+      evidence: await loadTaskEvidence(row.project, row.taskId),
+      exemptRegenerable: opts.exemptRegenerable === true && meta.get(row)?.isMerged === true,
+      ingestedReportDigests: await ingestedReports(row.project, row.path),
+      inUse: await worktreeReaperInUseProbe(row.project, row.taskId, row.path),
+    });
+    if (disposal.removed) {
+      row.removed = true;
+      reclaimed += row.apparentBytes;
+      retainedBytes -= row.apparentBytes;
+    } else {
+      row.category = disposal.indeterminate === true ? 'unknown' : 'keep';
+      row.keepReason = disposal.keptReason ?? 'kept';
+    }
+    appendWorktreeAuditEntry(row.project, {
+      actor: resolveWorktreeAuditActor(),
+      action: 'prune',
+      target: row.path,
+      taskId: row.taskId,
+      ...(row.branch !== undefined ? { branch: row.branch } : {}),
+      reason: 'census',
+      success: disposal.removed,
+      ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
+    });
+  };
   // Git's registry covers adopted AND unadopted external worktrees, including
   // projects that have never had a canonical hash directory on this machine.
   for (const project of projects) {
@@ -595,7 +673,15 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         : `status unknown: ${statuses.error.message}`,
     );
     const primary = resolvePrimaryWorktreePath(project);
-    for (const worktree of result.data.worktrees) {
+    // Oldest proven checkouts first: a short run still removes something.
+    const ordered = selectFirst
+      ? [...result.data.worktrees].sort(
+          (a, b) =>
+            Number(b.statusCategory === 'redundant') - Number(a.statusCategory === 'redundant') ||
+            a.lastActivity.localeCompare(b.lastActivity),
+        )
+      : result.data.worktrees;
+    for (const worktree of ordered) {
       if (outOfTime()) break;
       const path = canonical(worktree.path);
       if (isPrimaryWorktree(path, primary) || path === project || seen.has(path)) continue;
@@ -637,7 +723,7 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         taskId: worktree.taskId,
         category: classified.statusCategory,
         ...(classified.keepReason !== undefined ? { keepReason: classified.keepReason } : {}),
-        apparentBytes: apparentBytes(path, deadline),
+        apparentBytes: 0, // measured after every project is listed
         branch: worktree.branch,
         lastActivity: worktree.lastActivity,
         taskStatus: worktree.owningTaskStatus,
@@ -645,9 +731,9 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
         createdAt: worktree.createdAt ?? null,
         gitLocked: worktree.lockState === 'locked',
         taskLocked: readTaskLockSafe(readWorktreeTaskLock, rowProjectHash, worktree.taskId),
-        dirtyFiles: dirtyFileCount(path, deadline),
+        dirtyFiles: null,
         nodeModules: nm,
-        nodeModulesBytes: nm === 'real' ? apparentBytes(join(path, 'node_modules'), deadline) : 0,
+        nodeModulesBytes: 0,
       };
       // A known task id without readable task state is not a taskless orphan.
       if (row.taskStatus === null && (row.taskId !== null || row.category === 'redundant')) {
@@ -666,7 +752,13 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
       }
       rows.push(row);
       meta.set(row, worktree);
+      if (selectFirst) await removeIfEligible(row);
     }
+  }
+  // Removable worktrees first: their size is what a preview reports.
+  for (const row of [...rows].sort((a, b) => Number(b.selected ?? 0) - Number(a.selected ?? 0))) {
+    if (outOfTime()) break;
+    if (!row.removed) measure(row);
   }
   let hashes: string[] = [];
   try {
@@ -711,65 +803,16 @@ export async function collectWorktreeCensus(opts: WorktreeCensusOptions): Promis
     }
   }
 
-  const dfFreeBefore = apply ? freeBytes(machineRoot) : null;
-  let reclaimed = 0;
-  let retainedBytes = rows.reduce((total, row) => total + row.apparentBytes, 0);
-  const oldestFirst = [...rows].sort(
-    (a, b) =>
-      (a.lastActivity ?? '').localeCompare(b.lastActivity ?? '') || a.path.localeCompare(b.path),
-  );
-  for (const row of oldestFirst) {
-    if (outOfTime()) break;
-    if (row.category !== 'redundant' || row.project === null) continue;
-    if (row.taskId === null || (row.taskStatus !== 'done' && row.taskStatus !== 'cancelled'))
-      continue;
-    if (!applyProjects.has(row.project)) continue;
-    const age = Date.now() - Date.parse(row.lastActivity ?? '');
-    if (!Number.isFinite(age) || age < ttlDays * 86_400_000 || retainedBytes <= maxBytes) continue;
-    row.selected = true;
-    if (!apply) {
-      retainedBytes -= row.apparentBytes;
-      continue;
+  if (!selectFirst) {
+    retainedBytes = rows.reduce((total, row) => total + row.apparentBytes, 0);
+    const oldestFirst = [...rows].sort(
+      (a, b) =>
+        (a.lastActivity ?? '').localeCompare(b.lastActivity ?? '') || a.path.localeCompare(b.path),
+    );
+    for (const row of oldestFirst) {
+      if (outOfTime()) break;
+      await removeIfEligible(row);
     }
-    // An active/reopened task or a store failure after listing cancels removal.
-    if (row.taskId !== null) {
-      const lookup = await loadOwningTaskStatuses([row.taskId], row.project);
-      const status = lookup.success ? lookup.data.get(row.taskId) : undefined;
-      if (status === undefined || status !== row.taskStatus) {
-        row.category = 'unknown';
-        row.keepReason = 'owning task changed or could not be re-read; nothing removed';
-        continue;
-      }
-    }
-    // Re-proved here, with the task's evidence: the listing was a dry run.
-    const disposal = disposeWorktree({
-      worktreePath: row.path,
-      projectRoot: row.project,
-      taskId: row.taskId,
-      reason: 'census',
-      evidence: await loadTaskEvidence(row.project, row.taskId),
-      exemptRegenerable: opts.exemptRegenerable === true && meta.get(row)?.isMerged === true,
-      ingestedReportDigests: await ingestedReports(row.project, row.path),
-      inUse: await worktreeReaperInUseProbe(row.project, row.taskId, row.path),
-    });
-    if (disposal.removed) {
-      row.removed = true;
-      reclaimed += row.apparentBytes;
-      retainedBytes -= row.apparentBytes;
-    } else {
-      row.category = disposal.indeterminate === true ? 'unknown' : 'keep';
-      row.keepReason = disposal.keptReason ?? 'kept';
-    }
-    appendWorktreeAuditEntry(row.project, {
-      actor: resolveWorktreeAuditActor(),
-      action: 'prune',
-      target: row.path,
-      ...(row.taskId !== null ? { taskId: row.taskId } : {}),
-      ...(row.branch !== undefined ? { branch: row.branch } : {}),
-      reason: 'census',
-      success: disposal.removed,
-      ...(row.keepReason !== undefined ? { error: row.keepReason } : {}),
-    });
   }
   const dfFreeAfter = apply ? freeBytes(machineRoot) : null;
 
@@ -1245,6 +1288,100 @@ export function startLazyCensus(
   return null;
 }
 
+/** One worktree the next daily census may remove, and why (T16236). */
+interface AnnouncedRemoval {
+  path: string;
+  taskId: string | null;
+  why: string;
+  apparentBytes: number;
+}
+
+/** Where a project's announced removals are kept. */
+function announcedFile(dir: string, projectRoot: string): string {
+  return join(dir, `announced-${computeProjectHash(projectRoot)}.json`);
+}
+
+/** The removals the last daily census announced; none when it never ran or cannot be read. */
+function readAnnounced(file: string): AnnouncedRemoval[] {
+  try {
+    const list = JSON.parse(readFileSync(file, 'utf-8'));
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * One automatic census. It removes only worktrees an earlier automatic census
+ * announced, each re-proved now, and announces the others it could remove, so
+ * nothing goes that the briefing did not show first (T16236).
+ *
+ * @param projectRoot - The project it may clean, or `undefined` to report only.
+ * @param dir - The census directory.
+ * @param deadline - Wall-clock ms epoch at which it stops.
+ * @param overrides - Projects and pnpm store (tests).
+ * @returns The census result.
+ */
+export async function runDailyCensus(
+  projectRoot: string | undefined,
+  dir: string,
+  deadline: number,
+  overrides: Pick<WorktreeCensusOptions, 'projects' | 'pnpmStore'> = {},
+): ReturnType<typeof runWorktreeCensus> {
+  if (projectRoot !== undefined && worktreeRemovalHeld(projectRoot) !== null) {
+    // Held (T16296): report only, and forget the announcements, so that the first
+    // census after the hold ends announces again before anything is removed.
+    rmSync(announcedFile(dir, projectRoot), { force: true });
+    return runWorktreeCensus({ recordDir: dir, deadline, ...overrides });
+  }
+  const before = projectRoot === undefined ? [] : readAnnounced(announcedFile(dir, projectRoot));
+  const result = await runWorktreeCensus({
+    apply: projectRoot !== undefined,
+    applyProjects: projectRoot !== undefined ? [projectRoot] : [],
+    announced: before.map((w) => w.path),
+    recordDir: dir,
+    deadline,
+    ...overrides,
+  });
+  if (projectRoot === undefined || 'skipped' in result) return result;
+  const { rows } = result.record;
+  const seen = new Set(rows.map((r) => r.path));
+  const next: AnnouncedRemoval[] = [
+    ...rows
+      .filter((r) => r.selected && !r.removed && r.category === 'redundant')
+      .map((r) => ({
+        path: r.path,
+        taskId: r.taskId,
+        why: `task ${r.taskStatus}, not in use, content and commits preserved`,
+        apparentBytes: r.apparentBytes,
+      })),
+    // A short run may not reach every worktree it announced before.
+    ...before.filter((w) => !seen.has(w.path) && existsSync(w.path)),
+  ];
+  const file = announcedFile(dir, projectRoot);
+  writeFileSync(`${file}.tmp`, JSON.stringify(next, null, 2));
+  renameSync(`${file}.tmp`, file);
+  return result;
+}
+
+/** What the next daily censuses on this machine will remove, for the briefing; `null` when nothing. */
+function announcedRemovalsLine(dir: string): string | null {
+  let list: AnnouncedRemoval[] = [];
+  try {
+    list = readdirSync(dir)
+      .filter((name) => /^announced-.*\.json$/.test(name))
+      .flatMap((name) => readAnnounced(join(dir, name)))
+      .filter((w) => existsSync(w.path));
+  } catch {
+    return null;
+  }
+  if (list.length === 0) return null;
+  const gb = (list.reduce((n, w) => n + w.apparentBytes, 0) / 1024 ** 3).toFixed(1);
+  const tasks = list.slice(0, 5).map((w) => w.taskId);
+  const names = `${tasks.join(', ')}${list.length > tasks.length ? ', ...' : ''}`;
+  return `the next daily census removes ${list.length} finished worktrees (${gb} GB; ${names}), branches stay; reasons in ${join(dir, 'announced-*.json')}`;
+}
+
 /**
  * The lazy census child's body (T14275): background CPU priority, a
  * {@link LAZY_CENSUS_BUDGET_MS} wall-clock budget (a partial record past it),
@@ -1269,12 +1406,7 @@ export async function runLazyCensus(dir = censusDir(), projectRoot?: string): Pr
   } catch {
     /* no project: report only */
   }
-  const result = await runWorktreeCensus({
-    apply: projectRoot !== undefined,
-    applyProjects: projectRoot !== undefined ? [projectRoot] : [],
-    recordDir: dir,
-    deadline: Date.now() + LAZY_CENSUS_BUDGET_MS,
-  });
+  const result = await runDailyCensus(projectRoot, dir, Date.now() + LAZY_CENSUS_BUDGET_MS);
   // T15069: scheduled GC by policy runs in this same niced child, after the
   // census, under its own hard exit: it starts no work past its deadline, and
   // the exit comes SCHEDULED_GC_EXIT_MARGIN_MS later, so an item already
@@ -1349,19 +1481,28 @@ export function readLatestCensus(dir = censusDir()): CensusRecord | null {
 
 /**
  * The briefing's one census line (T14275): how many worktrees the last complete census
- * kept and their apparent size, or `null` when it kept none (or never ran).
+ * kept and their apparent size, and which ones the next daily census removes
+ * (T16236), or `null` when there is neither. While `worktree.holdRemoval` is on it says so
+ * instead of naming removals that will not happen (T16296).
  *
  * @param dir - The census directory (tests).
+ * @param projectRoot - The project the briefing is for.
  * @returns e.g. "12 worktrees (3.4 GB) kept: run `cleo hygiene census --report`".
  * @task T14275
  */
-export function censusBriefingLine(dir = censusDir()): string | null {
+export function censusBriefingLine(dir = censusDir(), projectRoot?: string): string | null {
+  const held = projectRoot === undefined ? null : worktreeRemovalHeld(projectRoot);
+  const removals =
+    held === null
+      ? announcedRemovalsLine(dir)
+      : `no worktree or branch is removed automatically: ${held}`;
   const record = readLatestCensus(dir);
-  if (record === null || record.kept.length === 0) return null;
+  if (record === null || record.kept.length === 0) return removals;
   const keptPaths = new Set(record.kept.map((k) => k.path));
   const bytes = record.rows
     .filter((r) => keptPaths.has(r.path))
     .reduce((n, r) => n + r.apparentBytes, 0);
   const gb = (bytes / 1024 ** 3).toFixed(1);
-  return `${record.kept.length} worktrees (${gb} GB) kept: run \`cleo hygiene census --report\``;
+  const kept = `${record.kept.length} worktrees (${gb} GB) kept: run \`cleo hygiene census --report\``;
+  return removals === null ? kept : `${kept}; ${removals}`;
 }

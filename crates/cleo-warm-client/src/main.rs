@@ -20,9 +20,10 @@
 //! the platform data directory `@cleocode/paths` resolves (macOS
 //! `~/Library/Application Support/cleo`, Linux `${XDG_DATA_HOME:-~/.local/share}/cleo`).
 
+mod native_stop;
+
 use cleo_store::ordered_json::is_json_pointer;
 use cleo_store::project::resolve_project_paths;
-use cleo_store::session::AncestorKind;
 use cleo_store::session_status::{SessionStatusRequest, execute_session_status_with_hooks};
 use cleo_store::show::{ShowRequest, execute_show};
 use cleo_store::{ProjectStore, utc_rfc3339_millis};
@@ -67,10 +68,20 @@ fn main() -> ExitCode {
         {
             return ExitCode::from(std::io::stdout().write_all(output.as_bytes()).is_err() as u8);
         }
-        if native_enabled()
-            && let Some(code) = try_native(args)
-        {
-            return ExitCode::from(code);
+        if native_enabled() {
+            match native_stop::try_native_stop(args, bin_dir().as_deref()) {
+                native_stop::StopOutcome::NotStop => {
+                    if let Some(code) = try_native(args) {
+                        return ExitCode::from(code);
+                    }
+                }
+                native_stop::StopOutcome::Handled(code) => {
+                    return ExitCode::from(code);
+                }
+                native_stop::StopOutcome::Fallback(stdin_bytes) => {
+                    return direct(false, Some(stdin_bytes));
+                }
+            }
         }
         if warm_enabled()
             && let Some(code) = warm(args, started_ms, &mut prime)
@@ -78,7 +89,7 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     }
-    direct(prime)
+    direct(prime, None)
 }
 
 /// Whether the native read-only hot path is enabled.
@@ -212,193 +223,6 @@ fn parse_native_session_status_args(args: &[String]) -> Option<NativeSessionStat
     })
 }
 
-/// Fast ancestor anchor classifier: uses `proc_pidinfo` + `sysctl(KERN_PROCARGS2)`
-/// on macOS (zero `/bin/ps` forks) and `cleo_store::session::detect_live_ancestor_anchor`
-/// on Linux/Windows.
-fn detect_fast_ancestor_anchor() -> AncestorKind {
-    #[cfg(target_os = "macos")]
-    {
-        let ppid = std::os::unix::process::parent_id();
-        let launcher_pids: Vec<u32> = std::env::var("CLEO_LAUNCHER_PIDS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|pid| pid.parse().ok())
-            .collect();
-        cleo_store::session::classify_ancestor_anchor(ppid, &launcher_pids, &read_macos_process_row)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        cleo_store::session::detect_live_ancestor_anchor()
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn read_macos_process_row(pid: u32) -> Option<cleo_store::session::ProcessRow> {
-    const PROC_PIDTBSDINFO: i32 = 3;
-    const CTL_KERN: i32 = 1;
-    const KERN_PROCARGS2: i32 = 49;
-
-    #[repr(C)]
-    struct ProcBsdInfo {
-        pbi_flags: u32,
-        pbi_status: u32,
-        pbi_xstatus: u32,
-        pbi_pid: u32,
-        pbi_ppid: u32,
-        pbi_uid: u32,
-        pbi_gid: u32,
-        pbi_ruid: u32,
-        pbi_rgid: u32,
-        pbi_svuid: u32,
-        pbi_svgid: u32,
-        rfu_1: u32,
-        pbi_comm: [u8; 16],
-        pbi_name: [u8; 32],
-        pbi_nfiles: u32,
-        pbi_pgid: u32,
-        pbi_pjobc: u32,
-        e_tdev: u32,
-        e_tpgid: u32,
-        pbi_nice: i32,
-        pbi_start_tvsec: u64,
-        pbi_start_tvusec: u64,
-    }
-
-    unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: i32,
-            flavor: i32,
-            arg: u64,
-            buffer: *mut std::ffi::c_void,
-            buffersize: i32,
-        ) -> i32;
-        fn sysctl(
-            name: *mut i32,
-            namelen: u32,
-            oldp: *mut std::ffi::c_void,
-            oldlenp: *mut usize,
-            newp: *mut std::ffi::c_void,
-            newlen: usize,
-        ) -> i32;
-    }
-
-    let pid_i32 = i32::try_from(pid).ok()?;
-    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
-    let expected_size = i32::try_from(std::mem::size_of::<ProcBsdInfo>()).ok()?;
-    // SAFETY: `info` is a properly sized, zeroed `ProcBsdInfo` buffer matching `PROC_PIDTBSDINFO`.
-    let rc = unsafe {
-        proc_pidinfo(
-            pid_i32,
-            PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            expected_size,
-        )
-    };
-    if rc != expected_size {
-        return None;
-    }
-    // SAFETY: `proc_pidinfo` returned `expected_size`, initializing the struct.
-    let info = unsafe { info.assume_init() };
-    let cstr_field = |bytes: &[u8]| -> String {
-        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        String::from_utf8_lossy(&bytes[..len]).into_owned()
-    };
-    let comm = {
-        let name = cstr_field(&info.pbi_name);
-        if name.is_empty() {
-            cstr_field(&info.pbi_comm)
-        } else {
-            name
-        }
-    };
-
-    let mut mib = [CTL_KERN, KERN_PROCARGS2, pid_i32];
-    let mut len: usize = 0;
-    let args = {
-        // SAFETY: querying buffer size with null `oldp` and valid `mib`/`len`.
-        let size_rc = unsafe {
-            sysctl(
-                mib.as_mut_ptr(),
-                3,
-                std::ptr::null_mut(),
-                &raw mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if size_rc == 0 && (4..=1024 * 1024).contains(&len) {
-            let mut buf = vec![0u8; len];
-            // SAFETY: `buf` has length `len` matching `oldlenp`.
-            let read_rc = unsafe {
-                sysctl(
-                    mib.as_mut_ptr(),
-                    3,
-                    buf.as_mut_ptr().cast(),
-                    &raw mut len,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if read_rc == 0 && len >= 4 {
-                buf.truncate(len);
-                let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                if argc > 0 {
-                    let mut pos = 4usize;
-                    while pos < buf.len() && buf[pos] != 0 {
-                        pos += 1;
-                    }
-                    while pos < buf.len() && buf[pos] == 0 {
-                        pos += 1;
-                    }
-                    let mut parts = Vec::new();
-                    for _ in 0..argc {
-                        if pos >= buf.len() {
-                            break;
-                        }
-                        let start = pos;
-                        while pos < buf.len() && buf[pos] != 0 {
-                            pos += 1;
-                        }
-                        let part = String::from_utf8_lossy(&buf[start..pos]).into_owned();
-                        if !part.is_empty() {
-                            parts.push(part);
-                        }
-                        pos += 1;
-                    }
-                    (!parts.is_empty()).then(|| parts.join(" "))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
-
-    let base_name = |token: &str| -> String {
-        token
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(token)
-            .trim_start_matches('-')
-            .to_ascii_lowercase()
-    };
-    let command = args
-        .as_deref()
-        .and_then(|a| a.split_whitespace().next())
-        .map(base_name)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| base_name(&comm));
-    Some(cleo_store::session::ProcessRow {
-        ppid: info.pbi_ppid,
-        command,
-        args,
-    })
-}
-
 /// Attempt to serve the command natively via `cleo-store`.
 /// Returns `None` before writing any output whenever fallback is required.
 fn try_native(args: &[String]) -> Option<u8> {
@@ -479,7 +303,7 @@ fn try_native_session_status(parsed: &NativeSessionStatusArgs<'_>, debug: bool) 
         &req,
         std::time::SystemTime::now(),
         &|k| std::env::var(k).ok(),
-        &detect_fast_ancestor_anchor,
+        &native_stop::detect_fast_ancestor_anchor,
     ) {
         Ok(response) => response,
         Err(err) => {
@@ -1089,7 +913,11 @@ fn resolve_launch_heap_mb(default_mb: &str) -> String {
 /// binary directly, skipping `launcher.sh`), supervise the fallback `node`
 /// child: set the default libuv threadpool, forward `SIGINT`/`SIGTERM`/`SIGHUP`,
 /// and turn a `SIGABRT` heap abort into the `E_CLI_ABORTED` envelope.
-fn direct(prime: bool) -> ExitCode {
+///
+/// When `stdin_bytes` is `Some(bytes)`, stdin was already drained by a native
+/// pre-check (e.g., `hook stop`), so the fallback MUST spawn `node` with a
+/// piped stdin and replay `bytes` instead of `exec`ing directly.
+fn direct(prime: bool, stdin_bytes: Option<Vec<u8>>) -> ExitCode {
     let dir = bin_dir();
     let Some(dir) = dir else {
         eprintln!("[cleo] cannot locate the cleo package for the direct path");
@@ -1126,7 +954,10 @@ fn direct(prime: bool) -> ExitCode {
         if let Some(ref mb) = heap
             && launch_default.is_some()
         {
-            return supervise_direct(cmd, mb);
+            return supervise_direct(cmd, mb, stdin_bytes);
+        }
+        if let Some(bytes) = stdin_bytes {
+            return spawn_with_piped_stdin(cmd, bytes);
         }
         use std::os::unix::process::CommandExt;
         let error = cmd.exec();
@@ -1135,11 +966,43 @@ fn direct(prime: bool) -> ExitCode {
     }
     #[cfg(not(unix))]
     {
+        if let Some(bytes) = stdin_bytes {
+            return spawn_with_piped_stdin(cmd, bytes);
+        }
         match cmd.status() {
             Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
             Err(_) => ExitCode::from(1),
         }
     }
+}
+
+/// Spawn a fallback `node` child with buffered `stdin_bytes` piped to its stdin
+/// and wait for its exit status.
+fn spawn_with_piped_stdin(mut cmd: std::process::Command, stdin_bytes: Vec<u8>) -> ExitCode {
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("[cleo] could not start node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_bytes);
+        })
+    });
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("[cleo] failed waiting for node: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    ExitCode::from(status.code().unwrap_or(1) as u8)
 }
 
 #[cfg(unix)]
@@ -1172,10 +1035,39 @@ mod unix_supervise {
     }
 }
 
+/// Whether stdout is made for a shell variable (`--field`, or an `--output` that is no
+/// envelope), as `bin/launcher.sh` decides it.
+#[cfg(unix)]
+fn scalar_form_asked() -> bool {
+    let mut after_output = false;
+    for arg in std::env::args_os().skip(1) {
+        let arg = arg.to_string_lossy();
+        let mode = if after_output {
+            Some(arg.as_ref())
+        } else if arg == "--" {
+            return false;
+        } else {
+            arg.strip_prefix("--output=")
+        };
+        if arg == "--field"
+            || arg.starts_with("--field=")
+            || matches!(mode, Some("id" | "table" | "count" | "silent"))
+        {
+            return true;
+        }
+        after_output = arg == "--output";
+    }
+    false
+}
+
 /// Supervise the fallback `node` process so `exec cleo-warm` keeps full
 /// signal-forwarding and `E_CLI_ABORTED` parity with `bin/launcher.sh`.
 #[cfg(unix)]
-fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
+fn supervise_direct(
+    mut cmd: std::process::Command,
+    heap_mb: &str,
+    stdin_bytes: Option<Vec<u8>>,
+) -> ExitCode {
     use std::os::unix::process::ExitStatusExt;
     use std::sync::atomic::Ordering;
     use unix_supervise::{
@@ -1188,6 +1080,9 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
             unix_supervise::signal(sig, Some(forward_signal));
         }
     }
+    if stdin_bytes.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1195,6 +1090,13 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let writer = stdin_bytes.and_then(|bytes| {
+        child.stdin.take().map(|mut stdin| {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&bytes);
+            })
+        })
+    });
     let pid = child.id() as i32;
     CHILD_PID.store(pid, Ordering::SeqCst);
     let pending = PENDING_SIG.swap(0, Ordering::SeqCst);
@@ -1212,6 +1114,9 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
         }
     };
     CHILD_PID.store(0, Ordering::SeqCst);
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
     if let Some(sig) = status.signal() {
         if sig == SIGABRT {
             let msg = format!(
@@ -1228,7 +1133,12 @@ fn supervise_direct(mut cmd: std::process::Command, heap_mb: &str) -> ExitCode {
                     "retryable": false,
                 }
             });
-            println!("{envelope}");
+            // ADR-086 §2.2 (T16627): with a scalar form stdout stays empty.
+            if scalar_form_asked() {
+                eprintln!("{envelope}");
+            } else {
+                println!("{envelope}");
+            }
             eprintln!("cleo: E_CLI_ABORTED: {msg} {fix}");
             return ExitCode::from(1);
         }

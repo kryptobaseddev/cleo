@@ -9,6 +9,7 @@
   @wave 1D
 -->
 <script lang="ts">
+  import { memoryHref } from '$lib/navigation.js';
   import { Badge, Card, EmptyState } from '$lib/ui';
   import {
     PromotionCountdown,
@@ -44,122 +45,32 @@
 </script>
 
 <svelte:head>
-  <title>BRAIN — CLEO Studio</title>
+  <title>Brain — Cleo Studio</title>
 </svelte:head>
 
 <section class="overview">
   <header class="view-head">
-    <div class="view-ident">
-      <div class="view-icon" aria-hidden="true">B</div>
-      <div>
-        <h1 class="view-title">BRAIN</h1>
-        <p class="view-sub">Cognitive memory · observations · decisions · patterns · learnings</p>
-      </div>
+    <div>
+      <h1 class="view-title">Brain</h1>
+      <p class="view-sub">Explore memories, source code and tasks in this project.</p>
     </div>
-    <nav class="view-nav" aria-label="Brain navigation">
-      <a href="/brain" class="nav-pill nav-pill--canvas">Open in Canvas →</a>
-      <a href="/brain/search" class="nav-pill">Search</a>
-      <a href="/brain/causal" class="nav-pill">Causal</a>
-      <a href="/brain/tier-stats" class="nav-pill">Tier stats</a>
-      <a href="/brain/quality" class="nav-pill">Quality</a>
-      <a href="/brain/graph" class="nav-pill">Graph</a>
+    <nav class="view-nav" aria-label="Explore project knowledge">
+      <a href="/docs" class="nav-pill">Docs &amp; Pages</a>
+      <a href="/brain" data-sveltekit-preload-data="off" class="nav-pill nav-pill--canvas">Open project map →</a>
     </nav>
   </header>
 
+  <form role="search" action="/brain/search" class="search">
+    <input name="q" type="search" aria-label="Search project memory" placeholder="Search observations, decisions, patterns and learnings" required />
+    <button type="submit">Search memory</button>
+  </form>
+
   {#if !data.stats}
     <EmptyState
-      title="brain.db not found"
+      title="No project memory available"
       subtitle="Start a CLEO session to populate memory; this view will light up as entries are recorded."
     />
   {:else}
-    <!-- Stats -->
-    <div class="stats-grid">
-      {#each data.stats as stat (stat.label)}
-        <article class="stat">
-          <span class="stat-value">{stat.value}</span>
-          <span class="stat-label">{stat.label}</span>
-        </article>
-      {/each}
-    </div>
-
-    <!-- Tier distribution -->
-    {#if data.tierDistribution.length > 0}
-      {@const maxCount = barMax(data.tierDistribution)}
-      <Card>
-        {#snippet header()}
-          <div class="panel-head">
-            <h2 class="panel-title">Tier distribution by table</h2>
-            <div class="legend">
-              <TierBadge tier="short" />
-              <TierBadge tier="medium" />
-              <TierBadge tier="long" />
-            </div>
-          </div>
-        {/snippet}
-        <div class="chart-rows">
-          {#each data.tierDistribution as dist (dist.table)}
-            <a class="chart-row" href={`/brain/${tableShort(dist.table)}`}>
-              <span class="chart-label">{tableShort(dist.table)}</span>
-              <div class="chart-bars" aria-hidden="true">
-                {#if dist.short > 0}
-                  <span class="seg seg-short" style="width:{pct(dist.short, maxCount)}%">
-                    {#if pct(dist.short, maxCount) > 12}<span class="seg-n">{dist.short}</span>{/if}
-                  </span>
-                {/if}
-                {#if dist.medium > 0}
-                  <span class="seg seg-medium" style="width:{pct(dist.medium, maxCount)}%">
-                    {#if pct(dist.medium, maxCount) > 12}<span class="seg-n">{dist.medium}</span>{/if}
-                  </span>
-                {/if}
-                {#if dist.long > 0}
-                  <span class="seg seg-long" style="width:{pct(dist.long, maxCount)}%">
-                    {#if pct(dist.long, maxCount) > 12}<span class="seg-n">{dist.long}</span>{/if}
-                  </span>
-                {/if}
-                {#if dist.short === 0 && dist.medium === 0 && dist.long === 0}
-                  <span class="seg-empty">empty</span>
-                {/if}
-              </div>
-              <span class="chart-total">{dist.short + dist.medium + dist.long}</span>
-            </a>
-          {/each}
-        </div>
-      </Card>
-    {/if}
-
-    <!-- Dual column: promotions + verify queue -->
-    <div class="dual">
-      <Card>
-        {#snippet header()}
-          <div>
-            <h2 class="panel-title">Upcoming long-tier promotions</h2>
-            <span class="panel-sub">Medium entries eligible after the 7-day citation gate</span>
-          </div>
-        {/snippet}
-        {#if data.upcomingPromotions.length === 0}
-          <EmptyState
-            title="Nothing queued"
-            subtitle="Entries need ≥ 7 days age plus citation ≥ 5 (or owner-verified) to promote."
-          />
-        {:else}
-          <ul class="promo-list">
-            {#each data.upcomingPromotions as promo (promo.id)}
-              <li class="promo-row">
-                <code class="promo-id">{promo.id}</code>
-                <span class="promo-table">{tableShort(promo.table)}</span>
-                <Badge tone="accent" size="sm" subtle>{promo.track}</Badge>
-                <div class="promo-end">
-                  <PromotionCountdown daysUntil={promo.daysUntil} />
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </Card>
-
-      <VerifyQueuePanel limit={6} />
-    </div>
-
     <!-- Recent observations & decisions -->
     <div class="dual">
       <Card>
@@ -182,7 +93,11 @@
                   <span class="recent-date">{o.created_at.slice(0, 10)}</span>
                 </span>
                 <span class="recent-body">
-                  <span class="recent-title">{o.title}</span>
+                  {#if data.activeProjectId}
+                    <a class="recent-title" href={memoryHref(data.activeProjectId, o.id)}>{o.title}</a>
+                  {:else}
+                    <span class="recent-title">{o.title}</span>
+                  {/if}
                   <QualityBar score={o.quality_score} width={60} showLabel={false} />
                 </span>
               </li>
@@ -211,7 +126,11 @@
                   <span class="recent-date">{d.created_at.slice(0, 10)}</span>
                 </span>
                 <span class="recent-body">
-                  <span class="recent-title">{d.decision}</span>
+                  {#if data.activeProjectId}
+                    <a class="recent-title" href={memoryHref(data.activeProjectId, d.id)}>{d.decision}</a>
+                  {:else}
+                    <span class="recent-title">{d.decision}</span>
+                  {/if}
                 </span>
               </li>
             {/each}
@@ -220,65 +139,104 @@
       </Card>
     </div>
 
-    <!-- Action cards -->
-    <div class="actions">
-      <a href="/brain/graph" class="action">
-        <span class="action-icon">G</span>
-        <span class="action-body">
-          <span class="action-title">Knowledge graph</span>
-          <span class="action-desc">Force-directed view of the full substrate</span>
-        </span>
-      </a>
-      <a href="/brain/decisions" class="action">
-        <span class="action-icon">D</span>
-        <span class="action-body">
-          <span class="action-title">Decisions</span>
-          <span class="action-desc">Timeline with rationale + outcomes</span>
-        </span>
-      </a>
-      <a href="/brain/observations" class="action">
-        <span class="action-icon">O</span>
-        <span class="action-body">
-          <span class="action-title">Observations</span>
-          <span class="action-desc">Filter by tier, type, and quality</span>
-        </span>
-      </a>
-      <a href="/brain/patterns" class="action">
-        <span class="action-icon">P</span>
-        <span class="action-body">
-          <span class="action-title">Patterns</span>
-          <span class="action-desc">Recurring workflow signals</span>
-        </span>
-      </a>
-      <a href="/brain/learnings" class="action">
-        <span class="action-icon">L</span>
-        <span class="action-body">
-          <span class="action-title">Learnings</span>
-          <span class="action-desc">Actionable insights with confidence</span>
-        </span>
-      </a>
-      <a href="/brain/search" class="action">
-        <span class="action-icon">S</span>
-        <span class="action-body">
-          <span class="action-title">Search</span>
-          <span class="action-desc">Cross-table FTS retrieval</span>
-        </span>
-      </a>
-      <a href="/brain/causal" class="action">
-        <span class="action-icon">C</span>
-        <span class="action-body">
-          <span class="action-title">Causal reasoning</span>
-          <span class="action-desc">Trace blocker chains to the root</span>
-        </span>
-      </a>
-      <a href="/brain/tier-stats" class="action">
-        <span class="action-icon">T</span>
-        <span class="action-body">
-          <span class="action-title">Tier stats</span>
-          <span class="action-desc">Retention split + verify queue</span>
-        </span>
-      </a>
-    </div>
+    <details>
+      <summary>Memory retention and quality</summary>
+      <div class="maintenance">
+        <nav class="view-nav" aria-label="Memory reports">
+          <a href="/brain/tier-stats">Retention by type</a>
+          <a href="/brain/quality">Quality report</a>
+          <a href="/brain/graph">Link stats</a>
+        </nav>
+        <!-- Stats -->
+        <div class="stats-grid">
+          {#each data.stats as stat (stat.label)}
+            <article class="stat">
+              <span class="stat-value">{stat.value}</span>
+              <span class="stat-label">{stat.label}</span>
+            </article>
+          {/each}
+        </div>
+
+        <!-- Tier distribution -->
+        {#if data.tierDistribution.length > 0}
+          {@const maxCount = barMax(data.tierDistribution)}
+          <Card>
+            {#snippet header()}
+              <div class="panel-head">
+                <h2 class="panel-title">Tier distribution by table</h2>
+                <div class="legend">
+                  <TierBadge tier="short" />
+                  <TierBadge tier="medium" />
+                  <TierBadge tier="long" />
+                </div>
+              </div>
+            {/snippet}
+            <div class="chart-rows">
+              {#each data.tierDistribution as dist (dist.table)}
+                <a class="chart-row" href={`/brain/${tableShort(dist.table)}`}>
+                  <span class="chart-label">{tableShort(dist.table)}</span>
+                  <div class="chart-bars" aria-hidden="true">
+                    {#if dist.short > 0}
+                      <span class="seg seg-short" style="width:{pct(dist.short, maxCount)}%">
+                        {#if pct(dist.short, maxCount) > 12}<span class="seg-n">{dist.short}</span>{/if}
+                      </span>
+                    {/if}
+                    {#if dist.medium > 0}
+                      <span class="seg seg-medium" style="width:{pct(dist.medium, maxCount)}%">
+                        {#if pct(dist.medium, maxCount) > 12}<span class="seg-n">{dist.medium}</span>{/if}
+                      </span>
+                    {/if}
+                    {#if dist.long > 0}
+                      <span class="seg seg-long" style="width:{pct(dist.long, maxCount)}%">
+                        {#if pct(dist.long, maxCount) > 12}<span class="seg-n">{dist.long}</span>{/if}
+                      </span>
+                    {/if}
+                    {#if dist.short === 0 && dist.medium === 0 && dist.long === 0}
+                      <span class="seg-empty">empty</span>
+                    {/if}
+                  </div>
+                  <span class="chart-total">{dist.short + dist.medium + dist.long}</span>
+                </a>
+              {/each}
+            </div>
+          </Card>
+        {/if}
+
+        <!-- Dual column: promotions + verify queue -->
+        <div class="dual">
+          <Card>
+            {#snippet header()}
+              <div>
+                <h2 class="panel-title">Upcoming long-tier promotions</h2>
+                <span class="panel-sub">Medium entries eligible after the 7-day citation gate</span>
+              </div>
+            {/snippet}
+            {#if data.upcomingPromotions.length === 0}
+              <EmptyState
+                title="Nothing queued"
+                subtitle="Entries need ≥ 7 days age plus citation ≥ 5 (or owner-verified) to promote."
+              />
+            {:else}
+              <ul class="promo-list">
+                {#each data.upcomingPromotions as promo (promo.id)}
+                  <li class="promo-row">
+                    <code class="promo-id">{promo.id}</code>
+                    <span class="promo-table">{tableShort(promo.table)}</span>
+                    <Badge tone="accent" size="sm" subtle>{promo.track}</Badge>
+                    <div class="promo-end">
+                      <PromotionCountdown daysUntil={promo.daysUntil} />
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </Card>
+
+          <VerifyQueuePanel limit={6} />
+        </div>
+
+      </div>
+    </details>
   {/if}
 </section>
 
@@ -300,26 +258,36 @@
     gap: var(--space-4);
   }
 
-  .view-ident {
+  .search {
     display: flex;
-    align-items: center;
-    gap: var(--space-3);
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
 
-  .view-icon {
-    width: 48px;
-    height: 48px;
-    border-radius: var(--radius-lg);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-family: var(--font-mono);
-    font-size: var(--text-xl);
-    font-weight: 700;
-    color: var(--accent);
-    background: var(--accent-halo);
-    border: 1px solid var(--accent);
+  .search input, .search button {
+    font: inherit;
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
   }
+
+  .search input {
+    flex: 1 1 16rem;
+    min-width: 0;
+    background: var(--bg-elev-1);
+    color: var(--text);
+  }
+
+  .search button {
+    cursor: pointer;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+
+  summary { cursor: pointer; font-weight: 600; }
+  .maintenance { display: grid; gap: var(--space-4); margin-top: var(--space-4); }
+  .maintenance a, .overview a.recent-title { color: var(--link); }
 
   .view-title {
     margin: 0;
@@ -366,20 +334,20 @@
   }
 
   .nav-pill--canvas {
-    color: var(--info);
+    color: var(--link);
     border-color: color-mix(in srgb, var(--info) 40%, transparent);
     background: var(--info-soft);
   }
 
   .nav-pill--canvas:hover {
-    color: var(--info);
-    border-color: var(--info);
+    color: var(--link);
+    border-color: var(--link);
     background: color-mix(in srgb, var(--info) 25%, transparent);
   }
 
   .stats-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
     gap: var(--space-3);
   }
 
@@ -640,67 +608,4 @@
     line-height: var(--leading-normal);
   }
 
-  .actions {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-    gap: var(--space-3);
-  }
-
-  .action {
-    display: flex;
-    align-items: center;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--bg-elev-1);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    text-decoration: none;
-    transition: border-color var(--ease), box-shadow var(--ease), transform var(--ease);
-  }
-
-  .action:hover {
-    border-color: var(--accent);
-    box-shadow: var(--shadow-hover);
-    transform: translateY(-1px);
-  }
-
-  .action:focus-visible {
-    outline: none;
-    box-shadow: var(--shadow-focus);
-  }
-
-  .action-icon {
-    width: 36px;
-    height: 36px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-md);
-    font-family: var(--font-mono);
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--accent);
-    background: var(--accent-halo);
-    border: 1px solid var(--accent);
-    flex-shrink: 0;
-  }
-
-  .action-body {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .action-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  .action-desc {
-    font-size: var(--text-2xs);
-    color: var(--text-dim);
-    letter-spacing: 0.02em;
-  }
 </style>

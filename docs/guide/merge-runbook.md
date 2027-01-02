@@ -60,6 +60,87 @@ is a personal-account repository, where GraphQL `repository.mergeQueue` is
    break-glass step (log it in `.cleo/audit/force-bypass.jsonl` with PR,
    reason, operator and time).
 
+## Which checks run on each event
+
+For code changes, `ci.yml` uses `scripts/ci-platform-matrix.mjs` to select
+Node versions separately for `Type Check` and `Unit Tests`. The CI floor is
+Node 24.16.0. Each Linux version runs eight shards.
+
+| Event | Type Check | Linux unit tests | macOS unit tests in the same workflow |
+|---|---|---|---|
+| Ready `pull_request` to `main` | Floor | Floor, affected projects with a full-suite fallback | Four floor shards for the `macos` label or a Darwin-specific change |
+| `push` to `main` | Floor and 26 | Floor, full suite | None |
+| `merge_group` (if enabled) | Floor and 26 | Floor and 26, full suite | Eight floor shards |
+| Nightly `schedule` (07:17 UTC) or full `workflow_dispatch` | Floor and 26 | Floor and 26, full suite | None |
+| Release preflight in `release-prepare.yml` | Node 24 | Node 26 always, plus Node 24 unless reused | None |
+
+For older runs, look for the `test-nodes` output in `release-prepare.yml`
+(T15792). On revisions without it, main pushes also ran Node 26 unit tests
+and release preflight ran only the Node 24 shards unless it reused them.
+
+Draft PRs skip the heavy CI jobs until marked ready. Path filters can skip
+code checks, and a version-only bump can skip unit tests. Nightly CI forces
+the full Linux run. The macOS build and `Build & Verify` use the same OS selection as
+`Unit Tests` in `ci.yml`. CI adds the `macos` label and runs the macOS jobs
+immediately for a Darwin-specific change. After adding the label manually,
+rerun CI or push a commit.
+
+**Release Readiness** runs separately in `release-readiness.yml` on
+`pull_request` and `merge_group` targeting `main`. It builds on Ubuntu and
+runs `cleo doctor release-readiness`. The required `CI` check includes
+`Changeset Lint` independently. A push to `main` or a release dispatch does
+not trigger Release Readiness.
+
+**macOS on a PR.** A PR that runs macOS runs there the build, the cold build
+and, in two shards, the test files with Mac-specific code, the test files it
+changes and those that import a changed Mac-specific module. For the full suite
+on a branch, use `gh workflow run macos-main.yml --ref <branch>`.
+
+**macOS on main.** `macos-main.yml` builds and runs the full suite in ten
+shards once a night at 07:41 UTC. A push to `main` does not start this workflow.
+CI starts it on a joint (`train/`) branch once its Linux tests are green, unless a
+green run already speaks for that commit; a newer push replaces it. A candidate tag
+starts it too. The shards use all five Macs, or three when another job waits for one at the end of the build. A stable
+release needs a green run not older than 24 hours, on `main`, the tag or a merged
+joint branch, with no Mac-relevant change in `packages/` or `crates/` after it; `release.yml` starts one on the release tag when there is none and
+publishes only after it is green; its log and `cleo release cut` name the run and
+its state. Jobs that only a machine or the network failed run once more by
+themselves. To save that wait, start it right after the last merge:
+`gh workflow run macos-main.yml --ref main`. A run on a commit newer than
+the release does not count. When the run is red by chance, run its failed jobs
+again (`gh run rerun <id> --failed`), then those of the release run. When it
+needs a fix, that version cannot be released: merge the fix and cut the next
+one. A failure on `main` opens or updates the `macos-regression` issue.
+PR merges do not wait for this check.
+
+A release comes before this run. While its builds wait for a Mac, `release.yml`
+stops a full run and continues it after the builds; the green shards stay. A
+full run that starts during those builds waits for them.
+
+**macOS at release.** After opening the bump PR, `release-prepare.yml`
+dispatches `worktree-napi-prebuild.yml` on the release branch alongside CI.
+A cache miss builds the native addon for Darwin ARM64 on macOS. Before
+tagging, run `node scripts/release-mac-smoke.mjs` on the owner's Mac to
+check the release commit against copies of real stores.
+
+**A failed run on main ends itself (T16270).** Main runs one CI run at a time. When a required job
+fails, the run stops, so the next commit starts. The first failed unit shard stops the other shards;
+any other required job is handled by `Stop a failed main run`, which starts when its group of jobs has
+finished and force-cancels the run. Such a run ends as `cancelled` with the failed job visible in it.
+Joint (`train/`), release (`release/`), nightly and rerun runs finish in full, so rerun it (`gh run rerun <id>`) to see every failure.
+
+**A pull request on its own takes fewer runners (T16399).** Its Linux unit shards run four at a time, and
+the first failed one stops the others. Joint branches, main and releases have no such limit. CI knows a joint
+branch only by its name, so name it `train/…`; under any other name it runs as a single PR. Keep a PR
+that will land in a joint branch a draft: marking it ready runs the full suite a second time.
+
+**Main and release jobs wait in the same line as PR jobs.** GitHub has no job priority: every
+standard runner, `ubuntu-slim` included, counts against one limit for the account (20 jobs on the
+Free plan, 40 on Pro, 5 of them macOS). Each `needs:` hop joins that line again, so the cheapest way
+around is fewer hops at the end of a run. That is why `CI` does not wait for `Flaky Test Quarantine`:
+run 52374835540 queued for the two one after the other, 5.8 of its 32.6 minutes. Beyond that, only a
+larger plan or larger runners (both paid) help.
+
 ## How a merged PR closes its tasks (merge sweep, T14101)
 
 - On merge, `merge-close.yml` runs `cleo done --from-merge <pr> --receipt
@@ -76,6 +157,70 @@ is a personal-account repository, where GraphQL `repository.mergeQueue` is
   commit and task, so a rerun records nothing twice. A PR merged with red `CI`,
   no task lines, malformed lines or missing verdicts closes nothing, and its
   receipt says why.
+- Each recorded verdict asks for a refresh of its PR's status. One refresh per PR waits
+  for a running sweep, at most 5 minutes, and covers every verdict recorded until it gets
+  its turn. When GitHub's request limit is used up, a sweep ends at once and names the
+  reset time in `.cleo/logs/merge-close-refresh.jsonl`; the next sweep after it refreshes
+  the status.
+
+### Let CI prove typed test gates
+
+With `evidence.ciSatisfies` on, the sweep accepts a typed `test` gate when CI
+on `main` recorded its test files as passed, so nobody runs them again. This
+works in any project whose CI uploads per-file results; here `ci.yml` does it.
+Elsewhere, add one step to the job that runs the tests:
+
+```yaml
+- run: pnpm -r exec vitest run --reporter=default --reporter=json --outputFile.json=vitest-results.json
+- name: Per-file test results
+  shell: node {0}
+  run: |
+    const fs = require('node:fs'), path = require('node:path'), results = {};
+    for (const f of fs.globSync('{apps,packages}/*/vitest-results.json'))
+      for (const t of JSON.parse(fs.readFileSync(f, 'utf8')).testResults) {
+        const n = (s) => t.assertionResults.filter((a) => a.status === s).length;
+        results[path.relative('', t.name)] = { status: t.status, passed: n('passed'), failed: n('failed') };
+      }
+    fs.writeFileSync('test-timings.json', JSON.stringify({ job: 'Tests', results }));
+- uses: actions/upload-artifact@v4
+  with:
+    name: test-timings-unit
+    path: test-timings.json
+    retention-days: 30
+```
+
+- `job` is the job's exact name as the PR shows it. The artifact name starts
+  with `test-timings-`; paths in `results` start at the repository root.
+- The same job must be named in `.cleo/project-context.json`:
+  `{"evidence": {"ciSatisfies": true, "ciChecks": {"jobs": {"tests": ["Tests"]}}}}`.
+- The workflow must run on every push to `main`.
+- Without `job`, the artifact name `test-timings-<os>-<node>-<shard>` stands
+  for the job whose name ends in `(<os>, shard <n>)`, as in this repository.
+
+The gate must run whole files: `pnpm [--filter <package> | --dir <dir>] exec
+vitest run <test files>`. CI cannot prove a gate with `-t`, `--config`,
+`--project`, a line filter (`a.test.ts:12`) or `env`; `cleo req add` and
+`cleo req replace` warn about one.
+
+A merge commit whose run kept no results, for example one from before the step
+existed, is judged by the newest of the last three `main` commits that kept
+some. That commit contains the merge, and the receipt names it. A test file that
+is missing, skipped or failed there proves nothing. Neither does one that
+changed since the merge, until a reviewer who is not an author confirms that
+the newer test still covers the criterion:
+
+```bash
+cleo review packet <pr> --task T####
+cleo review verdict <pr> --task T#### --ac AC2 --met --reason "..." --packet <packetSha256> \
+  --commit <main commit> --files packages/core/src/x.test.ts
+```
+
+The waiting reason prints this command with the commit and files. Nobody who
+changed the file since the PR's base can accept it. The verdict
+counts until the file changes again on `main`. No proof comes from a later
+commit with a red test job or with results that could not be read, and no older
+commit is asked in its place; then run the gate once with the command the sweep
+prints. When a gate is not proven, the waiting reason names what is missing.
 
 ---
 
@@ -105,9 +250,10 @@ attach to the branch-tip SHA — which *is* the PR head commit — so branch
 protection is satisfied without human intervention.
 
 One subtlety worth keeping in mind if you edit `ci.yml`: `dorny/paths-filter`
-infers its comparison point from the event (base branch for `pull_request`,
-previous commit for `push`). A `workflow_dispatch` run has neither, so the filter
-is given an explicit `base` of the default branch for that event only. Without it
+infers its comparison point from the event (base branch for `pull_request`).
+A push to main names the newest earlier main commit whose own run was green, so
+a job that failed on one commit runs again on the next (T16071). For `workflow_dispatch` and `merge_group`, the
+filter uses the default branch as its explicit `base`. Without it
 every path filter reports `false`, every job skips, and the aggregate `CI` job
 passes **vacuously** — a green check that tested nothing.
 
@@ -207,21 +353,23 @@ files alone (`retargetPreflightSkips`). The workflow re-verifies the reused run
 Two mechanisms keep the release off the slow path when nothing new would be
 learned. Both are recorded where an operator can see them.
 
-- **Preflight test skips.** `cleo release open` checks main's HEAD SHA with
-  `gh` (each call bounded to 15s). If the `ci.yml` push run for that exact SHA
-  is green AND its Linux `Unit Tests` shards all ran and succeeded (a green
-  docs-only push skips them, and does not qualify) it dispatches
-  `release-prepare` with `skip-tests=true`. `release-prepare` runs no macOS
-  shards at all (T14104): macOS is validated on main by `macos-main.yml`
-  (every push, nightly, on demand; a failure files a `macos-regression`
-  issue) and on the owner's Mac by `node scripts/release-mac-smoke.mjs`
-  before the tag. The SHA goes along as `verified-sha`, and the
-  workflow ignores every skip if it checked out a different commit, or if
-  `verified-sha` is empty (a skip must name the commit it was verified on). The
-  decision and its reason are in the "Preflight test decision" block of the
-  run summary and in `cleo release open`'s result (`preflight`). Any `gh`
-  error or unfinished run means the tests run. To force the full preflight,
-  dispatch `release-prepare.yml` manually without the skip inputs.
+- **Preflight test skips.** `skip-tests=true` reuses only the Linux Node 24
+  shards. Release preflight still runs all eight Node 26 shards, lint,
+  typecheck and build. A green `Type Check (Node 26)` on a main push
+  provides no unit test results for Node 26.
+
+  `cleo release open` looks for a successful `ci.yml` push to `main` where
+  every Linux `Unit Tests` shard ran and passed. A green docs-only run with
+  skipped shards cannot supply that evidence. An earlier tested commit
+  qualifies only across release-plan changes. The workflow checks that
+  `verified-sha` matches the checkout and rechecks `reused-ci-run`, including
+  any plan-only diff. If verification fails, all preflight shards run.
+  To force them, dispatch `release-prepare.yml` without the skip inputs.
+
+  Check `preflight` in the `cleo release open` result for the requested skip.
+  The **Preflight test decision** in the run summary and **Preflight evidence**
+  in the bump-PR body list the Node versions tested and link the reused main run,
+  if any.
 - **Native binary reuse.** cant-napi (8 triples + WASI) and worktree-napi
   (4 triples) are stamped with a native SOURCE hash
   (`node scripts/native-source-hash.mjs cant|worktree`) instead of the commit
@@ -234,11 +382,12 @@ learned. Both are recorded where an operator can see them.
 
 ## Flaky tests: re-run once, file, quarantine (T13145)
 
-Each unit shard runs vitest through `scripts/ci-flaky-quarantine.mjs`:
+Each `ci.yml` unit shard runs vitest through `scripts/ci-flaky-quarantine.mjs`.
+Release preflight runs vitest directly.
 
 - When a test fails, its file is re-run once, without `--shard`. If it passes on the re-run, it is a
   **flake**: CI stays green, and the test is listed in the run summary and in the shard's
-  `flaky-report-<os>-<shard>` artifact.
+  `flaky-report-<os>-<node>-<shard>` artifact.
 - A test that fails twice blocks. Three other cases block without a re-run:
   - more than 10 files fail (a broad failure, not a flake);
   - vitest reports an error outside any test (an `Unhandled Errors` section or an `Errors` summary
@@ -260,7 +409,7 @@ Each unit shard runs vitest through `scripts/ci-flaky-quarantine.mjs`:
   does not block every PR.
 - If the quarantine cannot be read (a `gh` error), it is treated as empty, so failures block.
 
-## Release candidate gate: canary first, then latest (T13144, T13181)
+## Release candidate gate: candidate first, then latest (T13144, T13181)
 
 A stable release reaches users only after its release candidate has been
 installed from npm and checked. Everything runs inside `release.yml`, through
@@ -269,18 +418,44 @@ and no dist-tag move anywhere.
 
 For a tag `v2026.X.Y`, the Publish job:
 
-1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `canary`
-   dist-tag, from the tagged commit's build. pnpm pins each @cleocode
+1. publishes every package as `2026.X.Y-rc.ci.<run number>` under the `candidate`
+   dist-tag (not `canary`, which an automatic canary can move between a failed run and its re-run), from the tagged commit's build. pnpm pins each @cleocode
    dependency at the candidate's exact version, so the candidate is a coherent
    set;
 2. proves the candidate installable from npm: `scripts/execute-payload.mjs`
-   checks metadata, tarball and `dist-tags.canary` for every package (15 minute
+   checks metadata, tarball and `dist-tags.candidate` for every package (15 minute
    budget);
 3. installs `@cleocode/cleo@2026.X.Y-rc.ci.<n>` from npm into a sandbox and runs
    the health checks (`scripts/release-canary-soak.mjs`: coherent @cleocode
    versions, `--version`, `init`, `session start`, a saga and epic write,
    `show`, `find`, `doctor`);
 4. only if both pass, publishes `2026.X.Y` under `latest` from the same commit.
+
+Steps 1 to 3 are skipped when a canary already proved this exact commit
+(T16253): its `release.yml` run succeeded and left a `canary-soak-<version>`
+receipt in which every check passed. The log then says `Release candidate
+skipped: <canary>`. `scripts/canary-proof.mjs <sha>` prints that canary, or says
+why there is none; anything it cannot read counts as no proof and the full round
+runs. The check that the first 17 packages install before `@cleocode/cleo` is
+published to `latest` always runs. The release also takes that canary's build
+instead of building again: only when its stamp names this commit and a release
+build, and the canary's version appears nowhere in it. Versions, CHANGELOG and
+every check after the build are done anew.
+
+**Prove a commit before its release.** Tag the main commit you intend to release
+as soon as it is on main; there is no need to wait for its CI:
+
+```bash
+git push origin <sha>:refs/tags/v2026.X.Y-rc.candidate.1   # X.Y: the next stable version
+```
+
+`release.yml` builds that commit, publishes it under `candidate`, runs steps 2 and
+3 and keeps the receipt. It creates no GitHub Release. The stable tag on exactly
+that commit then skips steps 1 to 3 like after a canary. The candidate says nothing about
+CI: the stable run still refuses a commit whose CI on main is not green. Release runs go
+one at a time, so a stable tag pushed while the candidate runs waits for it. After a
+failed candidate, re-run its failed jobs or go on: without a receipt the stable run does the full round.
+Never move a candidate tag to another commit; take the next number. A moved tag counts as no proof.
 
 Steps 2 and 3 are blocking: a failure stops the job before `latest` is touched,
 and users keep the previous release. The Post-Deploy and Release Verdict jobs
@@ -294,14 +469,14 @@ the 15 minute budget (it has happened for `@cleocode/cleo`) fails step 2; re-run
 the failed job later and it continues from there. A re-run after `2026.X.Y`
 itself published skips the candidate.
 
-**Try a candidate yourself.** `npm i -g @cleocode/cleo@canary` installs the
-newest candidate; `node scripts/release-canary-soak.mjs` (or `--version
-2026.X.Y-rc.ci.<n>`) runs the same health checks in a sandbox.
+**Try a candidate yourself.** `npm i -g @cleocode/cleo@candidate` installs the
+newest candidate; `node scripts/release-canary-soak.mjs --version
+2026.X.Y-rc.ci.<n>` runs the same health checks in a sandbox.
 
 **Rolling back.** Without a token, `latest` cannot be moved by hand. A bad
 release is fixed forward: revert or fix on main and ship the next patch version,
 which goes through the same candidate gate. A package's first-ever publish gets
-`latest` from the registry regardless of `--tag canary` (npm tags a package's
+`latest` from the registry regardless of `--tag candidate` (npm tags a package's
 first version `latest`): when a package is added to `publish_pkg`, its first
 candidate is that package's `latest` until the final phase publishes the release,
 so never add a new package in a hotfix. The automatic candidate is
@@ -313,6 +488,30 @@ writes `"cleo": { "hotfix": true }` into `@cleocode/cleo`'s package.json from
 the committed plan (T13184), so the `latest` publish carries the flag, and
 installed CLIs show the stronger HOTFIX notice once it is `latest` (see
 [`verb-matrix.md`](../reference/verb-matrix.md)). Nothing else is needed.
+
+## Automatic canaries
+
+`auto-canary.yml` looks at main every 15 minutes and publishes the newest unreleased commit as
+`<next version>-canary.<n>` on the `canary` dist-tag. `latest` is never touched.
+
+- **What qualifies.** The commit's own CI push run has `CI`, `Contracts Dep Lint`, the
+  `Continuity Gate` and every unit-test shard at `success`; a skipped job does not count.
+  `release.yml` then verifies the tag again before it publishes.
+- **Pace.** At most one an hour, and none while another `release.yml` run or the CI run of a joint
+  pull request (`train/…`) is active (that one for six hours after the last canary at most), or for a commit that brings only version files. A running
+  canary does not block a stable cut: the tag is pushed at once, and its run waits for the canary's.
+  Releases run one at a time, and a waiting run is never dropped (`queue: max` in `release.yml`).
+  When a stable release has waited more than 30 minutes for a canary, cancel the canary run
+  (`gh run cancel <id>`), never the release.
+  Stable notes start from the last stable tag.
+- **Failed start.** A canary that was tagged but has no `release.yml` run is started again by the
+  next look, with the same tag.
+- **Stop switch.** `gh variable set AUTO_CANARY --body off` stops new canaries;
+  `gh variable delete AUTO_CANARY` starts them again. Cancel a running one with `gh run cancel <id>`.
+- **Rolling back.** A published canary cannot be withdrawn and the dist-tag is not moved. Set the
+  stop switch, revert the change on main, then remove the switch: the next canary carries the
+  revert. Until then, install a known good version by number: `npm i -g @cleocode/cleo@<version>`.
+- **Preview.** `gh workflow run auto-canary.yml -f dry_run=true` prints the choice only.
 
 ## Troubleshooting
 

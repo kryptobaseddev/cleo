@@ -30,38 +30,24 @@ import {
 import type { DataAccessor } from '../store/data-accessor.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { getNativeTasksDb } from '../store/sqlite.js';
-import { claimClockNow, claimFromColumns, taskClaimLeaseMs } from '../store/task-claim.js';
+import {
+  claimClockNow,
+  claimFromColumns,
+  taskClaimLeaseMs,
+  unownedThresholdMs,
+} from '../store/task-claim.js';
 import { resolveClaimant } from './claims.js';
 
-/** Default silence, in minutes, after which a claim holder counts as offline. */
-export const DEFAULT_UNOWNED_AFTER_MINUTES = 60;
-
-/** Environment variable overriding {@link DEFAULT_UNOWNED_AFTER_MINUTES}. */
-export const UNOWNED_AFTER_ENV = 'CLEO_UNOWNED_AFTER_MINUTES';
+export {
+  DEFAULT_UNOWNED_AFTER_MINUTES,
+  UNOWNED_AFTER_ENV,
+  unownedThresholdMs,
+} from '../store/task-claim.js';
 
 /** The one command that releases every unowned claim. */
 export const REASSIGN_UNOWNED_COMMAND = 'cleo unclaim --unowned';
 
 const MINUTE_MS = 60_000;
-
-/**
- * The offline threshold in milliseconds: `minutes` when given, else
- * `CLEO_UNOWNED_AFTER_MINUTES`, else {@link DEFAULT_UNOWNED_AFTER_MINUTES}.
- * A value that is not a positive number falls back to the default.
- *
- * @param minutes - Explicit threshold in minutes (`--offline-minutes`).
- * @returns The threshold in milliseconds.
- * @example
- * ```ts
- * unownedThresholdMs(90); // 5_400_000
- * ```
- */
-export function unownedThresholdMs(minutes?: number): number {
-  const env = Number(process.env[UNOWNED_AFTER_ENV]);
-  const chosen = minutes ?? (Number.isFinite(env) && env > 0 ? env : undefined);
-  const valid = chosen !== undefined && Number.isFinite(chosen) && chosen > 0;
-  return (valid ? chosen : DEFAULT_UNOWNED_AFTER_MINUTES) * MINUTE_MS;
-}
 
 /**
  * The holder's last sign of life: the latest of its session's activity, start

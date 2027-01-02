@@ -31,9 +31,11 @@ import {
   startTestSigningBroker,
   type TestSigningBrokerEnv,
 } from '../../identity/__tests__/test-signing-broker.js';
+import { startSigningBrokerServer } from '../../identity/signing-broker.js';
 import { createTestDb, seedTasks, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { resetDbState } from '../../store/sqlite.js';
+import { addTask } from '../add.js';
 import { updateTask } from '../update.js';
 
 describe('updateTask — orthogonal axes persistence (GH #401 / T9839)', () => {
@@ -64,6 +66,45 @@ describe('updateTask — orthogonal axes persistence (GH #401 / T9839)', () => {
     delete process.env['CLEO_DIR'];
     resetDbState();
     await env.cleanup();
+  });
+
+  it('an agent no broker knows is told to use --priority, and can (T16145)', async () => {
+    // A broker without this process: what the warm daemon is to a session nobody registered.
+    const registered = process.env['CLEO_SIGNING_BROKER_SOCKET'];
+    const uid = process.getuid?.() ?? 0;
+    const node = { pid: process.pid, ppid: 1, startTime: '100000', uid };
+    const stranger = await startSigningBrokerServer({
+      socketPath: `${signingBroker.socketPath}2`,
+      peerCredentialsResolver: async () => ({ pid: node.pid, uid, pidStartTime: node.startTime }),
+      processTreeReader: (pid) => (pid === node.pid ? node : null),
+    });
+    process.env['CLEO_SIGNING_BROKER_SOCKET'] = stranger.socketPath;
+    const wanted = {
+      title: 'A bug',
+      description: 'Reported by an agent in its own tab',
+      type: 'epic' as const,
+      kind: 'bug' as const,
+      priority: 'high' as const,
+      skipContainmentInvariant: true,
+    };
+    try {
+      await expect(
+        addTask({ ...wanted, severity: 'P1' }, env.tempDir, accessor),
+      ).rejects.toMatchObject({
+        message: expect.stringContaining('E_SIGNING_UNAUTHORIZED'),
+        fix: expect.stringMatching(/Leave out --severity and set --priority/),
+      });
+      const added = await addTask(wanted, env.tempDir, accessor);
+      await expect(
+        updateTask({ taskId: added.task.id, severity: 'P1' }, env.tempDir, accessor),
+      ).rejects.toMatchObject({ fix: expect.stringContaining('--priority') });
+      const stored = await accessor.loadSingleTask(added.task.id);
+      expect(stored).toMatchObject({ kind: 'bug', priority: 'high' });
+      expect(stored?.severity ?? null).toBeNull();
+    } finally {
+      process.env['CLEO_SIGNING_BROKER_SOCKET'] = registered;
+      await stranger.close();
+    }
   });
 
   describe('severity', () => {

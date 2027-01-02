@@ -221,7 +221,8 @@ function collectCoreEntryPoints() {
   }
 
   // T13344: public wildcard leaves used by the project hook hot path and cold delivery.
-  for (const leaf of ['tools/fs', 'hooks/project-state', 'hooks/project-runner', 'git/hooks-install', 'git/work-tree']) {
+  // T15187: the merge rules Cleo Nexus runs (./sync/merge).
+  for (const leaf of ['tools/fs', 'hooks/project-state', 'hooks/project-runner', 'git/hooks-install', 'git/work-tree', 'store/sync/merge/shared']) {
     entries.push({ in: `packages/core/src/${leaf}.ts`, out: leaf });
   }
   return entries;
@@ -1010,6 +1011,16 @@ async function build() {
     { recursive: true },
   );
   console.log('  -> packages/core/dist/selfimprove/scenarios/** (fixtures)');
+
+  // The model tables core reads beside its own module (T16481): `cleo init`
+  // seeds models_catalog from the first. Not emitted by esbuild or tsc either.
+  for (const name of ['curated-catalog.json', 'curated-models.json']) {
+    await cp(
+      resolve(__dirname, 'packages/core/src/llm', name),
+      resolve(__dirname, 'packages/core/dist/llm', name),
+    );
+    console.log(`  -> packages/core/dist/llm/${name}`);
+  }
 
   // Stamp where this build came from (T12687). A build made in a linked git
   // worktree is refused schema writes on stores outside that worktree; the

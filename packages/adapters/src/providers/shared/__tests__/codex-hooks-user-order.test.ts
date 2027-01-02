@@ -17,6 +17,7 @@ import {
   migrateProjectCodexHooks,
   planCodexGlobalHooks,
   planCodexProjectHookMigration,
+  sideFileHookObject,
   stopDispatchHookObject,
   syncCodexGlobalHooks,
   syncCodexHeavyCommandHook,
@@ -44,6 +45,11 @@ const USER_PRE =
   '{ "matcher": "Bash",   "hooks": [ { "type": "command", "command": "team-lint" } ] }';
 const USER_STOP = '{"hooks":[{"type":"command","command":"say done"}]}';
 const cleoPre = () => JSON.stringify(heavyCommandHookEntry('codex'));
+const sideFileGroup = () => ({
+  matcher: 'apply_patch|Bash',
+  hooks: [sideFileHookObject('codex')],
+});
+const cleoSide = () => JSON.stringify(sideFileGroup());
 const cleoStop = () => JSON.stringify({ hooks: [stopDispatchHookObject('codex')] });
 
 /** A hooks file in a user's own layout: four-space indents, an extra top-level key. */
@@ -68,7 +74,10 @@ describe("the user-global hooks.json keeps the user's bytes and indexes", () => 
     expect(after).toContain(USER_STOP);
     expect(after).toContain('\n    "model": "x",\n');
     expect(groups(globalFile(), 'PreToolUse')[0]).toStrictEqual(JSON.parse(USER_PRE));
-    expect(groups(globalFile(), 'PreToolUse')[1]).toStrictEqual(heavyCommandHookEntry('codex'));
+    expect(groups(globalFile(), 'PreToolUse').slice(1)).toStrictEqual([
+      heavyCommandHookEntry('codex'),
+      sideFileGroup(),
+    ]);
     expect(groups(globalFile(), 'Stop')[0]).toStrictEqual(JSON.parse(USER_STOP));
     expect(groups(globalFile(), 'Stop')[1]).toStrictEqual({
       hooks: [stopDispatchHookObject('codex')],
@@ -83,14 +92,14 @@ describe("the user-global hooks.json keeps the user's bytes and indexes", () => 
       matcher: 'Bash',
       hooks: [{ ...stopless(heavyCommandHookEntry('codex')), timeout: 5 }],
     });
-    const before = userFile([stale, USER_PRE], [USER_STOP, cleoStop()]);
+    const before = userFile([stale, USER_PRE, cleoSide()], [USER_STOP, cleoStop()]);
     writeFileSync(globalFile(), before);
     expect(await syncCodexGlobalHooks(env)).toBe('updated');
     const after = read(globalFile());
     expect(after).toContain(USER_PRE);
     expect(after).toContain(USER_STOP);
     const pre = groups(globalFile(), 'PreToolUse');
-    expect(pre).toHaveLength(2);
+    expect(pre).toHaveLength(3);
     expect(pre[0]).toStrictEqual(heavyCommandHookEntry('codex'));
     expect(pre[1]).toStrictEqual(JSON.parse(USER_PRE));
   });
@@ -98,13 +107,13 @@ describe("the user-global hooks.json keeps the user's bytes and indexes", () => 
   it('removes a duplicate CLEO group only when no user group follows it', async () => {
     writeFileSync(
       globalFile(),
-      userFile([cleoPre(), USER_PRE, cleoPre()], [USER_STOP, cleoStop()]),
+      userFile([cleoPre(), USER_PRE, cleoSide(), cleoPre()], [USER_STOP, cleoStop()]),
     );
     expect(await syncCodexGlobalHooks(env)).toBe('updated');
-    expect(groups(globalFile(), 'PreToolUse')).toHaveLength(2);
+    expect(groups(globalFile(), 'PreToolUse')).toHaveLength(3);
     expect(groups(globalFile(), 'PreToolUse')[1]).toStrictEqual(JSON.parse(USER_PRE));
 
-    const held = userFile([cleoPre(), cleoPre(), USER_PRE], [USER_STOP, cleoStop()]);
+    const held = userFile([cleoPre(), cleoPre(), USER_PRE, cleoSide()], [USER_STOP, cleoStop()]);
     writeFileSync(globalFile(), held);
     expect(await syncCodexGlobalHooks(env)).toBe('unchanged');
     expect(read(globalFile())).toBe(held);
@@ -113,6 +122,17 @@ describe("the user-global hooks.json keeps the user's bytes and indexes", () => 
       action: 'unchanged',
       held: 1,
     });
+  });
+
+  it('adds the side-file group to a file that has only the older hooks (T16578)', async () => {
+    writeFileSync(globalFile(), userFile([USER_PRE, cleoPre(), cleoPre()], [cleoStop()]));
+    expect(await syncCodexGlobalHooks(env)).toBe('installed');
+    expect(groups(globalFile(), 'PreToolUse')).toStrictEqual([
+      JSON.parse(USER_PRE),
+      heavyCommandHookEntry('codex'),
+      sideFileGroup(),
+    ]);
+    expect(await syncCodexGlobalHooks(env)).toBe('unchanged');
   });
 
   it('the dry-run plan names the global write before it happens', async () => {
@@ -125,7 +145,7 @@ describe("the user-global hooks.json keeps the user's bytes and indexes", () => 
     expect((await planCodexGlobalHooks(env)).action).toBe('unchanged');
     writeFileSync(
       globalFile(),
-      userFile([cleoPre().replace('"timeout":20', '"timeout":5')], [cleoStop()]),
+      userFile([cleoPre().replace('"timeout":20', '"timeout":5'), cleoSide()], [cleoStop()]),
     );
     expect((await planCodexGlobalHooks(env)).action).toBe('update');
   });

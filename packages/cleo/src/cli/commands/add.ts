@@ -19,9 +19,10 @@ import { INPUT_CONTRACTS } from '@cleocode/core/dispatch/contracts/input-contrac
 import { validateOperationInput } from '@cleocode/core/dispatch/validation';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { inferTaskAddParams } from '@cleocode/core/tasks/infer-add-params';
-import { defineCommand, showUsage } from 'citty';
+import { defineCommand } from 'citty';
 import { dispatchRaw, handleRawError, maybeEmitDescribe } from '../../dispatch/adapters/cli.js';
 import { collectMutateInput } from '../lib/collect-input.js';
+import { assertArgument } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo, humanWarn } from '../renderers/index.js';
 import { mergedAcceptance, strayArguments, strayArgumentsMessage } from '../repeated-flags.js';
 
@@ -249,7 +250,7 @@ export const addCommand = defineCommand({
     'depends-waiver': {
       type: 'string',
       description:
-        'Non-empty justification for creating a critical-priority task without --depends (T1856). Recorded verbatim in the transactional task creation audit log; rejected for non-critical creation.',
+        'Non-empty justification for creating a critical-priority task without --depends (T1856). Recorded verbatim in the transactional task creation audit log; dropped with a warning for any other priority.',
     },
     /**
      * Related tasks — semantic relationships (non-dependency).
@@ -262,7 +263,7 @@ export const addCommand = defineCommand({
         'Comma-separated related task IDs with optional type suffix (e.g. "T001:blocks,T002")',
     },
   },
-  async run({ args, cmd, rawArgs }) {
+  async run({ args, rawArgs }) {
     // T11692 (DHQ-057) — `cleo add --describe` prints the op's I/O schema
     // (created task ID is a bare string at /data/created/0, NOT /data/created/0/id).
     if (maybeEmitDescribe('mutate', 'tasks', 'add', { command: 'add' })) return;
@@ -342,10 +343,7 @@ export const addCommand = defineCommand({
       return;
     }
 
-    if (!args.title) {
-      await showUsage(cmd);
-      return;
-    }
+    assertArgument(args.title, 'title');
 
     // T14809: an extra positional word (say a second criterion left outside --acceptance) used
     // to be dropped without a word. Refuse it, naming the word.

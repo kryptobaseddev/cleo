@@ -10,7 +10,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +38,12 @@ function stage(path: string, body: string): void {
 }
 
 /** Run the managed pre-commit hook the way git does (cwd = repo root). */
-function hook(): { code: number; output: string } {
-  const r = spawnSync('sh', [HOOK], { cwd: repo, env: discoveryEnv(), encoding: 'utf-8' });
+function hook(env: Record<string, string> = {}): { code: number; output: string } {
+  const r = spawnSync('sh', [HOOK], {
+    cwd: repo,
+    env: { ...discoveryEnv(), ...env },
+    encoding: 'utf-8',
+  });
   return { code: r.status ?? -1, output: `${r.stdout}${r.stderr}` };
 }
 
@@ -91,5 +95,39 @@ describe('T14189: CLEO runtime state staged at any path', () => {
     expect(stagedCleoStatePaths(repo)).toEqual([]);
     expect(checkStagedCleoState(repo).status).toBe('passed');
     expect(hook().code).toBe(0);
+  });
+});
+
+describe('T16578: side files in the commit of an agent', () => {
+  const seen = () => join(repo, 'bin', 'seen');
+  /** A fake `cleo` that ends with `exit`, and the hook as an agent or a person runs it. */
+  const commit = (exit: number, session: string) => {
+    mkdirSync(join(repo, 'bin'), { recursive: true });
+    writeFileSync(join(repo, 'bin', 'cleo'), `#!/bin/sh\ncat > "${seen()}"\nexit ${exit}\n`, {
+      mode: 0o700,
+    });
+    return hook({
+      PATH: `${join(repo, 'bin')}:${process.env.PATH}`,
+      CLAUDE_CODE_SESSION_ID: session,
+      CODEX_THREAD_ID: '',
+      KIMI_CODE_SESSION_ID: '',
+      OPENCODE_SESSION_ID: '',
+    }).code;
+  };
+
+  it('stops only on exit code 3, and hands cleo the added text files', () => {
+    stage('RESUME.md', 'x');
+    stage('src/index.ts', 'export {};\n');
+    expect(commit(3, 's1')).toBe(1);
+    expect(readFileSync(seen(), 'utf-8')).toBe('RESUME.md\n');
+    for (const exit of [0, 1, 127]) expect(commit(exit, 's1')).toBe(0);
+  });
+
+  it("never asks for a person's commit, or for one without a text file", () => {
+    stage('src/index.ts', 'export {};\n');
+    expect(commit(3, 's1')).toBe(0);
+    stage('RESUME.md', 'x');
+    expect(commit(3, '')).toBe(0);
+    expect(existsSync(seen())).toBe(false);
   });
 });

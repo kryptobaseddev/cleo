@@ -261,6 +261,31 @@ export async function linkDecisionToTargets(
   await Promise.allSettled(writes);
 }
 
+/** One capital at the start and no other: `Compare` reads as prose, `BrainStore` as code. */
+const SINGLE_WORD_RE = /^[A-Z][a-z0-9]+$/;
+
+/**
+ * Drop each single capitalised word the project's code index does not name, so that the first
+ * word of a sentence is no symbol (T16327). Without an index none is known. Links made before
+ * this rule stay in the graph: nothing here deletes them.
+ */
+async function dropProse(projectRoot: string, refs: ExtractedRef[]): Promise<ExtractedRef[]> {
+  const isWord = (ref: ExtractedRef) => ref.nodeType === 'symbol' && SINGLE_WORD_RE.test(ref.raw);
+  if (!refs.some(isWord)) return refs;
+  const known = new Set<string>();
+  try {
+    await getBrainDb(projectRoot);
+    // The index shares this store, and its names have an index of their own.
+    const named = getBrainNativeDb(projectRoot)?.prepare(
+      "SELECT 1 FROM main.nexus_nodes WHERE name = ? AND kind NOT IN ('file', 'folder', 'community', 'process') LIMIT 1",
+    );
+    for (const ref of refs) if (isWord(ref) && named?.get(ref.raw)) known.add(ref.raw);
+  } catch {
+    /* an unreadable index knows no word; the other references are still linked */
+  }
+  return refs.filter((ref) => !isWord(ref) || known.has(ref.raw));
+}
+
 // ---------------------------------------------------------------------------
 // Convenience facade
 // ---------------------------------------------------------------------------
@@ -268,7 +293,8 @@ export async function linkDecisionToTargets(
 /**
  * Extract file/symbol references from a decision and create `applies_to`
  * edges in the brain graph.  Combines {@link extractReferencedSymbols} and
- * {@link linkDecisionToTargets} in one call.
+ * {@link linkDecisionToTargets} in one call. A single capitalised word is linked
+ * only when the project's code index names such a symbol.
  *
  * This is the function wired into {@link storeDecision} after a new decision
  * is saved. storeDecision AWAITS it (T13565): a fire-and-forget call outlived
@@ -290,7 +316,7 @@ export async function autoCrossLinkDecision(
 ): Promise<void> {
   try {
     const combined = `${decisionText} ${rationale}`;
-    const refs = extractReferencedSymbols(combined);
+    const refs = await dropProse(projectRoot, extractReferencedSymbols(combined));
     if (refs.length === 0) return;
     await linkDecisionToTargets(projectRoot, decisionId, refs);
   } catch {

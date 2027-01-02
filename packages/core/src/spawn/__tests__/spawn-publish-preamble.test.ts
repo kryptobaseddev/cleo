@@ -4,6 +4,7 @@
  *
  * @task T14775
  */
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -57,6 +58,16 @@ describe('spawn publish instruction (T14775 AC3)', () => {
     );
     expect(preamble).toContain('LOCAL-ONLY SPAWN (reason: offline demo laptop, nothing to push)');
     expect(preamble).not.toContain('PUBLISH YOUR WORK');
+  });
+
+  it('T15353 AC5: a repository without a remote gets the local text by itself', () => {
+    execFileSync('git', ['init', '-q', base]);
+    const local = buildWorktreeSpawnResult(worktree(base), base).preamble;
+    expect(local).toContain('LOCAL-ONLY SPAWN (reason: this repository has no git remote)');
+    expect(local).not.toContain('PUBLISH YOUR WORK');
+
+    execFileSync('git', ['-C', base, 'remote', 'add', 'origin', 'https://example.invalid/r.git']);
+    expect(buildWorktreeSpawnResult(worktree(base), base).preamble).toContain('PUBLISH YOUR WORK');
   });
 
   it('--local-only is refused without a reason, and --reason alone is refused', () => {

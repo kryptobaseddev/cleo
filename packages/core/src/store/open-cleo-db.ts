@@ -55,6 +55,8 @@
  */
 
 import {
+  accessSync,
+  chmodSync,
   closeSync,
   constants,
   copyFileSync,
@@ -66,8 +68,9 @@ import {
   statSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import type {
   StoreFreshnessFinding,
   StoreGeneration,
@@ -78,6 +81,7 @@ import type {
 } from '@cleocode/contracts/db-recovery.js';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import { pushWarning } from '@cleocode/lafs/envelope';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { CleoError } from '../errors.js';
 import { allocateScratch, releaseScratch, resolveOrCwd } from '../paths.js';
 import { getProjectInfoSync } from '../project-info.js';
@@ -93,7 +97,9 @@ import {
   storeSnapshotIgnored,
   validStoreRecoverySnapshot,
 } from './recover-malformed-db.js';
+import { isRegisteredProjectPath } from './relocated-store-guard.js';
 import {
+  heldStoreDamage,
   inspectStoreRestoreIntent,
   openUnlessRestoring,
   repairFileHash,
@@ -496,7 +502,7 @@ export function openCleoDbImmutable(path: string): CleoDbSnapshotHandle {
   // T13258: never open a store file a restore is replacing (before and after the open).
   const db = openUnlessRestoring(
     path,
-    () => new DatabaseSyncCtor(`file:${path}?immutable=1`, { readOnly: true }),
+    () => new DatabaseSyncCtor(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true }),
   );
   // No pragmas: an immutable handle cannot write, and setting one would fail.
 
@@ -527,15 +533,26 @@ export function assertDoctorStoreIntegrity(): void {
   } catch (error) {
     if (!isMissingProjectError(error)) throw error;
   }
+  // A busy global store must not hide confirmed damage in the project.
+  let busy: CleoError | undefined;
   for (const target of targets) {
-    const result = inspectStoreIntegrity(target);
+    let result: StoreIntegrityInspection;
+    try {
+      result = inspectStoreCopy(target, undefined, copyDoctorView);
+    } catch (error) {
+      if (!(error instanceof CleoError && error.code === ExitCode.CONCURRENT_MODIFICATION))
+        throw error;
+      busy ??= error;
+      continue;
+    }
     if (!result.healthy)
       // @sync-invariant none:local-only doctor reports store damage without opening a live writer
-      throw storeCorruptError(target, new Error(result.detail));
+      throw heldStoreDamage(target) ?? storeCorruptError(target, new Error(result.detail));
     if (result.freshness?.some((f) => f.authoritative === false))
       // @sync-invariant none:local-only an informational local rollback notice; no replicated write
       pushWarning({ code: 'W_STORE_RESTORE_INTENT', message: result.detail, context: { target } });
   }
+  if (busy) throw busy;
 }
 
 /** Capture the exact pre-existing backup images superseded by an explicit snapshot-only restore. */
@@ -588,6 +605,60 @@ export function repairFsync(file: string): void {
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+
+/** The answers of a disk or folder that does not take a copy. */
+const WRITE_REFUSALS = new Set(['ENOSPC', 'EDQUOT', 'EFBIG', 'EROFS', 'EIO', 'EACCES', 'EPERM']);
+
+/** Whether this user may read `file`; one that is not there stands in nobody's way. */
+function isReadable(file: string): boolean {
+  if (!existsSync(file)) return true;
+  try {
+    accessSync(file, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Run a step that copies `sources` into `folder` (default: the scratch root).
+ * When the disk or the folder does not take the copy, say so, with the folder
+ * and the space needed (T16490): it says nothing about who uses the store.
+ */
+export function copyingInto<T>(
+  sources: readonly string[],
+  copy: () => T,
+  folder = getCleoScratchRoot(),
+): T {
+  try {
+    return copy();
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      !('code' in error) ||
+      !WRITE_REFUSALS.has(String(error.code)) ||
+      // Not the copy but the original could not be read.
+      ('syscall' in error && error.syscall === 'read') ||
+      !sources.every(isReadable)
+    )
+      throw error;
+    const bytes = sources.reduce(
+      (sum, file) => sum + (statSync(file, { throwIfNoEntry: false })?.size ?? 0),
+      0,
+    );
+    const space = `${Math.max(1, Math.ceil(bytes / 1024 ** 2))} MiB`;
+    // @sync-invariant none:local-only a local copy of store files failed; no synced row is written
+    throw new CleoError(
+      ExitCode.FILE_ERROR,
+      `E_STORE_COPY_FAILED: a copy of ${space} could not be written to ${folder}: ${error.message}`,
+      {
+        codeName: 'E_STORE_COPY_FAILED',
+        fix: `Nothing was replaced. Make sure that ${folder} has ${space} free and can be written, then run the same command again.`,
+        cause: error,
+      },
+    );
   }
 }
 
@@ -648,16 +719,101 @@ export function copyRepairWalView(from: string, to: string): number {
   return committed;
 }
 
+/** Why {@link storeEmptied} calls a store damaged. */
+export const STORE_EMPTIED_DETAIL = 'the store file is empty (0 bytes) but was in use before';
+
+/**
+ * Whether an existing store lost all its bytes. SQLite would open it as a new store. A first
+ * open cut short leaves the same file, so this needs evidence of earlier use: a WAL with
+ * content (SQLite writes page 1 before it creates one, and deletes it on opening such a pair,
+ * also under a process that is still writing to it), a backup or quarantine, this device's heartbeat stamp (written only after a write to the global store,
+ * `nexus/devices.ts`), or the project's path in the global registry.
+ */
+export function storeEmptied(target: string): boolean {
+  const size = (file: string): number => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (!existsSync(target) || size(target) > 0) return false;
+  // A store being created fills its main file before its WAL, so look at the main file again.
+  if (size(`${target}-wal`) > 0) return existsSync(target) && size(target) === 0;
+  const home = dirname(target);
+  const global = resolveDualScopeDbPath('global');
+  return (
+    collectStoreSnapshotCandidates(target).length > 0 ||
+    existsSync(join(home, 'quarantine')) ||
+    (target === global
+      ? existsSync(join(home, 'device-heartbeat.stamp'))
+      : isRegisteredProjectPath(global, dirname(home)))
+  );
+}
+
+/**
+ * A diagnostic copy needs one stable view across all files. Never open a live
+ * writer or reuse a partial copy. Repair still requires byte-verified originals.
+ */
+function copyDoctorView(target: string, file: string): void {
+  const deadline = Date.now() + 2_000;
+  // SQLite updates the mapped WAL index without necessarily changing its mtime.
+  const sidecar = (path: string): string => (existsSync(path) ? repairFileHash(path) : '');
+  for (let attempt = 0; attempt < 16; attempt++) {
+    try {
+      const before = storeSnapshotIdentity(target);
+      const shm = sidecar(`${target}-shm`);
+      const journal = sidecar(`${target}-journal`);
+      for (const suffix of REPAIR_SIDECARS) {
+        if (suffix && !existsSync(target + suffix)) continue;
+        copyFileSync(
+          target + suffix,
+          file + suffix,
+          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+        );
+        // A read-only store gives a read-only copy, whose WAL SQLite cannot open (T16481).
+        chmodSync(file + suffix, 0o600);
+      }
+      if (
+        shm === sidecar(`${file}-shm`) &&
+        shm === sidecar(`${target}-shm`) &&
+        journal === sidecar(`${file}-journal`) &&
+        journal === sidecar(`${target}-journal`) &&
+        before.duplicateKey === storeSnapshotIdentity(file).duplicateKey &&
+        before.cacheKey === storeSnapshotIdentity(target).cacheKey
+      )
+        return;
+    } catch (error) {
+      // A checkpoint or last close can remove a sidecar between stat and copy.
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    }
+    if (Date.now() >= deadline) break;
+    for (const suffix of REPAIR_SIDECARS) rmSync(file + suffix, { force: true });
+  }
+  // @sync-invariant none:local-only the diagnostic could not establish a stable view
+  throw new CleoError(
+    ExitCode.CONCURRENT_MODIFICATION,
+    `Could not capture a stable copy of ${target}. A large store can take longer to copy between writes.`,
+    {
+      codeName: 'E_CONCURRENT_MODIFICATION',
+      fix: 'Retry cleo doctor after the current writes finish.',
+    },
+  );
+}
+
 /** Inspect a disposable live view and every distinct retained snapshot, opened read-only. */
 export function inspectStoreIntegrity(
   target: string,
   fromSnapshot?: string,
 ): StoreIntegrityInspection {
+  return inspectStoreCopy(target, fromSnapshot, copyRepairOriginals);
+}
+
+function inspectStoreCopy(
+  target: string,
+  fromSnapshot: string | undefined,
+  copy: (target: string, file: string) => void,
+): StoreIntegrityInspection {
   if (!existsSync(target)) return { healthy: true, detail: 'absent' };
+  if (storeEmptied(target)) return { healthy: false, detail: STORE_EMPTIED_DETAIL };
   const scratch = allocateScratch({ owner: 'store/open-cleo-db', purpose: 'integrity-probe' });
   try {
     const file = join(scratch, 'store.db');
-    copyRepairOriginals(target, file);
+    copy(target, file);
     const snap = openCleoDbSnapshot(file, { applyPragmas: false, loadSqliteVec: true });
     try {
       const result = snap.db.prepare('PRAGMA integrity_check').all();
@@ -811,6 +967,7 @@ export function inspectStoreIntegrity(
       snap.close();
     }
   } catch (error) {
+    if (error instanceof CleoError && error.code === ExitCode.CONCURRENT_MODIFICATION) throw error;
     return { healthy: false, detail: error instanceof Error ? error.message : String(error) };
   } finally {
     releaseScratch(scratch);

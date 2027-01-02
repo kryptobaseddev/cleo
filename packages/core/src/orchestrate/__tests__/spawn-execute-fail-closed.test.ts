@@ -201,6 +201,10 @@ describe('orchestrateSpawnExecute — fail-closed isolation (T14358)', () => {
     expect(result.success).toBe(true);
     expect(adapterSpawn).toHaveBeenCalledTimes(1);
     expect(adapterSpawn.mock.calls[0]?.[0].workingDirectory).toBe(env.tempDir);
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect(await listWorkerRecords(env.tempDir)).toMatchObject([
+      { taskId: 'T001', worktree: env.tempDir },
+    ]);
   });
 });
 

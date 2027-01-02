@@ -178,7 +178,7 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
 
   it('never refuses a directive for size: a read counts what does not fit and names the list', async () => {
     const stop = (i: number) => `STOP merging lane ${i} until its review is recorded.`;
-    for (let i = 0; i < 45; i++) await captureSessionHolds(root, `ses_${i}`, { note: stop(i) });
+    for (let i = 0; i < 45; i++) await addLeadDirective(root, { text: stop(i) });
     for (let i = 0; i < 4; i++)
       await addLeadDirective(root, { text: `Rule ${i}. ${'Keep this. '.repeat(60)}` });
     const all = await listLeadDirectives(root);
@@ -192,7 +192,7 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
     expect(board.directives?.omitted).toEqual({
       holds: 0,
       others: 4,
-      read: 'cleo session directive list',
+      read: 'cleo session board --cursor rules',
     });
     const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
       projectRoot: root,
@@ -217,6 +217,59 @@ describe('standing directives on every lead read (T15642 AC1)', () => {
         fix: expect.any(String),
       });
     expect(await listLeadDirectives(root)).toEqual([]);
+  });
+});
+
+describe('the lead and the owner before other sessions (T16129)', () => {
+  const long = (start: string) =>
+    `${start} ${'ask the reviewer about the finding '.repeat(20)}`.slice(0, 480);
+  const LEAD = long('STOP: do not merge PR #9101 before the owner says so,');
+  const RULE = long('Never merge with --admin,');
+  const worker = (i: number) => long(`STOP: worker hold ${i}, leave the labels alone,`);
+
+  it('shows the lead STOP and rule behind twelve later long holds of ended sessions', async () => {
+    await addLeadDirective(root, { text: LEAD });
+    await addLeadDirective(root, { text: RULE });
+    for (let i = 1; i <= 12; i++) await end(`ses_${i}`, worker(i));
+
+    const summary = (await computeResumeSummary(root)).projectAnchors.directives;
+    // The byte limit is unchanged, and among the others newer still goes before older.
+    expect(summary?.current.map((d) => d.text)).toEqual([LEAD, RULE, worker(12)]);
+    expect(Buffer.byteLength(JSON.stringify(summary?.current))).toBeLessThanOrEqual(
+      DIRECTIVE_BUDGET_BYTES,
+    );
+    expect(summary?.omitted).toEqual({
+      holds: 11,
+      others: 0,
+      foreign: 11,
+      read: 'cleo session board --cursor rules',
+      warning:
+        '11 STOP or HOLD did not fit (11 from other sessions). Run cleo session board --cursor rules before acting.',
+    });
+    const { board: full } = await computeFittedResumeBoard(root, {
+      mbx: false,
+      readMergeQueue: async () => ({ available: true, prs: [] }),
+    });
+    const board = await readResumeLead(root, false);
+    for (const read of [full.summary?.projectAnchors.directives, board.directives])
+      expect(read?.current.slice(0, 2).map((d) => d.text)).toEqual([LEAD, RULE]);
+    expect(Buffer.byteLength(JSON.stringify(board))).toBeLessThanOrEqual(8192);
+  });
+
+  it("puts a STOP the lead's own session left before those of other sessions", async () => {
+    await (await getTaskAccessor(root)).setMetaValue('lead_checkpoint', { agent: 'agent-lead' });
+    await end('lead', LEAD);
+    for (let i = 1; i <= 12; i++) await end(`ses_${i}`, worker(i));
+    expect((await texts())?.[0]).toBe(LEAD);
+    const { omitted } = (await readResumeDirectives(root)) ?? {};
+    expect(omitted?.warning).toContain(`(${omitted?.holds} from other sessions)`);
+  });
+
+  it('does not blame other sessions for holds of the lead', async () => {
+    for (let i = 1; i <= 6; i++) await addLeadDirective(root, { text: worker(i) });
+    expect((await readResumeDirectives(root))?.omitted?.warning).toBe(
+      '3 STOP or HOLD did not fit. Run cleo session board --cursor rules before acting.',
+    );
   });
 });
 
@@ -248,10 +301,27 @@ describe('replacing and retiring a directive (T15642 AC2)', () => {
       retired: 1,
     });
     for (const id of [a.id, b.id, 'missing']) {
-      await expect(replaceLeadDirective(root, { id, text: 'Again' })).rejects.toThrow();
+      await expect(
+        replaceLeadDirective(root, { id, text: 'Again', reason: 'Again' }),
+      ).rejects.toThrow();
       await expect(retireLeadDirective(root, { id, reason: 'Again' })).rejects.toThrow();
     }
     expect(await listLeadDirectives(root)).toHaveLength(2);
+  });
+
+  it('ends a hold of the owner only for a reason that names the owner or a decision (T16632)', async () => {
+    const text = 'HOLD: no restart until the proof list has passed (D11324)';
+    const { directive } = await addLeadDirective(root, { text });
+    const { id } = directive;
+    for (const reason of ['', 'Looks done'])
+      for (const end of [
+        () => retireLeadDirective(root, { id, reason }),
+        () => replaceLeadDirective(root, { id, text: 'HOLD: none', reason }),
+      ])
+        await expect(end()).rejects.toThrow(reason ? text : 'reason is required');
+    expect(await texts()).toEqual([text]);
+    await retireLeadDirective(root, { id, reason: 'D11400 lifts it' });
+    expect(await texts()).toEqual([]);
   });
 
   it('refuses the later of two concurrent replacements and keeps every concurrent add', async () => {
@@ -278,7 +348,7 @@ describe('replacing and retiring a directive (T15642 AC2)', () => {
       peer.once('error', reject);
     });
     await expect(
-      replaceLeadDirective(root, { id: directive.id, text: 'My replacement' }),
+      replaceLeadDirective(root, { id: directive.id, text: 'My replacement', reason: 'Mine' }),
     ).rejects.toMatchObject({
       code: ExitCode.VERSION_CONFLICT,
       message: expect.stringContaining('peer-replace'),
@@ -421,14 +491,13 @@ describe('a STOP written only at session end (T15642 AC3)', () => {
     expect(board).toMatchObject({ recentSessionHolds: legacy });
     expect(board).not.toHaveProperty('unscannedSessions');
     const first = await readSessionHoldPage(root);
-    expect(first?.unscannedSessions).toBe(4);
-    const older = await readSessionHoldPage(root, first?.nextCursor ?? '');
-    expect(older?.holds.map((row) => row.sessionId)).toEqual([
+    expect(first?.holds.map((row) => row.sessionId)).toEqual([
       'ses_forms',
       'ses_legacy_b',
       'ses_legacy_a',
     ]);
-    expect(older).not.toHaveProperty('unscannedSessions');
+    expect(first?.nextCursor).toBeNull();
+    expect(first).not.toHaveProperty('unscannedSessions');
     const hook = await createLeadStartup(async () => ({ success: true, data: board }))({
       projectRoot: root,
       projectId: PROJECT,

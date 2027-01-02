@@ -343,9 +343,9 @@ export async function pivotTask(
     fromClaim: fromTask.claim ?? null,
     toClaim: toTask.claim ?? null,
   };
+  // A refused claim changed nothing. Rolling it back would renew the other holder's lease.
+  await acc.claimTask(toTaskId, { ...claimant, mode: claimModeFor(claimFlags) });
   try {
-    await acc.claimTask(toTaskId, { ...claimant, mode: claimModeFor(claimFlags) });
-
     // T11345 — the CALLER's per-session focus (env-first), live (T12698).
     if ((await readLiveFocus(acc, focusSessionId)).currentTask === fromTaskId) {
       await stopTask(root, acc);

@@ -116,6 +116,17 @@ if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native;
       'node',
     );
     expect(exec(bin, ['session', 'list'], { CLEO_WARM: '0' }).stdout).toBe('node');
+    // T15742: `hook stop` routes through the native front door unless CLEO_NATIVE=0;
+    // other hooks stay on the Node path directly (bin/cleo.js loads dist/cli/hook-entry.js).
+    writeFileSync(
+      join(pkg, 'dist', 'cli', 'hook-entry.js'),
+      "export function runHookCli() { process.stdout.write('hook-node'); return 0; }\n",
+    );
+    expect(exec(bin, ['hook', 'stop'], { CLEO_WARM: '0', CI: 'true' }).stdout).toBe('native\n');
+    expect(exec(bin, ['hook', 'stop'], { CLEO_WARM: '0', CLEO_NATIVE: '0' }).stdout).toBe(
+      'hook-node',
+    );
+    expect(exec(bin, ['hook', 'heavy-command'], { CLEO_WARM: '0' }).stdout).toBe('hook-node');
     expect(exec(bin, ['add'], { CLEO_WARM: '1' }).stdout).toBe('node');
     // Unloadable / broken binary fails the probe and is dropped so Node handles everything.
     writeFileSync(join(native, 'cleo-warm'), 'NOT_AN_EXECUTABLE_BINARY');
@@ -149,6 +160,22 @@ if [ "$1" = --version ]; then echo '{"data":{"version":"1"}}'; else echo native;
     expect(envelope.error.fix).toContain('"cleo doctor"');
     // Only our line: no shell job notice ("Abort trap: 6") ahead of it.
     expect(run.stderr.trim().startsWith('cleo: E_CLI_ABORTED:')).toBe(true);
+  });
+
+  it.each([
+    ['--field', '/data/task/title'],
+    ['--field=/data/task/title'],
+    ['--output', 'id'],
+    ['--output=silent'],
+  ])('leaves stdout empty on an abort when a scalar form was asked for: %s %s (T16627)', (...form) => {
+    const run = exec(installedPkg("process.kill(process.pid, 'SIGABRT');\n"), [
+      'show',
+      'T1',
+      ...form,
+    ]);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toBe('');
+    expect(JSON.parse(run.stderr.split('\n')[0] as string).error.codeName).toBe('E_CLI_ABORTED');
   });
 
   it('turns a real V8 heap-limit abort into the envelope (CLEO_MAX_OLD_SPACE_MB override)', () => {

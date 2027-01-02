@@ -60,6 +60,7 @@ import { getLogger } from '../logger.js';
 import { tryResolveCleoDir } from '../paths.js';
 import { loadNodeSqliteDrizzle } from './drizzle-node-sqlite.js';
 import { type ProjectStore, resolveDualScopeDbPath } from './dual-scope-db.js';
+import { readMigrationFilesCached } from './migration-files.js';
 import {
   createSafetyBackup,
   lineageFullyJournaled,
@@ -81,6 +82,7 @@ import { resolveCorePackageMigrationsFolder } from './resolve-migrations-folder.
 import * as brainSchema from './schema/memory-schema.js';
 import { loadSqliteVecExtension } from './sqlite-native.js';
 import { collapseTwinTables, twinTablesCurrent } from './twin-collapse.js';
+import { assertNoPendingMigrationsForWorktreeBuild } from './worktree-build-guard.js';
 
 /** Schema version for newly created brain databases. Single source of truth. */
 export const BRAIN_SCHEMA_VERSION = '1.0.0';
@@ -241,6 +243,9 @@ function establishLegacyBrainSchema(
   dbPath: string,
 ): void {
   const log = getLogger('brain-schema');
+  const migrationsFolder = resolveBrainMigrationsFolder();
+  // T16107: before the drop below; the consolidated path has no other check.
+  assertNoPendingMigrationsForWorktreeBuild(nativeDb, readMigrationFilesCached(migrationsFolder));
 
   if (brainTablesAreConsolidatedShape(nativeDb)) {
     // Drop the consolidated (exodus-target) brain tables so the legacy
@@ -276,8 +281,6 @@ function establishLegacyBrainSchema(
       'Dropped consolidated (exodus-target) brain tables — rebuilding in legacy runtime shape.',
     );
   }
-
-  const migrationsFolder = resolveBrainMigrationsFolder();
 
   // T11647 — CONSOLIDATED `cleo.db` path. The consolidated `drizzle-cleo-project`
   // / `drizzle-cleo-global` migration already created every DOMAIN-PREFIXED
@@ -412,10 +415,15 @@ export function isBrainVecLoaded(cwd?: string): boolean {
  *
  * Best-effort: errors are swallowed by the caller so DB access is never blocked.
  *
+ * Only in a long-lived host. In a one-shot process it came too late for the first
+ * search and in time for a later write, which then loaded the model (T16150).
+ *
  * @task T539
  */
 async function initEmbeddingProvider(cwd?: string): Promise<void> {
   try {
+    const { isLongLivedBrainHost } = await import('../memory/brain-host.js');
+    if (!isLongLivedBrainHost()) return;
     const { loadConfig } = await import('../config.js');
     const config = await loadConfig(cwd);
     if (config.brain?.embedding?.enabled) {
@@ -598,8 +606,8 @@ export async function bindBrainDomain(
         initializeBrainVec(nativeDb);
       }
 
-      // Wire the default embedding provider when vec is loaded and embedding is
-      // enabled. Best-effort, async, never blocks DB access. (T539)
+      // Wire the default embedding provider of a long-lived host when vec is loaded
+      // and embedding is enabled. Best-effort, async, never blocks DB access. (T539)
       if (vecLoaded) {
         setImmediate(() => {
           initEmbeddingProvider(cwd).catch(() => {

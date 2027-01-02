@@ -118,6 +118,11 @@ describe('/tasks dashboard reads tasks_tasks (T14330)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('counts tasks created without an explicit type', () => {
+    db.prepare('UPDATE tasks_tasks SET type = NULL WHERE id = ?').run('T004');
+    expect(_computeDashboardStats(db).tasks).toBe(3);
+  });
+
   it('reports non-zero counts, with active derived from the lease', async () => {
     expect(_computeDashboardStats(db)).toMatchObject({
       total: 4,

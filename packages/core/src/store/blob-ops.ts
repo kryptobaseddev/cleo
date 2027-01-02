@@ -152,6 +152,22 @@ export async function blobReadBySha(
 }
 
 /**
+ * List every owner with an active attachment in the manifest (T16544).
+ *
+ * @param projectRoot - Absolute project root. Defaults to `getProjectRoot()`.
+ * @returns Owner ids.
+ */
+export async function blobOwners(projectRoot?: string): Promise<string[]> {
+  const store = new CleoBlobStore({ projectRoot: projectRoot ?? getProjectRoot() });
+  await store.open();
+  try {
+    return await store.owners();
+  } finally {
+    await store.close();
+  }
+}
+
+/**
  * List active (non-detached) attachment manifests for a task.
  *
  * Returns an empty array (not throws) when no blobs are attached to the

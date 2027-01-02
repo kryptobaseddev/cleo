@@ -52,8 +52,9 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
       },
       hooks: {
         contracts: [1],
-        features: ['pre-tool', 'post-tool', 'pre-compact'],
-        reason: 'Prompt-submit, session lifecycle and blocking turn-end hooks are not installed',
+        features: ['pre-tool', 'post-tool'],
+        reason:
+          'Prompt-submit, session lifecycle, compaction and blocking turn-end hooks are not installed',
         fallback: 'Use the CLEO CLI for lifecycle operations',
       },
       spawn: {
@@ -136,8 +137,9 @@ export const BUNDLED_HOST_MANIFESTS: readonly HostManifest[] = [
           'turn-end-block',
           'session-end',
           'subagent-start',
-          'pre-compact',
         ],
+        reason: 'A pre-compact hook is not installed',
+        fallback: 'Run cleo resume after a compaction',
       },
       spawn: {
         contracts: [1],

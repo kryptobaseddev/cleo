@@ -242,6 +242,8 @@ describe('completeWorktreeForTask (T9548)', () => {
     expect(result.recovery?.steps.length).toBeGreaterThan(0);
     // Recovery steps should mention the manual-resolve incantation.
     expect(result.recovery?.steps.join('\n')).toContain('--resolve manual');
+    // T15353 AC5: this repository has no remote, so no step pushes.
+    expect(result.recovery?.steps.join('\n')).not.toContain('push');
 
     // Worktree directory must still exist — conflict path must NOT prune.
     expect(existsSync(result.recovery?.worktreePath ?? '')).toBe(true);

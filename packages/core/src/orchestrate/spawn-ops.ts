@@ -37,13 +37,11 @@
  * 3. Progress logs (`engine:orchestrate`) emit at each major step:
  *    `validate-readiness`, `provision-worktree`, `compose-prompt`,
  *    `persist-state` — giving the orchestrator observability.
- * 4. **(Saga T10176 / D010 — reversed)** On timeout the supervisor invokes
- *    {@link destroyWorktree} with its own bounded budget
- *    ({@link CLEANUP_BUDGET_MS}) so any partial worktree is automatically
- *    unwound (unlock + remove + branch delete + audit log + sentinel index
- *    eviction). Cleanup is idempotent — re-invocation against an absent
- *    worktree succeeds silently. Cleanup failures are captured in
- *    `error.details.cleanup` and never overwrite the original timeout cause.
+ * 4. **(Saga T10176 / D010 — reversed)** On timeout the supervisor removes the
+ *    worktree this spawn created, under its task lock
+ *    ({@link runTimeoutCleanup}), unless `worktree.holdRemoval` is on or the
+ *    worktree holds unsaved work (T16591). The outcome is in
+ *    `error.details.cleanup` and never overwrites the original timeout cause.
  *
  * Pattern mirrors {@link runGitWithLockRetry} from
  * `packages/core/src/release/engine-ops.ts:86-182` (T9501).
@@ -70,8 +68,10 @@ import type {
   LeadMode,
   SpawnResult,
   SpawnWorkerSession,
+  WorkerMcpReport,
   WorktreeHook,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   DEFAULT_WORKER_MCP_SERVERS,
   WORKER_MCP_LABEL_PREFIX,
@@ -89,7 +89,6 @@ import {
 import { readDeclaredProjectIdentity } from '@cleocode/paths';
 import {
   acquireWorktreeTaskLock,
-  destroyWorktree,
   disposeOwnedWorktree,
   isWorktreeLockedError,
   releaseWorktreeTaskLock,
@@ -148,18 +147,30 @@ import {
   resolveSpawnLockHolder,
 } from '../spawn/worktree-lock-holder.js';
 import { getTaskAccessor } from '../store/data-accessor.js';
+import { acquireLock } from '../store/lock.js';
 import { bindWorktreeToSession, resolveBoundSession } from '../store/session-store.js';
 import { getTaskPipelineStageSource } from '../tasks/pipeline-stage.js';
-import { harnessOfMbxCli, resolveLeadMailbox, workerMailboxName } from './agentmbx.js';
+import {
+  harnessOfMbxCli,
+  planWorkerMailbox,
+  resolveLeadMailbox,
+  workerMailReport,
+} from './agentmbx.js';
 import { isLeadWorkerV1Enabled, resolveIsolation } from './isolation-policy.js';
 import { openAgentRegistryDbForComposer } from './plan.js';
 import {
   abandonWorkerRecord,
+  endedWorkerMailboxes,
   findOrcaWorker,
+  listWorkerRecords,
   newWorkerInstanceId,
   recordWorker,
+  saveWorkerProcess,
+  settleTaskWorkers,
   settleWorkerAtSpawn,
+  WORKER_RESULT_LINE,
   type WorkerRecord,
+  waitForTaskWorker,
 } from './worker-records.js';
 
 export type { EngineResult };
@@ -203,20 +214,6 @@ function orcaCustodyRefusal(record: WorkerRecord): EngineResult {
 export const SPAWN_BUDGET_MS = 180_000;
 
 /**
- * Bounded budget for the timeout-cleanup pass (Saga T10176 / D010). Cleanup
- * itself must not be allowed to hang — if `destroyWorktree` fails to return
- * within this window the timeout envelope reports the cleanup error in
- * `error.details.cleanup` and the caller falls back to `cleo worktree prune`.
- *
- * 5s is intentionally aggressive: `destroyWorktree` only runs a handful of
- * fast `git` commands (`unlock`, `remove --force`, `branch -D`) plus a
- * filesystem rm fallback.
- *
- * @task T9545
- */
-export const CLEANUP_BUDGET_MS = 5_000;
-
-/**
  * Step name emitted in spawn-pipeline progress logs. Used by the integration
  * test harness to assert each major step is announced.
  *
@@ -238,13 +235,13 @@ export type SpawnPipelineStep =
  * @task T9545
  */
 export interface TimeoutCleanupResult {
-  /** True when `destroyWorktree` completed (or there was nothing to clean). */
+  /** True when the disposal ran on the worktree this spawn owns. */
   attempted: boolean;
   /** True when the worktree was successfully removed (or already absent). */
   worktreeRemoved: boolean;
   /** True when the task branch was deleted (or already absent). */
   branchDeleted: boolean;
-  /** Captured error message when cleanup failed or exceeded its own budget. */
+  /** Why the worktree was kept, with its path and branch, or why cleanup failed. */
   error?: string;
   /**
    * Set when cleanup was skipped because the worktree or its task lock is no
@@ -270,6 +267,39 @@ export interface OwnedSpawnWorktree {
   projectHash: string;
   /** Token of the per-task lock acquisition this spawn holds. */
   lockToken: string;
+}
+
+/** A worktree a spawn leaves in place, as error details name it (T16591). */
+interface KeptSpawnWorktree {
+  path: string;
+  branch: string;
+}
+
+/** What a caller does about a worktree a failed spawn left in place (T16591). */
+function keptWorktreeAdvice(taskId: string): string {
+  return `A retry of the spawn re-attaches it as it is, without running its setup (hooks, install) again. To start fresh, look at it first, then run \`cleo worktree destroy ${taskId}\`.`;
+}
+
+/** Name the worktree a failed spawn leaves in place in its error (T16591 AC1). */
+function nameKeptWorktree(
+  result: EngineResult,
+  taskId: string,
+  kept: KeptSpawnWorktree | undefined,
+): EngineResult {
+  if (result.success || !kept) return result;
+  const { details, fix } = result.error;
+  const note = `Worktree kept: ${kept.path} (branch ${kept.branch}). ${keptWorktreeAdvice(taskId)}`;
+  return {
+    ...result,
+    error: {
+      ...result.error,
+      details: {
+        ...(typeof details === 'object' && details !== null ? details : {}),
+        worktree: kept,
+      },
+      fix: fix ? `${fix} ${note}` : note,
+    },
+  };
 }
 
 /**
@@ -330,101 +360,54 @@ function failedProvisionCleanup(err: unknown): Omit<TimeoutCleanupResult, 'elaps
 }
 
 /**
- * Best-effort, bounded cleanup of a partially-provisioned worktree after the
- * spawn supervisor fires. Idempotent: re-running against an absent worktree
- * returns `worktreeRemoved: true` without erroring. Wrapped in its own
- * `setTimeout` so cleanup itself can never wedge the timeout envelope.
- *
- * With `owned`, removal goes through `disposeOwnedWorktree`: nothing is
- * removed unless, under the task lock's mutex, the lock still carries the
- * token this spawn acquired and the task's checkout is the exact path and
- * branch this spawn created (T14483). After a supervisor timeout or a session
- * abandonment a newer spawn of the same task may have reclaimed the lock and
- * now owns that checkout. The branch is kept.
+ * Remove the worktree a timed-out spawn created, through
+ * `disposeOwnedWorktree`: nothing is removed unless, under the task lock's
+ * mutex, the lock still carries the token this spawn acquired and the task's
+ * checkout is the exact path and branch this spawn created (T14483). After a
+ * supervisor timeout or a session abandonment a newer spawn of the same task
+ * may own that checkout. The worktree also stays while `worktree.holdRemoval`
+ * is on or it holds unsaved work (T16591). The branch is kept.
  *
  * @param projectRoot - Absolute path to the project root.
  * @param taskId      - Task ID whose worktree is being cleaned up.
  * @param owned       - The exact worktree path and lock token this spawn created.
- * @returns Structured cleanup outcome (never throws).
+ * @returns Structured cleanup outcome.
  * @task T9545
  * @task T14483
+ * @task T16591
  */
-export async function runTimeoutCleanup(
+function runTimeoutCleanup(
   projectRoot: string,
   taskId: string,
-  owned?: OwnedSpawnWorktree,
-): Promise<TimeoutCleanupResult> {
+  owned: OwnedSpawnWorktree,
+): TimeoutCleanupResult {
   const startedAt = Date.now();
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    if (owned) {
-      // T14483: token, canonical path, branch and removal are all checked
-      // under the task lock's mutex, so a re-spawn never loses its worktree.
-      const disposed = disposeOwnedWorktree({
-        projectHash: owned.projectHash,
-        taskId,
-        worktreePath: owned.worktreePath,
-        branch: owned.branch,
-        lockToken: owned.lockToken,
-        projectRoot,
-        reason: 'spawn-timeout-cleanup',
-        force: true,
-      });
-      return disposed.outcome === 'removed'
-        ? {
-            attempted: true,
-            worktreeRemoved: true,
-            branchDeleted: false,
-            elapsedMs: Date.now() - startedAt,
-          }
-        : {
-            attempted: false,
-            worktreeRemoved: false,
-            branchDeleted: false,
-            notOwned: true,
-            error: `Cleanup skipped: ${disposed.reason}; nothing was removed`,
-            elapsedMs: Date.now() - startedAt,
-          };
-    }
-    const result = await Promise.race<TimeoutCleanupResult>([
-      destroyWorktree(projectRoot, {
-        taskId,
-        deleteBranch: true,
-        force: true,
-        reason: 'spawn-timeout-cleanup',
-      }).then<TimeoutCleanupResult>((r) => ({
+  const disposed = disposeOwnedWorktree({
+    projectHash: owned.projectHash,
+    taskId,
+    worktreePath: owned.worktreePath,
+    branch: owned.branch,
+    lockToken: owned.lockToken,
+    projectRoot,
+    reason: 'spawn-timeout-cleanup',
+  });
+  const base = { branchDeleted: false, elapsedMs: Date.now() - startedAt };
+  if (disposed.outcome === 'removed') return { ...base, attempted: true, worktreeRemoved: true };
+  // The disposal only ran when lock, path and branch are this spawn's own.
+  return disposed.disposal
+    ? {
+        ...base,
         attempted: true,
-        worktreeRemoved: r.worktreeRemoved,
-        branchDeleted: r.branchDeleted,
-        ...(r.error !== undefined ? { error: r.error } : {}),
-        elapsedMs: Date.now() - startedAt,
-      })),
-      new Promise<TimeoutCleanupResult>((resolve) => {
-        timer = setTimeout(
-          () =>
-            resolve({
-              attempted: true,
-              worktreeRemoved: false,
-              branchDeleted: false,
-              error: `Cleanup exceeded ${CLEANUP_BUDGET_MS}ms budget — orphan may remain`,
-              elapsedMs: Date.now() - startedAt,
-            }),
-          CLEANUP_BUDGET_MS,
-        );
-      }),
-    ]);
-    return result;
-  } catch (err) {
-    return {
-      attempted: true,
-      worktreeRemoved: false,
-      branchDeleted: false,
-      error: err instanceof Error ? err.message : String(err),
-      elapsedMs: Date.now() - startedAt,
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+        worktreeRemoved: false,
+        error: `Worktree kept: ${owned.worktreePath} (branch ${owned.branch}): ${disposed.reason}`,
+      }
+    : {
+        ...base,
+        attempted: false,
+        worktreeRemoved: false,
+        notOwned: true,
+        error: `Cleanup skipped: ${disposed.reason}; nothing was removed`,
+      };
 }
 
 /**
@@ -699,6 +682,35 @@ export function workerMcpServers(labels: readonly string[] | undefined): string[
   return [...new Set([...DEFAULT_WORKER_MCP_SERVERS, ...extra])];
 }
 
+/** Harnesses that read a server selection from the worktree they run in (T15081). */
+const WORKTREE_MCP_HARNESSES = ['claude-code', 'codex'] as const;
+
+/**
+ * Write the task's MCP profile into a worktree `cleo orchestrate spawn` made (T15081). That
+ * verb starts nothing itself: Orca, a harness or a person starts the worker there, so the
+ * profile is written for each harness that reads one. A failure is reported, never thrown.
+ */
+async function writeWorktreeMcp(
+  prepare: NonNullable<OrcaRoutingAdapter['prepareWorkerMcp']>,
+  worktreePath: string,
+  labels: readonly string[] | undefined,
+): Promise<Record<string, WorkerMcpReport>> {
+  const reports: Record<string, WorkerMcpReport> = {};
+  for (const harness of WORKTREE_MCP_HARNESSES) {
+    try {
+      reports[harness] = await prepare(harness, worktreePath, workerMcpServers(labels));
+    } catch (err) {
+      reports[harness] = {
+        servers: [],
+        missing: [],
+        applied: false,
+        warning: `MCP profile not written, the worker loads every configured server: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  return reports;
+}
+
 /**
  * Compose a spawn payload through {@link composeSpawnPayload} with a task-id
  * lookup shortcut.
@@ -736,6 +748,10 @@ export async function composeSpawnForTask(
     leadMailbox?: string;
     /** Mailbox the worker claims, printed in the prompt (T14884). */
     workerMailbox?: string;
+    /** Persistent role the agent is started as (T16374). */
+    persistentRole?: string;
+    /** CLEO records this worker, so its prompt asks for no report by mail (T16372). */
+    workerRecorded?: boolean;
     /**
      * Glob patterns excluded from the worktree (T9226). When set, a
      * `## Worktree Scope` section is injected into the spawn prompt.
@@ -758,6 +774,16 @@ export async function composeSpawnForTask(
      */
     atomicityScope?: 'orchestrator-defer';
   } = {},
+): Promise<SpawnPayload> {
+  return composeTaskPrompt(taskId, root, options);
+}
+
+// Only an internal caller can reuse the destination it just verified.
+async function composeTaskPrompt(
+  taskId: string,
+  root: string,
+  options: NonNullable<Parameters<typeof composeSpawnForTask>[2]>,
+  verifiedLead?: string,
 ): Promise<SpawnPayload> {
   const accessor = await getTaskAccessor(root);
   const task = await accessor.loadSingleTask(taskId);
@@ -782,7 +808,7 @@ export async function composeSpawnForTask(
   // Verdict-only prechecks have no report destination and omit the explicit dispatch mailbox.
   const leadMailbox = options.verdictOnly
     ? undefined
-    : await resolveLeadMailbox(root, options.leadMailbox);
+    : (verifiedLead ?? (await resolveLeadMailbox(root, options.leadMailbox)));
   const db = await openAgentRegistryDbForComposer();
   try {
     return await composeSpawnPayload(db, task, {
@@ -805,6 +831,8 @@ export async function composeSpawnForTask(
       ...(options.workerMailbox && !options.verdictOnly
         ? { workerMailbox: options.workerMailbox }
         : {}),
+      ...(options.persistentRole ? { persistentRole: options.persistentRole } : {}),
+      ...(options.workerRecorded ? { workerRecorded: true } : {}),
       spawnCloneExclude: options.spawnCloneExclude,
       ...(options.localOnly ? { localOnly: options.localOnly } : {}),
       // T10430 — pass the atomicity waiver into the composer. When set to
@@ -892,6 +920,18 @@ export interface OrchestrateSpawnExecuteOpts {
    * prompt and stored on its worker record.
    */
   leadMailbox?: string;
+  /** T16853 — wait for the end of a worker that runs on this task, instead of a refusal. */
+  waitForWorker?: {
+    /** Called once with the worker it waits for. */
+    onWait?: (worker: WorkerRecord) => void;
+    /** Called when the worker still runs after the longest wait; the start then refuses. */
+    onLimit?: () => void;
+  };
+  /**
+   * T16374 — start a persistent agent under this role name. Without it a worker is ephemeral and
+   * named after its task. A label only: the agent runs with a worker's rights either way.
+   */
+  role?: string;
   /**
    * T14363 — spawn the agent as a no-hands lead (`cleo orchestrate lead`).
    * The spawn context carries {@link LeadSpawnOptions.deniedTools}, which the
@@ -934,6 +974,27 @@ function codedError(
     ...(typeof exitCode === 'number' ? { exitCode } : {}),
     ...(typeof fix === 'string' ? { fix } : {}),
     ...(details !== undefined ? { details } : {}),
+  };
+}
+
+function spawnExecutionError(error: unknown): EngineResult {
+  // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
+  // The custody read opens the store before adapter preflight, so a store
+  // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
+  // it must not collapse to E_SPAWN_FAILED with its fix dropped.
+  if (error instanceof CleoError) return cleoErrorToEngineResult(error);
+  // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
+  const coded = codedError(error);
+  // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
+  return {
+    success: false,
+    error: {
+      code: coded?.code ?? 'E_SPAWN_FAILED',
+      message: error instanceof Error ? error.message : 'Unknown spawn error',
+      exitCode: coded?.exitCode ?? 60,
+      ...(coded?.fix ? { fix: coded.fix } : {}),
+      ...(coded?.details !== undefined ? { details: coded.details } : {}),
+    },
   };
 }
 
@@ -1000,8 +1061,81 @@ export async function orchestrateSpawnExecute(
   opts: OrchestrateSpawnExecuteOpts = {},
 ): Promise<EngineResult> {
   const cwd = getProjectRoot(projectRoot);
+  let unlock = async (): Promise<void> => undefined;
+  try {
+    const custodyBudget = new AbortController();
+    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
+    const external = await raceAgainstAbort(
+      findOrcaWorker(taskId, cwd),
+      custodyBudget.signal,
+      'validate-readiness',
+    ).finally(() => clearTimeout(custodyTimer));
+    if (external) return orcaCustodyRefusal(external);
+    if (opts.waitForWorker && !(await waitForTaskWorker(taskId, cwd, opts.waitForWorker)))
+      opts.waitForWorker.onLimit?.();
+    // A lead holds no worker record, and runs beside the workers of its epic.
+    if (opts.lead === undefined) unlock = await lockTaskStart(taskId, cwd);
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+  try {
+    return await executeSpawn(taskId, adapterId, protocolType, cwd, tier, opts);
+  } finally {
+    await unlock().catch(() => undefined);
+  }
+}
+
+/** Age after which the start lock of a killed process is free again. */
+const START_LOCK_STALE_MS = 60_000;
+
+/**
+ * Let one start of a task run at a time (T16853). Two starts by one lead share the worktree lock
+ * and the session, so the loser would otherwise give back what the winner uses. The record in
+ * the store still decides when this lock cannot be written.
+ */
+async function lockTaskStart(taskId: string, root: string): Promise<() => Promise<void>> {
+  const file = join(root, '.cleo', `spawn-start.${taskId}`);
+  try {
+    return await acquireLock(file, {
+      retries: 0,
+      stale: START_LOCK_STALE_MS,
+      onCompromised: () => undefined,
+    });
+  } catch (err) {
+    const cause = err instanceof Error ? (err.cause as { code?: string } | undefined) : undefined;
+    if (cause?.code !== 'ELOCKED') return async () => undefined;
+    // @sync-invariant none:local-only another process of this device starts the task; nothing is written
+    throw new CleoError(ExitCode.TASK_CLAIMED, `Another start of ${taskId} is under way.`, {
+      fix: `Wait for it, then read cleo orchestrate status. If that start was killed, try again after ${START_LOCK_STALE_MS / 1000} seconds.`,
+      details: { field: 'taskId', taskId },
+    });
+  }
+}
+
+/** {@link orchestrateSpawnExecute} once the start of the task is its own. */
+async function executeSpawn(
+  taskId: string,
+  adapterId: string | undefined,
+  protocolType: string | undefined,
+  cwd: string,
+  tier: 0 | 1 | 2 | undefined,
+  opts: OrchestrateSpawnExecuteOpts,
+): Promise<EngineResult> {
   // T14363: a lead does no work of its own, so there is nothing to integrate.
   const autoComplete = opts.lead === undefined && (opts.autoComplete ?? true);
+  let verifiedLead: string | undefined;
+  try {
+    if (opts.lead === undefined) await settleTaskWorkers(taskId, cwd);
+    verifiedLead = opts.leadMailbox ? await resolveLeadMailbox(cwd, opts.leadMailbox) : undefined;
+    if (opts.role !== undefined) {
+      const { refuseNamedRole } = await import('./named-role.js');
+      const refusal = await refuseNamedRole(cwd, opts.role);
+      if (refusal) return refusal;
+    }
+  } catch (error) {
+    return spawnExecutionError(error);
+  }
+
   // T12000 (Never-OOM): acquire an `agent-session` grant BEFORE any worktree or
   // process is provisioned, so a denial under memory pressure leaves NO partial
   // artifacts behind — the orchestrator gets a structured, retryable deferral
@@ -1035,24 +1169,20 @@ export async function orchestrateSpawnExecute(
   // unless the adapter left the agent running (then the agent owns it).
   let execLock: { projectHash: string; token: string } | undefined;
   let keepExecLock = false;
+  /** T16591 — the worktree this spawn provisioned, named when the spawn fails. */
+  let execWorktree: KeptSpawnWorktree | undefined;
   /** T12502 — the task claim + session this spawn took; undone unless dispatched. */
   let execClaim: SpawnSessionClaimed | undefined;
   let dispatched = false;
-  /** T14359 — worker record written before spawn (only with `orchestrate.leadWorker.v1`). */
+  /** T14359 — worker record written before spawn; a lead has none. */
   let pendingWorker: WorkerRecord | null = null;
+  /** T16855 — folder of this start's gate; the adapter is through with it when its spawn returns. */
+  let gateDir: string | undefined;
   /** T14805 — the lane slot this spawn reserved, and whether a running worker still needs it. */
   let execReservation: string | null = null;
   let execLane: LaneSpawnState | null = null;
   let keepExecReservation = false;
   try {
-    const custodyBudget = new AbortController();
-    const custodyTimer = setTimeout(() => custodyBudget.abort(), SPAWN_BUDGET_MS);
-    const external = await raceAgainstAbort(
-      findOrcaWorker(taskId, cwd),
-      custodyBudget.signal,
-      'validate-readiness',
-    ).finally(() => clearTimeout(custodyTimer));
-    if (external) return orcaCustodyRefusal(external);
     const leadInOrca = opts.lead !== undefined && opts.orca?.hasContextHints() === true;
     if (leadInOrca && (!opts.orca?.startLead || (adapterId && adapterId !== 'claude-code'))) {
       // @sync-invariant none:input-shape only the guarded Claude Code terminal route can host an Orca lead
@@ -1154,22 +1284,60 @@ export async function orchestrateSpawnExecute(
       role: opts.lead ? 'lead' : 'worker',
     };
 
-    // T14884 AC3 — on a host with a presence enrolment, a worker gets a named
-    // mailbox: its prompt says to claim it, and spawn posts it to the hub directory.
-    const workerMailbox =
-      opts.lead === undefined && hostPresenceEnrolled() ? workerMailboxName(taskId) : null;
-    let payload = await composeSpawnForTask(taskId, cwd, {
-      tier,
-      sessionId: activeSessionId,
-      workerSession,
-      coordinatorSessionId,
-      protocol: protocolType,
-      ...(orca ? { harnessHint: 'generic' as const } : {}),
-      ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
-      ...(workerMailbox ? { workerMailbox } : {}),
-      // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
-      ...(opts.lead !== undefined ? { role: 'lead' as const } : {}),
-    });
+    // T16360 — a worker gets a mailbox name of its own: its prompt says to claim it, and
+    // the lead's start message opens it once the worker runs.
+    // Without the records a follow-up only gets the next number.
+    const records =
+      opts.lead === undefined ? await listWorkerRecords(cwd, () => undefined).catch(() => []) : [];
+    const plannedMailbox =
+      opts.lead === undefined
+        ? await planWorkerMailbox(taskId, {
+            root: cwd,
+            id: readDeclaredProjectIdentity(cwd)?.projectId,
+            ...(opts.role ? { role: opts.role } : {}),
+            ended: endedWorkerMailboxes(records, taskId),
+          })
+        : null;
+    if (plannedMailbox?.taken) {
+      // @sync-invariant none:local-only the claim this spawn took is handed back in `finally`
+      return engineError(
+        'E_AGENT_ROLE_HELD',
+        `The mailbox ${plannedMailbox.name} of the role ${opts.role} cannot be used: ${plannedMailbox.taken}.`,
+        {
+          exitCode: 6,
+          details: { taskId, role: opts.role, mailbox: plannedMailbox.name },
+          fix: `Send the work to ${plannedMailbox.name}, or start under another --role.`,
+        },
+      );
+    }
+    const workerMailbox = plannedMailbox?.name;
+    const earlierUses = records.filter((r) => workerMailbox && r.mailbox === workerMailbox).length;
+    const mailStart = {
+      projectRoot: cwd,
+      mailbox: plannedMailbox,
+      // Name and use are part of the key: a second worker can reuse the task's session, and a
+      // follow-up the name.
+      key: `cleo-worker-start:${activeSessionId}:${workerMailbox}${earlierUses ? `:${earlierUses + 1}` : ''}`,
+      ...(opts.role ? { role: opts.role } : {}),
+    };
+    let payload = await composeTaskPrompt(
+      taskId,
+      cwd,
+      {
+        tier,
+        sessionId: activeSessionId,
+        workerSession,
+        coordinatorSessionId,
+        protocol: protocolType,
+        ...(orca ? { harnessHint: 'generic' as const } : {}),
+        ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
+        ...(workerMailbox ? { workerMailbox } : {}),
+        ...(opts.role ? { persistentRole: opts.role } : {}),
+        // T14363 — a lead is told it is one: the ct-lead excerpt and dispatch rules load.
+        ...(opts.lead !== undefined ? { role: 'lead' as const } : { workerRecorded: true }),
+      },
+      verifiedLead,
+    );
 
     // Atomicity violations short-circuit the spawn so the adapter never sees
     // a rejected payload. Full verdict is preserved under `error.details`.
@@ -1366,6 +1534,7 @@ export async function orchestrateSpawnExecute(
     if (isolationResolution.kind === 'isolated') {
       const { worktreeResult, isolation } = isolationResolution.result;
       agentWorkingDirectory = isolation.cwd;
+      execWorktree = { path: worktreeResult.path, branch: worktreeResult.branch };
       // T15383: strip any inherited signing secrets from isolation.env before
       // applying only this child's scrubbed + freshly minted signing env.
       const cleanIsolationEnv: Record<string, string> = {};
@@ -1398,6 +1567,8 @@ export async function orchestrateSpawnExecute(
         worktreeBranch: worktreeResult.branch,
         ...(opts.leadMailbox ? { leadMailbox: opts.leadMailbox } : {}),
         ...(workerMailbox ? { workerMailbox } : {}),
+        ...(opts.role ? { persistentRole: opts.role } : {}),
+        workerRecorded: true,
       });
     } else if (isolationResolution.kind === 'refused') {
       const wtErr = isolationResolution.error;
@@ -1460,14 +1631,17 @@ export async function orchestrateSpawnExecute(
       );
     }
 
-    if (!payload.atomicity.allowed) return atomicityRefusal(taskId, payload);
+    if (!payload.atomicity.allowed)
+      return nameKeptWorktree(atomicityRefusal(taskId, payload), taskId, execWorktree);
     const composedPrompt = templateSubstitution.resolvedBody
       ? `${templateSubstitution.resolvedBody}\n\n${payload.prompt}`
       : payload.prompt;
     // A lead's mode-specific instructions follow the final bound prompt.
     const rawPrompt = opts.lead?.promptAppendix
       ? `${composedPrompt}\n\n${opts.lead.promptAppendix}`
-      : composedPrompt;
+      : opts.lead === undefined
+        ? `${composedPrompt}\n\n${WORKER_RESULT_LINE}`
+        : composedPrompt;
     if (orca && opts.orca) {
       const identity = readDeclaredProjectIdentity(cwd);
       if (!identity || !execLock || isolationResolution.kind !== 'isolated') {
@@ -1500,6 +1674,8 @@ export async function orchestrateSpawnExecute(
             lockToken: execLock.token,
             prompt: rawPrompt,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            ...(workerMailbox ? { mailbox: workerMailbox } : {}),
+            ...(opts.role ? { persistentRole: opts.role } : {}),
             // T15383: forward the broker socket address (not a bearer token) to Orca launch.
             ...(brokerSocket ? { signingBrokerSocket: brokerSocket } : {}),
           },
@@ -1557,6 +1733,11 @@ export async function orchestrateSpawnExecute(
             atomicity: payload.atomicity,
             // T15081 — the MCP servers the Orca worker loads.
             ...(workerMcp ? { workerMcp } : {}),
+            // T16360 — "ready" is Orca's word for the terminal, not for mail.
+            workerMail: await workerMailReport(taskId, {
+              ...mailStart,
+              leadMailbox: record.leadMailbox,
+            }),
             execution: {
               runtimeId: execution.context.runtimeId,
               runId: execution.runId,
@@ -1621,6 +1802,17 @@ export async function orchestrateSpawnExecute(
             await onStarted(pid);
           })
       : undefined;
+    if (opts.lead === undefined && adapter.startGate) {
+      try {
+        gateDir = allocateScratch({ owner: 'adapters/spawn-gate', purpose: 'pre-exec-barrier' });
+      } catch (err) {
+        // As for an adapter without a gate: the worker starts, but a cut-off start is not repaired.
+        getLogger('engine:orchestrate').warn(
+          { taskId, err: err instanceof Error ? err.message : String(err) },
+          'T16855 no folder for the start gate; the worker starts without one',
+        );
+      }
+    }
     const cleoSpawnContext: CLEOSpawnContext = {
       taskId: payload.taskId,
       protocol: protocolType || payload.meta.protocol,
@@ -1651,13 +1843,17 @@ export async function orchestrateSpawnExecute(
         : {}),
       // T15383: pre-register before exec whenever a signing broker is active,
       // allocating pre-exec gate dirs through core's scratch API (gate 45).
-      ...(brokerSocket
+      // T16855: a worker of an adapter with a start gate also waits for its own record.
+      ...(brokerSocket || gateDir
         ? {
             onProcessStarted: async (pid: number) => {
-              await registerRootPidWithBroker(pid);
+              if (brokerSocket) await registerRootPidWithBroker(pid);
+              // Last: the gate opens when this returns.
+              if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
             },
             scratch: {
-              allocate: (owner: string, purpose: string) => allocateScratch({ owner, purpose }),
+              allocate: (owner: string, purpose: string) =>
+                gateDir ?? allocateScratch({ owner, purpose }),
               release: (dir: string) => releaseScratch(dir),
             },
           }
@@ -1716,11 +1912,10 @@ export async function orchestrateSpawnExecute(
       /* Hook registry unavailable — non-fatal */
     }
 
-    // T14359 — with `orchestrate.leadWorker.v1`, record the worker BEFORE
-    // spawning, under a pre-assigned instance id the adapter may adopt for
+    // T14359, T16366 — record every worker BEFORE spawning, under a pre-assigned instance id the adapter may adopt for
     // its exit hook, so a worker that dies at once still finds its record.
     const hookAgentId = cleoSpawnContext.options?.preferredAgent ?? `worker-${taskId}`;
-    if (opts.lead === undefined && leadWorkerV1) {
+    if (opts.lead === undefined) {
       const workerInstanceId = newWorkerInstanceId(adapter.providerId);
       try {
         pendingWorker = await recordWorker(
@@ -1733,12 +1928,17 @@ export async function orchestrateSpawnExecute(
             pgid: null,
             worktree: agentWorkingDirectory,
             leadMailbox: (await resolveLeadMailbox(cwd, opts.leadMailbox)) ?? null,
+            mailbox: workerMailbox,
+            ...(opts.role ? { lifetime: 'persistent' as const, role: opts.role } : {}),
             sessionId: activeSessionId,
+            ...(gateDir ? { gateDir } : {}),
           },
           cwd,
         );
         cleoSpawnContext.options = { ...cleoSpawnContext.options, workerInstanceId };
       } catch (err) {
+        // T16853: another worker has the task; only a record that cannot be written is survived.
+        if (err instanceof CleoError && err.code === ExitCode.TASK_CLAIMED) throw err;
         getLogger('engine:orchestrate').warn(
           { taskId, err: err instanceof Error ? err.message : String(err) },
           'T14359 worker record not stored — SubagentStop fires at spawn',
@@ -1781,11 +1981,14 @@ export async function orchestrateSpawnExecute(
 
     // T14884 AC3 — list the started worker in the Nexus hub directory with its
     // harness. Best effort and bounded: it never fails or blocks the spawn.
-    if (workerMailbox && dispatched) {
+    if (workerMailbox && dispatched && hostPresenceEnrolled()) {
       const presence = await registerWorkerPresence({
         name: workerMailbox,
         harness: harnessOfMbxCli(adapter.providerId),
         status: 'online',
+        lifetime: opts.role ? 'persistent' : 'ephemeral',
+        role: opts.role ?? 'worker',
+        task: taskId,
       }).catch(() => ({ posted: false as const, reason: 'error' }));
       if (!presence.posted) {
         getLogger('engine:orchestrate').warn(
@@ -1929,6 +2132,8 @@ export async function orchestrateSpawnExecute(
         status: result.status,
         providerId: adapter.providerId,
         taskId,
+        // T16591: the worktree an adapter-reported failure leaves in place.
+        ...(result.status === 'failed' && execWorktree ? { worktree: execWorktree } : {}),
         // T14805 follow-up: the lane this spawn was admitted to (holders, queue, limits).
         lane: execLane,
         timing: result.timing,
@@ -1960,6 +2165,17 @@ export async function orchestrateSpawnExecute(
         ...(result.leadMcp ? { leadMcp: result.leadMcp } : {}),
         // T15065 — the MCP servers a worker spawn loaded.
         ...(result.workerMcp ? { workerMcp: result.workerMcp } : {}),
+        // T16360 — whether the running worker can be reached by mail.
+        ...(opts.lead === undefined && keepExecLock
+          ? {
+              workerMail: await workerMailReport(taskId, {
+                ...mailStart,
+                leadMailbox: plannedMailbox
+                  ? (verifiedLead ?? (await resolveLeadMailbox(cwd).catch(() => undefined)))
+                  : undefined,
+              }),
+            }
+          : {}),
         // T14363 — a detached lead's temp dir, for its lead record.
         ...(result.leadTempDir ? { leadTempDir: result.leadTempDir } : {}),
         ...(result.leadTerminal ? { leadTerminal: result.leadTerminal } : {}),
@@ -1968,25 +2184,9 @@ export async function orchestrateSpawnExecute(
   } catch (error) {
     // T14359 — the spawn threw, so the pre-spawn record's worker never ran.
     if (pendingWorker) await abandonWorkerRecord(pendingWorker, cwd).catch(() => undefined);
-    // T14490 — a thrown CleoError keeps its own code name, exit code and fix.
-    // The custody read opens the store before adapter preflight, so a store
-    // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
-    // it must not collapse to E_SPAWN_FAILED with its fix dropped.
-    if (error instanceof CleoError) return cleoErrorToEngineResult(error);
-    // T14363 — keep a coded refusal's own code (e.g. E_LEAD_TOOLS_UNSTRIPPED).
-    const coded = codedError(error);
-    // @sync-invariant none:local-only the spawn threw before an agent ran; the finally hands the claim back
-    return {
-      success: false,
-      error: {
-        code: coded?.code ?? 'E_SPAWN_FAILED',
-        message: error instanceof Error ? error.message : 'Unknown spawn error',
-        exitCode: coded?.exitCode ?? 60,
-        ...(coded?.fix ? { fix: coded.fix } : {}),
-        ...(coded?.details !== undefined ? { details: coded.details } : {}),
-      },
-    };
+    return nameKeptWorktree(spawnExecutionError(error), taskId, execWorktree);
   } finally {
+    if (gateDir) releaseScratch(gateDir);
     if (execLock && !keepExecLock) {
       releaseWorktreeTaskLock(execLock.projectHash, taskId, execLock.token);
     }
@@ -2099,6 +2299,8 @@ export async function orchestrateSpawn(
   localOnly?: boolean,
   /** T14775 AC3 — why the worker stays local (at least 10 characters). */
   localOnlyReason?: string,
+  /** T15081 — writes the task's MCP profile into the worktree; injected, as only adapters know the formats. */
+  prepareWorkerMcp?: OrcaRoutingAdapter['prepareWorkerMcp'],
 ): Promise<EngineResult> {
   if (!taskId) {
     return engineError('E_INVALID_INPUT', 'taskId is required');
@@ -2139,6 +2341,8 @@ export async function orchestrateSpawn(
    */
   const partialState: { worktreePath?: string; worktreeBranch?: string; rootResolved?: string } =
     {};
+  /** T16591 — the worktree this spawn works in, re-attached ones included. */
+  let attached: KeptSpawnWorktree | undefined;
 
   /**
    * T12506 — the per-task worktree lock this invocation holds. If the spawn
@@ -2175,10 +2379,7 @@ export async function orchestrateSpawn(
       `T9545 spawn budget (${SPAWN_BUDGET_MS}ms) exceeded at step '${step}' — running auto-cleanup`,
     );
 
-    // Run bounded cleanup ONLY when a worktree was actually provisioned —
-    // skip otherwise so we don't churn against absent state. destroyWorktree
-    // is idempotent (returns worktreeRemoved=true when the path is already
-    // gone) so repeated invocations are safe.
+    // Clean up ONLY when a worktree was actually provisioned.
     // T14483: `spawnLock` may no longer be ours. A session abandonment or a
     // lock reclaim may have handed the task to a newer spawn while this one
     // was stuck, so only the exact worktree, branch and lock token this spawn
@@ -2188,7 +2389,7 @@ export async function orchestrateSpawn(
       try {
         cleanup =
           spawnLock && partialState.worktreeBranch
-            ? await runTimeoutCleanup(partialState.rootResolved, taskId, {
+            ? runTimeoutCleanup(partialState.rootResolved, taskId, {
                 worktreePath: partialState.worktreePath,
                 branch: partialState.worktreeBranch,
                 projectHash: spawnLock.projectHash,
@@ -2205,8 +2406,7 @@ export async function orchestrateSpawn(
               };
         spawnLogger.info({ taskId, cleanup }, 'T9545 auto-cleanup completed after spawn timeout');
       } catch (cleanupErr) {
-        // runTimeoutCleanup never throws, but guard anyway so the envelope
-        // construction can never fail.
+        // A failed cleanup must not replace the timeout envelope.
         cleanup = {
           attempted: true,
           worktreeRemoved: false,
@@ -2215,6 +2415,29 @@ export async function orchestrateSpawn(
           elapsedMs: 0,
         };
       }
+    }
+
+    // Provisioning is not cancelled by the budget: it may still finish, or have
+    // stopped halfway, so the caller is told where to look (T16591).
+    let expected: KeptSpawnWorktree | undefined;
+    if (step === 'provision-worktree' && partialState.rootResolved) {
+      const { computeProjectHash, resolveTaskWorktreePath } = await import('@cleocode/paths');
+      const hash = computeProjectHash(partialState.rootResolved);
+      expected = { path: resolveTaskWorktreePath(hash, taskId), branch: `task/${taskId}` };
+    }
+    let fix: string;
+    if (cleanup?.worktreeRemoved) {
+      fix = 'Auto-cleanup removed the partial worktree — safe to retry the spawn directly.';
+    } else if (cleanup?.notOwned) {
+      fix = `Nothing was removed: the worktree for ${taskId} may belong to a newer spawn. Check \`cleo worktree list\` before retrying.`;
+    } else if (cleanup) {
+      fix = `${cleanup.error ?? 'The worktree was kept.'} ${keptWorktreeAdvice(taskId)}`;
+    } else if (expected) {
+      fix = `Provisioning may still be running or may have left a worktree at ${expected.path} (branch ${expected.branch}). Check \`cleo worktree list\` before retrying.`;
+    } else if (attached) {
+      fix = `Worktree kept: ${attached.path} (branch ${attached.branch}). ${keptWorktreeAdvice(taskId)}`;
+    } else {
+      fix = 'This spawn created no worktree — safe to retry the spawn directly.';
     }
 
     return engineError(
@@ -2228,12 +2451,10 @@ export async function orchestrateSpawn(
           elapsedMs: Date.now() - spawnStartedAt,
           partial,
           ...(cleanup ? { cleanup } : {}),
+          ...(expected ? { expectedWorktree: expected } : {}),
+          ...(attached && !cleanup?.worktreeRemoved ? { worktree: attached } : {}),
         },
-        fix: cleanup?.notOwned
-          ? `Nothing was removed: the worktree for ${taskId} may belong to a newer spawn. Check \`cleo worktree list\` before retrying.`
-          : cleanup && !cleanup.worktreeRemoved
-            ? 'Auto-cleanup did not remove the worktree — run `cleo worktree prune --taskId <id>` to force-remove the orphan, then retry the spawn.'
-            : 'Auto-cleanup removed the partial worktree — safe to retry the spawn directly.',
+        fix,
       },
     );
   };
@@ -2246,6 +2467,11 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (external) return orcaCustodyRefusal(external);
+    await raceAgainstAbort(
+      settleTaskWorkers(taskId, root),
+      budgetCtrl.signal,
+      'validate-readiness',
+    );
     partialState.rootResolved = root;
     spawnLogger.info(
       { taskId, tier, noWorktree, budgetMs: SPAWN_BUDGET_MS },
@@ -2297,6 +2523,15 @@ export async function orchestrateSpawn(
       'validate-readiness',
     );
     if (!precheck.atomicity.allowed) return atomicityRefusal(taskId, precheck);
+
+    // Refuse an explicit destination before reserving a lane, session, lease or worktree.
+    const verifiedLead = leadMailbox
+      ? await raceAgainstAbort(
+          resolveLeadMailbox(root, leadMailbox),
+          budgetCtrl.signal,
+          'validate-readiness',
+        )
+      : undefined;
 
     // T10448 — Pre-spawn hygiene gate: validate changesets before composing
     // the prompt. Fail fast so malformed entries are caught before any
@@ -2469,6 +2704,7 @@ export async function orchestrateSpawn(
         });
         auditWorktreeLockReclaim(root, taskId, worktreePath, resumeLock);
         spawnLock = { projectHash: projectHashForResume, token: resumeLock.record.token };
+        attached = { path: worktreePath, branch: worktreeBranch };
       } catch (lockErr) {
         if (isWorktreeLockedError(lockErr)) {
           return engineError(lockErr.code, lockErr.message, {
@@ -2566,6 +2802,7 @@ export async function orchestrateSpawn(
         sdkWorktreeResult = isolationResolution.result;
         worktreePath = sdkWorktreeResult.path;
         worktreeBranch = sdkWorktreeResult.branch;
+        attached = { path: worktreePath, branch: worktreeBranch };
         // T9545 — record for the timeout supervisor so auto-cleanup can target
         // this exact worktree if a later pipeline step blows the budget.
         // T12506 — only a worktree THIS spawn created is ours to clean up; a
@@ -2603,6 +2840,8 @@ export async function orchestrateSpawn(
         const cleanup = failedProvisionCleanup(wtErr);
         if (cleanup === undefined) {
           const refusalCode = (wtErr as { code?: unknown } | null)?.code;
+          // T16591: the budget ran out while provisioning; what it left is unknown.
+          if (refusalCode === 'E_TIMEOUT') return await buildTimeoutEnvelope('provision-worktree');
           const code =
             typeof refusalCode === 'string' && refusalCode.startsWith('E_')
               ? refusalCode
@@ -2625,11 +2864,13 @@ export async function orchestrateSpawn(
         // T10078 — an orphan worktree + task branch would otherwise remain.
         const cleanupNote = cleanup.worktreeRemoved
           ? 'Orphan worktree cleaned up'
-          : `Cleanup attempted but may be incomplete: ${cleanup.error ?? 'worktree kept'}`;
+          : (cleanup.error ?? 'Worktree kept');
 
         return engineError('E_WORKTREE_PROVISION_FAILED', message, {
           details: { taskId, cause: message, cleanup: cleanupNote },
-          fix: 'Check git repository state, branch availability, and disk space. Run `git worktree list` and `git branch --list task/<taskId>` to diagnose.',
+          fix: `Check git repository state, branch availability, and disk space. Run \`git worktree list\` and \`git branch --list task/${taskId}\` to diagnose.${
+            cleanup.worktreeRemoved ? '' : ` ${keptWorktreeAdvice(taskId)}`
+          }`,
         });
       }
     }
@@ -2648,6 +2889,14 @@ export async function orchestrateSpawn(
     spawnLogger.info({ taskId, step: 'compose-prompt' }, 'generating spawn prompt');
     // T14869: the worker's calls from its worktree resolve its own session.
     if (worktreePath) await bindSpawnWorktree(worktreePath, activeSessionId, root);
+    const worktreeMcp =
+      worktreePath && prepareWorkerMcp
+        ? await writeWorktreeMcp(
+            prepareWorkerMcp,
+            worktreePath,
+            (await accessor.loadSingleTask(taskId))?.labels,
+          )
+        : undefined;
     // T14775 AC3: the opt-out from publishing is audited, never silent.
     if (localOnlyCheck.localOnly)
       recordLocalOnlySpawn(root, {
@@ -2656,22 +2905,27 @@ export async function orchestrateSpawn(
         sessionId: activeSessionId,
       });
     const payload = await raceAgainstAbort(
-      composeSpawnForTask(taskId, root, {
-        tier,
-        sessionId: activeSessionId,
-        workerSession: spawnSession.identity,
-        coordinatorSessionId,
-        protocol: protocolType,
-        worktreePath,
-        worktreeBranch,
-        ...(leadMailbox ? { leadMailbox } : {}),
-        spawnCloneExclude: appliedWorktreeExcludePatterns,
-        ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
-        // T10430 — forward the atomicity waiver into the composer's scope
-        // option so workers without explicit AC.files can be spawned when
-        // an orchestrator passes `--orchestrator-defer`.
-        ...(atomicityScope ? { atomicityScope } : {}),
-      }),
+      composeTaskPrompt(
+        taskId,
+        root,
+        {
+          tier,
+          sessionId: activeSessionId,
+          workerSession: spawnSession.identity,
+          coordinatorSessionId,
+          protocol: protocolType,
+          worktreePath,
+          worktreeBranch,
+          ...(leadMailbox ? { leadMailbox } : {}),
+          spawnCloneExclude: appliedWorktreeExcludePatterns,
+          ...(localOnlyCheck.localOnly ? { localOnly: localOnlyCheck.localOnly } : {}),
+          // T10430 — forward the atomicity waiver into the composer's scope
+          // option so workers without explicit AC.files can be spawned when
+          // an orchestrator passes `--orchestrator-defer`.
+          ...(atomicityScope ? { atomicityScope } : {}),
+        },
+        worktreePath ? undefined : verifiedLead,
+      ),
       budgetCtrl.signal,
       'compose-prompt',
     );
@@ -2680,7 +2934,8 @@ export async function orchestrateSpawn(
     // can react programmatically. The full verdict is attached to
     // `error.details.atomicity` so diagnostics are preserved. The pre-check
     // above already refused these; this guards a task edited in between.
-    if (!payload.atomicity.allowed) return atomicityRefusal(taskId, payload);
+    if (!payload.atomicity.allowed)
+      return nameKeptWorktree(atomicityRefusal(taskId, payload), taskId, attached);
 
     // T1140: The worktree section is now emitted by buildSpawnPrompt (inside
     // composeSpawnForTask above) as `## Worktree Setup (REQUIRED)`. The prompt
@@ -2782,6 +3037,7 @@ export async function orchestrateSpawn(
         worktreeCwd: worktreeAdapterResult?.cwd ?? null,
         // T13524 — whether dependencies were installed, and what to run if not.
         install: sdkWorktreeResult?.install ?? null,
+        ...(worktreeMcp ? { worktreeMcp } : {}),
         spawnContext: {
           taskId: payload.taskId,
           protocol: payload.meta.protocol,
@@ -2801,7 +3057,8 @@ export async function orchestrateSpawn(
     // The custody read opens the store before any pipeline step, so a store
     // refusal (E_STORE_RESTORING, E_WORKTREE_BUILD_SCHEMA) reaches this catch:
     // it must not surface as a bare numeric code with its fix dropped.
-    if (err instanceof CleoError) return cleoErrorToEngineResult(err);
+    if (err instanceof CleoError)
+      return nameKeptWorktree(cleoErrorToEngineResult(err), taskId, attached);
     const code = (err as { code?: string }).code ?? 'E_GENERAL';
     // T9545 — when our budget supervisor aborts a step, the helper throws
     // an Error with `code === 'E_TIMEOUT'`. Surface a structured envelope
@@ -2815,7 +3072,11 @@ export async function orchestrateSpawn(
       const step = (stepMatch?.[1] ?? 'budget-exceeded') as SpawnPipelineStep;
       return await buildTimeoutEnvelope(step);
     }
-    return engineError(code, (err as Error).message, { fix: codedError(err)?.fix });
+    return nameKeptWorktree(
+      engineError(code, (err as Error).message, { fix: codedError(err)?.fix }),
+      taskId,
+      attached,
+    );
   } finally {
     // T9545 — always release the budget timer so the Node event loop can exit.
     clearTimeout(budgetTimer);
@@ -3001,6 +3262,7 @@ async function holdLaneLease(
     const { resolve } = await import('node:path');
     const { randomUUID } = await import('node:crypto');
     const { liveAgentLeases } = await import('../resources/agent-lease.js');
+    const { processHostKey } = await import('../store/writer-lease.js');
     const { taskClaimLeaseMs } = await import('../store/task-claim.js');
     const root = resolve(projectRoot);
     const now = Date.now();
@@ -3012,7 +3274,9 @@ async function holdLaneLease(
         : null;
     // A packet spawn has no process to record yet: its first heartbeat probes for one.
     const known = pid !== null || pgid !== null;
-    const proc = known ? { pid, pgid, procStartedAtMs: now, procProbed: true } : {};
+    const proc = known
+      ? { pid, pgid, procStartedAtMs: now, procHost: processHostKey(), procProbed: true }
+      : {};
     const held = liveAgentLeases().find((l) => l.taskId === taskId && l.projectRoot === root);
     const updated =
       held === undefined

@@ -93,7 +93,12 @@ import {
 import { GovernedRunInTestRunnerError } from '@cleocode/core/tasks/tool-runner-guard.js';
 import { defineCommand, runCommand as runCitty } from '../lib/define-cli-command.js';
 import { negatedFlag } from '../lib/negated-flag.js';
-import { type CliErrorDetails, cliError, cliOutput } from '../renderers/index.js';
+import {
+  type CliErrorDetails,
+  cliError,
+  cliOutput,
+  scalarOutputAsked,
+} from '../renderers/index.js';
 
 function commandAfterDashes(rawArgs: readonly string[]): string[] {
   const idx = rawArgs.indexOf('--');
@@ -159,7 +164,7 @@ function runError(
       },
     },
   );
-  return exitAfterOutput(status, stderr, line);
+  return exitAfterOutput(status, stderr || scalarOutputAsked(), line);
 }
 
 function invalid(message: string, fix: string, stderr: boolean): Promise<never> {
@@ -302,11 +307,12 @@ export const runCommand = defineCommand({
 
     // T15059: a long-lived server runs supervised in the background, not admitted.
     if (args.class === 'server') {
+      const { checkedEnvSessionId } = await import('@cleocode/core/store/session-store');
       const { startServerFromCli } = await import('@cleocode/core/resources/supervised-server.js');
       const started = await startServerFromCli({
         argv,
         cwd: process.cwd(),
-        sessionId: process.env.CLEO_SESSION_ID ?? null,
+        sessionId: await checkedEnvSessionId(),
         flags: {
           ceilingMb: args['ceiling-mb'],
           idleMinutes: args['idle-min'],
@@ -471,12 +477,13 @@ export const runCommand = defineCommand({
 
     let result: RunGovernedResult;
     try {
+      const { checkedEnvSessionId } = await import('@cleocode/core/store/session-store');
       result = await runGoverned({
         argv: pushHook?.argv ?? argv,
         cls,
         cwd: process.cwd(),
         env: { ...process.env, ...overlay },
-        sessionId: process.env.CLEO_SESSION_ID ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
+        sessionId: (await checkedEnvSessionId()) ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
         wait: Boolean(args.wait),
         timeoutMs,
         urgent: args.urgent === true,

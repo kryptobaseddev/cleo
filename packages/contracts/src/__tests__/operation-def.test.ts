@@ -113,7 +113,8 @@ describe('dispatch/operation-def contracts', () => {
     // T11700 — +4 for the 5-entity provider experience: 'account', 'provider',
     //          'model', 'profile' (North-Star §2 addressable provider surface).
     // T13955 — -1: the 'conduit' domain was removed (messaging moved to AgentMBX).
-    expect(CANONICAL_DOMAINS.length).toBe(28);
+    // T16332 — +1 for the query-only 'goal' domain.
+    expect(CANONICAL_DOMAINS.length).toBe(29);
   });
 
   it('CANONICAL_DOMAINS contains the four sentinel newly-promoted domains', () => {

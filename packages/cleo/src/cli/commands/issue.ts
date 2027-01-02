@@ -44,6 +44,11 @@ async function handleIssueType(issueType: string, opts: Record<string, unknown>)
       severity: opts['severity'] as string | undefined,
       area: opts['area'] as string | undefined,
       dryRun: !!opts['dryRun'],
+      // T16064: the issue is public, so its complete text is shown before it is sent.
+      beforeSend: ({ repo, title, labels, body }) => {
+        const text = `Public issue for ${repo}\nTitle: ${title}\nLabels: ${labels}\n\n${body}\n\n`;
+        process.stderr.write(text); // json-stream-hygiene-allowed: shown before sending (T16064)
+      },
     });
   } catch (err) {
     cliError(`Failed to create issue: ${err instanceof Error ? err.message : String(err)}`, 1, {

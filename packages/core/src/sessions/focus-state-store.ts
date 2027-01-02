@@ -148,8 +148,8 @@ export function focusStateKey(sessionId: string | null | undefined): string {
 
 /**
  * The focus session id for a caller already resolved by the read resolver
- * (`resolveSessionForRead`): its own session when bound, `null` when the row
- * is only the newest active one. Equal to {@link resolveFocusSessionId} — the
+ * (`resolveSessionForRead`): its own session when bound, `null` otherwise.
+ * Equal to {@link resolveFocusSessionId} — the
  * read resolver tries the same bound tiers first — so a surface that needs
  * both the session row and the focus key resolves once (T12501).
  *
@@ -305,8 +305,7 @@ export async function writeFocusState(
  * @param stableTerminal - `false` when the caller has no stable terminal
  *   identity (no key at all, or only a legacy ppid key): a binding written from
  *   such a shell does not survive to its next command, so the remedy is the id
- *   its own `session start` printed — never an id read from `session status`,
- *   which may show ANOTHER agent's newest session (labelled `unbound: true`).
+ *   its own `session start` printed.
  * @returns The refusal text.
  * @task T12501
  */
@@ -349,13 +348,13 @@ export async function requireFocusSessionId(operation: string, cwd?: string): Pr
   await ensureAgentSession(cwd);
   const sessionId = await resolveFocusSessionId(cwd);
   if (sessionId) return sessionId;
-  const { SESSION_UNBOUND_ALTERNATIVES, SESSION_UNBOUND_FIX } = await import(
+  const { SESSION_UNBOUND_ALTERNATIVES, sessionUnboundFix } = await import(
     '../store/session-store.js'
   );
   const { resolveTerminalKeys } = await import('./terminal-identity.js');
   const stableTerminal = resolveTerminalKeys().some((k) => k.kind !== 'ppid');
   throw new CleoError(ExitCode.SESSION_UNBOUND, focusUnboundMessage(operation, stableTerminal), {
-    fix: SESSION_UNBOUND_FIX,
+    fix: sessionUnboundFix(),
     alternatives: [...SESSION_UNBOUND_ALTERNATIVES],
   });
 }

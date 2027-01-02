@@ -210,9 +210,9 @@ export function createAudit(): Middleware {
     const startTime = Date.now();
 
     // T4959: session-resolver middleware now populates req.sessionId before
-    // audit runs. Fall back to legacy lookup only if resolver missed it.
+    // audit runs. Never restore a raw env ID that CLI resolution rejected.
     const currentSessionId: string | null =
-      req.sessionId ?? (await getActiveSessionInfo())?.id ?? null;
+      req.sessionId ?? (req.source === 'cli' ? null : ((await getActiveSessionInfo())?.id ?? null));
     const isGradeSession = await isGradeMode();
 
     const response = await next();

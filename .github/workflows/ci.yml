@@ -17,12 +17,9 @@ on:
   # trigger lets `release-prepare` dispatch CI for the branch explicitly; the
   # resulting check runs attach to the branch-tip SHA, which IS the PR head, so
   # protection is satisfied without a human pushing a commit.
-  workflow_dispatch: # Nightly full run on main. This is where the macOS unit-test and
+  workflow_dispatch:
 
-  # Build & Verify matrix runs (see the `os:` expressions below): macOS no
-  # longer runs on every push to main, because its runner pool was the CI
-  # bottleneck and its 2-shard layout outgrew `timeout-minutes`. Release
-  # preparation keeps its own macOS preflight.
+  # Nightly Linux matrix. macos-main.yml schedules the macOS unit suite.
   schedule:
     - cron: '17 7 * * *'
 
@@ -129,20 +126,25 @@ jobs:
       # T13143: the runners Build, Build & Verify and Unit Tests use, and the
       # unit-test shards per runner (scripts/ci-platform-matrix.mjs). macOS
       # runs in merge groups and on a pull request labelled `macos`, which CI
-      # adds to a darwin-specific one (T14367, owner D11238; macos-main.yml
-      # runs it on main pushes and nightly); Linux shards 8 ways, macOS 8
-      # ways in merge groups and 4 ways on a pull request (T13198, T14104).
+      # adds to a darwin-specific one (T14367, owner D11238).
       darwin: ${{ steps.platform.outputs.darwin }}
       build_os: ${{ steps.platform.outputs.build_os }}
       test_matrix: ${{ steps.platform.outputs.test_matrix }}
-      # T14055 (owner D11196): Type Check and the Linux unit shards run on the
-      # engines floor and on Node 26 (NODE_VERSIONS in the same script); a
-      # pull request runs the floor only (T14367, nodeVersions()).
+      macos_test_matrix: ${{ steps.platform.outputs.macos_test_matrix }}
+      # Type Check keeps Node 26 on main pushes even though test_matrix
+      # runs only the floor there. Pull requests use the floor for both.
       node_versions: ${{ steps.platform.outputs.node_versions }}
       # T14385: `true` on a draft pull request. Every heavy job (builds, tests,
       # built-CLI gates, native and smoke gates) skips on it; jobs that need
       # `build` skip with it. Lint and admission jobs still run.
       draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'true' || 'false' }}
+      # T16428: `true` on a draft that changes what a lead reads at resume, board or
+      # briefing. Such a draft runs the build, the read scenarios of the Continuity
+      # Gate and the session tests, so it does not break first in a joint branch.
+      session_draft: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && steps.filter.outputs.session == 'true' && 'true' || 'false' }}
+      # T16071: on a push to main, the newest earlier main commit with a green
+      # run; empty for any other event or when there is none.
+      green_base: ${{ steps.push-base.outputs.green }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -232,6 +234,30 @@ jobs:
         run: |
           gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" -f 'labels[]=macos' --silent \
             || echo "::warning::Could not add the macos label to #$PR_NUMBER; the macOS legs still run in this run."
+      # T16071: compared with the previous push, a commit whose path-gated job
+      # failed or was cancelled is hidden by the next push that skips that job.
+      # A push to main is therefore compared with the newest earlier commit whose
+      # own run was green. When there is none or it cannot be read, the base is
+      # an empty commit: every file counts as changed and every job runs.
+      - name: Choose the comparison base of a push to main (T16071)
+        id: push-base
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=push&branch=main&status=success&per_page=20" \
+            --jq "[.workflow_runs[] | select(.run_number < $GITHUB_RUN_NUMBER)] | max_by(.run_number) | .head_sha // empty" 2>/dev/null || true)
+          if [[ "$green" =~ ^[0-9a-f]{40}$ ]] && { git cat-file -e "$green^{commit}" 2>/dev/null || git fetch --no-tags --quiet --depth=1 origin "$green"; }; then
+            echo "Comparing with $green, the newest earlier green commit."
+            printf 'green=%s\nbase=%s\n' "$green" "$green" >> "$GITHUB_OUTPUT"
+          else
+            echo "No earlier green commit could be read; every job runs."
+            tree=$(git mktree < /dev/null)
+            base=$(git -c user.name=ci -c user.email=ci@localhost commit-tree "$tree" -m empty)
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dorny/paths-filter@v3
         id: filter
         if: github.event_name != 'schedule'
@@ -240,8 +266,8 @@ jobs:
           # base branch for `pull_request`, previous commit for `push`. A
           # `workflow_dispatch` run has neither, so the base is named
           # explicitly. An empty string is what `core.getInput` returns for an
-          # unset input, so PR and push events keep their existing behaviour
-          # byte-for-byte.
+          # unset input, so PR events keep their existing behaviour. A push to
+          # main names the base chosen above.
           #
           # `merge_group` is named here for the same reason, and the stakes are
           # higher than for dispatch. A merge-queue ref is a synthetic branch
@@ -254,7 +280,7 @@ jobs:
           # reporting green. Pinning the base to the default branch makes the
           # queue diff main..batch, which is exactly the set of changes the
           # batch is proposing.
-          base: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && github.event.repository.default_branch || '' }}
+          base: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group') && github.event.repository.default_branch || steps.push-base.outputs.base || '' }}
           filters: |
             # T14260: every file under the package code roots is code, a
             # template `.md` included; ci-evidence.ts PACKAGE_CODE_ROOTS (pinned
@@ -295,6 +321,8 @@ jobs:
               # Tests. scripts/__tests__/ci-code-filter-script-deps.test.mjs fails
               # when a package test starts depending on a script not listed here.
               - 'scripts/__tests__/release-run.test.mjs'
+              - 'scripts/bench/hot-commands.mjs'
+              - 'scripts/bench/memory-evidence.json'
               - 'scripts/ci-affected-test-projects.mjs'
               - 'scripts/compare-fingerprints.mjs'
               - 'scripts/fingerprint-store.mjs'
@@ -330,6 +358,21 @@ jobs:
             # 777-file suite (~19 min/shard) on every scripts change. This
             # narrower filter drives a scoped `--project=scripts` job instead,
             # which is the suite that can actually be affected.
+            # T16428: resume, board, briefing and session reads (see session_draft).
+            session:
+              - 'packages/core/src/session/**'
+              - 'packages/core/src/sessions/**'
+              - 'packages/core/src/task-work/**'
+              - 'packages/core/src/store/lead-directives.ts'
+              - 'packages/core/src/store/session-store.ts'
+              - 'packages/core/src/dispatch/mvi-projection.ts'
+              - 'packages/core/src/goal/runtime.ts'
+              - 'packages/contracts/src/resume.ts'
+              - 'packages/cleo/src/dispatch/domains/session.ts'
+              - 'packages/cleo/src/cli/commands/briefing.ts'
+              - 'packages/cleo/src/cli/commands/resume.ts'
+              - 'packages/cleo/src/cli/commands/session.ts'
+              - 'scripts/lead-recovery-rehearsal.mjs'
             scripts:
               - 'scripts/**'
               # T12307: was '.js'; the tracked file is '.ts', so this never matched.
@@ -381,19 +424,23 @@ jobs:
             warm_client:
               - 'crates/cleo-store/**'
               - 'crates/cleo-warm-client/**'
-              - 'packages/core/migrations/drizzle-cleo-project/**'
-              - 'packages/core/migrations/drizzle-cleo-global/**'
+              - 'packages/core/migrations/**'
+              - 'rust-toolchain.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'scripts/native-source-hash.mjs'
               - 'packages/core/src/tasks/show.ts'
               - 'packages/core/src/tasks/engine-converters.ts'
               - 'packages/core/src/store/converters.ts'
               - 'packages/core/src/store/restore-marker.ts'
+              - 'packages/core/src/store/session-store.ts'
               - 'packages/core/src/project-scope.ts'
               - 'packages/core/src/project-tombstone.ts'
               - 'packages/core/src/security/override-cap.ts'
               - 'packages/core/src/session/status-op.ts'
               - 'packages/core/src/sessions/focus-state-store.ts'
               - 'packages/core/src/sessions/terminal-identity.ts'
-              - 'packages/core/src/store/session-store.ts'
+              - 'packages/core/src/sessions/session-journal.ts'
               - 'packages/cleo/bin/**'
               - 'packages/cleo/src/cli/commands/session.ts'
               - 'packages/cleo/src/cli/commands/show.ts'
@@ -439,12 +486,18 @@ jobs:
         if: github.event_name == 'schedule' || steps.filter.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/ci-duration-shards.mjs fetch --out "$RUNNER_TEMP/shard-timings.json"
+          MACOS: ${{ contains(fromJSON(steps.platform.outputs.build_os), 'macos-latest') }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/shard-timings"
+          node scripts/ci-duration-shards.mjs fetch --out "$RUNNER_TEMP/shard-timings/ubuntu-latest.json"
+          if [[ "$MACOS" == true ]]; then
+            node scripts/ci-duration-shards.mjs fetch --macos --out "$RUNNER_TEMP/shard-timings/macos-latest.json"
+          fi
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'schedule' || steps.filter.outputs.code == 'true'
         with:
           name: shard-timings
-          path: ${{ runner.temp }}/shard-timings.json
+          path: ${{ runner.temp }}/shard-timings
           if-no-files-found: error
           retention-days: 1
 
@@ -525,9 +578,10 @@ jobs:
         run: node scripts/lint-adr-index-jsonl-frozen.mjs --check-no-growth --base=origin/main
       # T9809 / Saga T9800 SG-WORKTREE-CANON — D009 council verdict:
       # Rejects any git worktree whose path is outside the canonical XDG
-      # location `<cleoHome>/worktrees/<projectHash>/<taskId>/`, and also
+      # location `~/Worktrees.noindex/<project>/<taskId>/` (T14803), and also
       # rejects a `worktrees/` *directory* under `<repo>/.cleo/` (only the
-      # sentinel file `.cleo/worktrees.json` is allowed).
+      # sentinel file `.cleo/worktrees.json` is allowed). It also fails on a
+      # shipped text that names another place than the code (T16744).
       # Pure static analysis of live git state — no user input flows here.
       - name: Worktree Location Lint (T9809)
         if: ${{ !cancelled() }}
@@ -1585,7 +1639,7 @@ jobs:
       # of skipping the TypeScript half. Runs only when the worktree_napi scope
       # changed, as the job did.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: ${{ !cancelled() && (needs.changes.outputs.worktree_napi == 'true' || needs.changes.outputs.cant_napi == 'true') && needs.changes.outputs.draft != 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.worktree_napi == 'true' || needs.changes.outputs.cant_napi == 'true' || needs.changes.outputs.warm_client == 'true') && needs.changes.outputs.draft != 'true' }}
       - name: "Worktrunk Core Tests (T14130): Build @cleocode/paths (the TypeScript side of the parity test)"
         if: ${{ !cancelled() && needs.changes.outputs.worktree_napi == 'true' && needs.changes.outputs.draft != 'true' }}
         run: pnpm --filter @cleocode/paths run build
@@ -1601,6 +1655,11 @@ jobs:
       - name: "CANT Core Tests (T14603): cargo test -p cant-core"
         if: ${{ !cancelled() && needs.changes.outputs.cant_napi == 'true' && needs.changes.outputs.draft != 'true' }}
         run: cargo test -p cant-core --locked
+      # The warm client's crate tests (tests/fallback.rs). The prebuild only compiles
+      # the crate, so without this step no CI job ran them (T16627).
+      - name: "Warm Client Tests (T16627): cargo test -p cleo-warm-client"
+        if: ${{ !cancelled() && needs.changes.outputs.warm_client == 'true' && needs.changes.outputs.draft != 'true' }}
+        run: cargo test -p cleo-warm-client --locked
 
   contracts-dep-lint:
     name: Contracts Dep Lint
@@ -1623,7 +1682,7 @@ jobs:
   # even when an earlier one failed (`!cancelled()`), so each failure stays
   # attributable. `build` runs on every run that is not a release bump PR or a
   # draft PR, and this job skips on both, so it always has an artifact to
-  # restore. Build & Verify stays the cold build.
+  # restore. Release readiness uses that same build on PRs and merge groups.
   post-build-checks:
     name: Post-build Checks
     needs: [ biome, changes, build ]
@@ -1675,6 +1734,9 @@ jobs:
           fi
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
+      - name: Release Readiness Preflight
+        if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
+        run: node packages/cleo/bin/cleo.js doctor release-readiness
       - name: "Canon Drift Check: Run canon drift gate"
         if: ${{ !cancelled() }}
         run: node packages/cleo/dist/cli/index.js check canon
@@ -1805,12 +1867,33 @@ jobs:
 
           if [[ $RC -ne 0 ]]; then exit $RC; fi
           exit $ARC
+      - name: "Task/v1 Harness Conformance (T15475): Check out pinned AgentMBX"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          repository: kryptobaseddev/agentmbx
+          ref: 0c6a20d6d70e3572cd47953e3adb3cbcd372a240
+          path: .agentmbx-conformance
+      - name: "Task/v1 Harness Conformance (T15475): Build the real provider fixture"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        working-directory: .agentmbx-conformance
+        run: npm ci && npm run build
+      - name: "Task/v1 Harness Conformance (T15475): Run all provider MCP paths"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_AGENTMBX_BIN: ${{ github.workspace }}/.agentmbx-conformance/bin/agentmbx.js
+        run: pnpm exec vitest run packages/runtime/src/gateway/mcp/__tests__/task-v1-harness-conformance.test.ts
       # T14670: the BUILT `cleo review verdict` (stub gh, sandbox store) must exit
       # in bounded time and leave no defunct children, inline and with the BRAIN
       # writer thread.
       - name: "Verdict Exit Smoke (T14670): built review verdict exits and reaps"
         if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
         run: node scripts/smoke-review-verdict-exit.mjs
+      - name: "Goal list (T16416) - cold CLI and sessionless RPC agree"
+        if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+        env:
+          CLEO_TEST_GOAL_CLI: ${{ github.workspace }}/packages/cleo/bin/cleo.js
+        run: pnpm exec vitest run packages/cleo/src/dispatch/domains/__tests__/goal-dispatch.test.ts -t T16416
       # T15691 AC4: the BUILT `cleo session status` first open after an upgrade
       # (9 pending project migrations + 20k sealed untouched synced rows +
       # pre-migration snapshot) must finish within budget and never re-hash
@@ -1839,13 +1922,82 @@ jobs:
         if: ${{ always() && needs.changes.outputs.code == 'true' }}
         run: pnpm unlink --global @cleocode/cleo
 
+  # T15656: the BUILT CLI must return every seeded fact after a clean end, a
+  # crash, a restart and a contested takeover, on a store it creates itself,
+  # and every negative control must turn its check red. No scenario is skipped.
+  # A job of its own: it takes about nine minutes. The `ci` aggregate fails on
+  # a red gate and on one skipped without the reason in this `if`.
+  # T16424: the scenarios of the Continuity Gate, in parallel jobs.
+  continuity-parts:
+    name: Continuity Gate, part ${{ matrix.part }}
+    needs: [ changes, build ]
+    if: >-
+      needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true') &&
+      (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # One job per entry of gateParts in scripts/lead-recovery-rehearsal.mjs.
+        # A draft runs part 2, the scenarios that only read (T16428).
+        part: ${{ fromJson(needs.changes.outputs.draft == 'true' && '[2]' || '[1, 2, 3]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+      # Restored BEFORE install, so the file: link to crates/worktree-napi
+      # picks up the .node (T9982).
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      - name: Restore shared build output
+        run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: "Continuity Gate (T15656): agents resume and recover on the built CLI"
+        run: node scripts/lead-recovery-rehearsal.mjs --synthetic --part ${{ matrix.part }}
+      # The unit shards skip a draft; a full run has them.
+      - name: Session read tests of a draft (T16428)
+        if: ${{ !cancelled() && needs.changes.outputs.draft == 'true' }}
+        run: >-
+          pnpm exec vitest run
+          packages/core/src/sessions/__tests__/session-safety.test.ts
+          packages/core/src/sessions/__tests__/session-find.test.ts
+          packages/core/src/sessions/__tests__/resume-
+          packages/core/src/sessions/__tests__/lead-resume
+          packages/cleo/src/cli/commands/__tests__/task-note-holds.test.ts
+
+  # The one name the release and canary checks ask for: green only when every part is.
+  continuity-gate:
+    name: Continuity Gate
+    needs: [ changes, continuity-parts ]
+    if: >-
+      always() && needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true') &&
+      (needs.changes.outputs.code == 'true' || needs.changes.outputs.scripts == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        run: test "${{ needs.continuity-parts.result }}" = success
+
   changeset-lint:
-    # T13281: every changeset must parse. Release Readiness (a standalone
-    # workflow nothing requires) was the only PR check that ran this, so a
-    # broken changeset (#1879, #1907) merged green and broke the release.
-    # Runs on every PR: it uses the shared build output when the build ran,
-    # and builds itself when the build was skipped (a changeset-only or
-    # docs-only PR).
+    # T13281: every changeset must parse, even on runs that skip the shared
+    # build and the release readiness preflight.
     name: Changeset Lint (T13281)
     needs: [ changes, build ]
     if: always() && needs.changes.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
@@ -1879,8 +2031,7 @@ jobs:
         run: tar -xzf "$RUNNER_TEMP/build-output/build-output.tgz"
       - run: pnpm install --frozen-lockfile
       - name: Build (the shared build was skipped)
-        # The full build, as Release Readiness does: a filtered core build
-        # trips over the core <-> brain build order.
+        # A filtered core build trips over the core <-> brain build order.
         if: needs.build.result != 'success'
         run: pnpm run build
       - name: Every changeset parses (lint-changesets)
@@ -1922,8 +2073,26 @@ jobs:
       - name: Type check with project references
         run: pnpm run typecheck
 
+  # T16428: code that does not compile makes every other job of a pull request
+  # worthless. End the run and give its runners back.
+  stop-red-types:
+    name: Stop a pull request that does not type-check
+    needs: [ typecheck ]
+    if: always() && needs.typecheck.result == 'failure' && github.event_name == 'pull_request' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Type Check failed::The remaining jobs were stopped (T16428). Fix the types first; a rerun runs everything."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
   # Shared build (runs in parallel with `biome`). Builds the native addons and
-  # every package ONCE per OS and hands the result to unit-tests (all shards)
+  # every package once and hands the result to unit-tests (all shards)
   # and install-test, which previously each repeated the cargo builds and
   # `pnpm run build` (~4 min per job). The output is path-independent across
   # jobs: every job checks out to the same runner workspace path, build.mjs
@@ -1943,16 +2112,16 @@ jobs:
     # T14368: not gated on `code`. Post-build Checks and Scripts Tests run on
     # docs-only and scripts-only changes too, and restore this output instead
     # of building themselves.
-    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    if: needs.changes.outputs.version_only != 'true' && (needs.changes.outputs.draft != 'true' || needs.changes.outputs.session_draft == 'true')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       matrix:
-        # Same OS set as unit-tests (see the rationale there): macOS only on
-        # the nightly schedule and merge_group.
-        os: ${{ fromJson(needs.changes.outputs.build_os) }}
+        # Linux only: a job that needs a matrix waits for every leg, so a macOS
+        # leg here would hold up every Linux job (T16241). See build-macos.
+        os: [ubuntu-latest]
       fail-fast: false
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -1975,6 +2144,10 @@ jobs:
       # Cargo.lock, the toolchain and the job. Only dependencies are cached;
       # workspace crates are always rebuilt.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          # The key the job id `build` gives, so that build-macos keeps restoring
+          # the cache the `build` job of macos-main.yml saves on main.
+          shared-key: build
       - name: Build worktree-napi native addon BEFORE pnpm install (T9982)
         # Must run before `pnpm install --frozen-lockfile` so that the file:
         # link to crates/worktree-napi picks up the .node binary into the
@@ -1982,7 +2155,7 @@ jobs:
         # The crate's package.json declares "files": ["worktree-napi.*.node"]
         # so pnpm only copies in artifacts that exist at install time.
         shell: bash
-        run: |
+        run: &build-worktree-napi |
           cargo build --release -p worktree-napi
           case "${{ runner.os }}" in
             Linux)
@@ -2015,8 +2188,43 @@ jobs:
       - name: Build cant-napi native addon for CANT tests
         shell: bash
         run: pnpm --filter @cleocode/cant run build:napi
+      # T15793: preserve the cold build-order check on Linux. The macOS
+      # Build & Verify job runs the same checks on its own clean checkout.
+      - name: Install ripgrep (required for T1605 callsite-coverage validator)
+        if: &verify-linux runner.os == 'Linux' && needs.changes.outputs.code == 'true'
+        uses: ./.github/actions/install-ripgrep
+      - name: Cold-state cleanup (defense against build-order regressions)
+        if: *verify-linux
+        shell: bash
+        run: &clean-dist rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo
       - name: Build packages (required for cross-package imports)
         run: pnpm run build
+      - name: Verify package dist files
+        if: *verify-linux
+        shell: bash
+        run: &verify-dist |
+          for file in packages/core/dist/index.js packages/lafs/dist/src/index.js \
+                      packages/caamp/dist/index.js packages/cant/dist/index.js \
+                      packages/runtime/dist/index.js packages/runtime/dist/gateway/mcp/index.js; do
+            test -f "$file" || { echo "::error::$file missing"; exit 1; }
+          done
+      - name: Verify CLI binary
+        if: *verify-linux
+        shell: bash
+        run: node packages/cleo/dist/cli/index.js version
+      # T12116: invoking the shim through node would bypass its shebang.
+      - name: Verify bin shim runs via its shebang
+        if: *verify-linux
+        shell: bash
+        run: &verify-shebang |
+          chmod +x packages/cleo/bin/cleo.js
+          ./packages/cleo/bin/cleo.js --version
+      - name: Cost of the vendored AKB engine (T16148, timing is advisory)
+        if: *verify-linux
+        timeout-minutes: 1
+        continue-on-error: true
+        shell: bash
+        run: node scripts/bench/akb-engine.mjs
       # T13686: the generated gateway client is derived from the OPERATIONS
       # registry; an op added without `pnpm --filter @cleocode/core run gen:sdk`
       # fails here. It reads the core dist the step above just built.
@@ -2051,81 +2259,82 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # T16610: gate 39 beside the shards. As a step of `build` a crossed budget skipped
+  # every job that needs the build, so no test ran and its failures came a round later.
+  cli-budgets:
+    name: Built CLI Budgets
+    needs: [ changes, build ]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.16.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '10.30.0'
+          run_install: false
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "store=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-output-ubuntu-latest
+          path: ${{ runner.temp }}/build-output
+      # -m: the gate refuses a build older than the sources, which this checkout just wrote.
+      - name: Restore shared build output
+        run: tar -xzmf "$RUNNER_TEMP/build-output/build-output.tgz"
+      - run: pnpm install --frozen-lockfile
+      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
+        run: node scripts/check-cli-startup-graph.mjs
+
+  # T16241: the macOS build apart from the Linux one, for the macOS shards only.
+  build-macos:
+    name: Build (macos-latest)
+    needs: [ changes ]
+    if: needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        os: [macos-latest]
+      fail-fast: false
+    env:
+      # Node's default limit on the Mac runner is 2 GB; tsc for playbooks reached it.
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps: *build-steps
+
   unit-tests:
     # T14055: floor shards keep their names; Node 26 shards say so.
     name: Unit Tests (${{ matrix.os }}, ${{ matrix.node != '24.16.0' && format('node {0}, ', matrix.node) || '' }}shard ${{ matrix.shard }})
     needs: [ biome, changes, build ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
     runs-on: ${{ matrix.os }}
-    # T12073: raised from 35. T12070 restored 199 previously-undiscovered
-    # @cleocode/cleo test files to the run (they had never executed — the
-    # project's include globs matched nothing), which grew the suite enough
-    # that macOS started hitting the ceiling: Ubuntu finishes a shard in ~17
-    # minutes, macOS runners are roughly 2x slower, and both macOS shards were
-    # cancelled at 35m21s / 35m27s — a timeout, not a failure. 55 leaves real
-    # headroom above the ~34-minute macOS baseline instead of sitting on it.
-    # 2026-09-29: with 4 shards and the shared `build` job each shard does a
-    # quarter of the suite and no build, so 55 is now generous on both OSes.
-    # T13198: a darwin pull request runs only 2 macOS shards (the 5-job macOS
-    # pool), each half the suite. macos-main run 37232116799 (2026-10-04)
-    # spent 97 min in "Run unit tests" across its 8 shards (max 16), so a
-    # 2-shard leg is ~49 min of vitest + ~6 min setup, ~65 min with a 60/40
-    # file-count skew: those legs get 90. Recalibrate from that sum if the
-    # suite grows.
-    # T14104 (2026-10-28): the suite outgrew that. #2557's darwin legs hit the
-    # 90-minute ceiling twice on shard 1 of 2 (19:02-20:32, 20:37-22:07) while
-    # still passing tests: slow, not hung. A darwin pull request now runs 4
-    # shards, a quarter of the suite each, and keeps 90: `build` finishes
-    # before the shards start, so at most 4 shards + `Build & Verify` share
-    # the 5-job macOS pool.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 90 || 55 }}
+    # T12768: retain the existing PR ceilings independently of shard count.
+    timeout-minutes: &unit-test-timeout ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 90 || 55 }}
     strategy:
       matrix:
-        # Windows shards temporarily disabled pending T9182/T9181 follow-up — pre-existing
-        # afterEach hook hangs on injection-chain + orchestrate-engine + paths tests.
-        # Linux + macOS validate cross-platform correctness for v2026.5.50.
-        # T12177 (gh#1359): macOS runs on what LANDS, not on every PR push.
-        # Measured 2026-09-13: `Unit Tests (macos-latest, shard 1)` took 33.0
-        # min against 18.6 min for the identical ubuntu shard, and macOS was
-        # 4,071 s of the run's 8,290 job-seconds (49%). It was therefore both
-        # the entire critical path of every PR and half the cost — while
-        # `required_status_checks.strict` guaranteed the commit it validated
-        # would be invalidated by the next merge to main. The coverage was
-        # real; the commit it covered was never the one that landed.
-        #
-        # So macOS moves to the two events that ARE the landed commit:
-        # `push` to main (post-merge verification, which is what exists today)
-        # and `merge_group`. The merge-queue arm is deliberately kept even
-        # though this repo cannot use it — merge queue requires an
-        # organization-owned repository and `kryptobaseddev` is a personal
-        # account, verified 2026-09-13 by a controlled pair against
-        # POST /rulesets: `{"type":"merge_queue"}` returns 422 "Invalid rule"
-        # while `{"type":"deletion"}` on the same endpoint returns 201. If the
-        # repo is ever transferred to an org, macOS becomes a pre-merge gate
-        # again by enabling the queue, with no change to this file.
-        #
-        # The tradeoff this accepts: a macOS-only regression now lands on main
-        # before it is detected, instead of blocking the PR.
-        #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
-        # T13143: `{os, shard, total}` per job from the `changes` job: 8 Linux
-        # shards always (the repo is public, so runners are free); 8 macOS
-        # shards in merge groups, 4 on a darwin-specific pull request
-        # (T13198, T14104: the free plan's 5-job macOS pool) — see
-        # scripts/ci-platform-matrix.mjs. Main pushes run macOS in
-        # macos-main.yml.
-        # 2026-09-29: 4 shards (was 2). Shard 1 of 2 was the whole PR critical
-        # path at ~33 min (~4 min setup + 27-30 min vitest); `--shard` splits
-        # by file count, not duration, so halving the files per shard is the
-        # simple, robust lever.
+        # scripts/ci-platform-matrix.mjs selects the Node version and shard
+        # count. macos-main.yml runs the scheduled macOS suite.
         include: ${{ fromJson(needs.changes.outputs.test_matrix) }}
-      fail-fast: false
-    steps:
+      # T16399: GitHub has no job priority, so a pull request on its own takes
+      # half its shards at a time and leaves runners to main, releases and
+      # joint branches (release/, train/), which have no limit (256 is GitHub's own).
+      max-parallel: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && 4 || 256 }}
+      # T16270, T16399: on main, and on a pull request that is not a joint or
+      # release branch, the first failed shard stops the others; their result
+      # cannot make the run green. Joint, release, nightly and rerun shards all
+      # finish, so each names every failure.
+      fail-fast: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1') || (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'train/') && !startsWith(github.head_ref, 'release/') && github.run_attempt == '1') }}
+    steps: &unit-test-steps
       - uses: actions/checkout@v4
         with:
           # T13142: a pull_request checks out its merge commit; its first parent
@@ -2183,7 +2392,8 @@ jobs:
         id: affected
         if: github.event_name == 'pull_request'
         shell: bash
-        run: node scripts/ci-affected-test-projects.mjs HEAD^1 HEAD
+        # T16445: macOS runs its own selection, the Mac-specific and changed tests.
+        run: node scripts/${{ matrix.os == 'macos-latest' && 'ci-platform-matrix.mjs macos-tests' || 'ci-affected-test-projects.mjs' }} HEAD^1 HEAD
       # T14369: the timings the `changes` job fetched; read by the vitest
       # sequencer (scripts/ci-duration-sequencer.mjs) to split by duration.
       - uses: actions/download-artifact@v4
@@ -2199,15 +2409,15 @@ jobs:
         # long before this and names the test file; this is the backstop.
         # T14902 nit 1: 85, not 80: the longest recent macOS shard took 77.5 min, 2.5 min
         # under 80. The job limit is 90, so the step still ends before the job does.
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && matrix.total <= 4 && 85 || 45 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && github.event_name == 'pull_request' && 85 || 45 }}
         env:
           AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
-          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/shard-timings/shard-timings.json
+          VITEST_SHARD_TIMINGS: ${{ runner.temp }}/shard-timings/${{ matrix.os }}.json
           # T13145: reads the open `flaky-quarantine` issues (the quarantine).
           GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
-          # BOTH macOS shards get retry=2 to absorb Darwin vitest+pnpm+timing
+          # All macOS shards get retry=2 to absorb Darwin vitest+pnpm+timing
           # flakes (T10490 — fake-timers cleanup, pnpm worker-pool contention,
           # and the `EnvironmentTeardownError: Closing rpc while onUserConsoleLog
           # was pending` race where deferred best-effort ops emit console output
@@ -2261,12 +2471,31 @@ jobs:
         shell: bash
         run: node scripts/check-schema-warning-budget.mjs /tmp/vitest-shard${{ matrix.shard }}.log
 
+  # T16231: the macOS shards are a job of their own, because max-parallel
+  # counts a whole matrix and would slow the Linux shards too. Three at once
+  # leave two of the five macOS runners free for a release. Its name must not
+  # start with "Unit Tests": this job is skipped on most runs, and release
+  # preflight and task evidence read a skipped "Unit Tests" job as untested.
+  unit-tests-macos:
+    name: macOS Unit Tests (shard ${{ matrix.shard }})
+    needs: [ biome, changes, build-macos ]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: *unit-test-timeout
+    strategy:
+      max-parallel: 3
+      matrix:
+        include: ${{ fromJson(needs.changes.outputs.macos_test_matrix) }}
+      fail-fast: false
+    steps: *unit-test-steps
+
   # T13145: files each flaky or quarantined-failing test the unit shards
   # reported as an open `flaky-quarantine` issue (the open issues ARE the
   # quarantine the shards read), and on the nightly run closes the issues with
   # no new observation for 14 days, so a test leaves quarantine on its own.
   # Main only: a PR run reports its flakes in the summary without filing.
-  # Never fails: a `gh` error is a warning.
+  # Never fails: a `gh` error is a warning. So `ci` does not need it: both wait
+  # for a runner at the same time instead of one after the other (T16270).
   flaky-quarantine:
     name: Flaky Test Quarantine (T13145)
     needs: [ unit-tests ]
@@ -2320,6 +2549,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-flaky-quarantine.mjs budget
 
+  # T16537: the full macOS suite a release needs starts here, on the joint
+  # branch, so that it is done before the tag. Nothing waits for it, and none
+  # starts while a run already speaks for this commit: a green one of the last
+  # 24 hours, one that still runs, or a red one on this very commit. Advisory in
+  # the `ci` job: a lost start must not turn the merge bar red.
+  macos-suite-start:
+    name: Start the full macOS suite of a joint branch
+    needs: [ unit-tests ]
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Find or start the run
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: node scripts/macos-main-fresh.mjs --ref "$HEAD_REF"
+
   # T14257 (D11225): the core bundle budget (T11582 · R10-L3), moved out of
   # Build & Verify so a budget breach never reads as a failed build. Build-time
   # companion to check-core-tarball-size.mjs (release-tag time): asserts the
@@ -2330,7 +2584,7 @@ jobs:
   core-bundle-budget:
     name: Core Bundle Budget (T14257)
     needs: [ changes, build ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true'
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -2365,52 +2619,16 @@ jobs:
         run: node packages/core/scripts/check-core-bundle-budget.mjs
 
   build-verify:
-    name: Build & Verify (${{ matrix.os }})
+    name: Build & Verify (macos-latest)
     needs: [ biome, changes ]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' && needs.changes.outputs.draft != 'true'
-    runs-on: ${{ matrix.os }}
-    # T13205: macOS cold builds vary 4.5-8+ min (runner variance), so 10 cancelled
-    # whole PR runs: the last 20 macOS Build & Verify jobs (2026-10-04) had a
-    # p50 of 8.3 min and a p95 of 10.5, with 6 of 20 killed by the timeout, so
-    # that p95 is censored. The uncensored proxy is `Build (macos-latest)`, the
-    # same cold build under a 25-min timeout: p95 12.5, max 12.6 over its last
-    # 20 runs. macOS gets 20 (1.6x that max); Linux (3.4 min) keeps 10. The cold
-    # build is the point of this job, so it is not cached.
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 20 || 10 }}
-    strategy:
-      matrix:
-        # Windows temporarily disabled pending T9182/T9181 follow-up.
-        # T12177 (gh#1359): macOS runs on what LANDS, not on every PR push.
-        # Measured 2026-09-13: `Unit Tests (macos-latest, shard 1)` took 33.0
-        # min against 18.6 min for the identical ubuntu shard, and macOS was
-        # 4,071 s of the run's 8,290 job-seconds (49%). It was therefore both
-        # the entire critical path of every PR and half the cost — while
-        # `required_status_checks.strict` guaranteed the commit it validated
-        # would be invalidated by the next merge to main. The coverage was
-        # real; the commit it covered was never the one that landed.
-        #
-        # So macOS moves to the two events that ARE the landed commit:
-        # `push` to main (post-merge verification, which is what exists today)
-        # and `merge_group`. The merge-queue arm is deliberately kept even
-        # though this repo cannot use it — merge queue requires an
-        # organization-owned repository and `kryptobaseddev` is a personal
-        # account, verified 2026-09-13 by a controlled pair against
-        # POST /rulesets: `{"type":"merge_queue"}` returns 422 "Invalid rule"
-        # while `{"type":"deletion"}` on the same endpoint returns 201. If the
-        # repo is ever transferred to an org, macOS becomes a pre-merge gate
-        # again by enabling the queue, with no change to this file.
-        #
-        # The tradeoff this accepts: a macOS-only regression now lands on main
-        # before it is detected, instead of blocking the PR.
-        #
-        # 2026-09-29 (owner-approved): macOS moved again, from every push to
-        # main to the NIGHTLY `schedule` run (plus release preparation, which
-        # has its own macOS preflight). On push the macOS shards hit
-        # `timeout-minutes: 55` (build 575 s + 42 min of vitest over 2 shards),
-        # so main went red/cancelled on a timeout, not a failure. A macOS-only
-        # regression is now detected by the next nightly run instead.
-        os: ${{ fromJson(needs.changes.outputs.build_os) }}
-      fail-fast: false
+    if: >-
+      needs.changes.outputs.code == 'true' && needs.changes.outputs.version_only != 'true' &&
+      needs.changes.outputs.draft != 'true' && contains(fromJson(needs.changes.outputs.build_os), 'macos-latest')
+    runs-on: macos-latest
+    # T13205: the cold macOS build exceeded ten minutes in 6 of 20 runs.
+    timeout-minutes: 20
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -2431,26 +2649,6 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-
 
-      # ──────────────────────────────────────────────────────────────────
-      # COLD-STATE BUILD GATE
-      #
-      # Purpose: catch workspace-dependency-order regressions in build.mjs
-      # at PR-time, never at release-time.
-      #
-      # Background: in v2026.4.8 the release workflow failed at the Build
-      # step because caamp's tsup DTS resolver couldn't find @cleocode/cant
-      # — caamp had grown a new import that depended on cant's .d.ts files
-      # being present on disk before caamp built, but build.mjs's order had
-      # caamp building first. The bug only reproduced from a fully clean
-      # state (no dist, no tsbuildinfo) because local re-builds left stale
-      # dist files behind that masked the gap.
-      #
-      # CI checkouts are already fresh, so this defensive `rm -rf` is
-      # belt-and-braces — it guarantees the build runs from zero state
-      # regardless of any future caching changes to actions/checkout or
-      # actions/cache. If someone reorders build.mjs incorrectly again,
-      # this step fails and blocks the merge.
-      # ──────────────────────────────────────────────────────────────────
       # Rust dependency cache only: the JS build below stays cold (the purpose
       # of this job), and workspace crates are still compiled every run.
       # Caches ~/.cargo registry/git and target/ dependency builds, keyed on
@@ -2461,96 +2659,24 @@ jobs:
         # Must run before `pnpm install` so the file:link to crates/worktree-napi
         # picks up the .node binary. See the `build` job for context.
         shell: bash
-        run: |
-          cargo build --release -p worktree-napi
-          case "${{ runner.os }}" in
-            Linux)
-              triple="linux-x64-gnu"
-              if [[ "$(uname -m)" == "aarch64" ]]; then
-                triple="linux-arm64-gnu"
-              fi
-              cp target/release/libworktree_napi.so "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-            macOS)
-              triple="darwin-x64"
-              if [[ "$(uname -m)" == "arm64" ]]; then
-                triple="darwin-arm64"
-              fi
-              cp target/release/libworktree_napi.dylib "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-            Windows)
-              triple="win32-x64-msvc"
-              if [[ "${PROCESSOR_ARCHITECTURE:-}" == "ARM64" ]]; then
-                triple="win32-arm64-msvc"
-              fi
-              cp target/release/worktree_napi.dll "crates/worktree-napi/worktree-napi.${triple}.node"
-              ;;
-          esac
+        run: *build-worktree-napi
       - run: pnpm install --frozen-lockfile
       - name: Install ripgrep (required for T1605 callsite-coverage validator)
         uses: ./.github/actions/install-ripgrep
       - name: Cold-state cleanup (defense against build-order regressions)
         shell: bash
-        run: |
-          rm -rf packages/*/dist packages/*/tsconfig.tsbuildinfo
-          echo "Cleaned dist and tsbuildinfo from all packages."
+        run: *clean-dist
       - name: Build all packages from cold state (catches dep-order regressions)
         run: node build.mjs
-      - name: Verify core dist exists
+      - name: Verify package dist files
         shell: bash
-        run: |
-          test -f packages/core/dist/index.js || (echo "packages/core/dist/index.js missing" && exit 1)
-      - name: Verify lafs dist exists
-        shell: bash
-        run: |
-          test -f packages/lafs/dist/src/index.js || (echo "packages/lafs/dist/src/index.js missing" && exit 1)
-      - name: Verify caamp dist exists
-        shell: bash
-        run: |
-          test -f packages/caamp/dist/index.js || (echo "packages/caamp/dist/index.js missing" && exit 1)
-      - name: Verify cant dist exists
-        shell: bash
-        run: |
-          test -f packages/cant/dist/index.js || (echo "packages/cant/dist/index.js missing" && exit 1)
-      - name: Verify runtime dist exists
-        shell: bash
-        run: |
-          test -f packages/runtime/dist/index.js || (echo "packages/runtime/dist/index.js missing" && exit 1)
+        run: *verify-dist
       - name: Verify CLI binary
         shell: bash
         run: node packages/cleo/dist/cli/index.js version
-      # T12116: execute the bin shim through its OWN SHEBANG, on every platform
-      # in the matrix. Until now nothing in CI did — "Verify CLI binary" above
-      # invokes `dist/cli/index.js` directly, and the only other reference to
-      # `bin/cleo.js` in any workflow is a `chmod +x`. So the entry point every
-      # user actually types had zero coverage of the path that resolves it.
-      #
-      # That matters most for the shebang itself, which carries Node flags via
-      # `env -S`. If a platform's `env` rejects `-S` the shim does not degrade —
-      # it fails to start at all, because there is no interpreter to fall back
-      # to, and the in-file fallback never runs. `node bin/cleo.js` would pass
-      # while the real invocation was broken, so this step must NOT use `node`.
       - name: Verify bin shim runs via its shebang
         shell: bash
-        run: |
-          chmod +x packages/cleo/bin/cleo.js
-          ./packages/cleo/bin/cleo.js --version
-      - name: Built CLI startup graph and module budgets (arch gate 39 / T13126)
-        # Gates 19 and 25 read the CLI SOURCE graph; this one measures the BUILT
-        # bundle the build above just produced. It fails when dist/cli/index.js
-        # statically imports a CORE or contracts barrel, or when `--version`,
-        # `--help` or `show` (run in a throwaway sandbox) exceed their module
-        # budgets or RSS ceilings. Module counts are deterministic for a given
-        # lockfile, so Linux alone carries the ratchet.
-        if: runner.os == 'Linux'
-        shell: bash
-        run: node scripts/check-cli-startup-graph.mjs
-      - name: Verify runtime gateway/mcp dist exists
-        # R8 (T11259): standalone packages/mcp-adapter deleted; MCP transport consolidated
-        # into @cleocode/runtime/gateway/mcp. Verify the runtime dist ships the mcp adapter.
-        shell: bash
-        run: |
-          test -f packages/runtime/dist/gateway/mcp/index.js || (echo "packages/runtime/dist/gateway/mcp/index.js missing — build.mjs did not build @cleocode/runtime" && exit 1)
+        run: *verify-shebang
 
   packed-artifact:
     name: Packed CLI and Studio Artifact
@@ -2561,6 +2687,7 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_BUILD_JOBS: '2'
+      CLEO_BUILD_AKB_REFERENCE: '1'
       NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - uses: actions/checkout@v4
@@ -2832,7 +2959,7 @@ jobs:
         id: select
         shell: bash
         env:
-          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || needs.changes.outputs.green_base }}
         run: |
           set -euo pipefail
           if [[ -n "$BASE_SHA" ]]; then
@@ -3049,8 +3176,48 @@ jobs:
   # This job runs ALWAYS (even when upstream jobs are skipped by the path
   # filter) and fails iff any upstream job concluded `failure` or `cancelled`.
   # `skipped` (path-filtered) and `success` are accepted, so docs-only PRs that
-  # skip the code jobs still satisfy the gate.
+  # skip the code jobs still satisfy the gate. The Continuity Gate is stricter:
+  # its skip passes only for the reasons its own `if` names (T15656).
   # ──────────────────────────────────────────────────────────────────────────
+  # T16270: main runs one CI run at a time, so a run that cannot turn green any
+  # more keeps the next commit waiting. These two jobs end it. They are skipped
+  # (and take no runner) unless a job they need failed. A job starts only when
+  # everything it needs has finished, hence two: quick jobs, then slow ones.
+  # Failed unit shards stop each other (`fail-fast` above).
+  # force-cancel, not cancel: a plain cancel still queues the `always()` jobs
+  # for a runner (run 52382751687 held main for 19 more minutes that way).
+  stop-failed-main:
+    name: Stop a failed main run
+    needs: [ biome, repo-lints, contracts-dep-lint, typecheck, build, cli-budgets, post-build-checks, changeset-lint, scripts-tests, build-verify, packed-artifact, packed-install-arm64, worktree-napi-gate, cant-napi-gate, skills-depth-gate ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
+  stop-failed-main-late:
+    name: Stop a failed main run (slow jobs)
+    needs: [ continuity-parts, continuity-gate, warm-prebuild, warm-pack, warm-benchmark, cleo-supervisor-smoke-gate, release-pipeline-matrix-gate, build-macos, unit-tests-macos ]
+    if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: End this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "::error title=Main run stopped::A required job failed; the remaining jobs were stopped so the next main run can start (T16270)."
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/force-cancel"
+
   ci:
     # T14385: on a draft PR this aggregate checks the lint jobs under another
     # name, so the required `CI` context is never reported for a draft and
@@ -3067,11 +3234,16 @@ jobs:
       - repo-lints
       - contracts-dep-lint
       - post-build-checks
+      - continuity-parts
+      - continuity-gate
       - changeset-lint
       - typecheck
       - build
+      - cli-budgets
+      - build-macos
       - unit-tests
-      - flaky-quarantine
+      - unit-tests-macos
+      - macos-suite-start
       - flaky-quarantine-budget
       - core-bundle-budget
       - scripts-tests
@@ -3087,6 +3259,9 @@ jobs:
       - cleo-supervisor-smoke-gate
       - skills-depth-gate
       - release-pipeline-matrix-gate
+      - stop-failed-main
+      - stop-failed-main-late
+      - stop-red-types
     steps:
       - name: Verify every required job passed (or was skipped)
         env:
@@ -3120,6 +3295,7 @@ jobs:
           # T14257 (D11225): the two budget jobs are main health, never a
           # required result: a breach warns here and stays red on its own job.
           ADVISORY_JOBS='forge-ts-check
+          macos-suite-start
           flaky-quarantine-budget
           core-bundle-budget'
           names_with() {   # names_with <result>
@@ -3167,6 +3343,19 @@ jobs:
             # a job outliving its siblings. Either way NO TEST BROKE, and the
             # fix is a re-run, not an investigation.
             echo "::error title=CI: cancelled, NOT failed — re-run, do not investigate::$(printf '%s' "${cancelled}" | tr '\n' ' ') were CANCELLED. No job reported a failure. This aggregate is red because a cancelled job is not a pass, not because a test broke."
+            exit 1
+          fi
+
+          # T15656: a skipped or missing Continuity Gate is no proof. It may skip
+          # only on a version-only run, a draft that changes no session read, or when neither code nor scripts
+          # changed. An unreadable answer from `changes` is no such reason.
+          unproven=$(printf '%s' "${NEEDS_JSON}" | jq -r '
+            .changes.outputs as $o | (.["continuity-gate"].result // "missing") as $r
+            | if $r == "success" or $o.version_only == "true" or ($o.draft == "true" and $o.session_draft != "true")
+                or ($o.code == "false" and $o.scripts == "false")
+              then "" else $r end')
+          if [ -n "${unproven}" ]; then
+            echo "::error title=CI: Continuity Gate did not run::continuity-gate is '${unproven}' although this change needs it. Re-run it."
             exit 1
           fi
 

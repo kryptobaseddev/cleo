@@ -34,7 +34,8 @@ import { withImmediateTransaction } from '../clock-store.js';
 import { conflictIncomingOp, listConflicts, resolveConflict } from '../conflicts.js';
 import { encodeHlc, genesisHlc, maxHlc, parseHlc, tick } from '../hlc.js';
 import { applyOp } from '../merge/engine.js';
-import { mergeGroupsOf, mergeSpecFor } from '../merge/rules.js';
+import { mergeGroupsOf } from '../merge/rules.js';
+import { mergeSpecFor } from '../merge/spec.js';
 import { activeReplica } from '../replica.js';
 import { loadRowState } from './applier.js';
 import { resolveRef } from './refs.js';
@@ -150,9 +151,9 @@ function resolveInTxn(
   if (!def)
     return refuse(`${c.table} is not synced by this store`, 'acknowledge it without --keep');
   const { op } = conflictIncomingOp(db, c);
-  if (!op) {
+  if (!op && !c.incoming) {
     return refuse(
-      'the incoming op is no longer in the inbox (pruned after a checkpoint)',
+      'the incoming op is no longer in the inbox and the conflict kept no copy of it',
       'set the value with the command that owns it, then acknowledge the conflict',
     );
   }
@@ -173,7 +174,11 @@ function resolveInTxn(
   const local: Record<string, LedgerWireValue> = {};
   for (const col of toWrite) {
     // As this store holds it (T13861), so a redacted column compares equal.
-    const incoming = transformColumnValue(c.table, col, op.a?.[col] ?? op.k?.[col] ?? null);
+    const incoming = transformColumnValue(
+      c.table,
+      col,
+      op?.a?.[col] ?? op?.k?.[col] ?? c.incoming?.[col] ?? null,
+    );
     if (incoming !== null && typeof incoming === 'object' && '$inc' in incoming) {
       return refuse(`${col} is a counter`, 'acknowledge it: counters merge by summing');
     }

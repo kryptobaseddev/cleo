@@ -166,6 +166,7 @@ it('covers every accepted update field at the canonical mapper boundary', () => 
     phase: 'verification',
     notes: 'Evidence note',
     checkpointPr: 501,
+    confirmDirection: 'a3'.repeat(32),
     checkpointTask: 'T500',
     checkpointBlockers: ['Await review', 'Keep release on hold'],
     retireHandoff: true,

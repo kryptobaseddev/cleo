@@ -10,6 +10,7 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { dispatchFromCli } from '../../dispatch/adapters/cli.js';
 import { defineCommand, showUsage } from '../lib/define-cli-command.js';
 
 const validateCommand = defineCommand({
@@ -238,6 +239,85 @@ const statusCommand = defineCommand({
   },
 });
 
+const rootId = { type: 'positional', description: 'Root task ID', required: true } as const;
+
+const rollupCommand = defineCommand({
+  meta: {
+    name: 'rollup',
+    description: 'Count direct children and all descendants by status and type',
+  },
+  args: {
+    rootId,
+    'expected-direct-rollup': {
+      type: 'string',
+      description: 'Expected direct counts as JSON to detect stale projections',
+    },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'tasks',
+      'rollup',
+      { rootId: args.rootId, expectedDirectRollup: args['expected-direct-rollup'] },
+      { command: 'workgraph rollup', operation: 'tasks.rollup' },
+    );
+  },
+});
+
+const frontierCommand = defineCommand({
+  meta: { name: 'frontier', description: 'List ready and blocked descendants' },
+  args: {
+    rootId,
+    role: { type: 'string', description: 'Filter by task kind, e.g. work or bug' },
+    limit: { type: 'string', description: 'Tasks per page (default 20, maximum 500)' },
+    cursor: { type: 'string', description: 'Use pageInfo.nextCursor with the same root and role' },
+  },
+  async run({ args }) {
+    await dispatchFromCli(
+      'query',
+      'tasks',
+      'frontier',
+      {
+        rootId: args.rootId,
+        role: args.role,
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+        cursor: args.cursor,
+      },
+      { command: 'workgraph frontier', operation: 'tasks.frontier' },
+    );
+  },
+});
+
+const completionCommand = defineCommand({
+  meta: { name: 'completion', description: 'Evaluate task readiness without completing the task' },
+  args: {
+    taskId: { type: 'positional', description: 'Task ID', required: true },
+    'include-context': { type: 'boolean', description: 'Include audit events' },
+    limit: { type: 'string', description: 'Maximum events with --include-context' },
+    since: { type: 'string', description: 'Earliest ISO timestamp with --include-context' },
+    'relation-depth': {
+      type: 'string',
+      description: 'Related task depth with --include-context (0 for this task only)',
+    },
+  },
+  async run({ args }) {
+    const depth = args['relation-depth'];
+    await dispatchFromCli(
+      'query',
+      'tasks',
+      'completion.evaluate',
+      {
+        taskId: args.taskId,
+        includeContext: args['include-context'],
+        since: args.since,
+        limit: args.limit === undefined ? undefined : Number(args.limit),
+        relationDepth: depth === undefined ? undefined : Number(depth),
+      },
+      { command: 'workgraph completion', operation: 'tasks.completion.evaluate' },
+    );
+  },
+});
+
 /** Root workgraph command group. */
 export const workgraphCommand = defineCommand({
   meta: {
@@ -250,6 +330,9 @@ export const workgraphCommand = defineCommand({
     plan: planCommand,
     structure: structureCommand,
     status: statusCommand,
+    rollup: rollupCommand,
+    frontier: frontierCommand,
+    completion: completionCommand,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

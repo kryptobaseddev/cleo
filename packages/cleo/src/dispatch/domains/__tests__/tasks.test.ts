@@ -1,12 +1,25 @@
 import { OPERATIONS } from '@cleocode/contracts';
-import { tasksTreeResultSchema } from '@cleocode/contracts/workgraph.js';
+import {
+  completionEvaluationSchema,
+  completionExplanationSchema,
+  completionListResultSchema,
+} from '@cleocode/contracts/tasks';
+import {
+  tasksFrontierResultSchema,
+  tasksRollupResultSchema,
+  tasksTraverseResultSchema,
+  tasksTreeResultSchema,
+  tasksWorkGraphAuditResultSchema,
+} from '@cleocode/contracts/workgraph.js';
 import { trackTaskMemoryOutcome } from '@cleocode/core/memory/quality-feedback';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { reconcileSaga } from '@cleocode/core/sagas';
 import { awaitBackgroundOps } from '@cleocode/core/store/background-ops';
+import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { parseGateJson, reqAdd, reqList, reqMigrate } from '@cleocode/core/tasks/req';
 import { createGatewayHandler } from '@cleocode/runtime/gateway/dispatch';
-import { callTool } from '@cleocode/runtime/gateway/mcp';
+import { startHttpServer } from '@cleocode/runtime/gateway/http';
+import { callTool, stdioOperations } from '@cleocode/runtime/gateway/mcp';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { withContainmentFixture } from './helpers/containment-fixture.js';
 
@@ -71,6 +84,10 @@ vi.mock('@cleocode/core/tasks/complete', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/tasks/complete')>()),
   taskComplete: vi.fn(),
   completeTaskStrict: vi.fn(),
+}));
+// The claim fence reads a real store; claim-fence.test.ts covers it (T16850).
+vi.mock('@cleocode/core/tasks/claim-fence', () => ({
+  checkClaimFence: vi.fn().mockResolvedValue({ success: true, data: {} }),
 }));
 vi.mock('@cleocode/core/tasks/delete', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cleocode/core/tasks/delete')>()),
@@ -199,7 +216,14 @@ describe('TasksHandler', () => {
         'show',
         'list',
         'find',
+        'traverse',
         'tree',
+        'rollup',
+        'frontier',
+        'workgraph.audit',
+        'completion.list',
+        'completion.evaluate',
+        'completion.explain',
         'blockers',
         'claim.show',
         'depends',
@@ -211,6 +235,7 @@ describe('TasksHandler', () => {
         'impact',
         'next',
         'plan',
+        'plans',
         'relates',
         'complexity.estimate',
         'history',
@@ -230,6 +255,7 @@ describe('TasksHandler', () => {
       const ops = handler.getSupportedOperations();
       expect(ops.mutate).toEqual([
         'add',
+        'add-batch',
         'update',
         'complete',
         // T9947 regression lock: `cancel` MUST appear in the dispatch registry
@@ -237,6 +263,8 @@ describe('TasksHandler', () => {
         // surfaced in `--help` but absent from the registry — invoking it
         // returned E_NOT_FOUND.
         'cancel',
+        'decompose',
+        'reconcile-scope',
         'delete',
         'archive',
         'restore',
@@ -246,6 +274,7 @@ describe('TasksHandler', () => {
         'bulk-move',
         'assignee',
         'relates.add',
+        'relates.add-batch',
         'relates.remove',
         'ranking.revert',
         'start',
@@ -443,6 +472,350 @@ describe('TasksHandler', () => {
         status: 'active',
         includeArchive: true,
         offset: 5,
+      });
+    });
+
+    it('T16213 advertises only task tools supported by the resolved handler', () => {
+      const ops = handler.getSupportedOperations();
+      for (const tool of stdioOperations().filter((op) => op.domain === 'tasks')) {
+        expect(ops[tool.gateway]).toContain(tool.operation);
+      }
+    });
+
+    it('T16213 reads scoped progress, blocked work and unmet criteria through MCP', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T102');
+          if (!child) throw new Error('Fixture missing T102');
+          await store.upsertSingleTask({ ...child, kind: 'bug', depends: ['T101'] });
+          await store.transaction(async (tx) => {
+            await tx.insertAcRows([
+              { id: 'T101AC1', taskId: 'T101', ordinal: 1, text: 'Check evidence' },
+            ]);
+          });
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const read = async (name: string, params: Record<string, unknown>) => {
+            const tool = await callTool(gateway, 'cleo_tasks_' + name, params);
+            const response = JSON.parse(tool.content[0].text);
+            expect(response).toMatchObject({ success: true });
+            return response.data;
+          };
+          const scope = { rootId: 'T100' };
+          const rollup = tasksRollupResultSchema.parse(
+            await read('rollup', {
+              ...scope,
+              expectedDirectRollup: JSON.stringify({ total: 0, byStatus: {}, byType: {} }),
+            }),
+          );
+          expect(rollup).toMatchObject({
+            direct: { total: 2 },
+            subtree: { total: 3 },
+            staleProjection: true,
+          });
+          const frontier = tasksFrontierResultSchema.parse(await read('frontier', scope));
+          expect(frontier.groups.ready.map((t) => t.id).sort()).toEqual(['T101', 'T103']);
+          expect(frontier.groups.blocked).toMatchObject([
+            { id: 'T102', dependencyBlockers: [{ taskId: 'T101' }] },
+          ]);
+          expect(await read('frontier', { ...scope, role: 'bug' })).toMatchObject({
+            groups: { ready: [], blocked: [{ id: 'T102' }] },
+          });
+          const task = { taskId: 'T101' };
+          const evaluation = completionEvaluationSchema.parse(
+            await read('completion_evaluate', task),
+          );
+          expect(evaluation).toMatchObject({ ready: false, totals: { unsatisfied: 1 } });
+          expect(evaluation.contextPack).toBeUndefined();
+          const since = '2026-01-01T00:00:00Z';
+          expect(
+            await read('completion_evaluate', {
+              ...task,
+              includeContext: true,
+              limit: 1,
+              since,
+              relationDepth: 0,
+            }),
+          ).toMatchObject({
+            contextPack: {
+              window: { limit: 1, since, relationDepth: 0, relatedTaskIds: ['T101'] },
+            },
+          });
+          for (const op of ['rollup', 'frontier', 'completion.evaluate']) {
+            const key = op === 'completion.evaluate' ? 'taskId' : 'rootId';
+            expect(await handler.query(op, { [key]: 'T999' })).toMatchObject({
+              success: false,
+              error: { code: 'E_NOT_FOUND' },
+            });
+            expect(await handler.query(op, { [key]: ' ' })).toMatchObject({ success: false });
+          }
+          expect(
+            await handler.query('rollup', { ...scope, expectedDirectRollup: '{' }),
+          ).toMatchObject({ success: false });
+          expect(
+            await handler.query('rollup', { ...scope, expectedDirectRollup: '{}' }),
+          ).toMatchObject({ success: false });
+          expect(await handler.query('frontier', { ...scope, role: ' ' })).toMatchObject({
+            success: false,
+          });
+          expect(await handler.query('completion.evaluate', { ...task, limit: 0 })).toMatchObject({
+            success: false,
+          });
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16222 shares frontier pages across dispatch and MCP and rejects stale cursors', async () => {
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const params = { rootId: 'T100', limit: 1 };
+          const ids: string[] = [];
+          let cursor: string | undefined;
+          let firstCursor: string | undefined;
+          for (let i = 0; i < 3; i++) {
+            const input = cursor ? { ...params, cursor } : params;
+            const response = await handler.query('frontier', input);
+            const tool = await callTool(gateway, 'cleo_tasks_frontier', input);
+            expect(JSON.parse(tool.content[0].text).data).toEqual(response.data);
+            const { pageInfo, groups } = tasksFrontierResultSchema.parse(response.data);
+            expect(pageInfo).toMatchObject({ total: 3, ready: 3, blocked: 0, hasMore: i < 2 });
+            expect(groups.ready).toHaveLength(1);
+            ids.push(...groups.ready.map((task) => task.id));
+            cursor = pageInfo.nextCursor;
+            firstCursor ??= cursor;
+          }
+          expect(cursor).toBeUndefined();
+          expect(ids.sort()).toEqual(['T101', 'T102', 'T103']);
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T103');
+          if (!child) throw new Error('Fixture missing T103');
+          await store.upsertSingleTask({ ...child, title: 'Changed out of page' });
+          const stale = { ...params, cursor: firstCursor };
+          const tool = await callTool(gateway, 'cleo_tasks_frontier', stale);
+          for (const result of [
+            await handler.query('frontier', stale),
+            JSON.parse(tool.content[0].text),
+          ]) {
+            expect(result).toMatchObject({ success: false, error: { code: 'E_CURSOR_STALE' } });
+          }
+          for (const limit of [0, 501, 1.1]) {
+            expect(await handler.query('frontier', { ...params, limit })).toMatchObject({
+              success: false,
+            });
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16223 marks a missing prerequisite unknown in both dispatch and MCP', async () => {
+      // Simulate a partial replica in this disposable test database only.
+      vi.stubEnv('CLEO_TEST_FOREIGN_KEYS_OFF', '1');
+      await withContainmentFixture(async (root) => {
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const store = await getTaskAccessor(root);
+          const child = await store.loadSingleTask('T102');
+          if (!child) throw new Error('Fixture missing T102');
+          await store.upsertSingleTask({ ...child, depends: ['T999'] });
+          const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+          const scope = { rootId: 'T100' };
+          const mcp = await callTool(gateway, 'cleo_tasks_frontier', scope);
+          const direct = await handler.query('frontier', scope);
+          for (const result of [direct, JSON.parse(mcp.content[0].text)]) {
+            expect(result.success).toBe(true);
+            const { groups } = tasksFrontierResultSchema.parse(result.data);
+            expect(groups.ready.map((t) => t.id).sort()).toEqual(['T101', 'T103']);
+            expect(groups.blocked).toMatchObject([
+              { id: 'T102', dependencyBlockers: [{ taskId: 'T999', status: 'unknown' }] },
+            ]);
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+        }
+      });
+    });
+
+    it('T16465 serves registered scoped graph and completion queries over HTTP', async () => {
+      await withContainmentFixture(async (root) => {
+        const store = await getTaskAccessor(root);
+        const child = await store.loadSingleTask('T102');
+        if (!child) throw new Error('Fixture missing T102');
+        await store.upsertSingleTask({ ...child, depends: ['T101'] });
+        await store.transaction(async (tx) => {
+          await tx.insertAcRows([
+            { id: 'T101AC1', taskId: 'T101', ordinal: 1, text: 'Check evidence' },
+          ]);
+        });
+        const gateway = createGatewayHandler({ handlers: new Map([['tasks', handler]]) });
+        const token = 'test-token';
+        const http = await startHttpServer(gateway, { port: 0, token });
+        vi.mocked(getProjectRoot).mockReturnValue(root);
+        try {
+          const read = async (op: string, params: Record<string, unknown>, error?: string) => {
+            const response = await fetch('http://127.0.0.1:' + http.port + '/query/tasks/' + op, {
+              method: 'POST',
+              headers: { Authorization: `Bearer ${token}` },
+              body: JSON.stringify(params),
+            });
+            const body = JSON.parse(await response.text());
+            expect(body, op).toMatchObject(
+              error ? { success: false, error: { code: error } } : { success: true },
+            );
+            expect(response.status).toBe(!error ? 200 : error === 'E_NOT_FOUND' ? 404 : 400);
+            return body.data;
+          };
+          const scope = { rootId: 'T100', limit: 1 };
+          const traversal = (params: Record<string, unknown>) =>
+            read('traverse', params).then((data) => tasksTraverseResultSchema.parse(data));
+          const initial = await traversal({ rootId: 'T103', direction: 'ancestors', limit: 1 });
+          expect(initial.nodes.map((n) => n.id)).toEqual(['T101']);
+          expect(
+            (
+              await traversal({
+                rootId: 'T103',
+                direction: 'ancestors',
+                cursor: initial.pageInfo.nextCursor,
+              })
+            ).nodes.map((n) => n.id),
+          ).toEqual(['T100']);
+          expect(
+            (await traversal({ rootId: 'T100', direction: 'descendants', maxDepth: 1 })).nodes.map(
+              (n) => n.id,
+            ),
+          ).toEqual(['T101', 'T102']);
+          for (const [direction, rootId, id] of [
+            ['upstream', 'T102', 'T101'],
+            ['downstream', 'T101', 'T102'],
+          ]) {
+            expect(await traversal({ rootId, direction })).toMatchObject({
+              nodes: [{ id }],
+              edges: [{ fromId: 'T102', toId: 'T101', kind: 'depends_on' }],
+            });
+          }
+          const audit = tasksWorkGraphAuditResultSchema.parse(await read('workgraph.audit', scope));
+          expect(audit).toMatchObject({
+            hierarchy: { valid: true },
+            traversal: { nodes: [{ id: 'T101' }] },
+            rollup: { subtree: { total: 3 } },
+            frontier: { pageInfo: { total: 3 } },
+          });
+          const next = await read('workgraph.audit', {
+            ...scope,
+            cursor: audit.traversal.pageInfo.nextCursor,
+          });
+          const last = await read('workgraph.audit', {
+            ...scope,
+            cursor: next.traversal.pageInfo.nextCursor,
+          });
+          expect(last).toMatchObject({
+            hierarchy: { valid: true },
+            traversal: { nodes: [{ id: 'T103' }] },
+          });
+          const moreReady = await read('frontier', {
+            ...scope,
+            cursor: audit.frontier.pageInfo.nextCursor,
+          });
+          expect(moreReady.pageInfo.total).toBe(3);
+          expect(moreReady.groups).not.toEqual(audit.frontier.groups);
+          expect(
+            await read('workgraph.audit', { rootId: 'T102', includeRelations: true }),
+          ).toMatchObject({
+            relationEdges: { edges: [{ kind: 'depends_on', toId: 'T101' }] },
+          });
+          const task = { taskId: 'T101' };
+          const list = completionListResultSchema.parse(
+            await read('completion.list', { ...task, kind: 'text' }),
+          );
+          expect(list.criteria.map((row) => row.acId)).toEqual(['T101AC1']);
+          expect(
+            (await read('completion.list', { ...task, status: 'satisfied' })).criteria,
+          ).toEqual([]);
+          const explanation = completionExplanationSchema.parse(
+            await read('completion.explain', task),
+          );
+          expect(explanation.blockers).toEqual(list.criteria);
+          expect(explanation.contextPack).toBeUndefined();
+          await store.addRelation('T100', 'T200', 'related', 'not a dependency');
+          const related = await read('traverse', {
+            rootId: 'T100',
+            direction: 'descendants',
+            includeRelations: true,
+          });
+          expect(related.edges).toContainEqual({
+            fromId: 'T100',
+            toId: 'T200',
+            kind: 'relates_to',
+          });
+          expect(related.nodes).toHaveLength(3);
+          await store.addRelation('T100', 'T201', 'related', 'another out-of-scope reference');
+          const linked = { ...scope, includeRelations: true };
+          const clipped = await traversal({ ...linked, direction: 'descendants' });
+          expect(clipped.truncated).toBe(true);
+          expect(clipped.edges.filter((edge) => edge.kind === 'relates_to')).toHaveLength(1);
+          const edges = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', linked),
+          ).relationEdges;
+          expect(edges?.truncated).toBe(true);
+          expect(edges?.edges).toHaveLength(1);
+          expect((await traversal({ rootId: 'T100', direction: 'upstream' })).nodes).toEqual([]);
+          // A shared prerequisite appears once on the next page with both discovery edges.
+          await store.upsertSingleTask({ ...child, depends: ['T101', 'T103'] });
+          for (const id of ['T101', 'T103']) {
+            const row = await store.loadSingleTask(id);
+            if (!row) throw new Error('Fixture missing ' + id);
+            await store.upsertSingleTask({ ...row, depends: ['T201'] });
+          }
+          const walk = { rootId: 'T102', direction: 'upstream' };
+          const first = await traversal({ ...walk, limit: 2 });
+          expect(first.nodes.map((n) => n.id)).toEqual(['T101', 'T103']);
+          const rest = await traversal({ ...walk, cursor: first.pageInfo.nextCursor });
+          expect(rest.nodes.map((n) => n.id)).toEqual(['T201']);
+          expect(rest.edges.map((edge) => edge.fromId)).toEqual(['T101', 'T103']);
+          const bounded = await traversal({ ...walk, cursor: first.pageInfo.nextCursor, limit: 1 });
+          expect(bounded.truncated).toBe(true);
+          expect(bounded.edges).toHaveLength(1);
+          expect(rest.pageInfo.hasMore).toBe(false);
+          expect((await traversal({ ...walk, maxDepth: 0 })).nodes).toEqual([]);
+          await store.upsertSingleTask({ ...child, type: 'subtask' });
+          expect((await read('workgraph.audit', scope)).hierarchy).toMatchObject({
+            valid: false,
+            violations: [{ taskId: 'T102', parentId: 'T100' }],
+          });
+          const otherChild = await store.loadSingleTask('T101');
+          if (!otherChild) throw new Error('Fixture missing T101');
+          await store.upsertSingleTask({ ...otherChild, type: 'subtask' });
+          const invalid = tasksWorkGraphAuditResultSchema.parse(
+            await read('workgraph.audit', scope),
+          ).hierarchy;
+          expect(invalid).toMatchObject({ valid: false, truncated: true });
+          expect(invalid.violations).toHaveLength(1);
+          await read('workgraph.audit', { ...scope, cursor: 'bad' }, 'E_INVALID_INPUT');
+          await read('traverse', { ...scope, direction: 'none' }, 'E_INVALID_INPUT');
+          await read('completion.list', { ...task, kind: 'bogus' }, 'E_INVALID_INPUT');
+          await read('completion.explain', { ...task, since: 'bogus' }, 'E_INVALID_INPUT');
+          for (const op of [
+            'completion.list',
+            'completion.explain',
+            'traverse',
+            'workgraph.audit',
+          ]) {
+            const params = op.startsWith('completion.')
+              ? { taskId: 'T999' }
+              : { rootId: 'T999', ...(op === 'traverse' && { direction: 'descendants' }) };
+            await read(op, params, 'E_NOT_FOUND');
+            await read(op, { ...params, limit: -1 }, 'E_INVALID_INPUT');
+          }
+        } finally {
+          vi.mocked(getProjectRoot).mockReturnValue('/mock/project');
+          await http.close();
+        }
       });
     });
 

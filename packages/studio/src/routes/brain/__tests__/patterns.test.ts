@@ -49,22 +49,22 @@ describe('/brain/patterns — server load', () => {
       patterns: [
         {
           id: 'P-1',
-          type: 'workflow',
+          patternType: 'workflow',
           pattern: 'Sample',
           context: 'Ctx',
           impact: 'medium',
-          anti_pattern: null,
+          antiPattern: null,
           mitigation: null,
-          success_rate: null,
+          successRate: null,
           frequency: 3,
-          quality_score: 0.6,
-          memory_tier: 'short',
+          qualityScore: 0.6,
+          memoryTier: 'short',
           verified: 0,
-          valid_at: null,
-          invalid_at: null,
-          prune_candidate: 0,
-          citation_count: 0,
-          extracted_at: '2026-04-19T00:00:00Z',
+          validAt: null,
+          invalidAt: null,
+          pruneCandidate: 0,
+          citationCount: 0,
+          extractedAt: '2026-04-19T00:00:00Z',
         },
       ],
       total: 1,
@@ -80,7 +80,7 @@ describe('/brain/patterns — server load', () => {
     const r = await run(ev as unknown as Parameters<typeof load>[0]);
     expect(r.initial).not.toBeNull();
     expect(r.initial?.patterns).toHaveLength(1);
-    expect(r.initial?.patterns[0]?.type).toBe('workflow');
+    expect(r.initial?.patterns[0]?.patternType).toBe('workflow');
   });
 
   it('includes the expected query string on the first load', async () => {

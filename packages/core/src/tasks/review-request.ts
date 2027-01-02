@@ -103,7 +103,9 @@ export async function recordReviewRequest(
         `${reviewer} is an author of ${input.taskId} (a claim holder or its assignee); name a different agent to review it.`,
       );
   }
-  const by = input.by ?? (env['CLEO_AGENT_ID'] || env['CLEO_SESSION_ID'] || 'unknown');
+  const { checkedEnvSessionId } = await import('../store/session-store.js');
+  const sessionId = await checkedEnvSessionId(projectRoot, env);
+  const by = input.by ?? (env['CLEO_AGENT_ID'] || sessionId || 'unknown');
   const row: ReviewRequestRow = {
     id: randomUUID(),
     taskId: input.taskId,
@@ -123,7 +125,7 @@ export async function recordReviewRequest(
     action: REVIEW_REQUEST_ACTION,
     taskId: input.taskId,
     actor: by,
-    sessionId: env['CLEO_SESSION_ID'] ?? null,
+    sessionId,
     timestamp: row.createdAt,
     details: row,
   });

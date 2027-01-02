@@ -226,6 +226,21 @@ describe('runUpgrade never writes user-global files (T13409 AC1)', () => {
 });
 
 describe('runUpgrade preserves user-owned project text (T13409 AC2/AC4)', () => {
+  it('refreshes stale claim guidance in the installed template and embedded instructions (T15810)', async () => {
+    vi.stubEnv('CLEO_HOME', join(home, '.cleo'));
+    await runUpgrade({ cwd: project });
+    for (const file of [
+      join(home, '.cleo', 'templates', 'CLEO-INJECTION.md'),
+      join(project, 'AGENTS.md'),
+      join(project, 'CLAUDE.md'),
+    ]) {
+      const text = readFileSync(file, 'utf8');
+      expect(text, file).toContain('cleo claim <id> --take-over');
+      expect(text, file).toContain('without asking the owner');
+      expect(text, file).not.toContain('force/takeOver');
+    }
+  });
+
   it('embeds only inside the markers; text outside them stays byte-identical', async () => {
     const result = await runUpgrade({ cwd: project });
     // The refresh ran (a failed delivery would skip the files and pass vacuously).
@@ -330,6 +345,57 @@ describe('runUpgrade in a git checkout (T13489)', () => {
     commitAll(project);
     await runUpgrade({ cwd: project });
     expect(readFileSync(join(project, 'CLAUDE.md'), 'utf-8')).toBe(CLAUDE_MD);
+  });
+
+  it('names a harness that no instructions reach, and writes nothing (T16622)', async () => {
+    rmSync(join(home, '.codex', 'AGENTS.md'));
+    commitAll(project);
+    const { getProvider, resetRegistry } = await import('@cleocode/caamp');
+    resetRegistry();
+    const providers = ['codex', 'claude-code'].map((id) => {
+      const provider = getProvider(id);
+      if (!provider) throw new Error(`${id} provider missing`);
+      return provider;
+    });
+    const { checkHarnessInstructions, ensureInjection, refreshStaleGlobalInstructions } =
+      await import('../injection.js');
+    await ensureInjection(project);
+    const start = () =>
+      refreshStaleGlobalInstructions({ force: true, providers, projectRoot: project });
+
+    // Init wrote @ lines: Claude Code expands them, Codex does not.
+    const before = [snapshot(home), snapshot(project)];
+    const report = await start();
+    expect(report).toMatchObject({ status: 'missing', missing: ['codex'] });
+    expect(report.remedy).toBeUndefined();
+    expect(await checkHarnessInstructions(project, providers)).toMatchObject({
+      status: 'warning',
+      message: 'No CLEO instructions reach codex in this project',
+      fix: null,
+    });
+    expect(diff(before[0], snapshot(home))).toEqual([]);
+    expect(diff(before[1], snapshot(project))).toEqual([]);
+
+    // An @ line counts only when the protocol is at its end: hub gone, hub without it, hub back.
+    const hub = join(home, '.agents', 'AGENTS.md');
+    rmSync(hub);
+    expect((await start()).missing).toEqual(['codex', 'claude-code']);
+    writeFileSync(hub, '# Owner hub rule\n');
+    expect((await start()).missing).toEqual(['codex', 'claude-code']);
+    writeFileSync(hub, USER_HUB);
+    expect((await start()).missing).toEqual(['codex']);
+
+    // A file of the user's own without CLEO's text does not count; the text in the project does.
+    writeFileSync(join(home, '.codex', 'AGENTS.md'), USER_GLOBAL_CODEX);
+    expect((await start()).missing).toEqual(['codex']);
+    writeFileSync(
+      join(project, '.cleo', 'config.json'),
+      JSON.stringify({ ...CONFIG, injection: { delivery: 'embedded' } }),
+    );
+    await ensureInjection(project);
+    expect((await start()).missing).toBeUndefined();
+    expect((await checkHarnessInstructions(project, providers)).status).toBe('passed');
+    resetRegistry();
   });
 
   it('init writes @path references in a git checkout (files that get committed)', async () => {

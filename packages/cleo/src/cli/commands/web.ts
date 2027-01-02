@@ -19,8 +19,8 @@
  *   cleo web start    — launch the Studio server via subsystem start()
  *   cleo web stop     — shut it down via subsystem shutdown()
  *   cleo web restart  — stop then start through the subsystem
- *   cleo web status   — show PID / port / URL via getWebStatus()
- *   cleo web open     — open the browser to the running UI
+ *   cleo web status   — show PID / port / URL of the Studio that answers
+ *   cleo web open     — open the browser to the running UI, signed in (T16144)
  *
  * @task T11980 — batteries-included cleo web root action
  * @task T11506 R6-T1
@@ -32,21 +32,35 @@
 
 import { spawn } from 'node:child_process';
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   DEFAULT_GATEWAY_HOST,
   DEFAULT_GATEWAY_PORT,
 } from '@cleocode/contracts/gateway/defaults.js';
-import { CleoError, formatError } from '@cleocode/core';
+import { CleoError, formatError, getCleoHome } from '@cleocode/core';
+import { createStudioLoginUrl } from '@cleocode/core/gateway-client/studio-login';
+import { writePrivateFile } from '@cleocode/core/gateway-client/token';
+import { pushWarning } from '@cleocode/core/output';
 import { defineCommand } from 'citty';
-import { shouldAutoStartGateway, spawnGatewayIfDown } from '../lib/gateway-auto-start.js';
+import {
+  probePort,
+  shouldAutoStartGateway,
+  spawnGatewayIfDown,
+} from '../lib/gateway-auto-start.js';
+import { cockpitProject } from '../lib/tui/gateway-headers.js';
+import { warnUnencryptedHost } from '../lib/unencrypted-host.js';
 import { cliOutput } from '../renderers/index.js';
 import {
   createWebSubsystem,
+  findRunningStudio,
   getWebPaths,
   getWebStatus,
+  refuseWildcardHost,
+  unknownProcessText,
   WEB_DEFAULT_HOST,
   WEB_DEFAULT_PORT,
+  webOrigin,
 } from '../web-subsystem.js';
 
 // ---------------------------------------------------------------------------
@@ -82,18 +96,44 @@ export function buildStudioUrl(port: number, host: string): string {
  * @param url - The URL to open.
  */
 export function openBrowser(url: string): void {
+  const start = (command: string, args: string[]): void => {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    // A missing opener is reported here, not thrown, and would end the process.
+    child.on('error', () => undefined);
+    child.unref();
+  };
   try {
     if (process.platform === 'linux') {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+      start('xdg-open', [url]);
     } else if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+      start('open', [url]);
     } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+      start('cmd', ['/c', 'start', '', url]);
     }
     // Other platforms (FreeBSD, etc.) — no opener; the printed URL suffices.
   } catch {
     // Opener unavailable or spawn failed — the caller already printed the URL.
   }
+}
+
+/**
+ * Open Studio signed in (T16144).
+ *
+ * Other users can read the arguments of `open` in the process list, so the
+ * browser gets a private file that leads to the login URL, not the URL itself.
+ *
+ * @param origin - Origin of the running Studio.
+ * @returns A second login URL to print, for when no browser opens.
+ */
+export function openStudio(origin: string): string {
+  const page = join(getCleoHome(), 'studio-login.html');
+  const url = createStudioLoginUrl(origin);
+  writePrivateFile(
+    page,
+    `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${url}"><title>CLEO Studio</title><a href="${url}">Open CLEO Studio</a>\n`,
+  );
+  openBrowser(page);
+  return createStudioLoginUrl(origin);
 }
 
 // ---------------------------------------------------------------------------
@@ -119,18 +159,22 @@ const startCommand = defineCommand({
     try {
       const port = Number.parseInt(args.port, 10);
       const host = args.host;
+      warnUnencryptedHost(host, 'the sign-in to Studio');
       const subsystem = createWebSubsystem({ port, host });
       const ctx = await subsystem.start();
+      const url = webOrigin(ctx.host, ctx.port);
+      const loginUrl = createStudioLoginUrl(url);
       const { logFile } = getWebPaths();
       cliOutput(
         {
           pid: ctx.pid,
           port: ctx.port,
           host: ctx.host,
-          url: `http://${ctx.host}:${ctx.port}`,
+          url,
+          loginUrl,
           logFile,
         },
-        { command: 'web', message: `CLEO Web UI running on port ${ctx.port}` },
+        { command: 'web', message: `CLEO Web UI running. Open within a minute: ${loginUrl}` },
       );
     } catch (err) {
       if (err instanceof CleoError) {
@@ -186,23 +230,20 @@ const stopCommand = defineCommand({
 const restartCommand = defineCommand({
   meta: { name: 'restart', description: 'Restart the web server' },
   args: {
-    port: {
-      type: 'string',
-      description: 'Server port',
-      default: String(WEB_DEFAULT_PORT),
-    },
-    host: {
-      type: 'string',
-      description: 'Server host',
-      default: WEB_DEFAULT_HOST,
-    },
+    port: { type: 'string', description: 'Server port (defaults to the running Studio port)' },
+    host: { type: 'string', description: 'Server host (defaults to the running Studio host)' },
   },
   async run({ args }) {
     try {
-      const port = Number.parseInt(args.port, 10);
-      const host = args.host;
-      const { pidFile, logFile } = getWebPaths();
       const status = await getWebStatus();
+      const port =
+        args.port === undefined
+          ? (status.port ?? WEB_DEFAULT_PORT)
+          : Number.parseInt(args.port, 10);
+      const host = args.host ?? status.host ?? WEB_DEFAULT_HOST;
+      refuseWildcardHost(host); // before the running server is stopped
+      warnUnencryptedHost(host, 'the sign-in to Studio');
+      const { pidFile, logFile } = getWebPaths();
 
       // Stop the existing process if running.
       if (status.running && status.pid !== null) {
@@ -222,16 +263,19 @@ const restartCommand = defineCommand({
       // Start fresh via the subsystem.
       const startSubsystem = createWebSubsystem({ port, host });
       const ctx = await startSubsystem.start();
+      const url = webOrigin(ctx.host, ctx.port);
+      const loginUrl = createStudioLoginUrl(url);
 
       cliOutput(
         {
           pid: ctx.pid,
           port: ctx.port,
           host: ctx.host,
-          url: `http://${ctx.host}:${ctx.port}`,
+          url,
+          loginUrl,
           logFile,
         },
-        { command: 'web', message: `CLEO Web UI running on port ${ctx.port}` },
+        { command: 'web', message: `CLEO Web UI running. Open within a minute: ${loginUrl}` },
       );
     } catch (err) {
       if (err instanceof CleoError) {
@@ -248,8 +292,20 @@ const statusCommand = defineCommand({
   meta: { name: 'status', description: 'Check server status' },
   async run() {
     try {
-      const status = await getWebStatus();
-      cliOutput(status, { command: 'web' });
+      const studio = await findRunningStudio();
+      const { pid } = await getWebStatus();
+      if (studio === undefined && pid !== null)
+        pushWarning({
+          code: 'W_STUDIO_UNKNOWN_PROCESS',
+          message: unknownProcessText(pid),
+          severity: 'warn',
+        });
+      cliOutput(
+        studio !== undefined
+          ? { running: true, ...studio }
+          : { running: false, pid: null, port: null, host: null, url: null },
+        { command: 'web' },
+      );
     } catch (err) {
       if (err instanceof CleoError) {
         console.error(formatError(err));
@@ -265,17 +321,23 @@ const openCommand = defineCommand({
   meta: { name: 'open', description: 'Open browser to the UI' },
   async run() {
     try {
-      const status = await getWebStatus();
-      if (!status.running || !status.url) {
+      const studio = await findRunningStudio();
+      if (studio === undefined) {
+        // The PID file alone is no proof, and the login key must not go to another program.
+        const { pid } = await getWebStatus();
         throw new CleoError(
           ExitCode.GENERAL_ERROR,
-          'Web server is not running. Start with: cleo web start',
+          pid !== null
+            ? unknownProcessText(pid)
+            : 'Web server is not running. Start with: cleo web start',
         );
       }
 
-      const url = status.url;
-      openBrowser(url);
-      cliOutput({ url }, { command: 'web', message: `Open browser to: ${url}` });
+      const url = openStudio(studio.url);
+      cliOutput(
+        { url },
+        { command: 'web', message: `If no browser opened, open within a minute: ${url}` },
+      );
     } catch (err) {
       if (err instanceof CleoError) {
         console.error(formatError(err));
@@ -296,8 +358,8 @@ const openCommand = defineCommand({
  * ## Root behaviour (T11980 batteries-included)
  *
  * `cleo web` with NO subcommand:
- *   1. Ensures the daemon gateway is up (auto-starts as a detached child when
- *      `daemon.autoStart` is not `false` in the project config).
+ *   1. Inside a project, ensures the daemon gateway is up (auto-starts as a detached
+ *      child when `daemon.autoStart` is not `false` in the project config).
  *   2. Opens `http://<host>:<port>` in the default browser.
  *   3. Always prints the URL. If Studio assets are not present in this install
  *      (T11979 ships them in a parallel lane), prints a one-liner note.
@@ -358,9 +420,18 @@ export const webCommand = defineCommand({
 
     const studioUrl = buildStudioUrl(port, host);
 
-    if (autoStart) {
+    // A daemon works on the project it is started in, so there is none to start outside one (T16144).
+    const inProject = cockpitProject() !== undefined;
+    if (autoStart && inProject) {
       // Spawn gateway on demand; ignore failures (we always print the URL).
       await spawnGatewayIfDown({ port, host });
+    } else if (autoStart && !(await probePort(port, host))) {
+      pushWarning({
+        code: 'W_GATEWAY_NOT_STARTED',
+        message:
+          'No daemon runs, and none was started: this folder is in no CLEO project. Run cleo web inside one.',
+        severity: 'warn',
+      });
     }
 
     // Open the browser — always, even if gateway is not reachable.
@@ -382,7 +453,7 @@ export const webCommand = defineCommand({
     process.stderr.write(installNote); // json-stream-hygiene-allowed: TTY-facing install note for cleo web batteries-included (T11980)
 
     cliOutput(
-      { url: studioUrl, port, host, gatewayAutoStart: autoStart },
+      { url: studioUrl, port, host, gatewayAutoStart: autoStart && inProject },
       { command: 'web', message: `Studio URL: ${studioUrl}` },
     );
   },

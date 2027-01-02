@@ -186,6 +186,23 @@ describe('briefing recovery sections (T15051)', () => {
     expect(none).toMatchObject({ content: null, truncated: false, totalTokens: 0 });
   });
 
+  it('T16671 gives a scoped plan read only when every plan line was lost', () => {
+    const plans = { count: 11, lines: ['Recovery (T15098, draft): cleo docs fetch recovery'] };
+    const original = { resume: { plans } };
+    const cut = { _capped: { trimmed: ['/'] }, resume: { goal: { goal: 't15098' } } };
+    expect(withheldRecoveryCommands(cut, undefined, original)?.['plans']).toBe(
+      'cleo briefing --field /data/resume/plans',
+    );
+    const noLines = { ...cut, resume: { plans: { ...plans, lines: [] } } };
+    expect(withheldRecoveryCommands(noLines, 'epic:T1', original)?.['plans']).toBe(
+      'cleo briefing --field /data/resume/plans --scope=epic:T1',
+    );
+    expect(
+      withheldRecoveryCommands({ ...cut, ...original }, undefined, original),
+    ).not.toHaveProperty('plans');
+    expect(withheldRecoveryCommands(cut, undefined, { resume: {} })).not.toHaveProperty('plans');
+  });
+
   it('names the inject command for each withheld or byte-capped recovery section only', () => {
     expect(
       withheldRecoveryCommands({

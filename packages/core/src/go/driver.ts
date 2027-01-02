@@ -46,7 +46,6 @@
  */
 
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import type { GoalRuntimeHandoff, TaskViewPipelineStage } from '@cleocode/contracts';
 import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { GOAL_INSTALL_COMMAND, resolveGoalBin } from '../goal/runtime.js';
@@ -295,8 +294,8 @@ export async function cleoGo(params: CleoGoParams = {}): Promise<EngineResult<Cl
 
 /**
  * The CLEO Goal runtime and the next step: `/goal start <slug>` when its bin
- * resolves, else the install commands (`cleo goal install` writes only the
- * project's harness config).
+ * resolves, else the install command, then `cleo goal start`, which connects the
+ * harness itself (T15908).
  */
 function goalRuntimeHandoff(slug: string | null): GoalRuntimeHandoff {
   const bin = resolveGoalBin();
@@ -308,11 +307,11 @@ function goalRuntimeHandoff(slug: string | null): GoalRuntimeHandoff {
       next: start ? `In your harness, run: ${start}` : 'CLEO Goal is installed.',
     };
   }
-  const install = [GOAL_INSTALL_COMMAND, 'cleo goal install --harness opencode'];
+  const install = [GOAL_INSTALL_COMMAND];
   return {
     installed: false,
     install,
-    next: `CLEO Goal is not installed: run ${install.join(', then ')}${start ? `; then in your harness run: ${start}` : ''}`,
+    next: `CLEO Goal is not installed: run ${install.join(', then ')}${slug ? `; then run: cleo goal start ${slug}` : ''}`,
   };
 }
 
@@ -324,7 +323,14 @@ async function draftForWave(
 ): Promise<{ slug: string; path: string; reused: boolean } | null> {
   const { draftGoal, goalSlug } = await import('../goal/draft.js');
   const slug = goalSlug(tasks);
-  const path = join(root, '.opencode', 'goals', slug, 'goal.yaml');
+  const { draftDirectories, draftPath } = await import('../goal/draft-paths.js');
+  let path: string;
+  try {
+    path = draftPath(await draftDirectories(root), slug);
+  } catch (error) {
+    diagnostics.push(`goal draft failed for ${tasks.join(', ')}: ${String(error)}`);
+    return null;
+  }
   if (existsSync(path)) {
     diagnostics.push(`goal ${slug} is already drafted at ${path}`);
     return { slug, path, reused: true };

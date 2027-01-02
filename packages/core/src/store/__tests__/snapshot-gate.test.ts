@@ -568,8 +568,25 @@ describe('selectSnapshotsToKeep — time-spread retention (T12508)', () => {
       }
     }
     const keep = selectSnapshotsToKeep(names);
-    expect(keep.size).toBeLessThanOrEqual(10);
-    expect(new Set([...keep].map((n) => n.slice(6, 14))).size).toBe(3);
+    expect(keep.size).toBeLessThanOrEqual(14);
+    expect(new Set([...keep].map((n) => n.slice(6, 14))).size).toBe(7);
+  });
+
+  it('hourly copies: the last three, then one per day for seven days (T16331)', () => {
+    const names: string[] = [];
+    for (let d = 1; d <= 20; d++) {
+      for (let h = 0; h < 24; h++) {
+        names.push(
+          name(`202609${String(d).padStart(2, '0')}`, `${String(h).padStart(2, '0')}0500`),
+        );
+      }
+    }
+    expect([...selectSnapshotsToKeep(names)].sort()).toEqual([
+      ...[14, 15, 16, 17, 18, 19].map((d) => name(`202609${d}`, '230500')),
+      name('20260920', '210500'),
+      name('20260920', '220500'),
+      name('20260920', '230500'),
+    ]);
   });
 
   it('quarter-hour slots keep an active hour from collapsing to one file (LOW-5)', () => {

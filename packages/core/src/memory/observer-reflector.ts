@@ -56,6 +56,7 @@ import { randomBytes } from 'node:crypto';
 import { executeForRole } from '../llm/role-executor.js';
 import { getLogger } from '../logger.js';
 import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { memoryEligibilityClause } from './eligibility.js';
 import { addGraphEdge } from './graph-auto-populate.js';
 import { storeLearning } from './learnings.js';
 import { storePattern } from './patterns.js';
@@ -334,8 +335,7 @@ function fetchSessionObservations(
           SELECT id, type, title, narrative, created_at, source_session_id
           FROM brain_observations
           WHERE source_session_id = ?
-            AND (source_type IS NULL OR source_type != ?)
-            AND invalid_at IS NULL
+            AND (source_type IS NULL OR source_type != ?)${memoryEligibilityClause('observations')}
           ORDER BY created_at DESC
           LIMIT ?
         `,
@@ -357,8 +357,7 @@ function fetchSessionObservations(
         SELECT id, type, title, narrative, created_at, source_session_id
         FROM brain_observations
         WHERE created_at >= ?
-          AND (source_type IS NULL OR source_type != ?)
-          AND invalid_at IS NULL
+          AND (source_type IS NULL OR source_type != ?)${memoryEligibilityClause('observations')}
         ORDER BY created_at DESC
         LIMIT ?
       `,
@@ -385,8 +384,7 @@ function countSessionObservations(sessionId: string | undefined): number {
           SELECT COUNT(*) as cnt
           FROM brain_observations
           WHERE source_session_id = ?
-            AND (source_type IS NULL OR source_type != ?)
-            AND invalid_at IS NULL
+            AND (source_type IS NULL OR source_type != ?)${memoryEligibilityClause('observations')}
         `,
         )
         .get(sessionId, OBSERVER_SOURCE) as { cnt: number } | undefined;
@@ -404,8 +402,7 @@ function countSessionObservations(sessionId: string | undefined): number {
         SELECT COUNT(*) as cnt
         FROM brain_observations
         WHERE created_at >= ?
-          AND (source_type IS NULL OR source_type != ?)
-          AND invalid_at IS NULL
+          AND (source_type IS NULL OR source_type != ?)${memoryEligibilityClause('observations')}
       `,
       )
       .get(cutoff, OBSERVER_SOURCE) as { cnt: number } | undefined;
@@ -713,8 +710,7 @@ export async function runReflector(
           `
           SELECT id, type, title, narrative, created_at, source_type
           FROM brain_observations
-          WHERE source_session_id = ?
-            AND invalid_at IS NULL
+          WHERE source_session_id = ?${memoryEligibilityClause('observations')}
           ORDER BY created_at DESC
           LIMIT 50
         `,
@@ -729,8 +725,7 @@ export async function runReflector(
           `
           SELECT id, type, title, narrative, created_at, source_type
           FROM brain_observations
-          WHERE created_at >= ?
-            AND invalid_at IS NULL
+          WHERE created_at >= ?${memoryEligibilityClause('observations')}
           ORDER BY created_at DESC
           LIMIT 50
         `,

@@ -12,7 +12,9 @@ import { verifyAndStore } from '../extraction-gate.js';
 
 const { similar } = vi.hoisted(() => ({ similar: vi.fn<() => Promise<SimilarityResult[]>>() }));
 vi.mock('../brain-embedding.js', () => ({ isEmbeddingAvailable: () => true }));
-vi.mock('../brain-similarity.js', () => ({ searchSimilar: similar }));
+vi.mock('../brain-similarity.js', () => ({
+  searchSimilarWithStatus: async () => ({ results: await similar() }),
+}));
 let root: string;
 let priorDir: string | undefined;
 let priorHome: string | undefined;

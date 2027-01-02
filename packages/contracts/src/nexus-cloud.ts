@@ -72,6 +72,20 @@ export const nexusCloudCredentialSchema = z.object({
   idleExpiresAt: isoTime.nullable().optional(),
 });
 
+/** Account/device preference only; not a signed AgentMBX policy. */
+export const nexusAutonomyModeSchema = z.enum(['strict', 'balanced', 'yolo']);
+export type NexusAutonomyMode = z.infer<typeof nexusAutonomyModeSchema>;
+export const nexusAccountAutonomySchema = z.object({
+  autonomy: nexusAutonomyModeSchema.nullable(),
+});
+export interface CloudAutonomyPreference {
+  desired: NexusAutonomyMode | null;
+  source: 'device' | 'account' | 'preserve-local';
+  status: 'selected' | 'unset' | 'unavailable';
+  /** This read cannot establish an active owner-signed policy. */
+  effective: 'not-verified';
+}
+
 /** `DeviceView` (§4.1), as far as the CLI reports it. E2 sends a subset. */
 export const nexusCloudDeviceSchema = z.object({
   deviceId: z.string(),
@@ -89,6 +103,8 @@ export const nexusCloudDeviceSchema = z.object({
   profile: profile.optional(),
   /** True for the device whose credential made this request. */
   current: z.boolean().default(false),
+  /** Missing/unknown policy is distinct from an explicit inheritance choice (null). */
+  policy: nexusAccountAutonomySchema.optional().catch(undefined),
   projects: z.number().int().nonnegative().optional(),
   replicas: z.number().int().nonnegative().optional(),
   lastSyncAt: isoTime.nullable().optional(),
@@ -240,6 +256,8 @@ export const NEXUS_STATUS_CHECK_IDS = [
   'device.certified',
   'project.registered',
   'project.writable',
+  // Added by the CLI from GET /v1/projects/:id/relay-link (T16090).
+  'project.relay-link',
   'replica.attached',
   'presence.fresh',
   'replica.synced',
@@ -311,6 +329,8 @@ export const nexusCloudStatusSchema = z.object({
       lastSyncAt: isoTime.nullable(),
       presenceAt: isoTime.nullable(),
       lastReplicaSeq: z.number().int().nonnegative().nullable().optional(),
+      /** When the replica was retired, or null; absent from older servers (T16797). */
+      retiredAt: isoTime.nullable().optional(),
     })
     .nullable(),
   stream: z
@@ -374,6 +394,8 @@ export interface CloudPaging {
 
 /** `cleo cloud whoami` (operation `cloud.whoami`). */
 export interface CloudWhoamiResult extends NexusCloudWhoami {
+  /** Desired mode only; local signed policy is never inferred from this preference. */
+  autonomyPreference?: CloudAutonomyPreference;
   /** API origin asked. */
   apiUrl: string;
   /** Non-fatal problems (logout retries, upgrades). */
@@ -525,6 +547,25 @@ export type CloudReplicationReason =
   | 'device-unverified'
   | 'home-mismatch';
 
+/** Evidence for attempting a restore. A successful restore still needs a separate check. */
+export interface CloudRecoveryStatus {
+  readonly state:
+    | 'unknown'
+    | 'blocked'
+    | 'no-confirmed-sync'
+    | 'missing-checkpoint'
+    /** The last apply of received changes failed (T16195). */
+    | 'apply-failed'
+    /** Received changes wait in the inbox (T16195). */
+    | 'incoming-waiting'
+    | 'local-changes'
+    | 'conflicts'
+    | 'head-mismatch'
+    | 'ready-to-verify';
+  readonly headSeq: number | null;
+  readonly lastSyncAt: string | null;
+}
+
 /** `CloudStatusSummary` (§4.4): the facts an agent checks. */
 export interface CloudStatusSummary {
   /** A device credential is stored for the origin. */
@@ -558,14 +599,23 @@ export interface CloudStatusSummary {
   };
   /** Local and remote prerequisites only. This cannot establish freshness or recoverability. */
   readonly replicationReady: Readonly<Record<CloudStatusSyncStream['scope'], boolean>>;
+  /** Per-store evidence. The global store cannot substitute for a project backup. */
+  readonly recovery: Readonly<Record<CloudStatusSyncStream['scope'], CloudRecoveryStatus>>;
   /** Every observed obstacle, or an empty list when the prerequisites are met. */
   readonly replicationReasons: Readonly<
     Record<CloudStatusSyncStream['scope'], readonly CloudReplicationReason[]>
   >;
   /** The project stream's head. */
   headSeq: number | null;
-  /** Open conflicts on the project stream. */
+  /**
+   * Open conflicts of the project: the larger of the two counts below, which
+   * overlap, so it is zero only when both are.
+   */
   openConflicts: number | null;
+  /** Open conflicts Cleo Nexus reports for the project stream, or `null` when not asked (T16195). */
+  readonly serverOpenConflicts?: number | null;
+  /** Open conflicts this store's own log holds (`cleo cloud conflicts`), or `null` when unknown (T16195). */
+  readonly localOpenConflicts?: number | null;
 }
 
 /** Project store ownership on disk. These are local device ids, independent of Nexus enrolment. */
@@ -632,8 +682,10 @@ export interface CloudStatusHolder {
 }
 
 export interface CloudStatusResult {
-  /** The remote verdict, downgraded by local facts the server cannot see. */
+  /** For a local project, attention also covers missing recovery evidence. */
   verdict: CloudStatusVerdict;
+  /** The connection verdict before checking the project's restore prerequisites. */
+  connectionVerdict: CloudStatusVerdict;
   /** The facts an agent checks. */
   summary: CloudStatusSummary;
   /** Local state. */
@@ -730,16 +782,28 @@ export interface CloudStatusHeld {
   readonly warnDays: number;
 }
 
+/** What waits while undo is near or over its budget, and what to do (T16418). */
+export interface CloudStatusUndoWaiting {
+  /** Local changes not sent yet, or `null` when unknown. */
+  readonly changes: number | null;
+  /** Why they wait: push off or held, offline, refused. */
+  readonly reason: string;
+  /** The one command that helps, or `null` while sync is off on purpose. */
+  readonly command: string | null;
+}
+
 /** `CloudStatusSyncStream.undo`: the store's undo against its budget (journal spec §3.5 Rule 2, D5). */
 export interface CloudStatusUndoBudget {
   /** Undo payload bytes held for unsequenced local transactions. */
   readonly bytes: number;
   /** The budget in bytes (256 MiB by default). */
   readonly budget: number;
-  /** `warn` from 80% (pull to drain it); `exceeded` at 100%, which persists until a rebind. */
+  /** `warn` from 80%; `exceeded` at 100%, until a pull finds it below 80% again. Undo is kept either way. */
   readonly state: 'ok' | 'warn' | 'exceeded';
-  /** When undo first reached the budget (a rebind is scheduled for the next pull), or `null`. */
+  /** When undo first reached the budget, or `null`. */
   readonly exceededAt: string | null;
+  /** What waits and why, from `warn` on (T16418); absent from older results. */
+  readonly waiting?: CloudStatusUndoWaiting;
 }
 
 /**
@@ -754,6 +818,41 @@ export interface CloudStatusSeenTxns {
   readonly bytes: number;
   /** Rows per stream. */
   readonly byStream: Readonly<Record<string, number>>;
+}
+
+/** `CloudStatusSyncStream.incoming`: received transactions waiting in the inbox (T16195). */
+export interface CloudStatusIncoming {
+  /** All that wait: the sum of the counts below. */
+  readonly waiting: number;
+  /** Received, not tried yet. */
+  readonly staged: number;
+  /** Tried, waiting for a change they need. */
+  readonly pending: number;
+  /** Written by a clock too far ahead. */
+  readonly heldSkew: number;
+  /** Written by a newer CLEO, waiting for an upgrade here. */
+  readonly refusedSchema: number;
+  /**
+   * Of the pending ones: rows of the stream that did not fit when this store
+   * took over the stream's state, each with the reason (T16721). Absent when none.
+   */
+  readonly rows?: ReadonlyArray<{
+    readonly table: string;
+    readonly uid: string;
+    readonly reason: string;
+  }>;
+}
+
+/** Who turned a store's sync off with `cleo sync disable`, when and why (T16333). */
+export interface CloudSyncDisabled {
+  /** When (ISO timestamp). */
+  readonly at: string;
+  /** The agent, or `null` when none was named or an older CLEO wrote the mark. */
+  readonly by: string | null;
+  /** The session it ran in, or `null` when unknown. */
+  readonly sessionId: string | null;
+  /** The reason given with `--reason`, or `null`. */
+  readonly reason: string | null;
 }
 
 export interface CloudStatusSyncStream {
@@ -777,6 +876,8 @@ export interface CloudStatusSyncStream {
   readonly journalInstalled: boolean;
   /** The store's sync flags. */
   readonly flags: CloudSyncFlags;
+  /** Sync was turned off here on purpose (T16333); `null` when it was not, absent from older results. */
+  readonly disabled?: CloudSyncDisabled | null;
   /** Captured changes not yet sealed into ops (`_sync_capture` live rows). */
   readonly unsealedOps: number;
   /** When the oldest unsealed change was captured (epoch ms), or `null`. */
@@ -797,12 +898,16 @@ export interface CloudStatusSyncStream {
   readonly undo: CloudStatusUndoBudget;
   /** The seen-transaction ledger's size; it grows until pruning has a proven floor (T13317). */
   readonly seenTxns: CloudStatusSeenTxns;
-  /** Sealed ops not yet handed to the outbox for sending. */
+  /** Local changes not sent yet: sealed ops, plus the `unsealedOps` captures (T16195); neither counts what a pull applied (T16346). */
   readonly unsentOps: CloudSyncFact<number>;
   /** The last sequence this store pushed to the server. */
   readonly lastPushedSeq: CloudSyncFact<number>;
-  /** The last server sequence this store pulled. */
+  /** The last server sequence this store received; `incoming` says what of it is not applied. */
   readonly lastPulledSeq: CloudSyncFact<number>;
+  /** Received transactions not applied yet (T16195); absent from older results. */
+  readonly incoming?: CloudStatusIncoming;
+  /** Why the last apply of received changes failed, `null` when it did not (T16195). */
+  readonly applyError?: { readonly at: string; readonly message: string } | null;
   /** The server's head sequence for this stream. */
   readonly serverHeadSeq: CloudSyncFact<number>;
   /** Devices attached to this stream and when each last synced. */
@@ -828,6 +933,8 @@ export interface CloudStatusSync {
 
 /** `cleo cloud status`: this device's global store (the main brain) on Cleo Nexus (T12952). */
 export interface CloudStatusGlobalStore {
+  /** When Cleo Nexus retired this store's replica; absent for a live one (T16797). */
+  retiredAt?: string;
   /** The server lists home-stream replicas. */
   supported: boolean;
   /** This device's global store is attached. */

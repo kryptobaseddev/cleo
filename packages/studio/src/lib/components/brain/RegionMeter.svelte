@@ -80,7 +80,7 @@
   class:firing
   style="--meter-color: {colorVar};"
   onclick={onclick}
-  aria-label="{regionName} region: {neuronCount} neurons, {firingRateDisplay}% firing rate, {bridgeCount} bridges"
+  aria-label="{regionName} region: {neuronCount} records, {firingRateDisplay}% active, {bridgeCount} connections"
   data-substrate={substrate}
 >
   <!-- Left colour bar -->
@@ -97,17 +97,17 @@
       <div class="meter-stats">
         <span class="stat-group">
           <span class="stat-val">{neuronCount.toLocaleString()}</span>
-          <span class="stat-label">neurons</span>
+          <span class="stat-label">{neuronCount === 1 ? 'record' : 'records'}</span>
         </span>
         <span class="sep" aria-hidden="true">·</span>
         <span class="stat-group">
           <span class="stat-val firing-val">{firingRateDisplay}%</span>
-          <span class="stat-label">firing</span>
+          <span class="stat-label">active</span>
         </span>
         <span class="sep" aria-hidden="true">·</span>
-        <span class="stat-group">
+        <span class="stat-group" title="Connections to other groups on the map">
           <span class="stat-val">{bridgeCount}</span>
-          <span class="stat-label">bridges</span>
+          <span class="stat-label">{bridgeCount === 1 ? 'cross-link' : 'cross-links'}</span>
         </span>
       </div>
     </div>

@@ -141,7 +141,7 @@
   }
 
   function onSearchPick(hit: SearchHit): void {
-    void goto(`/code/symbol/${encodeURIComponent(hit.label)}`);
+    void goto(`/code/symbol/${encodeURIComponent(hit.id)}`);
   }
 
   // ---------------------------------------------------------------

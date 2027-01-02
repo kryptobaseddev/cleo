@@ -21,6 +21,7 @@ import { registerRenderer } from '../registry.js';
 import { renderAuditReconstruct } from './audit-reconstruct.js';
 import { renderAuditUnsaved } from './audit-unsaved.js';
 import { renderPlan } from './plan.js';
+import { renderPlans } from './plans.js';
 import { renderStats } from './stats.js';
 import { renderTree } from './tree.js';
 
@@ -33,7 +34,8 @@ registerRenderer('tree', 'generic', wrapLegacyRenderer(renderTree));
 registerRenderer('deps', 'generic', wrapLegacyRenderer(renderTree));
 registerRenderer('depends', 'generic', wrapLegacyRenderer(renderTree));
 registerRenderer('orchestrate', 'generic', wrapLegacyRenderer(renderTree));
-registerRenderer('plan', 'generic', wrapLegacyRenderer(renderPlan));
+registerRenderer('plan', 'generic', wrapLegacyRenderer(renderPlans));
+registerRenderer('next --all', 'generic', wrapLegacyRenderer(renderPlan));
 registerRenderer('stats', 'generic', wrapLegacyRenderer(renderStats));
 registerRenderer('audit-reconstruct', 'generic', wrapLegacyRenderer(renderAuditReconstruct));
 registerRenderer('audit-unsaved', 'generic', wrapLegacyRenderer(renderAuditUnsaved));
@@ -44,4 +46,11 @@ export {
   type RenderWavesOptions,
   renderWaves,
 } from './waves.js';
-export { renderAuditReconstruct, renderAuditUnsaved, renderPlan, renderStats, renderTree };
+export {
+  renderAuditReconstruct,
+  renderAuditUnsaved,
+  renderPlan,
+  renderPlans,
+  renderStats,
+  renderTree,
+};

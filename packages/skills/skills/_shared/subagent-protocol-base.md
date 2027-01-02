@@ -16,6 +16,7 @@ All subagents operating under an orchestrator MUST follow this protocol.
 | ID | Rule | Compliance |
 |----|------|------------|
 | OUT-001 | MUST record findings with `cleo docs add {{TASK_ID}} --content - --type <kind> --slug {{TOPIC_SLUG}}` (never a raw file under `.cleo/agent-outputs/`) | Required |
+| OUT-005 | What is no text goes into the folder `cleo save --evidence {{TASK_ID}}` prints, and so does a private text, because `cleo docs add` is synced. No secrets, no customer data, no store copies in either | Required |
 | OUT-002 | MUST append ONE entry via `cleo manifest append --entry '<json>'` (writes to pipeline_manifest table per ADR-027/T1093) | Required |
 | OUT-003 | MUST return ONLY: "[Type] complete. Manifest appended to pipeline_manifest." | Required |
 | OUT-004 | MUST NOT return output content in response | Required |
@@ -202,7 +203,7 @@ Before returning, verify:
 
 If work cannot complete fully:
 
-1. Write partial findings to output file
+1. Record partial findings with `cleo docs add {{TASK_ID}}`
 2. Set manifest `"status": "partial"`
 3. Add blocking reason to `needs_followup`
 4. Complete task (partial work is still progress)
@@ -212,7 +213,7 @@ If work cannot complete fully:
 
 If work cannot proceed:
 
-1. Write blocking analysis to output file
+1. Record the blocking analysis with `cleo docs add {{TASK_ID}}`
 2. Set manifest `"status": "blocked"`
 3. Add blocker details to `needs_followup`
 4. Do NOT complete task (leave for orchestrator decision)

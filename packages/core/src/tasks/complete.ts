@@ -14,6 +14,7 @@ import type {
   KnowledgeCoverage,
   LocalAncestryMode,
   Task,
+  TaskChangeSet,
   TaskRecord,
   TaskRef,
   TaskVerification,
@@ -47,6 +48,7 @@ import type { DataAccessor, TransactionAccessor } from '../store/data-accessor.j
 import { getTaskAccessor } from '../store/data-accessor.js';
 import { resolveBoundSessionId } from '../store/session-store.js';
 import { resolveAuditActor } from '../store/sync/write-actor.js';
+import { fencedClaimGuard } from '../store/task-claim.js';
 import { assertTaskVersion, nextTaskVersion, taskVersion } from '../store/task-version.js';
 import {
   appendAcCoverageForceBypass,
@@ -173,6 +175,12 @@ export interface CompleteTaskOptions {
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
   /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
+  /**
    * Skip worktree merging (`cleo complete --no-integrate`). Terminal-task
    * cleanup still releases locks and removes proven-safe worktrees, keeping branches.
    */
@@ -241,7 +249,7 @@ interface CompletionEnforcement {
   /** Gates per evidence kind; a task's are {@link requiredGatesFor} its kind (T14001). */
   verificationPolicy: Pick<VerificationGatePolicy, 'requiredGatesByKind'>;
   verificationMaxRounds: number;
-  lifecycleMode: 'strict' | 'warn' | 'advisory' | 'none' | 'off';
+  lifecycleMode: VerificationGatePolicy['lifecycleMode'];
 }
 
 async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforcement> {
@@ -256,10 +264,12 @@ async function loadCompletionEnforcement(cwd?: string): Promise<CompletionEnforc
   const acceptanceRequiredForPriorities =
     acceptance?.requiredForPriorities ?? (isTest ? [] : ['critical', 'high', 'medium', 'low']);
   // Shared with `cleo release plan` (T12359) so both agree on what "verified" means.
-  const { enabled: verificationEnabled, requiredGatesByKind } =
-    await loadVerificationGatePolicy(cwd);
+  const {
+    enabled: verificationEnabled,
+    requiredGatesByKind,
+    lifecycleMode,
+  } = await loadVerificationGatePolicy(cwd);
   const verificationMaxRounds = verificationCfg?.maxRounds ?? 5;
-  const lifecycleMode = config.lifecycle?.mode ?? (isTest ? 'off' : 'strict');
 
   return {
     acceptanceMode,
@@ -535,6 +545,7 @@ export async function completeTask(
   cwd?: string,
   accessor?: DataAccessor,
 ): Promise<CompleteTaskResult> {
+  if (options.notes) (await import('./handoff-guard.js')).refuseHandoffText(options.notes);
   const capturedExecution = worktreeScope.getStore()?.execution;
   const completionRoot = resolve(resolveOrCwd(cwd));
   const acc = accessor ?? (await getTaskAccessor(completionRoot));
@@ -679,6 +690,7 @@ export async function completeTask(
   let testsPassedStandIn: { mergeCommit: string; importers: string[] } | undefined;
   // T15353: local-ancestry mode when completing in a remote-less git repo.
   let localAncestry: LocalAncestryMode | undefined;
+  let derived: TaskChangeSet | undefined;
   if (enforcement.verificationEnabled && task.type !== 'epic') {
     if (!task.verification) {
       throw new CleoError(
@@ -726,7 +738,7 @@ export async function completeTask(
         : undefined;
     // T14820: the waiver's PR carries the closure when none is named.
     const closingPr = options.prNumber ?? (prWaiver ? waivedPrOf(task) : undefined);
-    const derived =
+    derived =
       closingPr === undefined
         ? undefined
         : await (await import('./change-set.js')).deriveTaskChangeSet({
@@ -1104,12 +1116,15 @@ export async function completeTask(
     }
   };
 
+  // An inherited CLEO_SESSION_ID may name another caller's session (T15876).
+  const auditSession = await resolveBoundSessionId(resolveOrCwd(cwd), undefined, {
+    readOnly: true,
+    skipRestart: true,
+  }).catch(() => null);
+  const envSession = process.env.CLEO_SESSION_ID ? auditSession : null;
   const { receipt } = await wrapWithAgentSession(
     {
-      sessionId:
-        typeof process.env.CLEO_SESSION_ID === 'string' && process.env.CLEO_SESSION_ID.length > 0
-          ? process.env.CLEO_SESSION_ID
-          : undefined,
+      sessionId: envSession ?? undefined,
       agentId: resolveAuditActor(),
       projectRoot: resolveOrCwd(cwd),
       label: `complete:${options.taskId}`,
@@ -1165,6 +1180,11 @@ export async function completeTask(
             },
           );
         }
+        if (options.fencedEpoch !== undefined) {
+          const guard = await fencedClaimGuard(current, options.fencedEpoch, completionRoot);
+          // @sync-side-effect task.claim.stale-epoch the no-op write proves that nobody took the task since the fence
+          await tx.updateTaskFields(options.taskId, {}, guard);
+        }
         const currentCriteria = await tx.getAcRows(options.taskId);
         if (
           (initialTask.acceptance ?? []).some((item) => typeof item !== 'string') ||
@@ -1185,6 +1205,22 @@ export async function completeTask(
           completionCoverageAccessor(task, tx, (id) => acc.loadSingleTask(id), currentCriteria),
           closureWaiversOf(task).find((w) => w.gate === 'ac-mapping-needed'),
         );
+        if (enforcement.lifecycleMode === 'strict' && current.type !== 'epic') {
+          const { localReviewBlocker } = await import('./review-verdict.js');
+          const review = await localReviewBlocker(
+            completionRoot,
+            acc,
+            current,
+            currentCriteria,
+            derived,
+          );
+          if (review) {
+            // @sync-invariant task.done.evidence independent verdicts must still cover the evidence under the write lock
+            throw new CleoError(ExitCode.LIFECYCLE_GATE_FAILED, review.message, {
+              fix: review.next.why,
+            });
+          }
+        }
 
         // Auto-advance pipelineStage: IVTR execution stages → release (T719)
         // When a task is completed, advance from implementation/validation/testing to release.
@@ -1503,6 +1539,7 @@ export async function completeTask(
             id: `log-${Math.floor(Date.now() / 1000)}-${(await import('node:crypto')).randomBytes(3).toString('hex')}`,
             timestamp: new Date().toISOString(),
             action: 'task_completed',
+            sessionId: auditSession,
             taskId: options.taskId,
             actor: 'system',
             details: {
@@ -1905,6 +1942,12 @@ export interface TaskCompleteEngineOptions {
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
   /**
+   * The epoch the claim fence read itself (T16850). The write refuses when somebody took the task
+   * since. Unlike {@link expectedEpoch} it asks for the holder's session only while a claim is
+   * live. The dispatcher drops a value a caller sends.
+   */
+  fencedEpoch?: number;
+  /**
    * Skip worktree integration (`--no-integrate`).
    * @see CompleteTaskOptions.noIntegrate
    * @task T14053
@@ -1973,6 +2016,7 @@ export async function taskComplete(
         waiveDependsReason: opts.waiveDependsReason,
         expectedUpdatedAt: opts.expectedUpdatedAt,
         expectedEpoch: opts.expectedEpoch,
+        fencedEpoch: opts.fencedEpoch,
         ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
         ...(opts.noIntegrate ? { noIntegrate: true } : {}),
       },

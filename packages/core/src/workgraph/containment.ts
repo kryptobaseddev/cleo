@@ -9,8 +9,11 @@
  * @saga T10538
  */
 
+import { createHash } from 'node:crypto';
 import type {
   VerificationGate,
+  WorkGraphAuditOptions,
+  WorkGraphAuditResult,
   WorkGraphContainmentAncestorsResult,
   WorkGraphContainmentChildrenResult,
   WorkGraphContainmentNode,
@@ -33,7 +36,12 @@ import type {
   WorkGraphTreeOptions,
   WorkGraphTreeResult,
 } from '@cleocode/contracts';
+import {
+  validateWorkGraphHierarchy,
+  type WorkGraphDependencyBlocker,
+} from '@cleocode/contracts/workgraph.js';
 import { isReadinessDependencySatisfied } from '../tasks/dependency-check.js';
+import { SqliteWorkGraphRelationQueryService } from './relations.js';
 
 type TaskRow = {
   id: string;
@@ -95,6 +103,7 @@ const VERIFICATION_GATE_ORDER: readonly VerificationGate[] = [
 export interface SqliteWorkGraphContainmentReader {
   prepare(sql: string): {
     all(...params: readonly unknown[]): unknown[];
+    iterate?(...params: readonly unknown[]): Iterable<unknown>;
   };
 }
 
@@ -171,58 +180,82 @@ function rollupBlockedBy(
   ];
 }
 
+/** A different scope or changed evidence would splice two incompatible readings together. */
+export class FrontierCursorStaleError extends Error {}
+
 function groupReadyFrontierRows(
-  rootId: string,
-  role: string | undefined,
-  rows: readonly ReadyFrontierRow[],
+  { rootId, role, cursor, limit }: WorkGraphReadyFrontierOptions,
+  rows: Iterable<ReadyFrontierRow>,
 ): WorkGraphReadyFrontierResult {
-  const byTask = new Map<string, WorkGraphReadyFrontierTask>();
+  const size = normalizeLimit(limit ?? 20);
+  const offset = cursor === undefined ? 0 : Number(cursor.split('.', 1)[0]);
+  const digest = createHash('sha256').update(JSON.stringify([rootId, role]));
+  const ready: WorkGraphReadyFrontierTask[] = [];
+  const blocked: WorkGraphReadyFrontierTask[] = [];
+  const page: WorkGraphReadyFrontierTask[] = [];
+  let total = 0;
+  let readyCount = 0;
+  let current: ReadyFrontierRow | undefined;
+  let dependencies: WorkGraphDependencyBlocker[] = [];
 
-  for (const row of rows) {
-    const existing = byTask.get(row.id);
-    const task =
-      existing ??
-      ({
-        ...toNode(row),
-        role: row.role ?? undefined,
-        dependencyBlockers: [],
-        gateBlockers: parseGateBlockers(row.verification_json),
-      } satisfies WorkGraphReadyFrontierTask);
-
-    if (row.depends_on !== null && row.dep_status === null) {
-      // @sync-invariant none:local-only Read-only frontier refuses missing dependency evidence.
-      throw new Error(`Cannot assess ${row.id}: dependency ${row.depends_on} is missing`);
+  // SQL keeps all edges of a task together. Count the whole snapshot, retaining only this page.
+  function finishTask() {
+    if (!current) return;
+    const runnable =
+      (current.status === 'pending' || current.status === 'active') && dependencies.length === 0;
+    if (runnable) readyCount++;
+    if (total >= offset && total < offset + size) {
+      const task = {
+        ...toNode(current),
+        role: current.role ?? undefined,
+        dependencyBlockers: dependencies,
+        gateBlockers: parseGateBlockers(current.verification_json),
+      };
+      page.push(task);
+      (runnable ? ready : blocked).push(task);
     }
-
-    if (
-      row.depends_on !== null &&
-      row.dep_status !== null &&
-      !isReadinessDependencySatisfied(row.dep_status) &&
-      !task.dependencyBlockers.some((blocker) => blocker.taskId === row.depends_on)
-    ) {
-      byTask.set(row.id, {
-        ...task,
-        dependencyBlockers: [
-          ...task.dependencyBlockers,
-          { taskId: row.depends_on, status: row.dep_status },
-        ],
-      });
-      continue;
-    }
-
-    byTask.set(row.id, task);
+    total++;
   }
 
-  const tasks = [...byTask.values()];
-  const ready = tasks.filter(
-    (task) =>
-      (task.status === 'pending' || task.status === 'active') &&
-      task.dependencyBlockers.length === 0,
-  );
-  const readyIds = new Set(ready.map((task) => task.id));
-  const blocked = tasks.filter((task) => !readyIds.has(task.id));
+  for (const row of rows) {
+    digest.update(JSON.stringify(row));
+    if (row.id !== current?.id) {
+      finishTask();
+      current = row;
+      dependencies = [];
+    }
+    if (
+      row.depends_on !== null &&
+      !isReadinessDependencySatisfied(row.dep_status ?? undefined) &&
+      dependencies.at(-1)?.taskId !== row.depends_on
+    ) {
+      dependencies.push({ taskId: row.depends_on, status: row.dep_status ?? 'unknown' });
+    }
+  }
+  finishTask();
 
-  return { rootId, role, groups: { ready, blocked, blockedBy: rollupBlockedBy(tasks) } };
+  const at = (index: number) =>
+    index + '.' + digest.copy().update(String(index)).digest('base64url');
+  if (
+    cursor !== undefined &&
+    (!Number.isSafeInteger(offset) || offset <= 0 || offset >= total || cursor !== at(offset))
+  ) {
+    // @sync-invariant none:local-only no mutation or partial page on a changed read
+    throw new FrontierCursorStaleError('Frontier cursor is invalid or the scoped graph changed.');
+  }
+  const hasMore = offset + size < total;
+  return {
+    rootId,
+    role,
+    pageInfo: {
+      total,
+      ready: readyCount,
+      blocked: total - readyCount,
+      hasMore,
+      ...(hasMore && { nextCursor: at(offset + size) }),
+    },
+    groups: { ready, blocked, blockedBy: rollupBlockedBy(page) },
+  };
 }
 
 function normalizeLimit(limit: number | undefined): number {
@@ -435,15 +468,20 @@ LIMIT ?`;
    * rollups without trusting any derived storage column.
    */
   summarizeSubtree(options: WorkGraphSubtreeSummaryOptions): WorkGraphSubtreeSummaryResult {
+    return this.#summary(options, this.#descendants(options.rootId));
+  }
+
+  #descendants(rootId: string) {
     const sql = `WITH RECURSIVE summary_descendants(root_id, id, depth) AS (
   SELECT ? AS root_id, child.id, 1
   FROM tasks_tasks child
-  WHERE child.parent_id = ?
+  WHERE child.parent_id = ? AND child.id <> child.parent_id
   UNION ALL
   SELECT summary_descendants.root_id, child.id, summary_descendants.depth + 1
   FROM summary_descendants
   JOIN tasks_tasks parent ON parent.id = summary_descendants.id
   JOIN tasks_tasks child ON child.parent_id = parent.id
+  WHERE child.id <> summary_descendants.root_id
 )
 SELECT summary_descendants.root_id,
        summary_descendants.depth,
@@ -453,7 +491,13 @@ FROM summary_descendants
 JOIN tasks_tasks t ON t.id = summary_descendants.id
 ORDER BY sort_cursor ASC`;
 
-    const rows = this.#db.prepare(sql).all(options.rootId, options.rootId) as DescendantTaskRow[];
+    return this.#db.prepare(sql).all(rootId, rootId) as DescendantTaskRow[];
+  }
+
+  #summary(
+    options: WorkGraphSubtreeSummaryOptions,
+    rows: DescendantTaskRow[],
+  ): WorkGraphSubtreeSummaryResult {
     const direct = rollupRows(rows.filter((row) => row.depth === 1));
     const subtree = rollupRows(rows);
     const projectionMismatches = compareProjectedRollup(direct, options.expectedDirectRollup);
@@ -475,21 +519,21 @@ ORDER BY sort_cursor ASC`;
 
   /**
    * Group runnable frontier descendants by dependency readiness while preserving
-   * gate metadata for verification diagnostics. Missing dependency records
-   * reject the assessment; cancelled prerequisites and non-actionable statuses
-   * remain blocked without changing containment.
+   * gate metadata for verification diagnostics. A missing prerequisite
+   * blocks the affected task and leaves independent work visible.
    */
   readyFrontier(options: WorkGraphReadyFrontierOptions): WorkGraphReadyFrontierResult {
     const roleFilter = options.role === undefined ? '' : 'AND t.role = ?';
     const sql = `WITH RECURSIVE ready_frontier_scope(root_id, id) AS (
   SELECT ? AS root_id, child.id
   FROM tasks_tasks child
-  WHERE child.parent_id = ?
+  WHERE child.parent_id = ? AND child.id <> child.parent_id
   UNION ALL
   SELECT ready_frontier_scope.root_id, child.id
   FROM ready_frontier_scope
   JOIN tasks_tasks parent ON parent.id = ready_frontier_scope.id
   JOIN tasks_tasks child ON child.parent_id = parent.id
+  WHERE child.id <> ready_frontier_scope.root_id
 )
 SELECT ready_frontier_scope.root_id,
        t.id,
@@ -514,30 +558,115 @@ ORDER BY t.priority ASC, t.created_at ASC, t.id ASC, td.depends_on ASC`;
       options.role === undefined
         ? [options.rootId, options.rootId]
         : [options.rootId, options.rootId, options.role];
-    const rows = this.#db.prepare(sql).all(...params) as ReadyFrontierRow[];
-    return groupReadyFrontierRows(options.rootId, options.role, rows);
+    const stmt = this.#db.prepare(sql);
+    const rows = stmt.iterate?.(...params) ?? stmt.all(...params);
+    return groupReadyFrontierRows(options, rows as Iterable<ReadyFrontierRow>);
   }
 
-  /** Traverse descendant containment from a root with cursor/limit and max depth support. */
-  traverse(options: WorkGraphTraversalOptions): WorkGraphTraversalResult {
-    if (options.direction !== 'descendants') {
-      return {
-        rootId: options.rootId,
-        direction: options.direction,
-        nodes: [],
-        edges: [],
-        pageInfo: { hasMore: false },
-      };
-    }
-
-    const tree = this.tree(options);
+  /** Keep full-scope diagnostics independent of the traversal page. Frontier pages use tasks.frontier. */
+  audit(options: WorkGraphAuditOptions): WorkGraphAuditResult {
+    const { rootId, limit, maxDepth, cursor } = options;
+    const size = normalizeLimit(limit);
+    const descendants = this.#descendants(rootId);
+    const boundary = this.#db
+      .prepare(`SELECT ${TASK_COLUMNS} FROM tasks_tasks t
+      WHERE t.id = ? OR t.id = (SELECT parent_id FROM tasks_tasks WHERE id = ?)`)
+      .all(rootId, rootId) as TaskRow[];
+    // Supply the root's parent for type lookup without reporting on that out-of-scope row.
+    const scoped = new Set([rootId, ...descendants.map((row) => row.id)]);
+    const violations = validateWorkGraphHierarchy(
+      [...boundary, ...descendants].map(toNode),
+    ).violations.filter((v) => scoped.has(v.taskId));
     return {
-      rootId: options.rootId,
-      direction: options.direction,
-      nodes: tree.nodes,
-      edges: tree.edges,
-      pageInfo: tree.pageInfo,
+      rootId,
+      hierarchy: {
+        valid: violations.length === 0,
+        violations: violations.slice(0, size),
+        ...(violations.length > size && { truncated: true as const }),
+      },
+      traversal: this.traverse({ rootId, limit, maxDepth, cursor, direction: 'descendants' }),
+      frontier: this.readyFrontier({ rootId, limit }),
+      rollup: this.#summary({ rootId }, descendants),
+      ...(options.includeRelations && {
+        relationEdges: new SqliteWorkGraphRelationQueryService(this.#db).listRelationEdges({
+          rootId,
+          limit: size,
+          includeDependencies: true,
+        }),
+      }),
     };
+  }
+
+  /** Follow containment or actual dependencies. Advisory links never extend the search. */
+  traverse(options: WorkGraphTraversalOptions): WorkGraphTraversalResult {
+    const { rootId, direction } = options;
+    const page = direction === 'descendants' ? this.tree(options) : this.#walk(options);
+    if (!options.includeRelations) return { ...page, direction };
+    const { edges, truncated } = new SqliteWorkGraphRelationQueryService(
+      this.#db,
+    ).listRelationEdges({
+      rootId,
+      limit: normalizeLimit(options.limit),
+    });
+    const links = edges.map(({ fromId, toId, kind }) => ({ fromId, toId, kind }));
+    return {
+      ...page,
+      direction,
+      edges: [...page.edges, ...links],
+      ...(truncated && { truncated }),
+    };
+  }
+
+  #walk({ rootId, direction, limit, maxDepth, cursor }: WorkGraphTraversalOptions) {
+    const size = normalizeLimit(limit);
+    const ancestors = direction === 'ancestors';
+    const downstream = direction === 'downstream';
+    const links = ancestors
+      ? 'SELECT id AS child, parent_id AS parent FROM tasks_tasks'
+      : 'SELECT task_id AS child, depends_on AS parent FROM tasks_task_dependencies';
+    const step = this.#db.prepare(`WITH links AS (${links})
+      SELECT ${TASK_COLUMNS}, links.child, links.parent FROM links
+      JOIN tasks_tasks t ON t.id = links.${downstream ? 'child' : 'parent'}
+      WHERE links.${downstream ? 'parent' : 'child'} IN (SELECT value FROM json_each(?))
+      ORDER BY t.id, links.child, links.parent`);
+    const seen = new Set([rootId]);
+    const nodes: WorkGraphNode[] = [];
+    const edges: WorkGraphEdge[] = [];
+    const shared: WorkGraphEdge[] = [];
+    let wave = [rootId];
+    let nextCursor: string | undefined;
+    const page = (hasMore: boolean) => ({
+      rootId,
+      nodes,
+      edges: [...edges, ...shared.slice(0, size - edges.length)],
+      ...(edges.length + shared.length > size && { truncated: true as const }),
+      pageInfo: hasMore ? { hasMore, nextCursor } : { hasMore },
+    });
+    for (let depth = 1; wave.length && depth <= (maxDepth ?? Infinity); depth++) {
+      const ids = JSON.stringify(wave);
+      const rows = step.iterate?.(ids) ?? step.all(ids);
+      wave = [];
+      for (const row of rows as Iterable<TaskRow & { child: string; parent: string }>) {
+        const edge = ancestors
+          ? containmentEdge(row.parent, row.child)
+          : { fromId: row.child, toId: row.parent, kind: 'depends_on' as const };
+        // Reserve one edge per returned task before filling spare space with shared prerequisites.
+        if (seen.has(row.id)) {
+          if (nodes.at(-1)?.id === row.id && wave.at(-1) === row.id && shared.length < size)
+            shared.push(edge);
+          continue;
+        }
+        seen.add(row.id);
+        wave.push(row.id);
+        const key = String(depth).padStart(8, '0') + ':' + row.id;
+        if (cursor && key <= cursor) continue;
+        if (nodes.length === size) return page(true);
+        nextCursor = key;
+        nodes.push(toNode(row));
+        edges.push(edge);
+      }
+    }
+    return page(false);
   }
 }
 

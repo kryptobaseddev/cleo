@@ -236,4 +236,20 @@ describe('orchestrateSpawnExecute — claim rollback on a reported failure (T125
     expect(children.length).toBeGreaterThan(0);
     for (const child of children) expect(child.status).toBe('ended');
   });
+
+  it('gives the claim back when the adapter throws', async () => {
+    await startTask('T001', env.tempDir, env.accessor);
+    adapterSpawn.mockRejectedValueOnce(new Error('provider crashed'));
+    const { orchestrateSpawnExecute } = await import('../spawn-ops.js');
+    const result = await orchestrateSpawnExecute('T001', undefined, undefined, env.tempDir, 0, {
+      autoComplete: false,
+    });
+    expect(result.success).toBe(false);
+    expect((await env.accessor.loadSingleTask('T001'))?.claim?.sessionId).toBe(SES_A);
+    const children = (await env.accessor.loadSessions()).filter((s) => s.id !== SES_A);
+    expect(children.map((s) => s.status)).toEqual(['ended']);
+    // Noted on the record, so a later check never ends a session the spawn kept (T16371).
+    const { listWorkerRecords } = await import('../worker-records.js');
+    expect((await listWorkerRecords(env.tempDir)).map((r) => r.sessionHandled)).toEqual([true]);
+  });
 });

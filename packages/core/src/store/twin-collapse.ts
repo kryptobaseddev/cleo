@@ -1105,7 +1105,7 @@ const DOCS_DERIVED: ReadonlySet<string> = new Set(['ref_count']);
  * The UNIQUE indexes the docs code relies on (union shape with the bare table).
  * Dropped and re-created by every merge, inside its transaction.
  */
-const DOCS_UNIQUE_INDEXES: ReadonlyArray<{ readonly name: string; readonly on: string }> = [
+export const DOCS_UNIQUE_INDEXES: ReadonlyArray<{ readonly name: string; readonly on: string }> = [
   { name: 'uniq_docs_attachments_slug', on: '(slug) WHERE slug IS NOT NULL' },
   { name: 'uniq_docs_attachments_sha256', on: '(sha256)' },
 ];

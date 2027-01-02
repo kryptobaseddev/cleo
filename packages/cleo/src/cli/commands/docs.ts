@@ -27,8 +27,8 @@ import {
   DocKindConfigError,
   type DocKindMetadata,
   DocKindRegistry,
-  ExitCode,
-} from '@cleocode/contracts';
+} from '@cleocode/contracts/docs-taxonomy.js';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import type { DocsFetchResult } from '@cleocode/contracts/operations/docs';
 import {
   detectStrayCleoDb,
@@ -36,12 +36,11 @@ import {
   resolveWorktreeFilePath,
   resolveWorktreeRouting,
 } from '@cleocode/core/core-paths';
-import { createDocsReadModel, describeDocRefMiss } from '@cleocode/core/docs/docs-read-model';
 import { CleoError } from '@cleocode/core/errors';
 import { pushWarning } from '@cleocode/core/output';
 import { getProjectRoot } from '@cleocode/core/project-scope';
 import { readJson } from '@cleocode/core/store/json';
-import { describeOperation } from '@cleocode/lafs';
+import { describeOperation } from '@cleocode/lafs/discovery';
 import { defineCommand, showUsage } from 'citty';
 import {
   dispatchFromCli,
@@ -55,25 +54,6 @@ import { negatedFlag } from '../lib/negated-flag.js';
 import { getOperationParams, paramsToCittyArgs } from '../lib/registry-args.js';
 import { assertKnownFlags, UnknownFlagError } from '../lib/strict-args.js';
 import { cliError, cliOutput, humanInfo } from '../renderers/index.js';
-import { auditCommand } from './docs/audit.js';
-// T15039 — citation lint (`citations <file> | --doc <slug> | --content <text>`).
-import { citationsCommand } from './docs/citations.js';
-// T13598 — decision_adr_links writer verbs (`link-decision` / `unlink-decision`).
-import { linkDecisionCommand, unlinkDecisionCommand } from './docs/decision-link.js';
-// T10164 — DocProvenanceResponse-typed graph verb (`--root <slug>|<taskId>`).
-import { graphCommand as provenanceGraphCommand } from './docs/graph.js';
-// T13360 — legacy docs migration into the re-keyed store (`migrate`, spec §5).
-import { migrateCommand } from './docs/migrate.js';
-// T14113 — messy docs folder → clean, linked CleoDocs (`modernize`).
-import { modernizeCommand } from './docs/modernize.js';
-// T13363 — per-project adoption metrics (`stats`, read-only).
-import { rotCommand } from './docs/rot.js';
-// T11875 — display-alias assignment verb (`set-alias <slug> <number>`).
-import { setAliasCommand } from './docs/set-alias.js';
-import { statsCommand } from './docs/stats.js';
-// T13446 — docs.triage decision-site batch triage (`triage [--limit N] [--status S] [--record]`).
-import { triageCommand } from './docs/triage.js';
-import { docsViewerSubcommands } from './docs-viewer.js';
 
 const docsOutputFlagHelp =
   '  --json                 Emit the canonical LAFS JSON envelope (also accepted as a global flag)\n' +
@@ -446,7 +426,7 @@ const addCommand = defineCommand({
     // T10389 / ADR-068 amendment §3.1 — worktree-aware file routing.
     //
     // When invoked from a git worktree (e.g. an orchestrator-spawned agent
-    // running under `~/.local/share/cleo/worktrees/<hash>/<task>/`), the
+    // running under `~/Worktrees.noindex/<project>/<taskId>/`), the
     // canonical project root resolves to the MAIN repo (via the gitlink in
     // `getProjectRoot`). A user-supplied relative file path MUST be
     // resolved against the WORKTREE'S cwd, not against the canonical root,
@@ -677,6 +657,7 @@ const fetchCommand = defineCommand({
     name: 'fetch',
     description:
       'Retrieve attachment metadata and bytes by slug, attachment ID (att_*), or SHA-256 hex. ' +
+      'The words of a slug or title open the doc when they name exactly one, and list the docs when they name several. ' +
       'Files <= 1 MB carry decoded text or base64 binary inline; larger files report the storage path only. ' +
       'Pass --no-content for a metadata-only envelope; it takes precedence over --content/--decoded in either order. ' +
       'Pass --content (alias --decoded) to emit the decoded UTF-8 document body to stdout instead ' +
@@ -738,6 +719,9 @@ const fetchCommand = defineCommand({
     // ADR-086 contract, treated like the other raw-payload text modes
     // (`docs export`, `docs llm-output`, `docs view --render markdown`).
     if (args.content === true || args.decoded === true) {
+      const { createDocsReadModel, describeDocRefMiss } = await import(
+        '@cleocode/core/docs/docs-read-model'
+      );
       const model = createDocsReadModel();
       const result = await model.fetchDecoded(ref);
       if (!result.ok) {
@@ -756,6 +740,11 @@ const fetchCommand = defineCommand({
           });
         }
         process.exit(ExitCode.NOT_FOUND);
+      }
+
+      // T16616: the body goes to stdout, so say on stderr which doc some words opened.
+      if (result.note) {
+        process.stderr.write(`${result.note}\n`); // json-stream-hygiene-allowed: raw-body mode emits no envelope to carry the note (T16616)
       }
 
       // Raw document body is the user-requested output of this mode —
@@ -784,8 +773,11 @@ const removeCommand = defineCommand({
   meta: {
     name: 'remove',
     description:
-      'Remove an attachment ref from an owner entity. ' +
-      'When refCount reaches zero the blob file is purged from disk. ' +
+      'Take a document, with its earlier versions, from an owner entity. ' +
+      'No stored bytes are deleted; the reply says whether they can still be fetched by hash. ' +
+      'A doc it had replaced stays superseded and never comes back into force by itself: it is then ' +
+      'replaced by the next doc in the chain, or docs fetch shows lineage.noCurrentDoc and, when both docs ' +
+      'have a version history, the removed one in lineage.successorRemoved. ' +
       'Output flags: --json and --output envelope|id|table|count|silent are accepted consistently.',
   },
   args: {
@@ -797,6 +789,7 @@ const removeCommand = defineCommand({
     from: {
       type: 'string',
       description: 'Owner entity ID to remove the attachment ref from (required)',
+      required: true,
     },
     ...docsOutputArgs,
   },
@@ -1182,7 +1175,7 @@ const queryCommand = defineCommand({
       '  cleo docs query --similar <slug>  Find similar to a slug\n' +
       '  cleo docs query --for <id>     Rank for an entity\n\n' +
       'Common flags: --limit <n>, --type <kind>, --json\n' +
-      'Free-text search flags: --owner <id>\n' +
+      'Free-text search flags: --owner <id>, --project <registered name or ID>\n' +
       'Similar-to-slug flags: --threshold <0..1>, --all-kinds\n' +
       'Entity-ranking flags: --text "<query>"\n\n' +
       docsOutputFlagHelp,
@@ -1208,6 +1201,10 @@ const queryCommand = defineCommand({
     type: {
       type: 'string',
       description: 'Filter by taxonomy type: spec|adr|research|handoff|note|llm-readme',
+    },
+    project: {
+      type: 'string',
+      description: 'Read only from a registered local project by name or ID (free-text search)',
     },
     owner: {
       type: 'string',
@@ -1249,7 +1246,16 @@ const queryCommand = defineCommand({
     const textQuery = typeof args.query === 'string' ? String(args.query) : '';
     const customQuery = typeof args.text === 'string' ? String(args.text) : undefined;
     const typeFilter = typeof args.type === 'string' ? String(args.type) : undefined;
-    const ownerScope = typeof args.owner === 'string' ? String(args.owner) : undefined;
+    const ownerScope = typeof args.owner === 'string' ? args.owner.trim() : undefined;
+    const project = typeof args.project === 'string' ? args.project.trim() : undefined;
+    if (ownerScope === '' || project === '' || (project !== undefined && !textQuery)) {
+      cliError(
+        'Use a nonempty --owner or --project with a free-text query',
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+    }
 
     const modes = [];
     if (similarSlug.length > 0) modes.push('--similar');
@@ -1328,6 +1334,7 @@ const queryCommand = defineCommand({
       } else {
         const result = await dispatchDocsRaw('query', 'search', {
           query: textQuery,
+          ...(project ? { project } : {}),
           ...(ownerScope ? { ownerId: ownerScope } : {}),
           ...(limit !== undefined ? { limit } : {}),
           ...(typeFilter ? { type: typeFilter } : {}),
@@ -1346,19 +1353,7 @@ const queryCommand = defineCommand({
   },
 });
 
-// ── cleo docs graph (moved to ./docs/graph.ts in T10164) ─────────────────────
-//
-// The legacy `--for <id>` llmtxt-backed graph was replaced by the T10166
-// DocProvenanceResponse contract per ADR-078 §4. The new `--root <slug>|<taskId>`
-// implementation lives in ./docs/graph.ts and is wired below via
-// `provenanceGraphCommand` so the `subCommands.graph` slot stays unchanged for
-// existing callers.
-
-// ── cleo docs rank ────────────────────────────────────────────────────────────
-
-/**
- * cleo docs rank --for <id> — rank attachments by relevance via semanticConsensus.
- */
+// ── cleo docs update ───────────────────────────────────────────────────────────
 const docsUpdateOperation = resolveOperation('mutate', 'docs', 'update')?.def;
 if (docsUpdateOperation === undefined) {
   throw new Error('docs.update operation is missing from the registry');
@@ -1572,7 +1567,8 @@ const versionsCommand = defineCommand({
  * cleo docs publish — unified publish surface with --target flag.
  *
  * Two targets:
- *   --target file (default): `--for <id> --to <path>` — atomic publish to git path.
+ *   --target file (default): `[<slug-or-id>] --for <id> --to <path>` — atomic publish to git
+ *                            path; the doc must be named when the owner has several (T16569).
  *   --target pr:            `<slug-or-id>` — open or update a GitHub PR.
  *
  * Common flags:
@@ -1586,14 +1582,17 @@ const publishCommand = defineCommand({
     name: 'publish',
     description:
       'Publish a doc to a local file (--target file) or a GitHub PR (--target pr). ' +
-      'Default target is file. Use --target pr with a slug-or-id to open/update a PR. ' +
+      'Default target is file: --for <owner> --to <path> publishes the only doc of the owner, ' +
+      'and with several docs the one to publish must be named. ' +
+      'Use --target pr with a slug-or-id to open/update a PR. ' +
       'Use --dry-run to preview without side effects.',
   },
   args: {
     'slug-or-id': {
       type: 'positional',
       description:
-        'Slug, attachment id, or full sha256 hex of the doc to publish. Required for --target pr.',
+        'Slug, file name, attachment id, or full sha256 hex of the doc to publish. Omit it with --target file to publish the current version of the only doc the owner has; needed when it has several, and for --target pr.',
+      required: false,
     },
     target: {
       type: 'string',
@@ -1613,12 +1612,13 @@ const publishCommand = defineCommand({
     },
     attachment: {
       type: 'string',
-      description: 'Specific attachment ID or SHA-256 to publish (default: latest)',
+      description:
+        'Same as <slug-or-id>, for --target file: pass one of the two. Omit both to publish the current version of the only doc the owner has.',
     },
     slug: {
       type: 'string',
       description:
-        'Override the slug used for the branch + filename. Required when <slug-or-id> is an attachment id or sha256 with no stored slug.',
+        '--target pr only: override the slug used for the branch + filename. Required when <slug-or-id> is an attachment id or sha256 with no stored slug.',
     },
     type: {
       type: 'string',
@@ -1652,11 +1652,18 @@ const publishCommand = defineCommand({
   async run({ args }) {
     const target = String(args.target ?? 'file');
     const dryRun = args['dry-run'] === true;
+    const reference = String(args['slug-or-id'] ?? '');
+    if (target === 'pr' && !reference) {
+      cliError('docs publish --target pr requires a slug-or-id argument', ExitCode.GENERAL_ERROR, {
+        name: 'E_MISSING_ARG',
+      });
+      process.exit(ExitCode.GENERAL_ERROR);
+    }
     // T13919: a file dry run goes through the same checks as the real run
     // (below); only a PR dry run is a local preview.
     if (dryRun && target === 'pr') {
       const details: Record<string, unknown> = { target, dryRun: true };
-      details.slugOrId = String(args['slug-or-id'] ?? '');
+      details.slugOrId = reference;
       if (args.slug) details.slug = String(args.slug);
       if (args.type) details.type = String(args.type);
       if (args.title) details.title = String(args.title);
@@ -1665,17 +1672,8 @@ const publishCommand = defineCommand({
       return;
     }
     if (target === 'pr') {
-      const slugOrId = String(args['slug-or-id'] ?? '');
-      if (!slugOrId) {
-        cliError(
-          'docs publish --target pr requires a slug-or-id argument',
-          ExitCode.GENERAL_ERROR,
-          { name: 'E_MISSING_ARG' },
-        );
-        process.exit(ExitCode.GENERAL_ERROR);
-      }
       const result = (await dispatchDocsRaw('mutate', 'publish', {
-        slugOrId,
+        slugOrId: reference,
         target: 'pr',
         ...(typeof args.slug === 'string' ? { slug: args.slug } : {}),
         ...(typeof args.type === 'string' ? { type: args.type } : {}),
@@ -1723,11 +1721,20 @@ const publishCommand = defineCommand({
       );
       process.exit(ExitCode.GENERAL_ERROR);
     }
+    if (reference && args.attachment && args.attachment !== reference) {
+      // @sync-invariant none:input-shape two different docs were named; refused before anything is written
+      cliError(
+        `docs publish names two docs: '${reference}' and --attachment '${args.attachment}'`,
+        ExitCode.VALIDATION_ERROR,
+        { name: 'E_VALIDATION', fix: 'Pass <slug-or-id> or --attachment, not both.' },
+      );
+      process.exit(ExitCode.VALIDATION_ERROR);
+    }
     try {
       const result = await dispatchDocsRaw('mutate', 'publish', {
         ownerId: String(args.for),
         toPath: String(args.to),
-        attachmentId: args.attachment ?? undefined,
+        attachmentId: reference || args.attachment || undefined,
         target: 'file',
         ...(dryRun ? { dryRun: true } : {}),
       });
@@ -1986,7 +1993,7 @@ const doctorCommand = defineCommand({
       description:
         'Comma-separated repair classes to plan and apply (T14174): dangling-pointers, ' +
         'doc-version-skew, empty-provenance, wikilinks-drift, legacy-blob-coverage, ' +
-        'conduit-history-gaps, publication-ledger-drift. Other classes are left untouched.',
+        'conduit-history-gaps, publication-ledger-drift, returned-text. Other classes are left untouched.',
     },
     publication: {
       type: 'string',
@@ -2451,28 +2458,28 @@ export const docsCommand = defineCommand({
     'llm-output': llmOutputCommand,
     merge: mergeCommand,
     // T10164 — DocProvenanceResponse-typed graph (`--root <slug>|<taskId>`).
-    graph: provenanceGraphCommand,
+    graph: async () => (await import('./docs/graph.js')).graphCommand,
     // T11875 — display-alias assignment (`set-alias <slug> <number>`), decoupled from slug.
-    'set-alias': setAliasCommand,
+    'set-alias': async () => (await import('./docs/set-alias.js')).setAliasCommand,
     // T13598 — decision_adr_links writers (ADR ↔ D#### trace).
-    'link-decision': linkDecisionCommand,
-    'unlink-decision': unlinkDecisionCommand,
+    'link-decision': async () => (await import('./docs/decision-link.js')).linkDecisionCommand,
+    'unlink-decision': async () => (await import('./docs/decision-link.js')).unlinkDecisionCommand,
     versions: versionsCommand,
     'publish-pr': publishPrCommand,
     // T11182 — unified docs audit trail
-    audit: auditCommand,
+    audit: async () => (await import('./docs/audit.js')).auditCommand,
     // T13446 — docs.triage batch triage (proposals only; --record persists D#### verdicts)
-    triage: triageCommand,
+    triage: async () => (await import('./docs/triage.js')).triageCommand,
     // T13363 — docs.stats adoption metrics (read-only)
-    stats: statsCommand,
+    stats: async () => (await import('./docs/stats.js')).statsCommand,
     // T14111 — docs.rot stale/duplicate/orphaned report (read-only, git only)
-    rot: rotCommand,
+    rot: async () => (await import('./docs/rot.js')).rotCommand,
     // T15039 — citation lint: cited tasks, runbooks, docs and paths that are not there
-    citations: citationsCommand,
+    citations: async () => (await import('./docs/citations.js')).citationsCommand,
     // T13360 — docs.migrate legacy docs import (harness-bracketed, idempotent)
-    migrate: migrateCommand,
+    migrate: async () => (await import('./docs/migrate.js')).migrateCommand,
     // T14113 — docs.modernize (dry run / apply / rollback)
-    modernize: modernizeCommand,
+    modernize: async () => (await import('./docs/modernize.js')).modernizeCommand,
     // Drift status — agent-facing, kept per cleodocs-rearch-design §6 (T13361 retired gap-check only)
     status: statusCommand,
     // T9645 reingest — retained: the docs-reingest workflow invokes `docs sync --from/--for/--name`
@@ -2481,7 +2488,12 @@ export const docsCommand = defineCommand({
     // T9788 — canonical doc-kind taxonomy discovery surface.
     schema: schemaCommand,
     'list-types': listTypesCommand,
-    ...docsViewerSubcommands,
+    serve: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.serve,
+    open: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.open,
+    stop: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.stop,
+    'viewer-status': async () =>
+      (await import('./docs-viewer.js')).docsViewerSubcommands['viewer-status'],
+    viewer: async () => (await import('./docs-viewer.js')).docsViewerSubcommands.viewer,
   },
   async run({ cmd, rawArgs }) {
     const firstArg = rawArgs?.find((a) => !a.startsWith('-'));

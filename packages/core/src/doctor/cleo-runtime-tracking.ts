@@ -16,6 +16,8 @@
  * @task T14549
  */
 
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CheckResult } from '@cleocode/contracts/scaffold-diagnostics';
 import { execGitSync, PORTABLE_PROJECT_ID_FILE, PROJECT_MANIFEST_FILE } from '@cleocode/paths';
 import { discoveryEnv } from '../git/work-tree.js';
@@ -234,6 +236,141 @@ export function trackedCleoRuntimeWarning(projectRoot: string): string | null {
     'pull overwrites them, and for the SQLite store that replaces the live database while ' +
     'its WAL stays behind (ADR-013 §9). Fix: cleo doctor --fix (untracks them with git rm ' +
     '--cached; files stay on disk)'
+  );
+}
+
+/** A line that keeps all of `.cleo/` out of git: `.cleo`, `.cleo/`, `/.cleo/*` and the like. */
+const CLEO_DIR_RULE = /^\/?\.cleo\/?\*{0,2}$/;
+
+/**
+ * Whether a `.gitignore` line keeps all of `.cleo/` out of git (T16780).
+ *
+ * @param line - One line of an ignore file.
+ */
+export function isCleoDirRule(line: string): boolean {
+  return CLEO_DIR_RULE.test(line.trim());
+}
+
+/** What must never be one `git add` away from a commit: the store, its backups and blobs. */
+const STORE_PROBES = ['.cleo/cleo.db', '.cleo/backups/any', '.cleo/blobs/any'] as const;
+
+/**
+ * Ask git which of {@link STORE_PROBES} no ignore rule covers (T16780).
+ *
+ * @returns The uncovered paths and the ignore file that covers the store, or `null` outside git.
+ */
+function probeStore(projectRoot: string): { uncovered: string[]; rule: string | null } | null {
+  const uncovered: string[] = [];
+  let rule: string | null = null;
+  for (const path of STORE_PROBES) {
+    const run = runGit(projectRoot, ['check-ignore', '--no-index', '-v', path]);
+    const answer = run.ok ? (run.out.split('\t')[0]?.trim() ?? '') : '';
+    if (answer === '' || answer.split(':')[2]?.startsWith('!')) uncovered.push(path);
+    else rule ??= answer;
+  }
+  if (
+    uncovered.length === STORE_PROBES.length &&
+    !runGit(projectRoot, ['rev-parse', '--is-inside-work-tree']).ok
+  )
+    return null;
+  return { uncovered, rule };
+}
+
+/**
+ * The project's own rule that keeps `.cleo/` out of git, or `null` (T16780). That rule is the
+ * setting: CLEO leaves it alone and writes no allow rules beside it. It counts only when git
+ * confirms that the store, its backups and blobs are ignored. A rule in `.cleo/.gitignore`, which
+ * CLEO manages, is not one.
+ *
+ * @param projectRoot - Project root.
+ * @returns Where the rule stands, such as `.gitignore:3:.cleo/`.
+ * @task T16780
+ */
+export function ownCleoIgnoreRule(projectRoot: string): string | null {
+  const probe = probeStore(projectRoot);
+  if (probe && probe.uncovered.length > 0) return null;
+  const file = join(projectRoot, '.gitignore');
+  if (existsSync(file)) {
+    // Under `/.cleo/*` git names the rule of `.cleo/.gitignore`, which lies deeper, so look for
+    // the line itself. The last one decides, as in git.
+    const lines = readFileSync(file, 'utf-8').split('\n');
+    const at = lines.findLastIndex((line) => isCleoDirRule(line.trim().replace(/^!/, '')));
+    if (at >= 0 && !lines[at]?.trim().startsWith('!'))
+      return `.gitignore:${at + 1}:${lines[at]?.trim()}`;
+  }
+  const rule = probe?.rule ?? null;
+  return rule?.split(':')[0]?.endsWith('.cleo/.gitignore') ? null : rule;
+}
+
+/**
+ * What a project with {@link ownCleoIgnoreRule} is told, once per command (T16780).
+ *
+ * @param projectRoot - Project root.
+ * @param rule - Where the rule stands.
+ * @returns The text, and whether git shows files of `.cleo/` in spite of the rule.
+ */
+export function ownCleoIgnoreNotice(
+  projectRoot: string,
+  rule: string,
+): { text: string; shown: boolean } {
+  const others = runGit(projectRoot, [
+    'ls-files',
+    '--others',
+    '--exclude-standard',
+    '--',
+    '.cleo/',
+  ]);
+  const files = others.ok ? others.out.split('\n').filter((line) => line !== '') : [];
+  if (files.length > 0) {
+    const named = files.slice(0, 3).join(', ');
+    const more = files.length > 3 ? ` and ${files.length - 3} more` : '';
+    return {
+      shown: true,
+      text:
+        `The project has its own rule for .cleo/ (${rule}), but one git add would still take ` +
+        `${named}${more}: the allow lines in .cleo/.gitignore win over a rule like \`/.cleo/*\`. ` +
+        'To hide all of them, write `/.cleo/` in its place. CLEO leaves both files as they are.',
+    };
+  }
+  return {
+    shown: false,
+    text:
+      `The project keeps .cleo/ out of git (${rule}), and CLEO leaves that rule as it is. A ` +
+      'tracked .cleo/project-id would give every clone the same project identity. To track the ' +
+      'CLEO files, run: cleo upgrade --track-cleo-files',
+  };
+}
+
+/**
+ * A warning when git would take the store, its backups or blobs, or `null` (T16780).
+ *
+ * @param projectRoot - Project root.
+ * @task T16780
+ */
+export function uncoveredStoreWarning(projectRoot: string): string | null {
+  const uncovered = probeStore(projectRoot)?.uncovered ?? [];
+  if (uncovered.length === 0) return null;
+  const paths = uncovered.map((path) => path.replace(/\/any$/, '/')).join(', ');
+  return (
+    `No ignore rule covers ${paths}, so one git add would publish the CLEO store. Look for a line ` +
+    'that starts with "!" in .cleo/.gitignore and .gitignore, remove it, then run: cleo doctor --fix'
+  );
+}
+
+/**
+ * Write `.cleo/.gitignore` when the store lies in a git checkout and no rule covers it (T16780):
+ * one `git add` would stage the database, its backups and blobs.
+ *
+ * @param projectRoot - Project root.
+ * @returns What was done or is still open; `null` when the store was covered or this is no checkout.
+ * @task T16780
+ */
+export async function coverUnprotectedStore(projectRoot: string): Promise<string | null> {
+  if (uncoveredStoreWarning(projectRoot) === null) return null;
+  await ensureGitignore(projectRoot, { checkoutOnly: true });
+  return (
+    uncoveredStoreWarning(projectRoot) ??
+    'No rule kept the CLEO store out of git, so CLEO wrote .cleo/.gitignore. It keeps databases, backups and logs out.'
   );
 }
 

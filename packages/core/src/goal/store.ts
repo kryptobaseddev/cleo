@@ -22,10 +22,17 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import type { GoalJudgeVerdict, GoalKind, GoalRecord, GoalStatus } from '@cleocode/contracts';
+import type {
+  GoalFileCopy,
+  GoalJudgeVerdict,
+  GoalKind,
+  GoalRecord,
+  GoalRunCopy,
+  GoalStatus,
+} from '@cleocode/contracts';
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { NodeSQLiteDatabase } from 'drizzle-orm/node-sqlite';
-import { resolveAgentIdFromEnv, resolveSessionIdFromEnv } from '../sessions/session-id.js';
+import { reportedSessionIdFromEnv, resolveAgentIdFromEnv } from '../sessions/session-id.js';
 import { tasksGoal } from '../store/schema/goal.js';
 import { jsonbText } from '../store/schema/jsonb.js';
 import { getDb } from '../store/sqlite.js';
@@ -107,7 +114,7 @@ export interface UpdateGoalFields {
  * @task T11377
  */
 export function resolveGoalOwner(): GoalOwner {
-  return { sessionId: resolveSessionIdFromEnv(), agentId: resolveAgentIdFromEnv() };
+  return { sessionId: reportedSessionIdFromEnv(), agentId: resolveAgentIdFromEnv() };
 }
 
 /**
@@ -129,6 +136,10 @@ interface GoalSelectRow {
   turnsUsed: number;
   pausedReason: string | null;
   lastVerdict: GoalJudgeVerdict | null;
+  title: string | null;
+  run: GoalRunCopy | null;
+  files: GoalFileCopy[] | null;
+  revision: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,6 +166,10 @@ const GOAL_SELECTION = {
   turnsUsed: tasksGoal.turnsUsed,
   pausedReason: tasksGoal.pausedReason,
   lastVerdict: jsonbText<GoalJudgeVerdict | null>(sql`${tasksGoal.lastVerdict}`),
+  title: tasksGoal.title,
+  run: jsonbText<GoalRunCopy | null>(sql`${tasksGoal.run}`),
+  files: jsonbText<GoalFileCopy[] | null>(sql`${tasksGoal.files}`),
+  revision: tasksGoal.revision,
   createdAt: tasksGoal.createdAt,
   updatedAt: tasksGoal.updatedAt,
 };
@@ -179,6 +194,10 @@ function toGoalRecord(row: GoalSelectRow): GoalRecord {
     pausedReason: row.pausedReason,
     // json(NULL) decodes to null — guard the array/object decode defensively.
     lastVerdict: row.lastVerdict ?? null,
+    title: row.title,
+    run: row.run ?? null,
+    files: row.files ?? [],
+    revision: row.revision,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -280,6 +299,8 @@ export async function getActiveGoal(cwd?: string, owner?: GoalOwner): Promise<Go
   // on the owner columns and avoids an OR-of-statuses scan. The owner set is
   // small (a handful of goals per agent), so this is O(few).
   for (const row of rows) {
+    // T16589: a copied goal belongs to the harness that drives it, not to a caller without a session.
+    if (row.goalKind.kind === 'contract' || row.goalKind.kind === 'harness') continue;
     if (row.status === 'active' || row.status === 'paused') {
       return toGoalRecord(row);
     }

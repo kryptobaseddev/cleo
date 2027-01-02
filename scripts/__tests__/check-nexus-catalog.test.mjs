@@ -29,11 +29,21 @@ function fixture() {
       'session.show',
       'session.find',
       'session.handoff.show',
+      'goal.list',
+      'goal.status',
+      'goal.progress',
+      'goal.draft.show',
       'check.review.packet',
       'check.review.check',
       'check.review.verdict',
     ],
-    CLEO_RPC_SESSION_BOUND_OPERATIONS: ['tasks.claim', 'check.review.verdict'],
+    CLEO_RPC_SESSION_BOUND_OPERATIONS: [
+      'tasks.claim',
+      'goal.status',
+      'goal.progress',
+      'goal.draft.show',
+      'check.review.verdict',
+    ],
     operationToToolName: ({ domain, operation }) =>
       'cleo_' + domain + '_' + operation.replace(/[.-]/g, '_'),
     exposedOperations() {
@@ -65,8 +75,13 @@ describe('Nexus catalog audit', () => {
   it('distinguishes a missing source route from a deployment awaiting a release', () => {
     const { wire, listings, check } = fixture();
     const initial = check();
-    expect(initial).toMatchObject({ host: 27, nexus: 3, read: 1, full: 3, writes: 2 });
-    expect(initial.gaps).toHaveLength(24);
+    expect(initial).toMatchObject({ host: 31, nexus: 3, read: 1, full: 3, writes: 2 });
+    expect(initial.gaps).toHaveLength(28);
+    expect(initial.gaps).toContainEqual({
+      tool: 'cleo_goal_list',
+      kind: 'project goal read',
+      missing: 'Nexus allowlist',
+    });
     expect(initial.gaps.filter((g) => g.kind === 'memory read')).toHaveLength(8);
     expect(initial.gaps.every((g) => g.missing === 'Nexus allowlist')).toBe(true);
     wire.CLEO_RPC_REMOTE_OPERATIONS.push('tasks.claim.show');
@@ -97,6 +112,7 @@ describe('Nexus catalog audit', () => {
     ['write mismatch', ({ wire }) => wire.CLEO_RPC_MUTATE_OPERATIONS.pop()],
     ['missing approval', ({ wire }) => wire.CLEO_RPC_APPROVAL_OPERATIONS.pop()],
     ['missing session binding', ({ wire }) => wire.CLEO_RPC_SESSION_BOUND_OPERATIONS.pop()],
+    ['unbound goal read', ({ host }) => host.CLEO_RPC_SESSION_BOUND_OPERATIONS.splice(1, 1)],
     ['unbound reviewer', ({ host }) => host.CLEO_RPC_SESSION_BOUND_OPERATIONS.pop()],
   ])('rejects %s', (_, change) => {
     const data = fixture();

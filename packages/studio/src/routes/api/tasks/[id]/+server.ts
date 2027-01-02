@@ -31,19 +31,15 @@
  */
 
 import type { TaskPriority, TaskStatus } from '@cleocode/contracts';
+import { type GatewayReply, gatewayResult } from '@cleocode/core/gateway-client/result';
 import { getTaskAccessor } from '@cleocode/core/store/data-accessor';
 import { computeTaskView, showTask, type TaskDetail } from '@cleocode/core/tasks';
 import { deleteTask } from '@cleocode/core/tasks/delete';
+import { coreTaskAssignee } from '@cleocode/core/tasks/task-reparent';
 import { updateTask } from '@cleocode/core/tasks/update';
 import { json } from '@sveltejs/kit';
-import {
-  err,
-  gatewayClient,
-  isGatewayUnreachable,
-  isParseError,
-  ok,
-  parseJsonBody,
-} from '../_dispatch.js';
+import { withStudioProjectScope } from '$lib/server/cleo-home.js';
+import { err, gatewayClient, isParseError, ok, parseJsonBody } from '../_dispatch.js';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ locals, params }) => {
@@ -162,9 +158,7 @@ interface UpdateBody {
 /** The bound `tasks.update` / `tasks.assignee` method re-typed to its envelope. */
 type MutateInvoker = (opts: {
   body: UpdateBody | { taskId: string; assignee?: string };
-}) => Promise<{
-  data?: { success?: boolean; error?: { message?: string } };
-}>;
+}) => Promise<GatewayReply<Record<string, unknown>>>;
 
 /**
  * PATCH /api/tasks/[id] — patch task fields through the gateway SDK client
@@ -217,72 +211,69 @@ export const PATCH: RequestHandler = async ({ locals, params, request }) => {
   if (priority !== undefined) changed.push('priority');
   if (assigneeProvided) changed.push('assignee');
 
-  // 1) Gateway-first.
-  try {
-    const cleo = gatewayClient();
-    if (fieldChange) {
-      const update = cleo.tasks.update as unknown as MutateInvoker;
-      const updateBody: UpdateBody = {
-        taskId,
-        ...(title !== undefined ? { title } : {}),
-        ...(status !== undefined ? { status } : {}),
-        ...(priority !== undefined ? { priority } : {}),
-      };
-      const res = await update({ body: updateBody });
-      if (res.data && res.data.success === false) {
-        return json(err('E_GATEWAY_REJECTED', res.data.error?.message ?? 'Update rejected'), {
-          status: 409,
-        });
-      }
-    }
-    if (assigneeProvided) {
-      const setAssignee = cleo.tasks.assignee as unknown as MutateInvoker;
-      const res = await setAssignee({
-        body: { taskId, ...(assignee !== undefined ? { assignee } : {}) },
-      });
-      if (res.data && res.data.success === false) {
-        return json(err('E_GATEWAY_REJECTED', res.data.error?.message ?? 'Assignee rejected'), {
-          status: 409,
-        });
-      }
-    }
-    return json(ok<MutateTaskData>({ taskId, via: 'gateway', changed }));
-  } catch (gatewayErr) {
-    if (!isGatewayUnreachable(gatewayErr)) {
-      const msg = gatewayErr instanceof Error ? gatewayErr.message : 'Gateway update failed';
-      return json(err('E_GATEWAY_ERROR', msg), { status: 502 });
-    }
-    // Gateway down → in-process core fallback (field changes only; assignee is
-    // gateway-served — fall back to a best-effort update for the modelled fields).
+  // 1) Gateway-first. Both writes set plain values, so the fallback may repeat the first one.
+  const cleo = gatewayClient(ctx.projectPath);
+  let reached = true;
+  /** Set once the fields are saved: a refusal of the assignee must not hide that. */
+  let saved = '';
+  const savedNote = `Saved: ${changed.filter((field) => field !== 'assignee').join(', ')}. Not saved: assignee. `;
+  if (fieldChange) {
+    const update = cleo.tasks.update as unknown as MutateInvoker;
+    const updateBody: UpdateBody = {
+      taskId,
+      ...(title !== undefined ? { title } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+    };
+    const res = await gatewayResult(update({ body: updateBody }));
+    if (res.kind === 'failed') return json(err('E_GATEWAY_REJECTED', res.message), { status: 409 });
+    reached = res.kind === 'ok';
+    if (reached) saved = savedNote;
   }
+  if (reached && assigneeProvided) {
+    const setAssignee = cleo.tasks.assignee as unknown as MutateInvoker;
+    const res = await gatewayResult(
+      setAssignee({ body: { taskId, ...(assignee !== undefined ? { assignee } : {}) } }),
+    );
+    if (res.kind === 'failed')
+      return json(err('E_GATEWAY_REJECTED', saved + res.message), { status: 409 });
+    reached = res.kind === 'ok';
+  }
+  if (reached) return json(ok<MutateTaskData>({ taskId, via: 'gateway', changed }));
 
   // 2) Core fallback — same engine the gateway dispatches into.
   try {
-    if (fieldChange) {
-      await updateTask(
-        {
-          taskId,
-          ...(title !== undefined ? { title } : {}),
-          ...(status !== undefined ? { status } : {}),
-          ...(priority !== undefined ? { priority } : {}),
-        },
-        ctx.projectPath,
-      );
-    }
+    await withStudioProjectScope(ctx.projectPath, async () => {
+      if (fieldChange) {
+        await updateTask(
+          {
+            taskId,
+            ...(title !== undefined ? { title } : {}),
+            ...(status !== undefined ? { status } : {}),
+            ...(priority !== undefined ? { priority } : {}),
+          },
+          ctx.projectPath,
+        );
+        saved = savedNote;
+      }
+      if (assigneeProvided) await coreTaskAssignee(ctx.projectPath, taskId, assignee);
+    });
     return json(ok<MutateTaskData>({ taskId, via: 'core', changed }));
   } catch (coreErr) {
     const e = coreErr as { code?: number; message?: string };
     if (e?.code === 4) {
       return json(err('E_NOT_FOUND', `Task not found: ${taskId}`), { status: 404 });
     }
-    return json(err('E_UPDATE_FAILED', e?.message ?? 'Failed to update task'), { status: 500 });
+    return json(err('E_UPDATE_FAILED', saved + (e?.message ?? 'Failed to update task')), {
+      status: 500,
+    });
   }
 };
 
 /** The bound `tasks.delete` method re-typed to its envelope. */
-type DeleteInvoker = (opts: { body: { taskId: string } }) => Promise<{
-  data?: { success?: boolean; error?: { message?: string } };
-}>;
+type DeleteInvoker = (opts: {
+  body: { taskId: string };
+}) => Promise<GatewayReply<Record<string, unknown>>>;
 
 /**
  * DELETE /api/tasks/[id] — delete a task through the gateway SDK client
@@ -297,27 +288,15 @@ export const DELETE: RequestHandler = async ({ locals, params }) => {
   const taskId = params.id;
 
   // 1) Gateway-first.
-  try {
-    const cleo = gatewayClient();
-    const del = cleo.tasks.delete as unknown as DeleteInvoker;
-    const res = await del({ body: { taskId } });
-    if (res.data && res.data.success === false) {
-      return json(err('E_GATEWAY_REJECTED', res.data.error?.message ?? 'Delete rejected'), {
-        status: 409,
-      });
-    }
+  const del = gatewayClient(ctx.projectPath).tasks.delete as unknown as DeleteInvoker;
+  const res = await gatewayResult(del({ body: { taskId } }));
+  if (res.kind === 'failed') return json(err('E_GATEWAY_REJECTED', res.message), { status: 409 });
+  if (res.kind === 'ok')
     return json(ok<MutateTaskData>({ taskId, via: 'gateway', changed: ['deleted'] }));
-  } catch (gatewayErr) {
-    if (!isGatewayUnreachable(gatewayErr)) {
-      const msg = gatewayErr instanceof Error ? gatewayErr.message : 'Gateway delete failed';
-      return json(err('E_GATEWAY_ERROR', msg), { status: 502 });
-    }
-    // Gateway down → in-process core fallback.
-  }
 
   // 2) Core fallback — same engine the gateway dispatches into.
   try {
-    await deleteTask({ taskId }, ctx.projectPath);
+    await withStudioProjectScope(ctx.projectPath, () => deleteTask({ taskId }, ctx.projectPath));
     return json(ok<MutateTaskData>({ taskId, via: 'core', changed: ['deleted'] }));
   } catch (coreErr) {
     const e = coreErr as { code?: number; message?: string };

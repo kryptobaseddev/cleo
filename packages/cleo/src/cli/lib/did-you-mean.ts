@@ -69,6 +69,31 @@ export function suggestCommands(input: string, candidates: string[]): string[] {
   return [...new Set([...intent, ...didYouMean(input, candidates, 3)])];
 }
 
+/** Words an agent tries for mail between agents, which CLEO has no command for (T16351). */
+const MAIL_WORDS: ReadonlySet<string> = new Set(['mbx', 'mail', 'message']);
+
+/**
+ * What the CLI prints for an unknown command: the mail route for a mail word
+ * (T16351), else the suggestions of {@link suggestCommands}.
+ *
+ * @param input - The unknown command
+ * @param candidates - Known command names
+ * @returns The text for stderr, ending in a newline
+ * @example
+ * ```ts
+ * unknownCommandText('shwo', ['show']); // 'Unknown command shwo\n\nDid you mean one of:\n  cleo show\n'
+ * ```
+ */
+export function unknownCommandText(input: string, candidates: string[]): string {
+  const head = `Unknown command ${input}\n`;
+  if (MAIL_WORDS.has(input.toLowerCase())) {
+    return `${head}\nMail to agents outside your own harness team goes through AgentMBX: use the mbx tools of your harness (mbx_whoami, mbx_inbox, mbx_send), or agentmbx send in a shell.\n`;
+  }
+  const suggestions = suggestCommands(input, candidates);
+  if (suggestions.length === 0) return head;
+  return `${head}\nDid you mean one of:\n${suggestions.map((s) => `  cleo ${s}\n`).join('')}`;
+}
+
 /**
  * Find did-you-mean suggestions for a mistyped command.
  *

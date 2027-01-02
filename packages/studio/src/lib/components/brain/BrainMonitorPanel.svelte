@@ -12,6 +12,9 @@
   @wave 1A
 -->
 <script lang="ts">
+  import { page } from '$app/state';
+  import { mapSource } from '$lib/navigation.js';
+  import { SUBSTRATE_LABELS } from '$lib/graph/cluster-label-layer.svelte';
   import Badge from '$lib/ui/Badge.svelte';
   import Card from '$lib/ui/Card.svelte';
   import IconButton from '$lib/ui/IconButton.svelte';
@@ -197,13 +200,14 @@
        Node Detail View
        ============================================================ -->
   {@const node = selectedNode}
+  {@const href = mapSource(node.id, node.kind, page.data.activeProjectId)}
   <Card elevation={2} padding="compact">
     {#snippet header()}
       <div class="panel-header-row">
         <div class="panel-header-left">
           <span class="panel-eyebrow">Node detail</span>
           <Badge tone={substrateTone[node.substrate]} pill size="sm">
-            {node.substrate} · {node.kind}
+            {SUBSTRATE_LABELS[node.substrate]} · {node.kind}
           </Badge>
         </div>
         <IconButton aria-label="Close node detail panel" onclick={onClose}>×</IconButton>
@@ -213,6 +217,8 @@
     <div class="detail-body">
       <!-- Identity -->
       <h2 class="node-label">{node.label}</h2>
+      {#if href}<a href={href}>Open {node.kind} →</a>{/if}
+      {#if node.substrate === 'conduit'}<p>Historical messages only. Live AgentMBX mail is separate.</p>{/if}
       <dl class="detail-fields">
         <dt>ID</dt>
         <dd class="mono">{node.id}</dd>
@@ -226,7 +232,7 @@
         {/if}
         {#if node.category}
           <dt>Cluster</dt>
-          <dd>{node.category}</dd>
+          <dd>{SUBSTRATE_LABELS[node.category] ?? node.category}</dd>
         {/if}
       </dl>
 
@@ -257,7 +263,7 @@
                 style="--ng-color: {substratePalette[substrate]};"
               >
                 <span class="ng-dot" aria-hidden="true"></span>
-                {substrate}
+                {SUBSTRATE_LABELS[substrate]}
                 <span class="ng-count">{neighbors.length}</span>
               </div>
               <ul class="neighbor-list" role="list">
@@ -373,9 +379,9 @@
                 aria-hidden="true"
               ></span>
               <span class="bridge-event-text">
-                <span class="bridge-region-label">{ev.fromSubstrate.toUpperCase()}</span>
+                <span class="bridge-region-label">{SUBSTRATE_LABELS[ev.fromSubstrate]}</span>
                 <span class="bridge-arrow-icon" aria-hidden="true">→</span>
-                <span class="bridge-region-label">{ev.toSubstrate.toUpperCase()}</span>
+                <span class="bridge-region-label">{SUBSTRATE_LABELS[ev.toSubstrate]}</span>
               </span>
               <span class="bridge-kind-chip">{ev.edgeKind}</span>
               <span class="bridge-time">{relativeTime(ev.timestampMs)}</span>

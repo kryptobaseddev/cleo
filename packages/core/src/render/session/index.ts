@@ -26,7 +26,7 @@ import { renderDoctor } from './doctor.js';
 import { renderGeneric } from './generic.js';
 import { renderNext } from './next.js';
 import { renderSchemaCommand } from './schema.js';
-import { renderSession } from './session.js';
+import { renderJobList, renderSession } from './session.js';
 import { renderStart } from './start.js';
 import { renderStop } from './stop.js';
 import { renderVersion } from './version.js';
@@ -50,6 +50,7 @@ export {
   renderCurrent,
   renderDoctor,
   renderGeneric,
+  renderJobList,
   renderNext,
   renderSchemaCommand,
   renderSession,

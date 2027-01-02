@@ -26,7 +26,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isLocalOnlyGitRepo, resolveDefaultBranchRef } from '../../git/base-ref.js';
-import { createTestDb, type TestDbEnv } from '../../store/__tests__/test-db-helper.js';
+import {
+  bindTestSession,
+  createTestDb,
+  type TestDbEnv,
+} from '../../store/__tests__/test-db-helper.js';
 import type { DataAccessor } from '../../store/data-accessor.js';
 import { getNativeTasksDb, resetDbState } from '../../store/sqlite.js';
 import { validateGateVerify } from '../../validation/engine-ops.js';
@@ -41,6 +45,7 @@ import { deriveTaskChangeSet, isAncestorCommit, isLandedOnDefaultBranch } from '
 import { completeTask, completeTaskStrict } from '../complete.js';
 import { satisfyGatesFromMergedCi } from '../complete-ci.js';
 import { deriveTaskEvidence } from '../done-plan.js';
+import { buildReviewPacket, LOCAL_REVIEW, recordReviewVerdict } from '../review-verdict.js';
 import { captureTreeHash } from '../tool-cache.js';
 
 function git(cwd: string, args: readonly string[]): string {
@@ -121,6 +126,29 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
   let reportDir: string;
   let savedCleoDir: string | undefined;
 
+  async function review(taskId: string) {
+    await accessor.claimTask(taskId, {
+      sessionId: 'ses_author',
+      agentId: 'author',
+      mode: 'acquire',
+    });
+    await accessor.unclaimTask(taskId, { sessionId: 'ses_author' });
+    const sessionId = await bindTestSession(env, 'ses_reviewer');
+    const packet = await buildReviewPacket(root, LOCAL_REVIEW, taskId);
+    return recordReviewVerdict(
+      root,
+      {
+        taskId,
+        prNumber: LOCAL_REVIEW,
+        ac: 'AC1',
+        verdict: 'met',
+        reason: 'The implementation and scoped test cover the requested change.',
+        packetSha256: packet.packetSha256,
+      },
+      { env: { CLEO_SESSION_ID: sessionId, CLEO_AGENT_ID: 'reviewer' } },
+    );
+  }
+
   async function createTask(
     title: string,
     acceptance: string[],
@@ -189,7 +217,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 2;\n');
     writeFileSync(join(root, 'src', 'a.test.ts'), `import './a.js'; // ${taskId}\n`);
     git(root, ['add', 'src/a.ts', 'src/a.test.ts']);
-    git(root, ['commit', '-q', '-m', `feat(${taskId}): update a`]);
+    git(root, ['commit', '-q', '-m', `feat(${taskId}): update a\n\nCleo-Session: ses_committer`]);
     const tipSha = git(root, ['rev-parse', 'HEAD']);
 
     const listMergedPrs = vi.fn(async () => ({ ok: false as const, reason: 'must not be called' }));
@@ -215,6 +243,12 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     expect(plan.changeSet.prDiscoveryFailed).toBeUndefined();
     expect(plan.changeSet.files.sort()).toEqual(['src/a.test.ts', 'src/a.ts']);
     expect(plan.blockers.map((b) => b.code)).not.toContain('no-change-set');
+    expect(plan.blockers).toContainEqual(
+      expect.objectContaining({
+        code: 'review-required',
+        message: expect.stringContaining('cleo review verdict local'),
+      }),
+    );
 
     // 2. Dirty-tree freshness guard still fires in a no-remote repo.
     writeFileSync(join(root, 'src', 'a.ts'), 'export const a = 999;\n');
@@ -245,6 +279,35 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       agent: 'worker',
     });
     expect(testRes.success, testRes.success ? undefined : testRes.error.message).toBe(true);
+
+    // T15832: an independent verdict follows the recorded evidence, even on the same checkout.
+    expect(await completeTaskStrict(root, taskId)).toMatchObject({
+      success: false,
+      error: { fix: expect.stringContaining('cleo review verdict local') },
+    });
+    // Naming a PR in a checkout without a remote cannot exempt a local completion.
+    expect(await completeTaskStrict(root, taskId, { prNumber: 42 })).toMatchObject({
+      success: false,
+      error: { fix: expect.stringContaining('cleo review verdict local') },
+    });
+    const verdict = await review(taskId);
+    expect(verdict.authors.sessionIds).toContain('ses_committer');
+    const newerReport = writeVitestReport(reportDir, 'another-pass.json', [
+      join(root, 'src', 'a.test.ts'),
+    ]);
+    const refreshed = await validateGateVerify(root, {
+      taskId,
+      gate: 'testsPassed',
+      evidence: `test-run:${newerReport};satisfies:${taskId}#AC1`,
+      sessionId: 'ses_author',
+      agent: 'worker',
+    });
+    expect(refreshed.success).toBe(true);
+    expect(await completeTaskStrict(root, taskId)).toMatchObject({
+      success: false,
+      error: { message: expect.stringMatching(/stale/i) },
+    });
+    expect((await review(taskId)).headSha).not.toBe(verdict.headSha);
 
     // 4. cleo complete succeeds without any remote merge-status lookup and records local-ancestry mode.
     const completed = await completeTaskStrict(root, taskId);
@@ -455,6 +518,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
       true,
     );
 
+    await review(taskId);
     const readyPlan = await deriveTaskEvidence(taskId, {
       projectRoot: root,
       cwd: root,
@@ -609,6 +673,7 @@ describe('T15353: local-only git repositories (zero remotes)', () => {
     );
     expect(atMergeSuperseded).toBeNull();
 
+    await review(taskId);
     const okComplete = await completeTaskStrict(root, taskId);
     expect(okComplete.success, okComplete.success ? undefined : okComplete.error.message).toBe(
       true,

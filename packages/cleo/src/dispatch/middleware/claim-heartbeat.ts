@@ -1,7 +1,7 @@
 /**
  * Session activity heartbeat middleware (T12502 · T12540 · epic T12497).
  *
- * Every successful MUTATION by a bound session is that session's activity, so
+ * Except for session.resume, a successful MUTATION is the bound session's activity, so
  * after one succeeds this middleware runs ONE heartbeat for the session: it
  * refreshes the session's `lastActivity` (throttled to once a minute, T12540)
  * and extends every claim lease the session holds (T12502). A task claim is a
@@ -75,16 +75,21 @@ export function isPureReadClaimOp(
  * @task T14546
  */
 export function createClaimHeartbeat(
-  renew: (req: DispatchRequest, sessionId: string) => Promise<void>,
+  renew: (req: DispatchRequest, sessionId: string, output: AbortSignal) => Promise<void>,
   budgetMs: number = CLAIM_HEARTBEAT_BUDGET_MS,
 ): Middleware {
   // Best-effort: a heartbeat must never fail the command it serves. The race
   // caps async stalls only; lock waits are bounded in the store.
   const beat = async (req: DispatchRequest, sessionId: string): Promise<void> => {
-    const renewal = renew(req, sessionId).catch(() => undefined);
+    const output = new AbortController();
+    const renewal = renew(req, sessionId, output.signal).catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const budget = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, budgetMs);
+      timer = setTimeout(() => {
+        // The lease can finish in the background. No late warning may enter the next response.
+        output.abort();
+        resolve();
+      }, budgetMs);
       timer.unref?.();
     });
     await Promise.race([renewal, budget]);
@@ -94,6 +99,9 @@ export function createClaimHeartbeat(
     req: DispatchRequest,
     next: () => Promise<DispatchResponse>,
   ): Promise<DispatchResponse> => {
+    // Resume marks the target active itself. A second beat could renew the previous caller's leases.
+    if (req.gateway === 'mutate' && req.domain === 'session' && req.operation === 'resume')
+      return next();
     const sessionId = req.sessionId;
     if (req.gateway === 'query' && sessionId && !isPureReadClaimOp(req)) await beat(req, sessionId);
     const response = await next();

@@ -7,18 +7,21 @@
  * listed in the hub directory only while the host posts presence for them:
  *
  *   POST /v1/host/presence   (host request signature, no user token)
- *   { "agents": [{ "name", "harness"?, "status", "ttl_seconds" }] }   (at most 50)
+ *   { "agents": [{ "name", "harness"?, "status", "lifetime"?, "role"?, "task"?, "ttl_seconds" }] }
+ *   (at most 50)
  *
  * {@link startHostPresenceLoop} posts once at start and every
  * {@link HOST_PRESENCE_INTERVAL_MS} after, with `ttl_seconds` 180 so one
  * missed post does not flap an agent offline. A failed post backs off
- * (doubling up to {@link HOST_PRESENCE_MAX_BACKOFF_MS}) and never throws into
- * the caller: the listener keeps serving. 401 `host-revoked` stops posting
+ * (doubling up to {@link HOST_PRESENCE_MAX_BACKOFF_MS}); a failed read of the
+ * local mailboxes is retried after the normal interval (T16395). Neither throws
+ * into the caller: the listener keeps serving. 401 `host-revoked` stops posting
  * (the enrolment is gone; the listener itself is unaffected). Stopping posts
  * nothing: the ttl expires the rows.
  *
- * Only names, harness and status leave the host: never a session id, path,
- * description or key. No function here logs a signature, nonce or body.
+ * Only names, harness, status and the lifetime, role and task of an agent (T16374) leave the host,
+ * never a session id, path, description or key. A Nexus that does not know the last three answers
+ * 400 and gets the post once more without them. No function here logs a signature, nonce or body.
  *
  * {@link registerWorkerPresence} is the one-shot form `orchestrate spawn`
  * uses for a worker it just started (AC3): signed with the same enrolled host
@@ -30,17 +33,22 @@
  */
 
 import { readFileSync, statSync } from 'node:fs';
+import type { AgentLifetime } from '@cleocode/contracts';
 import { NEXUS_DEFAULT_API_URL } from '@cleocode/contracts/nexus-account.js';
+import { TASK_ID_REGEX } from '@cleocode/contracts/task-id.js';
 import { conduitFetch } from '../conduit/cloud-endpoint.js';
 
 /** Cadence of a presence post. */
 export const HOST_PRESENCE_INTERVAL_MS = 60_000;
 
-/** Longest wait after repeated failures. */
+/** Longest wait after repeated failed posts. */
 export const HOST_PRESENCE_MAX_BACKOFF_MS = 15 * 60_000;
 
 /** `ttl_seconds` posted: three missed posts before an agent reads offline. */
 export const HOST_PRESENCE_TTL_SECONDS = 180;
+
+/** The shortest `ttl_seconds` Nexus takes: how long a worker that ended may still read as there. */
+export const HOST_PRESENCE_MIN_TTL_SECONDS = 30;
 
 /** Nexus caps one post at this many agents (`MAX_HOST_AGENTS`). */
 export const HOST_PRESENCE_MAX_AGENTS = 50;
@@ -54,6 +62,9 @@ const AGENT_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 /** Nexus `HARNESS_RE`. */
 const HARNESS = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
+/** Nexus's rule for `role`; one refused value would cost every row its fields. */
+const ROLE = /^(?=\S)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]{1,64}$/u;
+
 /** Presence status Nexus accepts. */
 export type HostPresenceStatus = 'online' | 'busy' | 'idle' | 'away';
 
@@ -65,6 +76,12 @@ export interface HostPresenceAgent {
   harness?: string;
   /** Presence status. */
   status: HostPresenceStatus;
+  /** Whether the agent is kept or exists for one task (T16374). */
+  lifetime?: AgentLifetime;
+  /** Its role, e.g. `lead`, `docs` or `worker`. */
+  role?: string;
+  /** The CLEO task it works on. */
+  task?: string;
 }
 
 /** The POST body. */
@@ -94,11 +111,19 @@ export function buildHostPresenceBody(
       name,
       ...(a.harness && HARNESS.test(a.harness) ? { harness: a.harness } : {}),
       status: a.status,
+      ...(a.lifetime ? { lifetime: a.lifetime } : {}),
+      ...(a.role && ROLE.test(a.role) ? { role: a.role } : {}),
+      ...(a.task && TASK_ID_REGEX.test(a.task) ? { task: a.task } : {}),
       ttl_seconds: ttlSeconds,
     });
     if (out.length === HOST_PRESENCE_MAX_AGENTS) break;
   }
   return { agents: out };
+}
+
+/** The same rows as a Nexus without lifetime, role and task takes them. */
+function withoutLifetime(body: HostPresenceBody): HostPresenceBody {
+  return { agents: body.agents.map(({ lifetime: _l, role: _r, task: _t, ...row }) => row) };
 }
 
 /** Minimal fetch (tests inject). */
@@ -125,7 +150,10 @@ export interface HostPresenceLoopOptions {
   enrolmentId: string;
   /** Signs a UTF-8 message with the enrolled Ed25519 host key (base64 or base64url). */
   sign: (message: string) => string | Promise<string>;
-  /** The host's live local mailboxes, read fresh for every post. */
+  /**
+   * The host's live local mailboxes, read fresh for every post. Rejects when they cannot be read,
+   * with `Error.cause` `missing` or `timeout` when that is why.
+   */
   listAgents: () => Promise<readonly HostPresenceAgent[]>;
   /** Stops the loop. */
   signal: AbortSignal;
@@ -151,11 +179,13 @@ function defaultNonce(): string {
 
 /** One post's outcome. */
 export type HostPresencePostResult =
-  | { ok: true; agents: number }
+  /** `plain`: this Nexus refused lifetime, role and task and took the rows without them. */
+  | { ok: true; agents: number; plain?: true }
   | { ok: false; status: number; reason: string; stop: boolean };
 
 /**
- * Sign and send one presence post.
+ * Sign and send one presence post. A 400 to a body with lifetime, role or task is answered with one
+ * more post without them (T16374).
  *
  * @param o - Loop options (apiUrl, enrolmentId, sign, fetch, now, nonce).
  * @param body - The body.
@@ -163,6 +193,17 @@ export type HostPresencePostResult =
  */
 export async function postHostPresence(
   o: Pick<HostPresenceLoopOptions, 'apiUrl' | 'enrolmentId' | 'sign' | 'fetch' | 'now' | 'nonce'>,
+  body: HostPresenceBody,
+): Promise<HostPresencePostResult> {
+  const result = await sendHostPresence(o, body);
+  if (result.ok || result.status !== 400) return result;
+  if (!body.agents.some((a) => a.lifetime || a.role || a.task)) return result;
+  const plain = await sendHostPresence(o, withoutLifetime(body));
+  return plain.ok ? { ...plain, plain: true } : plain;
+}
+
+async function sendHostPresence(
+  o: Parameters<typeof postHostPresence>[0],
   body: HostPresenceBody,
 ): Promise<HostPresencePostResult> {
   const f: HostPresenceFetch = o.fetch ?? conduitFetch;
@@ -217,6 +258,9 @@ export function startHostPresenceLoop(o: HostPresenceLoopOptions): { done: Promi
     o.clearTimer ?? ((h) => clearTimeout(h as ReturnType<typeof setTimeout> | undefined));
   const log = o.log ?? (() => {});
   let failures = 0;
+  // shortcut: once refused, the fields stay out until the listener restarts; ask again hourly if a
+  // Nexus update should show without that.
+  let plain = false;
   let timer: unknown;
   let finish: () => void = () => {};
   const done = new Promise<void>((resolve) => {
@@ -233,15 +277,28 @@ export function startHostPresenceLoop(o: HostPresenceLoopOptions): { done: Promi
   o.signal.addEventListener('abort', stop, { once: true });
 
   const tick = async (): Promise<void> => {
-    let result: HostPresencePostResult;
+    let agents: readonly HostPresenceAgent[];
     try {
-      result = await postHostPresence(o, buildHostPresenceBody(await o.listAgents()));
-    } catch {
-      result = { ok: false, status: 0, reason: 'list-agents', stop: false };
+      agents = await o.listAgents();
+    } catch (err) {
+      if (o.signal.aborted) return;
+      const cause = err instanceof Error ? err.cause : undefined;
+      log({
+        level: 'warn',
+        event: 'presence.failed',
+        status: 0,
+        reason: `list-agents-${cause === 'missing' || cause === 'timeout' ? cause : 'failed'}`,
+        retryInMs: interval,
+      });
+      timer = setTimer(() => void tick(), interval);
+      return;
     }
+    const body = buildHostPresenceBody(agents);
+    const result = await postHostPresence(o, plain ? withoutLifetime(body) : body);
     if (o.signal.aborted) return;
     if (result.ok) {
       failures = 0;
+      plain ||= result.plain === true;
       log({ level: 'info', event: 'presence.posted', agents: result.agents });
       timer = setTimer(() => void tick(), interval);
       return;
@@ -383,6 +440,8 @@ export interface WorkerPresenceOptions {
   fetch?: HostPresenceFetch;
   /** Longest wait; default {@link WORKER_PRESENCE_TIMEOUT_MS}. */
   timeoutMs?: number;
+  /** `ttl_seconds` of the row; default {@link HOST_PRESENCE_TTL_SECONDS}. */
+  ttlSeconds?: number;
 }
 
 /** Outcome of {@link registerWorkerPresence}; carries no key, signature or body. */
@@ -407,7 +466,7 @@ export async function registerWorkerPresence(
 ): Promise<WorkerPresenceResult> {
   const env = o.env ?? process.env;
   if (!hostPresenceEnrolled(env)) return { posted: false, reason: 'no-host-enrolment' };
-  const body = buildHostPresenceBody([agent]);
+  const body = buildHostPresenceBody([agent], o.ttlSeconds);
   const row = body.agents[0];
   if (!row) return { posted: false, reason: 'invalid-name' };
   const attempt = async (): Promise<WorkerPresenceResult> => {

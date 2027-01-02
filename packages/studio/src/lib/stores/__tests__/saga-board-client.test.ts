@@ -133,6 +133,7 @@ describe('httpBoardHydrator', () => {
         {
           id: 'T2',
           title: 'Two',
+          depends: ['T1'],
           status: 'pending',
           priority: 'low',
           size: 'small',
@@ -143,7 +144,7 @@ describe('httpBoardHydrator', () => {
       rollups: [],
       views: [
         { id: 'T1', status: 'active', nextAction: 'no-action' },
-        { id: 'T2', status: 'pending', nextAction: 'spawn-worker' },
+        { id: 'T2', status: 'pending', nextAction: 'blocked-on-deps' },
       ],
       total: 2,
     };
@@ -152,6 +153,7 @@ describe('httpBoardHydrator', () => {
     const { rows, activeWorkerIds } = await hydrator.hydrate();
 
     expect(rows).toHaveLength(2);
+    expect(rows[1]?.signal).toMatchObject({ depends: ['T1'], unmetDependsCount: 1 });
     expect(rows[0]).toMatchObject({ id: 'T1', parentId: 'E1', status: 'active' });
     // Only the active task surfaces as a running worker.
     expect(activeWorkerIds).toEqual(['T1']);

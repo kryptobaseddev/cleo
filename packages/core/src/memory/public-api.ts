@@ -24,11 +24,13 @@ import type {
   MemorySearchHit,
   PatternRecord,
 } from '@cleocode/contracts';
+import { ExitCode } from '@cleocode/contracts/exit-codes.js';
+import { type EngineResult, engineError, engineSuccess } from '../engine-result.js';
 import { getProjectRoot } from '../paths.js';
 import { truncateString } from '../render/helpers.js';
-import { getBrainNativeDb } from '../store/memory-sqlite.js';
+import { getBrainDb, getBrainNativeDb } from '../store/memory-sqlite.js';
 import { listDecisions, searchDecisions } from './decisions.js';
-import { autoRowExclusionClause } from './eligibility.js';
+import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { graphStats } from './graph-queries.js';
 import { searchLearnings } from './learnings.js';
 import { type PatternType, searchPatterns } from './patterns.js';
@@ -135,7 +137,7 @@ export async function findMemoryEntries(
                   citation_count, created_at
            FROM brain_observations
            WHERE (title LIKE ? ESCAPE '\\' OR narrative LIKE ? ESCAPE '\\')
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause('observations')}
            ORDER BY citation_count DESC, created_at DESC
            LIMIT ?`,
         )
@@ -175,7 +177,7 @@ export async function findMemoryEntries(
                   created_at
            FROM brain_decisions
            WHERE (decision LIKE ? ESCAPE '\\' OR rationale LIKE ? ESCAPE '\\')
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause('decisions')}
            ORDER BY created_at DESC
            LIMIT ?`,
         )
@@ -736,13 +738,13 @@ export async function getTierStats(
   ] as const;
 
   const tables: TableTierCounts[] = [];
-  for (const { name: tblName } of brainTables) {
+  for (const { name: tblName, kind } of brainTables) {
     try {
       const rows = db
         .prepare(
           `SELECT COALESCE(memory_tier, 'short') as tier, COUNT(*) as cnt
            FROM ${tblName}
-           WHERE invalid_at IS NULL
+           WHERE 1=1${memoryEligibilityClause(kind)}
            GROUP BY memory_tier`,
         )
         .all() as Array<{ tier: string; cnt: number }>;
@@ -776,7 +778,7 @@ export async function getTierStats(
           `SELECT id, ${dateCol} as created_at, citation_count, verified
            FROM ${tblName}
            WHERE memory_tier = 'medium'
-             AND invalid_at IS NULL${autoRowExclusionClause(kind, tblName)}
+             ${memoryEligibilityClause(kind)}${autoRowExclusionClause(kind, tblName)}
              AND (citation_count >= 5 OR verified = 1)
            ORDER BY ${dateCol} ASC
            LIMIT 20`,
@@ -849,7 +851,7 @@ const PENDING_VERIFY_TABLES = [
                  created_at AS createdAt
           FROM brain_observations
           WHERE verified = 0
-            AND invalid_at IS NULL
+            ${memoryEligibilityClause('observations')}
             AND citation_count >= ?
           ORDER BY citation_count DESC, created_at DESC
           LIMIT ?`,
@@ -862,7 +864,7 @@ const PENDING_VERIFY_TABLES = [
                  created_at AS createdAt
           FROM brain_decisions
           WHERE verified = 0
-            AND invalid_at IS NULL
+            ${memoryEligibilityClause('decisions')}
             AND COALESCE(citation_count, 0) >= ?
           ORDER BY citation_count DESC, created_at DESC
           LIMIT ?`,
@@ -1035,7 +1037,9 @@ export async function setEntryTier(
   for (const tbl of BRAIN_TABLES) {
     try {
       const row = db
-        .prepare(`SELECT id, memory_tier FROM ${tbl} WHERE id = ? AND invalid_at IS NULL LIMIT 1`)
+        .prepare(
+          `SELECT id, memory_tier FROM ${tbl} WHERE id = ?${memoryEligibilityClause(tbl)} LIMIT 1`,
+        )
         .get(id) as { id: string; memory_tier: string } | undefined;
 
       if (!row) continue;
@@ -1082,7 +1086,103 @@ export async function setEntryTier(
     }
   }
 
-  throw new Error(`Entry '${id}' not found in any brain table (or is invalidated)`);
+  throw new Error(`Entry '${id}' not found in any brain table (or is invalidated or replaced)`);
+}
+
+// ---------------------------------------------------------------------------
+// verifyMemoryEntry  (T16184 — one verify for the CLI and Studio)
+// ---------------------------------------------------------------------------
+
+/** Data of {@link verifyMemoryEntry}. */
+export interface VerifyMemoryEntryResult {
+  /** Entry identifier. */
+  id: string;
+  /** Brain table where the entry was found. */
+  table: (typeof BRAIN_TABLES)[number];
+  /** True when the entry was verified before this call, which then changed nothing. */
+  alreadyVerified: boolean;
+  /** Time of the update (UTC, `YYYY-MM-DD HH:MM:SS`), or null when nothing changed. */
+  verifiedAt: string | null;
+  /** Narrative of an observation, which may name an attached document. */
+  narrative: string | null;
+}
+
+/**
+ * Mark a brain entry of any kind as verified. The table is found by lookup, not
+ * by the form of the id: decisions are `D001`, and `D-…` in older stores.
+ *
+ * Who may verify is for the caller to check first.
+ *
+ * @param projectRoot - Project holding the entry.
+ * @param id - Entry id.
+ * @returns What was verified, `E_NOT_FOUND` for an unknown, invalidated or replaced entry,
+ *   or `E_DB_UNAVAILABLE`.
+ * @throws Error when the store refuses the read or the update, for example when it is locked.
+ * @example
+ * ```ts
+ * const result = await verifyMemoryEntry(root, 'D001');
+ * ```
+ * @task T16184
+ */
+export async function verifyMemoryEntry(
+  projectRoot: string,
+  id: string,
+): Promise<EngineResult<VerifyMemoryEntryResult>> {
+  await getBrainDb(projectRoot);
+  const db = getBrainNativeDb(projectRoot);
+  // @sync-invariant none:local-only an unopened local store refuses the write
+  if (!db) return engineError('E_DB_UNAVAILABLE', 'brain.db is unavailable');
+
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  for (const table of BRAIN_TABLES) {
+    try {
+      const observation = table === 'brain_observations';
+      const row = db
+        .prepare(
+          `SELECT id, verified${observation ? ', narrative' : ''} FROM ${table} WHERE id = ?${memoryEligibilityClause(table)} LIMIT 1`,
+        )
+        .get(id) as { id: string; verified: number; narrative?: string | null } | undefined;
+      if (!row) continue;
+
+      const alreadyVerified = row.verified === 1;
+      if (!alreadyVerified) {
+        const markVerified = () =>
+          db.prepare(`UPDATE ${table} SET verified = 1, updated_at = ? WHERE id = ?`).run(now, id);
+        if (observation) {
+          try {
+            // T1897: validated_at is the ground-truth promotion time.
+            db.prepare(
+              `UPDATE ${table} SET verified = 1, updated_at = ?, validated_at = ? WHERE id = ?`,
+            ).run(now, now, id);
+          } catch (err) {
+            // validated_at may not exist on older stores.
+            // @sync-invariant none:local-only a failed local write is passed on as it is
+            if (!(err instanceof Error && err.message.includes('no such column'))) throw err;
+            markVerified();
+          }
+        } else {
+          markVerified();
+        }
+      }
+      return engineSuccess({
+        id,
+        table,
+        alreadyVerified,
+        verifiedAt: alreadyVerified ? null : now,
+        narrative: row.narrative ?? null,
+      });
+    } catch (err) {
+      // Only a missing table is skipped: a failed write is not an unknown entry.
+      // @sync-invariant none:local-only a failed local write is passed on as it is
+      if (!(err instanceof Error && err.message.includes('no such table'))) throw err;
+    }
+  }
+  // @sync-invariant none:input-shape an unknown entry is refused; nothing is written
+  return engineError(
+    'E_NOT_FOUND',
+    `Entry '${id}' not found in any brain table (or is invalidated or replaced)`,
+    { exitCode: ExitCode.NOT_FOUND },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,7 +1242,7 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
           `SELECT ${t.hashCol} AS hash, COUNT(*) AS cnt
            FROM ${t.name}
            WHERE ${t.hashCol} IS NOT NULL
-             AND invalid_at IS NULL
+             ${memoryEligibilityClause(t.name)}
            GROUP BY ${t.hashCol}
            HAVING cnt > 1
            ORDER BY cnt DESC
@@ -1161,7 +1261,7 @@ export async function scanDuplicateEntries(): Promise<ScanDuplicatesResult> {
             `SELECT id, COALESCE(${t.labelCol}, id) AS label
              FROM ${t.name}
              WHERE ${t.hashCol} = ?
-               AND invalid_at IS NULL
+               ${memoryEligibilityClause(t.name)}
              LIMIT 3`,
           )
           .all(row.hash) as Array<{ id: string; label: string }>;

@@ -6,6 +6,8 @@
 #   3. Refuse CLEO runtime state staged at ANY path (T14189).
 #   4. Refuse staged .cleo/ runtime paths: the shipped .cleo/.gitignore
 #      EXPLICIT DENY rules (T14549).
+#   5. In an agent's commit only: keep new state, handoff, plan and to-do files
+#      out of the repository; their text goes into CLEO (T16578).
 #
 # A pre-commit hook that was here before CLEO runs FIRST (T14549), so every
 # check below sees the index that hook leaves behind.
@@ -50,18 +52,24 @@ set +f
 PROTECTED_FILES=".cleo/.gitignore .cleo/project-context.json"
 IGNORED_CORE=""
 
-for f in $PROTECTED_FILES; do
-  if [ -f "$f" ] && git check-ignore -q "$f" 2>/dev/null; then
-    IGNORED_CORE="$IGNORED_CORE $f"
-  fi
-done
+# A project may keep all of .cleo/ out of git by its own rule (T16780). Only a
+# rule in .cleo/.gitignore, which CLEO manages, is damage.
+if ! grep -Eq '^[[:space:]]*/?\.cleo/?\*?\*?[[:space:]]*$' .gitignore 2>/dev/null; then
+  for f in $PROTECTED_FILES; do
+    if [ -f "$f" ] && git check-ignore -q "$f" 2>/dev/null; then
+      case "$(git check-ignore -v "$f" 2>/dev/null)" in
+        .cleo/.gitignore:*) IGNORED_CORE="$IGNORED_CORE $f" ;;
+      esac
+    fi
+  done
+fi
 
 if [ -n "$IGNORED_CORE" ]; then
-  echo "ERROR: Critical CLEO files are being ignored by .gitignore:"
+  echo "ERROR: Critical CLEO files are being ignored by .cleo/.gitignore:"
   echo "$IGNORED_CORE"
   echo ""
   echo "These files MUST be tracked by git for CLEO data integrity."
-  echo "Check .gitignore and .cleo/.gitignore for rules ignoring these files."
+  echo "Check .cleo/.gitignore for rules ignoring these files."
   echo "To fix: remove the ignore rule, then: git add <file>"
   exit 1
 fi
@@ -148,5 +156,26 @@ if ! git diff --cached --quiet --diff-filter=d -- $CLEO_RUNTIME_PATHSPECS; then
   exit 1
 fi
 set +f
+
+# ── 5. Side files in an agent's commit (T16578) ──────────────────────
+# Only an agent's shell carries one of these session ids, so a person's commit
+# never gets here. During a merge or cherry-pick the new files are somebody
+# else's. cleo decides, and only its exit code 3 stops the commit: a missing,
+# older or failing cleo lets it through. It must not see this hook's git
+# variables (T14189).
+if [ -n "$CLAUDE_CODE_SESSION_ID$CODEX_THREAD_ID$KIMI_CODE_SESSION_ID$OPENCODE_SESSION_ID" ] &&
+  command -v cleo >/dev/null 2>&1 &&
+  ! git rev-parse -q --verify MERGE_HEAD >/dev/null &&
+  ! git rev-parse -q --verify CHERRY_PICK_HEAD >/dev/null; then
+  ADDED=$(git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=A |
+    grep -iE '([.](md|markdown|txt|html?|ya?ml|json)|(^|/)[A-Z0-9_-]+)$' || true)
+  if [ -n "$ADDED" ]; then
+    REFUSED=0
+    printf '%s\n' "$ADDED" |
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_PREFIX \
+        cleo hook side-file --commit >/dev/null || REFUSED=$?
+    [ "$REFUSED" -ne 3 ] || exit 1
+  fi
+fi
 
 exit 0

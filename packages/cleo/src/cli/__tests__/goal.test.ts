@@ -20,9 +20,14 @@ describe('cleo goal — protocol verbs only (T13797)', () => {
     expect(Object.keys(goalCommand.subCommands ?? {}).sort()).toEqual([
       'close',
       'draft',
+      'end',
       'install',
+      'list',
+      'resume',
       'start',
       'status',
+      'store',
+      'wait',
     ]);
   });
 });

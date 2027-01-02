@@ -65,6 +65,7 @@ import {
   masterKeyVerifier,
   newProjectKey,
   type TrustedSigners,
+  type TrustState,
   unwrapProjectKey,
   wrapProjectKey,
 } from './keys.js';
@@ -236,6 +237,8 @@ export interface NexusAccountKey {
   masterKey: Buffer;
   keyVersion: number;
   signers: TrustedSigners;
+  /** The stored trust state `signers` was built with. */
+  trust: TrustState;
 }
 
 const isConflict = (err: unknown, reason?: string) =>
@@ -378,7 +381,8 @@ async function ensureCertified(
  *
  * @param conn - A vault connection.
  * @param opts - `readOnly`: never mint, escrow or certify (GET only); a missing escrow is
- *   `E_NEXUS_VAULT_EMPTY`.
+ *   `E_NEXUS_VAULT_EMPTY`. `includePending`: also return revoked keys without a record, marked
+ *   `pending`; only for checking their history before writing that record.
  * @returns The key, its version and the trusted signers.
  * @throws {NexusAccountError} `E_NEXUS_VAULT_KEY_UNAVAILABLE` when the key
  *   cannot be obtained or verified; `E_NEXUS_VAULT_UNSUPPORTED` when the server
@@ -386,9 +390,10 @@ async function ensureCertified(
  */
 export async function unlockNexusAccountKey(
   conn: NexusVaultConnection,
-  opts: { readOnly?: boolean } = {},
+  opts: { readOnly?: boolean; includePending?: boolean } = {},
 ): Promise<NexusAccountKey> {
-  return (await unlockAccount(conn, opts.readOnly === true, { step: 'escrow-read' })).key;
+  const { readOnly = false, includePending = false } = opts;
+  return (await unlockAccount(conn, readOnly, { step: 'escrow-read' }, includePending)).key;
 }
 
 /** How {@link unlockAccount} obtained the key; holds the key itself, so never print it. */
@@ -407,6 +412,7 @@ async function unlockAccount(
   conn: NexusVaultConnection,
   readOnly: boolean,
   progress: { step: NexusAccountSetupStep },
+  includePending = false,
 ): Promise<UnlockedAccount> {
   progress.step = 'escrow-read';
   const escrowed = await openEscrow(conn);
@@ -452,6 +458,7 @@ async function unlockAccount(
       trust,
       current,
       unlocked.kv,
+      { includePending },
     );
     return { trust: e.keyRotated || e.serverError ? current : e.state, result: e };
   });
@@ -463,7 +470,12 @@ async function unlockAccount(
     );
   }
   return {
-    key: { masterKey: unlocked.mk, keyVersion: unlocked.kv, signers: evaluation.signers },
+    key: {
+      masterKey: unlocked.mk,
+      keyVersion: unlocked.kv,
+      signers: evaluation.signers,
+      trust: evaluation.state,
+    },
     escrow,
     certificate,
   };

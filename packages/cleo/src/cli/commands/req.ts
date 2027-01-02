@@ -3,7 +3,7 @@
  *
  * Subcommands:
  *   cleo req add <taskId> --gate '<json>'   — add a typed AcceptanceGate with a REQ-ID
- *   cleo req replace <taskId> <REQ-ID> --gate '<json>' [--reason] — replace a gate in place
+ *   cleo req replace <taskId> <REQ-ID|ACn> --gate '<json>' [--reason] — replace a gate in place
  *   cleo req move <taskId> <ACn> --to <taskId> — move a criterion to another task
  *   cleo req list <taskId>                  — list all REQ-ID gates on a task
  *   cleo req migrate <taskId> [--apply]     — heuristic migrator for free-text criteria
@@ -60,13 +60,13 @@ const addCommand = defineCommand({
   },
 });
 
-/** cleo req replace <task-id> <req-id> — replace a typed gate's definition in place (T12988) */
+/** cleo req replace <task-id> <REQ-ID|ACn> — replace a typed gate in place (T12988, T15785) */
 const replaceCommand = defineCommand({
   meta: {
     name: 'replace',
     description:
-      "Replace a typed gate's definition (command, args, cwd, …) in place. Keeps its AC row, ordinal and REQ-ID; " +
-      'the superseded gate stays in AC history and the audit log, and the new gate must be verified again. ' +
+      'Replace a typed gate by REQ-ID or name an unnamed gate by its stored AC number. ' +
+      'The criterion keeps its UID, ordinal and history. Verify the new gate again. ' +
       'Prefer a repo-relative command and cwd (no absolute --dir), so the gate runs in whichever checkout verifies.',
   },
   args: {
@@ -77,12 +77,13 @@ const replaceCommand = defineCommand({
     },
     'req-id': {
       type: 'positional',
-      description: 'REQ-ID of the gate to replace',
+      description: 'Existing REQ-ID or the AC number of an unnamed gate, for example AC4',
       required: true,
     },
     gate: {
       type: 'string',
-      description: 'Replacement AcceptanceGate JSON; "req" must be absent or equal the REQ-ID',
+      description:
+        'Replacement gate JSON. For an unnamed gate, set "req" to a unique ID such as "HOOK-01". AC numbers are reserved. For a named gate, omit "req" or repeat its ID.',
       required: true,
     },
     reason: {

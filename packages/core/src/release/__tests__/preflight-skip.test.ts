@@ -121,7 +121,7 @@ describe('decidePreflightSkips — Linux shards', () => {
     const d = decidePreflightSkips(gh, '/repo', 'main');
     expect(d.verifiedSha).toBe(SHA);
     expect(d.skipTests).toBe(true);
-    expect(d.reason).toContain('Linux tests skipped');
+    expect(d.reason).toContain('Linux tests skipped only for the Node versions covered by main');
     expect(d.reason).toContain('runs/10');
     // Queried for the push event on main at exactly this sha.
     const query = gh.calls.find((c) => c[1]?.includes('/actions/workflows/ci.yml/runs'));
@@ -281,7 +281,7 @@ describe('decidePreflightSkips — a tested ancestor CI judged equivalent (T1314
       'main',
     );
     expect(d).toMatchObject({ verifiedSha: SHA, skipTests: true, testedSha: P1, testedRunId: 9 });
-    expect(d.reason).toContain('Linux tests skipped');
+    expect(d.reason).toContain('Linux tests skipped only for the Node versions covered by main');
     expect(d.reason).toContain(`${P1.slice(0, 12)} (an ancestor of ${SHA.slice(0, 12)})`);
     expect(d.reason).toContain('differs from it only by 1 release-plan commit(s)');
   });

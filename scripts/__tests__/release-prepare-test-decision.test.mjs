@@ -1,7 +1,7 @@
 /**
  * Tests for the "Decide which preflight test suites run" step of
  * .github/workflows/release-prepare.yml — the ONE place that turns the
- * `skip-tests` / `verified-sha` inputs into the `linux` output the
+ * `skip-tests` / `verified-sha` inputs into the `nodes` output the
  * preflight test jobs read. T14104: there is no macOS output; release-prepare
  * runs no macOS shards.
  *
@@ -59,15 +59,8 @@ if (!fs.existsSync(path)) { console.error('HTTP 404'); process.exit(1); }
 process.stdout.write(fs.readFileSync(path, 'utf8') + '\\n');
 `;
 
-function decisionScript() {
-  const wf = parseYaml(readFileSync(join(REPO, '.github/workflows/release-prepare.yml'), 'utf8'));
-  for (const job of Object.values(wf.jobs)) {
-    for (const step of job.steps ?? []) {
-      if (step.name === 'Decide which preflight test suites run') return step.run;
-    }
-  }
-  throw new Error('decision step not found in release-prepare.yml');
-}
+const wf = parseYaml(readFileSync(join(REPO, '.github/workflows/release-prepare.yml'), 'utf8'));
+const decision = wf.jobs['dispatch-preconditions'].steps.find((step) => step.id === 'tests');
 
 let dir;
 beforeEach(() => {
@@ -78,11 +71,12 @@ afterEach(() => {
 });
 
 /**
- * Run the step with the given inputs; returns its `linux` /
+ * Run the step with the given inputs; returns its `nodes` /
  * `reused_url` outputs. `gh` holds the fake API's answers (`run` and
  * `compare` objects, `jobs` TSV); an absent answer is an API error.
  */
 function decide({
+  cwd = REPO,
   skipTests = false,
   verifiedSha = '',
   reusedRun = '',
@@ -98,9 +92,12 @@ function decide({
   for (const [name, value] of Object.entries(gh)) {
     writeFileSync(join(ghDir, name), typeof value === 'string' ? value : JSON.stringify(value));
   }
-  execFileSync('bash', ['-eo', 'pipefail', '-c', decisionScript()], {
+  execFileSync('bash', ['-eo', 'pipefail', '-c', decision.run], {
+    cwd,
     env: {
       PATH: `${ghDir}:${process.env.PATH}`,
+      TMPDIR: dir,
+      FLOOR_NODE: decision.env.FLOOR_NODE,
       FAKE_GH_DIR: ghDir,
       REUSED_RUN: reusedRun,
       REPO: 'o/r',
@@ -120,22 +117,46 @@ function decide({
       .filter(Boolean)
       .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
   );
-  return { ...outputs, summary: readFileSync(summary, 'utf8') };
+  return { ...outputs, nodes: JSON.parse(outputs.nodes), summary: readFileSync(summary, 'utf8') };
 }
 
 describe('release-prepare preflight test decision', () => {
-  it('honours skips verified against the checked-out commit, and names the reused run', () => {
+  it('runs all eight shards per selected Node version before preparing the release (T15792)', () => {
+    const tests = wf.jobs['preflight-test'];
+    expect(wf.jobs['dispatch-preconditions'].outputs['test-nodes']).toContain(
+      'steps.tests.outputs.nodes',
+    );
+    expect(tests.if).toContain("needs.dispatch-preconditions.outputs.test-nodes != '[]'");
+    expect(tests.strategy.matrix.node).toContain(
+      'fromJSON(needs.dispatch-preconditions.outputs.test-nodes)',
+    );
+    expect(tests.strategy.matrix.shard).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    const setup = tests.steps.find((step) => step.uses?.startsWith('actions/setup-node'));
+    expect(setup.with['node-version']).toContain('matrix.node');
+    expect(wf.jobs.prepare.needs).toContain('preflight-test');
+    expect(wf.jobs.prepare.if).toContain("needs.preflight-test.result == 'success'");
+    expect(wf.jobs.prepare.if).toContain("needs.dispatch-preconditions.outputs.test-nodes == '[]'");
+  });
+
+  it('keeps the configured runtime for projects without a CI matrix', () => {
+    expect(decide({ cwd: dir }).nodes).toEqual(['24']);
+    expect(
+      decide({ cwd: dir, skipTests: true, verifiedSha: HEAD, reusedRun: RUN_ID }).nodes,
+    ).toEqual([]);
+  });
+
+  it('reuses verified main shards but still runs Node 26 and names the reused run', () => {
     const d = decide({ skipTests: true, verifiedSha: HEAD, reusedRun: RUN_ID });
-    expect(d.linux).toBe('false');
+    expect(d.nodes).toEqual(['26']);
     expect(d.reused_url).toBe(`https://github.com/o/r/actions/runs/${RUN_ID}`);
     expect(d.summary).toContain(
-      `Linux shards reused from main CI run: https://github.com/o/r/actions/runs/${RUN_ID}`,
+      `Linux floor shards reused from main CI run: https://github.com/o/r/actions/runs/${RUN_ID}`,
     );
   });
 
   it('refuses a Linux skip that names no reused-ci-run', () => {
     const d = decide({ skipTests: true, verifiedSha: HEAD });
-    expect(d.linux).toBe('true');
+    expect(d.nodes).toEqual(['24', '26']);
     expect(d.reused_url).toBe('');
     expect(d.summary).toContain('without reused-ci-run');
   });
@@ -205,13 +226,14 @@ describe('release-prepare preflight test decision', () => {
     ];
     for (const [label, gh] of cases) {
       const d = decide({ skipTests: true, verifiedSha: HEAD, reusedRun: RUN_ID, gh });
-      expect(d.linux, label).toBe('true');
+      expect(d.nodes, label).toEqual(['24', '26']);
       expect(d.reused_url, label).toBe('');
       expect(d.summary, label).toContain('does not prove this commit');
     }
-    expect(decide({ skipTests: true, verifiedSha: HEAD, reusedRun: 'x; rm -rf /' }).linux).toBe(
-      'true',
-    );
+    expect(decide({ skipTests: true, verifiedSha: HEAD, reusedRun: 'x; rm -rf /' }).nodes).toEqual([
+      '24',
+      '26',
+    ]);
   });
 
   it('reuses the run of a commit this one extends only by release-plan files (T13140)', () => {
@@ -231,25 +253,25 @@ describe('release-prepare preflight test decision', () => {
         },
       },
     });
-    expect(d.linux).toBe('false');
+    expect(d.nodes).toEqual(['26']);
     expect(d.reused_url).toContain(RUN_ID);
   });
 
   it('refuses a skip that carries no verified-sha', () => {
     const d = decide({ skipTests: true, verifiedSha: '' });
-    expect(d.linux).toBe('true');
+    expect(d.nodes).toEqual(['24', '26']);
     expect(d.summary).toContain('without verified-sha');
   });
 
   it('refuses a skip verified against a different commit', () => {
     const d = decide({ skipTests: true, verifiedSha: OTHER });
-    expect(d.linux).toBe('true');
+    expect(d.nodes).toEqual(['24', '26']);
     expect(d.summary).toContain('main moved after the check');
   });
 
   it('runs everything when no skip was requested', () => {
     const d = decide({});
-    expect(d.linux).toBe('true');
+    expect(d.nodes).toEqual(['24', '26']);
   });
 
   it('never decides or reports macOS shards: release waits on no macOS runner (T14104)', () => {

@@ -37,6 +37,8 @@ export async function switchSession(projectRoot: string, sessionId: string): Pro
     );
   }
 
+  const { assertSessionHolder } = await import('./role-guard.js');
+  await assertSessionHolder(projectRoot, sessionId);
   const now = new Date().toISOString();
 
   // Suspend the CALLER's current session (if different from target). T11640 —

@@ -72,6 +72,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
       "find",
       "next",
       "plan",
+      "plans",
       "current",
       "saga.list",
       "saga.members",
@@ -90,7 +91,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `47`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — operation count snapshot > tier-0-operationCount 1`] = `48`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0 — verbose operations snapshot (cost-hint surface) > tier-0-verboseOperations 1`] = `
 [
@@ -121,6 +122,13 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 0
     "domain": "tasks",
     "gateway": "query",
     "operation": "plan",
+  },
+  {
+    "costHint": "minimal",
+    "description": "tasks.plans (query) — open plans with state, progress, people, next step and goal, or the plans a task id, slug or words name",
+    "domain": "tasks",
+    "gateway": "query",
+    "operation": "plans",
   },
   {
     "costHint": "minimal",
@@ -571,6 +579,15 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "show",
     ],
   },
+  "goal": {
+    "mutate": [],
+    "query": [
+      "list",
+      "status",
+      "progress",
+      "draft.show",
+    ],
+  },
   "intelligence": {
     "mutate": [],
     "query": [
@@ -860,6 +877,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
       "impact",
       "next",
       "plan",
+      "plans",
       "completion.list",
       "completion.evaluate",
       "completion.explain",
@@ -905,6 +923,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
   },
   "worktree": {
     "mutate": [
+      "create",
       "prune",
       "forceUnlock",
       "preserveReports",
@@ -920,7 +939,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `357`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 1 — operation count snapshot > tier-1-operationCount 1`] = `363`;
 
 exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — domain-grouped operations snapshot > tier-2-groupedOperations 1`] = `
 {
@@ -1077,6 +1096,15 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
     "mutate": [],
     "query": [
       "show",
+    ],
+  },
+  "goal": {
+    "mutate": [],
+    "query": [
+      "list",
+      "status",
+      "progress",
+      "draft.show",
     ],
   },
   "intelligence": {
@@ -1496,6 +1524,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
       "impact",
       "next",
       "plan",
+      "plans",
       "completion.list",
       "completion.evaluate",
       "completion.explain",
@@ -1560,6 +1589,7 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
   },
   "worktree": {
     "mutate": [
+      "create",
       "prune",
       "forceUnlock",
       "preserveReports",
@@ -1575,4 +1605,4 @@ exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2
 }
 `;
 
-exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `483`;
+exports[`cleo ops — real-registry tier-filter regression lock (T9845) > Tier 2 — operation count snapshot (full surface) > tier-2-operationCount 1`] = `489`;

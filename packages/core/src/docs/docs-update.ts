@@ -37,14 +37,14 @@ import { and, eq } from 'drizzle-orm';
 import { shellQuote } from '../lib/shell-quote.js';
 import { pushWarning } from '../output.js';
 import { getCleoDirAbsolute, resolveCleoDir } from '../paths.js';
-import { fileBytesMatchSha256, readVerifiedBlobBytes } from '../store/blob-keep.js';
+import { fileBytesMatchSha256, readVerifiedBlobBytes, utf8TextOf } from '../store/blob-keep.js';
 import {
   conduitAttachments,
   conduitAttachmentVersions,
 } from '../store/schema/cleo-project/conduit.js';
 import { resolveBoundSession } from '../store/session-store.js';
 import { getDb, getNativeTasksDb } from '../store/sqlite.js';
-import { attachmentRefs, docsAttachments } from '../store/tasks-schema.js';
+import { docsAttachments } from '../store/tasks-schema.js';
 import { assertTwinCollapseWritable } from '../store/twin-collapse.js';
 import { writeFileAtomic } from '../tools/fs.js';
 import {
@@ -53,12 +53,10 @@ import {
   isScannableTextMime,
   linksJsonOrNull,
 } from './derive-links.js';
+import { textAttachmentMime } from './docs-fts.js';
+import { carryDocToRow, isOwnEarlierRow } from './returned-row.js';
 import type { DocUpdatePreview, ProjectDocUpdateInput } from './section-write-path.js';
-import {
-  preserveIncomingSupersessionOnReuse,
-  rehomeSupersessionEdges,
-  supersedeDoc,
-} from './supersede.js';
+import { preserveIncomingSupersessionOnReuse, supersedeDoc } from './supersede.js';
 import { validateDocBody } from './validate-body.js';
 import { getCanonicalCleoVersion } from './version-ssot.js';
 
@@ -118,6 +116,7 @@ export type DocsUpdateError = (
        * A declared `baseVersionUid` with a `file` that is not UTF-8 text:
        * the stale-base merge runs on text sections, so the base cannot be
        * honoured and is refused before any write rather than ignored (T13688).
+       * Also a base behind the head when either of the two is not text (T16080).
        */
       code: 'E_DOC_BASE_UNSUPPORTED';
       message: string;
@@ -681,7 +680,29 @@ export async function updateDocBySlug(
         },
       };
     }
-    baseSections = splitDocIntoSections(baseBytes.toString('utf-8'));
+    // T16080: a merge needs text on both sides. A base that is the current head has nothing
+    // to merge, so the text replaces it whole; an older one cannot be honoured.
+    const head =
+      ref.headVersionUid !== null
+        ? await getConduitAttachmentVersion(projectRoot, ref.headVersionUid)
+        : null;
+    const headBytes = head && readVerifiedBlobBytes(resolveCleoDir(projectRoot), head.contentHash);
+    const baseText = utf8TextOf(baseBytes);
+    if (baseText !== null && (!headBytes || utf8TextOf(headBytes) !== null)) {
+      baseSections = splitDocIntoSections(baseText);
+    } else if (params.baseVersionUid !== ref.headVersionUid) {
+      return {
+        ok: false,
+        error: {
+          // @sync-invariant none:input-shape a stale base cannot be merged when it or the head is not text; refused before any write
+          code: 'E_DOC_BASE_UNSUPPORTED',
+          message:
+            `base version '${params.baseVersionUid}' is behind the current version of '${slug}', and the ${baseText === null ? 'base' : 'current version'} is not text, so the edit cannot be merged; nothing was written. ` +
+            'Re-fetch the doc, then retry with its metadata.headVersionUid as the base to replace the current version whole',
+          fix: `cleo docs fetch ${shellQuote(slug)}`,
+        },
+      };
+    }
   }
 
   // T12945: superseded is absorbing (docs.lifecycle.transitions). Leaving it —
@@ -730,7 +751,9 @@ export async function updateDocBySlug(
   }
 
   const previousAttachmentId = oldRow.id;
-  const previousSha256 = oldRow.sha256;
+  // T16109: the head's content. A doc that went back to earlier bytes keeps its row,
+  // so the row can still hold bytes the head has left.
+  const previousSha256 = ref.sha256;
   const incomingSha256 = buf === null ? previousSha256 : sha256Of(buf);
 
   // T13842: the row written below is what `docs fetch` reads, so it must hold
@@ -899,8 +922,11 @@ export async function updateDocBySlug(
     // T14657: a successor writes the same link the deprecated `docs supersede`
     // did (status, superseded_by and the successor's supersedes, one
     // transaction, both identity rows mirrored).
+    const supersedes =
+      successor !== null &&
+      (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId);
     if (successor !== null) {
-      if (oldRow.lifecycleStatus !== status || oldRow.supersededBy !== successor.rowId) {
+      if (supersedes) {
         await supersedeDoc(projectRoot, { oldSlug: slug, newSlug: successor.slug });
       }
     } else if (oldRow.lifecycleStatus !== status) {
@@ -913,6 +939,12 @@ export async function updateDocBySlug(
       // T14288: the doc's identity row carries its lifecycle too.
       const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
       await mirrorConduitDocMeta(projectRoot, { rowId: oldRow.id });
+    }
+    // T16080: running the same command again finishes a graph projection that
+    // failed. `supersedeDoc` above projects its own link.
+    if (!supersedes) {
+      const { projectDocumentVersion } = await import('./projection.js');
+      await projectDocumentVersion(projectRoot, successor?.slug ?? slug, attachedBy);
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -967,7 +999,12 @@ export async function updateDocBySlug(
   // creating a duplicate.
   // T13918: a file keeps the type `docs add` infers from its extension (a
   // `.md` stays text/markdown, read back as `content`), not octet-stream.
-  const mime = hasFile ? mimeFromPath(params.file as string) : 'text/plain';
+  // Inline edits to an HTML page must not turn it into a plain text attachment.
+  const mime = hasFile
+    ? mimeFromPath(params.file as string)
+    : textAttachmentMime(ref.row.attachmentJson)?.split(';')[0] === 'text/html'
+      ? 'text/html'
+      : 'text/plain';
   // T13357: re-derive mention links from the new body; topics carry over
   // from the old row (labels do not flow through the update path).
   const derivedRelatedTasks =
@@ -1077,32 +1114,24 @@ export async function updateDocBySlug(
     };
   }
 
-  // Refs to migrate. We pull them BEFORE the transaction so a failure
-  // does not partially drain the table.
-  const oldRefs = await db
-    .select()
-    .from(attachmentRefs)
-    .where(eq(attachmentRefs.attachmentId, oldRow.id))
-    .all();
-
   // T14288 AC2: the new bytes may already be ANOTHER doc's content (two docs
   // whose heads are identical). Moving this slug onto that row would take it
   // from the other doc. A text doc resolves through its identity and head
   // (the projection below lands the head on these bytes), so it keeps its own
   // registry row and slug, and the shared content row stays the other doc's.
-  // A binary doc (no projection) keeps the move: it has no identity to
-  // resolve through yet.
+  // A binary doc (no projection) keeps the move; its head moves with the row below.
   const sharedRow = await db
     .select()
     .from(docsAttachments)
     .where(eq(docsAttachments.sha256, newSha256))
     .get();
-  // Returning to shared historical bytes keeps the live identity row too:
-  // re-slugging those bytes could redirect another doc's stale incoming edges.
+  // Returning to historical bytes that another doc holds too keeps the live row: re-slugging
+  // them could redirect that doc's stale incoming edges. Bytes of this doc's history alone take
+  // the slug back, or the doc would be named and searched by the text it left (T16705).
   const ownHistory =
     projectionInput !== null && sharedRow !== undefined
       ? await db
-          .select({ uid: conduitAttachmentVersions.uid })
+          .select({ uid: conduitAttachments.uid })
           .from(conduitAttachmentVersions)
           .innerJoin(
             conduitAttachments,
@@ -1119,7 +1148,14 @@ export async function updateDocBySlug(
   const keepsOwnRow =
     projectionInput !== null &&
     sharedRow !== undefined &&
-    (ownHistory !== undefined || (sharedRow.slug !== null && sharedRow.slug !== slug));
+    (ownHistory !== undefined
+      ? !(ownHistory.uid !== null && (await isOwnEarlierRow(db, ownHistory.uid, sharedRow)))
+      : sharedRow.slug !== null && sharedRow.slug !== slug);
+
+  // T16080: bytes that are not text have no section projection, so their version and
+  // head are recorded with the row. Loaded first: the transaction must not wait on I/O.
+  const recordBinary =
+    text === null ? (await import('./section-write-path.js')).recordBinaryDocUpdate : null;
 
   let newAttachmentId: string;
   try {
@@ -1173,6 +1209,10 @@ export async function updateDocBySlug(
             docVersion: oldRow.docVersion + 1,
             topics: oldRow.topics ?? null,
             relatedTasks: derivedRelatedTasks,
+            summary: oldRow.summary ?? existingNewRow.summary,
+            keywords: oldRow.keywords ?? existingNewRow.keywords,
+            displayAlias: oldRow.displayAlias ?? existingNewRow.displayAlias,
+            ownerVersion: getCanonicalCleoVersion(projectRoot),
           })
           .where(eq(docsAttachments.id, existingNewRow.id))
           .run();
@@ -1197,57 +1237,23 @@ export async function updateDocBySlug(
           .run();
       }
 
-      // 3. Carry every existing ref over to the new row so the slug stays
-      //    reachable from the same owners. We skip rows that already exist
-      //    on the new row (idempotent re-runs).
-      let refsAdded = 0;
-      for (const ref of oldRefs) {
-        const dup = await db
-          .select()
-          .from(attachmentRefs)
-          .where(
-            and(
-              eq(attachmentRefs.attachmentId, newAttachmentId),
-              eq(attachmentRefs.ownerType, ref.ownerType),
-              eq(attachmentRefs.ownerId, ref.ownerId),
-            ),
-          )
-          .get();
-        if (dup) continue;
-        await db
-          .insert(attachmentRefs)
-          .values({
-            attachmentId: newAttachmentId,
-            ownerType: ref.ownerType,
-            ownerId: ref.ownerId,
-            attachedAt: nowIso,
-            attachedBy,
-          })
-          .run();
-        refsAdded += 1;
-      }
-      if (refsAdded > 0) {
-        await db
-          .update(docsAttachments)
-          .set({
-            refCount: (existingNewRow?.refCount ?? 0) + refsAdded,
-          })
-          .where(eq(docsAttachments.id, newAttachmentId))
-          .run();
-      }
+      // 3. Carry every owner over to the new row, so the slug stays reachable from the same
+      //    owners, and the supersession links and identity metadata with it.
+      await carryDocToRow(db, projectRoot, oldRow.id, newAttachmentId, {
+        at: nowIso,
+        agent: attachedBy,
+      });
 
-      // T14565: the doc's supersession edges move with its slug. The new row
-      // takes the old row's pointers, and every doc that names this one (the
-      // docs it superseded, the doc that superseded it) names the new row.
-      const repointed = rehomeSupersessionEdges(db, oldRow.id, newAttachmentId);
-
-      // T14288: the doc's identity row carries the new row's metadata, in the
-      // same transaction (a first update adopts the doc later, in the
-      // projection, with this metadata). T14565: so do the identity rows of
-      // the docs whose pointer just moved.
-      const { mirrorConduitDocMeta } = await import('../store/conduit-doc-history.js');
-      await mirrorConduitDocMeta(projectRoot, { rowId: newAttachmentId });
-      for (const rowId of repointed) await mirrorConduitDocMeta(projectRoot, { rowId });
+      if (recordBinary !== null) {
+        await recordPriorVersionOnAdopt(projectRoot, slug, oldRow, attachedBy);
+        await recordBinary(projectRoot, {
+          slug,
+          authorAgentId: attachedBy,
+          bytes: buf,
+          replacedSha256: previousSha256,
+          ...(params.message !== undefined ? { changeSummary: params.message } : {}),
+        });
+      }
 
       nativeDb.prepare('COMMIT').run();
     }
@@ -1391,6 +1397,11 @@ export async function updateDocBySlug(
     }
   }
 
+  // T16080: the new version's node, owner links and `supersedes` edge, once the
+  // head is committed; it never throws.
+  const { projectDocumentVersion } = await import('./projection.js');
+  await projectDocumentVersion(projectRoot, slug, attachedBy);
+
   const { readDocHeadVersionUid } = await import('./fetch-result.js');
   const headVersionUid = await readDocHeadVersionUid(projectRoot, slug);
   return {
@@ -1448,13 +1459,6 @@ async function readCurrentHeadText(projectRoot: string, slug: string): Promise<s
   const docUid = await resolveConduitDocUid(projectRoot, slug);
   const head = docUid !== null ? await getConduitDocHead(projectRoot, docUid) : null;
   return head !== null ? readVersionText(projectRoot, head.headVersionUid) : null;
-}
-
-/** The bytes as text when they are valid UTF-8 without NUL bytes; else null. */
-function utf8TextOf(buf: Buffer): string | null {
-  if (buf.includes(0)) return null;
-  const text = buf.toString('utf-8');
-  return Buffer.from(text, 'utf-8').equals(buf) ? text : null;
 }
 
 /**

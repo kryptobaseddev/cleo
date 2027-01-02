@@ -311,9 +311,19 @@ describe('conduit doc history accessors (T13354)', () => {
       'loro-bytes-2',
     );
 
-    await rebaseSectionCrdtStates(tempDir, uid, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    // A state of another version keeps its base (T16725).
+    await writeSectionCrdtState(tempDir, {
+      attachmentUid: uid,
+      sectionId: 's-old',
+      snapshot: Buffer.from('loro-bytes-old'),
+      baseVersionUid: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+    await rebaseSectionCrdtStates(tempDir, uid, null, 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
     expect((await readSectionCrdtState(tempDir, uid, 's1'))?.baseVersionUid).toBe(
       'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    );
+    expect((await readSectionCrdtState(tempDir, uid, 's-old'))?.baseVersionUid).toBe(
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
     );
     expect(await readSectionCrdtState(tempDir, uid, 's2')).toBeNull();
   });

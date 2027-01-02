@@ -7,7 +7,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EvidenceAtom, Task, TaskChangeSet } from '@cleocode/contracts';
@@ -23,6 +24,7 @@ import {
   testsPassedSupersededReason,
 } from '../affected-scope.js';
 import { type ChangeSetDeps, hasPatchEquivalent, isLandedOnOriginDefault } from '../change-set.js';
+import { validateAtom } from '../evidence.js';
 
 const affected: EvidenceAtom = {
   kind: 'tool',
@@ -1319,6 +1321,82 @@ describe('T13623: a test-run on main after the merge stands in for red merged CI
       rmSync(root, { recursive: true, force: true });
     }
   });
+  it('judges a report of more than 200 files by all of them, before and after the merge (T16611)', async () => {
+    const { root, git, head, tree, branchHead, changeSet } = landed();
+    const reports = mkdtempSync(join(tmpdir(), 'long-report-'));
+    const others = Array.from({ length: 204 }, (_, i) => `aaa/t${i}.test.ts`);
+    const report = (name: string, files: string[], failed: string[] = []) => {
+      const path = join(reports, name);
+      const suite = (status: string) => (file: string) => ({
+        name: join(root, file),
+        status,
+        assertionResults: [{ fullName: 't', status }],
+      });
+      writeFileSync(
+        path,
+        JSON.stringify({
+          numTotalTests: files.length + failed.length,
+          numPassedTests: files.length,
+          numFailedTests: failed.length,
+          numPendingTests: 0,
+          numTodoTests: 0,
+          testResults: [...files.map(suite('passed')), ...failed.map(suite('failed'))],
+        }),
+      );
+      return path;
+    };
+    const verify = (path: string) => validateAtom({ kind: 'test-run', path }, root);
+    const judge = (atom: EvidenceAtom) =>
+      scopedRunStandsAfterRedCi([atom], changeSet, tree, isLandedOnOriginDefault);
+    try {
+      // A report is as old as its file, so each checkout gets its own.
+      const reportAll = () => ({
+        full: report('full.json', [...others, 'src/a.test.ts']),
+        missing: report('missing.json', others),
+        failing: report('failing.json', others, ['src/a.test.ts']),
+      });
+      // Verify, on the branch: its changed test sorts last.
+      git('update-ref', 'refs/remotes/origin/main', `${changeSet.mergeCommitSha}^1`);
+      git('switch', '-q', '--detach', branchHead);
+      const { full, missing, failing } = reportAll();
+      const onBranch = await verify(full);
+      expect(onBranch.ok, JSON.stringify(onBranch)).toBe(true);
+      expect(await verify(missing)).toMatchObject({ codeName: 'E_EVIDENCE_INSUFFICIENT' });
+      expect(await verify(failing)).toMatchObject({ codeName: 'E_EVIDENCE_TESTS_FAILED' });
+      // Complete, after the merge.
+      git('update-ref', 'refs/remotes/origin/main', head);
+      git('switch', '-q', 'main');
+      reportAll();
+      const recorded = await verify(full);
+      if (!recorded.ok || recorded.atom.kind !== 'test-run') throw new Error('not recorded');
+      expect(recorded.atom.testFiles).not.toContain('src/a.test.ts');
+      expect(judge(recorded.atom)).toEqual({ ok: true });
+      const without = await verify(missing);
+      if (!without.ok) throw new Error(without.reason);
+      const notRun = { ok: false, why: expect.stringMatching(/did not run|src\/a\.test\.ts/) };
+      expect(judge(without.atom)).toMatchObject(notRun);
+      const sha256 = createHash('sha256').update(readFileSync(failing)).digest('hex');
+      const failed = { ...recorded.atom, resolvedPath: failing, sha256, testFileCount: 204 };
+      expect(judge(failed)).toMatchObject(notRun);
+      // An unrelated commit since the run is compared over the full list too.
+      const scope = { root, changed: changeSet.files };
+      expect(testRunTreeMismatchReason([recorded.atom], tree, scope)).toBeNull();
+      writeFileSync(join(root, 'src/other.ts'), 'export const o = 3;\n');
+      git('commit', '-q', '-am', 'later still');
+      const moved = git('rev-parse', 'HEAD^{tree}');
+      expect(testRunTreeMismatchReason([recorded.atom], moved, scope)).toBeNull();
+      // Without the report, a cut list never says "was not run".
+      rmSync(full);
+      const cut = judge(recorded.atom);
+      expect(cut).toMatchObject({ ok: false, why: expect.stringContaining('list was cut') });
+      expect(JSON.stringify(cut)).not.toMatch(/did not run|not run/);
+      expect(testRunTreeMismatchReason([recorded.atom], moved, scope)).toContain('list was cut');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+      rmSync(reports, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a run on a branch that merged main and added its own fix (T13627)', () => {
     const { root, git, changeSet } = landed();
     try {

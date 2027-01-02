@@ -8,7 +8,10 @@
  * @epic T5149
  */
 
-import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
+import type { SearchBrainCompactParams } from '@cleocode/contracts';
+import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
+import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { pushWarning } from '@cleocode/lafs';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
@@ -18,12 +21,21 @@ import type {
   BrainObservationRow,
   BrainPatternRow,
 } from '../store/schema/memory-schema.js';
-import { typedAll } from '../store/typed-query.js';
+import { camelRow, typedAll } from '../store/typed-query.js';
 import type { SimilaritySearch } from './brain-similarity.js';
-import { searchSimilarWithStatus } from './brain-similarity.js';
+import { searchSimilarAfterWords } from './brain-similarity.js';
 import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.js';
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
-import { rankFtsAcrossTables } from './recall-ranking.js';
+import {
+  countWordsHeld,
+  isQuestionFiller,
+  isWeakMatch,
+  questionWords,
+  rankFtsAcrossTables,
+  recentSince,
+  setMatchRank,
+  weighMatchSql,
+} from './recall-ranking.js';
 
 /** Search result grouped by backing memory table. */
 export interface BrainMemorySearchResult {
@@ -485,6 +497,312 @@ function buildPeerClause(
   };
 }
 
+/** Filter a project's patterns or learnings before sorting and taking a bounded page.
+ * The caller owns the read snapshot. Only fixed identifiers enter the SQL.
+ */
+export function browseMemoryRecords(
+  db: DatabaseSync,
+  kind: 'patterns' | 'learnings',
+  filters: ReadonlyMap<string, string>,
+) {
+  const patterns = kind === 'patterns';
+  const table = patterns ? 'brain_patterns' : 'brain_learnings';
+  const timestamp = patterns ? 'extracted_at' : 'created_at';
+  const type = patterns ? 'type' : 'memory_type';
+  const limit = Math.min(200, Math.max(1, Number.parseInt(filters.get('limit') ?? '', 10) || 50));
+  const requested = Number(filters.get('offset'));
+  const offset = Number.isSafeInteger(requested) && requested > 0 ? requested : 0;
+  const status = filters.get('status');
+  const clauses = ['1' + memoryEligibilityClause(kind, table, status === 'invalidated')];
+  const args: (string | number)[] = [];
+  function bind(clause: string, value: string | number | undefined) {
+    if (value === undefined || value === '') return;
+    clauses.push(clause);
+    args.push(value);
+  }
+  if (status === 'invalidated') clauses.push('invalid_at IS NOT NULL');
+  if (status === 'verified') clauses.push('verified = 1');
+  if (status === 'prune') clauses.push('prune_candidate = 1');
+  bind('memory_tier = ?', filters.get('tier'));
+  bind(type + ' = ?', filters.get('type'));
+  const quality = Number(filters.get('min_quality') || NaN);
+  if (Number.isFinite(quality)) bind('quality_score >= ?', quality);
+  if (patterns) bind('impact = ?', filters.get('impact'));
+  else {
+    if (filters.get('actionable') === '1') clauses.push('actionable = 1');
+    const confidence = filters.get('confidence');
+    if (confidence === 'low') clauses.push('confidence < 0.4');
+    if (confidence === 'medium') clauses.push('confidence >= 0.4 AND confidence < 0.7');
+    if (confidence === 'high') clauses.push('confidence >= 0.7');
+    if (confidence === 'unknown') clauses.push('confidence IS NULL');
+    const floor = Number(filters.get('min_confidence') || NaN);
+    if (Number.isFinite(floor)) bind('confidence >= ?', floor);
+  }
+  const text = patterns
+    ? 'pattern, context, anti_pattern, mitigation'
+    : 'insight, source, application, applicable_types_json';
+  bind(
+    `instr(lower(concat_ws(char(10), id, ${text})),lower(?)) > 0`,
+    filters.get('q')?.trim().slice(0, 256),
+  );
+  const sort = filters.get('sort');
+  const order =
+    sort === 'quality_desc'
+      ? 'quality_score DESC'
+      : sort === 'citation_desc'
+        ? 'citation_count DESC'
+        : sort === 'created_asc'
+          ? timestamp + ' ASC'
+          : timestamp + ' DESC';
+  const from = ' FROM main.' + table;
+  const where = from + ' WHERE ' + clauses.join(' AND ');
+  const total = Number(db.prepare('SELECT count(*) AS n' + from).get()?.n);
+  const filtered = Number(db.prepare('SELECT count(*) AS n' + where).get(...args)?.n);
+  const columns = patterns
+    ? 'pattern, context, type AS patternType, impact, extracted_at AS extractedAt, frequency, anti_pattern AS antiPattern, mitigation, success_rate AS successRate'
+    : 'insight, source, memory_type AS learningType, created_at AS createdAt, confidence, actionable, application, applicable_types_json AS tags';
+  const stmt = db.prepare(`SELECT id, memory_tier AS memoryTier, citation_count AS citationCount,
+    quality_score AS qualityScore, verified, valid_at AS validAt, invalid_at AS invalidAt,
+    coalesce(prune_candidate, 0) AS pruneCandidate, ${columns}${where}
+    ORDER BY ${order}, id LIMIT ? OFFSET ?`);
+  if (patterns)
+    return { total, filtered, patterns: typedAll<PatternDetail>(stmt, ...args, limit, offset) };
+  const learnings = typedAll<LearningDetailRow>(stmt, ...args, limit, offset).map(
+    ({ tags, ...record }) => ({
+      ...record,
+      applicableTypes: learningTags(tags),
+    }),
+  );
+  return { total, filtered, learnings };
+}
+
+type LearningDetailRow = Omit<LearningDetail, 'applicableTypes'> & { tags: string | null };
+
+function learningTags(tags: string | null): string[] {
+  if (!tags) return [];
+  try {
+    const parsed: unknown = JSON.parse(tags);
+    if (Array.isArray(parsed))
+      return parsed.filter((value): value is string => typeof value === 'string');
+  } catch {
+    // A legacy non-JSON label must not hide the rest of the page.
+  }
+  return [];
+}
+
+/** How alike a stored word must be to stand in for a misspelled one: one wrong letter in five. */
+const RESPELL_MIN_SCORE = 0.8;
+
+/**
+ * What one second try may cost: a longer question or word is left as it is, and only
+ * this many stored words of each index are looked at, in alphabetical order.
+ */
+const RESPELL_LIMITS = { words: 10, letters: 32, storedWords: 100_000 } as const;
+
+/** The filters of the search that found nothing. */
+type RespellOptions = Pick<
+  SearchBrainCompactParams,
+  'includeHistory' | 'agent' | 'dateStart' | 'dateEnd' | 'peerId' | 'includeGlobal'
+> & { tables?: readonly string[]; lessons?: boolean };
+
+/**
+ * Replace each word of a query that no memory holds by the nearest word that one does
+ * (T16467). For a search that found nothing. The words come from the full-text indexes
+ * of the project and from the main brain's entries. An index also lists the words of
+ * hidden rows, so a word counts only when a row that this very search may show holds
+ * it. Words under four letters, question framing and anything written with a digit, such as a
+ * task id, stay as they are.
+ *
+ * @param projectRoot - Project root, after a search has opened its brain.
+ * @param query - The query that found nothing.
+ * @param options - The filters of that search.
+ * @returns The query to ask instead and what it replaces, or null when nothing is near.
+ * @task T16467
+ */
+export async function respellQuery(
+  projectRoot: string,
+  query: string,
+  options: RespellOptions,
+): Promise<{ query: string; replaced: Array<{ word: string; used: string }> } | null> {
+  const letters = /[\p{L}\p{M}]+/gu;
+  const asked = new Set(
+    query
+      .split(/\s+/)
+      .filter((part) => !/\p{N}/u.test(part))
+      .flatMap((part) => part.toLowerCase().match(letters) ?? [])
+      .filter(
+        (word) =>
+          word.length >= 4 && word.length <= RESPELL_LIMITS.letters && !isQuestionFiller(word),
+      ),
+  );
+  if (!asked.size || asked.size > RESPELL_LIMITS.words) return null;
+  const { getBrainNativeDb } = await import('../store/memory-sqlite.js');
+  const db = getBrainNativeDb(projectRoot);
+  if (!db) return null;
+  const { ISO_UTC_SQL_FORMAT, isoBound } = await import('./brain-dates.js');
+  const { agent, lessons, includeHistory } = options;
+  const dateStart = isoBound(options.dateStart);
+  const dateEnd = isoBound(options.dateEnd);
+  const tables = (['decisions', 'patterns', 'learnings', 'observations'] as const).filter(
+    (table) =>
+      (options.tables?.includes(table) ?? true) &&
+      (table === 'observations' || (agent === undefined && !lessons)),
+  );
+  /** How many project rows that the search may show match the expression. */
+  const shown = (match: string) =>
+    tables.reduce((sum, table) => {
+      const peer = buildPeerClause('t', options.peerId, options.includeGlobal ?? true);
+      const column = table === 'patterns' ? 't.extracted_at' : 't.created_at';
+      const date = `COALESCE(strftime('${ISO_UTC_SQL_FORMAT}', ${column}), ${column})`;
+      const filters: Array<[clause: string, value: string | undefined]> = [
+        [' AND t.agent = ?', agent],
+        [` AND ${date} >= ?`, dateStart || undefined],
+        [` AND ${date} <= ?`, dateEnd || undefined],
+      ];
+      const set = filters.flatMap(([clause, value]) =>
+        value === undefined ? [] : [{ clause, value }],
+      );
+      const row = db
+        .prepare(
+          `SELECT count(*) AS n FROM main.brain_${table}_fts fts
+           JOIN main.brain_${table} t ON t.rowid = fts.rowid
+           WHERE brain_${table}_fts MATCH ? AND (t.quality_score IS NULL OR t.quality_score >= ?)
+           ${memoryEligibilityClause(table, 't', includeHistory)}${autoRowExclusionClause(table, 't')}
+           ${lessons ? "AND t.type = 'lesson'" : ''}${peer.clause}${set.map(({ clause }) => clause).join('')}`,
+        )
+        .get(match, QUALITY_SCORE_THRESHOLD, ...peer.params, ...set.map(({ value }) => value));
+      return sum + Number(row?.n);
+    }, 0);
+  // A search with one of these filters, or for documents only, does not read the main brain.
+  const projectOnly =
+    !tables.length || agent !== undefined || dateStart || dateEnd || options.peerId;
+  const global = projectOnly
+    ? new Map<string, number>()
+    : await import('./global-brain.js')
+        .then(({ readGlobalWords }) => readGlobalWords({ ...options, tables }))
+        .catch(() => new Map<string, number>());
+  const globalWords = [...global.keys()];
+  const unknown = [...asked].filter(
+    (word) => !shown(`"${word}"*`) && !globalWords.some((held) => held.includes(word)),
+  );
+  if (!unknown.length) return null;
+
+  // Words whose lengths differ by more than this cannot be alike enough.
+  const lengths = unknown.map((word) => word.length);
+  const shortest = Math.max(4, Math.ceil(Math.min(...lengths) * RESPELL_MIN_SCORE));
+  const longest = Math.floor(Math.max(...lengths) / RESPELL_MIN_SCORE);
+  const stored = new Set(globalWords);
+  for (const table of tables) {
+    // A temporary view of the index: it writes nothing to the store.
+    db.exec(
+      `CREATE VIRTUAL TABLE temp.brain_words USING fts5vocab(main, brain_${table}_fts, 'row')`,
+    );
+    try {
+      const terms = db
+        .prepare(
+          `SELECT term FROM (SELECT term FROM temp.brain_words LIMIT ?)
+           WHERE length(term) BETWEEN ? AND ?`,
+        )
+        .all(RESPELL_LIMITS.storedWords, shortest, longest);
+      for (const { term } of terms) if (typeof term === 'string') stored.add(term);
+    } finally {
+      db.exec('DROP TABLE temp.brain_words');
+    }
+  }
+  const candidates = [...stored].filter(
+    (term) => term.length >= shortest && term.length <= longest && /^[\p{L}\p{M}]{4,}$/u.test(term),
+  );
+  if (!candidates.length) return null;
+
+  const { similarityScore } = await import('../docs/slug-similarity.js');
+  const used = new Map<string, string>();
+  for (const word of unknown) {
+    // Two neighbouring letters in the wrong order are one mistake, not two.
+    const swapped = new Set(
+      Array.from(
+        { length: word.length - 1 },
+        (_, i) => word.slice(0, i) + word.charAt(i + 1) + word.charAt(i) + word.slice(i + 2),
+      ),
+    );
+    const [near] = candidates
+      .filter(
+        ({ length }) =>
+          Math.min(length, word.length) >= Math.max(length, word.length) * RESPELL_MIN_SCORE,
+      )
+      .map((term) => ({
+        term,
+        score: swapped.has(term) ? RESPELL_MIN_SCORE : similarityScore(word, term),
+      }))
+      .filter(({ score }) => score >= RESPELL_MIN_SCORE)
+      .map(({ term, score }) => ({
+        term,
+        score,
+        rows: shown(`"${term}"`) + (global.get(term) ?? 0),
+      }))
+      .filter(({ rows }) => rows > 0)
+      .sort((a, b) => b.score - a.score || b.rows - a.rows);
+    if (near) used.set(word, near.term);
+  }
+  if (!used.size) return null;
+  return {
+    query: query.replace(/\S+/g, (part) =>
+      /\p{N}/u.test(part)
+        ? part
+        : part.replace(letters, (word) => used.get(word.toLowerCase()) ?? word),
+    ),
+    replaced: [...used].map(([word, term]) => ({ word, used: term })),
+  };
+}
+
+/** Rank current project memories on an existing snapshot without repair or telemetry. */
+export function searchBrainSnapshot(db: DatabaseSync, query: string, limit: number) {
+  // @sync-invariant none:local-only report a missing or incomplete derived memory index to the reader
+  if (staleFts5Tables(db).length) throw new Error('Memory index unavailable');
+  const found = searchWithFts5(
+    db,
+    query,
+    ['decisions', 'patterns', 'learnings', 'observations'],
+    limit,
+  );
+  return rankFtsAcrossTables(found)
+    .filter((hit) => !found.partialTypes?.some((type) => type === hit.type))
+    .slice(0, limit);
+}
+
+/**
+ * Run a `SELECT *` over a memory table. The one place a searched row becomes
+ * typed: raw rows carry column names (`quality_score`), which the row types
+ * do not have, so readers saw them as missing (T16113).
+ *
+ * Columns named `match_*` say how well a row matched the words. Rows arrive
+ * sorted by them, so equal neighbours share a rank; the row itself drops them.
+ */
+function memoryRows<T extends Record<string, SQLOutputValue | boolean>>(
+  stmt: StatementSync,
+  ...params: SQLInputValue[]
+): T[] {
+  let last: string | undefined;
+  let rank = 0;
+  return stmt.all(...params).map((raw, index) => {
+    const isMatch = ([name]: [string, SQLOutputValue]) => name.startsWith('match_');
+    const columns = Object.entries(raw);
+    const match = columns.filter(isMatch).join();
+    if (match !== last) rank = index;
+    last = match;
+    const row = camelRow(Object.fromEntries(columns.filter((column) => !isMatch(column)))) as T;
+    setMatchRank(row, rank);
+    return row;
+  });
+}
+
+/**
+ * ORDER BY term for rows that match the words equally (T16285). It follows the
+ * match terms and precedes LIMIT, so a tie never drops the better row.
+ */
+function weightOrder(tableAlias: string): string {
+  return `${weighMatchSql(tableAlias, recentSince())} DESC`;
+}
+
 /**
  * Search using FTS5 MATCH with BM25 ranking.
  */
@@ -515,19 +833,20 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('d', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT d.*
+        SELECT d.*, (d.decision_category IS 'agent_dispatch') AS match_dispatch,
+          bm25(brain_decisions_fts) AS match_words
         FROM brain_decisions_fts fts
         JOIN brain_decisions d ON d.rowid = fts.rowid
         WHERE brain_decisions_fts MATCH ?
           AND (d.quality_score IS NULL OR d.quality_score >= ?)
           ${memoryEligibilityClause('decisions', 'd', includeHistory)}
           ${clause}
-        ORDER BY CASE WHEN d.decision_category = 'agent_dispatch' THEN 1 ELSE 0 END, bm25(brain_decisions_fts)
+        ORDER BY match_dispatch, match_words, ${weightOrder('d')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainDecisionRow>(
         (matchExpr) =>
-          typedAll<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainDecisionRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('decision'),
       );
@@ -549,7 +868,7 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('p', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT p.*
+        SELECT p.*, bm25(brain_patterns_fts) AS match_words
         FROM brain_patterns_fts fts
         JOIN brain_patterns p ON p.rowid = fts.rowid
         WHERE brain_patterns_fts MATCH ?
@@ -557,12 +876,12 @@ function searchWithFts5(
           ${memoryEligibilityClause('patterns', 'p', includeHistory)}
           ${autoRowExclusionClause('patterns', 'p')}
           ${clause}
-        ORDER BY bm25(brain_patterns_fts)
+        ORDER BY match_words, ${weightOrder('p')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainPatternRow>(
         (matchExpr) =>
-          typedAll<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainPatternRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('pattern'),
       );
@@ -583,19 +902,19 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('l', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT l.*
+        SELECT l.*, bm25(brain_learnings_fts) AS match_words
         FROM brain_learnings_fts fts
         JOIN brain_learnings l ON l.rowid = fts.rowid
         WHERE brain_learnings_fts MATCH ?
           AND (l.quality_score IS NULL OR l.quality_score >= ?)
           ${memoryEligibilityClause('learnings', 'l', includeHistory)}
           ${clause}
-        ORDER BY bm25(brain_learnings_fts)
+        ORDER BY match_words, ${weightOrder('l')}
         LIMIT ?
       `);
       const rows = matchConjunctiveFirst<BrainLearningRow>(
         (matchExpr) =>
-          typedAll<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
+          memoryRows<BrainLearningRow>(stmt, matchExpr, QUALITY_SCORE_THRESHOLD, ...params, limit),
         fts5Queries,
         () => partialTypes.push('learning'),
       );
@@ -616,7 +935,10 @@ function searchWithFts5(
     const { clause, params } = buildPeerClause('o', peerId, includeGlobal);
     try {
       const stmt = nativeDb.prepare(`
-        SELECT o.*
+        SELECT o.*,
+          (o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%') AS match_stub,
+          (instr(lower(o.title), ?) > 0) AS match_title,
+          bm25(brain_observations_fts) AS match_words
         FROM brain_observations_fts fts
         JOIN brain_observations o ON o.rowid = fts.rowid
         WHERE brain_observations_fts MATCH ?
@@ -624,8 +946,7 @@ function searchWithFts5(
           ${memoryEligibilityClause('observations', 'o', includeHistory)}
           ${autoRowExclusionClause('observations', 'o')}
           ${clause}
-        ORDER BY CASE WHEN o.title LIKE 'Task start:%' OR o.title LIKE 'Task complete:%' THEN 1 ELSE 0 END,
-          (instr(lower(o.title), ?) > 0) DESC, bm25(brain_observations_fts)
+        ORDER BY match_stub, match_title DESC, match_words, ${weightOrder('o')}
         LIMIT ?
       `);
       // Apply the title preference before LIMIT. The final cross-source rank
@@ -633,12 +954,12 @@ function searchWithFts5(
       const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
       const rows = matchConjunctiveFirst<BrainObservationRow>(
         (matchExpr) =>
-          typedAll<BrainObservationRow>(
+          memoryRows<BrainObservationRow>(
             stmt,
+            phrase,
             matchExpr,
             QUALITY_SCORE_THRESHOLD,
             ...params,
-            phrase,
             limit,
           ),
         fts5Queries,
@@ -662,7 +983,8 @@ function searchWithFts5(
 }
 
 /**
- * Search using LIKE queries as fallback when FTS5 is unavailable.
+ * Search using LIKE queries as fallback when FTS5 is unavailable. Every hit
+ * holds the whole query, so {@link weightOrder} decides before date or frequency.
  */
 function searchWithLike(
   nativeDb: DatabaseSync,
@@ -738,14 +1060,14 @@ function likeSearchDecisions(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_decisions', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('decisions', 'brain_decisions', includeHistory);
-  return typedAll<BrainDecisionRow>(
+  return memoryRows<BrainDecisionRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_decisions
     WHERE (decision LIKE ? OR rationale LIKE ?)
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY created_at DESC
+    ORDER BY ${weightOrder('brain_decisions')}, created_at DESC
     LIMIT ?
   `),
     likePattern,
@@ -767,14 +1089,14 @@ function likeSearchPatterns(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_patterns', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('patterns', 'brain_patterns', includeHistory)}${autoRowExclusionClause('patterns')}`;
-  return typedAll<BrainPatternRow>(
+  return memoryRows<BrainPatternRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_patterns
     WHERE (pattern LIKE ? OR context LIKE ?)
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY frequency DESC
+    ORDER BY ${weightOrder('brain_patterns')}, frequency DESC
     LIMIT ?
   `),
     likePattern,
@@ -796,14 +1118,14 @@ function likeSearchLearnings(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_learnings', peerId, includeGlobal);
   const eligibility = memoryEligibilityClause('learnings', 'brain_learnings', includeHistory);
-  return typedAll<BrainLearningRow>(
+  return memoryRows<BrainLearningRow>(
     nativeDb.prepare(`
     SELECT * FROM brain_learnings
     WHERE (insight LIKE ? OR source LIKE ?)
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY confidence DESC
+    ORDER BY ${weightOrder('brain_learnings')}, confidence DESC
     LIMIT ?
   `),
     likePattern,
@@ -825,21 +1147,21 @@ function likeSearchObservations(
   const likePattern = `%${query}%`;
   const { clause, params } = buildPeerClause('brain_observations', peerId, includeGlobal);
   const eligibility = `${memoryEligibilityClause('observations', 'brain_observations', includeHistory)}${autoRowExclusionClause('observations')}`;
-  return typedAll<BrainObservationRow>(
+  return memoryRows<BrainObservationRow>(
     nativeDb.prepare(`
-    SELECT * FROM brain_observations
+    SELECT *, (instr(lower(title), ?) > 0) AS match_title FROM brain_observations
     WHERE (title LIKE ? OR narrative LIKE ?)
       AND (quality_score IS NULL OR quality_score >= ?)
       ${eligibility}
       ${clause}
-    ORDER BY (instr(lower(title), ?) > 0) DESC, created_at DESC
+    ORDER BY match_title DESC, ${weightOrder('brain_observations')}, created_at DESC
     LIMIT ?
   `),
+    query.trim().toLowerCase().replace(/\s+/g, ' '),
     likePattern,
     likePattern,
     QUALITY_SCORE_THRESHOLD,
     ...params,
-    query.trim().toLowerCase().replace(/\s+/g, ' '),
     limit,
   );
 }
@@ -853,7 +1175,7 @@ function likeSearchObservations(
  *
  * Strategy:
  *   1. Split on whitespace.
- *   2. Keep only tokens that contain at least one word character (\w), which
+ *   2. Keep only tokens that contain a letter or digit of any script, which
  *      ensures punctuation-only tokens (em dashes, colons standalone, etc.)
  *      are dropped before they zero-out the entire result set.
  *   3. Deduplicate case-insensitively.
@@ -891,13 +1213,6 @@ export function isMemoryQuestion(query: string): boolean {
   );
 }
 
-/** Exclude common question framing from partial suggestions only. */
-export function isQuestionFiller(word: string): boolean {
-  return /^(?:a|an|and|are|can|could|did|do|does|for|from|had|has|have|how|i|in|into|is|it|its|my|of|on|or|our|should|the|their|this|that|to|use|using|was|we|were|what|when|where|which|who|why|will|with|without|would|you|your)$/.test(
-    word,
-  );
-}
-
 /**
  * Build the AND and OR MATCH expressions for a natural-language query.
  *
@@ -928,6 +1243,10 @@ export function isQuestionFiller(word: string): boolean {
  * (T553: non-word tokens like em dashes zeroing out an implicit-AND query)
  * without letting it dominate the common case.
  *
+ * A script without spaces (Chinese, Japanese) is one word to the index up to the
+ * next punctuation mark, so a search finds what such a run starts with and nothing
+ * further inside (T16337).
+ *
  * @param query - the raw user query.
  * @param options - Allow regular plurals and omit question framing from the disjunctive retry.
  * @returns AND/OR MATCH expressions and the usable term count.
@@ -954,10 +1273,12 @@ export function buildFts5Queries(
   const question = options?.questionFallback && isMemoryQuestion(query);
 
   for (const t of rawTokens) {
-    // Strip leading/trailing non-word characters (e.g. "EPIC:" → "EPIC", "—" → "")
-    const stripped = t.replace(/^\W+|\W+$/g, '');
+    // From the first letter or digit to the last (e.g. "EPIC:" → "EPIC", "—" → ""), in any
+    // script. Only a letter keeps the marks after it (पानी): "1️⃣" stays the digit 1.
+    // The index's tokenizer decides about the rest.
+    const [stripped = ''] =
+      t.match(/(?=[\p{L}\p{Nd}_]).*(?:\p{L}[^\P{M}\p{VS}]*|[\p{Nd}_])/su) ?? [];
     if (stripped.length < 2) continue; // skip very short or empty tokens
-    if (!/\w/.test(stripped)) continue; // skip tokens with no word chars
     const lower = stripped.toLowerCase();
     if (seen.has(lower)) continue; // deduplicate
     seen.add(lower);
@@ -1201,6 +1522,13 @@ export interface HybridSearchOptions {
   peerId?: string;
   /** Include the `global` peer pool when `peerId` is set. Default true. */
   includeGlobal?: boolean;
+  /** Leave the vectors out without a warning: the caller searches them itself (T16150). */
+  skipVectors?: boolean;
+  /**
+   * The stored dates that the caller keeps when it filters the results. Words of any
+   * other row do not count as enough to leave the vectors out (T16150).
+   */
+  keepsDate?: (date: string) => boolean;
 }
 
 /** Graph node types that are BRAIN memory rows, mapped to their table. */
@@ -1253,6 +1581,50 @@ export function recallEligibleDate(
   return typeof row.date === 'string' ? row.date : '';
 }
 
+/** The vector part of a search whose caller leaves it out. */
+const NO_VECTORS: Partial<Awaited<ReturnType<typeof searchSimilarAfterWords>>> &
+  Pick<SimilaritySearch, 'results'> = { results: [] };
+
+/**
+ * Whether the words found more than a weak match, by the rule of `memory find`
+ * ({@link isWeakMatch}, T16150).
+ *
+ * @param query - The question.
+ * @param found - What {@link searchBrain} returned, without rows that a filter drops.
+ * @param keepsDate - Which row dates the caller keeps; all when absent.
+ * @returns `false` when nothing is left, or only weak matches.
+ * @task T16150
+ */
+export function wordsFoundEnough(
+  query: string,
+  found: BrainMemorySearchResult,
+  keepsDate: (date: string) => boolean = () => true,
+): boolean {
+  const hits = rankFtsAcrossTables(found).filter((hit) => keepsDate(hit.date));
+  // A whole match is never weak, so nothing needs to be counted for it.
+  if (hits.some((hit) => !found.partialTypes?.some((type) => type === hit.type))) return true;
+  const words = questionWords(query);
+  return hits.some(
+    (hit) => !isWeakMatch(words, countWordsHeld(words, `${hit.id} ${hit.title} ${hit.text}`), true),
+  );
+}
+
+/**
+ * Tell the caller why its answer comes without the stored vectors (T13948, T16150).
+ *
+ * @param reason - The missing piece.
+ * @task T16150
+ */
+export function warnNotByMeaning(reason: string): void {
+  pushWarning({
+    // @sync-invariant none:local-only a read-path warning; nothing is written
+    code: 'W_MEMORY_VECTOR_UNAVAILABLE',
+    severity: 'warn',
+    message: `Not searched by meaning (${reason}); results come from full-text and graph only`,
+    context: { reason },
+  });
+}
+
 /** How many top FTS hits seed graph-neighbour expansion. */
 const GRAPH_SEED_HITS = 3;
 
@@ -1261,7 +1633,9 @@ const GRAPH_SEED_HITS = 3;
  * Uses Reciprocal Rank Fusion (RRF) for result combination.
  *
  * Algorithm:
- * 1. Run FTS5, vector similarity and optionally code symbol search in parallel.
+ * 1. Run FTS5, then vector similarity, and optionally code symbol search beside them.
+ *    A process without an embedding provider loads the model for the vectors only when
+ *    the words found too little (T16150, {@link searchSimilarAfterWords}).
  * 2. Rank the FTS hits of all four tables as ONE list by BM25 order, recency
  *    and source (T13948, {@link rankFtsAcrossTables}) — no per-type quota.
  * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits.
@@ -1278,7 +1652,10 @@ const GRAPH_SEED_HITS = 3;
  * @param query - Search query text
  * @param projectRoot - Project root directory
  * @param options - Limit, RRF tuning, table and peer scope, and includeCode
- * @returns Array of hybrid results ranked by RRF score descending
+ * @returns Array of hybrid results ranked by RRF score descending. The list has no room
+ *   for a status, so vectors that were not needed are reported as the note
+ *   `W_MEMORY_VECTOR_NOT_NEEDED` (severity `info`); use {@link hybridSearchWithStatus}
+ *   to get the status as a field.
  *
  * @task T5130 (hybrid search), T1058 (code symbol integration), T13948 (ranking)
  */
@@ -1287,7 +1664,39 @@ export async function hybridSearch(
   projectRoot: string,
   options?: HybridSearchOptions,
 ): Promise<HybridResult[]> {
-  if (!query?.trim()) return [];
+  const { results, meaningSearch } = await hybridSearchWithStatus(query, projectRoot, options);
+  if (meaningSearch === 'not-needed')
+    pushWarning({
+      // @sync-invariant none:local-only a read-path note; nothing is written
+      code: 'W_MEMORY_VECTOR_NOT_NEEDED',
+      severity: 'info',
+      message:
+        'Not searched by meaning: the words found enough, so the embedding model was not loaded',
+    });
+  return results;
+}
+
+/**
+ * {@link hybridSearch} that also says what became of the vectors (T16150).
+ *
+ * @param query - Search query text
+ * @param projectRoot - Project root directory
+ * @param options - As for {@link hybridSearch}
+ * @returns The ranked results, and `meaningSearch` unless the query is empty or
+ *   `skipVectors` is set. An unavailable vector layer is a warning as well, with the
+ *   exact reason.
+ * @example
+ * ```ts
+ * const { results, meaningSearch } = await hybridSearchWithStatus('worktree', root);
+ * ```
+ * @task T16150
+ */
+export async function hybridSearchWithStatus(
+  query: string,
+  projectRoot: string,
+  options?: HybridSearchOptions,
+): Promise<{ results: HybridResult[]; meaningSearch?: MeaningSearchStatus }> {
+  if (!query?.trim()) return { results: [] };
 
   const maxResults = options?.limit ?? 10;
   const rrfK = options?.rrfK ?? RRF_K;
@@ -1295,7 +1704,7 @@ export async function hybridSearch(
   const peerId = options?.peerId;
   const includeGlobal = options?.includeGlobal ?? true;
 
-  // --- 1. Run FTS5, vector, and code symbol search in parallel ---
+  // --- 1. Run FTS5, then vector, and code symbol search beside them ---
   const codeSearch = async (): Promise<
     Array<{ id: string; title: string; kind: string; score: number }>
   > => {
@@ -1312,32 +1721,26 @@ export async function hybridSearch(
       return [];
     }
   };
+  const words = searchBrain(projectRoot, query, {
+    limit: maxResults * 3,
+    questionFallback: options?.questionFallback,
+    tables: options?.tables,
+    peerId,
+    includeGlobal,
+  });
   const [ftsResults, vector, codeResults] = await Promise.all([
-    searchBrain(projectRoot, query, {
-      limit: maxResults * 3,
-      questionFallback: options?.questionFallback,
-      tables: options?.tables,
-      peerId,
-      includeGlobal,
-    }),
-    searchSimilarWithStatus(query, projectRoot, maxResults * 3).catch(
-      (err): SimilaritySearch => ({
-        results: [],
-        unavailable: err instanceof Error ? err.message : String(err),
-      }),
-    ),
+    words,
+    options?.skipVectors
+      ? NO_VECTORS
+      : words.then((found) =>
+          searchSimilarAfterWords(query, projectRoot, maxResults * 3, () =>
+            wordsFoundEnough(query, found, options?.keepsDate),
+          ),
+        ),
     codeSearch(),
   ]);
 
-  if (vector.unavailable) {
-    pushWarning({
-      // @sync-invariant none:local-only a read-path warning; nothing is written
-      code: 'W_MEMORY_VECTOR_UNAVAILABLE',
-      severity: 'warn',
-      message: `Vector search unavailable (${vector.unavailable}); results come from full-text and graph only`,
-      context: { reason: vector.unavailable },
-    });
-  }
+  if (vector.unavailable) warnNotByMeaning(vector.unavailable);
 
   // --- 2. FTS hits of all tables as one ranked list (T13948) ---
   const ftsHits = rankFtsAcrossTables(ftsResults);
@@ -1447,5 +1850,5 @@ export async function hybridSearch(
       ...(date !== undefined ? { date } : {}),
     });
   }
-  return results;
+  return { results, ...(vector.status ? { meaningSearch: vector.status } : {}) };
 }

@@ -39,7 +39,10 @@ export function renderGeneric(data: Record<string, unknown>, quiet: boolean): st
     } else if (typeof val === 'object') {
       lines.push(`${BOLD}${formatLabel(key)}:${NC}`);
       for (const [subKey, subVal] of Object.entries(val as Record<string, unknown>)) {
-        lines.push(`  ${DIM}${formatLabel(subKey)}:${NC} ${String(subVal)}`);
+        if (subVal === undefined) continue;
+        const shown =
+          typeof subVal === 'object' && subVal !== null ? JSON.stringify(subVal) : String(subVal);
+        lines.push(`  ${DIM}${formatLabel(subKey)}:${NC} ${shown}`);
       }
     } else {
       lines.push(`${DIM}${formatLabel(key)}:${NC} ${String(val)}`);

@@ -475,9 +475,15 @@ const statusCommand = defineCommand({
     const data = response.data as Record<string, unknown> | null;
     if (!data || data['session'] === null || (data['session'] === undefined && !data['id'])) {
       cliOutput(
-        { session: null },
-        { command: 'session', message: 'No active session', operation: 'session.status' },
+        { session: data ?? null },
+        {
+          command: 'session',
+          message: 'No session is bound. Run cleo session start.',
+          operation: 'session.status',
+        },
       );
+      // No data means no active session at all: an unbound read beside one is an answer.
+      if (data?.['otherSessionActive']) return;
       process.exit(ExitCode.NO_DATA);
       return;
     }
@@ -524,6 +530,23 @@ const boardCommand = defineCommand({
       },
       { command: 'session board', operation: 'session.board' },
     );
+  },
+});
+
+/** cleo session ready — whether a fresh session could go on, and what is missing (T16612). */
+const readyCommand = defineCommand({
+  meta: {
+    name: 'ready',
+    description:
+      'Before you end: would a fresh session find everything? Lists what is stored, what would be lost with the command that stores it, and what the next session reads first. Read only',
+  },
+  async run() {
+    const { getProjectRoot } = await import('@cleocode/core/paths.js');
+    const { readSessionReady } = await import('@cleocode/core/sessions/session-ready.js');
+    cliOutput(await readSessionReady(getProjectRoot()), {
+      command: 'session ready',
+      operation: 'session.ready',
+    });
   },
 });
 
@@ -583,7 +606,7 @@ const directiveReplaceCommand = defineCommand({
   args: {
     id: { type: 'positional', description: 'Current directive id', required: true },
     text: { type: 'positional', description: 'The whole new instruction', required: true },
-    reason: { type: 'string', description: 'Why it changed' },
+    reason: { type: 'string', description: 'Why it changed', required: true },
   },
   async run({ args }) {
     await dispatchFromCli(
@@ -598,9 +621,16 @@ const directiveReplaceCommand = defineCommand({
 
 /** cleo session directive retire — withdraw a current directive (T15642). */
 const directiveRetireCommand = defineCommand({
-  meta: { name: 'retire', description: 'Withdraw a current directive; it stays listed as retired' },
+  meta: {
+    name: 'retire',
+    description: 'Withdraw a directive or a task-note STOP or HOLD; it stays listed as retired',
+  },
   args: {
-    id: { type: 'positional', description: 'Current directive id', required: true },
+    id: {
+      type: 'positional',
+      description: 'Directive id, or <task>#<note number> for a hold in a task note',
+      required: true,
+    },
     reason: { type: 'string', description: 'Why it no longer applies', required: true },
   },
   async run({ args }) {
@@ -618,9 +648,9 @@ const directiveRetireCommand = defineCommand({
 const directiveListCommand = defineCommand({
   meta: {
     name: 'list',
-    description: 'List directives with their state: current, superseded or retired',
+    description: 'List directives and task-note holds: current, superseded or retired',
   },
-  args: { task: { type: 'string', description: 'Only this root task' } },
+  args: { task: { type: 'string', description: 'Only this task' } },
   async run({ args }) {
     await dispatchFromCli(
       'query',
@@ -723,12 +753,17 @@ const jobListCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { listBackgroundJobs } = await import('@cleocode/core/sessions/background-jobs.js');
-    const all = await listBackgroundJobs(await getProjectRoot());
-    const jobs = all.filter(
-      (job) =>
-        (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+    const { inspectBackgroundJob, listBackgroundJobs } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
     );
+    const all = await listBackgroundJobs(await getProjectRoot());
+    // A held job shows its hold, never a command an agent could follow against it (T16039).
+    const jobs = all
+      .filter(
+        (job) =>
+          (!args.gone || job.state === 'gone') && (args.id === undefined || job.id === args.id),
+      )
+      .map((job) => (job.restartHold === undefined ? job : inspectBackgroundJob(job)));
     cliOutput({ jobs }, { command: 'session job list', operation: 'session.job.list' });
   },
 });
@@ -788,9 +823,16 @@ const jobRemoveCommand = defineCommand({
   },
   async run({ args }) {
     const { getProjectRoot } = await import('@cleocode/core');
-    const { removeBackgroundJob } = await import('@cleocode/core/sessions/background-jobs.js');
+    const { inspectBackgroundJob, probeBackgroundJob, removeBackgroundJob } = await import(
+      '@cleocode/core/sessions/background-jobs.js'
+    );
     const job = await removeBackgroundJob(await getProjectRoot(), String(args.id));
-    cliOutput({ removed: job }, { command: 'session job remove', operation: 'session.job.remove' });
+    // Removing a held job does not lift its hold, and leaves nothing to release (T16039).
+    const removed =
+      job.restartHold === undefined
+        ? job
+        : { ...inspectBackgroundJob(probeBackgroundJob(job)), releaseCommand: undefined };
+    cliOutput({ removed }, { command: 'session job remove', operation: 'session.job.remove' });
   },
 });
 
@@ -863,7 +905,8 @@ const findCommand = defineCommand({
     },
     query: {
       type: 'string',
-      description: 'Fuzzy match on session name or ID',
+      description:
+        'Part of a session name or ID, or an exact agent handle or identifier. Check parentSessionId before resuming.',
     },
     limit: {
       type: 'string',
@@ -1405,6 +1448,7 @@ export const sessionCommand = defineCommand({
         },
       },
     }),
+    ready: readyCommand,
     resume: resumeCommand,
     find: findCommand,
     list: listCommand,

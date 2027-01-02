@@ -149,7 +149,8 @@ export async function adoptWorktree(
   // Lazy: keeps the module out of the CLI startup graph (arch gate 39).
   if (taskId !== null && !branchResult.detached) {
     const { recordBranchBinding } = await import('@cleocode/worktree/branch-binding.js');
-    recordBranchBinding(worktreePath, branch, taskId, process.env['CLEO_SESSION_ID'] ?? null);
+    const { checkedEnvSessionId } = await import('../store/session-store.js');
+    recordBranchBinding(worktreePath, branch, taskId, await checkedEnvSessionId(projectRoot));
   }
 
   // --- Audit log ---

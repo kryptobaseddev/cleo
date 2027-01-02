@@ -225,6 +225,7 @@ export function bridgeSpawnAdapter(
   return {
     id: providerId,
     providerId,
+    startGate: delegate.startGate === true,
 
     canSpawn(): Promise<boolean> {
       return delegate.canSpawn();
@@ -254,6 +255,7 @@ export function bridgeSpawnAdapter(
         ...(isLead ? { leadDeniedTools: denied } : {}),
         ...(isLead && context.onLeadStarted ? { onLeadStarted: context.onLeadStarted } : {}),
         ...(context.onProcessStarted ? { onProcessStarted: context.onProcessStarted } : {}),
+        ...(context.scratch ? { scratch: context.scratch } : {}),
         ...(isLead && context.leadTerminalLauncher
           ? { leadTerminalLauncher: context.leadTerminalLauncher }
           : {}),

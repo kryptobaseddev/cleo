@@ -24,7 +24,7 @@ vi.mock('../../orchestrate/worker-records.js', () => ({
 }));
 
 const root = '/work/project';
-function row(id = 'ctx_one', path = root) {
+function row(id = 'ctx_one', path = root, provider: string | null = 'claude') {
   const keys = { dispatchId: id, taskId: id.replace('ctx_', 'task_'), runId: 'run_one' };
   return {
     ...keys,
@@ -37,7 +37,7 @@ function row(id = 'ctx_one', path = root) {
       ...keys,
       host: { kind: 'local' },
       workspace: { kind: 'folder_or_worktree', id: 'folder::' + path },
-      provider: { id: 'claude', model: 'private-model' },
+      provider: provider === null ? null : { id: provider, model: 'private-model' },
       stage: {
         worker: 'ready',
         dispatch: 'dispatched',
@@ -190,6 +190,38 @@ describe('T15592 local active Orca evidence', () => {
     });
     expect(JSON.stringify(result)).not.toMatch(/private|T666|taskId|\/work/);
     expect(records).toHaveBeenCalledExactlyOnceWith(root, expect.any(Function));
+  });
+
+  it('T16329 scopes workers without a provider and preserves uncertainty', async () => {
+    const local = row('ctx_one', root, null);
+    const result = await read(page(local, row('ctx_private', '/other', null)));
+    expect(result).toMatchObject({
+      data: {
+        coverage: 'complete',
+        workers: [
+          {
+            dispatchId: 'ctx_one',
+            provider: 'unknown',
+            binding: 'unbound',
+            liveness: 'unverifiable',
+          },
+        ],
+        reconciliation: { unverifiable: ['ctx_one'] },
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(await read(page(local, row()))).toMatchObject({
+      data: { coverage: 'partial', workers: [{ binding: 'ambiguous' }] },
+    });
+  });
+
+  it('T16329 rejects malformed providers and dispatch IDs even when the provider is unknown', async () => {
+    const result = await read(
+      page(row('ctx_one', root, 'bad provider'), row('bad id', root, null)),
+    );
+    expect(result).toMatchObject({
+      data: { coverage: 'partial', gaps: ['invalid-or-duplicate-dispatch'], workers: [] },
+    });
   });
 
   it('flags every unbound linked worktree and refuses a previously empty cursor', async () => {

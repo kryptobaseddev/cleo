@@ -184,7 +184,9 @@ function slugScore(a: string, b: string): number {
  * @returns The heading text, or null.
  */
 export function markdownTitle(content: string): string | null {
-  const match = /^#\s+(.+?)\s*#*\s*$/m.exec(content);
+  // A `# comment` in a fenced example is no heading.
+  const text = content.replace(/^(```|~~~)[\s\S]*?^\1/gm, '');
+  const match = /^#\s+(.+?)\s*#*\s*$/m.exec(text);
   return match?.[1] ?? null;
 }
 

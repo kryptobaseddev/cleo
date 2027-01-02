@@ -209,6 +209,13 @@ types named in `TasksOps`; this spec does not copy them.
 | `tasks.list` | `cleo list --parent <id>` | Filter-scoped list (direct children for `--parent`) |
 | `tasks.find` | `cleo find "query"` | Lexical search; `--fuzzy` opts into subsequence matching |
 | `tasks.tree` | `cleo tree <rootId>` | Hierarchy subtree |
+| `tasks.traverse` | (gateway) | Page ancestors, descendants, upstream prerequisites or downstream dependents of `rootId` |
+| `tasks.rollup` | `cleo workgraph rollup <rootId>` | Direct and subtree totals by status and type |
+| `tasks.frontier` | `cleo workgraph frontier <rootId>` | Page ready and blocked descendants |
+| `tasks.workgraph.audit` | (gateway) | Check the subtree hierarchy and return traversal, readiness, rollup and optional direct edges |
+| `tasks.completion.list` | (gateway) | Filter criteria by status and kind, retaining task-wide totals |
+| `tasks.completion.evaluate` | `cleo workgraph completion <taskId>` | Evaluate readiness without completing the task |
+| `tasks.completion.explain` | (gateway) | Summarize blockers and stale completion evidence |
 | `tasks.blockers` | `cleo blockers` | Blocked tasks and blocking chains |
 | `tasks.depends` | `cleo deps show <id>` (also `overview`, `cycles`) | Dependency graph |
 | `tasks.deps.validate`, `tasks.deps.tree` | `cleo deps …` | Dependency-graph validation / tree |
@@ -217,7 +224,8 @@ types named in `TasksOps`; this spec does not copy them.
 | `tasks.analyze` | `cleo analyze` | Leverage scoring and bottleneck detection |
 | `tasks.impact` | `cleo reason impact --change "<text>"` | Keyword-match tasks affected by a change (`change` required) |
 | `tasks.next` | `cleo next` | Next-work suggestions |
-| `tasks.plan` | `cleo plan` | Composite planning view |
+| `tasks.plan` | `cleo next --all` | Composite planning view |
+| `tasks.plans` | `cleo plan [<task, slug or words>]` | Open plans with state, progress, people, next step and goal, or the plans a query names |
 | `tasks.relates` | `cleo relates suggest` / `discover` | Related-task discovery |
 | `tasks.complexity.estimate` | `cleo complexity estimate <id>` | small / medium / large estimate |
 | `tasks.history` | `cleo history log` / `work` | Task audit and work history |
@@ -229,6 +237,18 @@ types named in `TasksOps`; this spec does not copy them.
 
 `cleo exists <id>` is a CLI verb that reads core directly; there is no
 `tasks.exists` dispatch operation.
+
+For `tasks.traverse` and `tasks.workgraph.audit`, pass a `limit` from 1 to 500.
+The traversal default is 100 nodes. Follow `pageInfo.nextCursor` on the
+traversal with the same scope. Use a frontier cursor with `tasks.frontier`.
+An audit checks the entire hierarchy even when the traversal page is small.
+
+Each graph read caps hierarchy violations and optional direct links separately
+at the traversal limit. Check `hierarchy.truncated`, `relationEdges.truncated`
+and the traversal’s `truncated` flag before treating those details as complete.
+The traversal also flags omitted edges to shared dependencies. Request a
+larger limit or narrow the root to inspect those details. Advisory links
+never add tasks to the dependency walk.
 
 ### 5.2 Mutate operations
 
@@ -262,12 +282,9 @@ There is no `tasks.retype` operation (§8.2).
 
 ### 5.3 Registered but not dispatched
 
-These ops appear in `TasksOps` and/or the operation registry but are absent
-from the handler's `QUERY_OPS` / `MUTATE_OPS`, so dispatch rejects them as
-unsupported: `tasks.completion.list`, `tasks.completion.evaluate`,
-`tasks.completion.explain`, `tasks.projection.repair`,
-`tasks.saga.migrate-containment`, and the registry-only `tasks.traverse`,
-`tasks.rollup`, `tasks.frontier`, `tasks.workgraph.audit`, `tasks.subscribe`.
+The task handler rejects `tasks.projection.repair`,
+`tasks.saga.migrate-containment` and `tasks.subscribe` as unary operations.
+The stream endpoint for `tasks.subscribe` is separate.
 
 ### 5.4 HTTP exposure
 
