@@ -797,6 +797,7 @@ export async function updateDocBySlug(
         // (append) or conflicts (non-append) instead of re-seeding over a
         // concurrent writer's landed edit.
         ...(baseSections !== undefined ? { baseSections } : {}),
+        ...(params.baseVersionUid !== undefined ? { baseVersionUid: params.baseVersionUid } : {}),
       };
       // T13881: the preview ROLLS BACK on the process-wide shared native handle,
       // so a write another in-process writer lands on that handle during its
@@ -945,6 +946,16 @@ export async function updateDocBySlug(
     if (!supersedes) {
       const { projectDocumentVersion } = await import('./projection.js');
       await projectDocumentVersion(projectRoot, successor?.slug ?? slug, attachedBy);
+    }
+    // T16726: the current text, confirmed by somebody who read it, settles its conflict.
+    if (
+      ref.docUid !== null &&
+      text !== null &&
+      params.baseVersionUid !== undefined &&
+      params.baseVersionUid === ref.headVersionUid
+    ) {
+      const { settleConduitDocConflict } = await import('../store/conduit-doc-history.js');
+      await settleConduitDocConflict(projectRoot, ref.docUid);
     }
     const { readDocHeadVersionUid } = await import('./fetch-result.js');
     const noopHead = await readDocHeadVersionUid(projectRoot, slug);
@@ -1365,6 +1376,17 @@ export async function updateDocBySlug(
                   `section '${c.sectionId}' (incoming version ${c.incomingVersionUid} kept in history; head keeps projection version ${c.projectionVersionUid})`,
               )
               .join('; '),
+        });
+      }
+      const { readDocHeadConflict } = await import('./fetch-result.js');
+      const undecided = (await readDocHeadConflict(projectRoot, slug))?.lastConflict;
+      if (undecided && projection.conflicts.length === 0) {
+        pushWarning({
+          // @sync-invariant none:input-shape the warning only names a conflict recorded earlier; the update is written
+          code: 'W_DOC_CONFLICT_OPEN',
+          message:
+            `slug '${slug}' still has an undecided conflict: version ${undecided.versionUid} holds a change the current text lacks. ` +
+            `Read it (\`cleo docs versions ${slug}\`), then write the text you want with \`--base-version-uid\` and the version you fetched.`,
         });
       }
       if (projection.leaseNotices.length > 0) {

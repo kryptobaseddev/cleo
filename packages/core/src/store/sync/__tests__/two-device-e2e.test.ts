@@ -58,6 +58,7 @@ import {
 } from '../../../cloud/secret-seal.js';
 import { DocsReadModel } from '../../../docs/docs-read-model.js';
 import { updateDocBySlug } from '../../../docs/docs-update.js';
+import { mergeDivergedDocs } from '../../../docs/merge-diverged.js';
 import { projectDocUpdateThroughSections } from '../../../docs/section-write-path.js';
 import { supersedeDoc } from '../../../docs/supersede.js';
 import { createMigratedStore } from '../../__tests__/migrated-store.js';
@@ -3049,6 +3050,245 @@ describe('docs reach a second device (T12919)', () => {
         text: doc('alpha from A', 'beta from C'),
         conflicts: 0,
       });
+    }, 120_000);
+  });
+
+  describe('a doc two devices changed before they synced keeps both changes (T16726)', () => {
+    const SLUG = 'gate-both';
+    const doc = (alpha: string, beta: string) =>
+      `# Gate doc\n\nintro\n\n## Alpha\n\n${alpha}\n\n## Beta\n\n${beta}\n`;
+    const since = () => new Date(0).toISOString();
+
+    async function edit(name: string, content: string, baseVersionUid?: string) {
+      vi.stubEnv('CLEO_DIR', join(dir, name, '.cleo'));
+      const out = await updateDocBySlug(join(dir, name), {
+        slug: SLUG,
+        content,
+        attachedBy: `agent-${name}`,
+        ...(baseVersionUid !== undefined ? { baseVersionUid } : {}),
+      });
+      vi.stubEnv('CLEO_DIR', undefined);
+      expect(out.ok, `${name}: ${JSON.stringify(out)}`).toBe(true);
+    }
+
+    async function merge(r: Replica, name: string) {
+      vi.stubEnv('CLEO_DIR', join(dir, name, '.cleo'));
+      const report = await mergeDivergedDocs(join(dir, name), r.db, STREAM, since());
+      vi.stubEnv('CLEO_DIR', undefined);
+      return report;
+    }
+
+    async function read(name: string) {
+      vi.stubEnv('CLEO_DIR', join(dir, name, '.cleo'));
+      const out = await new DocsReadModel({ projectRoot: join(dir, name) }).fetchDecoded(SLUG);
+      vi.stubEnv('CLEO_DIR', undefined);
+      return out.ok ? out.content : out;
+    }
+
+    const head = (r: Replica) =>
+      r.db
+        .prepare(
+          'SELECT head_version_uid AS uid, head_hlc, conflict_count AS conflicts, last_conflict_json AS last, updated_at FROM conduit_doc_heads',
+        )
+        .get() as { uid: string; conflicts: number; last: string | null };
+    const openOnHeads = (r: Replica) =>
+      listConflicts(r.db, { open: true, stream: STREAM }).filter(
+        (c) => c.table === 'conduit_doc_heads',
+      ).length;
+    const copyBytes = (from: string, to: string) =>
+      cpSync(join(dir, from, '.cleo', 'blobs'), join(dir, to, '.cleo', 'blobs'), {
+        recursive: true,
+      });
+
+    /** One doc on both devices, then an edit on each that the other has not seen. */
+    async function diverged(onA: string, onB: string) {
+      const { a, b } = await twoDevices();
+      const stream = fakeStream();
+      for (const r of [a, b]) uniqueDocIndexes(r.db);
+      const v0 = doc('alpha 0', 'beta 0');
+      addDoc(a.db, 'doc-1', sha(v0), SLUG, 'T1');
+      mkdirSync(join(dir, 'a', '.cleo', 'blobs', 'blobs'), { recursive: true });
+      writeFileSync(join(dir, 'a', '.cleo', 'blobs', 'blobs', sha(v0)), v0);
+      await edit('a', doc('alpha 1', 'beta 1'));
+      await push(a, stream);
+      await pull(b, stream);
+      await pull(a, stream);
+      copyBytes('a', 'b');
+      await edit('a', onA);
+      await edit('b', onB);
+      await push(a, stream);
+      await push(b, stream);
+      return { a, b, stream };
+    }
+
+    for (const first of ['a', 'b'] as const) {
+      it(`changes in different sections are both in the text on both devices, ${first} first`, async () => {
+        const { a, b, stream } = await diverged(
+          doc('alpha from A', 'beta 1'),
+          doc('alpha 1', 'beta from B'),
+        );
+        const both = { a, b };
+        const order = first === 'a' ? (['a', 'b'] as const) : (['b', 'a'] as const);
+        // Each merges on its own, before it has seen the other's merge.
+        for (const name of order) await pull(both[name], stream);
+        expect(await merge(both[order[0]], order[0])).toMatchObject({ waiting: 1 });
+        copyBytes('a', 'b');
+        copyBytes('b', 'a');
+        for (const name of order) {
+          expect(await merge(both[name], name)).toEqual({ merged: 1, conflicted: 0, waiting: 0 });
+        }
+        const before = new Set(listConflicts(a.db).map((c) => c.id));
+        for (const name of order) await push(both[name], stream);
+        for (const name of order) await pull(both[name], stream);
+        for (const name of order) await merge(both[name], name);
+        for (const [name, r] of Object.entries(both)) {
+          expect(await read(name), name).toBe(doc('alpha from A', 'beta from B'));
+          expect(head(r).conflicts, name).toBe(0);
+          expect(openOnHeads(r), name).toBe(0);
+          expect(r.db.prepare('PRAGMA foreign_key_check').all(), name).toEqual([]);
+          expect(
+            r.db
+              .prepare(
+                'SELECT count(*) AS n FROM docs_attachment_refs r JOIN docs_attachments d ON d.id = r.attachment_id WHERE d.slug = ?',
+              )
+              .get(SLUG),
+            name,
+          ).toEqual({ n: 1 });
+        }
+        expect(head(b)).toEqual(head(a));
+        // Two devices that made one merge each wrote one thing: nothing new to decide.
+        expect(
+          listConflicts(a.db)
+            .filter((c) => !before.has(c.id))
+            .map((c) => [c.kind, c.table, c.columns, c.local, c.incoming, c.resolution]),
+        ).toEqual([]);
+        expect(contentChecksums(b.db).conduit_attachment_versions).toBe(
+          contentChecksums(a.db).conduit_attachment_versions,
+        );
+      }, 120_000);
+
+      it(`a section both changed keeps one text and names the other version, ${first} first`, async () => {
+        const { a, b, stream } = await diverged(
+          doc('alpha from A', 'beta from A'),
+          doc('alpha from B', 'beta 1'),
+        );
+        const both = { a, b };
+        const order = first === 'a' ? (['a', 'b'] as const) : (['b', 'a'] as const);
+        for (const name of order) await pull(both[name], stream);
+        copyBytes('a', 'b');
+        copyBytes('b', 'a');
+        const lost = a.db
+          .prepare(
+            "SELECT uid FROM conduit_attachment_versions WHERE author_agent_id = 'agent-a' ORDER BY version_number DESC LIMIT 1",
+          )
+          .get() as { uid: string };
+        for (let round = 0; round < 2; round++) {
+          for (const name of order) await merge(both[name], name);
+          for (const name of order) await push(both[name], stream);
+          for (const name of order) await pull(both[name], stream);
+        }
+        for (const [name, r] of Object.entries(both)) {
+          // B wrote later: its Alpha is shown, and A's change of Beta is in.
+          expect(await read(name), name).toBe(doc('alpha from B', 'beta from A'));
+          expect(head(r).conflicts, name).toBe(1);
+          expect(JSON.parse(head(r).last ?? 'null'), name).toMatchObject({ versionUid: lost.uid });
+          expect(openOnHeads(r), name).toBeGreaterThan(0);
+        }
+        expect(head(b)).toEqual(head(a));
+      }, 120_000);
+    }
+
+    it('a settled conflict closes on both devices, and a third edit made meanwhile stays', async () => {
+      const { a, b, stream } = await diverged(
+        doc('alpha from A', 'beta 1'),
+        doc('alpha from B', 'beta 1'),
+      );
+      const settleBoth = async () => {
+        for (const r of [a, b]) await pull(r, stream);
+        copyBytes('a', 'b');
+        copyBytes('b', 'a');
+        await merge(a, 'a');
+        await merge(b, 'b');
+        for (const r of [a, b]) await push(r, stream);
+      };
+      await settleBoth();
+      await settleBoth();
+      const shown = head(a).uid;
+      expect(head(a)).toMatchObject({ conflicts: 1 });
+      const other = listConflicts(a.db, { open: true }).find((c) =>
+        c.columns.includes('head_version_uid'),
+      );
+      expect(() =>
+        resolveConflictKeeping(a.db, 'project', other?.id ?? 0, 'theirs', new Date().toISOString()),
+      ).toThrow(/would drop every change made since/);
+      // A settles while B, who has not seen that, changes the other section.
+      await edit('b', doc('alpha from B', 'beta, a third edit'));
+      expect(head(b)).toMatchObject({ conflicts: 1 });
+      await edit('a', doc('alpha settled', 'beta 1'), shown);
+      expect(head(a)).toMatchObject({ conflicts: 0, last: null });
+      for (const r of [a, b]) await push(r, stream);
+      for (let round = 0; round < 3; round++) await settleBoth();
+      for (const [name, r] of Object.entries({ a, b })) {
+        expect(await read(name), name).toBe(doc('alpha settled', 'beta, a third edit'));
+        expect(head(r).conflicts, name).toBe(0);
+        expect(openOnHeads(r), name).toBe(0);
+      }
+      expect(head(b)).toEqual(head(a));
+    }, 120_000);
+
+    it('a section moved on one device and edited on the other keeps both', async () => {
+      const moved = '# Gate doc\n\nintro\n\n## Beta\n\nbeta 1\n\n## Alpha\n\nalpha 1\n';
+      const { a, b, stream } = await diverged(moved, doc('alpha from B', 'beta 1'));
+      for (const r of [a, b]) await pull(r, stream);
+      copyBytes('a', 'b');
+      copyBytes('b', 'a');
+      for (const [name, r] of Object.entries({ a, b })) {
+        await merge(r, name);
+        expect(await read(name), name).toBe(moved.replace('alpha 1', 'alpha from B'));
+        expect(head(r).conflicts, name).toBe(0);
+      }
+    }, 120_000);
+
+    it('a device that only receives the merge, as an older CLEO does, shows the same text', async () => {
+      const { a, b, stream } = await diverged(
+        doc('alpha from A', 'beta 1'),
+        doc('alpha 1', 'beta from B'),
+      );
+      await pull(a, stream);
+      copyBytes('b', 'a');
+      await merge(a, 'a');
+      await push(a, stream);
+      await pull(b, stream);
+      copyBytes('a', 'b');
+      expect(head(b)).toEqual(head(a));
+      expect(await read('b')).toBe(doc('alpha from A', 'beta from B'));
+    }, 120_000);
+
+    it('an edit made on top of one merge is not undone by the same merge made later elsewhere', async () => {
+      const { a, b, stream } = await diverged(
+        doc('alpha from A', 'beta 1'),
+        doc('alpha 1', 'beta from B'),
+      );
+      for (const r of [a, b]) await pull(r, stream);
+      copyBytes('a', 'b');
+      copyBytes('b', 'a');
+      await merge(a, 'a');
+      await edit('a', doc('alpha from A', 'beta after the merge'));
+      await push(a, stream);
+      await merge(b, 'b');
+      await push(b, stream);
+      for (let round = 0; round < 2; round++) {
+        for (const r of [a, b]) await pull(r, stream);
+        copyBytes('a', 'b');
+        copyBytes('b', 'a');
+        await merge(a, 'a');
+        await merge(b, 'b');
+        for (const r of [a, b]) await push(r, stream);
+      }
+      for (const name of ['a', 'b']) {
+        expect(await read(name), name).toBe(doc('alpha from A', 'beta after the merge'));
+      }
+      expect(head(b)).toEqual(head(a));
     }, 120_000);
   });
 

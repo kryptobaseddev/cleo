@@ -64,6 +64,7 @@ import {
   rebaseSectionCrdtStates,
   rebuildConduitAttachmentContributors,
   resolveConduitDocUid,
+  settleConduitDocConflict,
   type UpsertConduitDocHeadResult,
   upsertConduitDocHead,
   withConduitDocWriteTransaction,
@@ -93,6 +94,9 @@ import {
  * its session without renew).
  */
 export const SECTION_LEASE_TTL_SECONDS = 60;
+
+/** How the version of an edit that could not be merged on this device describes itself (T13595). */
+export const LOCAL_CONFLICT_SUMMARY = 'concurrent non-append edit on ';
 
 /** Input for {@link projectDocUpdateThroughSections}. */
 export interface ProjectDocUpdateInput {
@@ -136,6 +140,12 @@ export interface ProjectDocUpdateInput {
    * behavior.
    */
   readonly baseSections?: readonly string[] | null;
+  /**
+   * The version the caller read and edited. When it still is the head, the text
+   * written settles the doc's recorded conflict; a version that arrived
+   * meanwhile leaves the conflict open (T16726).
+   */
+  readonly baseVersionUid?: string;
   /** Optional change summary for the version row. */
   readonly changeSummary?: string;
 }
@@ -242,7 +252,7 @@ function mintHeadHlc(headHlc: string | null, wallMs: number = Date.now()): strin
  * @param text - The text to count.
  * @returns The token count.
  */
-function countTokens(text: string): number {
+export function countTokens(text: string): number {
   return text.split(/\s+/).filter((w) => w.length > 0).length;
 }
 
@@ -293,7 +303,7 @@ async function sectionLandedBefore(
 }
 
 /** A version's sections in document order; `null` when its bytes are not readable here, or not text. */
-function versionSectionTexts(
+export function versionSectionTexts(
   projectRoot: string,
   version: ConduitAttachmentVersionRow,
 ): string[] | null {
@@ -314,7 +324,7 @@ function versionSectionTexts(
  * @param contentHash - SHA-256 of `text` (its blob-store address).
  * @param text - The merged text the key addresses.
  */
-function writeMergedBlob(
+export function writeMergedBlob(
   projectRoot: string,
   storageKey: string,
   contentHash: string,
@@ -783,7 +793,7 @@ async function projectDocUpdate(
           compressedSize: Buffer.byteLength(input.content, 'utf-8'),
           tokens: countTokens(input.content),
           changeType: 'patch',
-          changeSummary: `concurrent non-append edit on ${conflictedSections.join(', ')} — conflict recorded, not merged`,
+          changeSummary: `${LOCAL_CONFLICT_SUMMARY}${conflictedSections.join(', ')} — conflict recorded, not merged`,
           sectionsModified: conflictedSections,
           tokensAdded: countTokens(input.content),
         });
@@ -810,6 +820,14 @@ async function projectDocUpdate(
         await rebaseSectionCrdtStates(projectRoot, docUid, previousHeadUid, version.uid);
       }
       await rebuildConduitAttachmentContributors(projectRoot, docUid);
+      if (
+        input.baseVersionUid !== undefined &&
+        input.baseVersionUid === previousHeadUid &&
+        head.advanced &&
+        conflictedSections.length === 0
+      ) {
+        await settleConduitDocConflict(projectRoot, docUid);
+      }
 
       const result: ProjectDocUpdateResult = {
         docUid,

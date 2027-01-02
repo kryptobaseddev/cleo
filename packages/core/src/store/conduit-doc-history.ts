@@ -125,7 +125,7 @@ export type SectionCrdtStateRow = typeof sectionCrdtStates.$inferSelect;
 export interface ConduitDocHeadConflict {
   /** The losing head's version uid. */
   readonly versionUid: string;
-  /** The losing head's HLC. */
+  /** The losing head's HLC; of a conflict sync found, that of the head it lost to (T16726). */
   readonly hlc: string;
   /** ISO-8601 instant the conflict was recorded. */
   readonly recordedAt: string;
@@ -734,6 +734,15 @@ export interface AppendConduitAttachmentVersionInput {
   /** Tokens added / removed by this version. */
   readonly tokensAdded?: number;
   readonly tokensRemoved?: number;
+  /**
+   * Identity of a version every device derives alike (a merge of two synced
+   * versions, T16726): one row wherever it is made. Omit for an edit.
+   */
+  readonly derived?: {
+    readonly uid: string;
+    readonly versionNumber: number;
+    readonly createdAt: string;
+  };
 }
 
 /**
@@ -765,7 +774,7 @@ export async function appendConduitAttachmentVersion(
     .where(eq(conduitAttachmentVersions.attachmentUid, input.attachmentUid))
     .orderBy(desc(conduitAttachmentVersions.versionNumber))
     .get();
-  const id = randomUUID();
+  const id = input.derived?.uid ?? randomUUID();
   await db
     .insert(conduitAttachmentVersions)
     .values({
@@ -773,6 +782,7 @@ export async function appendConduitAttachmentVersion(
       attachmentUid: input.attachmentUid,
       parentVersionUid: input.parentVersionUid,
       versionNumber: (latest?.versionNumber ?? 0) + 1,
+      ...(input.derived ?? {}),
       authorAgentId: input.authorAgentId,
       changeType: input.changeType ?? 'patch',
       ...(input.patchText !== undefined ? { patchText: input.patchText } : {}),
@@ -785,7 +795,7 @@ export async function appendConduitAttachmentVersion(
       sectionsModified: JSON.stringify(input.sectionsModified ?? []),
       tokensAdded: input.tokensAdded ?? 0,
       tokensRemoved: input.tokensRemoved ?? 0,
-      createdAt: new Date().toISOString(),
+      createdAt: input.derived?.createdAt ?? new Date().toISOString(),
     })
     .run();
   const row = await db
@@ -1234,6 +1244,67 @@ export async function upsertConduitDocHead(
       head.headVersionUid !== input.headVersionUid && head.lastConflictJson !== null,
     head,
   };
+}
+
+/**
+ * Take the undecided conflict off a doc: somebody who read the current version
+ * wrote, or confirmed, its text (T16726). The other version stays in the history.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param attachmentUid - The doc's immutable uid.
+ */
+// @sync-invariant docs.head.max-hlc only the recorded conflict is cleared, by a writer who named the current head as the base; the head does not move
+export async function settleConduitDocConflict(
+  projectRoot: string,
+  attachmentUid: string,
+): Promise<void> {
+  const db = await getDb(projectRoot);
+  await db
+    .update(conduitDocHeads)
+    .set({ conflictCount: 0, lastConflictJson: null, updatedAt: new Date().toISOString() })
+    .where(
+      and(
+        eq(conduitDocHeads.attachmentUid, attachmentUid),
+        sql`${conduitDocHeads.conflictCount} > 0`,
+      ),
+    )
+    .run();
+}
+
+/**
+ * Move a doc's head to the merge of two synced versions, or to the version that
+ * already builds on the head (T16726). Every value is the same on every device
+ * that makes the move, so two devices that both make it write one and the same
+ * change and not a new conflict.
+ *
+ * @param projectRoot - Absolute path to the CLEO project root.
+ * @param input - The new head, its HLC and time, and the version whose change
+ *   the head does not hold, when there is one.
+ */
+// @sync-invariant docs.head.max-hlc the caller read the head in the same transaction and passes an HLC above it; a section both sides changed is recorded as a conflict
+export async function moveConduitDocHead(
+  projectRoot: string,
+  input: UpsertConduitDocHeadInput & {
+    readonly at: string;
+    readonly conflict?: ConduitDocHeadConflict;
+  },
+): Promise<void> {
+  const db = await getDb(projectRoot);
+  await db
+    .update(conduitDocHeads)
+    .set({
+      headVersionUid: input.headVersionUid,
+      headHlc: input.headHlc,
+      updatedAt: input.at,
+      ...(input.conflict
+        ? {
+            conflictCount: sql`${conduitDocHeads.conflictCount} + 1`,
+            lastConflictJson: JSON.stringify(input.conflict),
+          }
+        : {}),
+    })
+    .where(eq(conduitDocHeads.attachmentUid, input.attachmentUid))
+    .run();
 }
 
 /**
