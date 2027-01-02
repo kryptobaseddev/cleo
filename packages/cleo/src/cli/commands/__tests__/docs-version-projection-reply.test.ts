@@ -1,10 +1,14 @@
 /**
  * T16080: a graph projection that failed after `cleo docs update` is on the printed reply,
  * and `docs remove` by content hash can be repeated to finish a failed graph step.
+ * T16754: an update is compared with the document's current text.
  *
  * @task T16080
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DocsListResult } from '@cleocode/contracts/operations/docs';
 import { readAuditLog } from '@cleocode/core/docs/docs-audit';
 import { createAttachmentStore } from '@cleocode/core/store/attachment-store';
 import { getNativeDb } from '@cleocode/core/store/sqlite';
@@ -76,6 +80,66 @@ it('a failed projection is a warning on a successful docs update reply', async (
   expect(reply.data?.changed).toBe(true);
   const warning = reply.meta?.warnings?.find((w) => w.code === 'W_DOC_GRAPH_PROJECTION_FAILED');
   expect(warning?.message).toContain('edge fault');
+});
+
+it('docs update back to the first text is kept after the document had the text of another one (T16754)', async () => {
+  const docs = async <T>(...rawArgs: string[]): Promise<T> => {
+    stdout = [];
+    await runCommand(docsCommand, { rawArgs });
+    const line = stdout
+      .join('')
+      .split('\n')
+      .find((text) => text.startsWith('{'));
+    const reply = JSON.parse(line ?? '{}') as { success?: boolean; data?: T };
+    expect(reply.success, line).toBe(true);
+    return reply.data as T;
+  };
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+  const first = '# Courier cutoff\n\nParcels leave at noon.\n';
+  const other = '# Printer setup\n\nInstall the driver first.\n';
+  const add = (owner: string, slug: string, content: string) =>
+    docs<{ attachmentId: string }>(
+      ...['add', owner, '--content', content, '--slug', slug, '--type', 'note'],
+    );
+  const update = (content: string) =>
+    docs<{ changed: boolean; sha256: string; previousSha256: string }>(
+      ...['update', 'courier', '--content', content],
+    );
+  /** What fetch, list (by task and project-wide) and the store say of a document. */
+  const expectDoc = async (slug: string, owner: string, text: string, id: string) => {
+    expect(await docs('fetch', slug)).toMatchObject({ content: text });
+    for (const scope of [['--task', owner], ['--project']]) {
+      const { attachments } = await docs<DocsListResult>('list', ...scope, '--limit', '0');
+      expect(attachments.filter((doc) => doc.slug === slug)).toMatchObject([
+        { sha256: sha(text), ownerId: owner },
+      ]);
+    }
+    const store = createAttachmentStore();
+    expect((await store.getExtras(id, env.tempDir))?.slug).toBe(slug);
+    expect(await store.listRefs(id, env.tempDir)).toEqual([{ ownerType: 'task', ownerId: owner }]);
+  };
+
+  const courier = (await add('T100', 'courier', first)).attachmentId;
+  const printer = (await add('T200', 'printer', other)).attachmentId;
+  expect(await update(other)).toMatchObject({ changed: true, sha256: sha(other) });
+
+  // The text it has now: nothing to change, although its own row holds the first text.
+  const same = { changed: false, sha256: sha(other), previousSha256: sha(other) };
+  expect(await update(other)).toMatchObject(same);
+  await expectDoc('courier', 'T100', other, courier);
+  await expectDoc('printer', 'T200', other, printer);
+
+  const back = { changed: true, sha256: sha(first), previousSha256: sha(other) };
+  expect(await update(first)).toMatchObject(back);
+  await expectDoc('courier', 'T100', first, courier);
+  await expectDoc('printer', 'T200', other, printer);
+  for (const [slug, owner, text] of [
+    ['courier', 'T100', first],
+    ['printer', 'T200', other],
+  ] as const) {
+    await docs('publish', slug, '--for', owner, '--attachment', slug, '--to', `${slug}.md`);
+    expect(readFileSync(join(env.tempDir, `${slug}.md`), 'utf8')).toBe(text);
+  }
 });
 
 it('docs remove by content hash finishes a failed graph step when repeated', async () => {

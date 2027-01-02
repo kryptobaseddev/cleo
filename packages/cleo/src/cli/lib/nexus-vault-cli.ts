@@ -33,6 +33,7 @@ import type {
   NexusAccountErrorCode,
 } from '@cleocode/contracts';
 import type { SyncDisableResult } from '@cleocode/core/cloud/nexus-sync-switch.js';
+import type { VaultReplacement } from '@cleocode/core/cloud/nexus-vault.js';
 import { shellQuote } from '@cleocode/core/lib/shell-quote';
 import { describeSyncDisabled } from '@cleocode/core/store/sync/disable.js';
 import { failNexus, nexusApiUrlArg } from './nexus-account-cli.js';
@@ -85,7 +86,7 @@ function activityLimitArg(args: Args): number | undefined {
 }
 
 /**
- * `cleo cloud push [--scope] [--force] [--hold]`.
+ * `cleo cloud push [--scope] [--force] [--hold] [--confirm-missing]`.
  *
  * @param args - Parsed args.
  */
@@ -97,6 +98,7 @@ export async function runCloudPush(args: Args): Promise<void> {
         ...common(args, 'cloud.push'),
         force: args['force'] === true,
         hold: args['hold'] === true,
+        confirmMissing: args['confirm-missing'] === true,
       }),
     (r) =>
       r.status === 'up-to-date'
@@ -215,7 +217,9 @@ export async function runCloudSync(args: Args): Promise<void> {
           ),
           {
             code: 'E_SYNC_STREAM_FAILED' satisfies NexusAccountErrorCode,
-            fix: 'nothing after the failure was applied on that stream; run `cleo cloud sync` again, and if it fails the same way report the reason',
+            fix:
+              failed.find((st) => st.fix !== undefined)?.fix ??
+              'nothing after the failure was applied on that stream; run `cleo cloud sync` again, and if it fails the same way report the reason',
             publicDetails: { streams: result.streams, warnings: result.warnings },
           },
         );
@@ -302,6 +306,24 @@ async function restoreProjectId(args: Args): Promise<string | undefined> {
   return resolved.projectId;
 }
 
+/** Say what a pull or restore replaces, before it does (T16797). */
+function tellReplacement(what: VaultReplacement): void {
+  const { snapshot, unsent, only } = what;
+  const by = [snapshot.deviceName, snapshot.createdAt].filter((x) => x !== null).join(', ');
+  const kept =
+    unsent === 0
+      ? ''
+      : ` ${unsent === null ? 'Changes' : `${unsent} change(s)`} that were not sent yet will be in that backup only.`;
+  const replaced = only
+    ? `${only.count} file(s) or database(s) of the ${what.scope} store in ${what.target} with newer ones (${only.named}), from`
+    : `the ${what.scope} store in ${what.target} (tasks, files, databases) with`;
+  process.stderr.write(
+    terminalSafe(
+      `Replacing ${replaced} snapshot ${snapshot.checkpointId}${by ? ` (${by})` : ''}. A backup of this store is made first.${kept} Until it is done, other cleo commands ${what.scope === 'global' ? 'of every project' : 'in this project'} wait, then refuse.`,
+    ) + '\n',
+  );
+}
+
 async function runCloudRestoreLike(
   args: Args,
   operation: string,
@@ -319,6 +341,16 @@ async function runCloudRestoreLike(
         force: args['force'] === true,
         confirmSignedOut: confirmSignedOut(args['accept-signed-out-devices'] === true),
         onSignedOutCheck: tellSignedOutCheck,
+        onReplace: tellReplacement,
+        // The warm daemon keeps the stores it answered for open; the next command starts a new one.
+        releaseStore: async () => {
+          const { stopped } = await (await import('../warm/lifecycle.js')).stopWarmDaemon();
+          if (stopped) {
+            process.stderr.write(
+              'Ended the warm daemon, which can hold this store. A command it was answering, for this or another project, may fail; run that again.\n',
+            );
+          }
+        },
         ...(mode === 'restore' && checkpointId !== undefined ? { checkpointId } : {}),
         ...(mode === 'restore' && projectId !== undefined ? { projectId } : {}),
         ...(mode === 'restore' && into !== undefined ? { into } : {}),
@@ -714,17 +746,28 @@ export async function runCloudConflicts(args: Args): Promise<void> {
         ...(stream !== undefined ? { stream } : {}),
       }),
     (r) =>
-      r.conflicts.length === 0
-        ? `No ${args.all === true ? '' : 'open '}sync conflicts (${r.total} recorded).`
-        : [
-            `${r.open} open of ${r.total} sync conflict(s):`,
-            ...r.conflicts.flatMap((c) => [
-              `  #${c.id} ${c.kind} ${c.table}/${terminalSafe(c.humanId ?? c.uid)}${c.rule ? ` ${c.rule}` : ''}: ${c.resolution}${c.resolvedAt ? ' (resolved)' : ''}, from ${c.deviceId ? who(c.deviceName, c.deviceId) : c.origin} at ${c.opHlc}${c.localHlc ? ` (local ${c.localHlc})` : ''}`,
-              ...c.fields.map(
-                (f) =>
-                  `      ${f.column}: ${f.withheld ? '(secret, withheld)' : `theirs ${c.opKnown ? conflictValue(f.theirs) : '(op pruned)'}, mine ${conflictValue(f.mine)}`}`,
+      [
+        ...(r.conflicts.length === 0
+          ? [`No ${args.all === true ? '' : 'open '}sync conflicts (${r.total} recorded).`]
+          : [
+              `${r.open} open of ${r.total} sync conflict(s):`,
+              ...r.conflicts.flatMap((c) => [
+                `  #${c.id} ${c.kind} ${c.table}/${terminalSafe(c.humanId ?? c.uid)}${c.rule ? ` ${c.rule}` : ''}: ${c.resolution}${c.resolvedAt ? ' (resolved)' : ''}, from ${c.deviceId ? who(c.deviceName, c.deviceId) : c.origin} at ${c.opHlc}${c.localHlc ? ` (local ${c.localHlc})` : ''}`,
+                ...c.fields.map(
+                  (f) =>
+                    `      ${f.column}: ${f.withheld ? '(secret, withheld)' : `theirs ${c.opKnown ? conflictValue(f.theirs) : '(op pruned)'}, mine ${conflictValue(f.mine)}`}`,
+                ),
+              ]),
+            ]),
+        ...(r.oldReopens.length === 0
+          ? []
+          : [
+              'Waiting changes that sync will refuse (reopened before v2026.12.25; the refused values stay in the conflict records):',
+              ...r.oldReopens.map(
+                (o) =>
+                  `  ${terminalSafe(o.taskId ?? o.uid)} (${o.source}): ${o.reopens} reopen(s), ${o.evidence} evidence change(s)`,
               ),
             ]),
-          ].join('\n'),
+      ].join('\n'),
   );
 }

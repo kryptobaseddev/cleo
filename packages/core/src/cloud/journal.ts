@@ -135,6 +135,29 @@ function uploaderFor(fetchImpl: FetchLike): Uploader {
 }
 
 /**
+ * The error code an object store gives in its XML answer (`NoSuchKey`), or undefined. A proxy, a
+ * captive portal or a wrong URL answers 404 as well, and not with such a code.
+ */
+async function storeErrorCode(res: Response): Promise<string | undefined> {
+  const reader = res.body?.getReader();
+  if (!reader) return undefined;
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    while (text.length < 4096) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // An answer that breaks off says nothing more.
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return /<Error>[\s\S]*?<Code>(\w+)<\/Code>/.exec(text)?.[1];
+}
+
+/**
  * Stream `url` chunk by chunk: https only, no redirects, and it stops reading (and refuses) once
  * more than `maxBytes` arrive. The streaming form of {@link cappedDownloader}, for blobs too large
  * to hold whole (a vault snapshot over 2 GiB, T14977).
@@ -143,6 +166,8 @@ function uploaderFor(fetchImpl: FetchLike): Uploader {
  * @param url - The blob URL.
  * @param maxBytes - The most bytes to read.
  * @returns The body's chunks.
+ * @throws {NexusError} `E_BLOB_MISSING` for every failed download, with its HTTP status and, when the
+ *   object store itself answered, its code as `details.storeCode`.
  */
 export async function* cappedStream(
   fetchImpl: FetchLike,
@@ -152,8 +177,16 @@ export async function* cappedStream(
   if (!isSecureUrl(url)) throw refuse('E_PROTOCOL', 'payload', 'download URL must be https');
   const abort = new AbortController();
   const res = await fetchImpl(url, { redirect: 'error', signal: abort.signal });
-  if (!res.ok)
-    throw new NexusError('E_BLOB_MISSING', `download failed: HTTP ${res.status}`, res.status, null);
+  if (!res.ok) {
+    const storeCode = await storeErrorCode(res);
+    throw new NexusError(
+      'E_BLOB_MISSING',
+      `download failed: HTTP ${res.status}${storeCode ? ` (${storeCode})` : ''}`,
+      res.status,
+      null,
+      storeCode ? { storeCode } : undefined,
+    );
+  }
   const tooLarge = () => {
     abort.abort();
     return refuse(
@@ -649,6 +682,8 @@ export class Journal {
        * a crash by this id, T13302). A fresh uuidv7 when absent.
        */
       checkpointId?: string;
+      /** The parts this snapshot has less of on purpose ({@link CreateCheckpointRequest}); not signed. */
+      meansToDrop?: readonly string[];
     },
   ): Promise<Checkpoint> {
     const { streamId, replicaId, deviceId } = this.o;
@@ -705,6 +740,7 @@ export class Journal {
     const res = await this.write('POST', `${this.base}/checkpoints`, CreateCheckpointResult, {
       ...body,
       signature,
+      ...(args.meansToDrop?.length ? { meansToDrop: args.meansToDrop } : {}),
     });
     if (res.checkpoint.checkpointId !== checkpointId || res.checkpoint.signature !== signature) {
       throw refuse('E_PROTOCOL', 'payload', 'the server recorded a different checkpoint');

@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import type { BrainMemorySearchResult } from '../brain-search.js';
 import {
+  isWeakMatch,
   RECENCY_HALF_LIFE_DAYS,
   rankFtsAcrossTables,
   recencyWeight,
@@ -33,6 +34,18 @@ function fts(rows: {
     observations: (rows.observations ?? []).map((r) => ({ title: r.id, narrative: '', ...r })),
   } as BrainMemorySearchResult;
 }
+
+describe('isWeakMatch (T16268, T16150)', () => {
+  it('marks partial hits without the one word of the subject, and nothing else of one word', () => {
+    expect(isWeakMatch(['caching'], 0, true)).toBe(true);
+    expect(isWeakMatch(['caching'], 1, true)).toBe(false);
+    // A whole match, or one that a link led to.
+    expect(isWeakMatch(['caching'], 0, false)).toBe(false);
+    expect(isWeakMatch([], 0, true)).toBe(false);
+    expect(isWeakMatch(['evening', 'ferry', 'charge'], 2, true)).toBe(false);
+    expect(isWeakMatch(['evening', 'ferry', 'charge'], 1, true)).toBe(true);
+  });
+});
 
 describe('recencyWeight (T13948)', () => {
   it('is 1 now, halves its bonus per half-life, and never drops below 0.5', () => {

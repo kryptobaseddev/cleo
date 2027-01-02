@@ -1,7 +1,7 @@
 ---
 name: ct-documentor
 description: Documentation coordinator with CLEO style guide compliance. Routes every canonical-doc write (spec, adr, research, handoff, note, llm-readme) through the docs SSoT via `cleo docs add` / `cleo docs publish` / `cleo docs fetch` — never raw filesystem writes. Carries the CLEO writing and review guides as references and coordinates ct-spec-writer and ct-adr-recorder. Use when creating or updating documentation files, consolidating scattered documentation, or validating documentation against style standards. Triggers on documentation tasks, doc update requests, or style guide compliance checks.
-version: 3.54.0
+version: 3.57.0
 protocol: null
 dependencies:
   - ct-spec-writer
@@ -16,7 +16,7 @@ compatibility:
   - gemini-cli
 license: MIT
 metadata:
-  version: 3.54.0
+  version: 3.57.0
   tier: core
   install: harness
   covers:
@@ -112,7 +112,8 @@ with the valid list. A gone row that is its blob's only reference is archived
 into the doc an in-sync sibling row of its stream publishes; a mirror
 `cleo docs modernize` merged or deleted has no such sibling, so name the doc:
 `cleo docs doctor --only publication-ledger-drift --apply --publication <path> --archive-into <slug>`
-archives the blob and the next run prunes the row (T14651). The named doc may
+archives the blob and the next run prunes the row (T14651). `--only returned-text` puts the name of a doc
+that went back to an earlier text on the row of that text again; `cleo upgrade` does it by itself (T16705). The named doc may
 belong to another owner than the row (a merge folds a mirror into another doc);
 an alias resolves to its live slug, and a superseded or unknown doc is refused.
 `W_DOCS_MODERNIZE_PUBLICATION_KEPT` prints that command for each kept row, with
@@ -132,6 +133,13 @@ marked `older` and stands last; `revisionOf` names the current doc. For a word, 
 are optional. The local CLI reads the named registered project without
 upgrading it. Use its unique ID if the name is ambiguous. The owner filter
 applies before ranking. A missing project fails the query.
+
+The list leaves out a document's copy in the blob store when a row of the same owner shows
+that text under the document's name; a name that opened the copy still does (`cleo docs fetch`).
+`cleo docs remove <id> --from <OWNER-ID>` takes the document, its earlier versions
+(`versionsRemoved`) and those copies from that owner. A version only this owner had goes to an
+owner who still has the document. It deletes no stored bytes: `blobPurged` is always false, and
+`bytes` says whether they are kept, whether `docs fetch <sha256>` still finds them, and why.
 
 ---
 
@@ -768,11 +776,15 @@ with `--new-because "<why>"`; the reason is ALWAYS logged.
 cleo docs publish --for T1234 --to docs/feature-x.md
 ```
 
+This publishes the only document of the task. When the task has several, the
+command refuses and lists their names; name the one you mean:
+`cleo docs publish <slug> --for T1234 --to docs/feature-x.md`.
+
 Atomic tmp-then-rename. The published file ships in the next commit; the
 SSoT blob remains canonical and continues to track future versions.
 
 `--to` must resolve under the project root or inside a registered worktree at
-the project's canonical CLEO location (`<cleoHome>/worktrees/<hash>/<name>`,
+the project's canonical CLEO location (`~/Worktrees.noindex/<project>/<name>`,
 any name); anything else is refused with `E_VALIDATION_ERROR` and nothing is
 created. Run from such a worktree, a relative `--to` lands in that worktree, not
 the root checkout, and the publication ledger records the repo-relative path
@@ -823,7 +835,7 @@ retrieval becomes impossible. Migrate every doc-type write to
 ## Worktree-Aware Routing (T10389 / ADR-068 amendment §3.1)
 
 When running from an agent-spawned worktree (e.g. under
-`~/.local/share/cleo/worktrees/<hash>/<task>/`), `cleo docs add` and
+`~/Worktrees.noindex/<project>/<taskId>/`), `cleo docs add` and
 `cleo changeset add` automatically route the SSoT write back to the
 canonical project root. The bytes land in the MAIN repo's SSoT — never
 inside the worktree.
@@ -831,7 +843,7 @@ inside the worktree.
 You can pass file paths relative to the worktree cwd as usual:
 
 ```bash
-cd ~/.local/share/cleo/worktrees/<hash>/<task>/
+cd ~/Worktrees.noindex/<project>/<taskId>/
 cleo docs add T10389 docs/note.md --slug t10389-investigation --type note
 # stderr: [T10389] routing SSoT write from worktree cwd <...> → canonical project root <...>
 ```
@@ -1070,7 +1082,7 @@ Record it with `cleo manifest append --entry '<entry JSON>'` (the flat manifest 
 - [ ] `/ct-adr-recorder` invoked when promoting consensus → ADR
 - [ ] `references/reviewing.md` applied for quality validation
 - [ ] Anti-duplication checklist verified
-- [ ] Output file written with "Files NOT Created" section
+- [ ] Output recorded on the task with "Files NOT Created" section
 - [ ] Manifest entry appended
 - [ ] Task completed via `cleo complete`
 

@@ -1,5 +1,5 @@
 /**
- * The server half of a rebind at head (T13278; contract v2.28 E31, journal
+ * The server half of a rebind (T13278; contract v2.28 E31, journal
  * spec §3.5 D5): attach the successor, record it in the link, retire the old
  * replica with a signature the server can check, then clear the pending
  * rebind. A refusal keeps it pending.
@@ -19,7 +19,12 @@ import {
 } from '../../store/dual-scope-db.js';
 import { setSyncFlag } from '../../store/sync/flags.js';
 import { type PendingRebind, pendingRebind, REBIND_PENDING_KEY } from '../../store/sync/rebind.js';
-import { recordRetirement, retiredReplicas } from '../../store/sync/retire.js';
+import {
+  confirmRetirements,
+  queueRetireTxn,
+  recordRetirement,
+  retiredReplicas,
+} from '../../store/sync/retire.js';
 import { generateEd25519, verifyEd25519 } from '../crypto.js';
 import { NexusError } from '../http.js';
 import { nexusLinkPath, readNexusProjectLink } from '../nexus-link.js';
@@ -111,7 +116,8 @@ function linkProject(): void {
 }
 
 /** A connection whose raw client records each call and answers like the server. */
-function fakeConn(fail?: { path: RegExp; err: NexusError }) {
+function fakeConn(fail?: { path: RegExp; err: NexusError; once?: boolean }) {
+  let failures = 0;
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
   return {
     calls,
@@ -126,7 +132,10 @@ function fakeConn(fail?: { path: RegExp; err: NexusError }) {
         body?: unknown,
       ): Promise<T> => {
         calls.push({ method, path, body });
-        if (fail?.path.test(path)) throw fail.err;
+        if (fail?.path.test(path) && !(fail.once && failures > 0)) {
+          failures += 1;
+          throw fail.err;
+        }
         const answer = path.endsWith('/retirements')
           ? {
               retirement: {
@@ -215,6 +224,72 @@ describe('completeServerRebind (T13278)', () => {
     });
     expect(pendingRebind(db)).toEqual(PENDING);
     expect(retiredReplicas(db, STREAM).has(FROM)).toBe(false);
+  });
+
+  it('takes the head the server names, for a segment whose answer was lost (T16747)', async () => {
+    linkProject();
+    const db = await storeWith(PENDING);
+    const { conn, calls } = fakeConn({
+      path: /retirements$/,
+      once: true,
+      err: new NexusError('E_CONFLICT', 'below its head', 409, 'req-1', {
+        reason: 'retire-below-head',
+        head: 6,
+      }),
+    });
+    const target = { streamId: STREAM, projectId: PROJECT, storeRoot: root };
+    expect(await completeServerRebind(conn, target, db)).toMatchObject({ lastReplicaSeq: 6 });
+    const sent = calls.slice(1).map((c) => (c.body as { lastReplicaSeq: number }).lastReplicaSeq);
+    expect(sent).toEqual([4, 6]);
+    expect(pendingRebind(db)).toBeNull();
+    expect(retiredReplicas(db, STREAM).get(FROM)).toMatchObject({ lastReplicaSeq: 6 });
+  });
+
+  it.each([
+    ['another Nexus device holds it', 'E_FORBIDDEN', 403, 'not-pinned-or-owner'],
+    ['no device holds it', 'E_NOT_FOUND', 404, undefined],
+    ['it is retired already', 'E_CONFLICT', 409, 'retired'],
+  ] as const)('takes its own retire of the old id back when %s, and the true one is confirmed later (T16781)', async (_what, code, status, reason) => {
+    linkProject();
+    const db = await storeWith(null);
+    db.exec('BEGIN IMMEDIATE');
+    const retireTxn = queueRetireTxn(db, {
+      scope: 'project',
+      stream: STREAM,
+      retire: { replica: FROM, successor: TO, lastReplicaSeq: 4 },
+      nowMs: Date.now(),
+    });
+    const pending = { ...PENDING, retireTxn };
+    db.prepare('INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, ?)').run(
+      REBIND_PENDING_KEY,
+      JSON.stringify(pending),
+      pending.at,
+    );
+    db.exec('COMMIT');
+    const { conn } = fakeConn({
+      path: /retirements$/,
+      err: new NexusError(code, 'no', status, 'req-1', reason ? { reason } : undefined),
+    });
+    const target = { streamId: STREAM, projectId: PROJECT, storeRoot: root };
+    expect(await completeServerRebind(conn, target, db)).toEqual(pending);
+    expect(pendingRebind(db)).toBeNull();
+    expect(db.prepare("SELECT txn FROM _sync_txn WHERE kind = 'retire'").all()).toEqual([]);
+
+    const owner = '0192aaaa-7f00-7000-8000-0000000000ff';
+    recordRetirement(db, STREAM, {
+      replica: FROM,
+      successor: owner,
+      lastReplicaSeq: 5,
+      txn: `${owner}:1`,
+      hlc: '0000000000002-0000-c',
+      seq: 9,
+    });
+    const retiredAt = '2026-10-10T00:00:00.000Z';
+    confirmRetirements(db, STREAM, [{ replicaId: FROM, successor: owner, retiredAt }]);
+    expect(retiredReplicas(db, STREAM).get(FROM)).toMatchObject({
+      successor: owner,
+      confirmedAt: retiredAt,
+    });
   });
 
   it('a refused attach retires nothing and keeps it pending', async () => {

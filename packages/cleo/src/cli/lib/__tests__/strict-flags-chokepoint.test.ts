@@ -104,7 +104,7 @@ describe('the chokepoint actually reaches the guard (T12139)', () => {
   });
 });
 
-it('refuses stray words and flags on every argument-free command before dispatch (T16614)', async () => {
+it('refuses stray words and flags on argument-free commands and next before dispatch (T16614, T16678)', async () => {
   const { COMMAND_TOOL_INDEX } = await import('../../generated/command-dispatches.js');
   const { buildToolTree } = await import('../tool-tree.js');
   const { lazyCommand, preflightCommand } = await import('../../lazy-command.js');
@@ -116,7 +116,7 @@ it('refuses stray words and flags on every argument-free command before dispatch
   }
   const { cli } = await buildToolTree();
   const paths = cli.filter((c) => !c.subcommands.length && c.args?.length === 0).map((c) => c.path);
-  expect(paths).toEqual(expect.arrayContaining(['plan', 'pipeline list', 'version']));
+  expect(paths).toEqual(expect.arrayContaining(['stop', 'pipeline list', 'version']));
 
   const error = vi.spyOn(renderers, 'cliError').mockReturnValue(undefined);
   const refused = new Error('validation stopped dispatch');
@@ -142,17 +142,33 @@ it('refuses stray words and flags on every argument-free command before dispatch
         expect(error.mock.lastCall?.[2], path).toMatchObject({ name, fix: `cleo ${path} --help` });
       }
     }
-    await expect(preflightCommand(commands, ['plan', 'show', 'T4873'])).rejects.toBe(refused);
-    expect(error.mock.lastCall?.[0]).toContain('cleo plan, cleo show T4873');
+    await preflightCommand(commands, ['next', '--count', '2', '--explain', '--field', '/data']);
+    await preflightCommand(commands, ['next', '-n', '3']);
+    for (const args of [
+      ['bogusword'],
+      ['--count', '2', 'bogusword'],
+      ['--explain', '--', 'stray'],
+    ]) {
+      await expect(preflightCommand(commands, ['next', ...args])).rejects.toBe(refused);
+      expect(exit).toHaveBeenLastCalledWith(6);
+      expect(error.mock.lastCall?.[0]).toContain('cleo next, cleo next --count 3');
+      expect(error.mock.lastCall?.[2]).toMatchObject({
+        name: 'E_UNEXPECTED_ARGUMENT',
+        fix: 'cleo next',
+      });
+    }
+    // Words after cleo plan name a plan since T16617; an unknown flag is still refused.
+    await preflightCommand(commands, ['plan', 'show', 'T4873']);
+    await expect(preflightCommand(commands, ['plan', 'lab', '--bogus'])).rejects.toBe(refused);
     expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
     await expect(preflightCommand(commands, ['stop', 'T485'])).rejects.toBe(refused);
     expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
     expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
     for (const args of [['--', 'stray'], ['-z'], ['nonsense', '--bogus']]) {
-      await expect(preflightCommand(commands, ['plan', ...args])).rejects.toBe(refused);
-      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo plan --help');
+      await expect(preflightCommand(commands, ['stop', ...args])).rejects.toBe(refused);
+      expect(error.mock.lastCall?.[2]?.fix).toBe('cleo stop --help');
     }
-    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo plan.');
+    expect(error.mock.lastCall?.[0]).toContain('Valid form: cleo stop.');
   } finally {
     exit.mockRestore();
     error.mockRestore();

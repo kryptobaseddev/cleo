@@ -27,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { goalCopyLock } from '@cleocode/core/goal/copy-stamp.js';
+import { buildGoalDraft, renderGoalYaml } from '@cleocode/core/goal/draft.js';
 import { acquireLock } from '@cleocode/core/store/lock.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -153,6 +154,38 @@ afterEach(
   () => RUNS_HERE && rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
 );
 
+it.runIf(RUNS_HERE)(
+  'T16681 admits distinct task drafts but refuses another copy of the first',
+  () => {
+    const start = (id: string, title: string, slug: string, session: string) => {
+      const task = { id, title, description: title, size: null, acceptance: [title] };
+      const draft = buildGoalDraft([{ task, rows: [] }], [], { root: main, id: slug });
+      const folder = join(main, '.cleo', 'goals', slug);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'goal.yaml'), renderGoalYaml(draft));
+      return run(
+        main,
+        { CLAUDE_CODE_SESSION_ID: session, CLEO_HOOK_PROVIDER: 'claude-code' },
+        'cleo-goal',
+        ['start', slug, '--session', session, '--json'],
+      );
+    };
+    const report = start('T005', 'Send the monthly report', 'report', HOLDER);
+    expect(report.stdout, report.stderr).toContain('"ok":true');
+    const search = start('T006', 'Fix search ranking', 'search', NEXT);
+    expect(search.stdout, search.stderr).toContain('"ok":true');
+    const copy = start(
+      'T005',
+      'Send the monthly report',
+      'copy',
+      'cccccccc-3333-4333-8333-333333333333',
+    );
+    expect(copy.stdout, copy.stderr).toContain('"code":"E_TRIAGE"');
+    expect(existsSync(join(main, '.cleo', 'goals', 'copy', 'run.json'))).toBe(false);
+  },
+  60_000,
+);
+
 describe.runIf(RUNS_HERE)('a goal in a git worktree (T16656)', () => {
   /** A real worktree with a goal that the published runtime started in it. */
   function worktreeWithGoal(where: string): string {
@@ -252,6 +285,53 @@ describe.runIf(RUNS_HERE)('a goal in a git worktree (T16656)', () => {
     });
     expect(runOf(main)).toMatchObject({ runId: last.runId, turn: last.turn });
   }, 180_000);
+
+  it.each([
+    'before',
+    'after',
+  ])('T16775: a take-over killed %s its write leaves a whole run, and can be repeated', (moment) => {
+    const tree = worktreeWithGoal('linked');
+    const before = runOf(tree);
+    // The published runtime dies by SIGKILL at the rename that puts the new run in place.
+    const killer = join(dir, 'kill.cjs');
+    writeFileSync(
+      killer,
+      `const fs = require('node:fs');
+const { renameSync } = fs;
+if (process.argv[2] === 'takeover') {
+  fs.renameSync = (from, to) => {
+    const run = String(to).endsWith('run.json');
+    if (run && '${moment}' === 'before') process.kill(process.pid, 'SIGKILL');
+    renameSync(from, to);
+    if (run) process.kill(process.pid, 'SIGKILL');
+  };
+  require('node:module').syncBuiltinESMExports();
+}
+`,
+    );
+    const killed = { CLAUDE_CODE_SESSION_ID: NEXT, NODE_OPTIONS: `--require=${killer}` };
+    const named = ['--from', HOLDER];
+    expect(cleo(tree, killed, 'goal', 'resume', 'ship-a', ...named).error).toMatchObject({
+      code: 'E_GOAL_TAKEOVER_FAILED',
+      fix: expect.stringContaining('cleo goal status --open'),
+    });
+    const left = runOf(tree);
+    if (moment === 'before') expect(left).toEqual(before);
+    else expect(left).toMatchObject({ runId: before.runId, bound: { sessionID: NEXT } });
+
+    if (moment === 'after')
+      expect(cleo(tree, NEXT, 'goal', 'resume', 'ship-a', ...named).error).toMatchObject({
+        code: 'E_TAKEOVER_HOLDER_CHANGED',
+        fix: expect.stringContaining('repeat without --from: cleo goal resume ship-a'),
+      });
+    const again = moment === 'before' ? named : [];
+    expect(cleo(tree, NEXT, 'goal', 'resume', 'ship-a', ...again).data).toMatchObject({
+      dir: goalIn(tree),
+    });
+    const last = runOf(tree);
+    expect(last).toMatchObject({ runId: before.runId, bound: { sessionID: NEXT } });
+    expect(last.revision).toBe(before.revision + 1);
+  }, 180_000);
 });
 
 describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', () => {
@@ -274,7 +354,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
   }
 
   /** What Codex keeps of a goal, from a recording of it. */
-  function setInCodex(): string {
+  function setInCodex(text = TEXT): string {
     const fixture = '../../../../core/src/goal/__tests__/fixtures/codex-0.180.0.sql';
     const parts = readFileSync(new URL(fixture, import.meta.url), 'utf8').split(
       '\n-- state_5.sqlite\n',
@@ -284,7 +364,7 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     for (const [i, name] of ['goals_1.sqlite', 'state_5.sqlite'].entries()) {
       const db = new DatabaseSync(join(home, name));
       db.exec(parts[i] ?? '');
-      if (i === 0) db.prepare("UPDATE thread_goals SET status = 'active', objective = ?").run(TEXT);
+      if (i === 0) db.prepare("UPDATE thread_goals SET status = 'active', objective = ?").run(text);
       else db.prepare('UPDATE threads SET cwd = ?, rollout_path = ?').run(main, join(dir, 'none'));
       db.close();
     }
@@ -339,6 +419,133 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     120_000,
   );
 
+  it('T16668 keeps the managed goal, its plan and all 254 checks when Codex has the same words', () => {
+    const text = TEXT.padEnd(795, 'x');
+    const session = cleo(
+      main,
+      HOLDER,
+      'session',
+      'start',
+      '--scope',
+      'global',
+      '--name',
+      'fixture',
+      '--agent',
+      'fixture',
+    );
+    expect(session.success, JSON.stringify(session.error)).toBe(true);
+    const setup = { CLEO_SESSION_ID: session.data.id };
+    const root = cleo(
+      main,
+      setup,
+      'saga',
+      'create',
+      '--title',
+      'Provider continuity',
+      '--description',
+      'Keep work across provider changes',
+      '--acceptance',
+      'Preserve the goal|Preserve the plan|Keep task links|Retain evidence|Keep the holder',
+    );
+    expect(root.success, JSON.stringify(root.error)).toBe(true);
+    const added = cleo(
+      main,
+      setup,
+      'add',
+      '--type',
+      'epic',
+      '--parent',
+      root.data.created[0],
+      '--title',
+      'Project recovery',
+      '--description',
+      'Restore project work across providers',
+      '--acceptance',
+      'Preserve all work|Preserve the plan|Preserve evidence|Keep the holder|Retain owner text',
+    );
+    expect(added.success, JSON.stringify(added.error)).toBe(true);
+    const task = added.data.created[0];
+    const plan = 'recover-project';
+    const doc = cleo(
+      main,
+      setup,
+      'docs',
+      'add',
+      task,
+      '--type',
+      'plan',
+      '--slug',
+      plan,
+      '--content',
+      '# Project recovery\n\n## Goal\nRestore work\n\n## Steps\n1. Read the existing goal\n\n## Owners\nProject lead\n',
+    );
+    expect(doc.success, JSON.stringify(doc.error)).toBe(true);
+    const folder = goalIn(main);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(
+      join(folder, 'goal.yaml'),
+      [
+        'schema: goal/v1',
+        'id: ship-a',
+        'title: Ship A',
+        `intent: {verbatim: ${JSON.stringify(text)}}`,
+        'outcome: done.txt exists',
+        'non_goals: [anything else]',
+        `cleo: {tasks: [${task}]}`,
+        'criteria:',
+        ...Array.from(
+          { length: 252 },
+          (_, i) =>
+            `  - {id: C${i + 1}, statement: File ${i} exists, check: {kind: file, path: file-${i}.txt}}`,
+        ),
+        'invariants:',
+        '  - {id: I1, statement: Keep one, check: {kind: file, path: .cleo/project.json}}',
+        '  - {id: I2, statement: Keep two, check: {kind: file, path: .cleo/project-id}}',
+        'verification: {mode: host}',
+        '',
+      ].join('\n'),
+    );
+    const started = run(
+      main,
+      { CLAUDE_CODE_SESSION_ID: HOLDER, CLEO_HOOK_PROVIDER: 'claude-code' },
+      'cleo-goal',
+      ['start', 'ship-a', '--session', HOLDER, '--json'],
+    );
+    expect(started.stdout, started.stderr).toContain('"ok":true');
+    const before = runOf(main);
+    const old = setInCodex(`  ${text}\n`);
+    const name = `codex:${old.slice(0, 8)}`;
+    const command = ['goal', 'resume', name, '--from', old];
+    const refused = cleo(main, NEXT, ...command);
+    expect(refused.error, JSON.stringify(refused.error)).toMatchObject({
+      code: 'E_GOAL_SAME_WORDS',
+      fix: expect.stringContaining('cleo goal resume ship-a'),
+      details: {
+        native: name,
+        managed: { goal: 'ship-a', runId: before.runId, task, plan, total: 254 },
+      },
+    });
+    expect(refused.error.fix).toContain('cleo goal status --open');
+    expect(JSON.stringify(refused.error).length).toBeLessThan(1800);
+    const open = cleo(main, null, 'goal', 'status', '--open').data.goals;
+    expect(open).toHaveLength(2);
+    expect(open).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          goal: name,
+          sameWords: ['ship-a'],
+          continue: 'cleo goal resume ship-a',
+        }),
+        expect.objectContaining({ goal: 'ship-a', runId: before.runId, sameWords: [name] }),
+      ]),
+    );
+    expect(runOf(main)).toEqual(before);
+    expect(readdirSync(join(main, '.cleo', 'goals')).filter((s) => s.startsWith('codex-'))).toEqual(
+      [],
+    );
+    expect(cleo(main, null, 'docs', 'fetch', plan).data.metadata.slug).toBe(plan);
+  }, 180_000);
+
   it('takes every copy of the text along, and goes on when the owner sets it again', () => {
     setInClaude(3);
     setInClaude(4, 'cccccccc-3333-4333-8333-333333333333');
@@ -367,6 +574,20 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(theGoal().goal).toBe(`${first.goal}-2`);
   }, 120_000);
 
+  it('takes the words along that Codex kept in a file (T16689)', () => {
+    const folder = join(dir, 'home', '.codex', 'attachments');
+    const file = join(folder, '0a1b2c3d-0000-4000-8000-000000000001', 'pasted-text-1.txt');
+    const text = `pasted text file: ${file}. Read this file before continuing.`;
+    setInCodex(text);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'Paint the made-up house blue.');
+    const session = { CLAUDE_CODE_SESSION_ID: NEXT };
+    const taken = cleo(main, session, 'goal', 'resume', 'codex:01a2c39a');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(taken.data.handover.ownerText).toContain(text);
+    expect(taken.data.handover.ownerText).toContain('Paint the made-up house blue.');
+  }, 120_000);
+
   it('takes two goals of one session over, each into a session of its own', () => {
     setInClaude(3);
     setInClaude(2, HOLDER, 'Paint the garden door green');
@@ -379,6 +600,16 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     const { goals } = cleo(main, null, 'goal', 'status', '--open').data;
     expect(goals).toHaveLength(2);
     expect(new Set(goals.map(({ folder }: { folder: string }) => folder)).size).toBe(2);
+  }, 120_000);
+
+  it('is free for a second try when the first could not say which harness it is', () => {
+    setInClaude(3);
+    const both = { KIMI_CODE_SESSION_ID: 'outer', CODEX_THREAD_ID: NEXT };
+    const command = ['goal', 'resume', 'claude:aaaaaaaa'];
+    expect(cleo(main, both, ...command).error.code).toBe('E_TAKEOVER_CALLER');
+    const taken = cleo(main, both, ...command, '--harness', 'codex');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
   }, 120_000);
 
   it('is taken by a harness that was started from the shell of the old session', () => {
@@ -413,6 +644,21 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(folders.filter((name) => name.startsWith('claude-'))).toEqual([goal]);
   }, 120_000);
 
+  it('can be judged in a project whose .cleo files are not in git', () => {
+    setInClaude(3);
+    expect(cleo(main, NEXT, 'goal', 'resume', 'claude:aaaaaaaa').success).toBe(true);
+    const untracked = git('status', '--porcelain', '--untracked-files=all', '.cleo').toString();
+    expect(untracked).toContain('?? .cleo/.gitignore');
+    const claim = ['claim', '--summary', 'done', '--evidence', 'C1=shop.txt'];
+    expect(run(main, NEXT, 'cleo-goal', claim).stdout).toContain('"ok":true');
+    const turnEnd = { session_id: NEXT, transcript_path: '', cwd: main, stop_hook_active: false };
+    const hook = ['hook', 'stop', '--provider', 'claude-code'];
+    const { stdout } = run(main, NEXT, 'cleo', hook, JSON.stringify(turnEnd));
+    // No verifier runs here, so C1 stays open; the files of CLEO are no reason for that.
+    expect(stdout).toContain('HOST VERDICT');
+    expect(stdout).not.toContain('INTEGRITY');
+  }, 120_000);
+
   it('stays with a session that may still work, until the caller names it', () => {
     setInClaude(0);
     const session = { CODEX_THREAD_ID: NEXT };
@@ -424,5 +670,95 @@ describe.runIf(RUNS_HERE)('a goal set with /goal, in another harness (T16662)', 
     expect(existsSync(join(main, '.cleo', 'goals'))).toBe(false);
     expect(cleo(main, session, ...command, '--from', HOLDER).success).toBe(true);
     expect(theGoal().run.bound).toMatchObject({ harness: 'codex', sessionID: NEXT });
+  }, 120_000);
+});
+
+describe.runIf(RUNS_HERE)('a goal that CLEO Goal splits and combines (T16685)', () => {
+  it('is repaired by the command that cleo goal resume prints, once the owner agrees (T16662)', () => {
+    mkdirSync(goalIn(main), { recursive: true });
+    const file = join(goalIn(main), 'goal.yaml');
+    const contract = [
+      'schema: goal/v1',
+      'id: ship-a',
+      'title: Ship A',
+      'intent: {verbatim: Ship A}',
+      'outcome: one.txt exists',
+      'non_goals: [anything else]',
+      'criteria:',
+      '  - {id: C1, statement: one.txt exists, check: {kind: file, path: one.txt}}',
+      'protect:',
+      '  - .cleo/**',
+      'verification: {mode: host}',
+      '',
+    ].join('\n');
+    writeFileSync(file, contract);
+    const args = ['start', 'ship-a', '--session', HOLDER, '--json'];
+    expect(run(main, HOLDER, 'cleo-goal', args).stdout).toContain('"ok":true');
+    const { data } = cleo(main, NEXT, 'goal', 'resume', 'ship-a', '--from', HOLDER);
+    const [, command = ''] =
+      / run: (grep .*) \(CLEO Goal 0\.16 or later\)/.exec(data.limits?.join(' ')) ?? [];
+    const answer = JSON.parse(run(main, NEXT, 'sh', ['-c', command]).stdout);
+    expect(answer).toMatchObject({
+      ok: false,
+      code: 'E_AMEND_OWNER',
+      changes: [expect.stringMatching(/^protect: /)],
+      request: { question: expect.stringContaining('CLEO wrote this protection') },
+    });
+    expect(readFileSync(file, 'utf8')).toBe(contract);
+  }, 120_000);
+
+  it('names where each one came from and what it became, from the published runtime', () => {
+    mkdirSync(goalIn(main), { recursive: true });
+    writeFileSync(
+      join(goalIn(main), 'goal.yaml'),
+      [
+        'schema: goal/v1',
+        'id: ship-a',
+        'title: Ship A',
+        'intent: {verbatim: Ship A}',
+        'outcome: every file exists',
+        'non_goals: [anything else]',
+        'criteria:',
+        '  - {id: C1, statement: one.txt exists, check: {kind: file, path: one.txt}}',
+        '  - {id: C2, statement: two.txt exists, check: {kind: file, path: two.txt}}',
+        'verification: {mode: host}',
+        '',
+      ].join('\n'),
+    );
+    const cleoGoal = (args: string[], input = '') => {
+      const { stdout, stderr } = run(main, HOLDER, 'cleo-goal', args, input);
+      expect(stdout, stderr).toContain('"ok":true');
+    };
+    const open = () => {
+      const { goals } = cleo(main, null, 'goal', 'status', '--open').data;
+      return Object.fromEntries(goals.map((row: { goal: string }) => [row.goal, row]));
+    };
+    cleoGoal(['start', 'ship-a', '--session', HOLDER, '--json']);
+    const part = { slug: 'ship-b', title: 'Ship B', outcome: 'two.txt exists', criteria: ['C2'] };
+    const split = JSON.stringify({ goals: [part] });
+    cleoGoal(['split', 'ship-a', '--plan', '-', '--reason', 'two parts'], split);
+    expect(open()).toMatchObject({
+      'ship-a': { total: 1, moves: { became: ['ship-b'] } },
+      'ship-b': {
+        total: 1,
+        harness: null,
+        state: 'waits for its first session',
+        continue: 'cleo goal resume ship-b',
+        moves: { from: ['ship-a'] },
+      },
+    });
+
+    const whole = JSON.stringify({ title: 'Ship all', outcome: 'every file exists' });
+    const names = ['ship-a', 'ship-b', '--into', 'ship-all'];
+    cleoGoal(['combine', ...names, '--plan', '-', '--reason', 'one again'], whole);
+    const goals = open();
+    expect(Object.keys(goals)).toEqual(['ship-all']);
+    expect(goals['ship-all']).toMatchObject({ total: 2, state: 'waits for its first session' });
+    // The first session takes it at once, and is told where it came from.
+    const taken = cleo(main, NEXT, 'goal', 'resume', 'ship-all');
+    expect(taken.success, JSON.stringify(taken.error)).toBe(true);
+    expect(taken.data.moves).toEqual(goals['ship-all'].moves);
+    // C2 stood in ship-a before it went to ship-b: "from" names the first place.
+    expect(taken.data.moves.from).toEqual(['ship-a']);
   }, 120_000);
 });

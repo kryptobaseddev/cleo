@@ -44,6 +44,8 @@ const NOT_A_PATH = new Set<string>([
   'docs.add.content',
   'docs.publish.target',
   'docs.publish.ownerId',
+  // The name of a document: compared with names and hashes in the store, never opened.
+  'docs.publish.attachmentId',
   'docs.doctor.publication',
   'docs.modernize.exclude',
   'docs.modernize.kind',

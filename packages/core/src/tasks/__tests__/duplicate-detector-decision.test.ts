@@ -33,6 +33,7 @@ import type { DecideOptions } from '../../decide/client.js';
 vi.mock('../../memory/brain-embedding.js', () => ({
   isEmbeddingAvailable: () => false,
   embedText: async () => null,
+  whyNoEmbedding: async () => 'no embedding model is loaded in this process',
 }));
 
 const llmResolverCalls = vi.fn();
@@ -101,6 +102,7 @@ const HEURISTIC_RESULT = {
   shouldReject: false,
   shouldWarn: false,
   tier: 'bm25',
+  vectorUnavailable: 'no embedding model is loaded in this process',
 };
 
 // ---------------------------------------------------------------------------

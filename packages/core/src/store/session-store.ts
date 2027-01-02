@@ -64,6 +64,7 @@ import {
   isBindingProcessLive,
   isResumableProviderKey,
   isScriptOf,
+  KNOWN_HARNESSES,
   movedOn,
   namesNoAgent,
   parentTerminalKeys,
@@ -89,6 +90,7 @@ import { taskClaimLeaseMs, unownedThresholdMs } from './task-claim.js';
 import * as schema from './tasks-schema.js';
 import { runHeartbeatWrite } from './with-retry.js';
 import { assertStorePathIsNotWorktreeResident } from './worktree-isolation-guard.js';
+import { containerStartMs, processPlace } from './writer-lease.js';
 
 // === CRUD OPERATIONS ===
 
@@ -772,6 +774,11 @@ export interface SessionEndCommit {
   endedAt: string;
   /** `tasks_schema_meta` key of the content saved before the end; removed by the commit. */
   savedKey: string;
+  /**
+   * The end was allowed only because the session, recorded in another place, was silent and held no
+   * lease (T16749). The commit judges that again: it may have worked or taken a lease since.
+   */
+  elsewhere?: boolean;
   /** Serialise the handoff and debrief once the claims this end releases are known. */
   serialize(claimedTaskIds: string[]): { handoffJson: string; debriefJson: string };
 }
@@ -823,6 +830,16 @@ export async function commitSessionEnd(
         { fix: `cleo session show ${sessionId}` },
       );
     }
+    if (end.elsewhere && !(await mayCloseElsewhere(session, scope.worktreeRoot))) {
+      // @sync-invariant none:local-only the session works on; the transaction writes nothing
+      throw new CleoError(
+        ExitCode.SESSION_UNBOUND,
+        `Session '${sessionId}' showed a sign of life since this end began`,
+        {
+          fix: `${await elsewhereAdvice(session, scope.worktreeRoot)}Look at it with 'cleo session show ${sessionId}'.`,
+        },
+      );
+    }
     const claimed = () =>
       db
         .select({ id: schema.tasks.id })
@@ -861,7 +878,9 @@ export async function commitSessionEnd(
     } catch (err) {
       captureFailure = err instanceof Error ? err.message : String(err);
     }
-    db.delete(schema.schemaMeta).where(eq(schema.schemaMeta.key, end.savedKey)).run();
+    db.delete(schema.schemaMeta)
+      .where(inArray(schema.schemaMeta.key, [end.savedKey, silentHoldersKey(sessionId)]))
+      .run();
     await noteSessionStatusWritten(getNativeTasksDb(scope.worktreeRoot), sessionId, 'ended');
     return { ...json, claimedTaskIds, ...(captureFailure && { captureFailure }) };
   });
@@ -932,6 +951,30 @@ export function readSessionEnd(
     savedJson: row.savedJson ?? null,
     readerPid: row.readerPid ?? process.pid,
   };
+}
+
+/**
+ * The sessions a conversation is recorded for, by any key: its own, an agent's or a process's
+ * (T16760). One that a start bound only by agent and process has no provider row.
+ *
+ * @param key - The conversation's provider key.
+ * @param cwd - Working directory for DB resolution.
+ * @returns Session ids, each once.
+ * @task T16760
+ */
+export async function sessionsOfConversation(key: string, cwd?: string): Promise<string[]> {
+  const scope = captureProjectScope(cwd ?? getProjectRoot(), worktreeScope.getStore());
+  return worktreeScope.run(scope, async () => {
+    const t = sessionTerminalBindings;
+    const rows = (await getDb(scope.worktreeRoot))
+      .select({ key: t.bindingKey, sessionId: t.sessionId })
+      .from(t)
+      .where(sql`instr(${t.bindingKey}, ${key}) > 0`)
+      .all();
+    return [
+      ...new Set(rows.filter((row) => conversationKey([row]) === key).map((row) => row.sessionId)),
+    ];
+  });
 }
 
 /**
@@ -1357,6 +1400,87 @@ const CONVERSATION_AFTER_CRASH = 'conversation-after-crash';
 /** The start named its agent only by `--agent`: nothing in the conversation says who calls later. */
 const CONVERSATION_NAMED = 'conversation-named';
 
+/** `key_source` of a process key. The place it was recorded in follows an `@` (T16749). */
+const PROCESS_SOURCE = 'process';
+
+/**
+ * Where the process of a stored key was recorded: `here`, `elsewhere`, or `unrecorded` for a row
+ * of an earlier release. When this place cannot be told, a recorded one is `elsewhere`.
+ *
+ * @param source - The row's `key_source`.
+ * @returns The place, seen from this process.
+ * @task T16749
+ */
+export function bindingPlace(source: string): 'here' | 'elsewhere' | 'unrecorded' {
+  const place = /@(.+)$/.exec(source)?.[1];
+  if (!place) return 'unrecorded';
+  return place === processPlace() ? 'here' : 'elsewhere';
+}
+
+/**
+ * Judge a session whose process was recorded in another place (T16749). Nothing here can prove its
+ * end, and a rebuilt container never comes back to say so. It gives way to a new session of its
+ * name once it was silent for {@link SESSION_LIVE_TTL_MS}, or, when only containers recorded it,
+ * since before this container started. Closing it waits for the day and for its last lease: a
+ * queued `cleo run` renews a lease without any other sign of life.
+ *
+ * @param session - The session.
+ * @param root - Project root.
+ * @returns `null` when no process of it was recorded elsewhere or one runs here; else since when
+ *   (epoch ms, possibly in the future) it gives way, and from when it may be closed.
+ * @task T16749
+ */
+export async function silentElsewhere(
+  session: Pick<Session, 'id' | 'startedAt' | 'lastActivity'>,
+  root: string,
+): Promise<{ from: number; closes: number } | null> {
+  const processes = (
+    (await listSessionBindingKeys([session.id], root)).get(session.id) ?? []
+  ).filter((k) => bindingProcess(k.key));
+  const away = processes.filter((k) => bindingPlace(k.source) === 'elsewhere');
+  if (away.length === 0) return null;
+  if (processes.some((k) => isBindingProcessLive(k.key))) return null;
+  const seen = sessionLastSeenMs(session);
+  const expiry = seen + SESSION_LIVE_TTL_MS;
+  // Only the place of a container has a dot: boot and pid namespace.
+  const started = away.every((k) => /@.+\./.test(k.source)) ? containerStartMs() : null;
+  const t = schema.tasks;
+  const lease = (await getDb(root))
+    .select({ until: sql<string | null>`max(${t.leaseExpiresAt})` })
+    .from(t)
+    .where(eq(t.claimedBySession, session.id))
+    .get()?.until;
+  return {
+    from: started !== null && seen < started - 5000 ? Math.min(started, expiry) : expiry,
+    closes: Math.max(expiry, lease ? Date.parse(lease) : 0),
+  };
+}
+
+/**
+ * What an agent can do about a session of its name that was recorded in another place (T16749).
+ *
+ * @param session - The session in the way.
+ * @param root - Project root.
+ * @returns The advice, or '' when the session was not recorded elsewhere.
+ * @task T16749
+ */
+export async function elsewhereAdvice(session: Session, root: string): Promise<string> {
+  const away = await silentElsewhere(session, root);
+  if (!away) return '';
+  const { shellQuote } = await import('../lib/shell-quote.js');
+  const name = session.agentIdentifier || session.agentHandle;
+  const as = name ? `CLEO_AGENT_ID=${shellQuote(name)} ` : '';
+  const at = (ms: number) => new Date(ms).toISOString();
+  return `${session.id} was recorded in another container or on another computer, so CLEO cannot check it here. Continue it there. If that place is gone, '${as}cleo session end --session ${session.id}' closes it from ${at(away.closes)} on, a day after its last sign of life and once no lease of its tasks runs. A session of the same name may start beside it from ${at(away.from)} on. `;
+}
+
+/** The `key_source` to store for a key: with the place, when the key names a process. */
+function storedSource(key: TerminalKey, source: string = key.source): string {
+  if (source.includes('@') || bindingProcess(key.key) === null) return source;
+  const place = processPlace();
+  return place ? `${source}@${place}` : source;
+}
+
 /**
  * Read one binding row by key (T12500).
  *
@@ -1396,10 +1520,11 @@ function upsertBinding(
   boundByProvider: boolean,
 ): void {
   const boundAt = new Date().toISOString();
+  const source = storedSource(key);
   db.insert(sessionTerminalBindings)
     .values({
       bindingKey: key.key,
-      keySource: key.source,
+      keySource: source,
       keyKind: key.kind,
       sessionId,
       boundByProvider,
@@ -1408,8 +1533,8 @@ function upsertBinding(
     .onConflictDoUpdate({
       target: sessionTerminalBindings.bindingKey,
       set: {
-        // Rebinding the same session keeps STARTED_UNDER_OTHER_NAME.
-        keySource: sql`CASE WHEN ${sessionTerminalBindings.sessionId} = ${sessionId} THEN ${sessionTerminalBindings.keySource} ELSE ${key.source} END`,
+        // Rebinding the same session keeps STARTED_UNDER_OTHER_NAME, but adds a missing place.
+        keySource: sql`CASE WHEN ${sessionTerminalBindings.sessionId} = ${sessionId} AND ${sessionTerminalBindings.keySource} <> ${PROCESS_SOURCE} THEN ${sessionTerminalBindings.keySource} ELSE ${source} END`,
         keyKind: key.kind,
         sessionId,
         boundByProvider,
@@ -1677,7 +1802,13 @@ function casBinding(
   boundByProvider: boolean,
 ): boolean {
   const boundAt = new Date().toISOString();
-  const values = { keySource: key.source, keyKind: key.kind, sessionId, boundByProvider, boundAt };
+  const values = {
+    keySource: storedSource(key),
+    keyKind: key.kind,
+    sessionId,
+    boundByProvider,
+    boundAt,
+  };
   if (expected === null) {
     return (
       Number(
@@ -1746,6 +1877,18 @@ export async function claimTerminalForSession(
       if (owner !== null && !(await isSessionProvenGone(owner, scope.worktreeRoot, isLive))) {
         continue;
       }
+      // T16711: after a restart the lead's recorded process is dead until its next command. A
+      // helper in another worktree has that key, so it leaves the shared conversation alone.
+      if (
+        owner !== null &&
+        worktree &&
+        candidate === provider &&
+        (await getSession(owner, scope.worktreeRoot))?.status === 'active' &&
+        !(await listSessionBindingKeys([owner], scope.worktreeRoot))
+          .get(owner)
+          ?.some((k) => k.key === worktree.key)
+      )
+        continue;
       plan.push({ key, expected: owner });
     }
     if (plan.length === 0) return [];
@@ -1970,6 +2113,7 @@ export async function bindCallingTerminalKinds(
  * @param sessionId - The inserted session.
  * @param root - Project root.
  * @param name - The agent name the session was started under.
+ * @param silent - Sessions of that name without a sign of life, which hold no key against it (T16742).
  * @returns Bound key kinds, most specific first.
  * @throws CleoError `E_SESSION_CONFLICT` naming both identities and the command to run.
  * @task T15876
@@ -1978,10 +2122,12 @@ export async function bindStartedSession(
   sessionId: string,
   root: string,
   name: string | null,
+  silent: SilentHolders = new Map(),
 ): Promise<TerminalKeyKind[]> {
   const db = await getDb(root);
   let keys: readonly TerminalKey[] = resolveTerminalKeys();
-  const current = await currentHolder(db, keys, sessionId, root);
+  const found = await currentHolder(db, keys, sessionId, root);
+  const current = found && isStillSilent(silent, found.session) ? null : found;
   const provider = keys.find((k) => k.kind === 'provider');
   const own = name?.trim();
   if (current?.keeps && provider && own) {
@@ -1994,7 +2140,8 @@ export async function bindStartedSession(
     keys = [agent, ...keys.map(scoped)];
   }
   const key = ownAgentKey(keys);
-  const holder = key ? await otherLiveHolder(db, key, sessionId, root) : null;
+  const other = key ? await otherLiveHolder(db, key, sessionId, root) : null;
+  const holder = other && isStillSilent(silent, other) ? null : other;
   // While serving a connection the keys are the host's: leave a held one alone.
   if (isServingConnection())
     return holder || current ? [] : bindCallingTerminalKinds(sessionId, root);
@@ -2017,7 +2164,7 @@ export async function bindStartedSession(
       key &&
       db
         .update(t)
-        .set({ keySource: STARTED_UNDER_OTHER_NAME })
+        .set({ keySource: storedSource(key, STARTED_UNDER_OTHER_NAME) })
         .where(and(eq(t.bindingKey, key.key), eq(t.sessionId, sessionId)))
         .run();
     if (marked && Number(marked.changes) === 1) return bound;
@@ -2333,7 +2480,7 @@ async function matchesAgent(
   // Only the row `bindStartedSession` marked proves this caller started it under that name.
   const own = ownAgentKey(keys);
   const row = own && (await readBinding(await getDb(root), own));
-  return row?.sessionId === session.id && row.keySource === STARTED_UNDER_OTHER_NAME;
+  return row?.sessionId === session.id && row.keySource.split('@')[0] === STARTED_UNDER_OTHER_NAME;
 }
 
 /** A stronger identity can corroborate a binding but cannot contradict it. */
@@ -3348,21 +3495,42 @@ async function mailboxObjection(
   return undefined;
 }
 
-/** Verify an explicitly selected session before a resume or end can change it. */
+/**
+ * Whether the caller may end, by its id, a session of its own agent name that nothing here can check:
+ * recorded in another place, silent for a day and without a running lease, as
+ * `cleo session gc --max-age 1` asks too (T16749).
+ */
+async function mayCloseElsewhere(session: Session, root: string): Promise<boolean> {
+  const name = session.agentIdentifier || session.agentHandle;
+  const caller = process.env['CLEO_AGENT_ID']?.trim();
+  if (session.status !== 'active' || !name || !caller || !(await sameAgent(name, caller)))
+    return false;
+  const away = await silentElsewhere(session, root);
+  return away !== null && away.closes <= Date.now();
+}
+
+/** Verify an explicitly selected session before a resume or end can change it.
+ * @param closeElsewhere - Set by an end that judges the session again when it commits: also allow
+ *   one recorded in another place, when {@link mayCloseElsewhere} does (T16749).
+ * @returns `true` when only that rule allowed it.
+ */
 export async function checkSessionSelection(
   session: Session,
   root: string,
   operation: 'resume' | 'end',
-): Promise<void> {
+  closeElsewhere = false,
+): Promise<boolean> {
   const connection = getCurrentConnectionSessionId();
   if (connection) {
     if (connection !== session.id) refuseUnbound(`${operation} the session`);
-    return;
+    return false;
   }
   const keys = resolveTerminalKeys();
-  const matches =
+  const own =
     (await matchesCaller(session, root, keys, process.env['CLEO_AGENT_ID']?.trim())) ||
     (operation === 'resume' && (await mayResume(session, root, keys)));
+  const elsewhere = !own && closeElsewhere && (await mayCloseElsewhere(session, root));
+  const matches = own || elsewhere;
   if (!matches || (operation === 'resume' && (await takesOverConversation(session, root, keys)))) {
     // Its own agent would leave the claims or the checkpoint behind (T16259).
     const carries = await wayBack(session, root, keys, process.env['CLEO_AGENT_ID']?.trim());
@@ -3377,7 +3545,7 @@ export async function checkSessionSelection(
         `Cannot end session ${session.id}: it belongs to another agent or conversation.`,
         (await callerMayTake(session, root)) === 'resume'
           ? `Its conversation is gone. If it is yours, run 'cleo session resume ${session.id} && cleo session end'.`
-          : `Continue in the conversation that runs ${session.id}. ${await closeCopy(session.id, root)}${separate}`,
+          : `${await elsewhereAdvice(session, root)}Continue in the conversation that runs ${session.id}. ${await closeCopy(session.id, root)}${separate}`,
       );
     let reason = `Cannot resume session ${session.id}: it belongs to another agent, or to a conversation that may still be running.`;
     const { assertSessionHolder } = await import('../sessions/role-guard.js');
@@ -3405,7 +3573,9 @@ export async function checkSessionSelection(
       `Cannot resume session ${session.id}: ${objection.reason}`,
       objection.fix,
     );
-  await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
+  // The caller's conversation is not the one of a session it closes for another place.
+  if (!elsewhere) await checkSessionJoin(session.id, splitTerminalKeys(keys).provider, root);
+  return elsewhere;
 }
 
 /** A name may outlive a provider id. Never choose among namesakes by recency. */
@@ -3667,7 +3837,9 @@ async function lookupTerminalBinding(
             const holder = firstProcess(db, sessionId, keys);
             return holder && !sameProcess(holder, harnessProcess.key) ? holder : null;
           };
-          if (own?.sessionId === sessionId && !holds()) return;
+          // A row of an earlier release names no place yet (T16749).
+          const placed = own?.keySource !== PROCESS_SOURCE || processPlace() === null;
+          if (own?.sessionId === sessionId && placed && !holds()) return;
           const record = () => {
             const holder = holds();
             if (!holder || !isBindingProcessLive(holder))
@@ -3707,10 +3879,10 @@ async function lookupTerminalBinding(
         // no longer names this worktree's caller; resolution continues, so a
         // new harness recovers the crash instead of silently acting in it.
         // The caller's own harness record short-circuits the probe.
-        const own =
-          session !== null &&
-          harnessProcess !== undefined &&
-          (await readBinding(db, harnessProcess))?.sessionId === session.id;
+        const recorded =
+          session !== null && harnessProcess ? await readBinding(db, harnessProcess) : undefined;
+        const own = session !== null && recorded?.sessionId === session.id;
+        if (own && recorded?.keySource === PROCESS_SOURCE) await recordHarness(session.id);
         if (session && (own || !(await isSessionProvenGone(session.id, scope.worktreeRoot)))) {
           const shared = provider && (await readBinding(db, provider));
           if (provider && shared?.keySource === `${CONVERSATION_AFTER_CRASH}:${session.id}`)
@@ -3884,6 +4056,276 @@ export function leadSessionFix(options: {
     : `${forget}If this is the lead, run 'cleo session resume ${other.id}' to continue in that session, or lead from a new one: run ${end}.`;
 }
 
+/** Sessions that were silent when a session of the same name started, by when they were last seen. */
+export type SilentHolders = ReadonlyMap<string, number>;
+
+/** Whether a session is one of `silent` and has shown no sign of life since. */
+export function isStillSilent(
+  silent: SilentHolders,
+  session: Pick<Session, 'id' | 'startedAt' | 'lastActivity'>,
+): boolean {
+  return silent.get(session.id) === sessionLastSeenMs(session);
+}
+
+/** Where the silent holders of a session stand. */
+const silentHoldersKey = (sessionId: string): string => `silent_holders:${sessionId}`;
+
+/**
+ * Record, for a session that starts, the silent ones of its name (T16742). They stay as they are;
+ * until one works again it holds neither the name nor the conversation against this session.
+ *
+ * @param sessionId - The session that starts.
+ * @param silent - The silent ones.
+ * @param cwd - Working directory for DB resolution.
+ * @task T16742
+ */
+export async function recordSilentHolders(
+  sessionId: string,
+  silent: SilentHolders,
+  cwd: string,
+): Promise<void> {
+  if (silent.size === 0) return;
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  await (await getTaskAccessor(cwd)).setMetaValue(
+    silentHoldersKey(sessionId),
+    Object.fromEntries(silent),
+  );
+}
+
+/**
+ * The silent sessions a session named when it started (T16742).
+ *
+ * @param sessionId - The session.
+ * @param cwd - Working directory for DB resolution.
+ * @returns When each was last seen then, by its id. Judge one with {@link isStillSilent}.
+ * @task T16742
+ */
+export async function readSilentHolders(sessionId: string, cwd: string): Promise<SilentHolders> {
+  const { getTaskAccessor } = await import('./data-accessor.js');
+  const stored = await (await getTaskAccessor(cwd)).getMetaValue<Record<string, number>>(
+    silentHoldersKey(sessionId),
+  );
+  return new Map(Object.entries(stored ?? {}));
+}
+
+/** The name a session works under. */
+const agentNameOf = (session: Pick<Session, 'agentHandle' | 'agentIdentifier'>): string | null =>
+  session.agentHandle || session.agentIdentifier || null;
+
+/**
+ * When the harness program the caller runs in started, epoch ms, or `null` when unknown. A shell,
+ * `sshd` or a script says nothing: it starts anew while the harness goes on.
+ */
+function harnessStartMs(keys: readonly TerminalKey[]): number | null {
+  const own = keys.find(
+    (k) => k.kind === 'harness' && KNOWN_HARNESSES.has(harnessProgram(k.key) ?? ''),
+  );
+  const startedAt = own && bindingProcess(own.key)?.startedAt;
+  return (startedAt && Date.parse(`${startedAt} UTC`)) || null;
+}
+
+/** Whether AgentMBX proves the agent to be the project's lead, asked once at most. */
+function leadProof(root: string, name: string, known?: boolean): () => Promise<boolean> {
+  let answer = known === undefined ? undefined : Promise.resolve(known);
+  return () => {
+    answer ??= import('../sessions/resume-lead.js').then((m) => m.isVerifiedLead(root, name));
+    return answer;
+  };
+}
+
+/**
+ * Whether a session ran in an earlier program than the caller's (T16745). A program runs one
+ * conversation, so when it is opened again, what ran in it before is over. An active session must be
+ * of this conversation, silent since the caller's harness program started, and without a live
+ * process. An ended one must have ended before. One conversation open in two programs at once is not
+ * told apart when the first recorded no process.
+ */
+async function ranInEarlierProgram(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[],
+): Promise<boolean> {
+  const startMs = harnessStartMs(keys);
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  if (!provider || startMs === null || sessionLastSeenMs(session) >= startMs) return false;
+  if (session.status !== 'active') return Date.parse(session.endedAt ?? '') < startMs;
+  const stored = (await listSessionBindingKeys([session.id], root)).get(session.id) ?? [];
+  if (!stored.some((k) => conversationKey([k]) === provider)) return false;
+  return (await sessionsHeldByBindings([session.id], root)).get(session.id) !== 'live-harness';
+}
+
+/**
+ * Whether a session of the caller's conversation is over for this caller. A lead that has not run a
+ * command yet looks the same to its helper, so it counts only for its own agent: one of the same
+ * name, or the one AgentMBX proves to be the lead.
+ */
+async function isFromEarlierProgram(
+  session: Session,
+  name: string | null,
+  root: string,
+  keys: readonly TerminalKey[],
+  isLead: () => Promise<boolean>,
+): Promise<boolean> {
+  if (!name || !(await ranInEarlierProgram(session, root, keys))) return false;
+  return agentNameOf(session) === name || isLead();
+}
+
+/** The sessions above one, nearest first. One that names itself has an unknown parent. */
+async function ancestorsOf(session: Session, root: string): Promise<(Session | null)[]> {
+  const above: (Session | null)[] = [];
+  const seen = new Set<string>();
+  for (let at: Session | null = session; at?.parentSessionId && !seen.has(at.id); ) {
+    seen.add(at.id);
+    at = at.parentSessionId === at.id ? null : await getSession(at.parentSessionId, root);
+    above.push(at);
+  }
+  return above;
+}
+
+/**
+ * Whether a recorded spawn stands anywhere above a session: a worker's successor stays a worker
+ * (T15825).
+ *
+ * @param root - Project root.
+ * @param session - The session.
+ * @returns `true` when one of its ancestors was spawned.
+ */
+export async function hasSpawnedAncestor(root: string, session: Session): Promise<boolean> {
+  return (await ancestorsOf(session, root)).some((one) => !!one?.spawnedBySessionId);
+}
+
+/** Whether nobody but the agent itself, under the same name, stands above a session. */
+async function isRootSession(session: Session, root: string): Promise<boolean> {
+  const above = await ancestorsOf(session, root);
+  return [session, ...above].every(
+    (one) => one !== null && !one.spawnedBySessionId && agentNameOf(one) === agentNameOf(session),
+  );
+}
+
+/**
+ * The sessions of the caller's conversation that an earlier program ran, see T16745.
+ *
+ * @param name - The name the caller starts under.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @returns When each was last seen, by its id.
+ * @task T16745
+ */
+export async function earlierProgramSessions(
+  name: string,
+  root: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<Map<string, number>> {
+  const found = new Map<string, number>();
+  const provider = keys.find((k) => k.kind === 'provider')?.key;
+  if (!provider || harnessStartMs(keys) === null) return found;
+  const isLead = leadProof(root, name);
+  const t = sessionTerminalBindings;
+  const rows = (await getDb(root))
+    .select({ id: t.sessionId })
+    .from(t)
+    .where(sql`instr(${t.bindingKey}, ${provider}) > 0`)
+    .all();
+  for (const id of new Set(rows.map((row) => row.id))) {
+    const session = await getSession(id, root);
+    if (
+      session?.status === 'active' &&
+      (await isFromEarlierProgram(session, name, root, keys, isLead))
+    )
+      found.set(id, sessionLastSeenMs(session));
+  }
+  return found;
+}
+
+/**
+ * Whether a session with a parent stands on its own again (T16745). Never by time alone: its parent
+ * must be an earlier session of the same agent that was a root and is over, or AgentMBX must prove
+ * the agent to be the lead of the project while its parent ended or is silent.
+ *
+ * @param session - The caller's session.
+ * @param root - Project root.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param isLead - Whether the caller is known to be the verified lead; asked when absent.
+ * @returns `false` without a parent or a name, and for a spawned session or a successor of one.
+ * @task T16745
+ */
+export async function isParentOver(
+  session: Session,
+  root: string,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  isLead?: boolean,
+): Promise<boolean> {
+  const name = agentNameOf(session);
+  if (!name || !session.parentSessionId || session.spawnedBySessionId) return false;
+  if (await hasSpawnedAncestor(root, session)) return false;
+  const [parent] = await ancestorsOf(session, root);
+  if (!parent) return false;
+  if ((await isRootSession(session, root)) && (await ranInEarlierProgram(parent, root, keys)))
+    return true;
+  // The proof belongs to the conversation, so a helper that takes the lead's name has it too. It
+  // counts only once the parent ended or gave no sign of life in this program.
+  const startMs = harnessStartMs(keys);
+  const isSilent = startMs !== null && sessionLastSeenMs(parent) < startMs;
+  return (parent.status !== 'active' || isSilent) && leadProof(root, name, isLead)();
+}
+
+/** What a new session inherits from the one it follows (T16745). */
+export interface SessionOrigin {
+  /** The session above it, or `null` when it is on record but cannot be read. */
+  readonly parentId: string | null;
+  /** A recorded spawn stands above it: it stays a worker, whatever else is proven. */
+  readonly spawned: boolean;
+}
+
+/**
+ * The origin of a session that is about to start (T16745): that of a spawned session which owns
+ * this conversation, under any name, else that of the newest session of the same name, ended or
+ * not.
+ *
+ * A spawned origin always wins, at a new start as at a resume ({@link isParentOver}). The spawned
+ * session itself becomes the parent, so no number of starts removes the mark. A mere parent is
+ * inherited too, also when it has ended; only there AgentMBX's proof of the project's lead makes a
+ * root. That proof asks another program, so call this before a write transaction.
+ *
+ * @param root - Project root.
+ * @param name - The name the session starts under.
+ * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @returns The origin, or `null` for a root.
+ * @task T16745
+ */
+export async function sessionOrigin(
+  root: string,
+  name: string | null,
+  keys: readonly TerminalKey[] = resolveTerminalKeys(),
+): Promise<SessionOrigin | null> {
+  const db = await getDb(root);
+  const t = schema.sessions;
+  const isSpawned = async (one: Session): Promise<boolean> =>
+    !!one.spawnedBySessionId || (await hasSpawnedAncestor(root, one));
+  // A helper has a key of its own in the conversation of its lead. The bare one is the owner's.
+  const provider = keys.find((k) => k.kind === 'provider');
+  const bound = provider && (await readBinding(db, provider));
+  const owner = bound ? await getSession(bound.sessionId, root) : null;
+  if (owner && (await isSpawned(owner))) return { parentId: owner.id, spawned: true };
+  if (!name) return null;
+  const [same] = db
+    .select({ id: t.id })
+    .from(t)
+    .where(or(eq(t.agentHandle, name), eq(t.agentIdentifier, name)))
+    .orderBy(desc(t.startedAt), desc(t.id))
+    .limit(1)
+    .all();
+  const old = same ? await getSession(same.id, root) : null;
+  if (!old) return null;
+  if (await isSpawned(old)) return { parentId: old.id, spawned: true };
+  if (await isRootSession(old, root)) return null;
+  // Inside a write transaction nobody is asked: in doubt it stays a helper.
+  if (!getNativeTasksDb(root)?.isTransaction && (await leadProof(root, name)())) return null;
+  const above = old.parentSessionId;
+  const isKnown = above && above !== old.id && (await getSession(above, root));
+  return { parentId: isKnown ? above : null, spawned: false };
+}
+
 /** A live session that shares the caller's harness session, from {@link findHarnessOwner}. */
 export interface HarnessOwner {
   /** The other session. */
@@ -3903,15 +4345,17 @@ export interface HarnessOwner {
  *   whose parent ended yields to any session that is not a child, and to an older such child.
  * @param leadName - With `own`: an ended parent's child counts only under this name.
  * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param silent - Sessions that own nothing while they are silent. With `own`: those it recorded.
  * @returns The owner, or `null` when no other live session shares the provider id.
  * @throws When the bindings cannot be read: an unknown owner is not the same as none.
  * @task T15649
  */
 export async function findHarnessOwner(
   cwd?: string,
-  own?: Pick<Session, 'id' | 'startedAt' | 'parentSessionId'>,
+  own?: Session,
   leadName?: string,
   keys: readonly TerminalKey[] = resolveTerminalKeys(),
+  silent?: SilentHolders,
 ): Promise<HarnessOwner | null> {
   const provider = splitTerminalKeys(keys).provider?.key;
   if (!provider) return null;
@@ -3930,10 +4374,15 @@ export async function findHarnessOwner(
     // The id may be the whole key or one `|` part of an agent, harness or session key.
     const shared = rows.filter((r) => `|${r.key}|`.includes(`|${provider}|`));
     let owner: HarnessOwner | null = null;
-    for (const id of new Set(shared.map((r) => r.sessionId))) {
-      if (id === own?.id) continue;
+    const ownName = (own && agentNameOf(own)) || '';
+    const isLead = leadProof(scope.worktreeRoot, ownName, ownName === leadName || undefined);
+    const others = [...new Set(shared.map((r) => r.sessionId))].filter((id) => id !== own?.id);
+    const quiet =
+      silent ??
+      (own && others.length > 0 ? await readSilentHolders(own.id, scope.worktreeRoot) : new Map());
+    for (const id of others) {
       const session = await getSession(id, scope.worktreeRoot);
-      if (session?.status !== 'active') continue;
+      if (session?.status !== 'active' || isStillSilent(quiet, session)) continue;
       if (isChildSession(session)) {
         const name = session.agentHandle || session.agentIdentifier;
         if (!own?.parentSessionId || !name || name !== leadName) continue;
@@ -3947,7 +4396,10 @@ export async function findHarnessOwner(
         (owner.adopted === adopted ? session.startedAt >= owner.session.startedAt : adopted)
       )
         continue;
-      if (!(await isSessionProvenGone(id, scope.worktreeRoot))) owner = { session, adopted };
+      if (await isSessionProvenGone(id, scope.worktreeRoot)) continue;
+      const name = own ? agentNameOf(own) : null;
+      if (await isFromEarlierProgram(session, name, scope.worktreeRoot, keys, isLead)) continue;
+      owner = { session, adopted };
     }
     return owner;
   });
@@ -3960,6 +4412,8 @@ export async function findHarnessOwner(
  * @param sessionId - The new session.
  * @param cwd - Working directory for DB resolution.
  * @param keys - The caller's identity keys (defaults to the live terminal's).
+ * @param silent - Sessions that cannot be the parent while they are silent (T16742).
+ * @param origin - What the session inherits, from {@link sessionOrigin}; read here when absent.
  * @returns The parent to store, and the owner found, or `'unknown'`.
  * @task T15649
  */
@@ -3967,12 +4421,20 @@ export async function resolveHarnessParent(
   sessionId: string,
   cwd?: string,
   keys?: readonly TerminalKey[],
+  silent?: SilentHolders,
+  origin?: SessionOrigin | null,
 ): Promise<{ parentSessionId: string | null; owner: HarnessOwner | 'unknown' | null }> {
-  const owner = await findHarnessOwner(cwd, undefined, undefined, keys).catch(
+  const owner = await findHarnessOwner(cwd, undefined, undefined, keys, silent).catch(
     () => 'unknown' as const,
   );
   if (owner === 'unknown') return { parentSessionId: sessionId, owner };
-  return { parentSessionId: owner && !owner.adopted ? owner.session.id : null, owner };
+  const from =
+    origin === undefined ? await sessionOrigin(cwd ?? getProjectRoot(), null, keys) : origin;
+  // A spawned origin stands before the live owner of the harness, which may be no worker.
+  if (owner && !owner.adopted && !from?.spawned)
+    return { parentSessionId: owner.session.id, owner };
+  // A parent nobody can read is an unknown one, which the session's own id says.
+  return { parentSessionId: from ? (from.parentId ?? sessionId) : null, owner };
 }
 
 /**
@@ -4211,7 +4673,16 @@ export async function ensureAgentSession(
         lastActivity: now,
         // An ended session may have freed the shared key while the harness's owner lives (T15649).
         parentSessionId:
-          parent?.id ?? (await resolveHarnessParent(id, scope.worktreeRoot, keys)).parentSessionId,
+          parent?.id ??
+          (
+            await resolveHarnessParent(
+              id,
+              scope.worktreeRoot,
+              keys,
+              undefined,
+              await sessionOrigin(scope.worktreeRoot, agentId, keys),
+            )
+          ).parentSessionId,
       },
       scope.worktreeRoot,
     );
@@ -4412,13 +4883,16 @@ export async function findSessionStartConflicts(
  * `judgeWorktreeByProcess` is set (crash recovery, T14996): then it is judged
  * by the session's process records once it has any, since a worktree names a
  * checkout, not a process. `session end --stale` keeps the default. A session
- * whose every binding names a dead process, or that has none, is not returned. Never proof of death from absence. A store without the
+ * whose every binding names a dead process, or that has none, is not returned. Never proof of death from absence.
+ * A process recorded in another place cannot be checked here, so its session counts as
+ * `liveness-unknown` (T16749). With `requirePlace` so does one whose record names no place. A store without the
  * binding table has no bindings. Read-only.
  *
  * @param sessionIds - Sessions to check.
  * @param cwd - Working directory for DB resolution.
  * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
- * @param options - `judgeWorktreeByProcess`: see above (T14996).
+ * @param options - `judgeWorktreeByProcess`: see above (T14996). `requirePlace`: set it for
+ *   whatever ends a session or frees its tasks (T16749).
  * @returns Session id to the reason a binding keeps it.
  * @task T14708
  */
@@ -4426,7 +4900,7 @@ export async function sessionsHeldByBindings(
   sessionIds: readonly string[],
   cwd?: string,
   isLive: (key: string) => boolean = isBindingProcessLive,
-  options: { judgeWorktreeByProcess?: boolean } = {},
+  options: { judgeWorktreeByProcess?: boolean; requirePlace?: boolean } = {},
 ): Promise<Map<string, 'live-harness' | 'liveness-unknown'>> {
   const held = new Map<string, 'live-harness' | 'liveness-unknown'>();
   if (sessionIds.length === 0) return held;
@@ -4436,12 +4910,14 @@ export async function sessionsHeldByBindings(
       sessionId: string;
       bindingKey: string;
       keyKind: string;
+      keySource: string;
       boundByProvider: boolean;
     }>;
     try {
       const db = await getDb(scope.worktreeRoot);
       rows = await db
         .select({
+          keySource: sessionTerminalBindings.keySource,
           sessionId: sessionTerminalBindings.sessionId,
           bindingKey: sessionTerminalBindings.bindingKey,
           keyKind: sessionTerminalBindings.keyKind,
@@ -4463,6 +4939,20 @@ export async function sessionsHeldByBindings(
       const procs = keys.filter((k) => bindingProcess(k) !== null);
       if (procs.some((k) => isLive(k))) {
         held.set(sessionId, 'live-harness');
+        continue;
+      }
+      // A record without a place does not count beside one made here: the conversation was opened
+      // again here since, and only the caller's own row ever gets its place added.
+      const places = new Set(
+        sessionRows
+          .filter((r) => bindingProcess(r.bindingKey) !== null)
+          .map((r) => bindingPlace(r.keySource)),
+      );
+      if (
+        places.has('elsewhere') ||
+        (options.requirePlace === true && places.has('unrecorded') && !places.has('here'))
+      ) {
+        held.set(sessionId, 'liveness-unknown');
         continue;
       }
       // Every process key here is dead; an env key is judged by one scoped to it.
@@ -4514,6 +5004,7 @@ export async function sessionsHeldByBindings(
  * @param sessionId - Session to judge.
  * @param cwd - Working directory for DB resolution.
  * @param isLive - Process-key liveness probe (tests). @defaultValue {@link isBindingProcessLive}
+ * @param options - `requirePlace`: see {@link sessionsHeldByBindings} (T16749).
  * @returns `true` only with proof that nothing runs the session.
  * @task T14996
  */
@@ -4521,10 +5012,12 @@ export async function isSessionProvenGone(
   sessionId: string,
   cwd?: string,
   isLive: (key: string) => boolean = isBindingProcessLive,
+  options: { requirePlace?: boolean } = {},
 ): Promise<boolean> {
   const root = cwd ?? getProjectRoot();
   if ((await getSession(sessionId, root))?.status !== 'active') return true;
   const held = await sessionsHeldByBindings([sessionId], root, isLive, {
+    ...options,
     judgeWorktreeByProcess: true,
   });
   if (held.has(sessionId)) return false;

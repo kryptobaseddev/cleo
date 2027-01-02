@@ -56,6 +56,8 @@ export interface WorktreeAuditPayload {
   agentId?: string;
   /** Free-form reason string (e.g. `pr-merged`, `idle-timeout`, `manual`). */
   reason?: string;
+  /** What the worktree is for, when its maker said so (T16743). */
+  purpose?: string;
   /** Base ref the branch was created from, as the caller named it (T14027). */
   baseRef?: string;
   /** Commit {@link baseRef} resolved to when the branch was created (T14027). */
@@ -128,6 +130,7 @@ export function appendWorktreeAuditLog(
       agentId,
       ...(sessionId ? { sessionId } : {}),
       ...(payload.reason !== undefined ? { reason: payload.reason } : {}),
+      ...(payload.purpose !== undefined ? { purpose: payload.purpose } : {}),
       ...(payload.baseRef !== undefined ? { baseRef: payload.baseRef } : {}),
       ...(payload.baseSha !== undefined ? { baseSha: payload.baseSha } : {}),
       success: payload.success,

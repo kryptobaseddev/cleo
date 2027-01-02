@@ -62,6 +62,7 @@ import {
   rowIdentitySpec,
   UID_COLUMN,
 } from '../row-identity-registry.js';
+import { DEVICE_ONLY_TABLES } from '../table-classification.js';
 import { loadFrameIntents, subtractApplyIntents } from './apply-intent.js';
 import {
   type CaptureTableDef,
@@ -1500,12 +1501,101 @@ function capturePin(
   };
 }
 
+/**
+ * Drop what the journal still holds of the {@link DEVICE_ONLY_TABLES} (T16694):
+ * captures and ops an earlier release wrote. They are never sealed, packed or
+ * set aside. A transaction already packed is left as it is: it was sent, or the
+ * push stops before its segment. The other ops of such a transaction move up, their row undo with
+ * them, since both are read by position. A transaction that held nothing else
+ * goes: the server takes no transaction without an op, and a
+ * receiver allows a gap in the numbers. Reads by index when there is nothing.
+ *
+ * @param db - The store, inside the caller's transaction.
+ * @param scope - Its scope.
+ * @returns Per table, how many rows a dropped insert or update was of. The rows themselves stay.
+ */
+export function dropDeviceOnlyChanges(
+  db: DatabaseSync,
+  scope: TableScope,
+): Array<{ table: string; rows: number }> {
+  const gone: Array<{ txn: string; idx: number }> = [];
+  const kept: Array<{ table: string; rows: number }> = [];
+  for (const table of DEVICE_ONLY_TABLES[scope]) {
+    db.prepare('DELETE FROM _sync_capture WHERE tbl = ?').run(table);
+    const ops = db
+      .prepare(
+        "SELECT o.txn, o.idx, o.uid, o.o FROM _sync_op o JOIN _sync_txn t ON t.txn = o.txn WHERE o.tbl = ? AND t.state = 'sealed'",
+      )
+      .all(table);
+    gone.push(...ops.map((r) => ({ txn: String(r.txn), idx: Number(r.idx) })));
+    const rows = new Set(ops.filter((r) => r.o !== 'D').map((r) => r.uid)).size;
+    if (rows > 0) kept.push({ table, rows });
+  }
+  dropSealedOps(db, gone);
+  return kept;
+}
+
+/**
+ * Take ops out of sealed transactions that are in no package yet. The ops after
+ * one move up, their row undo with them, since both are read by position. A
+ * transaction that is left empty goes: the server takes none without an op, and
+ * a receiver allows a gap in the numbers.
+ *
+ * @param db - The store, inside the caller's transaction.
+ * @param ops - The transactions and positions.
+ */
+export function dropSealedOps(
+  db: DatabaseSync,
+  ops: ReadonlyArray<{ readonly txn: string; readonly idx: number }>,
+): void {
+  if (ops.length === 0) return;
+  // From the last op to the first, so that the positions still to come hold.
+  const gone = [...ops].sort((x, y) => y.idx - x.idx);
+  const byPosition = [
+    {
+      drop: db.prepare('DELETE FROM _sync_op WHERE txn = ? AND idx = ?'),
+      // By way of negative numbers: (txn, idx) is the key and stays unique.
+      lift: db.prepare('UPDATE _sync_op SET idx = -idx WHERE txn = ? AND idx > ?'),
+      settle: db.prepare('UPDATE _sync_op SET idx = -idx - 1 WHERE txn = ? AND idx < 0'),
+    },
+    ...(hasTable(db, '_sync_row_undo')
+      ? [
+          {
+            drop: db.prepare('DELETE FROM _sync_row_undo WHERE txn = ? AND idx = ?'),
+            lift: db.prepare('UPDATE _sync_row_undo SET idx = -idx WHERE txn = ? AND idx > ?'),
+            settle: db.prepare(
+              'UPDATE _sync_row_undo SET idx = -idx - 1 WHERE txn = ? AND idx < 0',
+            ),
+          },
+        ]
+      : []),
+  ];
+  for (const { txn, idx } of gone) {
+    for (const { drop, lift, settle } of byPosition) {
+      drop.run(txn, idx);
+      lift.run(txn, idx);
+      settle.run(txn);
+    }
+  }
+  const recount = db.prepare(
+    'UPDATE _sync_txn SET op_count = (SELECT count(*) FROM _sync_op o WHERE o.txn = _sync_txn.txn) WHERE txn = ?',
+  );
+  const dropEmpty = db.prepare(
+    "DELETE FROM _sync_txn WHERE txn = ? AND op_count = 0 AND kind <> 'retire'",
+  );
+  for (const txn of new Set(gone.map((r) => r.txn))) {
+    recount.run(txn);
+    dropEmpty.run(txn);
+  }
+}
+
 function sealInTransaction(
   db: DatabaseSync,
   opts: SealOptions & { readonly replica: string },
   budget: number,
   now: () => number,
 ): SealReport {
+  dropDeviceOnlyChanges(db, opts.scope);
   const ctx = new TableContext(db, opts.scope);
   const maxMs = opts.maxMs ?? 200;
   const replica = opts.replica;
@@ -1836,9 +1926,11 @@ function sealInTransaction(
     const sealedOps: Array<SealedOp & { readonly seq: number; readonly last: number }> = txnOps.map(
       (op) => {
         const { seq, last, ...rest } = op;
-        // §1.5 N7 rule 3 (T13335): a copy reconcile's pinned HLCs are
-        // published unchanged; this breaks per-replica HLC order on purpose.
-        const pin = g.kind === 'rebind' ? capturePin(at(op)?.pin_json, rest) : null;
+        // §1.5 N7 rule 3 (T13335) and a repair of a write nobody dated
+        // (T16418): pinned HLCs are published unchanged; this breaks
+        // per-replica HLC order on purpose.
+        const pin =
+          g.kind === 'rebind' || g.kind === 'repair' ? capturePin(at(op)?.pin_json, rest) : null;
         return {
           ...(rest as Omit<SealedOp, 'h'>),
           ...(pin?.fh ? { fh: pin.fh } : {}),

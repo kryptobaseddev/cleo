@@ -104,14 +104,9 @@ describe('saveState', () => {
       links: { tasks: ['T1'], prs: [12], runs: [] },
       current: true,
     });
-    // It travels to the owner's devices only, in the personal stream once sync is readable.
-    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({
-      class: 'portable-personal',
-    });
-    expect(SYNC_CATALOG.project['tasks_saved_records']).toMatchObject({
-      sync: 'rows',
-      class: 'portable-personal',
-    });
+    // It stays on this device until somebody publishes it (T16694).
+    expect(classifyTable('project', 'tasks_saved_records')).toMatchObject({ class: 'local-only' });
+    expect(SYNC_CATALOG.project['tasks_saved_records']).toBeUndefined();
   });
 
   it('replaces the last state of the same agent and source only, and keeps the history', async () => {
@@ -128,6 +123,23 @@ describe('saveState', () => {
     expect(await texts({ agent: 'a' })).toEqual(['second', 'a file']);
     expect(await texts({ agent: 'a', history: true })).toEqual(['second', 'a file', 'first']);
     expect(await texts({})).toEqual(['second', 'of another agent', 'a file']);
+  });
+
+  it('finds every agent on a task without reviving a record after its agent moves on', async () => {
+    const save = (agent: string, text: string, task?: string) =>
+      saveState({ project: root, agent, text, task });
+    const old = await save('a', 'first', 'T1');
+    await save('b', 'other agent', 'T1');
+    await save('c', 'still here', 'T1');
+    await save('a', 'T1 only mentioned');
+    const onTask = { taskId: 'T1' };
+    const current = await listSavedStates(root, onTask);
+    expect(current.map((row) => row.agent)).toEqual(['c', 'b']);
+    expect(await listSavedStates(root, { ...onTask, agent: 'a', history: true })).toMatchObject([
+      { id: old.id, current: false },
+    ]);
+    expect(await listSavedStates(root, { taskId: 'T7' })).toEqual([]);
+    expect(await listSavedStates(root)).toHaveLength(3);
   });
 
   it('never lets two callers without a name replace each other', async () => {
@@ -400,10 +412,13 @@ describe('savedStatesForResume', () => {
         text: 'merge #12\nthen release',
         read: own.read,
       },
-      others: [
-        expect.objectContaining({ source: 'file:/x/RESUME.md', text: 'from a file' }),
-        expect.objectContaining({ agent: 'helper', text: 'waits for CI…' }),
-      ],
+      others: [expect.objectContaining({ agent: 'helper', text: 'waits for CI…' })],
+      // Rows an earlier version kept of files. A harness's own file is counted, not shown.
+      copies: {
+        count: 2,
+        files: [expect.objectContaining({ path: '/x/RESUME.md', agent: 'lead' })],
+        read: 'cleo save --list',
+      },
     });
   });
 

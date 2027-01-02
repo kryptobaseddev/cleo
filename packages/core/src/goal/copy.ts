@@ -68,7 +68,7 @@ import {
 import { exportGoal, importGoal } from './runtime.js';
 
 /** Bytes per stored part: a growing ledger rewrites at most this much per change. */
-const PART_BYTES = 64 * 1024;
+export const PART_BYTES = 64 * 1024;
 
 /** shortcut: a larger file is named as not copied, with its size. Raise it when evidence needs it. */
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -181,7 +181,7 @@ function readSettled(root: string, slug: string): ExportedGoal[] {
 }
 
 /** The tasks a contract names or proves. */
-function tasksOf(contract: GoalContract): string[] {
+export function tasksOf(contract: GoalContract): string[] {
   const proven = contract.criteria.flatMap((c) => c.proves ?? []).map((ref) => ref.split('#')[0]);
   const named = contract.cleo?.tasks.map((task) => task.id) ?? [];
   return [...new Set([...named, ...proven])].filter((id): id is string => !!id).sort();
@@ -231,7 +231,7 @@ function runIn(goal: ExportedGoal, text: string | undefined): RunFile | null {
 }
 
 /** Write one file's changed parts, and drop the parts it no longer has. */
-function writeParts(
+export function writeParts(
   tx: Pick<NodeSQLiteDatabase, 'select' | 'insert' | 'delete'>,
   id: string,
   file: ReadFile,
@@ -810,7 +810,7 @@ export async function restoreGoal(
       }),
       { mode: 0o600 },
     );
-    const imported = importGoal(target, bundle);
+    const imported = importGoal(target, slug, bundle);
     return imported.success
       ? engineSuccess({ root: target, dir: folder, notStored, otherVersions })
       : imported;

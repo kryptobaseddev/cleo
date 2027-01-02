@@ -86,7 +86,7 @@ export interface WorktreeHandle {
  *   directly; configuration is no longer threaded through call sites.
  */
 export interface WorktreeConfig {
-  /** Root directory for worktrees. Defaults to $XDG_DATA_HOME/cleo/worktrees/<projectHash>/ */
+  /** Root directory for worktrees. Defaults to ~/Worktrees.noindex/<project>/ */
   worktreeRoot?: string;
   /** Project hash for path scoping. */
   projectHash: string;

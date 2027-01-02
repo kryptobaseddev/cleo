@@ -298,6 +298,8 @@ export interface CloudSyncStreamResult {
   refused: string | null;
   /** `held`: the only refusal is a hold on the project in Cleo Nexus (T16382); absent otherwise. */
   refusedKind?: 'held';
+  /** What to do about a `failed` stream, when the failure says it (T16797). */
+  fix?: string;
   /**
    * Legs with nothing to do, not failures: a flag off, or push before this store has its own genesis
    * (a store that only pulls).
@@ -677,6 +679,22 @@ export interface CloudConflictField {
   withheld: boolean;
 }
 
+/**
+ * A task whose waiting changes hold a reopen written before v2026.12.25, which
+ * sync refuses, with the evidence written after it (T16487).
+ */
+export interface CloudOldReopen {
+  /** The task id, or null when the store has no such row. */
+  taskId: string | null;
+  uid: string;
+  /** `received`: refused here when applied. `unsent`: refused where it arrives. */
+  source: 'received' | 'unsent';
+  /** Reopens that will be refused. */
+  reopens: number;
+  /** Later evidence changes that will be refused with them. */
+  evidence: number;
+}
+
 /** `cleo cloud conflicts`: the store's recorded sync conflicts. */
 export interface CloudConflictsResult {
   scope: CloudVaultScope;
@@ -685,6 +703,8 @@ export interface CloudConflictsResult {
   /** All conflicts in the store. */
   total: number;
   conflicts: CloudConflict[];
+  /** Waiting changes that will become conflicts: old-style reopens (T16487). */
+  oldReopens: CloudOldReopen[];
   warnings: CloudWarning[];
 }
 

@@ -56,6 +56,7 @@ import {
   assertLiveProjectRoot,
   captureProjectScope,
   checkoutsOf,
+  computeStableProjectHash,
   getProjectDisplayName,
   getProjectRoot,
   resolveStoreOwnerRoot,
@@ -2488,6 +2489,13 @@ export interface AllocateScratchOptions {
   root?: string;
 }
 
+/**
+ * Folder below the CLEO home for evidence that must outlast a restart and the
+ * scratch expiry (T16581). Never part of sync, a snapshot or a bundle
+ * (`GLOBAL_HOME_RULES`); nothing in CLEO removes it.
+ */
+export const EVIDENCE_FOLDER = 'evidence';
+
 /** Options for {@link sweepScratch}. */
 export interface SweepScratchOptions {
   /** Scratch root override (tests). @defaultValue {@link getCleoScratchRoot} */
@@ -2604,6 +2612,33 @@ export function allocateScratch(options: AllocateScratchOptions): string {
   const pending = `${recordFile}.${process.pid}.tmp`;
   writeFileSync(pending, `${JSON.stringify(record)}\n`, { mode: 0o600 });
   renameSync(pending, recordFile);
+  return dir;
+}
+
+/**
+ * The one place for evidence of a task that is no text: the folder
+ * `<CLEO home>/evidence/<project id>/<task id>/`, made private when missing.
+ * {@link allocateScratch} gives folders that expire; this one stays. A worktree
+ * and its main checkout get the same folder. Texts belong on the task itself
+ * (`cleo docs add`).
+ *
+ * @param projectRoot - Root of the project the task belongs to.
+ * @param taskId - The task, `T####`.
+ * @returns Absolute path of the folder.
+ * @throws CleoError when `taskId` is no task id.
+ * @task T16581
+ */
+export function evidenceDir(projectRoot: string, taskId: string): string {
+  if (!/^T\d+$/.test(taskId))
+    // @sync-invariant none:input-shape a malformed argument; nothing is written
+    throw new CleoError(ExitCode.VALIDATION_ERROR, `Not a task id: ${taskId}`);
+  const declared = _readDeclaredProjectIdentity(projectRoot)?.projectId;
+  const project =
+    declared !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(declared)
+      ? declared
+      : computeStableProjectHash(projectRoot);
+  const dir = join(getCleoHome(), EVIDENCE_FOLDER, project, taskId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }
 

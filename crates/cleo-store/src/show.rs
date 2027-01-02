@@ -337,6 +337,9 @@ where
     if has_held_task_insert(conn)? || was_renumbered(conn, &task_id)? {
         return Err(StoreError::Unsupported("sync-number-collision"));
     }
+    if has_goal_moves(conn, &task_id)? {
+        return Err(StoreError::Unsupported("goal-moves"));
+    }
 
     let depends = load_dependencies(conn, &task_id)?;
     let relates = load_relations(conn, &task_id)?;
@@ -556,6 +559,31 @@ fn was_renumbered(conn: &Connection, task_id: &str) -> Result<bool, StoreError> 
         )
         .optional()?;
     Ok(renumbered.is_some())
+}
+
+/// Whether a goal for `task_id` was split or combined (T16624). Node shows those.
+fn has_goal_moves(conn: &Connection, task_id: &str) -> Result<bool, StoreError> {
+    let table_exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'tasks_goal' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if table_exists.is_none() {
+        return Ok(false);
+    }
+    let moved: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM main.tasks_goal
+             WHERE (json_extract(run, '$.from') IS NOT NULL OR json_extract(run, '$.became') IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM json_each(goal_kind, '$.tasks') WHERE value = ?1)
+             LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(moved.is_some())
 }
 
 fn load_task_row(conn: &Connection, task_id: &str) -> Result<Option<TaskRow>, StoreError> {

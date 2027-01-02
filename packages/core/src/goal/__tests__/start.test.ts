@@ -1,5 +1,5 @@
 /** Who may start a goal, what is recorded, and the open-goal JSON boundary (T15448). */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn as spawnChild } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
@@ -33,7 +33,7 @@ import { getDb } from '../../store/sqlite.js';
 import { sessions } from '../../store/tasks-schema.js';
 import { startGoal } from '../start.js';
 
-// The real spawnSync, observable: only its stdio shows that stderr is not inherited.
+// The real spawn, observable: only its stdio shows that stderr is not inherited.
 vi.mock('node:child_process', { spy: true });
 
 const draft = readFileSync(
@@ -216,12 +216,29 @@ describe('goal harness and independent verifier routing (T15744)', () => {
     writeFileSync(join(root, 'cleo-goal'), `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`);
   });
 
+  it('T16778: Ctrl-C ends the engine and the rehearsal it runs, and no run exists', async () => {
+    vi.stubEnv('CODEX_THREAD_ID', HARNESS);
+    vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
+    writeFileSync(path, readFileSync(path, 'utf8').replaceAll('run: "true"', 'run: "sleep 47.31"'));
+    const rehearsals = () =>
+      execFileSync('ps', ['-A', '-o', 'args='], { ...boundedExecOptions(), encoding: 'utf8' })
+        .split('\n')
+        .filter((line) => line.startsWith('sleep 47.31')).length;
+    const started = startAs(LEAD);
+    await vi.waitFor(() => expect(rehearsals()).toBeGreaterThan(0), { timeout: 30_000 });
+    // What a terminal's Ctrl-C raises here; the signal itself would reach the test runner too.
+    process.emit('SIGINT');
+    expect(await started).toMatchObject({ success: false, error: { code: 'E_INTERRUPTED' } });
+    expect(rehearsals()).toBe(0);
+    expect(existsSync(runFile())).toBe(false);
+  }, 90_000);
+
   it.each(
     providerSessions,
   )('refuses an unsupported verifier on %s, then permits explicit delegation', async (source, origin) => {
     vi.stubEnv(source, HARNESS);
     vi.stubEnv('CLEO_HOOK_PROVIDER', 'codex');
-    const spawn = vi.mocked(spawnSync);
+    const spawn = vi.mocked(spawnChild);
     spawn.mockClear();
     const refused = await startAs(LEAD);
     // OpenCode and Kimi are refused before the runtime is asked for a run (T15908).
@@ -1023,6 +1040,24 @@ describe('goal start connects the harness (T15908)', () => {
     expect(readFileSync(real, 'utf8')).toContain('cleo hook stop');
   });
 
+  it('does not ask again for a trust Codex has on record (T16686)', async () => {
+    as('CODEX_THREAD_ID');
+    const step = async () => {
+      const started = await startAs(LEAD);
+      if (!started.success) throw new Error(started.error.message);
+      return started.data.wiring?.nextStep ?? '';
+    };
+    const ask = 'trust the "cleo hook stop" entry';
+    expect(await step()).toContain(ask);
+    expect(await step()).toContain(ask);
+    const file = join(root, '.codex', 'hooks.json');
+    writeFileSync(
+      join(root, '.codex', 'config.toml'),
+      `[hooks.state.${JSON.stringify(`${file}:stop:0:0`)}]\ntrusted_hash = "x"\n`,
+    );
+    expect(await step()).not.toContain(ask);
+  });
+
   it('starts nothing when the hook cannot be written, and leaves the file alone', async () => {
     as('CLAUDE_CODE_SESSION_ID');
     mkdirSync(join(root, '.claude'));
@@ -1121,6 +1156,56 @@ echo '${JSON.stringify(receipt)}'`,
     expect(records()).toMatchObject([{ type: 'started', note: 'provenance not forwarded' }]);
   });
 
+  it('T16778: takes the answer of an engine that then never exits, and ends it', async () => {
+    // Ends on SIGKILL only, or by itself after 20 seconds.
+    runtime(
+      `trap '' TERM INT
+echo '${JSON.stringify(receipt)}'
+echo $$ > engine.pid
+(/bin/sleep 4; echo told > hint) >/dev/null 2>&1 &
+i=0; while [ $i -lt 40 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
+    );
+    const begun = Date.now();
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(Date.now() - begun).toBeLessThan(10_000);
+    const pid = Number(readFileSync(join(root, 'engine.pid'), 'utf8'));
+    expect(() => process.kill(pid, 0)).toThrow();
+    // What it started, such as the hint to copy the goal, may finish.
+    await vi.waitFor(() => expect(existsSync(join(root, 'hint'))).toBe(true), { timeout: 10_000 });
+    expect(records()).toMatchObject([{ type: 'started' }]);
+  }, 60_000);
+
+  it('T16778: does not launch again when a hung engine answered E_USAGE before our hard exit', async () => {
+    runtime(
+      `trap '' TERM INT
+ echo '${JSON.stringify({ ok: false, code: 'E_USAGE', reason: 'unknown flag' })}'
+ i=0; while [ $i -lt 16 ]; do /bin/sleep 0.5; i=$((i+1)); done`,
+    );
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({ success: false, error: { code: 'E_USAGE' } });
+    expect(harnessSessions()).toEqual([HARNESS]);
+    expect(records()).toMatchObject([{ type: 'refused', code: 'E_USAGE' }]);
+  }, 30_000);
+
+  it('T16778: unexpected signal after a matching receipt is unconfirmed, never another launch', async () => {
+    runtime(`echo '${JSON.stringify(receipt)}'; kill -KILL $$`);
+    const result = await startAs(LEAD);
+    expect(result).toMatchObject({
+      success: false,
+      error: { code: 'E_GOAL_RUNTIME_FAILED', fix: expect.stringContaining('ocg status') },
+    });
+    expect(harnessSessions()).toEqual([HARNESS]);
+    expect(records()).toMatchObject([{ type: 'unconfirmed', runId: null }]);
+  });
+
+  it('T16778: waits for an engine that is quiet for long, and says what it waits for', async () => {
+    runtime(`/bin/sleep 11; echo '${JSON.stringify(receipt)}'`);
+    expect((await startAs(LEAD)).success).toBe(true);
+    expect(readFileSync(trace, 'utf8')).toMatch(
+      new RegExp(`waits for the goal engine to start ${slug}.*Ctrl-C`),
+    );
+  }, 60_000);
+
   it('retries a stderr-only usage error and keeps the prose of both attempts from the user', async () => {
     runtime(
       `echo "older ocg prose" >&2
@@ -1128,7 +1213,7 @@ case "$*" in *--delegation*) exit 2;; esac
 echo '${JSON.stringify(receipt)}'`,
     );
     // An inherited stderr bypasses process.stderr.write, so the spawn itself is checked too.
-    const spawn = vi.mocked(spawnSync);
+    const spawn = vi.mocked(spawnChild);
     spawn.mockClear();
     expect((await startAs(LEAD)).success).toBe(true);
     const starts = spawn.mock.calls.filter(([, args]) => args?.[0] === 'start');

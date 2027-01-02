@@ -8,9 +8,11 @@
  *
  * The question is turned round: a text file counts as tracking material unless
  * something speaks against it. A clear name outside the product is refused. The
- * sentences an agent keeps in a lasting folder outside every repository are
- * stored and let through ({@link AGENT_NOTES_ACTION}). The rest is counted, so
- * false alarms are measured before more is refused.
+ * rest is counted, so false alarms are measured before more is refused.
+ *
+ * Nothing is copied from where a file was not meant to be shared: a file git
+ * ignores, and a folder whose name begins with a dot. A clear name there is
+ * refused without a copy (T16690).
  *
  * Pure: it opens no file. The caller finds the repository of the file, asks git
  * whether it is tracked, and passes the text it was about to write.
@@ -38,9 +40,10 @@ export type SideFileKind =
  *
  * - `pass`: not ours, keep nothing.
  * - `count`: let it through and count it; nobody can tell from outside.
- * - `mirror`: let it through and store its text: the harness itself demands the file, only
- *   its place speaks against it, or it is a page, which may be a product all the same.
- * - `refuse`: store its text, then refuse the write and name the record.
+ * - `mirror`: let it through and store its text: the harness itself demands the file, or it is
+ *   a page, which may be a product all the same.
+ * - `refuse`: store its text, then refuse the write and name the record. With the reason
+ *   `private-folder` nothing is stored, and the agent must save it itself.
  */
 export type SideFileAction = 'pass' | 'count' | 'mirror' | 'refuse';
 
@@ -58,6 +61,7 @@ export type SideFileReason =
   | 'tracking-name'
   | 'agent-notes'
   | 'agent-page'
+  | 'private-folder'
   | 'unclear';
 
 /** The answer of {@link classifySideFile}. */
@@ -80,8 +84,10 @@ export interface SideFileWrite {
   readonly named: boolean;
   /** The file lies in the folder the session works in. */
   readonly workspace?: boolean;
-  /** The file lies in a person's notes vault. */
+  /** The file lies in a person's notes vault, or its worktree belongs to a project a person keeps to themselves. */
   readonly vault?: boolean;
+  /** Git ignores the file, or it is reached through a private folder, so nobody meant to share it. */
+  readonly ignored?: boolean;
   /** The output of a program, not text the agent wrote. */
   readonly generated?: boolean;
   /** The new text, when the harness shows it; tells prose from data in JSON and YAML. */
@@ -294,18 +300,39 @@ function holdsProse(text: string): boolean {
 }
 
 /**
- * What happens to a file that only its place gives away. It becomes `refuse` once the test in
- * real programs shows less than one wrong refusal in a hundred: of 346 such files in three days
- * of sessions, about 70 were commit messages and pull request texts.
+ * What happens to a file that only its place gives away. Never a copy: in real use these were
+ * private notes and query results (T16690). It becomes `refuse` once the test in real programs
+ * shows less than one wrong refusal in a hundred: of 346 such files in three days of sessions,
+ * about 70 were commit messages and pull request texts.
  */
-export const AGENT_NOTES_ACTION: 'mirror' | 'refuse' = 'mirror';
+export const AGENT_NOTES_ACTION: 'count' | 'refuse' = 'count';
+
+/** The folder of CLEO's own worktrees, which are ordinary checkouts, up to the worktree. The group is what holds CLEO's folder. */
+export const CLEO_WORKTREE =
+  /^(.*)\/(?:\.cleo|\.local\/share\/cleo|Library\/Application Support\/cleo)\/worktrees\/[^/]+(?:\/|$)/;
+
+/** Whether a folder on the way to the file begins with a dot, also above a repository. CLEO's own for its worktrees do not count. */
+export function isInDotFolder(path: string): boolean {
+  let place = path.split(sep).join('/');
+  // One worktree may lie in another.
+  while (CLEO_WORKTREE.test(place)) place = place.replace(CLEO_WORKTREE, '$1/');
+  return /\/\.[^/]+\//.test(place);
+}
+
+/** Whether the file lies where nothing is copied from: git ignores it, or a folder begins with a dot. */
+function isPrivateFolder(write: SideFileWrite): boolean {
+  return write.ignored === true || isInDotFolder(write.path);
+}
 
 /**
  * Whether the file lies where a person keeps their own: their folders, a notes
  * vault, or a place marked private. Nothing is stored from there, whatever the
  * name says. A repository the session works in is work, also below `Documents`.
  */
-function isPersonal(write: SideFileWrite, home: string | undefined): boolean {
+export function isPersonal(
+  write: Pick<SideFileWrite, 'path' | 'repo' | 'vault' | 'workspace'>,
+  home: string | undefined,
+): boolean {
   const { path, repo, vault, workspace } = write;
   if (vault || PRIVATE.test(path.split(sep).join('/'))) return true;
   return home !== undefined && PERSONAL.test(placeOf(path, home)) && !(repo !== null && workspace);
@@ -363,8 +390,11 @@ export function classifySideFile(
   const productPlace = DEFINITIONS.test(place) || DOCS.test(place) || PRODUCT.test(place);
   const product = repo !== null && productPlace;
   const page = pageKind(file, kind);
+  const hidden = isPrivateFolder(write);
   if (page !== null && !productPlace && !write.tracked && !write.generated)
-    return { action: 'mirror', reason: 'agent-page', kind: page };
+    return hidden
+      ? { action: 'count', reason: 'private-folder', kind: page }
+      : { action: 'mirror', reason: 'agent-page', kind: page };
   if (kind !== null) {
     // A page is mostly a product, and `status.json` the output of a program.
     const clear =
@@ -372,6 +402,7 @@ export function classifySideFile(
       !/\.html?$/i.test(file) &&
       (kind !== 'resume' || /RESUME/.test(file) || SESSION_RESUME.test(file));
     const refuse = clear && !product && !write.tracked && !write.generated;
+    if (refuse && hidden) return { action: 'refuse', reason: 'private-folder', kind };
     return { action: refuse ? 'refuse' : 'count', reason: 'tracking-name', kind };
   }
   if (product) return pass('product');

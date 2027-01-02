@@ -1070,6 +1070,53 @@ describe('sweep closes the tasks a merged PR names (T14101)', () => {
     expect(existsSync(join(root, '.cleo', 'merge-sweep.json'))).toBe(true);
   });
 
+  it('T16711: the session of a sweep holds its process only, and blocks no other start', async () => {
+    const { getSession, isSessionProvenGone, resolveBoundSession, resolveTerminalBinding } =
+      await import('../../store/session-store.js');
+    const { startSession } = await import('../../sessions/index.js');
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', 'sweep-conversation');
+    try {
+      const id = await seedTask(['only criterion']);
+      const { deps, calls } = fakeDeps([pr(10, `Closes: ${id} AC1`)]);
+      const complete = deps.complete;
+      const during: unknown[] = [];
+      deps.complete = async (...args) => {
+        const sweep = process.env['CLEO_SESSION_ID'] ?? '';
+        // Its writes act as the sweep, also where the caller has an agent name.
+        vi.stubEnv('CLEO_AGENT_ID', 'some-agent');
+        const acting = await resolveBoundSession(root, undefined, { writeOperation: 'complete' });
+        expect(acting?.session.id).toBe(sweep);
+        vi.stubEnv('CLEO_AGENT_ID', undefined);
+        // Held while this process runs, and provably gone once it is dead.
+        expect(await isSessionProvenGone(sweep, root)).toBe(false);
+        expect(await isSessionProvenGone(sweep, root, () => false)).toBe(true);
+        const key = 'env:CLAUDE_CODE_SESSION_ID=sweep-conversation';
+        during.push(
+          await resolveTerminalBinding(root, [
+            { key, source: 'CLAUDE_CODE_SESSION_ID', kind: 'provider' },
+          ]),
+        );
+        // Another agent starts a session beside it. After a kill the same row is left behind.
+        delete process.env['CLEO_SESSION_ID'];
+        try {
+          expect((await startSession(root, { scope: 'global', name: 'plain' })).status).toBe(
+            'active',
+          );
+        } finally {
+          process.env['CLEO_SESSION_ID'] = sweep;
+        }
+        return complete(...args);
+      };
+      expect((await sweepMergedClosures(root, { force: true }, deps)).closed).toEqual([id]);
+      expect(during).toEqual([null]);
+      const sweep = calls.sessionsAtComplete[0] ?? '';
+      expect(sweep).toMatch(/^ses_/);
+      expect((await getSession(sweep, root))?.status).toBe('ended');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('T15876: closes beside another agent’s active session, and not as that session', async () => {
     const id = await seedTask(['only criterion']);
     const { createSession } = await import('../../store/session-store.js');

@@ -173,9 +173,9 @@ Subagent MUST return ONLY: "[Type] complete/partial/blocked. Manifest appended t
 Subagent MUST NOT return output content in response.
 ```
 
-### Rule 3: File-Based Details (MUST)
+### Rule 3: Details on the Task (MUST)
 
-Detailed findings go to output files, not manifest or response:
+Detailed findings go on the task, not into the manifest or the response:
 - Full analysis → `cleo docs add <taskId> --content - --type research --slug <topic>`
 - Summary only → pipeline_manifest key_findings (via `cleo manifest append`)
 
@@ -219,7 +219,7 @@ Before chaining to another skill:
 
 Before completion:
 - [ ] Verify manifest entry appended
-- [ ] Confirm output file written
+- [ ] Confirm the findings are on the task (`cleo docs list --task <id>`)
 - [ ] Return ONLY the summary message
 
 ---

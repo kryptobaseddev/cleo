@@ -19,9 +19,11 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { NexusAgentMbxSetupResult } from '@cleocode/contracts';
+import { getCleoHome, getDefaultCleoHome } from '@cleocode/paths';
 import { type MbxRunner, mbxVersionAtLeast, resolveAgentMbxBin, runnerOf } from './agentmbx.js';
 
 /** npm range of agentmbx CLEO is tested against; `@cleocode/cleo` depends on agentmbx inside it. */
@@ -29,6 +31,10 @@ export const AGENTMBX_TESTED_RANGE = '^0.5.67';
 
 /** Lowest version in {@link AGENTMBX_TESTED_RANGE}: the first with `version --json` and `doctor --json` (T803, T804). */
 export const AGENTMBX_TESTED_MIN = '0.5.67';
+
+/** Minimum managed host install for the current CLEO dependency and Nexus organization mail. */
+export const AGENTMBX_MANAGED_MIN = '0.5.132';
+export const AGENTMBX_MANAGED_RANGE = `^${AGENTMBX_MANAGED_MIN}`;
 
 /** First version above {@link AGENTMBX_TESTED_RANGE}. */
 export const AGENTMBX_TESTED_CEILING = '0.6.0';
@@ -56,6 +62,8 @@ export interface AgentMbxHostVersion {
   bin: string | null;
   /** True when the host daemon answered just now. */
   daemonReachable: boolean;
+  /** Version of that daemon, or `null` when none answered. */
+  daemonVersion: string | null;
   /** Path of `mbx.db`, or `null` before setup. */
   storePath: string | null;
   /** Other agentmbx commands found; `version` is `null` for a binary or a shim. */
@@ -125,6 +133,7 @@ export function parseAgentMbxVersion(stdout: string): AgentMbxHostVersion | null
     installKind: kind === 'sea' || kind === 'npm' || kind === 'dev' ? kind : null,
     bin: strOrNull(doc, 'bin'),
     daemonReachable: asRecord(doc['daemon'])?.['reachable'] === true,
+    daemonVersion: strOrNull(asRecord(doc['daemon']), 'version'),
     storePath: strOrNull(asRecord(doc['store']), 'path'),
     otherInstalls: others.flatMap((o) => {
       const rec = asRecord(o);
@@ -279,6 +288,8 @@ export interface AgentMbxAdoptionPlan {
   reason: string;
   /** The argv lists to run, in order (empty when CLEO runs nothing). */
   steps: string[][];
+  /** Normalized, verified npm install identity carried through approval and post-upgrade re-probe. */
+  upgradeTarget?: { prefix: string; bin: string };
   /** Other real installs (`other_installs` with a version; shims excluded): CLEO never adds to these. */
   secondInstalls: string[];
 }
@@ -341,11 +352,24 @@ export function npmGlobalInstallPrefix(
 }
 
 /** The command that installs agentmbx once on a host that has none. */
-export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_TESTED_RANGE}`;
+export const AGENTMBX_INSTALL_COMMAND = `npm install -g agentmbx@${AGENTMBX_MANAGED_RANGE}`;
+
+/**
+ * How CLEO runs `agentmbx setup`: unattended, without an owner key and without a signed policy
+ * (T16649).
+ */
+export const AGENTMBX_SETUP_ARGS = ['setup', '--yes', '--no-owner', '--policy', 'ask'] as const;
+
+/**
+ * What CLEO runs before the first set-up: a new AgentMBX listens on this computer only and
+ * announces nothing in the local network. Mail between computers goes through Cleo Nexus; pairing in
+ * the local network is a step of its own. It leaves a configuration that is already there alone.
+ */
+export const AGENTMBX_INIT_ARGS = ['init', '--bind', '127.0.0.1'] as const;
 
 /** The `agentmbx setup` and `agentmbx doctor` steps that follow adoption. */
 const SETUP_STEPS: string[][] = [
-  ['agentmbx', 'setup', '--yes'],
+  ['agentmbx', ...AGENTMBX_SETUP_ARGS],
   ['agentmbx', 'doctor', '--json'],
 ];
 
@@ -360,7 +384,7 @@ function belowRangePlan(
   const base = { version, secondInstalls };
   const inNodeModules = (bin ?? '').replace(/\\/g, '/').includes(NODE_MODULES_AGENTMBX);
   const prefix = kind === 'npm' ? npmGlobalInstallPrefix(bin, npmGlobalPrefix) : null;
-  if (prefix === null) {
+  if (prefix === null || bin === null) {
     const how =
       kind === 'npm' || inNodeModules
         ? `${bin} is not the global npm install under \`npm prefix -g\` (${npmGlobalPrefix ?? 'unknown'}); it looks like a pnpm, yarn, bun or project-local install: upgrade it with the package manager that installed it`
@@ -374,16 +398,17 @@ function belowRangePlan(
     return {
       ...base,
       action: 'upgrade-manually',
-      reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; ${how}`,
+      reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; ${how}`,
       steps: [],
     };
   }
   return {
     ...base,
     action: 'upgrade',
-    reason: `agentmbx ${version} is below ${AGENTMBX_TESTED_RANGE}; upgrading the npm install under ${prefix} in place`,
+    upgradeTarget: { prefix: samePrefixForm(prefix), bin: samePrefixForm(bin) },
+    reason: `agentmbx ${version} is below ${AGENTMBX_MANAGED_RANGE}; upgrading the npm install under ${prefix} in place`,
     steps: [
-      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_TESTED_RANGE}`],
+      ['npm', 'install', '-g', '--prefix', prefix, `agentmbx@${AGENTMBX_MANAGED_RANGE}`],
       ...SETUP_STEPS.map((s) => [...s]),
     ],
   };
@@ -442,11 +467,11 @@ export function planAgentMbxAdoption(
       steps: [],
     };
   }
-  if (mbxVersionAtLeast(host.version, AGENTMBX_TESTED_MIN)) {
+  if (mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN)) {
     return {
       ...base,
       action: 'adopt',
-      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in range ${AGENTMBX_TESTED_RANGE}; adopted`,
+      reason: `agentmbx ${host.version} at ${host.bin ?? '(unknown path)'} is in managed range ${AGENTMBX_MANAGED_RANGE}; adopted`,
       steps: SETUP_STEPS.map((s) => [...s]),
     };
   }
@@ -636,13 +661,35 @@ export interface AgentMbxAdoptionResult {
   versionAfter: string | null;
   /** The `agentmbx doctor --json` document after setup, as reported. */
   doctor: AgentMbxDoctorReport | null;
-  /** True when every planned step succeeded (a doctor `warn`/`fail` exit still counts: its document is the answer), or the install is above the tested range and left alone. */
+  /** Set while a daemon of another version than the install runs: what is wrong and the step that ends it. */
+  staleDaemon: { reason: string; fix: string } | null;
+  /** True when every planned step succeeded and doctor confirms the matching daemon, or an above-range install was left alone. */
   ok: boolean;
 }
 
 /**
+ * A running daemon keeps its old version after an update, and `agentmbx setup` refuses to replace
+ * it, so only its restart helps. CLEO names that restart and never does it.
+ */
+function staleDaemonOf(host: AgentMbxHostVersion): AgentMbxAdoptionResult['staleDaemon'] {
+  if (host.daemonVersion === null || host.daemonVersion === host.version) return null;
+  const byHand = 'stop the running AgentMBX daemon and start it again with agentmbx daemon';
+  // The service names AgentMBX installs (its docs/INSTALL.md); it has no service on Windows.
+  const service =
+    process.platform === 'darwin'
+      ? 'launchctl kickstart -k gui/$(id -u)/com.agentmbx.daemon'
+      : process.platform === 'linux'
+        ? 'systemctl --user restart agentmbx'
+        : null;
+  return {
+    reason: `AgentMBX ${host.version} is installed, but its daemon still runs ${host.daemonVersion}; CLEO did not restart it`,
+    fix: `${service === null ? byHand : `${service} (if it is not a service: ${byHand})`}, then cleo upgrade agentmbx`,
+  };
+}
+
+/**
  * Adopt the host's agentmbx (ADR-100 section 2.2): probe it, upgrade an
- * npm install below range in place, run `agentmbx setup --yes`, then read
+ * npm install below range in place, run `agentmbx setup` ({@link AGENTMBX_SETUP_ARGS}), then read
  * `agentmbx doctor --json`. Never installs a second copy, never uninstalls,
  * and never runs a doctor check's `fix_command`.
  *
@@ -655,34 +702,55 @@ export async function adoptHostAgentMbx(
     runner?: MbxRunner;
     stepRunner?: HostStepRunner;
     locate?: () => AgentMbxInstallLocation;
+    expectedPlan?: AgentMbxAdoptionPlan;
   } = {},
 ): Promise<AgentMbxAdoptionResult> {
   const runner = runnerOf(opts.runner);
   const stepRunner = opts.stepRunner ?? runHostStep;
-  const plan = await planHostAgentMbxAdoption(
-    await probeAgentMbxHost(runner, opts.locate),
-    stepRunner,
-  );
+  const probe = await probeAgentMbxHost(runner, opts.locate);
+  const plan = await planHostAgentMbxAdoption(probe, stepRunner);
   const result: AgentMbxAdoptionResult = {
     plan,
     dryRun: opts.dryRun === true,
     ran: [],
     versionAfter: plan.version,
     doctor: null,
+    staleDaemon:
+      plan.action === 'adopt' && probe.state === 'found' ? staleDaemonOf(probe.host) : null,
     ok: plan.steps.length > 0 || plan.action === 'above-range',
   };
+  if (opts.expectedPlan && JSON.stringify(plan) !== JSON.stringify(opts.expectedPlan)) {
+    result.ok = false;
+    return result;
+  }
   if (result.dryRun || plan.steps.length === 0) return result;
   for (const argv of plan.steps) {
     const isDoctor = argv[0] === 'agentmbx' && argv[1] === 'doctor';
     if (isDoctor) {
       const doc = await readAgentMbxDoctor(runner);
+      const daemon = doc.ok ? doc.report.checks.filter((check) => check.id === 'daemon') : [];
+      // A valid doctor document may report that the old daemon still listens. An upgraded
+      // CLI alone is not a working adoption. Never run a doctor fix command automatically.
+      const confirmed =
+        doc.ok &&
+        doc.report.version === result.versionAfter &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok';
       result.ran.push({
         command: argv.join(' '),
-        exitCode: doc.ok ? 0 : 1,
-        stderr: doc.ok ? '' : doc.warning,
+        exitCode: confirmed ? 0 : 1,
+        stderr: !doc.ok
+          ? doc.warning
+          : confirmed
+            ? ''
+            : doc.report.version !== result.versionAfter
+              ? 'AgentMBX doctor version differs from the selected install'
+              : daemon.length !== 1
+                ? 'AgentMBX doctor did not verify one matching daemon'
+                : (daemon[0]?.label ?? 'AgentMBX doctor did not verify the matching daemon'),
       });
       result.doctor = doc.ok ? doc.report : null;
-      if (!doc.ok) result.ok = false;
+      if (!confirmed) result.ok = false;
       continue;
     }
     const r =
@@ -701,16 +769,116 @@ export async function adoptHostAgentMbx(
     if (argv[0] === 'npm') {
       const after = await probeAgentMbxHost(runner, opts.locate);
       result.versionAfter = after.state === 'found' ? after.host.version : null;
-      if (
-        result.versionAfter === null ||
-        !mbxVersionAtLeast(result.versionAfter, AGENTMBX_TESTED_MIN)
-      ) {
+      const target = plan.upgradeTarget;
+      const host = after.state === 'found' ? after.host : null;
+      // npm can exit 0 while a changed PATH/launcher resolves another install.
+      // Check the exact approved real entry and global prefix before setup,
+      // not merely the version of whichever executable now answers.
+      const failure =
+        !host ||
+        !target ||
+        host.installKind !== 'npm' ||
+        host.bin === null ||
+        npmGlobalInstallPrefix(host.bin, target.prefix) === null ||
+        samePrefixForm(host.bin) !== target.bin
+          ? 'AgentMBX post-upgrade install identity differs from the verified npm target; setup was not run'
+          : !mbxVersionAtLeast(host.version, AGENTMBX_MANAGED_MIN) ||
+              mbxVersionAtLeast(host.version, AGENTMBX_TESTED_CEILING)
+            ? 'AgentMBX post-upgrade version is outside the managed range; setup was not run'
+            : null;
+      if (failure !== null) {
+        result.ran.push({ command: 'agentmbx version --json', exitCode: 1, stderr: failure });
         result.ok = false;
         return result;
       }
+      result.staleDaemon = host && staleDaemonOf(host);
     }
   }
+  if (result.ok) result.staleDaemon = null;
   return result;
+}
+
+/**
+ * Maintain the one existing AgentMBX install during CLEO login or upgrade.
+ * Only a positively recognized, below-floor global npm install may be updated.
+ * A changed plan is refused; the old identity/store and signed policies remain
+ * in place. No new installation, service takeover or fresh-install undo.
+ */
+export async function maintainExistingAgentMbx(opts: {
+  confirm: (plan: AgentMbxAdoptionPlan) => Promise<boolean>;
+  onStart?: () => void;
+  runner?: MbxRunner;
+  stepRunner?: HostStepRunner;
+  locate?: () => AgentMbxInstallLocation;
+  env?: NodeJS.ProcessEnv;
+  homeRedirected?: () => boolean;
+}): Promise<NexusAgentMbxSetupResult | null> {
+  const env = opts.env ?? process.env;
+  if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
+  if ((opts.homeRedirected ?? isHomeRedirected)()) return null;
+  let previousVersion: string | null = null;
+  const result = (
+    state: 'done' | 'declined' | 'failed',
+    version: string | null,
+    reason: string | null,
+    fix = 'cleo upgrade agentmbx',
+  ): NexusAgentMbxSetupResult => ({
+    // Existing install: never expose the fresh-install undo command.
+    kind: 'upgrade',
+    previousVersion,
+    state,
+    installed: state === 'done',
+    version,
+    reason,
+    restart: [],
+    ...(state !== 'done' && { fix }),
+  });
+  try {
+    const { runner } = opts;
+    const preview = await adoptHostAgentMbx({ ...opts, dryRun: true });
+    const plan = preview.plan;
+    previousVersion = plan.version;
+    if (plan.action === 'absent' || plan.action === 'above-range') return null;
+    if (plan.action === 'adopt') {
+      const doctor = await readAgentMbxDoctor(runner);
+      const daemon = doctor.ok ? doctor.report.checks.filter((check) => check.id === 'daemon') : [];
+      return doctor.ok &&
+        doctor.report.version === plan.version &&
+        daemon.length === 1 &&
+        daemon[0]?.severity === 'ok'
+        ? null
+        : result(
+            'failed',
+            plan.version,
+            preview.staleDaemon?.reason ??
+              'AgentMBX is installed, but its matching daemon is not verified. Run agentmbx doctor; no listener was restarted.',
+            preview.staleDaemon?.fix,
+          );
+    }
+    if (plan.action !== 'upgrade')
+      return result(
+        'failed',
+        plan.version,
+        plan.reason,
+        `upgrade agentmbx to ${AGENTMBX_MANAGED_RANGE} where it was installed`,
+      );
+    if (!(await opts.confirm(plan)))
+      return result('declined', plan.version, 'Existing AgentMBX update was not approved');
+    opts.onStart?.();
+    const adopted = await adoptHostAgentMbx({ ...opts, expectedPlan: plan });
+    if (!adopted.ok)
+      return result(
+        'failed',
+        adopted.versionAfter,
+        adopted.staleDaemon?.reason ||
+          adopted.ran.at(-1)?.stderr ||
+          'AgentMBX upgrade plan changed or daemon verification failed; no automatic retry',
+        adopted.staleDaemon?.fix,
+      );
+    return result('done', adopted.versionAfter, null);
+  } catch (err) {
+    return result('failed', previousVersion, err instanceof Error ? err.message : String(err));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -735,7 +903,14 @@ export interface AgentMbxModuleIo {
   /** Directory of the agentmbx copy `@cleocode/cleo` depends on, or `null`. */
   bundledDir: () => string | null;
   /** The daemon as that copy's `version --json` reports it, or `null` when it gave no document. */
-  bundledDaemon: (pkgDir: string) => Promise<{ reachable: boolean; version: string | null } | null>;
+  bundledDaemon: (pkgDir: string) => Promise<{
+    reachable: boolean;
+    version: string | null;
+    /** Other agentmbx commands it found, also outside the PATH. */
+    others?: string[];
+    /** The message store of this computer, when there is one, also while it is locked. */
+    store?: string | null;
+  } | null>;
 }
 
 /** The copy {@link chooseAgentMbxModule} picked, or why none may load. */
@@ -769,9 +944,14 @@ const realModuleIo: AgentMbxModuleIo = {
           const doc = parseObject(String(stdout));
           if (doc?.['schema'] !== AGENTMBX_VERSION_SCHEMA) return resolve(null);
           const daemon = asRecord(doc['daemon']);
+          const host = parseAgentMbxVersion(String(stdout));
+          // `schema_version` is null for a locked store too, so the file itself decides.
+          const store = host?.storePath ?? null;
           resolve({
             reachable: daemon?.['reachable'] === true,
             version: strOrNull(daemon, 'version'),
+            others: host?.otherInstalls.map(({ path }) => path) ?? [],
+            store: store !== null && existsSync(store) ? store : null,
           });
         },
       );
@@ -870,4 +1050,209 @@ export async function chooseAgentMbxModule(
     version,
     specifier: pathToFileURL(join(dir, 'dist', file)).href,
   };
+}
+
+// ---------------------------------------------------------------------------
+// First set-up of the bundled copy (T16649)
+// ---------------------------------------------------------------------------
+
+/** The next step after a set-up that did not happen: the same command again. */
+const SETUP_AGAIN = 'cleo login nexus';
+
+/** Agents `agentmbx setup` writes to, by the name in its result table. */
+const SETUP_AGENTS: Readonly<Record<string, string>> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  kimi: 'Kimi',
+  grok: 'Grok',
+  hermes: 'Hermes',
+  agy: 'Antigravity',
+};
+
+/** Options for {@link setUpBundledAgentMbx}. */
+export interface AgentMbxSetupOptions {
+  /** Whether to go on. Called once, only when there is something to set up and it can be done. */
+  confirm: () => Promise<boolean>;
+  /** Called right before the set-up starts. */
+  onStart?: () => void;
+  /** File and process reads (tests). */
+  io?: AgentMbxModuleIo;
+  /** Runs the set-up (tests). */
+  stepRunner?: HostStepRunner;
+  /** Environment. @defaultValue process.env */
+  env?: NodeJS.ProcessEnv;
+}
+
+/** The agents whose rows in the result table of `agentmbx setup` say that a file changed. */
+function changedAgents(stdout: string): string[] {
+  const found = [...stdout.matchAll(/^(\w+) +(?:added|updated) /gm)].map(
+    ([, id]) => SETUP_AGENTS[id ?? ''],
+  );
+  return [...new Set(found)].filter((name) => name !== undefined);
+}
+
+/** A path with its links resolved, or as it is when it does not exist. */
+function resolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Whether CLEO_HOME, or HOME itself, points away from the home of this account, as in a trial or a
+ * test. A set-up still changes the agents and services of the real one.
+ *
+ * @param homes - Each home in use beside the one it should be (tests).
+ * @returns True when one differs.
+ * @task T16649
+ */
+export function isHomeRedirected(
+  homes: () => readonly (readonly [used: string, own: string])[] = () => [
+    [getCleoHome(), getDefaultCleoHome()],
+    [homedir(), userInfo().homedir],
+  ],
+): boolean {
+  try {
+    return homes().some(([used, own]) => resolved(used) !== resolved(own));
+  } catch {
+    // A container account without an entry has no other home to protect.
+    return false;
+  }
+}
+
+/** The line of a failed set-up that says why. It reports most failures on stdout. */
+function setupFailure(r: Awaited<ReturnType<HostStepRunner>>): string {
+  // The app on macOS is only a helper for an owner key: that it was not updated stops nothing. Of the
+  // result table only an error is a reason: a row "claude  skipped  -  -  not found" is no failure.
+  const lines = `${r.stdout}\n${r.stderr}`
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        !line.startsWith('app: ') &&
+        !/^\w+ +(?:added|updated|removed|unchanged|skipped|manual) /.test(line),
+    );
+  const line =
+    lines.find((text) => /fail|error|could not|cannot|skipped|no daemon answers/i.test(text)) ??
+    lines.findLast((text) => text !== '');
+  return (line ?? `agentmbx setup ended with ${r.exitCode ?? 'no answer in time'}`).slice(0, 300);
+}
+
+/**
+ * Set up the agentmbx copy `@cleocode/cleo` brings, on a computer that has none: npm puts only
+ * CLEO's own commands on PATH, so nothing else would ever start it. Its own `setup` writes the
+ * launcher CLEO then finds, the background service and the tools of the agents here.
+ *
+ * An install of the person, also one outside the PATH, a daemon or a message store without a
+ * command, `CLEO_AGENTMBX_BIN` and `CLEO_AGENTMBX_DISABLE=1` are left as they are.
+ *
+ * @param opts - The question, and test seams.
+ * @returns What happened, or `null` when there was nothing to set up. Never throws.
+ * @task T16649
+ */
+export async function setUpBundledAgentMbx(
+  opts: AgentMbxSetupOptions,
+): Promise<NexusAgentMbxSetupResult | null> {
+  const { io = realModuleIo, stepRunner = runHostStep, env = process.env } = opts;
+  let version: string | null = null;
+  const no = (
+    state: 'declined' | 'failed',
+    reason: string,
+    fix: string,
+    installed = false,
+  ): NexusAgentMbxSetupResult => ({ state, installed, version, reason, restart: [], fix });
+  try {
+    if (env['CLEO_AGENTMBX_DISABLE'] === '1' || env['CLEO_AGENTMBX_BIN']?.trim()) return null;
+    if (io.locate().bin !== null) return null;
+    const dir = io.bundledDir();
+    version = dir === null ? null : io.readVersion(dir);
+    const outside =
+      version === null ||
+      !mbxVersionAtLeast(version, AGENTMBX_TESTED_MIN) ||
+      mbxVersionAtLeast(version, AGENTMBX_TESTED_CEILING);
+    if (dir === null || outside)
+      return no(
+        'failed',
+        `this CLEO install brings no agentmbx in ${AGENTMBX_TESTED_RANGE}`,
+        AGENTMBX_INSTALL_COMMAND,
+      );
+    // npx and dlx delete their copy again, and the launcher and the service would point at it.
+    if (/[\\/](?:_npx|dlx[^\\/]*)[\\/]/.test(dir))
+      return no(
+        'failed',
+        'CLEO runs from a temporary copy',
+        'npm install -g @cleocode/cleo && cleo login nexus',
+      );
+    const daemon = await io.bundledDaemon(dir);
+    if (daemon === null)
+      return no('failed', `the bundled agentmbx ${version} does not start`, SETUP_AGAIN);
+    if (daemon.reachable)
+      return no(
+        'failed',
+        `agentmbx ${daemon.version ?? '(version unknown)'} already runs here, but its command is not on PATH; it was left as it is`,
+        'put its command on PATH, then run cleo login nexus',
+      );
+    const [other] = daemon.others ?? [];
+    if (other !== undefined)
+      return no(
+        'failed',
+        `agentmbx is installed at ${other}, but it is not on PATH; it was left as it is`,
+        `put ${dirname(other)} on PATH, then run cleo login nexus`,
+      );
+    const entry = join(dir, 'bin', 'agentmbx.js');
+    const byHand = [AGENTMBX_INIT_ARGS, AGENTMBX_SETUP_ARGS]
+      .map((args) => `"${process.execPath}" "${entry}" ${args.join(' ')}`)
+      .join(' && ');
+    if (daemon.store)
+      return no(
+        'failed',
+        `there is AgentMBX mail at ${daemon.store}, but no agentmbx command; it was left as it is`,
+        byHand,
+      );
+    if (!(await opts.confirm())) return no('declined', 'AgentMBX was not set up', SETUP_AGAIN);
+    opts.onStart?.();
+    const run = (args: readonly string[]) =>
+      stepRunner([process.execPath, entry, ...args], AGENTMBX_ADOPT_STEP_TIMEOUT_MS);
+    // Without it the set-up below would open the port to the local network.
+    const init = await run(AGENTMBX_INIT_ARGS);
+    if (init.exitCode !== 0) return no('failed', setupFailure(init), byHand);
+    const r = await run(AGENTMBX_SETUP_ARGS);
+    const { bin } = io.locate();
+    const restart = changedAgents(r.stdout);
+    if (bin === null)
+      return {
+        ...no(
+          'failed',
+          r.exitCode === 0 ? 'agentmbx setup left no command CLEO can run' : setupFailure(r),
+          // The next sign-in would find the mail store and leave it alone.
+          r.exitCode === 0 ? AGENTMBX_INSTALL_COMMAND : byHand,
+        ),
+        restart,
+      };
+    const command = resolveAgentMbxBin(env);
+    // A server without a user service manager: agentmbx says so, and ends with 0 in 0.5.131 and
+    // with 1 since 0.5.132. Setting it up again would not help, so this comes before the exit code.
+    const noService = /^daemon: (.*no background service was installed)/m.exec(r.stdout)?.[1];
+    const app = /^app: installed (\S+\.app)/m.exec(r.stdout)?.[1];
+    const undo = [
+      `"${command}" setup --uninstall --yes`,
+      ...(noService ? [] : [`"${command}" daemon uninstall`]),
+    ].join(' && ');
+    const made = { restart, command, ...(app && { app: `~/Applications/${app}` }), undo };
+    if (noService) {
+      const keep = `start it yourself and keep it running, for example from your init system: "${command}" daemon`;
+      return { ...no('failed', noService, keep, true), ...made };
+    }
+    if (r.exitCode !== 0) {
+      // The command is there now, so a second sign-in would take it for the person's own.
+      const again = `"${command}" ${AGENTMBX_SETUP_ARGS.join(' ')}`;
+      return { ...no('failed', setupFailure(r), again, true), ...made };
+    }
+    return { state: 'done', installed: true, version, reason: null, ...made };
+  } catch (err) {
+    return no('failed', err instanceof Error ? err.message : String(err), SETUP_AGAIN);
+  }
 }
