@@ -509,11 +509,14 @@ export function closeDeleteConflicts(
   uid: string,
   nowIso: string,
 ): void {
-  db.prepare(
-    `UPDATE _sync_conflict SET resolved_at = ?
-      WHERE tbl = ? AND uid = ? AND resolved_at IS NULL
-        AND kind IN ('delete-vs-edit', 'edit-vs-delete')`,
-  ).run(nowIso, table, uid);
+  const open = db
+    .prepare(
+      `SELECT id FROM _sync_conflict
+        WHERE tbl = ? AND uid = ? AND resolved_at IS NULL
+          AND kind IN ('delete-vs-edit', 'edit-vs-delete')`,
+    )
+    .all(table, uid) as Array<{ id: number }>;
+  for (const c of open) resolveConflict(db, c.id, nowIso);
 }
 
 /** The row's current values by uid, as wire values, or undefined when it is gone. */
