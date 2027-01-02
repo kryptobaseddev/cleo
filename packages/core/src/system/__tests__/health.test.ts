@@ -63,6 +63,58 @@ describe('system health audit_log checks', () => {
     await rm(projectRoot, { recursive: true, force: true });
   });
 
+  it('needs no legacy SignalDock file on a fresh project or after a completed import', async () => {
+    const { getDb, closeDb } = await import('../../store/sqlite.js');
+    await getDb(projectRoot);
+    closeDb();
+
+    const source = join(projectRoot, '.cleo', 'signaldock.db');
+    const fresh = await getSystemHealth(projectRoot);
+    expect(fresh.checks.find((c) => c.name === 'signaldock_db')?.status).toBe('pass');
+    expect(existsSync(source)).toBe(false);
+
+    writeFileSync(`${source}.pre-t310.bak`, 'retained backup');
+    const report = await coreDoctorReport(projectRoot);
+    expect(report.checks.some((c) => c.check === 'signaldock_db')).toBe(false);
+    expect(existsSync(source)).toBe(false);
+  });
+
+  it('reports a readable SignalDock schema as a retained source', async () => {
+    const source = join(projectRoot, '.cleo', 'signaldock.db');
+    const db = new DatabaseSync(source);
+    db.exec('CREATE TABLE _signaldock_meta (key TEXT, value TEXT)');
+    db.exec("INSERT INTO _signaldock_meta VALUES ('schema_version', '1')");
+    db.exec('CREATE TABLE messages (content TEXT)');
+    db.exec('CREATE TABLE conversations (id TEXT)');
+    db.close();
+    const original = readFileSync(source);
+
+    const result = await getSystemHealth(projectRoot);
+    const check = result.checks.find((c) => c.name === 'signaldock_db');
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toMatch(/reconcile.*2 tables.*v1/);
+    expect(readFileSync(source)).toEqual(original);
+  });
+
+  it('warns about a retained SignalDock source even when it cannot be read', async () => {
+    const { getDb, closeDb } = await import('../../store/sqlite.js');
+    await getDb(projectRoot);
+    closeDb();
+    const source = join(projectRoot, '.cleo', 'signaldock.db');
+    writeFileSync(source, 'invalid database');
+
+    const health = await getSystemHealth(projectRoot);
+    const check = health.checks.find((c) => c.name === 'signaldock_db');
+    expect(check?.status).toBe('warn');
+    expect(check?.message).toMatch(/signaldock.db.*reconcile.*cleo.db on a copy/);
+    const report = await coreDoctorReport(projectRoot);
+    expect(report.checks.find((c) => c.check === 'signaldock_db')).toMatchObject({
+      status: 'warning',
+      message: check?.message,
+    });
+    expect(readFileSync(source, 'utf8')).toBe('invalid database');
+  });
+
   it('reports audit_log as pass when table exists', async () => {
     const { getDb, closeDb } = await import('../../store/sqlite.js');
     await getDb(projectRoot);
