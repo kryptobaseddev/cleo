@@ -550,7 +550,7 @@ public class Shop extends Base implements Seller {
             "b/Shop.java::Shop.sell calls a/Item.java::Item.show~2 80",
             "b/Shop.java::Shop.sell calls a/Base.java::Base.log 80",
             "b/Shop.java::Shop.sell accesses a/Base.java::Base.count 80",
-            "b/Shop.java::Shop.sell accesses a/Base.java::Base.limit 80",
+            "b/Shop.java::Shop.sell accesses a/Base.java::Base.limit 90",
             "b/Shop.java::Shop.sell calls a/Item.java::Item 90",
             "a/Seller.java::Seller.sell accesses a/Item.java::Item 95",
         ],
@@ -608,7 +608,7 @@ fn c_calls_lead_to_the_one_definition() {
             "src/list.c::add accesses include/list.h::MAX 90",
             "src/list.c::add calls src/list.c::helper 95",
             "old/twice.c::old calls old/twice.c::twice 95",
-            "cpp/shop.cpp::run calls cpp/shop.cpp::market.Shop.sell 80",
+            "cpp/shop.cpp::run calls cpp/shop.cpp::Shop.sell 80",
             "cpp/shop.cpp::run calls cpp/shop.hpp::market.free_one 90",
             "cpp/shop.cpp::run calls cpp/shop.hpp::market.Shop 90",
         ],
@@ -788,7 +788,7 @@ export function start(x: Runs) { x.run(); }
     assert!(doubts("a.ts::Three.stop").has_outside_parent);
     assert_eq!(
         all.users("a.ts::Runs.run"),
-        ["a.ts::start calls", "a.ts::One.run method_implements"]
+        ["a.ts::One.run method_implements", "a.ts::start calls"]
     );
     assert_eq!(doubts("a.h::add").through, [all.node("a.c::add")]);
 }

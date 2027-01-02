@@ -148,8 +148,27 @@ struct Module {
     parent: Option<u32>,
 }
 
-/// Names that were asked already, so that circles end.
-type Trail = FxHashSet<(u32, u32)>;
+/// A question may ask this many modules. Only modules of Rust that all take in
+/// each other could ask for more.
+const QUESTION_LIMIT: u32 = 4096;
+
+/// Names that were asked already, by file or module, so that circles end.
+#[derive(Default)]
+struct Trail {
+    asked: FxHashSet<(u32, u32)>,
+    count: u32,
+}
+
+impl Trail {
+    fn enter(&mut self, place: u32, name: u32) -> bool {
+        self.count += 1;
+        self.count < QUESTION_LIMIT && self.asked.insert((place, name))
+    }
+
+    fn leave(&mut self, place: u32, name: u32) {
+        self.asked.remove(&(place, name));
+    }
+}
 
 /// What a search in a type found on its way.
 #[derive(Default)]
@@ -423,7 +442,7 @@ impl<'s> Resolver<'s> {
                     let at = At::new(None, one.place.start);
                     let path = facts.name(one.parent);
                     let (seen, _) = self.walk(file, one.parent_binding, path, Want::Type, at, 0);
-                    let what = match seen {
+                    let what = match self.whole(seen) {
                         Seen::Symbols(list) => match self.choose(list, Want::Type).as_slice() {
                             [one] if self.is_parent(*one) => ParentType::Known(*one),
                             [one, ..] if index.group(file) == Group::Ruby => {
@@ -654,6 +673,12 @@ impl<'s> Resolver<'s> {
             }
             let (found, evidence, passed) = self.member(one, name, at.depth);
             if !found.is_empty() {
+                // A module around the place is no type of a value.
+                let evidence = if is_space(self.index.kind(one)) {
+                    Evidence::Import
+                } else {
+                    evidence
+                };
                 return Ok((Seen::Symbols(found), evidence));
             }
             is_unknown |= passed.unknown;
@@ -884,6 +909,22 @@ impl<'s> Resolver<'s> {
 
     // ---- names in modules ------------------------------------------------
 
+    /// What a module of JavaScript gives when it is used as one value.
+    pub(crate) fn whole(&self, seen: Seen) -> Seen {
+        let Seen::File(file) = &seen else {
+            return seen;
+        };
+        if self.index.group(*file) != Group::JavaScript {
+            return seen;
+        }
+        let names = ["default", "="].map(|name| self.index.name_id(name));
+        let found = names.into_iter().find_map(|name| {
+            let found = self.name_in(&seen, name, &mut Trail::default());
+            matches!(found, Seen::Symbols(_)).then_some(found)
+        });
+        found.unwrap_or(seen)
+    }
+
     /// Finds a name that a module gives to others.
     fn name_in(&self, module: &Seen, name: u32, trail: &mut Trail) -> Seen {
         match module {
@@ -957,8 +998,11 @@ impl<'s> Resolver<'s> {
         let Some(facts) = index.facts(file) else {
             return open(OpenReason::NotRead);
         };
-        if name == NONE || !trail.insert((file, name)) {
+        if name == NONE {
             return self.stars_or(file, name, trail);
+        }
+        if !trail.enter(file, name) {
+            return open(OpenReason::NotInModule);
         }
         let mut all = Collected::default();
         for at in index.exports.get(file, name) {
@@ -1032,7 +1076,7 @@ impl<'s> Resolver<'s> {
 
     fn in_python_file(&self, file: u32, name: u32, trail: &mut Trail) -> Seen {
         let index = &self.index;
-        if name == NONE || !trail.insert((file, name)) {
+        if name == NONE || !trail.enter(file, name) {
             return self.not_in(file);
         }
         let here = index.top.list(file, name);
@@ -1241,14 +1285,20 @@ impl<'s> Resolver<'s> {
 
     /// Finds an item of a module, its imports included.
     fn item_in(&self, module: u32, name: u32, trail: &mut Trail) -> Seen {
-        let index = &self.index;
         let Some(one) = self.modules.get(module as usize) else {
             return open(OpenReason::NotInModule);
         };
-        // A trail holds modules of Rust or files of other languages, never both.
-        if name == NONE || !trail.insert((module, name)) {
+        if name == NONE || !trail.enter(module, name) {
             return self.not_in(one.file);
         }
+        let seen = self.item_of(one, module, name, trail);
+        // The next import may ask for the same name on another way.
+        trail.leave(module, name);
+        seen
+    }
+
+    fn item_of(&self, one: &Module, module: u32, name: u32, trail: &mut Trail) -> Seen {
+        let index = &self.index;
         let here = match one.symbol {
             Some(symbol) => index.members.list(symbol, name),
             None => index.top.list(one.file, name),
@@ -1483,7 +1533,7 @@ impl<'s> Resolver<'s> {
         };
         if hint.origin == TypeOrigin::Returned {
             let (seen, _) = self.walk(file, hint.binding, text, Want::Call, at, depth);
-            return match seen {
+            return match self.whole(seen) {
                 Seen::Symbols(list) => match self.choose(list, Want::Call).as_slice() {
                     [one] => self.result_of(*one, depth),
                     _ => unknown,
@@ -1506,7 +1556,8 @@ impl<'s> Resolver<'s> {
         } else {
             Want::Call
         };
-        match self.walk(file, hint.binding, text, want, at, depth).0 {
+        let (seen, _) = self.walk(file, hint.binding, text, want, at, depth);
+        match self.whole(seen) {
             Seen::Symbols(list) => match self.choose(list, want).as_slice() {
                 [one] => self.result_of(*one, depth),
                 [one, ..] if group == Group::Ruby => Seen::Instance(*one),
@@ -1646,8 +1697,10 @@ impl<'s> Resolver<'s> {
             Seen::Object(beside, path) => {
                 let path = format!("{path}.{text}");
                 match index.in_object(*beside, &path) {
-                    Some(found) => Seen::Symbols(vec![found]),
-                    None if index.is_object(*beside, &path) => Seen::Object(*beside, path),
+                    Some(found) => return (Seen::Symbols(vec![found]), Evidence::SameFile),
+                    None if index.is_object(*beside, &path) => {
+                        return (Seen::Object(*beside, path), Evidence::SameFile);
+                    }
                     None => unknown,
                 }
             }

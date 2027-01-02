@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{Group, Index};
-use super::spaces::{At, ParentType, Resolver, Want, is_type, steps};
+use super::spaces::{At, ParentType, Resolver, Want, steps};
 use super::{Counts, EdgeKind, Evidence, OpenReason, Seen, name_of_path};
 use crate::facts::{
     Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
@@ -376,9 +376,11 @@ impl<'s> Reader<'_, 's> {
         self.note(one.parent_binding);
         let path = self.name(one.parent);
         let at = At::new(None, one.place.start);
-        let (seen, evidence) =
-            self.resolver
-                .walk(self.file, one.parent_binding, path, Want::Type, at, 0);
+        let binding = one.parent_binding;
+        let (seen, evidence) = self
+            .resolver
+            .walk(self.file, binding, path, Want::Type, at, 0);
+        let seen = self.resolver.whole(seen);
         let kind = match one.kind {
             HeritageKind::Extends => EdgeKind::Extends,
             HeritageKind::Implements => EdgeKind::Implements,
@@ -645,10 +647,10 @@ impl<'s> Reader<'_, 's> {
     fn settle(&mut self, reference: &Reference<'s>, seen: Seen, evidence: Evidence) {
         match seen {
             Seen::Symbols(list) => self.settle_symbols(reference, list, evidence),
-            Seen::File(_) if reference.relation == EdgeKind::Calls => {
-                // `require('./run')()` calls what the module gives as a whole.
-                let (whole, _) = self.resolver.step(&seen, "default", Want::Call, 0);
-                if let Seen::Symbols(list) = whole {
+            Seen::File(_)
+                if reference.relation == EdgeKind::Calls || self.is_required(reference.binding) =>
+            {
+                if let Seen::Symbols(list) = self.resolver.whole(seen) {
                     self.settle_symbols(reference, list, evidence);
                 }
             }
@@ -674,6 +676,15 @@ impl<'s> Reader<'_, 's> {
             // A module or package as a value: the import says it.
             _ => {}
         }
+    }
+
+    /// Says whether a name stands for all that `require` gives.
+    fn is_required(&self, binding: Binding) -> bool {
+        let Binding::Import(at) = binding else {
+            return false;
+        };
+        let import = self.facts.imports.get(at as usize);
+        import.is_some_and(|import| import.kind == ImportKind::Require)
     }
 
     fn leave_open(

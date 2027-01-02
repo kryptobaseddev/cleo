@@ -744,11 +744,11 @@ fn resolve_in_pool(
 }
 
 /// Gives every node a number and joins the edges of all files.
-fn assemble(
+fn assemble<'s>(
     scan: &ScanResult,
     resolver: &Resolver<'_>,
-    mut found: Vec<Found<'_>>,
-    more: [Found<'_>; 2],
+    mut found: Vec<Found<'s>>,
+    more: [Found<'s>; 2],
 ) -> Graph {
     let index = &resolver.index;
     let counts: Vec<Counts> = found.iter().map(|one| one.counts).collect();
