@@ -264,6 +264,8 @@ pub(crate) struct Context<'t> {
     declared: Vec<Declared>,
     references: Vec<Reference>,
     handled: FxHashSet<(u32, u32)>,
+    /// Names that are fields if a type is a struct, by where they begin.
+    maybe_fields: FxHashMap<u32, &'t str>,
     extras: Vec<Extra>,
     signatures: FxHashMap<(u32, NameId, NameId), u32>,
     lead: Lead,
@@ -307,6 +309,7 @@ impl<'t> Context<'t> {
             declared: Vec::new(),
             references: Vec::new(),
             handled: FxHashSet::default(),
+            maybe_fields: FxHashMap::default(),
             extras: Vec::new(),
             signatures: FxHashMap::default(),
             lead: Lead::default(),
@@ -991,6 +994,12 @@ impl<'t> Context<'t> {
             .insert((node.start_byte() as u32, node.end_byte() as u32));
     }
 
+    /// Drops the access at a node if the type turns out to be a struct of this
+    /// file: then the name is one of its fields.
+    pub(crate) fn field_if_struct(&mut self, node: Node<'_>, made: &'t str) {
+        self.maybe_fields.insert(node.start_byte() as u32, made);
+    }
+
     pub(crate) fn is_handled(&self, node: Node<'_>) -> bool {
         self.handled
             .contains(&(node.start_byte() as u32, node.end_byte() as u32))
@@ -1381,6 +1390,12 @@ impl<'t> Context<'t> {
             // A name in very deep nesting asks every scope above it.
             if number % 256 == 255 && is_over() {
                 return Err(Stopped);
+            }
+            if let Some(made) = self.maybe_fields.get(&reference.from).copied()
+                && let Some(at) = self.resolve_path(reference.scope, made)
+                && self.symbol_kind(at) == Some(SymbolKind::Struct)
+            {
+                continue;
             }
             self.bind(reference, sequential, keep_unbound);
         }

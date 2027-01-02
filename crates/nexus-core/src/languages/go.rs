@@ -572,8 +572,9 @@ fn composite<'t>(cx: &mut Context<'t>, node: Node<'t>) {
 }
 
 /// Marks the keys that are fields of a struct: they are no values of this
-/// place. The keys of maps and lists are. `[]T{{a: 1}}` leaves out the inner
-/// `T`, so the type is followed inwards.
+/// place. The keys of maps and lists are, and so is every key whose type is not
+/// known to be a struct. `[]T{{a: 1}}` leaves out the inner `T`, so the type is
+/// followed inwards.
 fn field_keys<'t>(cx: &mut Context<'t>, body: Node<'t>, made: Node<'t>) {
     let mut open = vec![(body, Some(made))];
     while let Some((body, made)) = open.pop() {
@@ -586,6 +587,11 @@ fn field_keys<'t>(cx: &mut Context<'t>, body: Node<'t>, made: Node<'t>) {
             K::PointerType => element.named_child(0).unwrap_or(element),
             _ => element,
         });
+        let kind = made.map_or(K::Other, |made| cx.kind(made));
+        // A type of this file may be declared further down.
+        let named = made
+            .filter(|_| matches!(kind, K::TypeIdentifier | K::GenericType))
+            .and_then(|made| bracket_type_name(cx.text(made)));
         for one in cx.children(body) {
             let (key, value) = match cx.kind(one) {
                 K::KeyedElement => (cx.field(one, F::Key), cx.field(one, F::Value)),
@@ -600,10 +606,12 @@ fn field_keys<'t>(cx: &mut Context<'t>, body: Node<'t>, made: Node<'t>) {
                 }
             };
             let (key, value) = (inner(key), inner(value));
-            if element.is_none()
-                && let Some(key) = key.filter(|key| cx.kind(*key) == K::Identifier)
-            {
-                cx.handle(key);
+            if let Some(key) = key.filter(|key| cx.kind(*key) == K::Identifier) {
+                if kind == K::StructType {
+                    cx.handle(key);
+                } else if let Some(name) = named {
+                    cx.field_if_struct(key, name);
+                }
             }
             if let Some(value) = value.filter(|value| cx.kind(*value) == K::LiteralValue) {
                 open.push((value, element));
