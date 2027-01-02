@@ -1394,6 +1394,7 @@ version = "2026.5.105"
 dependencies = [
  "flate2",
  "ignore",
+ "nexus-grammar-scanners",
  "nexus-grammar-typescript",
  "postcard",
  "rayon",
@@ -1409,9 +1410,17 @@ dependencies = [
  "tree-sitter-go",
  "tree-sitter-java",
  "tree-sitter-javascript",
+ "tree-sitter-rust",
+]
+
+[[package]]
+name = "nexus-grammar-scanners"
+version = "2026.5.105"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
  "tree-sitter-python",
  "tree-sitter-ruby",
- "tree-sitter-rust",
 ]
 
 [[package]]

@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 kryptobaseddev
+#
+# Changed scanners for the Python and Ruby grammars of crates/nexus-core (T16828).
+#
+# python/scanner.c comes from tree-sitter-python 0.25.0, Copyright (c) 2016 Max
+# Brunsfeld, and ruby/scanner.c from tree-sitter-ruby 0.23.1, Copyright (c) 2016
+# Rob Rix. Both are MIT: see the LICENSE beside each. What is changed stands in
+# the scanner.patch beside each, and check.mjs proves in CI that nothing else is.
+# The parsers stay those of the two packages.
+
+[package]
+name = "nexus-grammar-scanners"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+description = "Python and Ruby grammars of nexus-core with bounded scanners (CleoCode internal crate)"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "nexus_grammar_scanners"
+path = "lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+tree-sitter-python = "=0.25.0"
+tree-sitter-ruby = "=0.23.1"
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

@@ -374,8 +374,8 @@ impl Run<'_> {
             let reason = format!("Larger than the limit of {limit} bytes");
             let mut result = unread(FileStatus::Oversized, reason);
             let reading = &mut result.1;
-            let is_code = matches!(reading.capabilities.role, Role::Executable | Role::Sql);
-            if is_code {
+            // Nobody knows what a file of an unknown role is.
+            if reading.words == Words::Unknown && reading.capabilities.role != Role::Unknown {
                 reading.words =
                     self.within_time(|is_over| Words::of_large(path, &found.absolute, is_over));
             }
@@ -483,15 +483,24 @@ impl Run<'_> {
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.within_time(|is_over| match reader {
                 Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, is_over),
-                None => sql::read(text, is_over).ok().map(|found| FileFacts {
-                    sql: Some(found),
-                    ..FileFacts::default()
+                None => sql::read(text, is_over).ok().map(|found| {
+                    let facts = FileFacts {
+                        sql: Some(found),
+                        ..FileFacts::default()
+                    };
+                    (facts, false)
                 }),
             })
         }));
         let reason = match result {
-            Ok(Some(facts)) => {
-                let assessment = assess(language, &facts);
+            Ok(Some((facts, was_refused))) => {
+                let assessment = if was_refused {
+                    let reason = "E_PARSE_STATE: blocks, texts or a word in this file are deeper \
+                                  or longer than the parser can keep; it was not read whole";
+                    evidence::failed(language, reason.to_owned())
+                } else {
+                    assess(language, &facts)
+                };
                 return (
                     reading(path, name, assessment, Some(facts), Some(text)),
                     true,
@@ -535,13 +544,18 @@ fn assess(language: &str, facts: &FileFacts) -> Assessment {
     }
 }
 
-/// Words of a file with this result, from its text if there is one.
+/// Words of a file with this result, from its text if there is one. Without them
+/// a file says "no" only when its facts cover all that a reader looks for, or
+/// when it is a picture, a table of values or made by a program.
 fn words_of_gap(path: &str, assessment: &Assessment, text: Option<&str>) -> Words {
-    match assessment.capabilities.role {
-        _ if assessment.status == FileStatus::Analyzed => Words::Complete,
-        Role::Executable | Role::Sql => text.map_or(Words::Unknown, |text| Words::of(path, text)),
+    let capabilities = &assessment.capabilities;
+    let is_whole = assessment.status == FileStatus::Analyzed
+        && capabilities.completed.len() == capabilities.requested.len();
+    match capabilities.role {
+        Role::Executable | Role::Sql if is_whole => Words::Complete,
         Role::Unknown => Words::Unknown,
-        _ => Words::Complete,
+        role if evidence::holds_no_names(path, role) => Words::Complete,
+        _ => text.map_or(Words::Unknown, |text| Words::of(path, text)),
     }
 }
 
@@ -588,22 +602,28 @@ thread_local! {
     static PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
 }
 
-/// Parses a text and reads the tree. `None` when the time is over.
+/// Parses a text and reads the tree. `None` when the time is over. The second
+/// value is true when the tree cannot be trusted: see [`parse`].
 fn extract(
     text: &str,
     grammar: &'static Grammar,
     language: &dyn Extract,
     is_over: &dyn Fn() -> bool,
-) -> Option<FileFacts> {
-    let tree = parse(text, grammar, is_over)?;
+) -> Option<(FileFacts, bool)> {
+    let (tree, was_refused) = parse(text, grammar, is_over)?;
     let root = tree.root_node();
     let mut context = Context::new(text, grammar);
     context.facts.syntax_error = first_error(root).map(|line| line as u32);
     walk_tree(language, &mut context, root, is_over).ok()?;
-    context.finish(language, is_over).ok()
+    let facts = context.finish(language, is_over).ok()?;
+    Some((facts, was_refused))
 }
 
-fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<Tree> {
+/// Parses a text. The second value is true when a scanner met a state that it
+/// cannot keep: then the tree may look whole and is not.
+fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<(Tree, bool)> {
+    // What a stopped run left behind says nothing about this text.
+    let _ = nexus_grammar_scanners::take_refusal();
     let mut parser = PARSER.take().unwrap_or_default();
     parser.set_language(grammar.language()).ok()?;
     let bytes = text.as_bytes();
@@ -622,7 +642,7 @@ fn parse(text: &str, grammar: &Grammar, is_over: &dyn Fn() -> bool) -> Option<Tr
         parser.reset();
     }
     PARSER.set(Some(parser));
-    tree
+    Some((tree?, nexus_grammar_scanners::take_refusal()))
 }
 
 #[cfg(test)]
