@@ -219,9 +219,9 @@ it.each([
     writeStderr: (s) => stderr.push(s),
   });
   expect(code).toBe(0);
-  expect(stdout).toEqual([]);
-  expect(stderr).toEqual([expect.stringMatching(expected)]);
-  expect(stderr[0]).not.toContain('PRIVATE');
+  expect(stderr).toEqual([]);
+  expect(JSON.parse(stdout.join('')).systemMessage).toMatch(expected);
+  expect(stdout.join('')).not.toContain('PRIVATE');
   expect(await listOpenOwnerQuestions(fixture.tempDir)).toEqual([]);
 });
 
@@ -324,14 +324,18 @@ it('serializes concurrent native parks within a session without reusing another 
       env: { ...process.env, CLEO_ROOT: root, CLEO_PROJECT_ROOT: root, CLAUDE_PROJECT_DIR: root },
     });
     const exited = once(child, 'close');
+    let stdout = '';
     let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
     child.stderr.on('data', (chunk) => {
       stderr += chunk;
     });
     child.stdin.end(JSON.stringify(nativeCall()));
     const [code] = await exited;
     expect(code, stderr).toBe(0);
-    expect(stderr).not.toContain('Opening without saving');
+    expect(stdout + stderr).toBe('');
   };
   await Promise.all([park(), park()]);
   const open = await listOpenOwnerQuestions(root);
@@ -359,6 +363,29 @@ it('serializes concurrent native parks within a session without reusing another 
   expect(await postToolUse({ [question.question]: 'Wait' })).toBe('');
   expect(await listOpenOwnerQuestions(root)).toEqual(open);
 });
+
+it('T16862 gives up on a locked store after about ten seconds, without a no', async () => {
+  const root = fixture.tempDir;
+  const writer = new DatabaseSync(resolve(fixture.cleoDir, 'cleo.db'));
+  writer.exec('BEGIN IMMEDIATE');
+  try {
+    const bin = resolve(import.meta.dirname, '../../../bin/cleo.js');
+    const started = Date.now();
+    const child = spawn(process.execPath, [bin, 'hook', 'ask-enforce', '--park'], {
+      cwd: root,
+      env: { ...process.env, CLEO_ROOT: root, CLEO_PROJECT_ROOT: root, CLAUDE_PROJECT_DIR: root },
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    child.stdin.end(JSON.stringify(nativeCall()));
+    // The shell takes any end but exit 2 for "open the dialog with a warning".
+    expect(await once(child, 'close')).toEqual([null, 'SIGKILL']);
+    expect(Date.now() - started).toBeLessThan(15_000);
+  } finally {
+    writer.exec('ROLLBACK');
+    writer.close();
+  }
+  expect(await listOpenOwnerQuestions(root)).toEqual([]);
+}, 30_000);
 
 describe('a dialog where nobody sits (T16862)', () => {
   const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
@@ -450,7 +477,9 @@ describe('a dialog where nobody sits (T16862)', () => {
     // With a person there it opens with the real reason, as before (T16711).
     const opened = await open(typedAt(1));
     expect(opened.code).toBe(0);
-    expect(opened.err).toContain('could not save the owner question: disk is full');
+    expect(JSON.parse(opened.out).systemMessage).toContain(
+      'could not save the owner question: disk is full',
+    );
     failing.mockRestore();
 
     const unbound = { ...process.env, CLAUDE_CODE_SESSION_ID: 'somebody-else' };
@@ -485,13 +514,44 @@ describe('a dialog where nobody sits (T16862)', () => {
     expect(await openIds()).toEqual([id]);
     const relay = () =>
       answerOwner(fixture.tempDir, { decisionId: id!, option: 'Ship', via: 'ask-tool' });
-    await expect(relay()).rejects.toThrow('closed by itself');
+    await expect(relay()).rejects.toThrow('nobody chose');
     expect(await openIds()).toEqual([id]);
 
-    // Put to the owner again and answered by them.
+    // Put to the owner again. An open dialog is no answer yet either.
     await open(here);
+    await expect(relay()).rejects.toThrow('nobody chose');
     await postToolUse({ [question.question]: 'Wait' });
     expect(await openIds()).toEqual([]);
+  });
+
+  it('takes no relayed answer after a refused dialog until the owner answered one', async () => {
+    await open(typedAt(45));
+    const [id] = await openIds();
+    const relay = () =>
+      answerOwner(fixture.tempDir, { decisionId: id!, option: 'Wait', via: 'ask-tool' });
+    await expect(relay()).rejects.toThrow('nobody chose');
+    // A late answer to the refused call is none.
+    await postToolUse({ [question.question]: 'Ship' });
+    await expect(relay()).rejects.toThrow('nobody chose');
+    expect(await openIds()).toEqual([id]);
+
+    // The owner answers in words of their own, and the agent names the option they meant.
+    await open(typedAt(1));
+    await postToolUse({ [question.question]: 'Better not yet' });
+    expect(await openIds()).toEqual([id]);
+    await relay();
+    expect(await openIds()).toEqual([]);
+  });
+
+  it('promises the next input only when the question will be shown there', async () => {
+    // A file lies where the folder of the marks would be.
+    mkdirSync(join(fixture.tempDir, '.cache', 'cleo'), { recursive: true });
+    writeFileSync(join(fixture.tempDir, '.cache', 'cleo', 'owner-wait'), '');
+    const refused = await open(typedAt(45));
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain('stored and listed in `cleo briefing`');
+    expect(refused.err).not.toContain('next input');
+    expect(await openIds()).toHaveLength(1);
   });
 
   it('cleo ask says with the stored question whether to open a dialog', async () => {

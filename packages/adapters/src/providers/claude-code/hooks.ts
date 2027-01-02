@@ -37,17 +37,18 @@ import {
   NATIVE_PROMPT_WAIT_COMMAND,
   NATIVE_SIDE_FILE_COMMAND,
   SILENT_PROMPT_WAIT_COMMAND,
+  STRICT_OWNER_PARK_COMMAND,
   sessionEndHookObject,
   stopDispatchHookObject,
 } from '../shared/heavy-command-hook-install.js';
 import { appendHookEntry, hookMap, isPlainObject, projectClaudeSettingsPath } from './paths.js';
 
 export {
-  MISSING_OWNER_CLI,
   NATIVE_OWNER_ANSWER_COMMAND,
   NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,
   NATIVE_PROMPT_WAIT_COMMAND,
+  ownerParkCommand,
   PROMPT_MARKER_TEST,
 } from '../shared/heavy-command-hook-install.js';
 
@@ -80,6 +81,7 @@ export const NATIVE_NEXUS_HOOK_COMMAND =
 const NATIVE_HOOK_COMMANDS: ReadonlySet<string> = new Set([
   NATIVE_STOP_HOOK_COMMAND,
   LEGACY_OWNER_PARK_COMMAND,
+  STRICT_OWNER_PARK_COMMAND,
   NATIVE_OWNER_PARK_COMMAND,
   NATIVE_OWNER_ANSWER_COMMAND,
   NATIVE_OWNER_WAIT_COMMAND,

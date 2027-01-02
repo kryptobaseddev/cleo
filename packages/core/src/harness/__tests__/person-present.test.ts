@@ -44,13 +44,20 @@ const dialog = (ago: number, result: object) =>
     toolUseResult: { questions: [{ question: 'Ship?' }], ...result },
   });
 
+/** What Claude Code 2.1 writes when a plan was approved. */
+const plan = (ago: number, isAgent: boolean) =>
+  user(ago, [{ type: 'tool_result', tool_use_id: 't', content: 'User has approved your plan.' }], {
+    toolUseResult: { plan: '# Plan', isAgent, filePath: '/p.md', hasTaskTool: true },
+  });
+
 describe('personPresent', () => {
-  it('sees a person in a typed prompt and in an answered dialog', () => {
+  it('sees a person in a typed prompt, an answered dialog and an approved plan', () => {
     expect(stateOf(user(5, 'Go on', typed))).toBe('here');
     expect(stateOf(user(5, 'Go on', { origin: { kind: 'human' }, promptSource: 'queued' }))).toBe(
       'here',
     );
     expect(stateOf(dialog(5, { answers: { 'Ship?': 'Wait' } }))).toBe('here');
+    expect(stateOf(plan(5, false))).toBe('here');
   });
 
   it.each([
@@ -73,6 +80,7 @@ describe('personPresent', () => {
       'a dialog that closed by itself',
       dialog(2, { answers: { 'Ship?': 'Ship' }, afkTimeoutMs: 300_000 }),
     ],
+    ['the plan of a teammate, which its lead approved', plan(2, true)],
     ['a dialog without an answer', dialog(2, { answers: {} })],
   ])('does not take %s for a person', (_what, line) => {
     expect(stateOf(line)).toBe('away');
@@ -201,8 +209,10 @@ describe('dialogAdvice', () => {
 });
 
 it('never says that an unsaved question is safe', () => {
-  expect(dialogRefusal('nobody')).toContain('is stored');
-  const text = dialogRefusal('nobody', 'database is locked');
+  expect(dialogRefusal('nobody', 'shown')).toContain(
+    "is stored and shown at the person's next input",
+  );
+  const text = dialogRefusal('nobody', { notStored: 'database is locked' });
   expect(text).toContain('NOT stored (database is locked)');
   expect(text).toContain('cleo ask');
   expect(text).toContain('next report');

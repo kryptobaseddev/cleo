@@ -19,6 +19,7 @@ import {
   installQuestionObservers,
   NATIVE_SIDE_FILE_COMMAND,
   SILENT_PROMPT_WAIT_COMMAND,
+  STRICT_OWNER_PARK_COMMAND,
 } from '../../shared/heavy-command-hook-install.js';
 import {
   ClaudeCodeHookProvider,
@@ -86,23 +87,53 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
       expect(rows?.[0]).toMatchObject({ matcher: 'AskUserQuestion' });
     }
     expect(NATIVE_OWNER_WAIT_COMMAND).toContain('>/dev/null 2>&1; exit 0');
-    expect(NATIVE_OWNER_PARK_COMMAND).toContain('>/dev/null || exit 2');
     await provider.unregisterNativeHooks();
     expect(read().hooks).toEqual({ PreToolUse: [user] });
   });
 
-  it('T15872 warns on a missing CLI, allows main dialogs and still blocks subagents', () => {
-    const run = (input: string) =>
-      spawnSync('/bin/sh', ['-c', NATIVE_OWNER_PARK_COMMAND], {
-        env: { PATH: root },
+  it('T16862 keeps a dialog closed only on a clear no: a dead or missing CLI opens it with a warning', () => {
+    const bin = join(root, 'park-bin');
+    mkdirSync(bin);
+    const run = (cli: string | null, input = '{}', env = {}) => {
+      rmSync(join(bin, 'cleo'), { force: true });
+      if (cli !== null) writeFileSync(join(bin, 'cleo'), `#!/bin/sh\n${cli}\n`, { mode: 0o700 });
+      return spawnSync('/bin/sh', ['-c', NATIVE_OWNER_PARK_COMMAND], {
+        env: { PATH: bin, ...env },
         input,
         encoding: 'utf8',
       });
-    const main = run('{}');
-    expect(main.status).toBe(0);
-    expect(main.stdout).toBe('');
-    expect(main.stderr).toMatch(/warning/);
-    expect(run('{"agent_id": "child"}').status).toBe(2);
+    };
+    for (const cli of [null, 'kill -9 $$', 'echo broken; exit 1', 'exit 127']) {
+      const main = run(cli);
+      expect(main.status).toBe(0);
+      const { systemMessage, hookSpecificOutput } = JSON.parse(main.stdout);
+      expect(systemMessage).toMatch(/warning.*may not be stored/);
+      expect(hookSpecificOutput).toEqual({
+        hookEventName: 'PreToolUse',
+        additionalContext: systemMessage,
+      });
+      for (const child of [
+        run(cli, '{"agent_id": "child"}'),
+        run(cli, '', { CLEO_AGENT_ROLE: 'worker' }),
+      ])
+        expect(child).toMatchObject({ status: 2, stdout: '' });
+    }
+    expect(run('echo no >&2; exit 2')).toMatchObject({ status: 2, stdout: '', stderr: 'no\n' });
+    // The CLI gets the whole input, and what it says reaches Claude Code.
+    const input = '{"q":"50% \\\\n $HOME `x` \'y\'"}';
+    expect(run('/bin/cat', input)).toMatchObject({ status: 0, stdout: input, stderr: '' });
+  });
+
+  it('replaces the question hook that kept a dialog closed on every failure (T16862)', () => {
+    const strict = { type: 'command', command: STRICT_OWNER_PARK_COMMAND };
+    const hooks: Record<string, unknown> = {
+      PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [strict] }],
+    };
+    expect(installQuestionObservers(hooks)).toBe(true);
+    expect(hooks.PreToolUse).toEqual([
+      { matcher: 'AskUserQuestion', hooks: [{ ...strict, command: NATIVE_OWNER_PARK_COMMAND }] },
+    ]);
+    expect(installQuestionObservers(hooks)).toBe(false);
   });
 
   it('T15705 skips the CLI on normal prompts and checks just the marked conversation', () => {

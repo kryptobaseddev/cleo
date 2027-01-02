@@ -577,6 +577,17 @@ describe('runHookCli', () => {
     return { io, out, err };
   };
 
+  /** What a hook tells the person and the agent at once. It holds no permission decision. */
+  const warning = (out: readonly string[]): string => {
+    const { systemMessage, hookSpecificOutput, ...rest } = JSON.parse(out.join(''));
+    expect(rest).toEqual({});
+    expect(hookSpecificOutput).toEqual({
+      hookEventName: 'PreToolUse',
+      additionalContext: systemMessage,
+    });
+    return systemMessage;
+  };
+
   it.each([
     ['PreToolUse', 'pending'],
     ['PostToolUse', 'returned'],
@@ -619,15 +630,22 @@ describe('runHookCli', () => {
     expect(recordWait).toHaveBeenCalledTimes(1);
     expect(park).toHaveBeenCalledTimes(phase === 'pending' ? 1 : 0);
     if (phase === 'pending')
-      expect(park).toHaveBeenCalledWith(dir, ctx.io.env, event.tool_use_id, event.tool_input);
+      expect(park).toHaveBeenCalledWith(dir, ctx.io.env, event.tool_use_id, event.tool_input, true);
   });
 
-  it('T15872 refuses malformed hook input and subagents before looking up the session', async () => {
+  it('T16862 opens with a warning on unreadable input, and refuses subagents even then', async () => {
     park.mockClear();
+    for (const input of ['', '{']) {
+      const ctx = capture(input);
+      expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(0);
+      expect(warning(ctx.out)).toContain('no readable input');
+      const worker = capture(input, { CLEO_AGENT_ROLE: 'worker' });
+      expect(await runHookCli(['ask-enforce', '--park'], worker.io)).toBe(2);
+      expect(worker.out).toEqual([]);
+    }
     for (const input of [
-      '',
-      '{',
       JSON.stringify({ hook_event_name: 'PreToolUse', agent_id: 'child' }),
+      '{"agent_id": "child", "hook_event_na',
     ]) {
       const ctx = capture(input);
       expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(2);
@@ -654,9 +672,8 @@ describe('runHookCli', () => {
       capture(JSON.stringify(event), { CLAUDE_CODE_SESSION_ID: 'fixture' }),
     ]) {
       expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(0);
-      expect(ctx.out).toEqual([]);
-      expect(ctx.err.join('')).toMatch(/warning/);
-      expect(ctx.err.join('')).not.toContain('PRIVATE');
+      expect(warning(ctx.out)).toContain('unavailable');
+      expect(ctx.out.join('') + ctx.err.join('')).not.toContain('PRIVATE');
     }
     expect(park).toHaveBeenCalledTimes(1);
   });
@@ -674,9 +691,8 @@ describe('runHookCli', () => {
       { CLAUDE_CODE_SESSION_ID: 'fixture' },
     );
     expect(await runHookCli(['ask-enforce', '--park'], ctx.io)).toBe(0);
-    expect(ctx.out).toEqual([]);
-    expect(ctx.err.join('')).toContain('could not save the owner question: database is locked');
-    expect(ctx.err.join('')).not.toContain('PRIVATE');
+    expect(warning(ctx.out)).toContain('could not save the owner question: database is locked');
+    expect(ctx.out.join('') + ctx.err.join('')).not.toContain('PRIVATE');
   });
 
   it.each([

@@ -380,8 +380,8 @@ const nativeQuestions = z.object({
     .max(4),
 });
 
-/** Marks a question whose dialog closed by itself, until it is put to the owner again (T16862). */
-const timedOutKey = (decisionId: string): string => `owner_ask_timed_out:${decisionId}`;
+/** Marks a question whose dialog was refused or closed by itself, until the owner answers one (T16862). */
+const noAnswerKey = (decisionId: string): string => `owner_ask_no_answer:${decisionId}`;
 
 async function askToolContext(cwd: string, env: Env, callId?: string) {
   const { getProjectRoot } = await import('../paths.js');
@@ -450,6 +450,7 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * @param env - Native and CLEO session bindings.
  * @param callId - Provider tool invocation ID.
  * @param input - The question tool input.
+ * @param opens - False when the dialog is refused: until one was answered, no relayed answer counts.
  * @returns True for a park, 'empty' for a lifecycle event without questions, false if unbound.
  * @remarks The transaction reuses only exact pending questions from the same session.
  * @example
@@ -457,7 +458,13 @@ function askToolRequests({ questions }: z.infer<typeof nativeQuestions>) {
  * await parkAskToolQuestions(cwd, process.env, event.tool_use_id, event.tool_input);
  * ```
  */
-export async function parkAskToolQuestions(cwd: string, env: Env, callId: string, input: unknown) {
+export async function parkAskToolQuestions(
+  cwd: string,
+  env: Env,
+  callId: string,
+  input: unknown,
+  opens = true,
+) {
   if (emptyAskToolInput.safeParse(input).success) {
     // Even a lifecycle-only call supersedes the previous dialog's callback.
     await finishAskToolQuestions(cwd, env);
@@ -482,9 +489,13 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
       const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
       if (!matches.length) pending.push(row);
       ids.push(row.id);
-      await tx.setMetaValue(timedOutKey(row.id), null);
+      if (!opens) await tx.setMetaValue(noAnswerKey(row.id), true);
     }
-    await tx.setMetaValue(key, { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) });
+    // A refused dialog has no answer to wait for.
+    await tx.setMetaValue(
+      key,
+      !opens ? null : { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) },
+    );
   });
   return true;
 }
@@ -543,7 +554,7 @@ export async function finishAskToolQuestions(
     if (!callId || !response) return false;
     // Claude Code can close an idle dialog itself and hands over what was marked. Nobody chose that.
     if (typeof response === 'object' && 'afkTimeoutMs' in response) {
-      for (const id of saved.data.ids) await tx.setMetaValue(timedOutKey(id), true);
+      for (const id of saved.data.ids) await tx.setMetaValue(noAnswerKey(id), true);
       return false;
     }
     const result = z.object({ answers: z.record(z.string(), z.string()) }).safeParse(response);
@@ -565,6 +576,8 @@ export async function finishAskToolQuestions(
       new Set(requests.map((r) => r.question)).size !== ids.length
     )
       return false;
+    if (Object.keys(result.data.answers).length > 0)
+      for (const id of ids) await tx.setMetaValue(noAnswerKey(id), null);
     const brain = await getBrainAccessor(root);
     let complete = true;
     for (const [index, request] of requests.entries()) {
@@ -724,13 +737,15 @@ export async function answerOwner(
   const { getTaskAccessor } = await import('../store/data-accessor.js');
   if (
     input.via === 'ask-tool' &&
-    (await (await getTaskAccessor(projectRoot)).getMetaValue(timedOutKey(asked.id)))
+    (await (await getTaskAccessor(projectRoot)).getMetaValue(noAnswerKey(asked.id)))
   ) {
-    // @sync-invariant none:input-shape what a dialog returned by itself is no answer and writes nothing
+    // @sync-invariant none:input-shape an answer no dialog returned from a person is refused and writes nothing
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
-      `The dialog of ${asked.id} closed by itself, so nobody chose "${chosen.label}"`,
-      { fix: 'Leave it open, and ask again when the owner is there.' },
+      `No dialog of ${asked.id} was answered, so nobody chose "${chosen.label}"`,
+      {
+        fix: 'Leave it open. Ask it again in a dialog when the owner is there; that records the answer.',
+      },
     );
   }
   const task =

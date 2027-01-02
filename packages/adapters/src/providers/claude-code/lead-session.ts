@@ -29,7 +29,7 @@ import {
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { findOnPath, pathDelimiterFor, pathEnvKey, splitPathEnv } from '@cleocode/paths';
 import { createSpawnExecGate, type SpawnScratchAllocator } from '../shared/signing-env.js';
-import { MISSING_OWNER_CLI, PROMPT_MARKER_TEST } from './hooks.js';
+import { ownerParkCommand, PROMPT_MARKER_TEST } from './hooks.js';
 import { type LeadMcpSetup, leadAllowedTools } from './lead-mcp.js';
 
 /** The first user turn of a lead: its instructions are the appended system prompt. */
@@ -140,9 +140,7 @@ export function leadSessionSettings(input: {
   ];
   const cli = input.binaries.cleo && shellQuote(input.binaries.cleo);
   const ask = `CLEO_AGENT_ROLE=lead ${cli} hook ask-enforce --provider claude-code`;
-  const park = cli
-    ? `[ -x ${cli} ] || { ${MISSING_OWNER_CLI}; }; ${ask} --park >/dev/null || exit 2`
-    : MISSING_OWNER_CLI;
+  const park = ownerParkCommand(cli ? `${ask} --park` : null);
   const refresh = input.binaries.cleo
     ? `CLEO_AGENT_ROLE=lead ${shellQuote(input.binaries.cleo)} hook stop --provider claude-code --refresh-lead-checkpoint </dev/null >/dev/null 2>&1 &`
     : null;

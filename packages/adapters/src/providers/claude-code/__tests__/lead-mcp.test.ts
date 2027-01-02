@@ -917,7 +917,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
         hooks: [
           {
             command: expect.stringContaining(
-              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park >/dev/null || exit 2`,
+              `'${join(bin, 'cleo')}' hook ask-enforce --provider claude-code --park)`,
             ),
           },
         ],
@@ -972,7 +972,7 @@ describe('lead isolation on claude-code (T14363, T14423)', () => {
       env: { PATH: bin },
     });
     expect(result.status).toBe(0);
-    expect(result.stderr).toMatch(/warning/);
+    expect(JSON.parse(result.stdout).systemMessage).toMatch(/warning/);
     expect(hooks.PostToolUse).toBeUndefined();
   });
 

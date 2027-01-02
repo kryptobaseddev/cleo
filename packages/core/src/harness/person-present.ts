@@ -3,7 +3,7 @@
  * inputs of that session. An open question dialog stops an agent until somebody answers, so it is
  * worth opening only for somebody who is there.
  *
- * A prompt that a person typed and a dialog that a person answered count. Mail, task notifications,
+ * A prompt that a person typed, a dialog that a person answered and a plan that a person approved count. Mail, task notifications,
  * messages of other agents and a dialog that closed by itself do not. Some hosts pass on an input
  * without saying who wrote it. Such an input never proves a person, but when even the newest one is
  * too old, nobody is there.
@@ -85,6 +85,10 @@ const isAnsweredDialog = (result: HookJsonValue | undefined): boolean =>
   Object.keys(result.answers).length > 0 &&
   result.afkTimeoutMs === undefined;
 
+/** A plan that a person approved. A teammate's (`isAgent`) is approved by its lead. */
+const isApprovedPlan = (result: HookJsonValue | undefined): boolean =>
+  isRecord(result) && typeof result.plan === 'string' && result.isAgent === false;
+
 /** The author an origin names. Without one nobody knows, however the input was typed or queued. */
 const authorNamed = (origin: HookJsonValue | undefined): 'person' | 'unnamed' | null =>
   !isRecord(origin) ? 'unnamed' : origin.kind === 'human' ? 'person' : null;
@@ -107,7 +111,7 @@ function authorOf(line: JsonObject): 'person' | 'unnamed' | null {
     return said ? 'unnamed' : null;
   }
   if (line.type !== 'user' || line.isSidechain === true) return null;
-  if (isAnsweredDialog(line.toolUseResult)) return 'person';
+  if (isAnsweredDialog(line.toolUseResult) || isApprovedPlan(line.toolUseResult)) return 'person';
   if (line.isMeta === true || line.isCompactSummary === true) return null;
   if (!isRecord(message) || !mayBeInput(message.content)) return null;
   return line.promptSource === 'system' ? null : authorNamed(origin);
@@ -278,14 +282,20 @@ export function dialogAdvice(
  * The refusal of a dialog where nobody sits. It never lets an unsaved question look safe.
  *
  * @param reason - Why nobody is there, from {@link personPresent}.
- * @param notStored - Why the question could not be saved; undefined when it is stored.
+ * @param saved - `shown`: stored, and shown at the next input here. `briefing`: stored, and only
+ *   `cleo briefing` lists it. Otherwise why it could not be stored.
  * @returns The text for the agent.
  */
-export function dialogRefusal(reason: string, notStored?: string): string {
+export function dialogRefusal(
+  reason: string,
+  saved: 'shown' | 'briefing' | { readonly notStored: string },
+): string {
   const why = `CLEO keeps this question dialog closed: ${reason}.`;
-  return notStored === undefined
-    ? `${why} The question is stored and shown at the person's next input; open no dialog for it again, ${GO_ON}.`
-    : `${why} The question is NOT stored (${notStored}): try \`cleo ask <taskId> --request '<question JSON>'\` again and name it in your next report; ${GO_ON}.`;
+  if (typeof saved === 'string')
+    return `${why} The question is stored and ${
+      saved === 'shown' ? "shown at the person's next input" : 'listed in `cleo briefing`'
+    }; open no dialog for it again, ${GO_ON}.`;
+  return `${why} The question is NOT stored (${saved.notStored}): try \`cleo ask <taskId> --request '<question JSON>'\` again and name it in your next report; ${GO_ON}.`;
 }
 
 /**
