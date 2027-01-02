@@ -40,6 +40,16 @@ import {
   SYNC_FLAGS,
   setSyncFlag,
 } from '../sync/flags.js';
+import {
+  CLEO_HOME_LOGINS,
+  CLEO_PROJECT_LOGINS,
+  filesBelow,
+  LOGIN,
+  LOGINS_BY_CONTENT,
+  LOGINS_BY_NAME,
+  NO_LOGINS,
+  plant,
+} from './login-file-fixtures.js';
 
 const _require = createRequire(import.meta.url);
 type DatabaseSync = _DatabaseSyncType;
@@ -344,7 +354,8 @@ describe('portable bundle v2 (T12318)', () => {
     fs.mkdirSync(staging);
     fs.mkdirSync(path.join(home, 'old'));
     fs.writeFileSync(path.join(home, 'old', 'job.json'), 'source');
-    fs.writeFileSync(path.join(home, 'old', 'warm.token'), 'fixture');
+    // Named warm.token only in the manifest below: the export leaves a token file out (T16873).
+    fs.writeFileSync(path.join(home, 'old', 'warm.txt'), 'fixture');
     const db = new DatabaseSync(path.join(home, 'old', 'local.db'));
     db.exec('CREATE TABLE transient (id TEXT)');
     db.close();
@@ -363,7 +374,7 @@ describe('portable bundle v2 (T12318)', () => {
     // Older snapshots named these destinations under run/. Keep the archived bytes intact.
     for (const entry of [...section.files, ...section.databases]) {
       entry.relPath = entry.relPath.replace(/^old\//, 'run/');
-      if (entry.relPath === 'run/warm.token') entry.relPath = 'RUN/warm.token';
+      if (entry.relPath === 'run/warm.txt') entry.relPath = 'RUN/warm.token';
     }
     section.symlinks.push({ relPath: 'run/link', target: 'job.json' });
     manifest.integrity.manifestHash = computeManifestHash(manifest);
@@ -959,6 +970,118 @@ describe('portable bundle v2 (T12318)', () => {
     expect(everything).not.toContain('AGENT-KEY-SECRET-77b1');
     expect(everything).not.toContain('OWNER-TOKEN-SECRET-9f3a');
     expect(everything).toContain('edited'); // memory text is present in plain text (ADR-093)
+  });
+
+  describe('login files (T16873)', () => {
+    const write = (root: string, rel: string, text: string) => {
+      fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+      fs.writeFileSync(path.join(root, rel), text, { mode: 0o600 });
+    };
+    const exportAll = (name: string, extra: { encrypt?: boolean; sharesIdentity?: boolean } = {}) =>
+      exportPortableBundle({
+        scope: 'all',
+        projectRoot,
+        outputPath: path.join(tmp, 'out', `${name}.cleobundle.tar.gz`),
+        label: name,
+        cleoHome: home,
+        configHome,
+        ...(extra.encrypt ? { encrypt: true, passphrase: 'correct horse battery' } : {}),
+        ...(extra.sharesIdentity === false ? { sharesIdentity: false } : {}),
+      });
+
+    it('a bundle holds no login file that CLEO or a copied checkout leaves in its folders', async () => {
+      const cleo = path.join(projectRoot, '.cleo');
+      plant(home, CLEO_HOME_LOGINS);
+      plant(cleo, CLEO_PROJECT_LOGINS);
+      plant(configHome, {
+        'config.json.bak.2026-12-29T03-15-23-585Z': LOGIN,
+        '.backups/config.json.1': LOGIN,
+        'auth/auth.json': LOGIN,
+      });
+      for (const root of [home, cleo, configHome]) {
+        plant(path.join(root, 'copied/named'), LOGINS_BY_NAME);
+        plant(path.join(root, 'copied/filled'), LOGINS_BY_CONTENT);
+        // What only looks like one stays in.
+        plant(path.join(root, 'copied/plain'), NO_LOGINS);
+      }
+      // So does a document that shows a key.
+      const shown = JSON.stringify({ apiKey: 'shown-in-a-document' });
+      write(cleo, 'attachments/sha256/ab/cd.json', shown);
+
+      const { bundlePath } = await exportAll('logins');
+
+      const unpacked = path.join(tmp, 'logins-unpacked');
+      fs.mkdirSync(unpacked);
+      await tarExtract({ file: bundlePath, cwd: unpacked });
+      const files = filesBelow(unpacked);
+      expect([...files].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+      const names = [...files.keys()];
+      for (const name of Object.keys(NO_LOGINS))
+        expect(
+          names.filter((f) => f.endsWith(`copied/plain/${name}`)),
+          name,
+        ).toHaveLength(3);
+      expect(names.some((f) => f.endsWith('sha256/ab/cd.json'))).toBe(true);
+    });
+
+    it('a file whose content is a login stays out and is named, never what it holds; the bundle is made', async () => {
+      write(home, 'partner-link.json', JSON.stringify({ a: [{ clientSecret: LOGIN }] }));
+      write(home, 'deep/er/signer', `-----BEGIN PRIVATE KEY-----\n${LOGIN}\n`);
+      write(home, 'deep/vars', `# x\nexport API_KEY="${LOGIN}"\n`);
+      write(home, 'deep/.npmrc', `//registry.example/:_authToken=${LOGIN}\n`);
+      write(
+        home,
+        'deep/plain.json',
+        JSON.stringify({ tokenCount: 'x'.repeat(20), apiKey: '$KEY' }),
+      );
+      const named = ['deep/.npmrc', 'deep/er/signer', 'deep/vars', 'partner-link.json'];
+
+      const plain = await exportAll('content');
+      const reentry = plain.sections.flatMap((s) => s.requiresReentry);
+      expect(reentry.map((r) => r.relPath)).toEqual(expect.arrayContaining(named));
+      expect(JSON.stringify(reentry)).not.toContain(LOGIN);
+      const inside = async (bundle: string) =>
+        (await archiveEntries(bundle)).map((e) => e.replace('global/home/', ''));
+      const entries = await inside(plain.bundlePath);
+      expect(entries.filter((e) => named.includes(e))).toEqual([]);
+      expect(entries).toContain('deep/plain.json');
+      // The local copy before a restore keeps them: undoing the restore needs every file.
+      const safety = await exportAll('safety', { sharesIdentity: false });
+      expect(await inside(safety.bundlePath)).toEqual(expect.arrayContaining(named));
+    });
+
+    it('a file that became a login with the same size and time as before stays out too', async () => {
+      const text = (value: string) => JSON.stringify({ apiKey: value.padEnd(30, 'x') });
+      const file = path.join(home, 'swap.json');
+      const when = new Date('2026-12-01T00:00:00Z');
+      write(home, 'swap.json', text('$NAME'));
+      fs.utimesSync(file, when, when);
+      const before = await exportAll('before');
+      expect((await archiveEntries(before.bundlePath)).some((e) => e.endsWith('swap.json'))).toBe(
+        true,
+      );
+      write(home, 'swap.json', text(LOGIN));
+      fs.utimesSync(file, when, when);
+      const after = await exportAll('after');
+      expect((await archiveEntries(after.bundlePath)).some((e) => e.endsWith('swap.json'))).toBe(
+        false,
+      );
+    });
+
+    it('a login in a file that a restore needs stops the bundle', async () => {
+      write(
+        path.join(projectRoot, '.cleo'),
+        'config.json',
+        JSON.stringify({ llm: { apiKey: LOGIN } }),
+      );
+      const refused = await exportAll('stop').catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(PortableBundleError);
+      const error = refused as PortableBundleError;
+      expect(error.code).toBe('E_LOGIN_IN_NEEDED_FILE');
+      expect(error.message).toContain('config.json');
+      expect(error.message).not.toContain(LOGIN);
+      expect(fs.existsSync(path.join(tmp, 'out', 'stop.cleobundle.tar.gz'))).toBe(false);
+    });
   });
 
   it('classifies temp and fixture paths', () => {

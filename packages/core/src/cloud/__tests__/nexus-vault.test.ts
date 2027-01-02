@@ -59,6 +59,16 @@ import { decryptGlobal, encryptGlobal } from '../../crypto/credentials.js';
 import { _resetDeviceIdCacheForTests } from '../../llm/stable-device-id.js';
 import { getProjectRoot } from '../../project-scope.js';
 import {
+  CLEO_HOME_LOGINS,
+  CLEO_PROJECT_LOGINS,
+  filesBelow,
+  LOGIN,
+  LOGINS_BY_CONTENT,
+  LOGINS_BY_NAME,
+  NO_LOGINS,
+  plant,
+} from '../../store/__tests__/login-file-fixtures.js';
+import {
   _resetDualScopeDbCache,
   getDualScopeNativeDb,
   openDualScopeDb,
@@ -68,7 +78,7 @@ import { CleoBlobStore } from '../../store/llmtxt-blob-adapter.js';
 import { acquireLock } from '../../store/lock.js';
 import { runBracketedMigrations } from '../../store/migration-runner.js';
 import { computeManifestHash, exportPortableBundle } from '../../store/portable-bundle.js';
-import { PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
+import { PROJECT_SECTION_RULES, PROJECT_SHARED_RULES } from '../../store/portable-bundle-scan.js';
 import { resolveCorePackageMigrationsFolder } from '../../store/resolve-migrations-folder.js';
 import { holdRestoreMarker, RESTORE_MARKER_MAX_AGE_MS } from '../../store/restore-marker.js';
 import {
@@ -234,13 +244,17 @@ vi.mock('../../store/restore-marker.js', async (importOriginal) => {
 /** Runs right after the vault exports a bundle (inside a genesis snapshot, T13390). */
 const exportHooks = vi.hoisted(() => ({
   afterExport: null as ((outputPath: string) => void) | null,
+  /** Export as the local safety copy does (T16873). */
+  local: false,
 }));
 vi.mock('../../store/portable-bundle.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../store/portable-bundle.js')>();
   return {
     ...mod,
     exportPortableBundle: async (input: Parameters<typeof mod.exportPortableBundle>[0]) => {
-      const out = await mod.exportPortableBundle(input);
+      const out = await mod.exportPortableBundle(
+        exportHooks.local ? { ...input, sharesIdentity: false } : input,
+      );
       exportHooks.afterExport?.(input.outputPath);
       return out;
     },
@@ -1979,6 +1993,21 @@ async function restoreOntoB(b: Machine, beforeRelink?: () => void) {
   return { result, relinked };
 }
 
+/** Run `fn` with the export of a CLEO that knew no login files in copied folders (T16873). */
+async function beforeLoginRules<T>(fn: () => Promise<T>): Promise<T> {
+  const rules = PROJECT_SECTION_RULES as { secretRemedy: (relPath: string) => string | null };
+  const now = rules.secretRemedy;
+  rules.secretRemedy = () => null;
+  // The local safety copy is the one export that still takes a login by its content.
+  exportHooks.local = true;
+  try {
+    return await fn();
+  } finally {
+    rules.secretRemedy = now;
+    exportHooks.local = false;
+  }
+}
+
 /** Run `fn` with what v2026.12.30 put in a snapshot: saves, goals (`rows`), the goal folders, format 3. */
 async function asRelease30<T>(fn: () => Promise<T>, rows = true): Promise<T> {
   const names = DEVICE_ONLY_TABLES.project as string[];
@@ -2101,6 +2130,95 @@ describe('cloud vault push (lineage, regression rule)', () => {
 });
 
 describe('cloud vault restore and verify across two devices', () => {
+  it('a file that became a login leaves the next snapshot, is named in push and status, and a pull leaves it alone (T16873)', async () => {
+    const { a } = await twoMachines();
+    const link = path.join(a.root, '.cleo', 'copied', 'link.json');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.writeFileSync(link, '{}');
+    await on(a, () => pushNexusVault(vopts(a)));
+    const login = JSON.stringify({ accessToken: 'LOGIN-VALUE-4c1d9e77a0b2' });
+    fs.writeFileSync(link, login);
+
+    const named = (r: { warnings: readonly CloudWarning[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_VAULT_LOGINS_LEFT_OUT').map((w) => w.message);
+    expect(named(await on(a, () => nexusVaultStatus(vopts(a))))).toEqual([
+      expect.stringContaining('copied/link.json'),
+    ]);
+    // It is no change of this store, so a pull goes on and keeps it.
+    await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+    expect(fs.readFileSync(link, 'utf8')).toBe(login);
+
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");
+    const pushed = await on(a, () => pushNexusVault(vopts(a)));
+    expect(pushed.status).toBe('pushed');
+    expect(named(pushed)).toHaveLength(1);
+    expect(named(pushed)[0]).not.toContain('LOGIN-VALUE');
+    const { dir } = await unpackHead(a, 'after-login');
+    const names = fs.readdirSync(dir, { recursive: true }).map(String);
+    expect(names.filter((n) => n.endsWith('copied/link.json'))).toEqual([]);
+    expect(fs.readFileSync(link, 'utf8')).toBe(login);
+  });
+
+  it('a login file is in no snapshot, and one of an older CLEO is never placed, whatever its name (T16873)', async () => {
+    const { a, b } = await twoMachines();
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    const login = JSON.stringify({ accessToken: 'LOGIN-VALUE-4c1d9e77a0b2' });
+    fs.mkdirSync(at(a, 'copied'), { recursive: true });
+    fs.writeFileSync(at(a, 'copied/.env.local'), 'PIN=old-login');
+    fs.writeFileSync(at(a, 'copied/link-data.json'), login);
+    fs.writeFileSync(at(a, 'copied/readme.md'), 'kept');
+    plant(at(a, 'copied/named'), LOGINS_BY_NAME);
+    plant(at(a, 'copied/owned'), CLEO_PROJECT_LOGINS);
+    plant(at(a, 'copied/text'), LOGINS_BY_CONTENT);
+    plant(at(a, 'copied/plain'), NO_LOGINS);
+    await on(a, () => beforeLoginRules(() => pushNexusVault(vopts(a))));
+    const oldFiles = filesBelow((await unpackHead(a, 'old')).dir);
+    const old = [...oldFiles.keys()];
+    // The old snapshot really holds them all, so the restore below has something to hold back.
+    const planted = { ...LOGINS_BY_NAME, ...LOGINS_BY_CONTENT, ...CLEO_PROJECT_LOGINS };
+    expect(Object.keys(planted).filter((name) => !old.some((f) => f.endsWith(`/${name}`)))).toEqual(
+      [],
+    );
+    expect(old.some((n) => n.endsWith('.env.local'))).toBe(true);
+    expect(old.some((n) => n.endsWith('copied/link-data.json'))).toBe(true);
+
+    // A computer without a store, then the same one with it.
+    for (const force of [false, true]) {
+      const restored = await on(b, () =>
+        restoreNexusVault(
+          force
+            ? vopts(b, { mode: 'restore', force: true })
+            : vopts(b, { mode: 'restore', projectId: REMOTE_PROJECT, into: b.root }),
+        ),
+      );
+      const held = restored.warnings.filter((w) => w.code === 'W_NEXUS_VAULT_LOGINS_HELD_BACK');
+      expect(held).toHaveLength(1);
+      expect(held[0]?.message).toContain('copied/.env.local, copied/link-data.json');
+      expect(held[0]?.message).not.toContain('LOGIN-VALUE');
+      expect(fs.existsSync(at(b, 'copied/readme.md'))).toBe(true);
+      expect(fs.existsSync(at(b, 'copied/.env.local'))).toBe(false);
+      expect(fs.existsSync(at(b, 'copied/link-data.json'))).toBe(false);
+      const placed = filesBelow(at(b, 'copied'));
+      expect([...placed].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+      expect([...placed.keys()].filter((f) => f.startsWith('plain/')).sort()).toEqual(
+        Object.keys(NO_LOGINS)
+          .map((name) => `plain/${name}`)
+          .sort(),
+      );
+    }
+    // What was held back is no local change of B: a later pull goes on.
+    await on(b, () => restoreNexusVault(vopts(b, { mode: 'pull' })));
+
+    // The next snapshot of the same device has it no more, and its own copy stays.
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");
+    expect((await on(a, () => pushNexusVault(vopts(a)))).status).toBe('pushed');
+    const { dir } = await unpackHead(a, 'new');
+    const names = fs.readdirSync(dir, { recursive: true }).map(String);
+    expect(names.filter((n) => n.endsWith('.env.local'))).toEqual([]);
+    expect(names.some((n) => n.endsWith('copied/readme.md'))).toBe(true);
+    expect(fs.readFileSync(at(a, 'copied/.env.local'), 'utf8')).toBe('PIN=old-login');
+  });
+
   it('c: a new machine restores the project and verifies it matches', async () => {
     const { a, b } = await twoMachines();
     exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");
@@ -3512,6 +3630,42 @@ describe('cloud vault global scope', () => {
     for (const t of journal) {
       expect(homeSql<{ n: number }>(a, `SELECT count(*) AS n FROM ${t}`)).toEqual([{ n: 1 }]);
     }
+  });
+
+  it('a snapshot of the CLEO home holds no login file, whatever its name (T16873)', async () => {
+    const a = await machine('a', DEVICE_A, REPLICA_A);
+    await seedHome(a, ['p1']);
+    const own = Object.entries(CLEO_HOME_LOGINS).filter(
+      ([name]) => !fs.existsSync(path.join(a.home, name)),
+    );
+    plant(a.home, Object.fromEntries(own));
+    plant(path.join(a.home, 'copied/named'), LOGINS_BY_NAME);
+    plant(path.join(a.home, 'copied/text'), LOGINS_BY_CONTENT);
+    plant(path.join(a.home, 'copied/plain'), NO_LOGINS);
+    const pushed = await on(a, () => pushNexusVault(vopts(a, { scope: 'global' })));
+    expect(pushed.status).toBe('pushed');
+    const head = fake.stream(HOME_STREAM).checkpoints.at(-1);
+    if (!head || !fake.escrow) throw new Error('fixture');
+    const gz = path.join(base, 'home-logins.tar.gz');
+    fs.writeFileSync(
+      gz,
+      openAead(
+        nexusHomeDataKey(fake.escrow.mk),
+        fake.blobs.get(head.blobSha256)?.bytes ?? Buffer.alloc(0),
+        'checkpoint',
+        `checkpoint/v2\n${head.streamId}\n${head.checkpointId}\n${head.coversSeq}`,
+      ),
+    );
+    const dir = path.join(base, 'home-logins');
+    fs.mkdirSync(dir);
+    await tarExtract({ file: gz, cwd: dir });
+    const files = filesBelow(dir);
+    expect([...files].filter(([, text]) => text.includes(LOGIN)).map(([f]) => f)).toEqual([]);
+    for (const name of Object.keys(NO_LOGINS))
+      expect(
+        [...files.keys()].some((f) => f.endsWith(`copied/plain/${name}`)),
+        name,
+      ).toBe(true);
   });
 
   it('the pushing device verifies match; a later heartbeat then reads ahead (T13852)', async () => {
