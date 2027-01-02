@@ -130,6 +130,9 @@ impl Extract for Rust {
                 }
             }
             K::TokenTree => tokens(cx, node),
+            K::StringLiteral | K::RawStringLiteral if cx.parent() == K::TokenTree => {
+                format_names(cx, node);
+            }
             K::CallExpression => call(self, cx, node),
             K::StructExpression => {
                 if let Some(made) = cx
@@ -893,6 +896,35 @@ fn tokens<'t>(cx: &mut Context<'t>, node: Node<'t>) {
         } else if path.len() == one.end_byte() - one.start_byte() {
             cx.access(path, None, AccessMode::Read, *one);
         }
+    }
+}
+
+/// Reads the names in a text for `format!` and its like: `"{a} {b:>width$}"`.
+fn format_names<'t>(cx: &mut Context<'t>, node: Node<'t>) {
+    let is_name = |text: &str| {
+        text.starts_with(|one: char| one.is_alphabetic() || one == '_')
+            && text.chars().all(|one| one.is_alphanumeric() || one == '_')
+    };
+    let mut rest = cx.text(node);
+    while let Some(at) = rest.find('{') {
+        rest = &rest[at + 1..];
+        if let Some(behind) = rest.strip_prefix('{') {
+            // Two of them write one.
+            rest = behind;
+            continue;
+        }
+        let Some(end) = rest.find('}') else { break };
+        let (name, form) = rest[..end].split_once(':').unwrap_or((&rest[..end], ""));
+        let sizes = form.split('$').rev().skip(1).map(|part| {
+            let is_part = |one: char| one.is_alphanumeric() || one == '_';
+            part.rsplit(|one| !is_part(one)).next().unwrap_or("")
+        });
+        for name in std::iter::once(name.trim()).chain(sizes) {
+            if is_name(name) {
+                cx.access(name, None, AccessMode::Read, node);
+            }
+        }
+        rest = &rest[end..];
     }
 }
 

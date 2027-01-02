@@ -428,6 +428,33 @@ fn reflection_is_a_doubt_near_the_call() {
 }
 
 #[test]
+fn names_in_a_format_are_uses() {
+    let all = resolved(&[(
+        "a.rs",
+        "const TABLE: &str = \"a\";\nconst WIDE: usize = 3;\nconst NOT: u8 = 1;\nconst NOR: u8 = 1;\nfn a(own: u8) { let b = format!(\"SELECT {TABLE:?} {own} {{NOT}} {0:>WIDE$}\", 1); c(\"{NOR}\"); }\n",
+    )]);
+    assert_eq!(all.users("a.rs::TABLE"), ["a.rs::a accesses"]);
+    assert_eq!(all.users("a.rs::WIDE"), ["a.rs::a accesses"]);
+    assert!(all.users("a.rs::NOT").is_empty());
+    // This text is no format, but the name stands alone in it.
+    assert!(all.users("a.rs::NOR").is_empty());
+    let doubts = all.graph.doubts(&all.scan, all.node("a.rs::NOR"));
+    assert_eq!(doubts.texts.len(), 1);
+}
+
+#[test]
+fn a_script_in_a_package_may_mean_the_file_beside_it() {
+    let all = resolved(&[
+        ("m/__init__.py", ""),
+        ("m/finder.py", "def find_first(): pass\ndef alone(): pass\n"),
+        ("m/run.py", "from finder import find_first\nfind_first()\n"),
+    ]);
+    let doubts = |id: &str| all.graph.doubts(&all.scan, all.node(id));
+    assert!(!doubts("m/finder.py::find_first").open.is_empty());
+    assert!(doubts("m/finder.py::alone").is_clear());
+}
+
+#[test]
 fn a_block_without_a_name_is_not_called_unused() {
     let all = resolved(&[(
         "a.rs",

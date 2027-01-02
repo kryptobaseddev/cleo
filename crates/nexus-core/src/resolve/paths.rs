@@ -558,7 +558,12 @@ impl Paths {
             }
         }
         match self.python_packages.get(first).map(Vec::as_slice) {
-            None => Seen::Outside,
+            // A file of a package can be run as a script, and then the files
+            // beside it come first. Nothing here says how it is run.
+            None => match join(here, first).and_then(|path| self.python_at(index, &path)) {
+                Some(Seen::File(beside)) => Seen::Files(vec![beside]),
+                _ => Seen::Outside,
+            },
             Some([one]) => {
                 let root = folder(folder(index.path(*one)));
                 let found = join(root, &path).and_then(|path| self.python_at(index, &path));

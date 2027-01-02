@@ -365,6 +365,25 @@ impl<'g> Asker<'g> {
         (seen, is_unknown)
     }
 
+    /// Says whether a symbol is or stands in `declare module 'name' { ... }`.
+    fn is_declared_for_others(&self, node: u32) -> bool {
+        let Some((facts, mut one)) = self.facts_of(node) else {
+            return false;
+        };
+        // An owner stands at another place, so this ends.
+        for _ in 0..=facts.symbols.len() {
+            if one.kind == SymbolKind::Module {
+                return true;
+            }
+            let owner = one
+                .owner
+                .and_then(|owner| facts.symbols.get(owner as usize));
+            let Some(owner) = owner else { break };
+            one = owner;
+        }
+        false
+    }
+
     /// Adds what the edges around a symbol say about hidden uses.
     fn add_relatives(&self, node: u32, group: Group, shape: Shape, doubts: &mut Doubts) {
         let Some((name, one)) = self.symbol(node) else {
@@ -432,6 +451,10 @@ impl<'g> Asker<'g> {
             one.kind
         };
         doubts.unread.extend(unread(group, shape, kind));
+        if group == Group::JavaScript && self.is_declared_for_others(node) {
+            let what = "What is declared for a module from outside can be used by its tools";
+            doubts.unread.push(what);
+        }
     }
 }
 
