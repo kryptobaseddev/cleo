@@ -21,6 +21,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -32,6 +33,8 @@ import { loadAkbEngine } from '../akb-engine.js';
 
 const core = fileURLToPath(new URL('../../../../', import.meta.url));
 const LOADER = 'src/memory/pilot/akb-engine.ts';
+/** Where the engine lies. The loader imports it under this name without the ending `.ts`. */
+const PLACE = 'src/memory/pilot/akb-engine-place';
 const ENGINE = 'vendor/akb/engine-file.mjs';
 const BYTES = 1_235_360;
 
@@ -54,6 +57,10 @@ function fixture(withEngine = true): string {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     cpSync(join(core, file), join(root, file));
   }
+  writeFileSync(
+    join(root, `${PLACE}.js`),
+    stripTypeScriptTypes(readFileSync(join(core, `${PLACE}.ts`), 'utf8')),
+  );
   return root;
 }
 
@@ -161,6 +168,13 @@ describe('vendored AKB engine (T16148)', () => {
     const result = run(fixture(false), "loadAkbEngine('akb');");
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('The published package leaves it out');
+  });
+
+  it.each([true, false])('tells whether the file is there: %s (T16792)', (there) => {
+    const root = fixture(there);
+    const place = JSON.stringify(pathToFileURL(join(root, `${PLACE}.js`)).href);
+    const result = run(root, `console.log((await import(${place})).hasAkbEngine());`);
+    expect(result.stdout.trim(), result.stderr).toBe(String(there));
   });
 
   it('is not in the packed file list', () => {
