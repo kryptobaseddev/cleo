@@ -107,10 +107,13 @@ function recentStarts(records: readonly WorkerRecord[]): { runner: number; other
   return { runner: byRunner, others: recent.length - byRunner };
 }
 
-/** What the last settled end of each task says about its next start; nothing after a `retry`. */
+/**
+ * What the last settled end of each task says about its next start; nothing after a `retry`. The
+ * last is the one with the highest attempt: the clock can be set back, that number only grows.
+ */
 function lastEnds(records: readonly WorkerRecord[]): Map<string, RunnerEnd> {
   const ends = new Map<string, RunnerEnd>();
-  for (const record of [...records].sort((a, b) => a.startedAt.localeCompare(b.startedAt))) {
+  for (const record of [...records].sort((a, b) => (a.attempt ?? 0) - (b.attempt ?? 0))) {
     if (!record.runnerEnd) continue;
     if (record.runnerEnd.released) ends.delete(record.taskId);
     else ends.set(record.taskId, record.runnerEnd);

@@ -11,7 +11,7 @@ vi.mock('@cleocode/core/sentient/state.js', async (load) => ({
 }));
 // The folders here are names only; worker-runner.test.ts proves how a project is found.
 vi.mock('@cleocode/core/sentient/project-root.js', () => ({
-  resolveSentientRoot: (folder: string) => folder,
+  resolveSentientRoot: (folder = process.cwd()) => folder,
 }));
 // The old SDK object has no dispatch method. Never initialize a real project in this unit test.
 vi.mock('@cleocode/core/sdk', () => ({ Cleo: { init: async () => ({}) } }));

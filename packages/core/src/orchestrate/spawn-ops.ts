@@ -1885,6 +1885,11 @@ async function executeSpawn(
                 if (!admission.done) throw new Error('The background runner was switched off.');
               }
               if (pendingWorker) await saveWorkerProcess(pendingWorker.recordId, pid, cwd);
+              // A computer that slept may have lost the lock of `admit`, so an `off` may be over.
+              if (opts.byRunner && !(await opts.byRunner.wanted())) {
+                // @sync-invariant none:local-only the process ends at the gate; its harness never runs
+                throw new Error('The background runner was switched off.');
+              }
             },
             scratch: {
               allocate: (owner: string, purpose: string) =>

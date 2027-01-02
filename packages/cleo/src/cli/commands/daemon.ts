@@ -32,16 +32,16 @@
  */
 
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_GATEWAY_PORT } from '@cleocode/contracts/gateway/defaults.js';
 import { readGatewayToken, renewGatewayToken } from '@cleocode/core/gateway-client/token';
 import { getGCDaemonStatus, spawnGCDaemon, stopGCDaemon } from '@cleocode/core/gc/daemon.js';
-import { resolveStoreCleoDir } from '@cleocode/core/paths.js';
 import {
   bootstrapDaemon as bootstrapSentientDaemon,
   getSentientDaemonStatus,
 } from '@cleocode/core/sentient';
+import { resolveSentientRoot } from '@cleocode/core/sentient/project-root.js';
 import { resolveLegacyCleoDir } from '@cleocode/paths';
 import { type ServeGatewayHandle, serveGateway } from '@cleocode/runtime/gateway';
 import { defineCommand } from 'citty';
@@ -91,6 +91,15 @@ async function blockUntilSignal(handle: ServeGatewayHandle): Promise<void> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** The project `cleo sentient` means here; the current folder when a service runs outside one. */
+function sentientRoot(): string {
+  try {
+    return resolveSentientRoot();
+  } catch {
+    return process.cwd();
+  }
+}
 
 /**
  * Display the daemon status via cliOutput.
@@ -237,8 +246,7 @@ const startCommand = defineCommand({
     // --foreground: run the sentient daemon bootstrap in-process so that
     // systemd / launchd can own the process lifecycle.
     if (foreground) {
-      // The project's main checkout, where `cleo sentient` looks too; a service may run elsewhere.
-      const projectRoot = dirname(resolveStoreCleoDir(process.cwd()));
+      const projectRoot = sentientRoot();
       cliOutput(
         {
           pid: process.pid,
@@ -359,7 +367,7 @@ const statusCommand = defineCommand({
   },
   async run({ args }) {
     const cleoDir = resolveLegacyCleoDir(args['cleo-dir'] as string | undefined);
-    await showDaemonStatus(cleoDir, process.cwd());
+    await showDaemonStatus(cleoDir, sentientRoot());
   },
 });
 
@@ -739,6 +747,6 @@ export const daemonCommand = defineCommand({
     // status print so `cleo daemon start` doesn't also run status. T1187-followup.
     if (isSubCommandDispatch(rawArgs, cmd.subCommands)) return;
     const cleoDir = resolveLegacyCleoDir(args['cleo-dir'] as string | undefined);
-    await showDaemonStatus(cleoDir, process.cwd());
+    await showDaemonStatus(cleoDir, sentientRoot());
   },
 });

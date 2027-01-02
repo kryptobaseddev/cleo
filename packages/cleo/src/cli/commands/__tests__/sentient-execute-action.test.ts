@@ -95,7 +95,7 @@ vi.mock('@cleocode/core/sentient/daemon.js', () => ({
 }));
 
 vi.mock('@cleocode/core/sentient/project-root.js', () => ({
-  resolveSentientRoot: (folder: string) => folder,
+  resolveSentientRoot: (folder = process.cwd()) => folder,
 }));
 
 vi.mock('@cleocode/core/sentient/propose-tick.js', () => ({

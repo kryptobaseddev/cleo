@@ -221,6 +221,45 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(existsSync(join(folder, '.cleo/sentient-state.json'))).toBe(false);
   }, 180_000);
 
+  it('looks past a leftover .cleo of a subfolder that is no project', async () => {
+    const sub = join(root, 'sub');
+    mkdirSync(join(sub, '.cleo'), { recursive: true });
+    writeFileSync(join(sub, '.cleo/sentient-state.json'), '{"killSwitch":true}');
+    await on(1);
+    const off = await run(
+      ['/bin/sh', '-c', 'cd "$0" && exec "$@"', sub, process.execPath, CLI].concat([
+        'sentient',
+        'workers',
+        'off',
+        '--json',
+      ]),
+      nobody(),
+    );
+    expect(off.code, off.label).toBe(0);
+    expect(off.body.data.projectRoot).toBe(root);
+    expect(await tick()).toMatchObject({ kind: 'off' });
+    expect(starts()).toEqual([]);
+  }, 120_000);
+
+  it('refuses when CLEO_DIR or CLEO_ROOT name another project than --project', async () => {
+    const other = join(root, 'home/other');
+    mkdirSync(join(other, '.cleo'), { recursive: true });
+    expect(spawnSync('git', ['init', '-q'], { cwd: other }).status).toBe(0);
+    await on(1);
+    for (const pin of [{ CLEO_DIR: join(other, '.cleo') }, { CLEO_ROOT: other }])
+      for (const verb of ['off', 'status']) {
+        const answer = await run(
+          [process.execPath, CLI, 'sentient', 'workers', verb, '--project', root, '--json'],
+          { ...nobody(), ...pin },
+        );
+        expect(answer.code, answer.label).not.toBe(0);
+        expect(answer.label).toContain('Two projects are named');
+        expect(answer.label).toContain(other);
+      }
+    expect(existsSync(join(other, '.cleo/sentient-state.json'))).toBe(false);
+    expect((await runner('workers', 'status')).body.data.runner).toMatchObject({ limit: 1 });
+  }, 120_000);
+
   it('refuses a folder outside every project, and names it', async () => {
     const folder = mkdtempSync(join(tmpdir(), 'cleo-no-project-'));
     try {
