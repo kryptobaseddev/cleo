@@ -367,6 +367,25 @@ describe('emptyVaultTableHash', () => {
 });
 
 describe('carryMachineState', () => {
+  it('names the tables whose snapshot rows are not taken over, and which hold work (T16875)', () => {
+    const staged = projectDb('staged-left-out');
+    const db = new DatabaseSync(staged);
+    db.exec(`CREATE TABLE tasks_goal (id TEXT PRIMARY KEY); INSERT INTO tasks_goal VALUES ('a'), ('b');
+      CREATE TABLE tasks_goal_file (id TEXT PRIMARY KEY);`);
+    const count = (t: string) =>
+      (db.prepare(`SELECT count(*) AS n FROM ${t}`).get() as { n: number }).n;
+    const replicas = count('_sync_replica');
+    expect(replicas).toBeGreaterThan(0);
+    const { leftOut } = carryMachineState(staged, null, 'project');
+    expect(count('tasks_goal')).toBe(0);
+    db.close();
+    expect(leftOut).toContainEqual({ table: 'tasks_goal', rows: 2, work: true });
+    expect(leftOut).toContainEqual({ table: '_sync_replica', rows: replicas, work: false });
+    // A table without rows lost nothing, and a portable one came along.
+    expect(leftOut.map((x) => x.table)).not.toContain('tasks_goal_file');
+    expect(leftOut.map((x) => x.table)).not.toContain('tasks_tasks');
+  });
+
   function frozenDocsDb(name: string, version: string | null = null): string {
     const file = projectDb(name);
     const db = new DatabaseSync(file);

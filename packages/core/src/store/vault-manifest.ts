@@ -718,6 +718,15 @@ export interface VaultLostCredentials {
   remedy: string;
 }
 
+/** A table whose snapshot rows {@link carryMachineState} did not take over (T16875). */
+export interface VaultLeftOutTable {
+  table: string;
+  /** Rows the snapshot had in it. */
+  rows: number;
+  /** Somebody's work ({@link isDeviceOnlyTable}), not only the state of one computer. */
+  work: boolean;
+}
+
 /** What {@link carryMachineState} carried into the staged snapshot. */
 export interface CarriedMachineState {
   /**
@@ -730,6 +739,8 @@ export interface CarriedMachineState {
   carried: Array<{ table: string; columns: string[]; rows: number }>;
   /** Tables left as the snapshot had them (absent here, shaped differently, or without a stable key). */
   skipped: string[];
+  /** Tables with rows in the snapshot that were not taken over, by name (T16875). */
+  leftOut: VaultLeftOutTable[];
   /** Live credentials that could not be kept, with their remedy. */
   lost: VaultLostCredentials[];
   /** Snapshot-only rows whose foreign local paths were cleared or marked remote, per table. */
@@ -877,6 +888,7 @@ export function carryMachineState(
     preserved: [],
     carried: [],
     skipped: [],
+    leftOut: [],
     lost: [],
     scrubbed: [],
   };
@@ -915,6 +927,13 @@ export function carryMachineState(
     const lose = (table: string, rows: number) => {
       if (rows > 0) out.lost.push({ table, rows, remedy: credentialRemedy(table) });
     };
+    const leaveOut = (table: string, rows: number) => {
+      if (rows > 0) out.leftOut.push({ table, rows, work: isDeviceOnlyTable(table) });
+    };
+    const countOf = (table: string) =>
+      Number(
+        (staged.prepare(`SELECT count(*) AS n FROM ${quoteIdent(table)}`).get() as { n: number }).n,
+      );
     const keyOf = (r: Record<string, Cell>, key: readonly string[]) => {
       const values = key.map((k) => r[k] ?? null);
       return values.some((v) => v === null) ? null : JSON.stringify(values.map((v) => String(v)));
@@ -960,16 +979,18 @@ export function carryMachineState(
       staged.exec('SAVEPOINT carry_by_key');
       try {
         const del = staged.prepare(`DELETE FROM ${quoteIdent(t)} WHERE key = ?`);
+        let removed = 0;
         for (const r of staged.prepare(`SELECT key FROM ${quoteIdent(t)}`).all() as Array<{
           key: string;
         }>) {
-          if (!isFileStateKey(rule, String(r.key))) del.run(r.key);
+          if (!isFileStateKey(rule, String(r.key))) removed += Number(del.run(r.key).changes);
         }
         if (liveTables.has(t)) {
           const mine = rowsOf(live, t).filter((r) => !isFileStateKey(rule, String(r['key'])));
           insertRows(staged, t, cols, mine);
         }
         staged.exec('RELEASE carry_by_key');
+        leaveOut(t, removed);
       } catch {
         // A staged column this machine's rows cannot fill (NOT NULL, no default).
         staged.exec('ROLLBACK TO carry_by_key');
@@ -1024,11 +1045,13 @@ export function carryMachineState(
             // Machine state never comes from another machine: a table this store
             // does not have yet is emptied, not filled with the pusher's rows.
             if (!liveTables.has(t)) {
+              leaveOut(t, countOf(t));
               staged.prepare(`DELETE FROM ${quoteIdent(t)}`).run();
               out.preserved.push(t);
             } else if (!sameShape) {
               out.skipped.push(t);
             } else {
+              leaveOut(t, countOf(t));
               replaceWhole(rowsOf(live, t));
             }
             continue;

@@ -3666,6 +3666,7 @@ export {
   type CloudNumberReport,
   type CloudOldReopen,
   type CloudPushResult,
+  type CloudRestoreLeftOut,
   type CloudRestoreNext,
   type CloudRestoreResult,
   type CloudSyncPushEnableResult,

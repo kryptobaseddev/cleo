@@ -4165,7 +4165,13 @@ describe('cloud vault round 3 (#1773)', () => {
          VALUES ('project', 'tasks', 'a-writer', 4242, 1, ${Date.now()}, ${Date.now()}, 60000);`,
     );
     await on(a, () => pushNexusVault(vopts(a)));
-    await restoreOntoB(b);
+    const { result } = await restoreOntoB(b);
+    // T16875: each table that had rows and was not taken over is named with its reason.
+    expect(result.leftOut?.map(({ table, rows }) => [table, rows])).toEqual([
+      ['_sync_replica', 1],
+      ['_writer_leases', 1],
+    ]);
+    expect(result.leftOut?.every((x) => x.reason.length > 0)).toBe(true);
     // Machine-local tables arrive empty, and another machine's claim is not B's.
     expect(sql(b, 'SELECT replica_id FROM _sync_replica')).toEqual([]);
     expect(sql(b, 'SELECT holder_pid FROM _writer_leases')).toEqual([]);

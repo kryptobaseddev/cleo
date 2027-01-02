@@ -509,6 +509,15 @@ describe('cloudRestoreSummary (T13109)', () => {
     expect(foreign).toContain('(foreign-device: it carried r-old from another device)');
   });
 
+  it('names what the restore did not take over (T16875)', () => {
+    const line = cloudRestoreSummary({
+      ...restoreResult,
+      status: 'restored',
+      leftOut: [{ table: 'tasks_goal', rows: 2, reason: 'work' }],
+    });
+    expect(line).toContain(' Not taken over from the snapshot: tasks_goal (2); --json names all');
+  });
+
   it('prints the cd step from the result when a project was restored into another directory (T14901)', () => {
     const next = cloudRestoreNext({ ...restoreResult, status: 'restored' }, '/elsewhere');
     expect(next).toEqual({ cd: '/x', command: 'cd /x' });

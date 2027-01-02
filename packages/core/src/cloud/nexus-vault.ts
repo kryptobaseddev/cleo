@@ -61,6 +61,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   CloudLeaseReleaseResult,
   CloudPushResult,
+  CloudRestoreLeftOut,
   CloudRestoreResult,
   CloudSyncDisabled,
   CloudSyncPushEnableResult,
@@ -4846,6 +4847,19 @@ export interface NexusVaultRestoreOptions extends NexusVaultCommandOptions {
   relink?: (projectRoot: string) => Promise<string[]>;
 }
 
+/** The snapshot's tables a restore did not take over, work first, each with its reason (T16875). */
+function leftOutTables(tables: CarriedMachineState['leftOut']): CloudRestoreLeftOut[] {
+  return [...tables]
+    .sort((a, b) => Number(b.work) - Number(a.work) || a.table.localeCompare(b.table))
+    .map(({ table, rows, work }) => ({
+      table,
+      rows,
+      reason: work
+        ? 'work that stays on the computer where it was made; it is still there'
+        : 'kept per computer and not synced, such as leases, paths and caches',
+    }));
+}
+
 /** Warnings for what {@link carryMachineState} could not keep. */
 function carryWarnings(kept: CarriedMachineState): CloudWarning[] {
   const out: CloudWarning[] = [];
@@ -5648,6 +5662,7 @@ async function restoreNexusVaultImpl(
       });
     }
     let tables = 0;
+    let leftOut: CloudRestoreLeftOut[] = [];
     // Every path the snapshot lists in its section; the rest of the inventory is removed.
     const listed = new Set<string>();
     // Paths the pusher's git tracks: placed only into a directory that is not a checkout (T13019).
@@ -5755,18 +5770,19 @@ async function restoreNexusVaultImpl(
           // credentials (T12966, T12967). A store new to this machine is
           // carried against none, so no machine state of the pusher's arrives
           // (T13007).
-          warnings.push(
-            ...carryWarnings(
-              carryMachineState(staged.dbPath, hasLocal ? t.dbPath : null, tableScopeOf(t), {
-                snapshotRoot:
-                  t.scope === 'global' ? null : (manifest.projects[0]?.originalPath ?? null),
-                // A journal checkpoint carries its rows' merge state (T13312).
-                ...(isJournalSnapshot(targetCp)
-                  ? { snapshotCarried: JOURNAL_SNAPSHOT_CARRIED }
-                  : {}),
-              }),
-            ),
+          const kept = carryMachineState(
+            staged.dbPath,
+            hasLocal ? t.dbPath : null,
+            tableScopeOf(t),
+            {
+              snapshotRoot:
+                t.scope === 'global' ? null : (manifest.projects[0]?.originalPath ?? null),
+              // A journal checkpoint carries its rows' merge state (T13312).
+              ...(isJournalSnapshot(targetCp) ? { snapshotCarried: JOURNAL_SNAPSHOT_CARRIED } : {}),
+            },
           );
+          warnings.push(...carryWarnings(kept));
+          if (opts.mode === 'restore') leftOut = leftOutTables(kept.leftOut);
           // Credential cells the snapshot carries sealed fill what this
           // machine does not hold, under its own key (T13530).
           if (t.scope === 'global') {
@@ -5886,6 +5902,7 @@ async function restoreNexusVaultImpl(
       tables,
       safetyBackup,
       replica,
+      ...(leftOut.length > 0 ? { leftOut } : {}),
       warnings,
     };
   } finally {

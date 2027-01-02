@@ -364,8 +364,13 @@ export function cloudRestoreSummary(r: CloudRestoreResult): string {
   const behind = r.warnings.some((w) => w.code === 'W_NEXUS_VAULT_JOURNAL_UNREAD')
     ? ' This copy is NOT current yet: see the warning above.'
     : '';
+  const names = (r.leftOut ?? []).map((x) => `${x.table} (${x.rows})`);
+  const leftOut =
+    names.length === 0
+      ? ''
+      : ` Not taken over from the snapshot: ${names.slice(0, 8).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}; --json names all with the reason.`;
   const next = r.next ? ` Next: ${r.next.command}` : '';
-  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}${newer}.${behind}${next}`;
+  return `Restored ${r.scope} snapshot ${r.snapshot?.checkpointId} into ${r.target}: ${r.tables} table(s) verified by count and hash${backup}${replica}${newer}.${leftOut}${behind}${next}`;
 }
 
 /**
