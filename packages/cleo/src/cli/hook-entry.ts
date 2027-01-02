@@ -1325,6 +1325,38 @@ function warnQuestionNotSaved(io: HookIo, err: unknown): void {
   );
 }
 
+/** Refuse a dialog where nobody sits (T16862); `notStored` says why the question could not be saved. */
+async function refuseDialog(io: HookIo, absent: string, notStored?: unknown): Promise<'away'> {
+  const { dialogRefusal } = await import('@cleocode/core/harness/person-present.js');
+  const why = notStored instanceof Error ? notStored.message : notStored && String(notStored);
+  io.writeStderr(`${dialogRefusal(absent, why ? why.replace(/\s+/g, ' ').trim() : undefined)}\n`);
+  return 'away';
+}
+
+/** Keep the questions of a refused dialog for the next input of the person. */
+async function rememberDialog(cwd: string, dialog: unknown, io: HookIo): Promise<void> {
+  const { rememberUnseen } = await import('@cleocode/core/harness/person-present.js');
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const { openQuestionsOfDialog } = await import('@cleocode/core/tasks/owner-ask.js');
+  const root = getProjectRoot(cwd);
+  rememberUnseen(root, await openQuestionsOfDialog(root, dialog), io.env);
+}
+
+/** Show the person once what was stored while nobody was here (T16862). */
+async function showUnseen(cwd: string, input: Record<string, unknown>, io: HookIo): Promise<void> {
+  const { isPersonPrompt, takeUnseen } = await import('@cleocode/core/harness/person-present.js');
+  if (!isPersonPrompt(input)) return;
+  const { getProjectRoot } = await import('@cleocode/core/paths.js');
+  const unseen = await takeUnseen(getProjectRoot(cwd), io.env);
+  if (!unseen) return;
+  io.writeStdout(
+    `${JSON.stringify({
+      systemMessage: unseen.forPerson,
+      hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: unseen.forAgent },
+    })}\n`,
+  );
+}
+
 // A native question is observable before Stop. Only a matching tool from
 // a bound harness is eligible. Never read an identity from stdin.
 async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
@@ -1354,6 +1386,7 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     return 'unbound';
   const cwd = io.env.CLAUDE_PROJECT_DIR || io.cwd;
   if (boundary) {
+    if (event === 'UserPromptSubmit') await showUnseen(cwd, input, io).catch(() => undefined);
     // No tool id in these events. Only the bound main conversation can close a wait.
     const { recordOwnerWait } = await import('@cleocode/core/sessions/owner-wait.js');
     const { finishAskToolQuestions } = await import('@cleocode/core/tasks/owner-ask.js');
@@ -1378,12 +1411,18 @@ async function observeQuestion(stdin: string, io: HookIo, atStop = false) {
     '@cleocode/core/tasks/owner-ask.js'
   );
   if (event === 'PreToolUse') {
+    const absent = await entry.nobodyHere(stdin, io.env);
     try {
       const saved = await parkAskToolQuestions(cwd, io.env, input.tool_use_id, input.tool_input);
       if (!saved) return 'unbound';
+      if (absent && saved !== 'empty') {
+        await rememberDialog(cwd, input.tool_input, io).catch(() => undefined);
+        return refuseDialog(io, absent);
+      }
       if (saved === 'empty')
         io.writeStderr('CLEO warning: no owner questions supplied. Opening without saving.\n');
     } catch (err) {
+      if (absent) return refuseDialog(io, absent, err);
       // T16711: a question CLEO cannot save still reaches the owner.
       warnQuestionNotSaved(io, err);
     }
@@ -1434,6 +1473,15 @@ async function runAskEnforce(rest: readonly string[], io: HookIo): Promise<numbe
       const observed = await observeQuestion(stdin, io);
       if (rest.includes('--park')) {
         if (observed === 'unbound') {
+          const absent = await entry.nobodyHere(stdin, io.env);
+          if (absent) {
+            await refuseDialog(
+              io,
+              absent,
+              'no main session is bound, or its question tool is unknown',
+            );
+            return 2;
+          }
           io.writeStderr(
             'CLEO warning: main session or ask tool unavailable. Opening without saving the question.\n',
           );

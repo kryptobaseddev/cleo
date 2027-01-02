@@ -380,6 +380,9 @@ const nativeQuestions = z.object({
     .max(4),
 });
 
+/** Marks a question whose dialog closed by itself, until it is put to the owner again (T16862). */
+const timedOutKey = (decisionId: string): string => `owner_ask_timed_out:${decisionId}`;
+
 async function askToolContext(cwd: string, env: Env, callId?: string) {
   const { getProjectRoot } = await import('../paths.js');
   let root: string;
@@ -479,10 +482,29 @@ export async function parkAskToolQuestions(cwd: string, env: Env, callId: string
       const row = matches[0] ?? (await storeOwnerQuestion(root, 'ask-tool', null, request, env));
       if (!matches.length) pending.push(row);
       ids.push(row.id);
+      await tx.setMetaValue(timedOutKey(row.id), null);
     }
     await tx.setMetaValue(key, { call, ids, dialog: hash('sha256', JSON.stringify(dialog)) });
   });
   return true;
+}
+
+/**
+ * The open questions with the words of a dialog, which {@link parkAskToolQuestions} has saved.
+ *
+ * @param projectRoot - Project root.
+ * @param input - The question tool input.
+ * @returns Their D-record ids.
+ * @task T16862
+ */
+export async function openQuestionsOfDialog(
+  projectRoot: string,
+  input: unknown,
+): Promise<string[]> {
+  const words = new Set(askToolRequests(nativeQuestions.parse(input)).map((r) => r.question));
+  return (await openQuestions(projectRoot))
+    .filter((row) => words.has(questionText(row)))
+    .map((row) => row.id);
 }
 
 /**
@@ -519,6 +541,11 @@ export async function finishAskToolQuestions(
     if (!saved.success || (callId && saved.data.call !== call)) return false;
     await tx.setMetaValue(key, null);
     if (!callId || !response) return false;
+    // Claude Code can close an idle dialog itself and hands over what was marked. Nobody chose that.
+    if (typeof response === 'object' && 'afkTimeoutMs' in response) {
+      for (const id of saved.data.ids) await tx.setMetaValue(timedOutKey(id), true);
+      return false;
+    }
     const result = z.object({ answers: z.record(z.string(), z.string()) }).safeParse(response);
     const posted = nativeQuestions.safeParse(input);
     if (
@@ -695,6 +722,17 @@ export async function answerOwner(
   );
 
   const { getTaskAccessor } = await import('../store/data-accessor.js');
+  if (
+    input.via === 'ask-tool' &&
+    (await (await getTaskAccessor(projectRoot)).getMetaValue(timedOutKey(asked.id)))
+  ) {
+    // @sync-invariant none:input-shape what a dialog returned by itself is no answer and writes nothing
+    throw new CleoError(
+      ExitCode.VALIDATION_ERROR,
+      `The dialog of ${asked.id} closed by itself, so nobody chose "${chosen.label}"`,
+      { fix: 'Leave it open, and ask again when the owner is there.' },
+    );
+  }
   const task =
     taskId === null ? null : await (await getTaskAccessor(projectRoot)).loadSingleTask(taskId);
   if (taskId !== null && task === null) {

@@ -1,0 +1,374 @@
+/**
+ * Whether a person sits at a harness session now (T16862), from the harness's own record of the
+ * inputs of that session. An open question dialog stops an agent until somebody answers, so it is
+ * worth opening only for somebody who is there.
+ *
+ * A prompt that a person typed and a dialog that a person answered count. Mail, task notifications,
+ * messages of other agents and a dialog that closed by itself do not. Some hosts pass on an input
+ * without saying who wrote it. Such an input never proves a person, but when even the newest one is
+ * too old, nobody is there.
+ *
+ * @task T16862
+ */
+
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { HookJsonValue } from '@cleocode/contracts';
+import { claudeSessionFolder, codexHome } from '../paths.js';
+
+type Env = Readonly<Record<string, string | undefined>>;
+type JsonObject = { readonly [key: string]: HookJsonValue };
+
+/**
+ * Minutes without an input after which nobody counts as present. Measured on 216 answered dialogs:
+ * the 61 that this refuses had stopped their session for 302 hours.
+ */
+export const PERSON_LIMIT_MINUTES = 30;
+
+/** Most bytes read from the end of a session file. It ends sooner, at the time limit. */
+const MAX_TAIL_BYTES = 64 * 1024 * 1024;
+
+const MINUTE = 60_000;
+
+/** Whether a person is there, and the fact that says so. */
+export interface PersonPresence {
+  /** `unknown` when the harness does not tell. It is never a guess for either side. */
+  readonly state: 'here' | 'away' | 'unknown';
+  readonly reason: string;
+}
+
+const isRecord = (value: HookJsonValue | undefined): value is JsonObject =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Text in a user turn that the harness or another agent put there. */
+const NOT_THE_PERSON =
+  /<(system-reminder|teammate-message|task-notification|local-command-\w+)\b[\s\S]*?<\/\1>/g;
+
+/** The line with which AgentMBX wakes a session. */
+const MAIL = /^\s*\[(?:agent)?mbx\b/i;
+
+/** Whether a text holds words that a person may have written. */
+const mayBeWords = (text: string): boolean => {
+  const rest = text.replace(NOT_THE_PERSON, '').trim();
+  return rest !== '' && !MAIL.test(rest);
+};
+
+/** Whether the content of a message may come from a person: words, or a picture. */
+function mayBeInput(content: HookJsonValue | undefined): boolean {
+  if (typeof content === 'string') return mayBeWords(content);
+  if (!Array.isArray(content)) return false;
+  if (content.some((part) => isRecord(part) && part.type === 'tool_result')) return false;
+  return content.some((part) =>
+    isRecord(part) && typeof part.text === 'string' ? mayBeWords(part.text) : isRecord(part),
+  );
+}
+
+/** A dialog that a person answered. One that closed after its idle time names that time. */
+const isAnsweredDialog = (result: HookJsonValue | undefined): boolean =>
+  isRecord(result) &&
+  Array.isArray(result.questions) &&
+  isRecord(result.answers) &&
+  Object.keys(result.answers).length > 0 &&
+  result.afkTimeoutMs === undefined;
+
+/** Who may have written one line of a session file of Claude Code or Codex. */
+function authorOf(line: JsonObject): 'person' | 'unnamed' | null {
+  const { payload, message, origin } = line;
+  if (line.type === 'event_msg' && isRecord(payload)) {
+    // Codex 0.180 writes finished items; older ones wrote `user_message`. Neither names an author.
+    const { item } = payload;
+    const said = isRecord(item)
+      ? item.type === 'UserMessage' && mayBeInput(item.content)
+      : payload.type === 'user_message' && mayBeInput(payload.message);
+    return said ? 'unnamed' : null;
+  }
+  if (line.type !== 'user' || line.isSidechain === true) return null;
+  if (isAnsweredDialog(line.toolUseResult)) return 'person';
+  if (line.isMeta === true || line.isCompactSummary === true) return null;
+  if (!isRecord(message) || !mayBeInput(message.content)) return null;
+  if (isRecord(origin)) return origin.kind === 'human' ? 'person' : null;
+  if (line.promptSource === 'typed' || line.promptSource === 'queued') return 'person';
+  return line.promptSource === 'system' ? null : 'unnamed';
+}
+
+/** Lines that are written when they happen. Others, like a file snapshot, can carry an older time. */
+const TURNS = new Set(['user', 'assistant', 'system', 'event_msg', 'response_item']);
+
+/** The newest inputs of a session file, and whether it was read back to `since`. */
+function inputsSince(file: string, since: number) {
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    for (let length = 1024 * 1024; ; length *= 4) {
+      const tail = Buffer.alloc(Math.min(size, length, MAX_TAIL_BYTES));
+      readSync(fd, tail, 0, tail.length, size - tail.length);
+      const lines = tail.toString('utf-8').split('\n');
+      // A tail that starts inside the file starts inside a line.
+      if (tail.length < size) lines.shift();
+      const newest: { person?: number; unnamed?: number } = {};
+      let reached = false;
+      for (const text of lines.reverse()) {
+        // Only a line that is too old or may be an input is parsed. A long answer is not.
+        const seen = Date.parse(/"timestamp":\s*"([^"]{10,40})"/.exec(text)?.[1] ?? '');
+        if (!(seen < since) && !/"(?:user|event_msg)"/.test(text)) continue;
+        let line: HookJsonValue;
+        try {
+          line = JSON.parse(text) as HookJsonValue;
+        } catch {
+          continue;
+        }
+        // The time of the line itself: a tool result can hold older ones.
+        const at = isRecord(line) ? Date.parse(String(line.timestamp)) : Number.NaN;
+        if (Number.isNaN(at) || !isRecord(line) || !TURNS.has(String(line.type))) continue;
+        if (at < since) {
+          reached = true;
+          break;
+        }
+        const author = authorOf(line);
+        if (author !== null) newest[author] ??= at;
+        if (author === 'person') return { ...newest, reached: true };
+      }
+      if (reached || tail.length === size || tail.length === MAX_TAIL_BYTES)
+        return { ...newest, reached };
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The time limit in minutes: `CLEO_ASK_PERSON_MINUTES`, else {@link PERSON_LIMIT_MINUTES}. */
+export function personLimitMinutes(env: Env): number {
+  const given = Number(env.CLEO_ASK_PERSON_MINUTES);
+  return Number.isFinite(given) && given > 0 ? given : PERSON_LIMIT_MINUTES;
+}
+
+/**
+ * Whether a person sits at the session of a transcript.
+ *
+ * @param transcript - The session file of Claude Code or Codex; undefined when none is known.
+ * @param env - Environment with the time limit.
+ * @returns The state with its reason. Unreadable or unnamed evidence is `unknown`.
+ */
+export function personPresent(transcript: string | undefined, env: Env): PersonPresence {
+  const limit = personLimitMinutes(env);
+  const now = Date.now();
+  let found: ReturnType<typeof inputsSince>;
+  try {
+    if (!transcript) throw new Error('no session file');
+    found = inputsSince(transcript, now - limit * MINUTE);
+  } catch {
+    return { state: 'unknown', reason: 'CLEO cannot read the inputs of this session' };
+  }
+  const ago = (at: number): string => `${Math.max(0, Math.floor((now - at) / MINUTE))} minutes ago`;
+  if (found.person !== undefined)
+    return {
+      state: 'here',
+      reason: `a person typed or answered in this session ${ago(found.person)}`,
+    };
+  if (found.unnamed !== undefined)
+    return {
+      state: 'unknown',
+      reason: `the last input of this session, ${ago(found.unnamed)}, does not say whether a person wrote it`,
+    };
+  return found.reached
+    ? {
+        state: 'away',
+        reason: `no person typed or answered in this session in the last ${limit} minutes`,
+      }
+    : { state: 'unknown', reason: 'this session holds no input of a person yet' };
+}
+
+/** The session file of the harness this process runs in, when it is Claude Code or Codex. */
+function callerTranscript(root: string, env: Env): string | undefined {
+  const session = env.CLAUDE_CODE_SESSION_ID;
+  if (session) {
+    const own = claudeSessionFolder(root, env);
+    const projects = dirname(own);
+    const names = existsSync(projects) ? readdirSync(projects) : [];
+    // A session stays in the folder it was started in, which need not be this project.
+    return [own, ...names.map((name) => join(projects, name))]
+      .map((folder) => join(folder, `${session}.jsonl`))
+      .find((file) => existsSync(file));
+  }
+  const thread = env.CODEX_THREAD_ID;
+  // The id of a Codex session starts with the time of its start, and its file lies under that day.
+  const started = Number.parseInt(thread?.replaceAll('-', '').slice(0, 12) ?? '', 16);
+  if (!thread || !started) return undefined;
+  for (const day of [0, -1, 1]) {
+    const date = new Date(started + day * 24 * 60 * MINUTE).toISOString().slice(0, 10);
+    const folder = join(codexHome(env), 'sessions', ...date.split('-'));
+    const name = existsSync(folder) && readdirSync(folder).find((n) => n.includes(thread));
+    if (name) return join(folder, name);
+  }
+  return undefined;
+}
+
+/** What `cleo ask` says about a dialog, beside the stored question. */
+export interface DialogAdvice {
+  /** `open`: a person is there. `skip`: none is. `unknown`: CLEO cannot tell, and does not guess. */
+  readonly open: 'open' | 'skip' | 'unknown';
+  readonly reason: string;
+  /** The next step. */
+  readonly next: string;
+}
+
+/** What the agent does while nobody answers. No approval is loosened by going on. */
+const GO_ON =
+  'leave what it asks about undone until it is answered, and go on with other work (`cleo next`)';
+
+/**
+ * Whether the caller opens a dialog for a question that is stored now.
+ *
+ * @param root - Project root.
+ * @param decisionId - The stored question. It is shown at the person's next input when no dialog opens.
+ * @param tool - The question tool of the caller's harness, or null.
+ * @param env - Environment of the caller.
+ * @returns The advice with its reason.
+ */
+export function dialogAdvice(
+  root: string,
+  decisionId: string,
+  tool: string | null,
+  env: Env,
+): DialogAdvice {
+  const skip = (open: 'skip' | 'unknown', reason: string): DialogAdvice => {
+    const shown = rememberUnseen(root, [decisionId], env);
+    const where = shown
+      ? "at the person's next input here and in `cleo briefing`"
+      : 'in `cleo briefing`';
+    return {
+      open,
+      reason,
+      next: `Open no dialog. The question is stored and shown ${where}; ${GO_ON}.`,
+    };
+  };
+  if (env.CLEO_AGENT_ROLE === 'worker' || env.CLEO_AGENT_ROLE === 'subagent')
+    return skip('skip', 'a subagent never asks the person; its orchestrator does');
+  if (!tool) return skip('skip', 'this process has no question dialog');
+  const { state, reason } = personPresent(callerTranscript(root, env), env);
+  if (state !== 'here') return skip(state === 'away' ? 'skip' : 'unknown', reason);
+  return { open: 'open', reason, next: `Open it now with \`${tool}\`, in the same words.` };
+}
+
+/**
+ * The refusal of a dialog where nobody sits. It never lets an unsaved question look safe.
+ *
+ * @param reason - Why nobody is there, from {@link personPresent}.
+ * @param notStored - Why the question could not be saved; undefined when it is stored.
+ * @returns The text for the agent.
+ */
+export function dialogRefusal(reason: string, notStored?: string): string {
+  const why = `CLEO keeps this question dialog closed: ${reason}.`;
+  return notStored === undefined
+    ? `${why} The question is stored and shown at the person's next input; open no dialog for it again, ${GO_ON}.`
+    : `${why} The question is NOT stored (${notStored}): try \`cleo ask <taskId> --request '<question JSON>'\` again and name it in your next report; ${GO_ON}.`;
+}
+
+/** Where the ids wait that a session has not shown yet. The prompt hook looks only for this file. */
+function unseenFile(env: Env): string | undefined {
+  const session = env.CLAUDE_CODE_SESSION_ID;
+  if (!session || !/^[\w-]+$/.test(session)) return undefined;
+  return join(env.HOME || homedir(), '.cache', 'cleo', 'owner-wait', `${session}.stored`);
+}
+
+function readUnseen(file: string): { root: string; id: string }[] {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf-8')
+    .split('\n')
+    .flatMap((line) => {
+      const [id, root] = line.split('\t');
+      return id && root ? [{ id, root }] : [];
+    });
+}
+
+/**
+ * Keep questions that were stored without a dialog for the next input of a person.
+ *
+ * @param root - Project root.
+ * @param ids - The questions.
+ * @param env - Environment with the session.
+ * @returns Whether the session will show them. Without it `cleo briefing` still lists them.
+ */
+export function rememberUnseen(root: string, ids: readonly string[], env: Env): boolean {
+  const file = unseenFile(env);
+  if (!file) return false;
+  try {
+    const held = readUnseen(file);
+    const added = ids.filter((id) => !held.some((row) => row.id === id && row.root === root));
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    if (added.length > 0)
+      writeFileSync(file, added.map((id) => `${id}\t${root}\n`).join(''), {
+        flag: 'a',
+        mode: 0o600,
+      });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the input of a prompt hook may come from a person. Mail and notifications do not.
+ *
+ * @param input - `UserPromptSubmit` of Claude Code.
+ * @returns False for an input another program made.
+ */
+export function isPersonPrompt(input: {
+  readonly source?: unknown;
+  readonly prompt?: unknown;
+}): boolean {
+  const byProgram = ['system', 'loop_wakeup', 'schedule_wakeup', 'poll_event'];
+  if (typeof input.source === 'string' && byProgram.includes(input.source)) return false;
+  return typeof input.prompt === 'string' && mayBeWords(input.prompt);
+}
+
+/**
+ * The open questions this session has not shown yet, each given out once.
+ *
+ * @param root - Project root.
+ * @param env - Environment with the session.
+ * @returns What the person reads and what the agent is told, or null when there is none.
+ */
+export async function takeUnseen(
+  root: string,
+  env: Env,
+): Promise<{ readonly forPerson: string; readonly forAgent: string } | null> {
+  const file = unseenFile(env);
+  const held = file ? readUnseen(file) : [];
+  const ids = new Set(held.filter((row) => row.root === root).map((row) => row.id));
+  if (!file || ids.size === 0) return null;
+  const { listOpenOwnerQuestions } = await import('../tasks/owner-ask.js');
+  const open = (await listOpenOwnerQuestions(root)).filter((q) => ids.has(q.decisionId));
+  const others = held.filter((row) => row.root !== root);
+  if (others.length > 0)
+    writeFileSync(file, others.map((row) => `${row.id}\t${row.root}\n`).join(''), { mode: 0o600 });
+  else unlinkSync(file);
+  if (open.length === 0) return null;
+  const lines = open.map(
+    (q) =>
+      `${q.decisionId}${q.taskId ? ` (${q.taskId})` : ''}: ${q.question} [${q.options.join(' | ')}]`,
+  );
+  return {
+    forPerson: [
+      'CLEO: a question for you is open. Nobody was here when it was asked.',
+      ...lines,
+    ].join('\n'),
+    forAgent: [
+      'The person is here now and sees these open owner questions, which were stored without a dialog:',
+      ...lines,
+      'This input answers none of them unless it says so. They stay open until they are answered; ask again with the dialog where you need the answer now.',
+    ].join('\n'),
+  };
+}

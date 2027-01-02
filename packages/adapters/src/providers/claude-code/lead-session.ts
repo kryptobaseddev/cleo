@@ -29,7 +29,7 @@ import {
 } from '@cleocode/contracts/operations/orchestrate.js';
 import { findOnPath, pathDelimiterFor, pathEnvKey, splitPathEnv } from '@cleocode/paths';
 import { createSpawnExecGate, type SpawnScratchAllocator } from '../shared/signing-env.js';
-import { MISSING_OWNER_CLI } from './hooks.js';
+import { MISSING_OWNER_CLI, PROMPT_MARKER_TEST } from './hooks.js';
 import { type LeadMcpSetup, leadAllowedTools } from './lead-mcp.js';
 
 /** The first user turn of a lead: its instructions are the appended system prompt. */
@@ -102,6 +102,7 @@ export interface LeadBinaries {
  *   it may hold the mbx server's env secrets. It then requests passive lead
  *   evidence from the resolved Cleo binary before the first response.
  * - `PreToolUse` saves the owner question and `PostToolUse` records its answer.
+ * - `UserPromptSubmit` shows once what was stored while nobody was there (T16862).
  * - `Stop` refreshes the lead's crash checkpoint at each turn end, in the
  *   background so it never delays the turn (T15649).
  * - `SessionEnd` removes the spawn's temp directory, ends the lead's CLEO
@@ -150,6 +151,7 @@ export function leadSessionSettings(input: {
       SessionStart: hook(start.join(' && ')),
       PreToolUse: hook(park, LEAD_ASK_TOOL),
       ...(cli && { PostToolUse: hook(`${ask} >/dev/null; exit 0`, LEAD_ASK_TOOL) }),
+      ...(cli && { UserPromptSubmit: hook(`${PROMPT_MARKER_TEST}${ask} 2>/dev/null; exit 0`) }),
       ...(refresh && { Stop: hook(refresh) }),
       SessionEnd: hook(`${end.join('; ')}; true`),
     },

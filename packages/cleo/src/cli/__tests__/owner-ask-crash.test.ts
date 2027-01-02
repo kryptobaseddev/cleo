@@ -1,7 +1,8 @@
 /** A native dialog stays open until its harness dies. No Stop or tool result. */
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { resolve } from 'node:path';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as mbx from '@cleocode/core/orchestrate/agentmbx.js';
 import { computeFittedResumeBoard, readResumeLead } from '@cleocode/core/sessions/resume-board.js';
@@ -25,7 +26,9 @@ import {
   parkAskToolQuestions,
   showOwnerQuestion,
 } from '@cleocode/core/tasks/owner-ask.js';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { runCommand } from 'citty';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { askCommand } from '../commands/ask.js';
 import { runHookCli } from '../hook-entry.js';
 
 const question = {
@@ -355,4 +358,187 @@ it('serializes concurrent native parks within a session without reusing another 
   expect(await listOpenOwnerQuestions(root)).toHaveLength(2);
   expect(await postToolUse({ [question.question]: 'Wait' })).toBe('');
   expect(await listOpenOwnerQuestions(root)).toEqual(open);
+});
+
+describe('a dialog where nobody sits (T16862)', () => {
+  const minutesAgo = (n: number) => new Date(Date.now() - n * 60_000).toISOString();
+  /** The session file, whose last input a person typed so many minutes ago. */
+  const typedAt = (minutes: number): string => {
+    const file = join(fixture.tempDir, 'session.jsonl');
+    const row = (ago: number) => ({
+      type: 'user',
+      timestamp: minutesAgo(ago),
+      origin: { kind: 'human' },
+      message: { role: 'user', content: 'Go on' },
+    });
+    writeFileSync(file, [row(600), row(minutes)].map((r) => `${JSON.stringify(r)}\n`).join(''));
+    return file;
+  };
+  const hook = async (input: object, flags: string[] = [], env = process.env) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runHookCli(['ask-enforce', ...flags], {
+      cwd: fixture.tempDir,
+      env,
+      readStdin: async () => JSON.stringify({ session_id: native, ...input }),
+      writeStdout: (s) => out.push(s),
+      writeStderr: (s) => err.push(s),
+    });
+    return { code, out: out.join(''), err: err.join('') };
+  };
+  const open = (transcript_path: string, env = process.env) =>
+    hook({ ...nativeCall(), transcript_path }, ['--park'], env);
+  const prompt = (text: string, source?: string) =>
+    hook({ hook_event_name: 'UserPromptSubmit', prompt: text, ...(source && { source }) });
+  const openIds = async () =>
+    (await listOpenOwnerQuestions(fixture.tempDir)).map(({ decisionId }) => decisionId);
+
+  it('is refused and stored once, then shown once at the next prompt of a person', async () => {
+    const away = typedAt(45);
+    const refused = await open(away);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain(
+      'no person typed or answered in this session in the last 30 minutes',
+    );
+    expect(refused.err).toContain('The question is stored');
+    expect(refused.err).toContain('undone until it is answered');
+    const [id] = await openIds();
+    expect((await open(away)).code).toBe(2);
+    expect(await openIds()).toEqual([id]);
+
+    expect((await prompt('[mbx] 1 new: from a')).out).toBe('');
+    expect((await prompt('<task-notification>x</task-notification>', 'system')).out).toBe('');
+    const shown = JSON.parse((await prompt('I am back', 'user')).out);
+    expect(shown.systemMessage).toContain(id);
+    expect(shown.systemMessage).toContain('Which release?');
+    expect(shown.hookSpecificOutput.additionalContext).toContain('answers none of them');
+    expect((await prompt('And now?', 'user')).out).toBe('');
+    // Shown is not answered.
+    expect(await openIds()).toEqual([id]);
+
+    // Somebody is here again, so the same question opens.
+    expect(await open(typedAt(1))).toMatchObject({ code: 0, err: '' });
+    expect(await openIds()).toEqual([id]);
+  });
+
+  it('shows nothing that was answered meanwhile', async () => {
+    await open(typedAt(45));
+    const [id] = await openIds();
+    await open(typedAt(1));
+    await postToolUse({ [question.question]: 'Wait' });
+    expect(await openIds()).not.toContain(id);
+    expect((await prompt('Hello', 'user')).out).toBe('');
+  });
+
+  it('leaves the task of a question blocked until the owner answers', async () => {
+    await seedTasks(fixture.accessor, [{ id: 'T001', title: 'Delete the archive' }]);
+    await askOwner(fixture.tempDir, 'T001', { ...question, recommended: 'Wait' });
+    expect((await open(typedAt(45))).code).toBe(2);
+    await prompt('I am back', 'user');
+    expect(await fixture.accessor.loadSingleTask('T001')).toMatchObject({ status: 'blocked' });
+  });
+
+  it('says so plainly when the question could not be saved', async () => {
+    const away = typedAt(45);
+    const failing = vi
+      .spyOn(BrainDataAccessor.prototype, 'findDecisions')
+      .mockRejectedValue(new Error('disk is full'));
+    const refused = await open(away);
+    expect(refused.code).toBe(2);
+    expect(refused.err).toContain('NOT stored (disk is full)');
+    expect(refused.err).toContain('next report');
+    // With a person there it opens with the real reason, as before (T16711).
+    const opened = await open(typedAt(1));
+    expect(opened.code).toBe(0);
+    expect(opened.err).toContain('could not save the owner question: disk is full');
+    failing.mockRestore();
+
+    const unbound = { ...process.env, CLAUDE_CODE_SESSION_ID: 'somebody-else' };
+    const lost = await open(typedAt(45), unbound);
+    expect(lost).toMatchObject({ code: 2, err: expect.stringContaining('NOT stored (no main') });
+    expect((await open(typedAt(1), unbound)).code).toBe(0);
+    expect(await openIds()).toEqual([]);
+  });
+
+  it('refuses nothing when enforcing is off or nobody can tell', async () => {
+    const away = typedAt(45);
+    for (const mode of ['off', 'warn'])
+      expect((await open(away, { ...process.env, CLEO_ASK_ENFORCE: mode })).code).toBe(0);
+    expect((await open(join(fixture.tempDir, 'gone.jsonl'))).code).toBe(0);
+    expect((await open(away, { ...process.env, CLEO_ASK_PERSON_MINUTES: '60' })).code).toBe(0);
+  });
+
+  it('never records what a dialog returned by itself as the answer', async () => {
+    const here = typedAt(1);
+    await open(here);
+    const [id] = await openIds();
+    const closed = {
+      ...nativeCall(),
+      hook_event_name: 'PostToolUse',
+      tool_response: {
+        questions: [question],
+        answers: { [question.question]: 'Ship' },
+        afkTimeoutMs: 300_000,
+      },
+    };
+    expect((await hook(closed)).code).toBe(0);
+    expect(await openIds()).toEqual([id]);
+    const relay = () =>
+      answerOwner(fixture.tempDir, { decisionId: id!, option: 'Ship', via: 'ask-tool' });
+    await expect(relay()).rejects.toThrow('closed by itself');
+    expect(await openIds()).toEqual([id]);
+
+    // Put to the owner again and answered by them.
+    await open(here);
+    await postToolUse({ [question.question]: 'Wait' });
+    expect(await openIds()).toEqual([]);
+  });
+
+  it('cleo ask says with the stored question whether to open a dialog', async () => {
+    await seedTasks(fixture.accessor, [{ id: 'T001', title: 'Delete the archive' }]);
+    const sessions = join(fixture.tempDir, '.claude', 'projects', 'made-up');
+    mkdirSync(sessions, { recursive: true });
+    const request = JSON.stringify({ ...question, recommended: 'Wait' });
+    const ask = async () => {
+      const out: string[] = [];
+      const write = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+        out.push(String(chunk));
+        return true;
+      });
+      await runCommand(askCommand, { rawArgs: ['T001', '--request', request] }).finally(() =>
+        write.mockRestore(),
+      );
+      return JSON.parse(out.join('')).data;
+    };
+    renameSync(typedAt(45), join(sessions, `${native}.jsonl`));
+    const away = await ask();
+    expect(away.dialog).toMatchObject({ open: 'skip', next: expect.stringContaining('no dialog') });
+    expect(await openIds()).toContain(away.decisionId);
+    expect(JSON.parse((await prompt('I am back', 'user')).out).systemMessage).toContain(
+      `${away.decisionId} (T001)`,
+    );
+    renameSync(typedAt(1), join(sessions, `${native}.jsonl`));
+    expect((await ask()).dialog).toMatchObject({
+      open: 'open',
+      next: expect.stringContaining('AskUserQuestion'),
+    });
+  });
+
+  it('gives the same advice at the end of a turn', async () => {
+    const stop = async (minutes: number) =>
+      JSON.parse(
+        (
+          await hook({
+            hook_event_name: 'Stop',
+            last_assistant_message: 'Done. Should I delete the old archive?',
+            transcript_path: typedAt(minutes),
+          })
+        ).out || '{}',
+      ).reason as string;
+    const away = await stop(45);
+    expect(away).toContain('Nobody is at this session');
+    expect(away).toContain('cleo ask');
+    expect(away).not.toContain('AskUserQuestion');
+    expect(await stop(1)).toContain('AskUserQuestion');
+  });
 });

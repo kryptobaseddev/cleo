@@ -16,7 +16,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   askEnforceHookObject,
+  installQuestionObservers,
   NATIVE_SIDE_FILE_COMMAND,
+  SILENT_PROMPT_WAIT_COMMAND,
 } from '../../shared/heavy-command-hook-install.js';
 import {
   ClaudeCodeHookProvider,
@@ -121,6 +123,13 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     expect(existsSync(called)).toBe(false);
     expect(submit('open')).toBe('');
     expect(existsSync(called)).toBe(true);
+    // Questions stored while nobody was there (T16862): what the hook says reaches Claude Code.
+    writeFileSync(join(bin, 'cleo'), '#!/bin/sh\necho shown\necho noise >&2\nexit 1\n', {
+      mode: 0o700,
+    });
+    writeFileSync(join(markers, 'later.stored'), 'D1\t/a\n');
+    expect(submit('later')).toBe('shown\n');
+    expect(submit('other')).toBe('');
   });
 
   describe('the side-file hook in the shell (T16578)', () => {
@@ -276,6 +285,16 @@ describe('Claude Code Stop dispatcher hook (T13796)', () => {
     }
     await provider.unregisterNativeHooks();
     expect(read().hooks).toEqual({ UserPromptSubmit: [user] });
+  });
+
+  it('replaces the prompt hook that could show nothing (T16862)', () => {
+    const silent = { type: 'command', command: SILENT_PROMPT_WAIT_COMMAND, timeout: 5 };
+    const hooks: Record<string, unknown> = { UserPromptSubmit: [{ hooks: [silent] }] };
+    expect(installQuestionObservers(hooks)).toBe(true);
+    expect(hooks.UserPromptSubmit).toEqual([
+      { hooks: [{ ...silent, command: NATIVE_PROMPT_WAIT_COMMAND }] },
+    ]);
+    expect(installQuestionObservers(hooks)).toBe(false);
   });
 
   it('registers cleo hook stop as the Stop command', async () => {

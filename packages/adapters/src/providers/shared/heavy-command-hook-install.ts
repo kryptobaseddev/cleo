@@ -819,10 +819,23 @@ export const NATIVE_OWNER_ANSWER_COMMAND =
 export const NATIVE_OWNER_WAIT_COMMAND =
   'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code >/dev/null 2>&1; exit 0 # cleo-owner-wait';
 
-/** Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read. */
-export const NATIVE_PROMPT_WAIT_COMMAND =
+/** The prompt hook before T16862: it could say nothing. Recognised so an upgrade replaces it. */
+export const SILENT_PROMPT_WAIT_COMMAND =
   'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || exit 0 ;; esac; ' +
   NATIVE_OWNER_WAIT_COMMAND;
+
+/**
+ * Skip even the Node launcher on ordinary Claude prompts. A marker only requests a checked read:
+ * one of an open dialog, or one of questions stored while nobody was there (T16862), which the hook
+ * then shows, so its stdout reaches Claude Code.
+ */
+export const PROMPT_MARKER_TEST =
+  'case "$CLAUDE_CODE_SESSION_ID" in "" ) exit 0 ;; *[!a-zA-Z0-9_-]*) ;; *) [ -z "$HOME" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID" ] || [ -f "$HOME/.cache/cleo/owner-wait/$CLAUDE_CODE_SESSION_ID.stored" ] || exit 0 ;; esac; ';
+
+/** The prompt hook of Claude Code. */
+export const NATIVE_PROMPT_WAIT_COMMAND =
+  PROMPT_MARKER_TEST +
+  'command -v cleo >/dev/null 2>&1 && cleo hook ask-enforce --provider claude-code 2>/dev/null; exit 0 # cleo-owner-wait';
 
 /**
  * Add or refresh Claude Code's owner-question observers in a settings `hooks`
@@ -863,7 +876,8 @@ export function installQuestionObservers(hooks: Record<string, unknown>): boolea
           if (!isPlainObject(item)) continue;
           if (
             (command !== NATIVE_OWNER_WAIT_COMMAND && item.command === NATIVE_OWNER_WAIT_COMMAND) ||
-            (event === 'PreToolUse' && item.command === LEGACY_OWNER_PARK_COMMAND)
+            (event === 'PreToolUse' && item.command === LEGACY_OWNER_PARK_COMMAND) ||
+            (event === 'UserPromptSubmit' && item.command === SILENT_PROMPT_WAIT_COMMAND)
           ) {
             item.command = command;
             if (event === 'PreToolUse' || event === 'PostToolUse') delete item.timeout;

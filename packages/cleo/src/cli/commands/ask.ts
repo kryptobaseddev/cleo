@@ -4,7 +4,8 @@
  * - `cleo ask <taskId> --request '<json>'`: store the question
  *   (`{question, options[{label,description}], recommended}`, the
  *   `hitl.request` shape) as a proposed D-record and block the task with the
- *   `owner-decision` label; `cleo next` then skips it.
+ *   `owner-decision` label; `cleo next` then skips it. `dialog` says whether to open a
+ *   question dialog now, from whether a person is at this session (T16862).
  * - `cleo ask answer <decisionId> --option <label>`: store the owner's answer
  *   and return the task to pending. From an agent that relayed the answer, add
  *   `--via ask-tool`, or `--via mbx-owner --source <message id>` (D11232).
@@ -17,10 +18,12 @@
  * @task T14302
  */
 
+import { dialogAdvice } from '@cleocode/core/harness/person-present.js';
 import { getProjectRoot } from '@cleocode/core/paths.js';
 import {
   answerOwner,
   askOwner,
+  callerAskTool,
   type OwnerAnswerVia,
   type OwnerQuestionRequest,
   showOwnerQuestion,
@@ -101,10 +104,10 @@ export const askCommand = defineCommand({
     if (target !== 'answer') {
       const request = parseRequest(String(args.request ?? ''));
       if (request === null) return invalid('cleo ask <taskId> needs --request <json question>');
-      cliOutput(await askOwner(getProjectRoot(), target, request), {
-        command: 'ask',
-        operation: 'ask.request',
-      });
+      const root = getProjectRoot();
+      const asked = await askOwner(root, target, request);
+      const dialog = dialogAdvice(root, asked.decisionId, await callerAskTool(), process.env);
+      cliOutput({ ...asked, dialog }, { command: 'ask', operation: 'ask.request' });
       return;
     }
     if (typeof args.decision !== 'string' || typeof args.option !== 'string') {
