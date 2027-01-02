@@ -427,9 +427,6 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
       if (!tableExistsInDb(legacy, table)) continue;
       if (legacy.prepare(`SELECT 1 FROM "${table}" LIMIT 1`).get()) globalTables.push(table);
     }
-    if (globalTables.length && !existsSync(globalSignaldockPath)) {
-      return failMigration(`Missing legacy global identity store at ${globalSignaldockPath}`);
-    }
     step = 'step-6-global-salt';
     getGlobalSalt();
   } catch (err) {
@@ -536,6 +533,10 @@ export async function migrateSignaldockToConduit(projectRoot: string): Promise<M
     let globalDb: DatabaseSync | null = null;
     step = 'step-11-open-global';
     try {
+      // A new host can still import project messages without the old global registry.
+      if (!existsSync(globalSignaldockPath)) {
+        return failMigration(`Project imported. Missing ${globalSignaldockPath}`);
+      }
       globalDb = new DatabaseSync(globalSignaldockPath);
       installSchemaWriteGuard(globalDb);
       applyPerfPragmas(globalDb, { enableForeignKeys: false });

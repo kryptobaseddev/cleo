@@ -397,9 +397,21 @@ describe('migrate-signaldock-to-conduit', () => {
   });
 
   it.each(['missing', 'empty', 'integrity'])('keeps data on global %s failure', async (failure) => {
-    const legacy = createLegacySignaldockDb(dirs.projectRoot, [
-      { id: 'new', agent_id: 'new-agent', name: 'New' },
-    ]);
+    const now = 1700000000;
+    const messages = ['first', 'second'].map((content, index) => ({
+      id: `message-${index}`,
+      conversation_id: 'thread',
+      from_agent_id: 'new-agent',
+      to_agent_id: 'peer',
+      content,
+      created_at: now + index,
+    }));
+    const legacy = createLegacySignaldockDb(
+      dirs.projectRoot,
+      [{ id: 'new', agent_id: 'new-agent', name: 'New' }],
+      messages,
+      [{ id: 'thread', participants: '["new-agent","peer"]', created_at: now, updated_at: now }],
+    );
     const path = join(dirs.home, 'signaldock.db');
     if (failure === 'empty') writeFileSync(path, '');
     if (failure === 'integrity') {
@@ -418,6 +430,14 @@ describe('migrate-signaldock-to-conduit', () => {
     expect(result.errors[0]?.error).toContain(path);
     expect(existsSync(legacy)).toBe(true);
     expect(existsSync(path)).toBe(failure !== 'missing');
+    if (failure === 'missing') expect(result.errors[0]?.step).toBe('step-11-open-global');
+    const project = new DatabaseSync(result.conduitPath, { readOnly: true });
+    try {
+      const rows = project.prepare('SELECT content FROM conduit_messages ORDER BY id').all();
+      expect(rows).toEqual([{ content: 'first' }, { content: 'second' }]);
+    } finally {
+      project.close();
+    }
     if (failure === 'integrity') {
       expect(result.errors[0]?.step).toBe('step-14-global-integrity');
       const db = new DatabaseSync(path, { readOnly: true });
