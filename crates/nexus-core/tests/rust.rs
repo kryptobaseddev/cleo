@@ -89,6 +89,8 @@ fn rust_gives_symbols() {
             "property Shop.title",
             "+struct Pair",
             "+enum State",
+            "+constant State.Open",
+            "+constant State.Closed",
             "+trait Sell",
             "+method Sell.sell",
             "+method Sell.twice",

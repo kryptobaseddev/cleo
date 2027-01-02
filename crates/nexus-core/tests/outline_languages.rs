@@ -56,6 +56,8 @@ int add(item *to, int id) {
             "+property any.i",
             "+property any.f",
             "+enum color",
+            "+constant color.RED",
+            "+constant color.GREEN",
             "variable count",
             "+constant title",
             "+function add",
@@ -135,8 +137,7 @@ void Far::go() {}
             "+property market.Shop.size_",
             "+type_alias market.Id",
             "function market.helper",
-            "+method Shop.sell",
-            "function Shop.sell.<anon#1>",
+            "function market.Shop.sell.<anon#1>",
             "+method Far.go",
         ]
         .map(|name| name.replace("~Shop", "%7EShop"))
@@ -149,11 +150,11 @@ void Far::go() {}
         &calls(facts),
         &[
             "market.Shop.Shop > fill(0) free = market.Shop.fill",
-            "Shop.sell > [store: written Store].keep(1) member = variable",
-            "Shop.sell > Item(1) constructor = ?",
-            "Shop.sell > [market].helper(0) member = market",
-            "Shop.sell > [std].sort(2) member = ?",
-            "Shop.sell.<anon#1> > twice(1) free = ?",
+            "market.Shop.sell > [store: written Store].keep(1) member = variable",
+            "market.Shop.sell > Item(1) constructor = ?",
+            "market.Shop.sell > [market].helper(0) member = market",
+            "market.Shop.sell > [std].sort(2) member = ?",
+            "market.Shop.sell.<anon#1> > twice(1) free = ?",
         ],
     );
     assert_has(
@@ -248,4 +249,203 @@ end
         &accesses(facts),
         &["Market.Shop.initialize > read LIMIT = Market.LIMIT"],
     );
+}
+
+#[test]
+fn c_constants_and_pointers_are_bound() {
+    let source = "enum level { LOW = 1, HIGH };
+enum { LIMIT = 9 };
+struct list { struct list *next; int size; };
+static int grow(struct list *to) { to->size++; return to->next->size + HIGH + LIMIT; }
+int (*handler)(struct list *) = grow;
+int use(void) { enum { INNER }; return grow(0) + INNER; }
+";
+    let file = read("a.c", source);
+    let facts = facts(&file);
+    assert_has(
+        &symbols(facts),
+        &[
+            "+constant level.LOW",
+            "+constant LIMIT",
+            "function grow",
+            "+variable handler",
+        ],
+    );
+    assert_has(
+        &accesses(facts),
+        &[
+            "grow > readwrite [to: written list].size = parameter",
+            "grow > read HIGH = level.HIGH",
+            "grow > read LIMIT = LIMIT",
+            "file > read grow = grow",
+        ],
+    );
+    assert_has(&calls(facts), &["use > grow(1) free = grow"]);
+}
+
+#[test]
+fn c_without_a_body_is_one_function_with_it() {
+    let source = "/* Opens it. */
+int open_it(const char *name);
+int open_it(const char *name)
+{
+  return read_all(name);
+}
+struct later;
+#ifdef WIN
+int place(void) { return 1; }
+#else
+int place(void) { return 2; }
+#endif
+";
+    let file = read("a.c", source);
+    let facts = facts(&file);
+    assert_eq!(
+        symbols(facts),
+        ["+function open_it", "+function place", "+function place~2"]
+    );
+    let open = symbol(facts, "open_it");
+    assert_eq!((open.start_line, open.end_line), (3, 6));
+    assert_eq!(open.doc.map(|doc| facts.name(doc)), Some("Opens it."));
+}
+
+#[test]
+fn cpp_methods_belong_to_the_class_their_path_names() {
+    let source = "struct C { void f(); };
+namespace a {
+struct C { void f(); void g(int x); int n; };
+}
+namespace a { void free_one(); }
+void a::C::f() { one(); this->n = 1; g(2); }
+void C::f() { two(); }
+void b::Other::h() { three(); }
+";
+    let file = read("a.cpp", source);
+    let facts = facts(&file);
+    assert_eq!(
+        symbols(facts),
+        [
+            "+struct C",
+            "+method C.f",
+            "+namespace a",
+            "+struct a.C",
+            "+method a.C.f",
+            "+method a.C.g",
+            "+property a.C.n",
+            "+function a.free_one",
+            "+method Other.h",
+        ]
+    );
+    assert_has(
+        &calls(facts),
+        &[
+            "a.C.f > one(0) free = ?",
+            "C.f > two(0) free = ?",
+            "Other.h > three(0) free = ?",
+        ],
+    );
+    assert_has(&accesses(facts), &["a.C.f > write [this].n = own a.C"]);
+}
+
+#[test]
+fn cpp_enums_templates_and_nested_types_are_read() {
+    let source = "enum class Color { Red, Green };
+enum Level { Low };
+template <class T> T most(T a, T b) { return a > b ? a : b; }
+class Outer {
+ public:
+  class Inner { public: void run() { most<int>(1, 2); } };
+  Inner make() { return Inner(); }
+};
+int pick() { Outer o; o.make(); return Low; }
+";
+    let file = read("a.cpp", source);
+    let facts = facts(&file);
+    assert_has(
+        &symbols(facts),
+        &[
+            "+constant Color.Red",
+            "+constant Level.Low",
+            "+function most",
+            "+method Outer.Inner.run",
+        ],
+    );
+    assert_has(
+        &calls(facts),
+        &[
+            "Outer.Inner.run > most(2) free = most",
+            "pick > [o: written Outer].make(0) member = variable",
+        ],
+    );
+    assert_has(&accesses(facts), &["pick > read Low = Level.Low"]);
+}
+
+#[test]
+fn a_ruby_class_that_is_opened_again_stays_one() {
+    let source = "module A
+  class B
+    def x; end
+    private
+    def hidden; end
+  end
+end
+class A::B
+  def y; x; end
+end
+class A::B
+  def z; end
+end
+";
+    let file = read("a.rb", source);
+    let facts = facts(&file);
+    assert_eq!(
+        symbols(facts),
+        [
+            "+module A",
+            "+class A.B",
+            "+method A.B.x",
+            "method A.B.hidden",
+            "+method A.B.y",
+            "+method A.B.z",
+        ]
+    );
+    assert_has(&calls(facts), &["A.B.y > x(0) free = A.B.x"]);
+}
+
+#[test]
+fn ruby_blocks_see_the_names_around_them() {
+    let source = "LIMIT = 2
+def total(list, start = LIMIT)
+  sum = start
+  list.each do |one, two|
+    sum += weight(one)
+  end
+  list.map { |one| one.size }
+  first, *rest = list
+  other = rest
+  sum
+end
+total([1])
+";
+    let file = read("a.rb", source);
+    let facts = facts(&file);
+    let calls = calls(facts);
+    assert_has(
+        &calls,
+        &[
+            "total > weight(1) free = ?",
+            "total > [one].size(0) member = parameter",
+            "file > total(1) free = total",
+        ],
+    );
+    // Local names are no calls.
+    for name in ["sum", "one", "rest", "start"] {
+        assert!(
+            !calls
+                .iter()
+                .any(|line| line.contains(&format!("> {name}("))),
+            "{calls:#?}"
+        );
+    }
+    assert_has(&accesses(facts), &["total > read LIMIT = LIMIT"]);
 }

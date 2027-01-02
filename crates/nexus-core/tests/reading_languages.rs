@@ -364,7 +364,7 @@ fn reading_rust() {
         Case {
             name: "new syntax",
             path: "a.rs",
-            source: "pub async fn a(x: Option<u8>, y: Option<u8>) -> impl Fn() -> u8 + use<> {\n    if let Some(a) = x && let Some(b) = y && a > b { one(); }\n    let f = async |z: u8| two(z);\n    let Some(c) = x else { return || 0 };\n    f(c).await;\n    || 1\n}\nunsafe extern \"C\" { pub safe fn three(x: i32); }\npub const fn four<const N: usize>() -> usize { N }\n",
+            source: "pub async fn a(x: Option<u8>, y: Option<u8>) -> impl Fn() -> u8 + use<> {\n    if let Some(a) = x && let Some(b) = y && a > b { one(); }\n    let f = async |z: u8| two(z);\n    let Some(c) = x else { return || 0 };\n    f(c).await;\n    || 1\n}\nunsafe extern \"C\" { pub fn three(x: i32); }\npub const fn four<const N: usize>() -> usize { N }\n",
             has: &[
                 "c a > one(0) free = ?",
                 "s +function three",
@@ -635,8 +635,8 @@ fn reading_sql() {
             name: "table from a query",
             path: "a.sql",
             source: "CREATE TABLE copy AS SELECT a, b FROM source_rows WHERE a > 1;\n",
-            has: &[],
-            not: &["! Analyzed", "o table:copy [\"a\", \"b\"] table None"],
+            has: &["r table:copy > source_rows (true, table selects from)"],
+            not: &[],
         },
         Case {
             name: "byte order mark",
@@ -762,13 +762,6 @@ fn reading_ids() {
             path: "a.tsx",
             source: "export function Menu() { const Item = () => <i/>; function Head() { return <b/>; } return <Item/>; }\nMenu.Item = () => <li/>;\nMenu.Head = function () { return <h1/>; };\n",
             has: &[],
-            not: &[],
-        },
-        Case {
-            name: "zero byte in a template of JavaScript",
-            path: "a.mjs",
-            source: "const key = (a, b) => `${a}\u{0}${b}`;\n",
-            has: &["s function key"],
             not: &[],
         },
     ]);

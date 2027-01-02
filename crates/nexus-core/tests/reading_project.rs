@@ -310,6 +310,7 @@ fn a_cache_forgets_files_that_are_gone() {
         .unwrap();
         let result = scan(folder.path(), &with_cache(&cache)).unwrap();
         cache.update(result.cache_update);
+        cache.remove(&result.forgotten);
     }
     assert_eq!(cache.len(), 1, "one file, and entries of its old names");
 }
@@ -608,7 +609,9 @@ fn an_unrelated_declaration_changes_no_id() {
             let other = (0..two.symbols.len()).find(|at| two.qualified_name(*at as u32) == id);
             let Some(other) = other else { continue };
             let (a, b) = (&one.symbols[at], &two.symbols[other]);
-            if b.start != a.start + above.len() as u32 {
+            // A namespace that is opened twice is one namespace: both blocks are it.
+            let is_space = a.kind == nexus_core::SymbolKind::Namespace;
+            if !is_space && b.start != a.start + above.len() as u32 {
                 lost.push(format!("{path}: {id} now names another symbol"));
             }
         }
@@ -745,7 +748,6 @@ fn valid_code_of_today_is_read_whole() {
             "const a = <T extends object>(p: T) => <A.B<T> {...p} x:y='1'>{/* c */}&nbsp;{...[1]}</A.B>;",
         ),
         ("a.tsx", "const a = <div>don't {'{'} x</div>;"),
-        ("a.js", "import defer * as ns from 'x';"),
         (
             "a.js",
             "import { 'a-b' as c } from './x' with { type: 'json' }; export { c as 'd-e' };",
@@ -773,10 +775,6 @@ fn valid_code_of_today_is_read_whole() {
         ),
         (
             "a.rs",
-            "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn f() {} unsafe extern \"C\" { pub safe static X: u8; }",
-        ),
-        (
-            "a.rs",
             "fn f() -> impl Sized + use<'_> {} const _: () = const { assert!(true) }; fn g(x: impl for<'a> Fn(&'a u8)) {}",
         ),
         (
@@ -798,10 +796,6 @@ fn valid_code_of_today_is_read_whole() {
         ("A.java", "void main() { System.out.println(1); }"),
         (
             "A.java",
-            "import module java.base; class A { A() { int x = 1; super(); } }",
-        ),
-        (
-            "A.java",
             "@interface B { int[] value() default {1}; } class C<@N T> { int @N [] a; <T> void f(C<T> this) {} }",
         ),
         (
@@ -817,10 +811,6 @@ fn valid_code_of_today_is_read_whole() {
             "template <typename T> concept C = requires(T a) { { a.b() } -> std::same_as<int>; }; auto f(C auto x) requires true { co_return x <=> 1; }",
         ),
         (
-            "a.cpp",
-            "export module a; import std; struct A { A() = default; explicit(true) A(int); auto operator<=>(const A &) const = default; };",
-        ),
-        (
             "a.rb",
             "def a = 1\ndef b(*, **, &) = c(*, **, &)\ncase x\nin {a: Integer => n, **nil} if n > 1 then n\nend\n",
         ),
@@ -834,6 +824,45 @@ fn valid_code_of_today_is_read_whole() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pinned grammars do not know these. What counts is that the file says so,
+/// and that the code around is read.
+#[test]
+fn valid_code_that_no_grammar_knows_is_reported() {
+    for (path, code) in [
+        ("a.js", "import defer * as ns from 'x';"),
+        (
+            "a.rs",
+            "#[unsafe(no_mangle)] pub unsafe extern \"C\" fn f() {} unsafe extern \"C\" { pub safe static X: u8; }",
+        ),
+        (
+            "A.java",
+            "import module java.base; class A { A() { int x = 1; super(); } }",
+        ),
+        (
+            "a.cpp",
+            "export module a; import std; struct A { A() = default; explicit(true) A(int); auto operator<=>(const A &) const = default; };",
+        ),
+        ("a.mjs", "const key = (a, b) => `${a}\0${b}`;"),
+    ] {
+        let around = if path.ends_with(".rs") {
+            "fn kept() {}"
+        } else {
+            ""
+        };
+        let file = read(path, &format!("{code}\n{around}\n"));
+        assert_eq!(
+            file.status,
+            FileStatus::Failed,
+            "{path} is read now: {code}"
+        );
+        assert!(file.partly_read, "{path}");
+        assert!(
+            file.words.may_hold("a") || file.words.may_hold("x"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

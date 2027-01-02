@@ -191,16 +191,19 @@ fn links_and_unreadable_files_never_stop_the_run() {
     symlink(root.join("real"), root.join("loop")).unwrap();
     fs::set_permissions(root.join("locked.ts"), fs::Permissions::from_mode(0o000)).unwrap();
     let result = scan_all(root);
-    assert_eq!(paths(&result), ["link.ts", "locked.ts", "real/a.ts"]);
+    assert_eq!(paths(&result), ["locked.ts", "real/a.ts"]);
     assert_eq!(reason(&result, "dangling.ts"), "Dangling symbolic link");
-    assert_eq!(
-        reason(&result, "loop"),
-        "Symbolic link to a folder is not followed"
-    );
-    assert_eq!(facts(&result.files[0]).symbols.len(), 1);
+    for (link, place) in [("link.ts", "real/a.ts"), ("loop", "real")] {
+        let entry = result.left_out.iter().find(|one| one.path == link).unwrap();
+        assert_eq!(entry.target.as_deref(), Some(place));
+        assert_eq!(
+            entry.reason,
+            format!("Link to `{place}`, which is read where it stands")
+        );
+    }
     // A user with all rights can read it anyway.
     if fs::read(root.join("locked.ts")).is_err() {
-        assert_eq!(result.files[1].status, FileStatus::Failed);
+        assert_eq!(result.files[0].status, FileStatus::Failed);
         assert!(
             result.files[1]
                 .reason
@@ -449,44 +452,54 @@ fn readings_go_to_the_host_when_it_asks_for_them() {
     assert_eq!(*done.lock().unwrap(), 5);
 }
 
-#[cfg(unix)]
+/// Runs in a process of its own, where Git is a program that never answers.
 #[test]
-fn a_git_that_gives_no_answer_is_an_error_that_explains_itself() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // A monitor that Git asks while it lists files, and that never answers.
-    let folder = project(&[("a.ts", "")]);
-    git(folder.path(), &["init", "--quiet"]);
-    git(folder.path(), &["add", "a.ts"]);
-    let hook = folder.path().join(".git/slow");
-    fs::write(&hook, "#!/bin/sh\nexec sleep 30\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    git(
-        folder.path(),
-        &["config", "core.fsmonitor", hook.to_str().unwrap()],
-    );
+#[ignore = "started by a_git_that_gives_no_answer_is_an_error_that_explains_itself"]
+fn scan_with_a_git_that_is_silent() {
+    let root = std::env::var_os("SCAN_ROOT").unwrap();
     let options = ScanOptions {
         git_timeout_ms: Some(50),
         ..ScanOptions::default()
     };
     let start = Instant::now();
-    match scan(folder.path(), &options) {
-        // Some versions do not ask the monitor for a plain list.
-        Ok(result) => assert_eq!(paths(&result), ["a.ts"]),
-        Err(error) => {
-            assert_eq!(error.code(), "E_SCAN_GIT");
-            let text = error.to_string();
-            for part in [
-                "git ls-files",
-                "50 ms",
-                "200 ms",
-                "CLEO_NEXUS_GIT_TIMEOUT_MS",
-            ] {
-                assert!(text.contains(part), "{text}");
-            }
-        }
+    let error = scan(Path::new(&root), &options).unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(error.code(), "E_SCAN_GIT");
+    let text = error.to_string();
+    for part in [
+        "git ls-files",
+        "50 ms",
+        "200 ms",
+        "CLEO_NEXUS_GIT_TIMEOUT_MS",
+    ] {
+        assert!(text.contains(part), "{text}");
     }
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(error.fix().contains("CLEO_NEXUS_GIT_TIMEOUT_MS"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_gives_no_answer_is_an_error_that_explains_itself() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = project(&[
+        ("repo/a.ts", ""),
+        ("bin/git", "#!/bin/sh\nexec /bin/sleep 30\n"),
+    ]);
+    git(&folder.path().join("repo"), &["init", "--quiet"]);
+    let program = folder.path().join("bin/git");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "scan_with_a_git_that_is_silent", "--ignored"])
+        .env("SCAN_ROOT", folder.path().join("repo"))
+        .env("PATH", folder.path().join("bin"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
 }
 
 /// Runs in a process of its own, where no Git can be found.
@@ -526,4 +539,154 @@ fn a_broken_repository_is_an_error() {
     let folder = project(&[("a.ts", ""), (".git/HEAD", "nonsense")]);
     let error = scan(folder.path(), &ScanOptions::default()).unwrap_err();
     assert_eq!(error.code(), "E_SCAN_GIT");
+}
+
+#[test]
+fn a_link_that_leads_out_of_the_project_says_so() {
+    let folder = project(&[("in/a.ts", ""), ("in/.env", "x"), ("out/b.ts", "")]);
+    let root = folder.path().join("in");
+    let link = |target: &Path, name: &str| {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, root.join(name)).is_ok();
+        // Windows allows links only to some users.
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, root.join(name)).is_ok();
+    };
+    if !link(&folder.path().join("out/b.ts"), "b.ts") || !link(&root.join(".env"), "env.ts") {
+        assert!(cfg!(windows));
+        return;
+    }
+    let result = scan_all(&root);
+    assert_eq!(paths(&result), ["a.ts"]);
+    assert_eq!(
+        reason(&result, "b.ts"),
+        "Link to a place outside of the root"
+    );
+    assert_eq!(reason(&result, "env.ts"), "Link to a path that is left out");
+}
+
+#[test]
+fn a_file_that_was_not_read_whole_lists_its_words() {
+    let big = "a;".repeat(300 * 1024);
+    let folder = project(&[
+        ("whole.ts", "const first = 1;"),
+        ("broken.ts", "function ok() { second(); }\nconst = ;\n"),
+        ("half.sql", "CREATE TABLE third (a INT); EXECUTE fourth;"),
+        ("page.svelte", "<script>fifth()</script>"),
+        ("big.ts", &big),
+        ("bad.json", "{"),
+    ]);
+    let result = scan_all(folder.path());
+    let may = |path: &str, name: &str| {
+        let file = result.files.iter().find(|file| file.path == path).unwrap();
+        file.words.may_hold(name)
+    };
+    assert!(!may("whole.ts", "first"));
+    assert!(may("broken.ts", "second") && !may("broken.ts", "fifth"));
+    assert!(may("half.sql", "fourth") && !may("half.sql", "fifth"));
+    assert!(may("page.svelte", "fifth") && !may("page.svelte", "first"));
+    // Nobody has read this one, so it could hold any name.
+    assert!(may("big.ts", "first"));
+    assert!(!may("bad.json", "first"));
+    // The words survive the cache.
+    assert_eq!(rescan(folder.path(), &filled(&result)).files, result.files);
+}
+
+#[test]
+fn the_totals_add_up() {
+    let big = "a;".repeat(300 * 1024);
+    let folder = project(&[
+        ("a.ts", ""),
+        ("broken.ts", "const = ;"),
+        ("half.sql", "EXECUTE a;"),
+        ("page.svelte", ""),
+        ("big.ts", &big),
+        (".hidden", ""),
+    ]);
+    put(folder.path(), "latin.ts", &[0xE9]);
+    let sum = scan_all(folder.path()).summary;
+    assert_eq!(
+        (
+            sum.analyzed,
+            sum.partly_read,
+            sum.failed,
+            sum.oversized,
+            sum.unsupported,
+            sum.left_out
+        ),
+        (1, 2, 1, 1, 1, 1)
+    );
+    assert_eq!(sum.files, 6);
+}
+
+#[test]
+fn sql_obeys_the_limits_and_is_fast_enough_for_them() {
+    let many = |one: &str, size: usize| one.repeat(size / one.len());
+    let tables = many("CREATE TABLE a(b);", 480_000);
+    let query = format!(
+        "CREATE VIEW v AS WITH {} SELECT 1 {};",
+        many("a AS (SELECT 1),", 240_000),
+        many("FROM b ", 240_000)
+    );
+    let folder = project(&[("query.sql", &query), ("tables.sql", &tables)]);
+    // The whole size that is allowed fits into the time that is allowed, also
+    // in a build without optimization.
+    let result = scan_all(folder.path());
+    for file in &result.files {
+        assert_eq!(
+            file.status,
+            FileStatus::Analyzed,
+            "{}: {:?}",
+            file.path,
+            file.reason
+        );
+    }
+    let options = ScanOptions {
+        parse_timeout_ms: 1,
+        ..ScanOptions::default()
+    };
+    for file in scan(folder.path(), &options).unwrap().files {
+        assert!(
+            file.reason
+                .as_deref()
+                .unwrap()
+                .starts_with("E_PARSE_TIMEOUT"),
+            "{}",
+            file.path
+        );
+    }
+}
+
+#[test]
+fn readings_are_handed_over_when_a_run_is_stopped() {
+    let folder = project(SMALL);
+    let cancel = AtomicBool::new(false);
+    let seen = Mutex::new(0);
+    let on_cache = |entries: Vec<CacheEntry>| *seen.lock().unwrap() += entries.len();
+    let on_progress =
+        |_: usize, _: usize, _: &str| cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let options = ScanOptions {
+        threads: 1,
+        cancel: Some(&cancel),
+        on_cache: Some(&on_cache),
+        on_progress: Some(&on_progress),
+        ..ScanOptions::default()
+    };
+    let error = scan(folder.path(), &options).unwrap_err();
+    assert_eq!(error, ScanError::Cancelled);
+    assert!(!error.fix().is_empty());
+    assert!(*seen.lock().unwrap() > 0);
+}
+
+#[test]
+fn a_guessed_import_name_is_marked() {
+    let source = "package a\nimport (\n\t\"net/http\"\n\t\"example.org/go-redis/v9\"\n\tb \"example.org/c\"\n)\n";
+    let file = read("a.go", source);
+    let facts = facts(&file);
+    let guessed: Vec<bool> = facts.imports.iter().map(|import| import.guessed).collect();
+    assert_eq!(guessed, [false, true, false]);
+    assert_eq!(
+        imports(facts)[1],
+        "named example.org/go-redis/v9#* as redis"
+    );
 }

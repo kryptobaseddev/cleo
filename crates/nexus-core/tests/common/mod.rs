@@ -215,6 +215,23 @@ pub fn parents(facts: &FileFacts) -> Vec<String> {
         .collect()
 }
 
+/// Uses of types as `owner > kind name = meaning`.
+pub fn types(facts: &FileFacts) -> Vec<String> {
+    facts
+        .type_uses
+        .iter()
+        .map(|one| {
+            format!(
+                "{} > {} {} = {}",
+                place(facts, one.owner),
+                word(&one.kind),
+                facts.name(one.name),
+                binding(facts, one.binding)
+            )
+        })
+        .collect()
+}
+
 /// Checks that every expected line is there, and shows all when one is not.
 pub fn assert_has(lines: &[String], expected: &[&str]) {
     for one in expected {

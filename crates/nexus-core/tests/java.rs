@@ -64,6 +64,8 @@ fn java_gives_symbols() {
             "class Shop.other.<anon#1>",
             "+method Shop.other.<anon#1>.run",
             "enum Shop.Color",
+            "constant Shop.Color.RED",
+            "constant Shop.Color.GREEN",
             "method Shop.Color.light",
             "interface Seller",
             "property Seller.MAX",

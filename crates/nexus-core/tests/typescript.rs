@@ -70,6 +70,8 @@ fn typescript_gives_symbols_with_stable_names() {
             "+method Box.open",
             "+type_alias Id",
             "+enum Color",
+            "+constant Color.Red",
+            "+constant Color.Green",
             "function load",
             "namespace Inner",
             "+function Inner.deep",
