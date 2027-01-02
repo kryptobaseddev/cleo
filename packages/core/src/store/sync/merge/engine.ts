@@ -614,6 +614,12 @@ function mergeFields(d: Draft, base: RowState, op: LedgerOp, ctx: MergeContext):
       if (ctx.table.bookkeeping?.includes(c)) return false;
       if (op.o === 'I' && ctx.table.stamps?.includes(c)) return false;
       if (same(plain(inc), cur)) return false;
+      if (op.b !== undefined && ctx.table.secrets?.includes(c)) {
+        // An older value that arrives after a newer one: whoever wrote the newer had not seen it. The
+        // other way round nothing tells, and the computer that gets this one late says it (T16930).
+        const held = d.fields[c]?.hlc;
+        return !wins && held !== undefined && !sameReplica(opFieldHlc(op, c), held);
+      }
       if (op.b !== undefined) return before !== undefined && !same(before, cur);
       // Filling a NULL replaces nothing.
       if (wins ? cur === undefined || cur === null : relayed(op, c, ctx)) return false;

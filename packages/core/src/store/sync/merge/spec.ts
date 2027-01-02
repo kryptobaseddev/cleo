@@ -35,7 +35,10 @@ export function mergeSpecFor(table: string, columns: readonly string[]): TableMe
       unsent[name] = value;
     }
   }
-  return { ...(SYNC_MERGE_RULES[table] ?? {}), columns, stamps, unsent };
+  const secrets = (synced && 'columnClasses' in synced ? (synced.columnClasses ?? []) : [])
+    .filter((c) => c.class === 'portable-secret' && columns.includes(c.column))
+    .map((c) => c.column);
+  return { ...(SYNC_MERGE_RULES[table] ?? {}), columns, stamps, unsent, secrets };
 }
 
 /** What names a row. An op carries it beside the values, so a before-image may leave it out. */

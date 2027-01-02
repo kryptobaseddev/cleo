@@ -38,7 +38,9 @@ import {
 import { __clearGlobalSaltCache } from '../../global-salt.js';
 import { missingRowIdentitySchema, naturalRowUid } from '../../row-identity.js';
 import { rowIdentitySpec } from '../../row-identity-registry.js';
+import { resolveConflictKeeping } from '../apply/resolve-conflict.js';
 import { finishCaptureFrame, openCaptureFrame, setCaptureEnabled } from '../capture.js';
+import { conflictDetail, listConflicts } from '../conflicts.js';
 import { setSyncFlag } from '../flags.js';
 import { completeGenesis, cutGenesis, joinStream } from '../genesis.js';
 import {
@@ -702,5 +704,95 @@ describe('global secrets travel sealed on the home stream (T13467)', () => {
       .get() as { api_key_encrypted: string | null } | undefined;
     expect(agent).toBeDefined();
     expect(agent?.api_key_encrypted ?? null).toBeNull();
+  });
+});
+
+describe('the secret that loses a conflict is kept (T16930)', () => {
+  const plain = async (r: Replica) =>
+    decryptGlobal(accountRow(r, 'openai', 'k')?.secret_enc ?? '', 'account:openai:k', {
+      cleoHome: r.home,
+    });
+  const change = async (r: Replica, secret: string, at: string) =>
+    write(
+      r.db,
+      "UPDATE accounts SET secret_enc = ?, updated_at = ? WHERE provider = 'openai'",
+      await encryptGlobal(secret, 'account:openai:k', { cleoHome: r.home }),
+      at,
+    );
+  const exchange = async (a: Replica, b: Replica, stream: Stream) => {
+    for (const r of [a, b]) await push(r, stream, await sealsOf(r));
+    for (const r of [a, b]) await pull(r, stream);
+  };
+  const open = (r: Replica) => listConflicts(r.db, { open: true });
+
+  async function raced(first: 'a' | 'b' = 'a') {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    await addAccount(a, 'openai', 'k', 'made-up-first');
+    await exchange(a, b, stream);
+    // One after the other is no conflict, whichever computer changes it.
+    await change(a, 'made-up-second', '2026-10-12T00:00:00.000Z');
+    await exchange(a, b, stream);
+    await change(b, 'made-up-third', '2026-10-12T12:00:00.000Z');
+    await exchange(a, b, stream);
+    expect([open(a), open(b)]).toEqual([[], []]);
+    await change(a, 'made-up-from-a', '2026-10-13T00:00:00.000Z');
+    await change(b, 'made-up-from-b', '2026-10-13T00:00:01.000Z');
+    // Whose change reaches the stream first does not decide which one stands.
+    await (first === 'a' ? exchange(a, b, stream) : exchange(b, a, stream));
+    expect([await plain(a), await plain(b)]).toEqual(['made-up-from-b', 'made-up-from-b']);
+    return { a, b, stream };
+  }
+
+  it('sealed, and named without a value, on the computer whose change stands', async () => {
+    const { a, b } = await raced();
+    expect(open(a)).toEqual([]);
+    const conflicts = open(b);
+    expect(conflicts).toHaveLength(1);
+    const [c] = conflicts;
+    expect(
+      await decryptGlobal(String(c?.incoming?.['secret_enc']), 'account:openai:k', {
+        cleoHome: b.home,
+      }),
+    ).toBe('made-up-from-a');
+    expect(JSON.stringify(conflicts)).not.toContain('made-up');
+    const detail = c && conflictDetail(b.db, 'global', c);
+    expect(detail).toMatchObject({
+      humanId: 'openai/k',
+      fields: [{ column: 'secret_enc', theirs: null, mine: null, withheld: true }],
+    });
+  });
+
+  it('and can be put back there, for both', async () => {
+    const { a, b, stream } = await raced();
+    const id = open(b)[0]?.id ?? -1;
+    expect(
+      resolveConflictKeeping(b.db, 'global', id, 'theirs', '2026-10-14T00:00:00.000Z'),
+    ).toMatchObject({ written: ['secret_enc'] });
+    await exchange(a, b, stream);
+    expect([await plain(a), await plain(b)]).toEqual(['made-up-from-a', 'made-up-from-a']);
+    expect([open(a), open(b)]).toEqual([[], []]);
+  });
+
+  it('also on the computer that lost it, when the other one synced first', async () => {
+    const { a, b, stream } = await raced('b');
+    for (const r of [a, b]) expect(open(r)).toHaveLength(1);
+    const id = open(a)[0]?.id ?? -1;
+    expect(
+      resolveConflictKeeping(a.db, 'global', id, 'mine', '2026-10-14T00:00:00.000Z'),
+    ).toMatchObject({ written: ['secret_enc'] });
+    await exchange(a, b, stream);
+    expect([await plain(a), await plain(b)]).toEqual(['made-up-from-a', 'made-up-from-a']);
+  });
+
+  it('but not when both computers stored the same one', async () => {
+    const { a, b } = await twoDevices();
+    const stream = fakeStream();
+    await addAccount(a, 'openai', 'k', 'made-up-first');
+    await exchange(a, b, stream);
+    for (const r of [a, b]) await change(r, 'made-up-same', '2026-10-13T00:00:00.000Z');
+    await exchange(a, b, stream);
+    expect([await plain(a), await plain(b)]).toEqual(['made-up-same', 'made-up-same']);
+    expect([open(a), open(b)]).toEqual([[], []]);
   });
 });
