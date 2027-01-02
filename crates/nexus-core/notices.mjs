@@ -18,7 +18,9 @@ const target = join(here, 'THIRD-PARTY-NOTICES.txt');
 
 /** Packages that ship no licence file, with the line their repository has. */
 const COPYRIGHT = {
-  // Filled from the repositories; the licence named in each manifest is MIT.
+  'tree-sitter-cpp': 'Copyright (c) 2014 Max Brunsfeld',
+  'tree-sitter-java': 'Copyright (c) 2017 Ayman Nadeem',
+  'tree-sitter-ruby': 'Copyright (c) 2016 Rob Rix',
 };
 
 const MIT = (line) => `The MIT License (MIT)
