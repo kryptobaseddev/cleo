@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { normalise, score } from '../bench/knowledge-check.mjs';
 import {
-  buildControl,
   buildPairs,
   buildQuiz,
   buildSet,
@@ -25,8 +24,8 @@ import {
 /** Change only with the set, and say here why. The questions were written before any candidate ran. */
 const FROZEN = {
   core: 'cc504db7811698634d0006b9dd836bd5ee80fbeaf789e0aad0870484f7a2f338',
-  // Two questions retired, 47 new, more accepted spellings, rivals and forms.
-  questions: '58e0751c5846d90a1d85f5f4eafc55e97139c0b40aead36107ebacd5943196df',
+  // Four questions are retired and asked anew; 45 more, spellings, rivals and forms were added.
+  questions: '5aff6e134922daf8d459ce5a0544c16aa08121658dd6bf1e10123af5bbf836c1',
 };
 
 const MADE = {
@@ -445,7 +444,7 @@ describe('T16857 AC3: questions and their answers', () => {
     const { retired } = JSON.parse(
       readFileSync(new URL('../bench/knowledge-questions.json', import.meta.url), 'utf8'),
     );
-    expect(Object.keys(retired)).toEqual(['Q108', 'Q129']);
+    expect(Object.keys(retired)).toEqual(['Q108', 'Q129', 'Q166', 'Q171']);
     for (const id of Object.keys(retired))
       expect(questions.some((one) => one.id === id)).toBe(false);
   });
@@ -509,14 +508,6 @@ describe('T16857 AC4: sets that nobody can know', () => {
     const words = new Set(core.records.flatMap(({ text = '' }) => text.match(/[a-z]{6,}/g) ?? []));
     const same = one.records.flatMap(({ text = '' }) => text.match(/[a-z]{6,}/g) ?? []);
     expect(same.filter((word) => words.has(word)).length).toBeLessThan(same.length / 20);
-  });
-
-  it('have no past in a control', () => {
-    const { records } = buildControl(7);
-    expect(new Set(records.map(keyOf)).size).toBe(records.length);
-    const at = '2031-05-15T12:00:00Z';
-    const { inForce, proposals } = resolve(records, { reader: 'A', at });
-    expect(inForce.length + proposals.length).toBe(records.length);
   });
 });
 

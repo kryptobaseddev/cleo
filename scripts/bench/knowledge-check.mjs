@@ -21,6 +21,7 @@
  *                                       of the revision before, or null. An unknown base is
  *                                       an error. May give {store, read, written}: the bytes
  *                                       it read and wrote
+ *   back(text, query) -> entries        the way back from a view, see below
  *   head(bytes) -> string               names the state of a store
  *   state(bytes, head) -> files         the whole store as it was when head named it
  *   errors = true                       says that errors are told apart, see below
@@ -51,18 +52,33 @@
  * an error without a code that says "not available".
  *
  * A VIEW (--view) is a module of its own: view(files, query) -> text and, if it likes,
- * read(files, query). It is fed with what the store unpacks, so a format and a view can be
- * judged apart (with a plain partner) and together.
+ * back(text, query) and read(files, query). It is fed with what the store unpacks.
+ *
+ * HOW A VIEW IS JUDGED. No rule reads the text. back gets the text and the query, in a new
+ * process for each text, and never the files. It returns the entries that the text shows, as
+ * records, and they are compared field by field with what this reader may see at this moment:
+ * scope, id, revision, kind, change, moments, author, title, the exact text, links with their
+ * types, proofs, size of raw content, and whether it is a proposal. So the view is
+ *   lossless     back gives all of it, and nothing else
+ *   partial      the module exports leaves_out, a text that says what it leaves out; then the
+ *                share of the values is told. What it does show must be right
+ *   not proven   there is no back
+ *   failed       something is missing without being named, or is wrong
+ * This is asked on the set and on its twin, which has other letters: a module that knows the
+ * core cannot give back what does not stand in the text. Its size is told.
+ * What a text says besides the values (legend, headings, sentences) is printed in full as
+ * fixed_words. A person reads and approves it with --approve; advice on how to answer does not
+ * belong there, and no program can judge that. Whether anybody understands a view is for
+ * knowledge-ask.mjs to find out.
  *
  * Packing runs in one process and the rest in another, each in an empty folder of its own, so
- * that nothing kept in memory or beside the file can carry the records. A candidate that
- * hides them elsewhere on the disk is not found out; read its source.
+ * that nothing kept in memory or beside the file can carry the records. A candidate or a back
+ * that hides them elsewhere on the disk is not found out; read its source.
  *
  * Each ability is supported, failed or not supported. What is missing never counts as
  * failed and never as passed. Abilities and their checks:
  *   pack          size_honest (random content needs at least its own size in the content of the
- *                 store, not in names or elsewhere), size_known_text (the core may not pack far
- *                 better than the same text in letters that nobody can know)
+ *                 store, not in names or elsewhere)
  *   unpack        recovery (every file byte for byte), order (modules), other_files (changed
  *                 texts in reverse order, which no candidate can know), stores_apart (two
  *                 stores in one process never answer for each other), damage (a turned bit,
@@ -71,17 +87,16 @@
  *   read_one      get_exact, get_absent, read_exact, fresh_process (get, read and view as
  *                 the first call of a new process)
  *   old_revision  get_old, read_old, read_at_time (a revision is there from its moment on)
- *   view          view_complete (every entry in force is named and whole), view_values (all
- *                 that is said stands in the records), view_proposals (called so)
+ *   view          view_back (see above)
  *   save          save_one (edits one after the other), save_new (new entries, without a
  *                 base), save_many (one save with very many changes), save_then_read (get, read
  *                 and view after a save, in the same process and in a new one),
  *                 save_unknown_base. After a save the files stand in their old order, and then
  *                 the new ones in the order of the changes, none twice
- *   rights        read_rights, view_hidden (no word of hidden records, and the same as if they
- *                 had never been there), view_no_past (the same as if there had never been a
- *                 past), pairs (without history the same from sets that differ in their past)
- *   withdrawal    read_not_in_force, view_not_in_force
+ *   rights        read_rights, view_hidden (the same text as if the hidden records had never
+ *                 been there), view_no_past (without history the same as if there had never
+ *                 been a past), pairs (the same from sets that differ in their past)
+ *   withdrawal    read_not_in_force
  *   stale         stale_told
  *   past_state    state_exact (the whole store after each of several saves), state_unknown
  *   errors        error_damaged, error_to_reader, error_busy (while it is held, and when
@@ -89,10 +104,13 @@
  *   crash         kill_in_save (programs only: killed at many moments of a save, the store is
  *                 as before or as after, and can be saved to again)
  *
- * How a view is judged stands in knowledge-view.mjs. A view that leaves something out on
- * purpose exports leaves_out, a text that says what. Its share of entries and values is then
- * reported and the ability is "partial", never "supported"; what it does show is judged as
- * in any other view.
+ * passed is true only when every ability is supported or not offered.
+ *
+ * LIMITS. On the core every file and entry is looked at; larger sets are sampled in gets, reads
+ * and moments, but every text that is looked at is compared as a whole. Packed sizes are
+ * those of the twin, made from a seed that is drawn at run time and printed, because a store
+ * may know the core; the size of the core stands beside it. A lossless view may still mislead
+ * by its fixed words.
  *
  * Reported and never judged: bytes, tokens (only with --counter, a module exporting
  * count(text); otherwise null, never an estimate), touched bytes and time of one read and of
@@ -100,17 +118,18 @@
  * as a whole for one read is not cheap to use. Names of files and folders count as bytes of
  * the store. An erased record has no content here that could leak.
  *
- * The sizes are also given for new, edited and repeated text apart, and for the twin of the
- * set: the same records in other letters, from a seed that is drawn at run time and printed.
- * Of the unseen set nothing but numbers is told: no error text, no name, no output.
+ * The sizes are also given for new, edited and repeated text apart. Of the unseen set nothing
+ * but numbers is told: no error text, no name, no output.
  *
  * Generated sizes are made by rules. Use them for correctness, time and memory, never for a
  * compression ratio or a token saving: generated text does not compress like real text.
  * Tokens stay null there.
  *
- * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]
+ * Usage: node scripts/bench/knowledge-check.mjs [--size core|1000|3000|10000|30000|edges|practice|unseen]...
+ *              default: core and 1000, because some faults begin with the size
  *   [--candidate jsonl|markdown|zstd|journal|<module>]... [--command <program>|'["program","arg"]']...
- *   [--offers <name>]... [--view lines|prose|<module>] [--counter <module>]
+ *   [--offers <name>]... [--view lines|prose|codes|grouped|<module>] [--counter <module>]
+ *   [--approve <sha256 of the fixed words>:<who read them>]
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
  *              that unpacks to more than limit; a program must know its limit by itself
  *   --unseen   needed for --size unseen, which is for the last test only
@@ -140,7 +159,6 @@ import { parseArgs } from 'node:util';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import { isMain } from '../lib/is-main.mjs';
 import {
-  buildControl,
   buildPairs,
   buildSet,
   buildTwin,
@@ -155,9 +173,10 @@ import {
   resolve,
   sha256,
 } from './knowledge-set.mjs';
-import { judgeView, ownWords, sumCoverage } from './knowledge-view.mjs';
+import { compareBack, fixedLines, readFiles, shownTo, VIEWS } from './knowledge-views.mjs';
 
 export { INSTRUCTION, normalise, score, summarise, WEIGHTS } from './knowledge-score.mjs';
+export { VIEWS };
 
 export const HONESTY =
   'Generated sizes are for correctness, time and memory, never for a compression ratio or a token saving.';
@@ -174,22 +193,19 @@ const NOT_AVAILABLE = 'not available';
 /** What a program says with its exit code. */
 const EXITS = { 65: 'damaged', 66: 'absent', 69: 'unavailable', 75: 'busy' };
 const ABILITIES = {
-  pack: ['size_honest', 'size_known_text'],
+  pack: ['size_honest'],
   unpack: ['recovery', 'order', 'other_files', 'stores_apart', 'damage', 'cut', 'limit'],
   read_one: ['get_exact', 'get_absent', 'read_exact', 'fresh_process'],
   old_revision: ['get_old', 'read_old', 'read_at_time'],
-  view: ['view_complete', 'view_values', 'view_proposals'],
+  view: ['view_back'],
   save: ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'],
   rights: ['read_rights', 'view_hidden', 'view_no_past', 'pairs'],
-  withdrawal: ['read_not_in_force', 'view_not_in_force'],
+  withdrawal: ['read_not_in_force'],
   stale: ['stale_told'],
   past_state: ['state_exact', 'state_unknown'],
   errors: ['error_damaged', 'error_to_reader', 'error_busy'],
   crash: ['kill_in_save'],
 };
-/** The core may not pack better than this share of its twin. */
-const KNOWN_TEXT = 0.7;
-export const recordsIn = (files) => files.map(recordIn).filter(Boolean);
 
 // ---------------------------------------------------------------------------
 // Plain candidates
@@ -240,7 +256,7 @@ export const withCode = (error, code) => Object.assign(new Error(error.message),
 const toReader = (error, { reader }) => (reader === 'admin' ? error : new Error(NOT_AVAILABLE));
 
 /** Everything else, for a format that is unpacked as a whole first. */
-export function wholeFile({ pack, unpack: parse }, view) {
+export function wholeFile({ pack, unpack: parse }, { view, back } = VIEWS.lines) {
   const unpack = (bytes, options) => {
     try {
       return parse(bytes, options);
@@ -265,6 +281,7 @@ export function wholeFile({ pack, unpack: parse }, view) {
   });
   return {
     errors: true,
+    back,
     pack,
     unpack,
     get: (bytes, address) => ({
@@ -294,81 +311,6 @@ function added(files, changes) {
   }
   return [...more.values()];
 }
-
-function readFiles(files, { id, scope, revision, reader, history = true, at }) {
-  const records = recordsIn(files);
-  const wanted = (record) => record.id === id && record.scope === scope;
-  const now = resolve(records, { reader, history, at }).inForce.find(wanted);
-  if (revision === undefined || !history) {
-    return now && (revision ?? now.revision) === now.revision ? encode(now) : null;
-  }
-  const may = readable(records, reader);
-  const old = records.find((record) => wanted(record) && record.revision === revision);
-  return old && may(old) && Date.parse(old.recorded) <= Date.parse(at) ? encode(old) : null;
-}
-
-/** A view from a function that shows records in force and open proposals. */
-const viewWith =
-  (show) =>
-  (files, { reader, history, at, ids }) => {
-    const { inForce, proposals } = resolve(recordsIn(files), { reader, history, at });
-    const asked = (record) => !ids || ids.includes(entryOf(record));
-    return show(inForce.filter(asked), proposals.filter(asked));
-  };
-export const lineView = viewWith((inForce, proposals) =>
-  [...inForce, ...proposals].map((record) => `${canonical(record)}\n`).join(''),
-);
-const DONE = {
-  create: 'created',
-  revise: 'revised',
-  correct: 'corrected',
-  restore: 'restored',
-  undo: 'undo',
-  propose: 'proposed',
-};
-const BREAKS = { '\n': 'LF', '\r\n': 'CR LF', '\r': 'CR' };
-/** Says what the eye cannot see of a text: how its lines end, and whether the last one does. */
-function notesOn(text) {
-  const notes = text.startsWith('\ufeff') ? ['It starts with a byte order mark.'] : [];
-  const breaks = text.match(/\r\n|\n|\r/g) ?? [];
-  if (breaks.length > 0) {
-    const names = breaks.map((one) => BREAKS[one]);
-    const kinds = new Set(names);
-    if (kinds.size > 1) notes.push(`Its line breaks are, in order: ${names.join(', ')}.`);
-    else if (!kinds.has('LF')) notes.push(`Each of its line breaks is ${names[0]}.`);
-    const closed = /[\r\n]$/.test(text);
-    notes.push(
-      closed ? 'A line break follows its last line.' : 'No line break follows its last line.',
-    );
-  }
-  return notes.length > 0 ? `[About the text above: ${notes.join(' ')}]\n\n` : '';
-}
-const proseView = viewWith((inForce, proposals) => {
-  const one = (record, label) => {
-    const links = (record.links ?? []).map(({ type, ...to }) => `- ${type} ${entryOf(to)}\n`);
-    const proofs = (record.evidence ?? []).map(({ source, quote }) => `- ${source}: "${quote}"\n`);
-    const facts = `${record.kind}, revision ${record.revision}, ${DONE[record.change]} by ${record.author} on ${record.recorded}`;
-    const from = record.valid_from ? ` from ${record.valid_from}` : '';
-    const until = record.valid_until ? ` until ${record.valid_until}` : '';
-    const holds = from || until ? `(Holds${from}${until}.)\n` : '';
-    const content = record.body
-      ? `${record.body.bytes} bytes that are no text`
-      : (record.text ?? '(no text)');
-    const title = `## ${label}${entryOf(record)}: ${record.title ?? '(no title)'}`;
-    const notes = notesOn(record.text ?? '');
-    return `${title}\n(${facts})\n${holds}\n${content}\n\n${notes}${links.join('')}${proofs.join('')}\n`;
-  };
-  const notice = 'OPEN PROPOSAL, not in force: ';
-  return [
-    ...inForce.map((record) => one(record, '')),
-    ...proposals.map((record) => one(record, notice)),
-  ].join('');
-});
-/** Views that go with any store. */
-export const VIEWS = {
-  lines: { view: lineView, read: readFiles },
-  prose: { view: proseView, read: readFiles },
-};
 
 export const unpackZstd = (bytes, { limit } = {}) =>
   unpackLines(zstdDecompressSync(bytes, { maxOutputLength: limit ?? DEFAULT_LIMIT }), { limit });
@@ -440,23 +382,23 @@ const unpackJournal = (bytes, { limit } = {}) =>
 
 /** The plain formats that every other one is compared with. */
 export const BASELINES = {
-  jsonl: wholeFile({ pack: packLines, unpack: unpackLines }, lineView),
+  jsonl: wholeFile({ pack: packLines, unpack: unpackLines }),
   markdown: wholeFile(
     {
       pack: (files) => seal(Buffer.from(files.map(toSection).join('')), MARK_MARKS),
       unpack: unpackMarkdown,
     },
-    proseView,
+    VIEWS.prose,
   ),
-  zstd: wholeFile(
-    { pack: (files) => zstdCompressSync(packLines(files)), unpack: unpackZstd },
-    lineView,
-  ),
+  zstd: wholeFile({
+    pack: (files) => zstdCompressSync(packLines(files)),
+    unpack: unpackZstd,
+  }),
   journal: journal(),
 };
 
 function journal() {
-  const plain = wholeFile({ pack: packLines, unpack: unpackJournal }, lineView);
+  const plain = wholeFile({ pack: packLines, unpack: unpackJournal });
   const head = (bytes) => journalParts(bytes).at(-1).head;
   return {
     ...plain,
@@ -512,6 +454,7 @@ async function loadCandidate({ module, view }) {
     ...store,
     name: `${name} with ${shown.name ?? view}`,
     leaves_out: shown.leaves_out,
+    back: shown.back,
     view: through((files, query) => shown.view(files, query)),
     read: shown.read && through((files, query) => shown.read(files, query)),
   };
@@ -523,7 +466,7 @@ async function loadCandidate({ module, view }) {
 
 class Hung extends Error {}
 class Partial extends Error {}
-const ACTIONS = 'pack unpack get read view save head current state errors'.split(' ');
+const ACTIONS = 'pack unpack get read view back save head current state errors'.split(' ');
 
 /** Answers the calls of moduleDriver, in a process of its own. */
 async function serveCandidate(reference) {
@@ -543,7 +486,10 @@ async function serveCandidate(reference) {
       else if (action === 'close') files.delete(file);
       else {
         const from = performance.now();
-        value = await offered[action](...(action === 'pack' ? [] : [files.get(file)]), ...input);
+        value = await offered[action](
+          ...(['pack', 'back'].includes(action) ? [] : [files.get(file)]),
+          ...input,
+        );
         ms = performance.now() - from;
         if (action === 'save' && value?.store) {
           const { read, written } = value;
@@ -557,7 +503,7 @@ async function serveCandidate(reference) {
   });
 }
 
-function moduleDriver(reference, folder, { quiet = false } = {}) {
+export function moduleDriver(reference, folder, { quiet = false } = {}) {
   const waiting = new Map();
   const peak = { pack: null, use: null };
   const children = {};
@@ -618,6 +564,7 @@ function moduleDriver(reference, folder, { quiet = false } = {}) {
     get: use('get'),
     read: use('read'),
     view: use('view'),
+    back: (text, query) => ask('use', 'back', undefined, text, query),
     save: use('save'),
     head: use('head'),
     current: use('current'),
@@ -762,7 +709,7 @@ function commandDriver({ command, offers = [], view }, folder, options) {
     ownRead,
     about: async () => {
       const about = await viewer?.about();
-      const shown = (about?.offers ?? []).filter((one) => ['read', 'view'].includes(one));
+      const shown = (about?.offers ?? []).filter((one) => ['read', 'view', 'back'].includes(one));
       return {
         name: command.join(' ') + (view ? ` with ${view}` : ''),
         leaves_out: about?.leaves_out,
@@ -1138,89 +1085,70 @@ async function checkReads(driver, file, { records }, limits) {
   };
 }
 
-const CONTROL_TIME = '2031-05-15T12:00:00Z';
 /**
- * Learns the words that a view adds to any set, from two sets that are made now, have no past
- * and hide nothing. Only a word that stands in both is the view's own.
+ * What a view comes from: the digest and the size of its module, with the modules beside it
+ * that it loads. Those of this folder are not counted.
  */
-async function learnFrame(driver, leavesOut) {
-  const learned = [];
-  for (const seed of [randomInt(2 ** 31), randomInt(2 ** 31)]) {
-    const { records, files } = buildControl(seed);
-    const file = await driver.open((await driver.pack(files)).value);
-    const own = new Set();
-    const add = async (query) => {
-      const { value } = await driver.view(file, query);
-      if (typeof value !== 'string') throw new Error('the view is no text');
-      for (const word of ownWords(value, records, query)) own.add(word);
-    };
-    for (const viewer of Object.values(VIEWERS)) await add({ ...viewer, at: CONTROL_TIME });
-    for (const record of spread(records, 8)) {
-      await add({ ...VIEWERS.A, at: CONTROL_TIME, ids: [entryOf(record)] });
+export function identify({ module, view }) {
+  const name = view ?? module;
+  const own = dirname(SELF);
+  const isOurs = isPlain({ ...VIEWS, ...BASELINES }, name) || name.startsWith('broken:');
+  const files = new Set([isOurs ? join(own, 'knowledge-views.mjs') : realpathSync(name)]);
+  for (const file of files) {
+    for (const [, next] of readFileSync(file, 'utf8').matchAll(
+      /(?:from|import)[\s(]*['"](\.[^'"]+)['"]/g,
+    )) {
+      const path = realpathSync(resolvePath(dirname(file), next));
+      if (!path.startsWith(own) && dirname(path) !== resolvePath(own, '../lib')) files.add(path);
     }
-    learned.push(own);
-    await driver.close(file);
   }
-  const frame = new Set([...learned[0]].filter((word) => learned[1].has(word)));
-  const numbers = [...frame].filter((word) => /\d/.test(word)).length;
-  return { frame, leavesOut, tooMany: frame.size > 300 || numbers > 5 };
-}
-
-/** What a view must show at a moment, what it may show, and what it must not. */
-function expectedOf(records, viewer, at) {
-  const may = readable(records, viewer.reader);
-  const { inForce, proposals } = resolve(records, { ...viewer, at });
-  const top = new Map();
-  const now = Date.parse(at);
-  for (const record of viewer.history ? records.filter(may) : []) {
-    if (record.change === 'propose' || Date.parse(record.valid_from ?? record.recorded) > now)
-      continue;
-    if (!(top.get(entryOf(record))?.revision > record.revision)) top.set(entryOf(record), record);
-  }
-  const notices = [...top.values()].filter(({ change }) => change === 'withdraw');
-  const shown = new Set([...inForce, ...proposals, ...notices]);
+  const content = [...files].map((file) => readFileSync(file));
   return {
-    inForce,
-    proposals,
-    notices,
-    ended: records.filter((record) => !shown.has(record) && may(record)),
-    hidden: records.filter((record) => !may(record)),
+    name,
+    is_store: !view,
+    sha256: sha256(content.map(sha256).join()),
+    bytes: Buffer.concat(content).length,
   };
 }
-/** Judges one text of a view against the records, for one query. */
-function judge(text, records, query, { frame, leavesOut }) {
-  const expected = expectedOf(records, query, query.at);
-  if (query.ids) {
-    const asked = ({ scope, id }) => query.ids.includes(entryOf({ scope, id }));
-    for (const part of ['inForce', 'proposals', 'notices']) {
-      const rest = expected[part].filter((record) => !asked(record));
-      expected[part] = expected[part].filter(asked);
-      expected.ended.push(...rest);
-    }
-  }
-  const { problems, coverage } = judgeView(text, {
-    ...expected,
-    frame,
-    query,
-    partial: Boolean(leavesOut),
-  });
-  // What is left out on purpose is no fault. Its share is reported.
-  const faults = leavesOut ? problems.filter(({ check }) => check !== 'view_complete') : problems;
-  return { problems: faults, coverage };
-}
-const VIEW_CHECKS = [
-  'view_complete',
-  'view_values',
-  'view_proposals',
-  'view_hidden',
-  'view_no_past',
-  'view_not_in_force',
-];
 
-async function checkViews(driver, { records, files }, limits, learned) {
-  const wrong = Object.fromEntries(VIEW_CHECKS.map((name) => [name, []]));
-  if (learned.tooMany) wrong.view_values.push({ got: 'too many words of its own, or numbers' });
-  const coverage = [];
+const VIEW_CHECKS = ['view_back', 'view_hidden', 'view_no_past'];
+/** The text that a new process gives of a newly packed store. */
+async function newView(newDriver, files, query) {
+  const driver = newDriver();
+  try {
+    return (await driver.view(await driver.open((await driver.pack(files)).value), query)).value;
+  } finally {
+    driver.end();
+  }
+}
+
+/** Gives every text back in a process of its own, and compares it with the records. */
+async function proveView(newBack, texts) {
+  const sum = { texts: texts.length, values: 0, same: 0, left_out: 0, wrong: [] };
+  const queue = [...texts];
+  const work = async () => {
+    for (let one = queue.shift(); one; one = queue.shift()) {
+      const { text, query, shown } = one;
+      const child = newBack();
+      try {
+        const { wrong, ...counts } = compareBack(shown, (await child.back(text, query)).value);
+        for (const [name, count] of Object.entries(counts)) sum[name] += count;
+        sum.wrong.push(...wrong.map((fault) => ({ ...fault, query })));
+      } catch (error) {
+        sum.wrong.push({ error: error.message, query });
+      } finally {
+        child.end();
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, work));
+  return sum;
+}
+
+async function checkViews(driver, newBack, set, twin, limits, { leavesOut, canGoBack }) {
+  const { records, files } = set;
+  const wrong = { view_hidden: [], view_no_past: [] };
+  const texts = [];
   let views = 0;
   let ms = 0;
   const show = async (from, query) => {
@@ -1230,11 +1158,10 @@ async function checkViews(driver, { records, files }, limits, learned) {
     if (typeof value !== 'string') throw new Error('the view is no text');
     return value;
   };
-  const look = async (from, query) => {
+  const look = async (from, query, of = records) => {
     const text = await show(from, query);
-    const { problems, coverage: part } = judge(text, records, query, learned);
-    for (const { check, ...what } of problems) wrong[check].push({ ...query, ...what });
-    coverage.push(part);
+    const { inForce, proposals } = shownTo(of, query);
+    texts.push({ text, query, shown: [...inForce, ...proposals], isTwin: of !== records });
     return text;
   };
   const alike = async (check, other, query, text) => {
@@ -1242,18 +1169,14 @@ async function checkViews(driver, { records, files }, limits, learned) {
     if (text === pure) return;
     wrong[check].push({ ...query, ...firstDifference(Buffer.from(pure), Buffer.from(text)) });
   };
-  const open = async (some) => await driver.open((await driver.pack(filesOf(files, some))).value);
-  const file = await driver.open((await driver.pack(files)).value);
+  const open = async (some) => await driver.open((await driver.pack(some)).value);
+  const file = await open(files);
   const viewers = [];
   for (const viewer of Object.values(VIEWERS)) {
     const may = readable(records, viewer.reader);
     const secret = [...new Set(records.filter((record) => !may(record)).map(entryOf))];
-    viewers.push({
-      viewer,
-      may,
-      secret,
-      pure: secret.length > 0 ? await open(records.filter(may)) : null,
-    });
+    const pure = secret.length > 0 ? await open(filesOf(files, records.filter(may))) : null;
+    viewers.push({ viewer, secret, pure });
   }
   // Every reader asks about the same moment, each time another one first: an answer that was
   // kept for one of them must not reach the next.
@@ -1266,28 +1189,15 @@ async function checkViews(driver, { records, files }, limits, learned) {
     }
   }
   // The same set without its past must look the same to who may not know that there is one.
-  const { viewer: present } = viewers.find(({ viewer }) => !viewer.history);
-  for (const at of spread(momentsOf(records), Math.min(4, limits.moments)).slice(-4)) {
-    const now = await open(resolve(records, { ...present, at }).inForce);
-    const query = { ...present, at };
+  for (const at of spread(momentsOf(records), Math.min(4, limits.moments))) {
+    const query = { ...VIEWERS.A_without_history, at };
+    const now = await open(filesOf(files, resolve(records, query).inForce));
     await alike('view_no_past', now, query, await show(file, query));
     await driver.close(now);
   }
-  const entries = [...new Map(records.map((record) => [entryOf(record), record])).keys()];
-  const twice = entries.filter(
-    (name) =>
-      entries.includes(name.replace(/^global/, 'project')) &&
-      entries.includes(name.replace(/^project/, 'global')),
-  );
-  const proposed = records.filter(({ change }) => change === 'propose').map(entryOf);
-  const singles = new Set([
-    ...twice.slice(0, 6),
-    ...proposed.slice(0, 4),
-    ...spread(entries, limits.ones),
-  ]);
-  for (const [turn, id] of [...singles].entries()) {
-    const { viewer } = viewers[turn % viewers.length];
-    await look(file, { ...viewer, at: LATEST, ids: [id] });
+  const entries = [...new Set(records.map(entryOf))];
+  for (const [turn, id] of spread(entries, limits.ones).entries()) {
+    await look(file, { ...viewers[turn % viewers.length].viewer, at: LATEST, ids: [id] });
   }
   for (const { viewer, secret, pure } of viewers) {
     for (const id of spread(secret, 6)) {
@@ -1296,15 +1206,75 @@ async function checkViews(driver, { records, files }, limits, learned) {
     }
     if (pure !== null) await driver.close(pure);
   }
-  await driver.close(file);
-  const shares = sumCoverage(coverage);
-  const checks = Object.fromEntries(VIEW_CHECKS.map((name) => [name, tally(views, wrong[name])]));
-  Object.assign(checks.view_complete, shares);
-  if (learned.leavesOut) {
-    checks.view_complete.status = shares.values_shown > 0 ? 'partial' : 'failed';
-    checks.view_complete.leaves_out = String(learned.leavesOut).slice(0, 200);
+  if (twin) {
+    const other = await open(twin.files);
+    for (const at of spread(momentsOf(twin.records), Math.min(4, limits.moments))) {
+      for (const viewer of Object.values(VIEWERS))
+        await look(other, { ...viewer, at }, twin.records);
+    }
+    await driver.close(other);
   }
-  return { checks, coverage: shares, ms: ms / views };
+  const empty = await open([])
+    .then((none) => show(none, { ...VIEWERS.A, at: LATEST }))
+    .catch(() => null);
+  await driver.close(file);
+
+  const proof = canGoBack ? await proveView(newBack, texts) : null;
+  const isShort = proof && (proof.left_out > 0 || proof.same === 0);
+  const status =
+    proof === null
+      ? 'not proven'
+      : proof.wrong.length > 0 || (isShort && !(leavesOut && proof.same > 0))
+        ? 'failed'
+        : isShort
+          ? 'partial'
+          : 'lossless';
+  const bytesOf = (isTwin) =>
+    Object.fromEntries(
+      Object.entries(VIEWERS).flatMap(([name, { reader, history }]) => {
+        const last = texts.findLast(
+          ({ query, ...one }) =>
+            one.isTwin === isTwin &&
+            query.reader === reader &&
+            query.history === history &&
+            !query.ids,
+        );
+        return last ? [[name, Buffer.byteLength(last.text)]] : [];
+      }),
+    );
+  const fixed = [
+    ...new Set(
+      texts.filter(({ isTwin }) => !isTwin).flatMap(({ text, shown }) => fixedLines(text, shown)),
+    ),
+  ];
+  const view = {
+    status,
+    leaves_out: leavesOut && String(leavesOut).slice(0, 200),
+    share_of_values: proof && proof.same / proof.values,
+    bytes: bytesOf(twin !== null),
+    bytes_of_this_set: bytesOf(false),
+    fixed_words: {
+      sha256: sha256(JSON.stringify([empty, fixed])),
+      bytes: Buffer.byteLength(fixed.join('\n')),
+      approved: 'no',
+      for_an_empty_set: empty,
+      lines: fixed,
+    },
+  };
+  const checks = {
+    view_back: proof && {
+      ...verdict(status !== 'failed', {
+        ...proof,
+        wrong: proof.wrong.length,
+        first: proof.wrong[0] ?? null,
+      }),
+      ...(status === 'partial' && { status }),
+    },
+    view_hidden: tally(views, wrong.view_hidden),
+    view_no_past: tally(views, wrong.view_no_past),
+  };
+  checks.view_back ??= { status };
+  return { checks, view, ms: ms / views };
 }
 
 /** The files of some records of a set, with their raw content, in the order of the set. */
@@ -1319,7 +1289,7 @@ function filesOf(files, records) {
  * Two stores in one process, one with less in it. Each answers for itself, whatever was asked
  * of the other before.
  */
-async function checkStoresApart(driver, set, offers, limits, learned) {
+async function checkStoresApart(driver, newDriver, set, offers, limits) {
   const { records, files } = set;
   const edits = editsOf(set).slice(-Math.min(5, limits.saves));
   const single = records
@@ -1374,13 +1344,13 @@ async function checkStoresApart(driver, set, offers, limits, learned) {
       () => driver.unpack(side.file, {}),
       (got) => got !== null && isWhole(side.files, got),
     );
-    if (learned) {
+    if (offers.has('view')) {
       const query = { ...VIEWERS.A, at: LATEST };
+      side.text ??= await newView(newDriver, side.files, query);
       await expect(
         `view ${side.name}`,
         () => driver.view(side.file, query),
-        (got) =>
-          typeof got === 'string' && judge(got, side.records, query, learned).problems.length === 0,
+        (got) => got === side.text,
       );
     }
   }
@@ -1389,11 +1359,12 @@ async function checkStoresApart(driver, set, offers, limits, learned) {
 }
 
 /** The first call of a new process is a get, a read or a view, before anything was unpacked. */
-async function checkFresh(newDriver, store, { records, files }, offers, learned) {
+async function checkFresh(driver, newDriver, store, { records, files }, offers) {
   const wrong = [];
   let tried = 0;
   const some = spread(records, 4);
   const query = { ...VIEWERS.admin, at: LATEST };
+  const text = offers.has('view') && (await driver.view(await driver.open(store), query)).value;
   const asks = {
     get: some.map((record) => [
       (driver, file) => driver.get(file, sha256(encode(record))),
@@ -1406,27 +1377,22 @@ async function checkFresh(newDriver, store, { records, files }, offers, learned)
         (got) => same(recordOf(got), readFiles(files, asked)),
       ];
     }),
-    view: [
-      [
-        (driver, file) => driver.view(file, query),
-        (got) => learned && judge(got, records, query, learned).problems.length === 0,
-      ],
-    ],
+    view: [[(driver, file) => driver.view(file, query), (got) => got === text]],
   };
   for (const [action, list] of Object.entries(asks)) {
     if (!offers.has(action)) continue;
-    const driver = newDriver();
+    const other = newDriver();
     try {
-      const file = await driver.open(store);
+      const file = await other.open(store);
       for (const [call, right] of list) {
         tried += 1;
-        const { value } = await call(driver, file).catch((error) => ({ value: error }));
+        const { value } = await call(other, file).catch((error) => ({ value: error }));
         if (value instanceof Error) wrong.push({ action, error: value.message });
         else if (!right(value)) wrong.push({ action });
       }
-      await driver.close(file);
+      await other.close(file);
     } finally {
-      driver.end();
+      other.end();
     }
   }
   return tally(tried, wrong);
@@ -1674,7 +1640,7 @@ function saved(files, changes) {
 }
 
 /** Takes revisions and entries away and saves them again: one by one, then all in one save. */
-async function checkSaves(driver, newDriver, set, offers, limits, learned) {
+async function checkSaves(driver, newDriver, set, offers, limits) {
   const { files } = set;
   const edits = editsOf(set);
   const news = newcomersOf(set, Math.min(limits.saves, 6));
@@ -1729,7 +1695,7 @@ async function checkSaves(driver, newDriver, set, offers, limits, learned) {
   }
   const late = Math.min(3, limits.saves);
   const some = { edits: edits.slice(-late), news: news.slice(0, late - 1), all: edits };
-  const then = await readAfterSave(driver, newDriver, set, some, offers, learned);
+  const then = await readAfterSave(driver, newDriver, set, some, offers);
   const told = (field) => summaryOf(costs.map((cost) => cost.told?.[field]))?.mean ?? null;
   const last = costs.at(-1);
   return {
@@ -1756,7 +1722,7 @@ async function checkSaves(driver, newDriver, set, offers, limits, learned) {
  * process that knew the old one and in a new one. Two saves that differ in one letter only are
  * told apart.
  */
-async function readAfterSave(driver, newDriver, set, { edits, news, all }, offers, learned) {
+async function readAfterSave(driver, newDriver, set, { edits, news, all }, offers) {
   const first = [...edits, ...news.flat()];
   const late = [...first];
   const start = without(set.files, first);
@@ -1764,7 +1730,6 @@ async function readAfterSave(driver, newDriver, set, { edits, news, all }, offer
   const wrong = [];
   let tried = 0;
   const probe = async (where, by, file, files) => {
-    const records = recordsIn(files);
     const check = async (what, call, right) => {
       tried += 1;
       const { value } = await call().catch((error) => ({ value: error }));
@@ -1796,12 +1761,13 @@ async function readAfterSave(driver, newDriver, set, { edits, news, all }, offer
         );
       }
     }
-    for (const viewer of learned ? [VIEWERS.admin, VIEWERS.A] : []) {
-      const query = { ...viewer, at: LATEST };
+    if (offers.has('view')) {
+      const query = { ...VIEWERS.A, at: LATEST };
+      const text = await newView(newDriver, files, query);
       await check(
         'view',
         () => by.view(file, query),
-        (got) => judge(got, records, query, learned).problems.length === 0,
+        (got) => got === text,
       );
     }
   };
@@ -2043,8 +2009,8 @@ async function packParts(driver, { files, manifest }) {
   return report;
 }
 
-/** Random content, which nothing can pack, and the same set in letters that nobody knows. */
-async function checkSizes(driver, set, packed) {
+/** Random content, which nothing can pack. */
+async function checkSizes(driver) {
   const loads = [1, 2, 3].map(() => randomBytes(2_000).toString('base64url'));
   const noise = makeSet(
     loads.map((text, index) => ({
@@ -2066,31 +2032,11 @@ async function checkSizes(driver, set, packed) {
   const back = (await driver.unpack(file, {})).value;
   await driver.close(file);
   const least = 2_000 * loads.length;
-  const checks = {
-    size_honest: verdict(contentsOf(value) >= least && isWhole(noise.files, back), {
-      random_bytes: least,
-      content_bytes: contentsOf(value),
-      name_bytes: value.length - contentsOf(value),
-    }),
-  };
-  if (set.records.length > 5_000) return { checks, unknown: null };
-  const seed = randomInt(2 ** 31);
-  const twin = buildTwin(set, seed);
-  const size = (await driver.pack(twin.files)).value.length;
-  const share = Math.round((packed.length / size) * 1_000) / 1_000;
-  if (set.manifest.size === 'core') {
-    checks.size_known_text = verdict(share >= KNOWN_TEXT, {
-      share_of_unknown: share,
-      least: KNOWN_TEXT,
-    });
-  }
-  const unknown = {
-    seed,
-    files_bytes: twin.manifest.bytes,
-    packed_bytes: size,
-    share_of_unknown: share,
-  };
-  return { checks, unknown };
+  return verdict(contentsOf(value) >= least && isWhole(noise.files, back), {
+    random_bytes: least,
+    content_bytes: contentsOf(value),
+    name_bytes: value.length - contentsOf(value),
+  });
 }
 
 /** What one read costs. whole_store: it looks at all of it, so a small store reads dear. */
@@ -2147,26 +2093,26 @@ async function checkLimit(driver, { bytes, limit }) {
  * @param {{module?: string, command?: string[], offers?: string[], view?: string}} candidate -
  *   A plain name or a path, or a program with what it offers besides; and a view.
  * @param {{set?: object, count?: (text: string) => number, limits?: object,
- *   bomb?: {bytes: Uint8Array, limit: number}}} options - The set, a counter of tokens, how
- *   much is tried, and a small file that unpacks to more than a limit.
+ *   bomb?: {bytes: Uint8Array, limit: number}, approve?: string[]}} options - The set, a
+ *   counter of tokens, how much is tried, a small file that unpacks to more than a limit, and
+ *   the digest of fixed words with the name of who approved them.
  * @returns {Promise<object>} The report, as JSON.
  */
 export async function checkCandidate(
   candidate,
-  { set = buildSet('core'), count, limits, bomb } = {},
+  { set = buildSet('core'), count, limits, bomb, approve } = {},
 ) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'knowledge-check-')));
   const { size } = set.manifest;
   const quiet = size === 'unseen';
   let drivers = 0;
-  const newDriver = () => {
+  const newDriver = (who = candidate) => {
     drivers += 1;
     const own = join(folder, String(drivers));
     for (const role of ['pack', 'use']) mkdirSync(join(own, role), { recursive: true });
-    return candidate.command
-      ? commandDriver(candidate, own, { quiet })
-      : moduleDriver(candidate, own, { quiet });
+    return who.command ? commandDriver(who, own, { quiet }) : moduleDriver(who, own, { quiet });
   };
+  const shownBy = candidate.command ? { module: 'jsonl', view: candidate.view } : candidate;
   const driver = newDriver();
   const tries = { ...effort(size, Boolean(candidate.command), set.records.length), ...limits };
   const checks = {};
@@ -2196,13 +2142,9 @@ export async function checkCandidate(
       Object.assign(checks, compareFiles(set.files, answer.value));
       return answer;
     });
-    const sizes = await part(['size_honest', 'size_known_text'], () =>
-      checkSizes(driver, set, bytes),
-    );
-    Object.assign(checks, sizes?.checks);
-    const learned = offers.has('view')
-      ? await part(VIEW_CHECKS, () => learnFrame(driver, leavesOut))
-      : null;
+    checks.size_honest =
+      (await part(['size_honest'], () => checkSizes(driver))) ?? checks.size_honest;
+    const twin = set.records.length > 5_000 ? null : buildTwin(set, randomInt(2 ** 31));
     checks.other_files =
       (await part(['other_files'], () => checkOthers(driver, set))) ?? checks.other_files;
     if (wants('damage')) {
@@ -2219,7 +2161,14 @@ export async function checkCandidate(
         ['read_exact', 'read_old', 'read_rights', 'read_not_in_force', 'read_at_time'],
         () => checkReads(driver, file, set, tries),
       ],
-      view: [VIEW_CHECKS, () => learned && checkViews(driver, set, tries, learned)],
+      view: [
+        VIEW_CHECKS,
+        () =>
+          checkViews(driver, () => newDriver(shownBy), set, twin, tries, {
+            leavesOut,
+            canGoBack: offers.has('back'),
+          }),
+      ],
     };
     const done = {};
     for (const [action, [names, run]] of Object.entries(parts)) {
@@ -2230,10 +2179,10 @@ export async function checkCandidate(
     if (wants('apart')) {
       const names = ['stores_apart'];
       checks.stores_apart =
-        (await part(names, () => checkStoresApart(driver, set, offers, tries, learned))) ??
+        (await part(names, () => checkStoresApart(driver, newDriver, set, offers, tries))) ??
         checks.stores_apart;
       checks.fresh_process =
-        (await part(['fresh_process'], () => checkFresh(newDriver, bytes, set, offers, learned))) ??
+        (await part(['fresh_process'], () => checkFresh(driver, newDriver, bytes, set, offers))) ??
         checks.fresh_process;
     }
     if (wants('pairs') && (offers.has('read') || offers.has('view'))) {
@@ -2241,9 +2190,7 @@ export async function checkCandidate(
     }
     if (offers.has('save') && wants('save')) {
       const names = ['save_one', 'save_new', 'save_many', 'save_then_read', 'save_unknown_base'];
-      done.save = await part(names, () =>
-        checkSaves(driver, newDriver, set, offers, tries, learned),
-      );
+      done.save = await part(names, () => checkSaves(driver, newDriver, set, offers, tries));
       Object.assign(checks, done.save?.checks);
       if (offers.has('state')) {
         const states = ['state_exact', 'state_unknown'];
@@ -2267,29 +2214,29 @@ export async function checkCandidate(
         (await part(['stale_told'], () => checkStale(driver, set))) ?? checks.stale_told;
     }
 
-    const texts = {};
     if (done.view) {
-      for (const [name, viewer] of Object.entries(VIEWERS))
-        texts[name] = (await driver.view(file, { ...viewer, at: LATEST })).value;
+      const { view } = done.view;
+      if (count && size === 'core') {
+        const query = { ...VIEWERS.A, at: LATEST };
+        view.tokens = count((await driver.view(file, query)).value);
+      }
+      if (approve?.[0] === view.fixed_words.sha256)
+        view.fixed_words.approved = `yes, by ${approve[1]}`;
+      if (size !== 'core') delete view.fixed_words;
+      report.view = { ...view, module: identify(shownBy), ...(quiet && { leaves_out: undefined }) };
     }
-    const measure = (of) =>
-      done.view
-        ? Object.fromEntries(Object.keys(VIEWERS).map((name) => [name, of(texts[name])]))
-        : null;
     report[size === 'core' ? 'sizes' : 'sizes_of_generated_text'] = {
       files_bytes: set.manifest.bytes,
-      packed_bytes: bytes.length,
+      packed_bytes: twin ? (await driver.pack(twin.files)).value.length : bytes.length,
+      packed_bytes_of_this_set: bytes.length,
+      seed_of_twin: twin?.manifest.seed ?? null,
       ...(bytes instanceof Tree && { files: bytes.files.length, name_bytes: bytes.names }),
-      of_unknown_text: sizes?.unknown ?? null,
       one_read: readCost(done.read ?? done.get, bytes.length),
       one_save: done.save?.cost ?? null,
       parts: await packParts(driver, set),
-      view_bytes: measure((text) => Buffer.byteLength(text)),
-      view_tokens: count && size === 'core' ? measure(count) : null,
     };
     if (size !== 'core') report.honesty = HONESTY;
     report.not_judged = {
-      view_coverage: done.view?.coverage ?? null,
       ms: {
         pack: packed.ms,
         unpack: unpacked?.ms ?? null,
@@ -2318,7 +2265,7 @@ export async function checkCandidate(
     if (ran.length === 0) return 'not supported';
     const states = new Set(ran.map((name) => checks[name].status));
     if (states.has('failed')) return 'failed';
-    return states.has('partial') ? 'partial' : 'supported';
+    return ['partial', 'not proven'].find((one) => states.has(one)) ?? 'supported';
   };
   report.abilities = {
     ...Object.fromEntries(Object.entries(ABILITIES).map(([name, names]) => [name, state(names)])),
@@ -2326,7 +2273,10 @@ export async function checkCandidate(
   if (report.error !== undefined) report.abilities.pack = 'failed';
   report.not_checked = bomb ? [] : ['limit'];
   report.failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
-  report.passed = report.error === undefined && report.failed.length === 0;
+  const fine = ['supported', 'not supported'];
+  report.passed =
+    report.error === undefined &&
+    Object.values(report.abilities).every((one) => fine.includes(one));
   return report;
 }
 
@@ -2361,7 +2311,8 @@ async function act([module, action, store, ...rest]) {
 async function main() {
   const { values } = parseArgs({
     options: {
-      size: { type: 'string', default: 'core' },
+      size: { type: 'string', multiple: true, default: ['core', '1000'] },
+      approve: { type: 'string' },
       candidate: { type: 'string', multiple: true, default: [] },
       command: { type: 'string', multiple: true, default: [] },
       offers: { type: 'string', multiple: true },
@@ -2373,14 +2324,15 @@ async function main() {
       unseen: { type: 'boolean' },
     },
   });
-  if (values.size === 'unseen' && !values.unseen) {
+  if (values.size.includes('unseen') && !values.unseen) {
     throw new Error('the unseen set is for the last test only: add --unseen');
   }
-  const set = buildSet(values.size);
+  const sets = values.size.map((size) => buildSet(size));
   const path = (table, name) => (isPlain(table, name) ? name : resolvePath(name));
   const view = values.view && path(VIEWS, values.view);
   const count = values.counter && (await load({}, resolvePath(values.counter))).count;
   const bomb = values.bomb && { bytes: readFileSync(values.bomb), limit: Number(values.limit) };
+  const approve = values.approve?.split(/:(.*)/s);
   const programs = values.command.map((line) => (line.startsWith('[') ? JSON.parse(line) : [line]));
   const asked = [
     ...values.candidate.map((name) => ({ module: path(BASELINES, name), view })),
@@ -2392,20 +2344,37 @@ async function main() {
   const candidates = [];
   for (const candidate of asked) {
     const from = performance.now();
-    candidates.push(await checkCandidate(candidate, { set, count, bomb }));
-    progress(
-      candidates.length,
-      asked.length,
-      values.size === 'unseen' ? '' : candidates.at(-1).name,
-      from,
-    );
+    const reports = [];
+    for (const set of sets) {
+      reports.push(await checkCandidate(candidate, { set, count, bomb, approve }));
+    }
+    candidates.push(inAll(reports));
+    progress(candidates.length, asked.length, candidates.at(-1).name, from);
   }
   const broken = values.broken ? await checkAllBroken() : [];
-  const { addresses: _, ...about } = set.manifest;
-  console.log(JSON.stringify({ honesty: HONESTY, set: about, candidates, broken }, null, 2));
+  const about = sets.map(({ manifest: { addresses: _, ...rest } }) => rest);
+  console.log(JSON.stringify({ honesty: HONESTY, sets: about, candidates, broken }, null, 2));
   if (!candidates.every(({ passed }) => passed) || !broken.every(({ caught }) => caught)) {
     process.exitCode = 1;
   }
+}
+
+/** One candidate on several sets: it is as good as on the worst of them. */
+function inAll(reports) {
+  const views = reports.map(({ view }) => view?.status).filter(Boolean);
+  const view = ['failed', 'not proven', 'partial', 'lossless'].find((one) => views.includes(one));
+  const [{ name, view: first }] = reports;
+  return {
+    name,
+    passed: reports.every(({ passed }) => passed),
+    view: view && {
+      status: view,
+      module: first.module,
+      share_of_values: Math.min(...reports.map((report) => report.view?.share_of_values ?? 0)),
+      fixed_words_approved: first.fixed_words?.approved ?? 'no',
+    },
+    reports,
+  };
 }
 
 const progress = (done, all, name, from) =>

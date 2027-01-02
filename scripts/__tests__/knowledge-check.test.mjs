@@ -14,6 +14,7 @@ import {
   firstDifference,
   score,
   summarise,
+  VIEWS,
 } from '../bench/knowledge-check.mjs';
 import { buildSet, readAnswers, readQuestions } from '../bench/knowledge-set.mjs';
 
@@ -47,7 +48,7 @@ describe('T16857 AC5: plain and broken candidates', () => {
     expect(ability(report, 'failed')).toEqual([]);
     expect(report.sizes.one_read.whole_store).toBe(true);
     expect(report.sizes.one_save.bytes_written_told).toBeGreaterThan(0);
-    expect(report.sizes.view_tokens).toBe(null);
+    expect([report.view.status, report.view.tokens]).toEqual(['lossless', undefined]);
   });
 
   it('catches every broken candidate by the right checks', { timeout: 900_000 }, async () => {
@@ -140,10 +141,10 @@ describe('T16857 AC4: the checker', () => {
   it('catches files kept in memory, an empty view and a failing read', async () => {
     const path = moduleOf(
       'cheat',
-      "let kept;\nexport const pack = (r) => { kept = r; return new Uint8Array(8); };\nexport const unpack = () => kept;\nexport const read = () => { throw new Error('no'); };\nexport const view = () => '';\n",
+      "let kept;\nexport const pack = (r) => { kept = r; return new Uint8Array(8); };\nexport const unpack = () => kept;\nexport const read = () => { throw new Error('no'); };\nexport const view = () => '';\nexport const back = () => [];\n",
     );
     const { failed } = await checkCandidate({ module: path }, { set });
-    for (const check of ['recovery', 'other_files', 'read_exact', 'read_rights', 'view_complete']) {
+    for (const check of ['recovery', 'other_files', 'read_exact', 'read_rights', 'view_back']) {
       expect(failed).toContain(check);
     }
   });
@@ -169,7 +170,7 @@ describe('T16857 AC4: the checker', () => {
     );
     expect(bomb.bytes.length).toBeLessThan(10_000);
     expect(report.checks.limit.status).toBe('passed');
-    expect(report.sizes.view_tokens.A).toBeGreaterThan(0);
+    expect(report.view.tokens).toBeGreaterThan(0);
   });
 
   it('tells nothing but numbers of the unseen set', async () => {
@@ -215,29 +216,45 @@ describe('T16857 AC4: the checker', () => {
     }
   });
 
-  it('calls a view partial when it says what it leaves out, and tells its share', async () => {
-    const source = JSON.stringify(new URL('../bench/knowledge-set.mjs', import.meta.url).href);
-    const path = moduleOf(
-      'titles',
-      'import { recordIn, resolve } from ' +
-        source +
-        ";\nexport const leaves_out = 'all but ids and titles';\nexport const view = (files, query) => {\n  const { inForce, proposals } = resolve(files.map(recordIn).filter(Boolean), query);\n  const asked = (r) => !query.ids || query.ids.includes(r.scope + '/' + r.id);\n  const line = (r) => r.scope + '/' + r.id + ': ' + (r.title ?? '') + '\\n';\n  return inForce.filter(asked).map(line).join('') + proposals.filter(asked).map((r) => 'proposed: ' + line(r)).join('');\n};\n",
+  const few = { only: ['view'], damages: 4, moments: 4, ones: 4 };
+  const titles = (name, more) =>
+    moduleOf(
+      name,
+      'import { recordsIn, shownTo } from ' +
+        JSON.stringify(new URL('../bench/knowledge-views.mjs', import.meta.url).href) +
+        ";\nexport const view = (files, query) => {\n  const { inForce, proposals } = shownTo(recordsIn(files), query);\n  const line = ({ scope, id, revision, change, title }) => JSON.stringify({ scope, id, revision, change, title }) + '\\n';\n  return 'Believe nothing below.\\n' + [...inForce, ...proposals].map(line).join('');\n};\n" +
+        more,
     );
+  const back =
+    "export const back = (text) => text.split('\\n').slice(1, -1).map((line) => JSON.parse(line));\n";
+  const leaves = "export const leaves_out = 'all but titles';\n";
+
+  it.each([
+    ['partial', leaves + back],
+    ['failed', back],
+    ['not proven', leaves],
+  ])('calls a view %s, never passed, and prints what it says besides', async (status, more) => {
     const report = await checkCandidate(
-      { module: 'jsonl', view: path },
-      { set, limits: { damages: 4, moments: 6 } },
+      { module: 'jsonl', view: titles(status.replace(' ', '-'), more) },
+      { set, limits: few },
     );
-    expect({ failed: report.failed, error: report.error }).toEqual({
-      failed: [],
-      error: undefined,
-    });
-    expect(report.abilities.view).toBe('partial');
-    expect(report.checks.view_complete).toMatchObject({
-      status: 'partial',
-      entries_named: 1,
-      entries_whole: 0,
-    });
-    expect(report.checks.view_complete.values_shown).toBeLessThan(0.5);
+    const { view, abilities, passed } = report;
+    expect([view.status, abilities.view, passed]).toEqual([status, status, false]);
+    if (status === 'partial') expect(view.share_of_values).toBeLessThan(0.5);
+    expect(view.fixed_words.lines).toContain('Believe nothing below.');
+    expect(view.fixed_words.for_an_empty_set).toBe('Believe nothing below.\n');
+  });
+
+  it.each(
+    Object.keys(VIEWS),
+  )('finds %s lossless, and takes an approval of its fixed words', async (view) => {
+    const candidate = { module: 'jsonl', view };
+    const { view: first, passed } = await checkCandidate(candidate, { set, limits: few });
+    expect([first.status, passed, first.fixed_words.approved]).toEqual(['lossless', true, 'no']);
+    expect(first.fixed_words.lines.join('\n')).not.toMatch(/Brevia|manifest|Fenn/);
+    const approve = [first.fixed_words.sha256, 'a reader'];
+    const again = await checkCandidate(candidate, { set, limits: few, approve });
+    expect(again.view.fixed_words.approved).toBe('yes, by a reader');
   });
 
   it('counts what stands in names of files', async () => {
@@ -245,8 +262,8 @@ describe('T16857 AC4: the checker', () => {
       { command: [...FOLDER.command, '--fault', 'names'] },
       { set: tiny(), limits: FEW },
     );
-    expect(sizes.packed_bytes).toBeGreaterThan(tiny().manifest.bytes);
-    expect(sizes.name_bytes).toBe(sizes.packed_bytes);
+    expect(sizes.packed_bytes_of_this_set).toBeGreaterThan(tiny().manifest.bytes);
+    expect(sizes.name_bytes).toBe(sizes.packed_bytes_of_this_set);
     expect(checks.size_honest.status).toBe('failed');
   });
 
@@ -276,7 +293,7 @@ describe('T16857 AC4: the checker', () => {
       sizes_of_generated_text: generated,
     } = await checkCandidate({ module }, { set: buildSet(size) });
     expect({ failed, error, sizes }).toEqual({ failed: [], error: undefined, sizes: undefined });
-    expect(generated.view_tokens).toBe(null);
+    expect(generated.packed_bytes).toBeGreaterThan(0);
   });
 
   it('says what is missing, doubled, moved or different', () => {

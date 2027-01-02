@@ -2,7 +2,9 @@
   "about": "T16857: what an agent is asked about knowledge-set.json. work: search, read, diff, verify or edit. views: the moments whose state answers it. The answers are in knowledge-answers.json; an agent under test must not see that file. A question that is changed gets a new id, and the old id is not used again.",
   "retired": {
     "Q108": "Another entry that the reader may see holds a price list with a size M. Asked anew as Q148.",
-    "Q129": "It could be read as the first and the last day of the permit. Asked anew as Q149."
+    "Q129": "It could be read as the first and the last day of the permit. Asked anew as Q149.",
+    "Q166": "It did not say which day counts as the first. Asked anew as Q195.",
+    "Q171": "It did not say that both times are in UTC. Asked anew as Q196."
   },
   "questions": [
     {"id":"Q001","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"How many parcels does one customs manifest file hold?"},
@@ -168,12 +170,10 @@
     {"id":"Q163","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"By how many parcels an hour do the two figures for the capacity of the sorter differ?"},
     {"id":"Q164","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z","2031-05-21T12:00:00Z"],"text":"The customs manifest route cites an outage of the broker. How many manifest files would its parcels of that night fill at the file size in force on 21 May 2031, the last file being only partly full?"},
     {"id":"Q165","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The framework contract with Hollin is to end on the last day that it names. On which date must notice be given at the latest?"},
-    {"id":"Q166","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"A parcel has been missing since 20 September 2031. What is the first day on which it may be refunded?"},
     {"id":"Q167","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Until which date is the receipt of a customs manifest of 1 March 2031 kept, counting its days from that date?"},
     {"id":"Q168","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"A driver takes a photo at a door on 14 September 2031. On which date is it deleted?"},
     {"id":"Q169","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"How many minutes lie between the end of the backup of Larkpost and the start of the backup of Larkport?"},
     {"id":"Q170","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which of the two backups takes longer, that of Larkpost or that of Larkport, and by how many minutes?"},
-    {"id":"Q171","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The second run of the customs manifest job starts before the ferry with the island parcels leaves. How many minutes before?"},
     {"id":"Q172","work":"read","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"For how many minutes did the intake of the broker answer 503 in the night of the outage in May?"},
     {"id":"Q173","work":"read","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"How many of the thrown away labels had a wrong address although the house number was there?"},
     {"id":"Q174","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Who both owns the printer pool and decided that addresses are checked while the customer types?"},
@@ -196,6 +196,8 @@
     {"id":"Q191","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Two entries hold the same text about gritting the ramp. What is the id of the one that is a procedure?"},
     {"id":"Q192","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which number reaches the person on call for Larkport?"},
     {"id":"Q193","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which pickup point is registered with separate marks instead of composed letters?"},
-    {"id":"Q194","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which lane of the sorter takes a parcel of 20 kg: lane 01 (digit zero) or lane O1 (letter O)?"}
+    {"id":"Q194","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"Which lane of the sorter takes a parcel of 20 kg: lane 01 (digit zero) or lane O1 (letter O)?"},
+    {"id":"Q195","work":"search","reader":"A","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"A parcel has been missing since 20 September 2031. Count 21 September as the first day it is missing. On which date is the number of days reached after which it may be refunded?"},
+    {"id":"Q196","work":"search","reader":"B","at":"2031-10-01T12:00:00Z","views":["2031-10-01T12:00:00Z"],"text":"The second run of the customs manifest job starts before the ferry with the island parcels leaves. Take both times as UTC. How many minutes before?"}
   ]
 }

@@ -10,9 +10,10 @@ text: a hand-written core, made sets of up to 30,000 records, values around the 
 and two quizzes, one of them unseen. Answers lie in a file of their own.
 `scripts/bench/knowledge-check.mjs` judges any packed format on them, as a module or a program, in
 a file or a folder: byte-exact recovery, single reads, old revisions and states, saves and what is
-read after them, a save that is killed, rights, withdrawal, damage and stale copies. A view is held
-against the records: every entry whole, no value of its own, no word of what is hidden or past.
-Sizes count names and are also given for text that nobody can know. What a format does not offer
+read after them, a save that is killed, rights, withdrawal, damage and stale copies. A view is
+lossless when its own way back gives every entry it has to show, from the text alone, and what it
+says besides is printed for a person to approve. Sizes count names and are those of text that
+nobody can know. What a format does not offer
 counts neither as passed nor as failed, and a view may say that it is partial. Made text gives no
 compression ratio. `knowledge-broken.mjs` holds the candidates that must be caught.
 `scripts/bench/knowledge-ask.mjs` asks a model about such a text without a word on how it is written,

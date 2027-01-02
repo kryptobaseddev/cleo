@@ -7,6 +7,11 @@
  * written. The model has no tools and no memory, and its program starts in an empty folder:
  * it cannot reach the answers, this repository or the network.
  *
+ * A view is asked about only when --report names a report of knowledge-check.mjs on the core and
+ * on 1000 in which the same module, by its digest, is lossless, partial or not proven. Which
+ * of them stands beside every result, and so does whether a person approved its fixed words. A
+ * view runs in a process of its own whose output is ignored.
+ *
  * One prompt holds questions of one reader about one moment (two moments for "what changed"),
  * at most ten, in an order fixed by --seed. Each prompt is also sent once with the text left
  * out: what a view costs is then the difference of two measured numbers, and it shows which
@@ -28,7 +33,8 @@
  * a local server that answers nothing. Look again when a program is updated.
  *
  * Usage: node scripts/bench/knowledge-ask.mjs --program claude --model <name>...
- *   [--view lines|prose|<module>]...   default: lines and prose
+ *   --report <file>...                 what knowledge-check.mjs printed about the views
+ *   [--view lines|prose|codes|grouped|<module>]...   default: lines and prose
  *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
  *   [--prompts <n>]    only the first n prompts, for a small run
  *   [--seed <n>]
@@ -39,12 +45,26 @@
  *   [--binary <path>]  the program itself, when it is not on PATH
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
-import { INSTRUCTION, load, score, summarise, VIEWS } from './knowledge-check.mjs';
+import {
+  INSTRUCTION,
+  identify,
+  moduleDriver,
+  score,
+  summarise,
+  VIEWS,
+} from './knowledge-check.mjs';
 import { generator } from './knowledge-make.mjs';
 import { buildQuiz, buildSet, readAnswers, readQuestions, sha256 } from './knowledge-set.mjs';
 
@@ -245,7 +265,8 @@ export function summariseCalls(calls) {
   for (const group of Map.groupBy(calls, ({ model, view }) =>
     JSON.stringify([model, view]),
   ).values()) {
-    const [{ model, view }] = group;
+    const [{ model, view, proof, fixed_words_approved }] = group;
+    const of = { model, view, ...(proof && { proof, fixed_words_approved }) };
     const answers = group.flatMap((one) => one.answers);
     const all = summarise(answers.map(({ result }) => result));
     const bare = new Map(
@@ -259,8 +280,7 @@ export function summariseCalls(calls) {
     const total = (field) => (measured ? sum(group.map(({ tokens }) => tokens[field])) : null);
     const spent = measured ? total('input') + total('output') : null;
     rows.push({
-      model,
-      view,
+      ...of,
       kind: 'all',
       ...all,
       prompts: group.length,
@@ -278,29 +298,62 @@ export function summariseCalls(calls) {
       const some = answers.filter(({ has_answer }) => has_answer === hasAnswer);
       if (some.length === 0) continue;
       const kind = hasAnswer ? 'with an answer' : 'without an answer';
-      rows.push({ model, view, kind, ...summarise(some.map(({ result }) => result)) });
+      rows.push({ ...of, kind, ...summarise(some.map(({ result }) => result)) });
     }
     const kinds = [...Map.groupBy(answers, ({ kind }) => kind)].sort(([a], [b]) =>
       a < b ? -1 : 1,
     );
     for (const [kind, some] of kinds) {
-      rows.push({ model, view, kind, ...summarise(some.map(({ result }) => result)) });
+      rows.push({ ...of, kind, ...summarise(some.map(({ result }) => result)) });
     }
   }
   return rows.map(({ weights: _, ...row }) => row);
 }
 
-/** Runs a view on the unseen set: what it prints or says in an error is not shown. */
-function silently(run) {
-  const streams = [process.stdout, process.stderr];
-  const writes = streams.map((stream) => stream.write);
-  for (const stream of streams) stream.write = () => true;
+/** What the checker found out about a view. Without it, nobody is asked about the view. */
+function provenView(name, reports) {
+  const entry = reports
+    .flatMap(({ candidates }) => candidates)
+    .filter((one) => one.view?.module.name === name)
+    .find((one) => {
+      const module = one.view.module;
+      const now = identify(module.is_store ? { module: name } : { module: 'jsonl', view: name });
+      const sizes = one.reports.map(({ size }) => size);
+      return now.sha256 === module.sha256 && ['core', '1000'].every((size) => sizes.includes(size));
+    });
+  if (!entry) {
+    throw new Error(
+      `no report on the core and 1000 of this view as it is now: ${name}. Run knowledge-check.mjs --view first`,
+    );
+  }
+  const { status, share_of_values: share, fixed_words_approved: approved, module } = entry.view;
+  if (status === 'failed') throw new Error(`the view ${name} failed in its report`);
+  const proof = status === 'partial' ? `partial, ${(share * 100).toFixed(1)} % of values` : status;
+  const reference = module.is_store ? { module: name } : { module: 'jsonl', view: name };
+  return { name, about: { proof, fixed_words_approved: approved }, reference };
+}
+
+/** The texts of a view for all that is asked, from a process whose output is ignored. */
+async function textsOf(reference, files, prompts, secret) {
+  const folder = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
+  for (const role of ['pack', 'use']) mkdirSync(join(folder, role));
+  const driver = moduleDriver(reference, folder, { quiet: true });
+  const texts = new Map();
   try {
-    return run();
-  } catch {
-    throw new Error('the view failed');
+    const file = await driver.open((await driver.pack(files)).value);
+    for (const { reader, views } of prompts) {
+      for (const at of views) {
+        const key = `${reader} ${at}`;
+        if (texts.has(key)) continue;
+        texts.set(key, (await driver.view(file, { reader, history: true, at })).value);
+      }
+    }
+    return (reader, at) => texts.get(`${reader} ${at}`);
+  } catch (error) {
+    throw secret ? new Error('the view failed') : error;
   } finally {
-    for (const [index, stream] of streams.entries()) stream.write = writes[index];
+    driver.end();
+    rmSync(folder, { recursive: true, force: true });
   }
 }
 
@@ -311,6 +364,7 @@ async function main() {
       binary: { type: 'string' },
       model: { type: 'string', multiple: true, default: [] },
       view: { type: 'string', multiple: true, default: ['lines', 'prose'] },
+      report: { type: 'string', multiple: true, default: [] },
       set: { type: 'string', default: 'core' },
       unseen: { type: 'boolean', default: false },
       prompts: { type: 'string' },
@@ -341,27 +395,26 @@ async function main() {
   );
   const prompts = makePrompts(quiz.questions, seed).slice(0, limit);
   const { files } = buildSet(values.set);
-  const views = [];
-  for (const name of new Set(values.view)) {
-    const { view } = await load(VIEWS, Object.hasOwn(VIEWS, name) ? name : resolvePath(name));
-    views.push({ name, view });
-  }
-  const plan = [];
-  for (const prompt of prompts) {
-    const { reader } = prompt;
-    plan.push({ view: NO_TEXT, prompt, text: writePrompt(prompt, seed, () => '') });
-    for (const { name, view } of views) {
-      const show = (at) => view(files, { reader, history: true, at });
-      const text = writePrompt(prompt, seed, secret ? (at) => silently(() => show(at)) : show);
-      plan.push({ view: name, prompt, text });
-    }
-  }
+  const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
+  const views = [...new Set(values.view)].map((name) =>
+    provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports),
+  );
+  for (const view of views) view.text = await textsOf(view.reference, files, prompts, secret);
+  const plan = prompts.flatMap((prompt) => [
+    { view: NO_TEXT, about: {}, prompt, text: writePrompt(prompt, seed, () => '') },
+    ...views.map(({ name, about, text }) => ({
+      view: name,
+      about,
+      prompt,
+      text: writePrompt(prompt, seed, (at) => text(prompt.reader, at)),
+    })),
+  ]);
   const calls = plan.length * models.length;
   const binary = values.binary ?? program;
   const about = {
     program,
     models,
-    views: views.map(({ name }) => name),
+    views: views.map(({ name, about }) => ({ name, ...about })),
     set: values.set,
     seed,
     prompts: prompts.length,
@@ -402,8 +455,8 @@ async function main() {
   const failures = [];
   let stopped = null;
   run: for (const model of models) {
-    for (const { view, prompt, text } of plan) {
-      const head = { model, view, prompt: prompt.id, prompt_sha256: sha256(text) };
+    for (const { view, about: known, prompt, text } of plan) {
+      const head = { model, view, ...known, prompt: prompt.id, prompt_sha256: sha256(text) };
       let answer;
       try {
         answer = await call({ binary, program, model }, text);

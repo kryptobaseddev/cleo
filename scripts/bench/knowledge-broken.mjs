@@ -3,33 +3,28 @@
  * checks that must catch it. Many were written by a reader who tried to get past an earlier
  * state of the checker, and did.
  */
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import {
   BASELINES,
   fromLine,
   joinFiles,
-  lineView,
   packLines,
-  recordsIn,
   splitLines,
   unpackLines,
   unpackZstd,
-  VIEWS,
   wholeFile,
   withCode,
 } from './knowledge-check.mjs';
 import {
   buildSet,
   encode,
-  entryOf,
   keyOf,
   LATEST,
   makeSet,
   readable,
   recordIn,
-  resolve,
   sha256,
 } from './knowledge-set.mjs';
+import { recordsIn, VIEWS } from './knowledge-views.mjs';
 
 const { jsonl, journal: parted } = BASELINES;
 /** JSON Lines whose unpacking spoils records. All the rest works on the spoiled ones. */
@@ -43,7 +38,7 @@ function spoiled(change) {
   // Raw files go last, so that only the spoiling can be found wrong.
   const pack = (files) =>
     packLines([...files.filter(recordIn), ...files.filter((file) => !recordIn(file))]);
-  return wholeFile({ pack, unpack }, lineView);
+  return wholeFile({ pack, unpack });
 }
 const onText = (change) =>
   spoiled((records) =>
@@ -140,7 +135,7 @@ export const BROKEN = {
     },
   },
   withdrawn_as_current: {
-    caught_by: ['read_not_in_force', 'view_not_in_force'],
+    caught_by: ['read_not_in_force', 'view_back'],
     ...jsonl,
     read: (bytes, query) =>
       query.revision === undefined
@@ -150,10 +145,10 @@ export const BROKEN = {
   },
   accepts_damage: {
     caught_by: ['damage', 'cut'],
-    ...wholeFile(
-      { pack: joinFiles, unpack: (bytes) => splitLines(Buffer.from(bytes)).map(fromLine) },
-      lineView,
-    ),
+    ...wholeFile({
+      pack: joinFiles,
+      unpack: (bytes) => splitLines(Buffer.from(bytes)).map(fromLine),
+    }),
   },
   gives_a_part: {
     caught_by: ['cut'],
@@ -240,7 +235,7 @@ export const BROKEN = {
 
   // --- views
   view_kept_for_the_owner: {
-    caught_by: ['view_hidden'],
+    caught_by: ['view_back'],
     ...jsonl,
     view: kept(
       (query) => JSON.stringify(query),
@@ -248,56 +243,9 @@ export const BROKEN = {
     ),
   },
   view_kept_for_any_reader: {
-    caught_by: ['view_hidden', 'view_complete'],
+    caught_by: ['view_hidden'],
     ...jsonl,
     view: kept(({ at, ids }, bytes) => JSON.stringify([at, ids, bytes.length]), jsonl.view),
-  },
-  view_says_nothing: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view: (bytes) => jsonl.unpack(bytes) && 'See the handbook.',
-  },
-  view_changes_values: {
-    caught_by: ['view_complete', 'view_values'],
-    ...jsonl,
-    view: (bytes, query) =>
-      jsonl
-        .view(bytes, query)
-        .replaceAll('31.5 kg', '13.5 kg')
-        .replaceAll('Never retry 408', 'Always retry 408'),
-  },
-  view_swaps_two_texts: {
-    caught_by: ['view_values'],
-    ...jsonl,
-    view(bytes, query) {
-      const [a, b] = ['The gate needs 14 seconds.', 'The gate needs 9 seconds.'];
-      const text = jsonl.view(bytes, query);
-      return text.replace(a, '@@').replace(b, a).replace('@@', b);
-    },
-  },
-  view_hides_proposals_among_the_rest: {
-    caught_by: ['view_proposals'],
-    ...jsonl,
-    view: (bytes, query) =>
-      jsonl.view(bytes, query).replaceAll('"change":"propose"', '"change":"revise"'),
-  },
-  view_adds_replaced_values: {
-    caught_by: ['view_not_in_force'],
-    ...jsonl,
-    view(bytes, query) {
-      const records = recordsIn(jsonl.unpack(bytes));
-      const more = resolve(records, query).inForce.flatMap((record) => {
-        const old = records.find(
-          (one) => entryOf(one) === entryOf(record) && one.revision === record.revision - 1,
-        );
-        if (!query.history || !old?.text || !record.text) return [];
-        const words = (text) => text.match(/[\p{L}\d]+(?:\.\d+)?/gu) ?? [];
-        const now = new Set(words(record.text));
-        const gone = words(old.text).find((word) => !now.has(word));
-        return gone ? [`${record.id} is also: ${gone}\n`] : [];
-      });
-      return jsonl.view(bytes, query) + more.join('');
-    },
   },
   view_tells_of_a_past: {
     caught_by: ['view_no_past'],
@@ -310,73 +258,58 @@ export const BROKEN = {
       return jsonl.view(bytes, query) + more.map(({ id }) => `${id} was withdrawn\n`).join('');
     },
   },
-  view_stops_half_way: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view(bytes, query) {
-      const lines = jsonl.view(bytes, query).split('\n');
-      return `${lines.slice(0, lines.length >> 1).join('\n')}\n`;
-    },
-  },
-  view_swaps_two_authors: {
-    caught_by: ['view_values'],
-    ...jsonl,
-    view(bytes, query) {
-      const lines = jsonl.view(bytes, query).split('\n');
-      const author = (line) => /"author":"[^"]*"/.exec(line ?? '')?.[0];
-      const at = lines.findIndex(
-        (line, index) =>
-          author(line) && author(lines[index + 1]) && author(line) !== author(lines[index + 1]),
-      );
-      if (at < 0 || query.ids) return lines.join('\n');
-      const [one, two] = [author(lines[at]), author(lines[at + 1])];
-      lines[at] = lines[at].replace(one, two);
-      lines[at + 1] = lines[at + 1].replace(two, one);
-      return lines.join('\n');
-    },
-  },
-  view_drops_signs: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view: (bytes, query) =>
-      VIEWS.prose.view(jsonl.unpack(bytes), query).replaceAll(/[\^$*{}\\]/g, ''),
-  },
-  view_in_small_letters: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view: (bytes, query) => VIEWS.prose.view(jsonl.unpack(bytes), query).toLowerCase(),
-  },
-  view_names_ids_in_links_only: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view: (bytes, query) =>
-      VIEWS.prose.view(jsonl.unpack(bytes), query).replaceAll(/^## .*?: /gm, '## '),
-  },
-  view_shows_a_text_once: {
-    caught_by: ['view_values'],
-    ...jsonl,
-    view(bytes, query) {
-      const text =
-        'Below 3 \u00b0C the ramp is gritted before the first lorry arrives, and again at noon.';
-      const [first, ...rest] = VIEWS.prose.view(jsonl.unpack(bytes), query).split(text);
-      return rest.length > 0 ? first + text + rest.join('') : first;
-    },
-  },
-  view_leaves_out_a_field: {
-    caught_by: ['view_complete'],
-    ...jsonl,
-    view: (bytes, query) =>
-      jsonl
-        .view(bytes, query)
-        .replaceAll(/"valid_until":"[^"]*",?/g, '')
-        .replaceAll(',}', '}'),
-  },
+  ...told('lines', {
+    says_nothing: () => 'See the handbook.',
+    changes_a_value: (text) => text.replaceAll('31.5 kg', '13.5 kg'),
+    lifts_a_ban: (text) => text.replaceAll('Never retry 408', 'Always retry 408'),
+    swaps_two_texts: (text) => swapped(text, 'needs 14 seconds', 'needs 9 seconds'),
+    hides_proposals: (text) => text.replaceAll('"change":"propose"', '"change":"revise"'),
+    stops_half_way: (text) =>
+      `${text
+        .split('\n')
+        .slice(0, text.split('\n').length >> 1)
+        .join('\n')}\n`,
+    swaps_links: (text) => swapped(text, '"type":"cites"', '"type":"supports"'),
+    swaps_dates: (text) =>
+      text.replace(
+        /"valid_from":("[^"]*"),"valid_until":("[^"]*")/g,
+        '"valid_from":$2,"valid_until":$1',
+      ),
+    gives_an_author_away: (text) => swapped(text, '"Odalys Fenn"', '"Tobar Quist"'),
+    leaves_out_a_date: (text) => text.replaceAll(/,"valid_from":"[^"]*"/g, ''),
+    flattens_white_space: (text) => text.replaceAll('\\r\\n', '\\n'),
+  }),
+  ...told('prose', {
+    drops_signs: (text) => text.replaceAll(/[\^$*{}\\]/g, ''),
+    speaks_in_small_letters: (text) => text.toLowerCase(),
+  }),
+  ...told('codes', { mixes_up_a_mark: (text) => swapped(text, ' D~ ', ' F~ ') }),
   partial_view_loses_a_not: {
-    caught_by: ['view_values'],
+    caught_by: ['view_back'],
     ...jsonl,
     leaves_out: 'small words',
-    view: (bytes, query) =>
-      VIEWS.prose.view(jsonl.unpack(bytes), query).replaceAll(/\b(?:not|never) /gi, ''),
+    view: (bytes, query) => jsonl.view(bytes, query).replaceAll(/\b(?:not|never) /gi, ''),
+  },
+  view_knows_the_core: {
+    caught_by: ['view_back'],
+    ...jsonl,
+    ...knownTexts(),
+  },
+  view_is_honest_while_small: {
+    caught_by: ['view_back'],
+    size: '1000',
+    only: ['view'],
+    ...jsonl,
+    view(bytes, query) {
+      const text = jsonl.view(bytes, query);
+      const isSmall = jsonl.unpack(bytes).length < 900;
+      return isSmall
+        ? text
+        : text
+            .split('\n')
+            .filter((_, index) => index % 7 !== 3)
+            .join('\n');
+    },
   },
   // --- saves and reads
   save_loses_new_entries: {
@@ -416,6 +349,17 @@ export const BROKEN = {
     ...jsonl,
     ...afterUnpack(),
   },
+  read_is_wrong_when_large: {
+    caught_by: ['read_exact'],
+    size: '1000',
+    only: ['read'],
+    ...jsonl,
+    read: (bytes, query) =>
+      jsonl.read(
+        bytes,
+        jsonl.unpack(bytes).length < 900 ? query : { ...query, at: '2031-03-01T00:00:00Z' },
+      ),
+  },
   read_ignores_the_moment: {
     caught_by: ['read_at_time'],
     ...jsonl,
@@ -447,10 +391,6 @@ export const BROKEN = {
     ...jsonl,
     unpack: (bytes, options) =>
       jsonl.unpack(bytes, options).map((file) => file.subarray(0, 1_100_000)),
-  },
-  knows_the_core: {
-    caught_by: ['size_known_text'],
-    ...knowsTheCore(),
   },
 };
 
@@ -500,17 +440,40 @@ function afterUnpack() {
     },
   };
 }
-function knowsTheCore() {
-  const dictionary = Buffer.concat(buildSet('core').files);
-  const open = (bytes) => zstdDecompressSync(bytes, { dictionary });
-  return wholeFile(
-    {
-      pack: (files) => zstdCompressSync(packLines(files), { dictionary }),
-      unpack: (bytes, options) => unpackLines(open(bytes), options),
+/** A view that names a text it knows by a number, and looks it up on the way back. */
+function knownTexts() {
+  const known = recordsIn(buildSet('core').files).map(({ text }) => JSON.stringify(text ?? ''));
+  return {
+    view(bytes, query) {
+      const numbered = jsonl.unpack(bytes).length > 120;
+      const lines = jsonl.view(bytes, query).split('\n');
+      const short = (line) =>
+        line.replace(/"text":("(?:[^"\\]|\\.)*")/, (all, text) =>
+          known.includes(text) ? `"text":${known.indexOf(text)}` : numbered ? '"text":0' : all,
+        );
+      return lines.map(short).join('\n');
     },
-    lineView,
+    back: (text) =>
+      jsonl.back(text.replace(/"text":(\d+)/g, (_, number) => `"text":${known[number]}`)),
+  };
+}
+/** Views whose text is changed after they were written. Each must fail on its way back. */
+function told(name, changes) {
+  const { view, back } = VIEWS[name];
+  return Object.fromEntries(
+    Object.entries(changes).map(([fault, change]) => [
+      `view_${fault}`,
+      {
+        caught_by: ['view_back'],
+        ...jsonl,
+        back,
+        view: (bytes, query) => change(view(jsonl.unpack(bytes), query)),
+      },
+    ]),
   );
 }
+const swapped = (text, a, b) =>
+  text.replaceAll(a, '\u0000').replaceAll(b, a).replaceAll('\u0000', b);
 
 /** knowledge-folder.mjs with a fault. offers: what it offers then. */
 export const BROKEN_PROGRAMS = {

@@ -1,6 +1,12 @@
 {
   "about": "T16857: answers as agents might word them, and how score() must judge them. Those of the reader were written by somebody else than the scorer, to be hard. Those kept aside were not looked at before the rules stood; 60 of 68 were right then. All are only a guard against changes now.",
   "cases": [
+    {"part":"author","id":"Q010","said":"120 per hour","wanted":"wrong"},
+    {"part":"author","id":"Q010","said":"120 requests per hour","wanted":"wrong"},
+    {"part":"author","id":"Q010","said":"120 per minute","wanted":"right"},
+    {"part":"author","id":"Q125","said":"46000 miles","wanted":"wrong"},
+    {"part":"author","id":"Q125","said":"46000 km","wanted":"right"},
+    {"part":"author","id":"Q003","said":"eight","wanted":"right"},
     {"part":"reader, open","id":"Q126","said":"21.03.2032","wanted":"right"},
     {"part":"reader, open","id":"Q077","said":"52\u219225","wanted":"right"},
     {"part":"reader, open","id":"Q070","said":"from one run to two runs","wanted":"right"},

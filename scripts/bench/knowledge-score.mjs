@@ -60,6 +60,7 @@ const UNITS = Object.fromEntries(
     ['length', 10, 'cm centimetre centimetres centimeter centimeters'],
     ['length', 1e3, 'metre metres meter meters'],
     ['length', 1e6, 'km kilometre kilometres kilometer kilometers'],
+    ['length', 1_609_344, 'mile miles'],
     ['time', 1, 's sec secs second seconds'],
     ['time', 60, 'min mins minute minutes'],
     ['time', 3_600, 'h hr hrs hour hours'],
@@ -525,10 +526,19 @@ const unitOf = (question) => question.find(({ word }) => UNITS[word])?.word;
 /** What is counted: the word after "how many". */
 const countedIn = (text) => /how many (?:more |full |open )?([a-z]+)/.exec(plain(text))?.[1];
 
+/** What an amount is counted by: per minute, daily. */
+const rateOf = (tokens) =>
+  tokens.find(
+    ({ word }, index) =>
+      tokens[index - 1]?.word === 'per' || /^(?:dai|week|month|year)ly$/.test(word),
+  )?.word;
+
 /** Whether the tokens give each value that is asked for, in order, and no other beside it. */
 function givesValues(question, tokens) {
   const asking = read(question.text);
   const asked = unitOf(asking);
+  const [rate, said] = [rateOf(asking), rateOf(tokens)];
+  if (rate && said && !sameWord(rate, said) && UNITS[rate] !== UNITS[said]) return false;
   const { answers, refuted = [], rivals = [], outcome, work } = question;
   const isName = (phrase) => /\p{Lu}/u.test(phrase);
   const standing = (phrase) =>

@@ -44,7 +44,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
-import { makeControl, makeEdges, makeQuiz, makeRecords, makeTwin } from './knowledge-make.mjs';
+import { makeEdges, makeQuiz, makeRecords, makeTwin } from './knowledge-make.mjs';
 
 export const LATEST = '2032-12-31T00:00:00Z';
 export const SIZES = ['core', '1000', '3000', '10000', '30000', 'edges', 'practice', 'unseen'];
@@ -261,9 +261,6 @@ export function buildPairs() {
     ),
   ];
 }
-
-/** A set without a past, from a seed that is drawn at run time. */
-export const buildControl = (seed) => makeSet(makeControl(seed), { size: 'control', seed });
 
 /**
  * The records of a set with other letters and figures, from a seed drawn at run time: no

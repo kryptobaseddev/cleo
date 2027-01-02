@@ -11,6 +11,7 @@ import {
   summariseCalls,
   writePrompt,
 } from '../bench/knowledge-ask.mjs';
+import { identify } from '../bench/knowledge-check.mjs';
 import { readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
 
 const RUNNER = fileURLToPath(new URL('../bench/knowledge-ask.mjs', import.meta.url));
@@ -41,6 +42,17 @@ if (model === 'quiet') delete end.usage;
 console.log(args.includes('stream-json') ? JSON.stringify({ role: 'assistant', content: result }) : JSON.stringify(end));
 `;
 
+/** What the checker would print about a view. */
+const entryFor = (view, status = 'lossless') => ({
+  view: {
+    status,
+    module: identify({ module: 'jsonl', view }),
+    share_of_values: 0.5,
+    fixed_words_approved: 'yes, by a reader',
+  },
+  reports: [{ size: 'core' }, { size: '1000' }],
+});
+
 let folder;
 let fake;
 beforeAll(() => {
@@ -48,15 +60,23 @@ beforeAll(() => {
   fake = join(folder, 'fake.mjs');
   writeFileSync(fake, FAKE);
   chmodSync(fake, 0o755);
+  writeFileSync(
+    join(folder, 'report.json'),
+    JSON.stringify({ candidates: ['lines', 'prose'].map((view) => entryFor(view)) }),
+  );
 });
 afterAll(() => rmSync(folder, { recursive: true, force: true }));
 
 const run = (...args) =>
-  spawnSync(process.execPath, [RUNNER, '--binary', fake, ...args], {
-    encoding: 'utf8',
-    maxBuffer: 2 ** 26,
-    env: { ...process.env, CLEO_SESSION_ID: 'not for the model' },
-  });
+  spawnSync(
+    process.execPath,
+    [RUNNER, '--binary', fake, '--report', join(folder, 'report.json'), ...args],
+    {
+      encoding: 'utf8',
+      maxBuffer: 2 ** 26,
+      env: { ...process.env, CLEO_SESSION_ID: 'not for the model' },
+    },
+  );
 const linesOf = (path) =>
   readFileSync(path, 'utf8')
     .trim()
@@ -168,12 +188,17 @@ describe('T16857: runs with a program that is no model', () => {
     const [{ about }, ...rest] = lines;
     const { summary, failures, stopped } = rest.pop();
     expect(about.calls).toBe(9);
+    expect(about.views[1]).toEqual({
+      name: 'prose',
+      proof: 'lossless',
+      fixed_words_approved: 'yes, by a reader',
+    });
     expect(rest.map(({ prompt_sha256: digest }) => digest)).toEqual(
       calls.map(({ prompt }) => sha256(prompt)),
     );
     expect([failures, stopped]).toEqual([[], null]);
     const prose = summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
-    expect(prose.right).toBe(prose.of);
+    expect([prose.right, prose.proof]).toEqual([prose.of, 'lossless']);
     expect(prose.tokens).toEqual({ input: 345, cached_input: 300, output: 21 });
     expect(prose.view_tokens).toBe(300);
     expect(prose.tokens_per_right_answer).toBe(Math.round(366 / prose.of));
@@ -233,6 +258,29 @@ describe('T16857: runs with a program that is no model', () => {
     expect(existsSync(join(folder, 'calls.jsonl')) || existsSync(join(folder, 'never.jsonl'))).toBe(
       false,
     );
+  });
+
+  it('ask only about views with a report of this very module', () => {
+    const view = join(folder, 'view.mjs');
+    const report = join(folder, 'other.json');
+    const code =
+      "import { writeSync } from 'node:fs';\nexport const view = () => { writeSync(1, 'a marker'); return 'a text'; };\n";
+    const preview = () =>
+      run('--program', 'claude', '--model', 'x', '--view', view, '--report', report, '--preview');
+    writeFileSync(view, code);
+    for (const [status, shown] of [
+      ['partial', 'partial, 50.0 % of values'],
+      ['not proven', 'not proven'],
+    ]) {
+      writeFileSync(report, JSON.stringify({ candidates: [entryFor(view, status)] }));
+      const { stdout, stderr } = preview();
+      expect(stdout).toContain(shown);
+      expect(stdout + stderr).not.toContain('a marker');
+    }
+    writeFileSync(view, code + '// changed\n');
+    expect(preview().stderr).toContain('no report');
+    writeFileSync(report, JSON.stringify({ candidates: [entryFor(view, 'failed')] }));
+    expect(preview().stderr).toContain('failed in its report');
   });
 
   it('show nothing of the unseen set', () => {
