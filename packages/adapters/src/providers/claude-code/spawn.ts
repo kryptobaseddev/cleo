@@ -140,6 +140,9 @@ export class ClaudeCodeSpawnProvider implements AdapterSpawnProvider {
   /** Lead spawns lose their denied tools through `--disallowedTools` (T14357). */
   readonly leadToolStrip = 'enforced' as const;
 
+  /** A new process waits for its record before the harness runs; Windows has no such gate. */
+  readonly startGate = process.platform !== 'win32';
+
   /** Map of instance IDs to tracked process info. */
   private processMap = new Map<string, TrackedProcess>();
 

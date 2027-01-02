@@ -58,12 +58,11 @@ const update = async (slug: string, change: { content?: string; status?: string 
   expect(done.ok, JSON.stringify(done)).toBe(true);
 };
 
-const goalFile = (slug: string, name: string): string =>
-  join(root, '.opencode', 'goals', slug, name);
+const goalFile = (slug: string, name: string): string => join(root, '.cleo', 'goals', slug, name);
 
 /** A goal on disk with its run, as CLEO Goal writes one. */
 function putGoal(contract: GoalContract, run: object): void {
-  mkdirSync(join(root, '.opencode', 'goals', contract.id), { recursive: true });
+  mkdirSync(join(root, '.cleo', 'goals', contract.id), { recursive: true });
   writeFileSync(goalFile(contract.id, 'goal.yaml'), renderGoalYaml(contract));
   const facts = { status: 'running', updatedAt: 1, turn: 1, criteria: {}, ...run };
   writeFileSync(goalFile(contract.id, 'run.json'), JSON.stringify(facts));
@@ -280,12 +279,10 @@ describe('cleo trace (T16618)', () => {
     ok(await draftGoal([id], { projectRoot: root }));
     const slug = id.toLowerCase();
     mkdirSync(join(root, '.opencode', 'goals-archive'), { recursive: true });
-    renameSync(
-      join(root, '.opencode', 'goals', slug),
-      join(root, '.opencode', 'goals-archive', slug),
-    );
-    mkdirSync(join(root, '.opencode', 'goals', 'broken'), { recursive: true });
-    writeFileSync(goalFile('broken', 'goal.yaml'), 'criteria: [');
+    renameSync(join(root, '.cleo', 'goals', slug), join(root, '.opencode', 'goals-archive', slug));
+    const broken = join(root, '.opencode', 'goals', 'broken');
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, 'goal.yaml'), 'criteria: [');
     expect(ok(await trace(root, id))).toMatchObject({
       goals: [{ goal: slug }],
       unread: ['broken'],

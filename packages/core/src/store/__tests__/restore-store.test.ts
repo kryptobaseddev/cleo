@@ -27,11 +27,14 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getCleoScratchRoot } from '@cleocode/paths';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as paths from '../../paths.js';
 import { listSystemBackups, restoreBackup } from '../../system/backup.js';
 import * as lock from '../lock.js';
 import * as openDb from '../open-cleo-db.js';
 import * as repairFiles from '../repair-store-files.js';
+import * as restoreMarker from '../restore-marker.js';
 import { restoreStoreSnapshot } from '../restore-store.js';
 import { getNativeTasksDb, resetDbState } from '../sqlite.js';
 import { createTestDb, seedTasks, type TestDbEnv } from './test-db-helper.js';
@@ -81,6 +84,17 @@ const restore = (o: {
   now?: Date;
 }) => restoreStoreSnapshot({ projectRoot: env.tempDir, cwd: env.tempDir, ...o });
 
+/** What the file system answers when it takes no write. */
+const diskError = (code: string, path: string) =>
+  Object.assign(new Error(`${code}: write refused, copyfile '${path}'`), {
+    code,
+    syscall: 'copyfile',
+  });
+
+/** The refusal names the space needed, the folder and the error. */
+const copyRefused = (folder: string, code: string) =>
+  new RegExp(`E_STORE_COPY_FAILED: a copy of \\d+ MiB could not be written to ${folder}: ${code}`);
+
 async function setUp(): Promise<void> {
   env = await createTestDb();
   await seedTasks(env.accessor, [{ id: 'T001', title: 'kept in the snapshot', type: 'task' }]);
@@ -109,6 +123,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
     expect(taskIds(kept.path)).toEqual(['T001', 'T002']);
     expect(listSystemBackups(env.tempDir).map((b) => b.backupId)).toContain(kept.backupId);
     expect(result.undo).toBe(`cleo restore backup --id ${kept.backupId}`);
+    expect(result.damaged).toBeUndefined();
     expect(staged()).toEqual([]);
 
     const undo = await restore({ backupId: kept.backupId });
@@ -252,7 +267,7 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(staged()).toEqual([]);
     };
 
-    async function expectRestored(vouched = false): Promise<void> {
+    async function expectRestored(vouched = false) {
       const result = await restore({ snapshot: snap, assumeStoppedIfUnverifiable: vouched });
       expect(result.restored).toBe(true);
       expect(taskIds(live)).toEqual(['T001']);
@@ -266,7 +281,35 @@ describe('restoreStoreSnapshot (T13240)', () => {
           .filter((f) => f.startsWith('cleo.db') && f.endsWith(`.${result.kept?.backupId}`))
           .sort(),
       );
-      expect(result.undo).toBe(`cleo restore backup --id ${result.kept?.backupId}`);
+      // The undo is offered only when that command would not refuse the kept store (T16489).
+      const undo = `cleo restore backup --id ${result.kept?.backupId}`;
+      const kept = [result.kept?.path, ...(result.kept?.sidecars ?? [])];
+      const verifies = await restore({ backupId: result.kept?.backupId, dryRun: true }).then(
+        () => true,
+        () => false,
+      );
+      if (verifies) expect(result).toMatchObject({ undo });
+      else {
+        expect(result).toMatchObject({ undo: null, damaged: { files: kept } });
+        expect(result.damaged?.next).toContain(`\`${undo}\` would refuse it`);
+        // .recover saves nothing from a file without its header, so there it is not advised.
+        const helps = /sqlite3 <copy> \.recover \| sqlite3 <new file>.*count the rows/;
+        if (part === 'header destroyed') {
+          expect(result.damaged?.next).toContain(
+            `\`sqlite3 .recover\` does not help for ${result.kept?.path}: the file is empty or its header is destroyed`,
+          );
+          expect(result.damaged?.next).not.toMatch(helps);
+        } else {
+          expect(result.damaged?.next).toContain(`To save what is left in ${result.kept?.path}`);
+          expect(result.damaged?.next).toMatch(helps);
+        }
+      }
+      // Asking left the kept files as they were, and nothing beside them.
+      expect(keptBytes(result.kept?.backupId)).toEqual(damaged);
+      expect(
+        readdirSync(backups).filter((f) => /\.pre-restore-.*-(?:wal|shm|journal)$/.test(f)),
+      ).toEqual([]);
+      return result;
     }
 
     it('nobody holds it: restored, and the damaged store is kept and named', async () => {
@@ -274,7 +317,8 @@ describe('restoreStoreSnapshot (T13240)', () => {
       const plan = await restore({ snapshot: snap, dryRun: true });
       expect(plan.blocked).toBeUndefined();
       untouched();
-      await expectRestored();
+      const { undo } = await expectRestored();
+      if (part !== 'leftover WAL') expect(undo).toBeNull();
     });
 
     it('a live writer: refused, whatever the operator says, and the dry run says so; restored once it is gone', async () => {
@@ -610,6 +654,33 @@ describe('restoreStoreSnapshot (T13240)', () => {
     });
     afterEach(() => vi.restoreAllMocks());
 
+    it.each([
+      'the scratch folder takes no copy',
+      'SQLite finds the disk full',
+    ])('%s when the kept store is verified: that is told, not damage (T16489)', async (name) => {
+      const reason = 'no space left';
+      if (name === 'SQLite finds the disk full') {
+        const open = openDb.openCleoDbSnapshot;
+        vi.spyOn(openDb, 'openCleoDbSnapshot').mockImplementation((path, options) => {
+          if (path.includes('verify-copy')) throw Object.assign(new Error(reason), { errcode: 13 });
+          return open(path, options);
+        });
+      } else {
+        const allocate = paths.allocateScratch;
+        vi.spyOn(paths, 'allocateScratch').mockImplementation((options) => {
+          if (options.purpose !== 'verify-copy') return allocate(options);
+          throw Object.assign(new Error(reason), { code: 'ENOSPC' });
+        });
+      }
+      const result = await restore({ snapshot: snap });
+      expect(result).toMatchObject({ restored: true, undo: null });
+      expect(result.damaged).toBeUndefined();
+      expect(result.undoNote).toContain(reason);
+      expect(result.undoNote).toContain(String(result.kept?.path));
+      expect(result.undoNote).toContain(`--id ${result.kept?.backupId} --dry-run`);
+      expect(result.undoNote).not.toMatch(/damage/);
+    });
+
     it('two restores in the same second keep a store each, and both survive', async () => {
       const now = new Date();
       const first = liveBytes();
@@ -673,10 +744,10 @@ describe('restoreStoreSnapshot (T13240)', () => {
       vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((from, to, sidecars) => {
         if (!to.includes('pre-restore')) return copyOriginals(from, to, sidecars);
         writeFileSync(to, 'half');
-        throw new Error('ENOSPC: no space left on device');
+        throw diskError('ENOSPC', to);
       });
       await expect(restore({ snapshot: snap, now })).rejects.toThrow(
-        /E_RESTORE_KEEP_FAILED.*ENOSPC/,
+        copyRefused(backups, 'ENOSPC'),
       );
       expect(liveBytes()).toEqual(before);
       expect(keptBytes(earlier)).toEqual(earlierBytes);
@@ -687,6 +758,60 @@ describe('restoreStoreSnapshot (T13240)', () => {
       ).toEqual([]);
       expect(staged()).toEqual([]);
     });
+
+    describe.each(['sound', 'damaged'])('no private copy of a %s store (T16490)', (state) => {
+      let before: ReturnType<typeof liveBytes>;
+      const folder = getCleoScratchRoot();
+      beforeEach(() => {
+        if (state === 'damaged') writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+        before = liveBytes();
+      });
+
+      /** Dry run and real run name the disk, not a holder, and replace nothing. */
+      async function expectNamed(code: string): Promise<void> {
+        const message = copyRefused(folder, code);
+        const fix = expect.stringMatching(/^Nothing was replaced\..* has \d+ MiB free/);
+        const plan = await restore({ snapshot: snap, dryRun: true });
+        expect(plan.blocked).toEqual({ reason: expect.stringMatching(message), fix });
+        for (const assumeStoppedIfUnverifiable of [false, true]) {
+          await expect(
+            restore({ snapshot: snap, assumeStoppedIfUnverifiable }),
+          ).rejects.toMatchObject({ message: expect.stringMatching(message), fix });
+        }
+        expect(liveBytes()).toEqual(before);
+        expect(readdirSync(backups).filter((f) => f.includes('pre-restore'))).toEqual([]);
+        expect(staged()).toEqual([]);
+      }
+
+      it.each(['ENOSPC', 'EDQUOT', 'EROFS', 'EIO'])('the copy fails with %s', async (code) => {
+        vi.spyOn(openDb, 'copyRepairOriginals').mockImplementation((_from, to) => {
+          throw diskError(code, to);
+        });
+        await expectNamed(code);
+      });
+
+      it('the folder for it cannot be made', async () => {
+        vi.spyOn(paths, 'allocateScratch').mockImplementation(() => {
+          throw diskError('ENOSPC', folder);
+        });
+        await expectNamed('ENOSPC');
+      });
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+      'a folder that takes no copy of the backup is named (T16490)',
+      async () => {
+        const before = liveBytes();
+        const folder = join(env.tempDir, '.cleo');
+        chmodSync(folder, 0o555);
+        try {
+          await expect(restore({ snapshot: snap })).rejects.toThrow(copyRefused(folder, 'EACCES'));
+        } finally {
+          chmodSync(folder, 0o755);
+        }
+        expect(liveBytes()).toEqual(before);
+      },
+    );
 
     it('a holder that appears after the keep refuses, and the refusal names the kept files', async () => {
       const before = liveBytes();
@@ -699,6 +824,70 @@ describe('restoreStoreSnapshot (T13240)', () => {
       expect(liveBytes()).toEqual(before);
       const kept = readdirSync(backups).find((f) => f.startsWith('cleo.db.pre-restore-'));
       expect(keptBytes(kept?.slice('cleo.db.'.length))).toEqual(before);
+    });
+
+    it('a swap that fails puts the live WAL back and names the kept files', async () => {
+      writeFileSync(live, readFileSync(live).fill(0x42, 0, 100));
+      writeFileSync(`${live}-wal`, 'commits');
+      const before = liveBytes();
+      const refused = restoreStoreSnapshot({
+        projectRoot: env.tempDir,
+        cwd: env.tempDir,
+        snapshot: snap,
+        beforeSwap: () => {
+          expect(existsSync(`${live}-wal`)).toBe(false);
+          throw new Error('rename refused');
+        },
+      });
+      await expect(refused).rejects.toThrow(
+        /rename refused; nothing was replaced, and the store as it was is kept as backup pre-restore-.*cleo\.db-wal\.pre-restore-/,
+      );
+      expect(liveBytes()).toEqual(before);
+      expect(staged()).toEqual([]);
+    });
+
+    it('a failure after the swap says that the store was replaced and where it is kept', async () => {
+      const write = restoreMarker.writeStoreRestoreIntentMarker;
+      vi.spyOn(restoreMarker, 'writeStoreRestoreIntentMarker').mockImplementation((marker) => {
+        if (marker.state === 'committed') throw diskError('ENOSPC', live);
+        write(marker);
+      });
+      await expect(restore({ snapshot: snap })).rejects.toThrow(
+        /ENOSPC.*cleo\.db was already replaced from .*, and the store as it was is kept as backup pre-restore-/,
+      );
+      expect(taskIds(live)).toEqual(['T001']);
+    });
+
+    it('an emptied store beside its WAL is called damaged, and no undo is offered', async () => {
+      writeFileSync(live, '');
+      writeFileSync(`${live}-wal`, Buffer.alloc(4096, 1));
+      const before = liveBytes();
+      const result = await restore({ snapshot: snap });
+      expect(result).toMatchObject({ restored: true, undo: null });
+      expect(result.undoNote).toBeUndefined();
+      expect(result.damaged?.next).not.toContain('nothing was replaced');
+      expect(keptBytes(result.kept?.backupId)).toEqual(before);
+    });
+
+    it('a broken WAL of the store is told, with the undo and when it is undone', async () => {
+      const db = new DatabaseSync(live);
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE late (v);');
+      const [main, wal] = [readFileSync(live), readFileSync(`${live}-wal`)];
+      db.close();
+      wal.fill(0, 32 + 16, 32 + 24); // the checksum of its first frame
+      writeFileSync(live, main);
+      writeFileSync(`${live}-wal`, wal);
+
+      const result = await restore({ snapshot: snap });
+      const kept = result.kept;
+      expect(result.undo).toBe(`cleo restore backup --id ${kept?.backupId}`);
+      expect(result.damaged?.files).toEqual([kept?.path, ...(kept?.sidecars ?? [])]);
+      expect(result.damaged?.next).toContain('without the commits that SQLite cannot read');
+      for (const dryRun of [true, false])
+        expect(await restore({ backupId: kept?.backupId, dryRun })).toMatchObject({
+          partial: true,
+          warnings: [expect.stringContaining('is damaged: the commits')],
+        });
     });
 
     it('a store that changed after the keep is not replaced', async () => {

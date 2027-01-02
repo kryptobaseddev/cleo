@@ -76,7 +76,12 @@ async function seed(title: string, acceptance: string[]): Promise<string> {
 }
 
 /** Write goal.yaml with these criterion lines and tasks; return its lock. */
-function writeContract(slug: string, criteria: string[], tasks: string[]): string {
+function writeContract(
+  slug: string,
+  criteria: string[],
+  tasks: string[],
+  store = '.cleo/goals',
+): string {
   const yaml = [
     'schema: goal/v1',
     `id: ${slug}`,
@@ -90,7 +95,7 @@ function writeContract(slug: string, criteria: string[], tasks: string[]): strin
     `cleo: {tasks: [${tasks.join(', ')}]}`,
     '',
   ].join('\n');
-  const dir = join(root, '.opencode', 'goals', slug);
+  const dir = join(root, store, slug);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'goal.yaml'), yaml);
   return createHash('sha256').update(yaml).digest('hex');
@@ -326,6 +331,48 @@ describe('closeGoal (T13794)', () => {
     expect(again.data.tasks.map((t) => [t.taskId, t.recordedGates, t.ready])).toEqual([
       [a, [], true],
       [b, [], false],
+    ]);
+  });
+
+  it.each([
+    '.opencode/goals',
+    'work/goals',
+  ])('checks the lock and excludes only goal state in %s', async (store) => {
+    const slug = 'recover';
+    const task = await seed('old goal', ['No stale text', 'No source match']);
+    if (store === 'work/goals') {
+      writeFileSync(join(root, '.cleo/goal-store.json'), JSON.stringify({ goalsDir: store }));
+      writeContract(slug, [], [], '.opencode/goals');
+    }
+    const lock = writeContract(
+      slug,
+      [
+        `{id: C1, statement: no stale text, check: {kind: absent, pattern: STALE_TEXT}, proves: ["${task}#AC1"]}`,
+        `{id: C2, statement: no source match, check: {kind: absent, pattern: SOURCE_TEXT}, proves: ["${task}#AC2"]}`,
+      ],
+      [task],
+      store,
+    );
+    writeFileSync(join(root, 'src/a.ts'), 'export const label = "SOURCE_TEXT";\n');
+    git(['add', '-f', `${store}/${slug}/goal.yaml`, 'src/a.ts']);
+    git(['commit', '-qm', 'Tracked goal and source']);
+    const outcomePath = writeOutcome({
+      schema: 'goal-outcome/v1',
+      goal: slug,
+      lock,
+      headCommit: git(['rev-parse', 'HEAD']),
+      baseCommit: null,
+      results: [
+        pass('C1', { kind: 'absent', paths: [] }),
+        pass('C2', { kind: 'absent', paths: [] }),
+      ],
+    });
+    const closed = await closeGoal(slug, { projectRoot: root, outcomePath, deps });
+    if (!closed.success) throw new Error(closed.error.message);
+    // An unrestricted absence check records no file, but only C2 must still match.
+    expect(closed.data.tasks[0]?.open.map((o) => o.blocker)).toEqual([
+      expect.stringContaining('passed a absent check on no file'),
+      expect.stringContaining('pattern still matches'),
     ]);
   });
 

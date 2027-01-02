@@ -310,4 +310,12 @@ describe.skipIf(!existsSync(CLI_DIST))('a damaged store', () => {
     if (from === 'elsewhere') expect(after.error?.codeName).toBe('E_CLEO_NOT_FOUND');
     else expect(after.success).toBe(true);
   }, 180_000);
+
+  it('doctor exits 2 when the project store is missing (T16481)', () => {
+    initProjects();
+    for (const suffix of ['', '-wal', '-shm']) rmSync(projectStore() + suffix, { force: true });
+    const { status, envelope } = cli('doctor');
+    expect(envelope).toMatchObject({ success: true, data: { overall: 'error' } });
+    expect(status).toBe(2);
+  }, 180_000);
 });

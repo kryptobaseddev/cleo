@@ -87,7 +87,24 @@ export interface AgentSuiteOwnership {
   readonly pid?: number;
 }
 
+/**
+ * Files of a start gate, in its folder (T16855). The process of a new worker waits before its
+ * harness runs until `release` exists, and confirms with `ack`. `abort`, or a missing folder,
+ * ends it without running the harness.
+ */
+export const START_GATE_FILES = {
+  release: 'release',
+  ack: 'release.ack',
+  abort: 'release.abort',
+} as const;
+
 export interface AdapterSpawnProvider {
+  /**
+   * `true` when a spawn with {@link SpawnContext.onProcessStarted} holds the process at a start
+   * gate ({@link START_GATE_FILES}) until that callback resolves. Without it CLEO cannot repair a
+   * start that was cut off (T16855).
+   */
+  readonly startGate?: boolean;
   /**
    * Whether this provider removes {@link SpawnContext.leadDeniedTools} from a
    * spawned lead. Absent means `'unsupported'`: a lead spawn is refused with

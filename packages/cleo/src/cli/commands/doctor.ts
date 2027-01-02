@@ -14,7 +14,7 @@
  * @task T1868
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { InvariantAuditResult } from '@cleocode/contracts';
 import type { HookMatrixResult } from '@cleocode/core';
@@ -29,7 +29,7 @@ import { defineCommand } from 'citty';
 import { dispatchFromCli, dispatchRaw } from '../../dispatch/adapters/cli.js';
 import { isSubCommandDispatch } from '../lib/subcommand-guard.js';
 import { createDoctorProgress } from '../progress.js';
-import { cliError, cliOutput, humanLine } from '../renderers/index.js';
+import { cliError, cliOutput, humanLine, isHumanOutput } from '../renderers/index.js';
 import { doctorAcBindingsCommand } from './doctor-ac-bindings.js';
 import { doctorAcceptanceDriftCommand } from './doctor-acceptance-drift.js';
 import { doctorCredentialsCommand } from './doctor-credentials.js';
@@ -66,7 +66,6 @@ import { doctorToolLocksCommand } from './doctor-tool-locks.js';
 import { doctorTwinCollapseCommand } from './doctor-twin-collapse.js';
 import { doctorTypeMatrixCommand } from './doctor-type-matrix.js';
 import { doctorWorktreeStoresCommand } from './doctor-worktree-stores.js';
-import { readMigrationConflicts } from './migrate-agents-v2.js';
 
 // ============================================================================
 // T1909: Test-fixture scanner
@@ -1124,43 +1123,16 @@ export const doctorCommand = defineCommand({
 
         if (process.exitCode === 3) return;
 
-        // MIGRATE-AGENTS-V2-CONFLICT diagnostic: surface any unresolved
-        // agent migration conflicts logged by `cleo migrate agents-v2`.
-        // @task T1938 @epic T1929
-        try {
-          const projectRoot = getProjectRoot();
-          const conflicts = readMigrationConflicts(projectRoot);
-          if (conflicts.length > 0) {
-            progress.complete(
-              `Health check complete — ${conflicts.length} agent migration conflict(s) detected`,
-            );
-            humanLine(
-              `\n[MIGRATE-AGENTS-V2-CONFLICT] ${conflicts.length} agent(s) have conflicting .cant content between disk and signaldock.db:`,
-            );
-            for (const c of conflicts) {
-              humanLine(
-                `  - ${c.agentName} (${c.filePath})\n` +
-                  `    disk sha256:     ${c.newSha256 ?? 'unknown'}\n` +
-                  `    registry sha256: ${c.existingSha256 ?? 'unknown'}\n` +
-                  `    Resolve: inspect the conflict and either update the registry via\n` +
-                  `    'cleo agent install --force <path>' or remove the conflicting file.`,
-              );
-            }
-            humanLine(`  Audit log: .cleo/audit/migration-agents-v2.jsonl\n`);
-            if (process.exitCode === undefined || process.exitCode === 0) {
-              process.exitCode = 2;
-            }
-          } else {
-            progress.complete('Health check complete');
-          }
-        } catch {
-          progress.complete('Health check complete');
-        }
+        progress.complete('Health check complete');
+
+        // T16481: the exit code comes from the report's failing checks alone.
+        // What follows only spells out sagas and cycles for a human reader. It opens
+        // the store, which would create a missing one and hide the error next time.
+        if (!isHumanOutput() || !existsSync(join(getProjectRoot(), '.cleo', 'cleo.db'))) return;
 
         // Saga Hierarchy audit — runs on every default `cleo doctor` invocation
         // so ADR-073 §1.2 I5/I7/depth violations and auto-close drift surface
-        // without requiring `--audit-sagas`. Any hard invariant violation
-        // raises the exit code to 2; auto-close drift is a soft warning.
+        // without requiring `--audit-sagas`.
         // @task T10119 @saga T10113 @epic T10209
         try {
           const projectRoot = getProjectRoot();
@@ -1185,10 +1157,6 @@ export const doctorCommand = defineCommand({
               }
             }
           }
-
-          if (sagaAudit.count > 0 && (process.exitCode === undefined || process.exitCode === 0)) {
-            process.exitCode = 2;
-          }
         } catch (err) {
           // Audit must never crash the default doctor run; surface as a
           // soft warning instead.
@@ -1198,7 +1166,7 @@ export const doctorCommand = defineCommand({
 
         // T12886 — stored dependency cycles (read-only). New cycles are
         // refused by the cycle-guard triggers; this surfaces older ones with
-        // the edges to remove. A cycle raises the exit code to 2.
+        // the edges to remove.
         try {
           const { scanDependencyCycles } = await import(
             '@cleocode/core/doctor/dependency-cycles.js'
@@ -1211,9 +1179,6 @@ export const doctorCommand = defineCommand({
           if (cycles.repairPlan.length > 0) {
             humanLine('  Repair plan (review first; `cleo doctor dep-cycles` for JSON):');
             for (const r of cycles.repairPlan) humanLine(`    ${r.command}`);
-          }
-          if (cycles.cycleCount > 0 && (process.exitCode === undefined || process.exitCode === 0)) {
-            process.exitCode = 2;
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
