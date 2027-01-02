@@ -1,44 +1,23 @@
 #!/usr/bin/env python3
 """
-run_council.py — driver script that turns a Council run from a hand-driven
-ritual into a reproducible artifact.
+run_council.py — the script side of a Council run. It starts no agents.
 
-It does NOT spawn agents itself (the orchestrator does that — see SKILL.md
-"Phase ownership" table). What it provides:
+  init "<question>" [--task T1234]   make a work folder outside .cleo
+  convergence <run-dir>              write phase2_5.md with the ten pairs to answer
+  assemble <run-dir>                 build output.md from the phase files
+  validate <run-dir>                 check output.md
+  finish <run-dir> [--task T1234]    assemble, validate, store in CLEO, read back,
+                                     then remove the work folder
+  import <runs-dir> [--apply]        take old run folders into the store (dry run
+                                     without --apply; the originals stay)
 
-  1. A canonical layout for run artifacts under
-     <out-dir>/<timestamp>-<short-id>/{phase0.md, phase1.md, peer.md,
-     output.md, run.json}.
-  2. Phase-gating: each phase validates before the next is allowed to start.
-  3. Validator + telemetry hooks: a validated `output.md` is automatically
-     appended to .cleo/council-runs.jsonl with optional --tokens / --wall-clock
-     stamps.
-  4. Store write (T13363 AC2): a validated `output.md` is ALSO pushed into the
-     CleoDocs store as a sectioned `note` doc (slug `council-run-<run_id>`)
-     via `cleo docs add` / `cleo docs update` (idempotent re-ingest updates
-     the same doc). Store failures are recorded in INDEX.jsonl and fail ingest;
-     the raw run dir + JSONL telemetry remain the audit source of truth.
-  5. A `--scenario` flag that names the shakedown (1..8) for telemetry
-     filtering and exit-criteria reporting.
+A run is two documents in the CLEO store: `council-run-<id>` (record and
+verdict) and `council-run-<id>-transcript` (everything). Find them with
+`cleo docs list --type council-run`, `cleo docs list --task <id>` and
+`cleo docs query "<words>" --type council-run`.
 
-Subcommands:
-
-  init <question>          create a new run directory + skeleton phase0 prompt
-  validate <run-dir>       run validate.py on the assembled output.md
-  ingest <run-dir>         validate + emit telemetry to the JSONL log AND push
-                           output.md into the CleoDocs store (slug
-                           council-run-<run_id>; --no-store to skip,
-                           --owner to override the doc owner)
-  list                     show all runs under the configured runs dir
-
-Convention: assemble phase outputs into <run-dir>/output.md by hand or by
-your subagent harness; then run `ingest`. The script is the audit trail,
-not the agent runtime.
-
-Usage:
-  python3 run_council.py init "Should we ship X?" --scenario baseline
-  # ... orchestrator runs Phase 0..3 and writes <run-dir>/output.md ...
-  python3 run_council.py ingest <run-dir> --tokens 41250 --wall-clock 73.4
+Without CLEO, or when it refuses, the verdict is still valid: `finish` says
+`stored: false` with the reason and keeps the folder for a later `finish`.
 """
 
 from __future__ import annotations
@@ -49,26 +28,28 @@ import hashlib
 import json
 import os
 import re
-import subprocess
+import shlex
+import shutil
 import sys
+import tempfile
+from dataclasses import asdict
+from itertools import combinations
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_RUNS_DIR = Path(".cleo/council-runs")
-DEFAULT_LOG_PATH = Path(".cleo/council-runs.jsonl")
-INDEX_FILENAME = "INDEX.jsonl"  # lives inside DEFAULT_RUNS_DIR
-INDEX_SCHEMA_VERSION = "1.0.0"
-DEFAULT_TITLE_MAX_LEN = 60
+sys.path.insert(0, str(SCRIPT_DIR))
+import council_store as store  # noqa: E402
+import telemetry  # noqa: E402
+from validate import ADVISORS, PEER_REVIEW_ROTATION, Validator, report  # noqa: E402
+
+TITLE_MAX_LEN = 110
+SLUGS = telemetry.ADVISOR_FILE_SLUGS
 
 PHASE0_TEMPLATE = """# The Council — {question}
 
 ## Evidence pack
 
-<!--
-3–7 items. Each item: `path:line | symbol | sha | URL | llmtxt:slug` — one-line rationale.
-The validator (scripts/validate.py) refuses to advance Phase 1 until this section
-is well-formed.
--->
+<!-- 3–7 items: `path:line | symbol | sha | URL` — one-line rationale. -->
 
 1. ``
 2. ``
@@ -76,694 +57,471 @@ is well-formed.
 """
 
 
+def work_root() -> Path:
+    """Where work folders are made: outside every project."""
+    return Path(tempfile.gettempdir()).resolve() / "cleo-council"
+
+
+def _now() -> _dt.datetime:
+    return _dt.datetime.now(tz=_dt.timezone.utc)
+
+
 def _short_id(question: str) -> str:
-    seed = (question + _dt.datetime.now(tz=_dt.timezone.utc).isoformat()).encode()
-    return hashlib.sha256(seed).hexdigest()[:8]
+    """Eight hex characters with a letter in them, so no slug reads as a date."""
+    n = 0
+    while True:
+        rid = hashlib.sha256(f"{question}{_now().isoformat()}{n}".encode()).hexdigest()[:8]
+        if re.search("[a-f]", rid):
+            return rid
+        n += 1
 
 
-# ─── INDEX.jsonl helpers (run roster across the project) ────────────────────
-#
-# INDEX.jsonl is a project-scoped human-readable roster of council runs. One
-# entry per run, upsert-by-run_id (re-running ingest does NOT duplicate). Lives
-# at <runs-dir>/INDEX.jsonl. Distinct from the deeper telemetry log
-# (.cleo/council-runs.jsonl) which carries the full per-run gate/disposition
-# structure for analyze_runs.py.
+def _read_json(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
-def _auto_title(question: str, max_len: int = DEFAULT_TITLE_MAX_LEN) -> str:
-    """Derive a short human-readable title from the restated question.
 
-    Strips common prefixes, normalizes whitespace, truncates with an ellipsis.
+def _print(result: dict) -> None:
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+# ─── phase files → output.md ────────────────────────────────────────────────
+
+
+def phase_files(run_dir: Path) -> list[tuple[str, str, list[str]]]:
+    """(group header, section header, accepted file names) in transcript order."""
+    parts = [("", "", ["phase0.md"])]
+    for a in ADVISORS:
+        parts.append(("## Phase 1 — Advisor analyses", f"### Advisor: {a}", [f"phase1-{SLUGS[a]}.md"]))
+    for r, e in PEER_REVIEW_ROTATION:
+        parts.append(("## Phase 2 — Shuffled peer reviews", f"### {r} reviewing {e}",
+                      [f"peer-{SLUGS[r]}-on-{SLUGS[e]}.md", f"phase2-{SLUGS[r]}-reviewing-{SLUGS[e]}.md"]))
+    parts.append(("", "## Phase 2.5 — Convergence check", ["phase2_5.md", "phase2-5-convergence.md"]))
+    parts.append(("", "## Phase 3 — Chairman's verdict", ["phase3.md", "phase3-chairman.md"]))
+    return parts
+
+
+def assemble(run_dir: Path) -> tuple[str | None, list[str]]:
+    """Build the transcript from the phase files. Returns (text, missing files).
+
+    The canonical headers are written here, whatever header a phase file has
+    itself, so a numbered list of an advisor never counts as evidence (T15245).
     """
-    q = re.sub(r"\s+", " ", question or "").strip()
-    # Drop common interrogative prefixes for terseness.
-    q = re.sub(
-        r"^(Should\s+(we|the|I)\s+|Is\s+the\s+|Is\s+|Does\s+|Can\s+(we|I)\s+|Which\s+(of\s+)?)",
-        "",
-        q,
-        flags=re.IGNORECASE,
-    )
-    q = q[:1].upper() + q[1:] if q else q
-    if len(q) <= max_len:
-        return q.rstrip("?.") or question[:max_len]
-    return q[: max_len - 1].rstrip(",.;: ") + "…"
-
-
-def _index_path(runs_dir: Path) -> Path:
-    return runs_dir / INDEX_FILENAME
-
-
-def _read_index(runs_dir: Path) -> list[dict]:
-    p = _index_path(runs_dir)
-    if not p.exists():
-        return []
-    out = []
-    for line in p.read_text().splitlines():
-        line = line.strip()
-        if not line:
+    out: list[str] = []
+    missing: list[str] = []
+    last_group = ""
+    for group, header, names in phase_files(run_dir):
+        path = next((run_dir / n for n in names if (run_dir / n).is_file()), None)
+        if path is None:
+            missing.append(names[0])
             continue
+        text = path.read_text(encoding="utf-8").strip()
+        if group and group != last_group:
+            out.append(group)
+        last_group = group
+        if header:
+            first, _, rest = text.partition("\n")
+            wanted = re.sub(r"[^a-z0-9.]+", " ", header.lower()).strip()
+            if first.startswith("#") and re.sub(r"[^a-z0-9.]+", " ", first.lower()).strip() == wanted:
+                text = rest.strip()
+            out.append(header)
+        out.append(text)
+    return (None, missing) if missing else ("\n\n".join(out) + "\n", [])
+
+
+# ─── record and verdict document ────────────────────────────────────────────
+
+
+def _skill_version() -> str | None:
+    m = re.search(r"^\s+version:\s*(\S+)", (SCRIPT_DIR.parent / "SKILL.md").read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None
+
+
+def agent_usage(run_name: str) -> dict | None:
+    """Tokens of the agents of this run, from Claude Code's own session files.
+
+    None when they cannot be found (another harness, no session id): a number
+    nobody measured is never written down.
+    """
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not session or not re.fullmatch(r"[\w-]+", session):
+        return None
+    root = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    marker = re.compile(re.escape(run_name) + r"[/\\]+(phase1|peer|phase3)-?[\w-]*\.md")
+    total = {"agents": 0, "input": 0, "cacheWrite": 0, "cacheRead": 0, "output": 0}
+    for path in root.glob(f"*/{session}/subagents/agent-*.jsonl"):
         try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            # Preserve unparseable lines as raw so we never silently drop data.
-            out.append({"_raw": line})
-    return out
-
-
-def _upsert_index(runs_dir: Path, run_id: str, updates: dict) -> dict:
-    """Upsert a run's INDEX entry by run_id; rewrite the file in place.
-
-    Returns the final entry. Re-running ingest must not create duplicates.
-    """
-    entries = _read_index(runs_dir)
-    found = None
-    for e in entries:
-        if not isinstance(e, dict):
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
             continue
-        if e.get("run_id") == run_id:
-            e.update(updates)
-            found = e
-            break
-    if found is None:
-        found = {"schema_version": INDEX_SCHEMA_VERSION, "run_id": run_id, **updates}
-        entries.append(found)
+        if not lines or not marker.search(lines[0]):
+            continue
+        usage: dict[str, dict] = {}
+        for line in lines:
+            if '"usage"' not in line:
+                continue
+            try:
+                message = json.loads(line).get("message")
+            except ValueError:
+                continue
+            if isinstance(message, dict) and isinstance(message.get("usage"), dict):
+                usage[message.get("id") or str(len(usage))] = message["usage"]
+        total["agents"] += 1
+        for u in usage.values():
+            total["input"] += u.get("input_tokens") or 0
+            total["cacheWrite"] += u.get("cache_creation_input_tokens") or 0
+            total["cacheRead"] += u.get("cache_read_input_tokens") or 0
+            total["output"] += u.get("output_tokens") or 0
+    return total if total["agents"] else None
 
-    p = _index_path(runs_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("w", encoding="utf-8") as f:
-        for e in entries:
-            if isinstance(e, dict) and "_raw" in e:
-                f.write(e["_raw"] + "\n")
-            else:
-                f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    return found
+
+def build_record(transcript: str, meta: dict, *, task: str | None, decision: str | None,
+                 tokens: int | None, wall_clock: float | None, usage: dict | None,
+                 finished: str | None) -> dict:
+    """The telemetry record plus what ties the run to its task and decision."""
+    if tokens is None and usage:
+        tokens = usage["input"] + usage["cacheWrite"] + usage["output"]
+    record = asdict(telemetry.extract_record(
+        transcript, tokens=tokens or None, wall_clock=wall_clock or None,
+        extra={"usage": usage, "source_path": meta.get("source")}))
+    record["run_id"] = meta["run_id"]
+    record["timestamp"] = meta.get("created_at") or finished or record["timestamp"]
+    chairman = telemetry._extract_chairman_section(transcript) or ""
+    record.update({
+        "task": task,
+        "decision": decision,
+        "finished": finished,
+        "scenario": meta.get("scenario"),
+        "skill_version": meta.get("skill_version"),
+        "recommendation": telemetry._first_paragraph(
+            telemetry._extract_phase3_subsection(chairman, "Recommendation") or ""),
+        "transcript": store.slug_for(meta["run_id"]) + store.TRANSCRIPT_SUFFIX,
+    })
+    return record
 
 
-def _extract_recommendation_snippet(verdict_md: str, max_len: int = 200) -> str | None:
-    """Pull the first sentence of the verdict's recommendation, for INDEX browsing."""
-    m = re.search(
-        r"###\s+Recommendation\s*\n(.+?)(?=\n###|\Z)",
-        verdict_md,
-        re.DOTALL,
-    )
-    if not m:
-        return None
-    body = re.sub(r"\s+", " ", m.group(1).strip())
-    if not body:
-        return None
-    # First sentence (period followed by space-or-EOL).
-    sent_match = re.match(r"(.+?[.!?])(\s|$)", body)
-    sent = sent_match.group(1) if sent_match else body
-    if len(sent) > max_len:
-        sent = sent[: max_len - 1].rstrip() + "…"
-    return sent
+def render_document(record: dict, transcript: str) -> str:
+    """Record first, verdict below: what a later reader needs, in one fetch."""
+    verdict = telemetry.render_verdict(transcript)
+    title, _, body = verdict.partition("\n")
+    block = json.dumps(record, indent=1, ensure_ascii=False).replace("```", "`\\u0060`")
+    return f"{title}\n\n## Record\n\n```json\n{block}\n```\n{body}"
+
+
+def doc_title(record: dict) -> str:
+    """Date and question: the two things a list of runs is searched by."""
+    title = f"Council {record['timestamp'][:10]}: {re.sub(chr(92) + 's+', ' ', record['question'])}"
+    return title if len(title) <= TITLE_MAX_LEN else title[: TITLE_MAX_LEN - 1].rstrip() + "…"
+
+
+def doc_desc(record: dict) -> str:
+    """Decision, confidence and cost, then the verdict."""
+    parts = [f"confidence {record['chairman']['confidence']}"]
+    if record["decision"]:
+        parts.insert(0, f"decision {record['decision']}")
+    if record["metrics"]["tokens"]:
+        parts.append(f"{record['metrics']['tokens']} tokens")
+    return f"{', '.join(parts)}. {record['recommendation']}"[:480]
+
+
+def store_run(record: dict, transcript: str, owner: str, cwd: Path | None) -> str | None:
+    """Store both documents. None when both read back the same, else the reason."""
+    slug = store.slug_for(record["run_id"])
+    title = doc_title(record)
+    # Transcript first: a stored verdict then never points at a missing one.
+    return (store.put_document(slug + store.TRANSCRIPT_SUFFIX, f"{title[:TITLE_MAX_LEN]} (transcript)",
+                               f"Full transcript of {slug}", transcript, owner, cwd)
+            or store.put_document(slug, title, doc_desc(record), render_document(record, transcript), owner, cwd))
+
+
+# ─── commands ───────────────────────────────────────────────────────────────
 
 
 def cmd_init(args) -> int:
-    runs_dir = Path(args.runs_dir)
-    runs_dir.mkdir(parents=True, exist_ok=True)
-
-    ts = _dt.datetime.now(tz=_dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     rid = _short_id(args.question)
-    run_dir = runs_dir / f"{ts}-{rid}"
-    run_dir.mkdir(parents=True, exist_ok=False)
-
-    (run_dir / "phase0.md").write_text(PHASE0_TEMPLATE.format(question=args.question))
-
-    title = (args.title or _auto_title(args.question)).strip()
-    now = _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds")
-
-    metadata = {
-        "schema_version": "1.0.0",
+    now = _now()
+    run_dir = (Path(args.runs_dir) if args.runs_dir else work_root()) / f"{now:%Y%m%dT%H%M%SZ}-{rid}"
+    run_dir.mkdir(parents=True)
+    (run_dir / "phase0.md").write_text(PHASE0_TEMPLATE.format(question=args.question), encoding="utf-8")
+    (run_dir / "run.json").write_text(json.dumps({
         "run_id": rid,
-        "ts": ts,
-        "title": title,
-        "description": args.description or args.question,
-        "created_at": now,
+        "created_at": now.isoformat(timespec="seconds"),
         "question": args.question,
         "scenario": args.scenario,
-        "subagent_mode": args.subagent_mode,
-    }
-    (run_dir / "run.json").write_text(json.dumps(metadata, indent=2))
-
-    # Auto-write the INDEX.jsonl entry — `status: initialized` until ingest.
-    _upsert_index(runs_dir, rid, {
-        "ts": ts,
-        "title": title,
-        "description": args.description or args.question,
-        "scenario": args.scenario,
-        "run_dir": str(run_dir),
-        "created_at": now,
-        "status": "initialized",
-    })
-
-    print(f"📝 Run initialized: {run_dir}")
-    print(f"   Title: {title}")
-    print(f"   Indexed at: {_index_path(runs_dir)}")
-    print(f"   Next: write evidence pack into {run_dir / 'phase0.md'}")
+        "task": args.task,
+        "project": str(Path.cwd()),
+        "skill_version": _skill_version(),
+    }, indent=2), encoding="utf-8")
+    _print({"runId": rid, "runDir": str(run_dir), "next": f"write the evidence pack into {run_dir / 'phase0.md'}"})
     return 0
 
 
-def _run_validate(output_path: Path, *, json_out: bool = False) -> tuple[int, str]:
-    cmd = [sys.executable, str(SCRIPT_DIR / "validate.py")]
-    if json_out:
-        cmd.append("--json")
-    cmd.append(str(output_path))
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    return result.returncode, (result.stdout if json_out else result.stdout + result.stderr)
+def cmd_convergence(args) -> int:
+    run_dir = Path(args.run_dir)
+    found = telemetry.extract_phase_2_5(run_dir)
+    if found["missing_advisors"]:
+        print(f"No sharpest point from: {', '.join(found['missing_advisors'])}", file=sys.stderr)
+        return 1
+    rows = "\n".join(f"| {a} ~ {b} |  |  |" for a, b in combinations(ADVISORS, 2))
+    points = "\n".join(f"- **{p['advisor']}:** {p['sentence']}" for p in found["sharpest_points"])
+    (run_dir / "phase2_5.md").write_text(
+        f"## Phase 2.5 — Convergence check\n\n{points}\n\n| Pair | Answer | Why |\n|---|---|---|\n{rows}\n",
+        encoding="utf-8")
+    _print({"file": str(run_dir / "phase2_5.md"),
+            "next": "answer each pair: same | same subject | different, and say why in a few words"})
+    return 0
+
+
+def _load_transcript(run_dir: Path) -> tuple[str | None, list[str]]:
+    """The newer of output.md and the phase files, so no hand edit is lost."""
+    output = run_dir / "output.md"
+    if output.is_file():
+        written = output.stat().st_mtime
+        names = {n for _, _, ns in phase_files(run_dir) for n in ns}
+        if all((run_dir / n).stat().st_mtime <= written for n in names if (run_dir / n).is_file()):
+            return output.read_text(encoding="utf-8"), []
+    return assemble(run_dir)
+
+
+def cmd_assemble(args) -> int:
+    run_dir = Path(args.run_dir)
+    text, missing = assemble(run_dir)
+    if text is None:
+        print(f"Missing phase files: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    (run_dir / "output.md").write_text(text, encoding="utf-8")
+    print(run_dir / "output.md")
+    return 0
 
 
 def cmd_validate(args) -> int:
-    run_dir = Path(args.run_dir)
-    output_path = run_dir / "output.md"
-    if not output_path.exists():
-        print(f"❌ {output_path} not found. Assemble phases into output.md first.", file=sys.stderr)
+    path = Path(args.run_dir) / "output.md"
+    if not path.is_file():
+        print(f"{path} not found. Run assemble first.", file=sys.stderr)
         return 2
-    code, out = _run_validate(output_path, json_out=args.json)
-    print(out)
-    return code
+    violations = Validator(path.read_text(encoding="utf-8")).validate()
+    print(report(violations, as_json=args.json))
+    return int(any(v.kind == "structural" for v in violations))
 
 
-# ─── CleoDocs store write (T13363 AC2) ──────────────────────────────────────
-#
-# The run's output document (assembled output.md — one `##` phase per agent)
-# is pushed into the CleoDocs store so concurrent multi-agent edits land as
-# CRDT-merged sections instead of loose files. Raw run artifacts under
-# .cleo/council-runs/ stay the telemetry source of truth; a store failure is
-# recorded in INDEX.jsonl and makes ingest exit nonzero.
-
-def docs_slug_for_run(run_id: str) -> str:
-    """Stable per-run store slug: `council-run-<run_id>` (kebab-case, ≤80 chars)."""
-    return f"council-run-{run_id}"
+def _own_files(run_dir: Path) -> set[str]:
+    names = {n for _, _, ns in phase_files(run_dir) for n in ns}
+    return names | {"output.md", "verdict.md", "run.json", ".DS_Store"}
 
 
-# Bound on every `cleo` subprocess: a hung CLI must never block ingest.
-CLEO_TIMEOUT_SEC = 60
-
-
-def _bound_cleo_session() -> str | None:
-    """The CLEO session the CLI itself binds to (CLAUDE_CODE_SESSION_ID, the
-    terminal, …), read from `cleo session status`. None on any failure."""
-    try:
-        r = subprocess.run(
-            ["cleo", "session", "status", "--field", "/data/session/session/id", "--quiet"],
-            capture_output=True, text=True, timeout=CLEO_TIMEOUT_SEC,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    sid = (r.stdout or "").strip()
-    return sid if r.returncode == 0 and sid.startswith("ses_") else None
-
-
-def resolve_docs_owner(args) -> str | None:
-    """Owner for the store doc: --owner flag, else CLEO_SESSION_ID, else the
-    session the CLI binds to (`cleo session status`; under Claude Code only
-    CLAUDE_CODE_SESSION_ID is set, and the CLI resolves it).
-
-    Returns None when no owner can be determined — the caller then records the
-    skip and fails ingest.
-    """
-    owner = getattr(args, "owner", None)
-    if owner:
-        return owner
-    return os.environ.get("CLEO_SESSION_ID") or _bound_cleo_session()
-
-
-def _docs_subprocess_env(owner: str) -> dict:
-    env = dict(os.environ)
-    # Attribute the write to the owning session when the owner IS a session.
-    if owner.startswith("ses_"):
-        env["CLEO_SESSION_ID"] = owner
-    return env
-
-
-def _run_cleo_docs(cmd: list, *, content: str, env: dict) -> subprocess.CompletedProcess:
-    # Content flows via stdin (`--content -`): argv never carries the markdown,
-    # so verdicts of any size are safe from shell-quoting limits.
-    return subprocess.run(
-        cmd, input=content, capture_output=True, text=True, env=env,
-        timeout=CLEO_TIMEOUT_SEC,
-    )
-
-
-def push_run_to_docs_store(
-    *,
-    run_dir: Path,
-    meta: dict,
-    content: str,
-    owner: str,
-) -> bool:
-    """Push output.md into the CleoDocs store as a sectioned `note` doc.
-
-    Idempotent: `cleo docs add` first; on E_SLUG_RESERVED (re-ingest of a
-    known run) falls back to `cleo docs update`, which noops when the bytes
-    are unchanged. Returns True when the doc is in the store; on any failure
-    prints a warning and returns False — NEVER raises into ingest.
-    """
-    rid = meta.get("run_id") or run_dir.name
-    slug = docs_slug_for_run(rid)
-    title = (meta.get("title") or f"Council run {rid}")[:DEFAULT_TITLE_MAX_LEN]
-    question = meta.get("question") or ""
-    desc = f"Council run {rid} — {question} (audit trail: {run_dir})".strip()
-    env = _docs_subprocess_env(owner)
-
-    add_cmd = [
-        "cleo", "docs", "add", owner,
-        "--content", "-",
-        "--type", "note",
-        "--slug", slug,
-        f"--title={title}",  # one token: a title starting with "-" is never a flag
-        "--desc", desc,
-        "--attached-by", "council",
-        "--json",
-    ]
-    try:
-        result = _run_cleo_docs(add_cmd, content=content, env=env)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"⚠️  Store write skipped — could not run `cleo docs add`: {e}", file=sys.stderr)
-        return False
-
-    if result.returncode == 0:
-        print(f"📦 Verdict doc written to store: slug '{slug}' (owner {owner})", file=sys.stderr)
-        return True
-
-    combined = (result.stdout or "") + (result.stderr or "")
-    if "E_SLUG_RESERVED" not in combined:
-        detail = combined.strip().splitlines()[0] if combined.strip() else f"exit {result.returncode}"
-        print(f"⚠️  Store write failed (`cleo docs add` {slug}): {detail}", file=sys.stderr)
-        return False
-
-    # Re-ingest of a known run: update the existing doc instead.
-    update_cmd = [
-        "cleo", "docs", "update", slug,
-        "--content", "-",
-        "--message", f"council re-ingest {rid}",
-        "--json",
-    ]
-    try:
-        result = _run_cleo_docs(update_cmd, content=content, env=env)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"⚠️  Store update skipped — could not run `cleo docs update`: {e}", file=sys.stderr)
-        return False
-    if result.returncode == 0:
-        print(f"📦 Verdict doc updated in store: slug '{slug}'", file=sys.stderr)
-        return True
-    combined = (result.stdout or "") + (result.stderr or "")
-    detail = combined.strip().splitlines()[0] if combined.strip() else f"exit {result.returncode}"
-    print(f"⚠️  Store update failed (`cleo docs update` {slug}): {detail}", file=sys.stderr)
-    return False
-
-
-def cmd_ingest(args) -> int:
-    run_dir = Path(args.run_dir)
-    output_path = run_dir / "output.md"
-    meta_path = run_dir / "run.json"
-
-    if not output_path.exists():
-        print(f"❌ {output_path} not found.", file=sys.stderr)
+def cmd_finish(args) -> int:
+    run_dir = Path(args.run_dir).resolve()
+    meta = _read_json(run_dir / "run.json")
+    if not meta.get("run_id"):
+        print(f"{run_dir / 'run.json'} has no run_id. Make the folder with init.", file=sys.stderr)
         return 2
-
-    code, out = _run_validate(output_path)
-    print(out)
-    if code != 0:
-        print("❌ Validation failed — aborting ingest. Fix structural violations and re-run.", file=sys.stderr)
+    transcript, missing = _load_transcript(run_dir)
+    if transcript is None:
+        print(f"Missing phase files: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    (run_dir / "output.md").write_text(transcript, encoding="utf-8")
+    violations = Validator(transcript).validate()
+    if any(v.kind == "structural" for v in violations):
+        print(report(violations), file=sys.stderr)
+        return 1
+    convergence = telemetry._extract_convergence(transcript)
+    if convergence["unanswered"]:
+        print("Phase 2.5: these pairs have no answer (same | same subject | different): "
+              + "; ".join(convergence["unanswered"])
+              + f"\nWrite the table with: run_council.py convergence {run_dir}", file=sys.stderr)
         return 1
 
-    # Generate the lean deliverables alongside the audit transcript.
-    sys.path.insert(0, str(SCRIPT_DIR))
-    import telemetry as _t  # noqa: E402
+    project = Path(meta["project"]) if meta.get("project") and Path(meta["project"]).is_dir() else None
+    task = args.task or meta.get("task")
+    wall = args.wall_clock
+    finished = _now()
+    if wall is None and meta.get("created_at"):
+        wall = (finished - _dt.datetime.fromisoformat(meta["created_at"])).total_seconds()
+    record = build_record(transcript, meta, task=task, decision=args.decision, tokens=args.tokens,
+                          wall_clock=wall, usage=agent_usage(run_dir.name),
+                          finished=finished.isoformat(timespec="seconds"))
+    (run_dir / "verdict.md").write_text(render_document(record, transcript), encoding="utf-8")
 
-    md = output_path.read_text()
-    try:
-        verdict_md = _t.render_verdict(md)
-        (run_dir / "verdict.md").write_text(verdict_md)
-        tldr_md = _t.render_tldr(md)
-        (run_dir / "tldr.md").write_text(tldr_md)
-        print(f"📄 Verdict written to {run_dir / 'verdict.md'}", file=sys.stderr)
-        print(f"📌 TL;DR written to {run_dir / 'tldr.md'}", file=sys.stderr)
-    except Exception as e:
-        print(f"⚠️  Could not generate lean deliverables: {e}", file=sys.stderr)
-
-    meta = {}
-    if meta_path.exists():
-        try:
-            meta = json.loads(meta_path.read_text())
-        except json.JSONDecodeError:
-            meta = {}
-
-    cmd = [sys.executable, str(SCRIPT_DIR / "telemetry.py"), "--append", "--log", str(args.log)]
-    if args.tokens is not None:
-        cmd += ["--tokens", str(args.tokens)]
-    if args.wall_clock is not None:
-        cmd += ["--wall-clock", str(args.wall_clock)]
-    cmd.append(str(output_path))
-
-    result = subprocess.run(cmd, capture_output=True, text=True)
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
-    if result.returncode != 0:
-        return result.returncode
-
-    # Stamp scenario / metadata into a sidecar so analyze_runs can dimension by it.
-    if meta.get("scenario"):
-        sidecar_path = Path(args.log).with_suffix(".sidecar.jsonl")
-        sidecar_path.parent.mkdir(parents=True, exist_ok=True)
-        with sidecar_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "run_id": meta.get("run_id"),
-                "scenario": meta.get("scenario"),
-                "subagent_mode": meta.get("subagent_mode"),
-                "question": meta.get("question"),
-                "ingested_at": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds"),
-            }) + "\n")
-        print(f"📎 Sidecar metadata appended to {sidecar_path}", file=sys.stderr)
-
-    # Upsert the INDEX.jsonl entry: status → ingested + verdict snippet + validation.
-    if meta.get("run_id"):
-        # Re-read the validator output to pluck the validation summary.
-        try:
-            json_validation = subprocess.run(
-                [sys.executable, str(SCRIPT_DIR / "validate.py"), "--json", str(output_path)],
-                capture_output=True, text=True,
-            )
-            v_payload = json.loads(json_validation.stdout) if json_validation.stdout else {}
-        except (json.JSONDecodeError, OSError):
-            v_payload = {}
-        v = v_payload.get("violations") or []
-        validation_summary = {
-            "valid": v_payload.get("valid", True),
-            "warnings": sum(1 for x in v if x.get("kind") == "warning"),
-            "structural_violations": sum(1 for x in v if x.get("kind") == "structural"),
-        }
-
-        rec_snippet = None
-        verdict_path = run_dir / "verdict.md"
-        if verdict_path.exists():
-            rec_snippet = _extract_recommendation_snippet(verdict_path.read_text())
-
-        runs_dir = run_dir.parent
-        _upsert_index(runs_dir, meta["run_id"], {
-            "status": "ingested",
-            "ingested_at": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds"),
-            "validation": validation_summary,
-            "verdict_recommendation": rec_snippet,
-            "tokens": args.tokens,
-            "wall_clock_seconds": args.wall_clock,
-        })
-        print(f"📋 INDEX.jsonl updated at {_index_path(runs_dir)}", file=sys.stderr)
-
-    # T13363 AC2 — push the run's output document into the CleoDocs store, AFTER
-    # the telemetry record and the INDEX entry exist (the audit source of truth).
-    # Every skip is indexed; a missing owner or refused write also fails ingest.
-    run_id = meta.get("run_id")
-    if getattr(args, "no_store", False):
-        if run_id:
-            _upsert_index(run_dir.parent, run_id, {
-                "docs_slug": None,
-                "docs_store_status": "skipped",
-                "docs_store_skip_reason": "--no-store",
-            })
-        return 0
-
-    owner = resolve_docs_owner(args)
-    if owner is None:
-        print(
-            "❌ Store write skipped — no owner (pass --owner <id>, set CLEO_SESSION_ID, "
-            "or start a cleo session)",
-            file=sys.stderr,
-        )
-        if run_id:
-            _upsert_index(run_dir.parent, run_id, {
-                "docs_slug": None,
-                "docs_store_status": "skipped",
-                "docs_store_skip_reason": "no-owner",
-            })
-        return 1
-
-    if push_run_to_docs_store(run_dir=run_dir, meta=meta, content=md, owner=owner):
-        if run_id:
-            _upsert_index(run_dir.parent, run_id, {
-                "docs_slug": docs_slug_for_run(run_id),
-                "docs_store_status": "stored",
-                "docs_store_skip_reason": None,
-            })
-        return 0
-
-    if run_id:
-        _upsert_index(run_dir.parent, run_id, {
-            "docs_slug": None,
-            "docs_store_status": "failed",
-            "docs_store_skip_reason": "store-write-failed",
-        })
-    return 1
-
-
-_STATUS_GLYPH = {
-    "ingested": "✅",
-    "initialized": "▶ ",  # in progress
-    "failed": "❌",
-}
-
-
-def _format_index_row(entry: dict) -> tuple[str, str, str, str, str, str]:
-    """Render one INDEX entry as a row tuple for the list table."""
-    rid = entry.get("run_id", "?")
-    ts = entry.get("ts") or entry.get("created_at", "")
-    # Display ts in a friendlier form: 2026-04-25 03:39
-    if ts and "T" in ts:
-        ts_display = ts.replace("T", " ").rstrip("Z")[:16]
+    slug = store.slug_for(record["run_id"])
+    result = {"valid": True, "stored": False, "runId": record["run_id"],
+              "convergenceFlag": convergence["flag"], "sharedSubject": convergence["shared_subject"],
+              "tldr": telemetry.render_tldr(transcript)}
+    if args.no_store:
+        reason = "--no-store"
     else:
-        ts_display = ts[:16]
-    status = entry.get("status", "?")
-    glyph = _STATUS_GLYPH.get(status, "  ")
-    title = entry.get("title", "(untitled)")
-    scenario = entry.get("scenario") or "—"
-    return (glyph, status, rid, ts_display, scenario, title)
+        owner = store.resolve_owner(task, project)
+        reason = ("no owner: pass --task <id> or start a cleo session" if owner is None
+                  else store_run(record, transcript, owner, project))
+    if reason is not None:
+        result.update({"reason": reason, "runDir": str(run_dir), "verdict": str(run_dir / "verdict.md"),
+                       "storeLater": shlex.join(["python3", str(Path(__file__).resolve()), "finish", str(run_dir)]
+                                                 + (["--task", task] if task else []))})
+        print(f"The verdict is valid but NOT stored in CLEO: {reason}", file=sys.stderr)
+        _print(result)
+        return 0
+
+    result.update({"stored": True, "slug": slug, "transcript": slug + store.TRANSCRIPT_SUFFIX,
+                   "read": f"cleo docs fetch {slug} --content"})
+    if task and not args.decision:
+        result["decide"] = (f"cleo memory decision-store --decided-by council --linked-task {task} "
+                            f"--decision \"<what was decided>\" --rationale \"{slug}: <why>\"")
+    extra = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*")
+                   if p.is_file() and str(p.relative_to(run_dir)) not in _own_files(run_dir))
+    if args.keep or extra or run_dir.parent != work_root():
+        result["runDir"] = str(run_dir)
+        if extra:
+            result["notStored"] = extra
+    else:
+        shutil.rmtree(run_dir)
+    _print(result)
+    return 0
 
 
-def cmd_list(args) -> int:
-    runs_dir = Path(args.runs_dir)
-    entries = _read_index(runs_dir)
+# ─── old run folders (T16881) ───────────────────────────────────────────────
 
-    if not entries:
-        if not runs_dir.exists():
-            print(f"(no runs yet — {runs_dir} does not exist)")
+
+def _missing_parts(run_dir: Path, transcript: str) -> list[tuple[str, str]]:
+    """Phase files with a line the transcript does not have."""
+    lines = {line.strip() for line in transcript.splitlines()}
+    return [(p.name, p.read_text(encoding="utf-8"))
+            for p in (next((run_dir / n for n in names if (run_dir / n).is_file()), None)
+                      for _, _, names in phase_files(run_dir))
+            if p and any(line.strip() and line.strip() not in lines and not line.startswith("#")
+                         for line in p.read_text(encoding="utf-8").splitlines())]
+
+
+def plan_import(run_dir: Path, index: dict, stored: dict[str, list[dict]], tasks: dict) -> dict:
+    """What the import of one folder would store. Reads only."""
+    meta = {**index, **_read_json(run_dir / "run.json")}
+    rid = meta.get("run_id") or run_dir.name.split("-")[-1]
+    plan: dict = {"runId": rid, "folder": str(run_dir), "files": [], "action": "skip"}
+    for p in sorted(x for x in run_dir.rglob("*") if x.is_file() and not x.is_symlink()):
+        rel = p.relative_to(run_dir)
+        data = p.stat()
+        row = {"file": str(rel), "bytes": data.st_size,
+               "date": _dt.datetime.fromtimestamp(data.st_mtime, _dt.timezone.utc).isoformat(timespec="seconds")}
+        if rel.parts[0] == ".cleo":
+            row["use"] = "not a document: leave for the archive"
         else:
-            print(f"(no runs indexed at {_index_path(runs_dir)})")
-        return 0
-
-    # Filter by status if requested.
-    if args.status:
-        entries = [e for e in entries if isinstance(e, dict) and e.get("status") == args.status]
-
-    # Newest first by ts (lexicographic on ISO ts string works).
-    entries = sorted(
-        [e for e in entries if isinstance(e, dict) and "_raw" not in e],
-        key=lambda e: e.get("ts", ""),
-        reverse=True,
-    )
-
-    if args.json:
-        print(json.dumps(entries, indent=2, ensure_ascii=False))
-        return 0
-
-    if args.limit:
-        entries = entries[: args.limit]
-
-    rows = [_format_index_row(e) for e in entries]
-    if not rows:
-        print(f"(no runs match filter)")
-        return 0
-
-    # Column widths.
-    w_status = max(len(r[1]) for r in rows)
-    w_id = max(len(r[2]) for r in rows)
-    w_ts = max(len(r[3]) for r in rows)
-    w_scen = max(len(r[4]) for r in rows)
-
-    print(f"# Council runs ({len(rows)})")
-    print()
-    print(f"{'':2}  {'STATUS':<{w_status}}  {'ID':<{w_id}}  {'WHEN':<{w_ts}}  {'SCENARIO':<{w_scen}}  TITLE")
-    print(f"{'':2}  {'-' * w_status}  {'-' * w_id}  {'-' * w_ts}  {'-' * w_scen}  {'-' * 40}")
-    for glyph, status, rid, ts, scen, title in rows:
-        print(f"{glyph}  {status:<{w_status}}  {rid:<{w_id}}  {ts:<{w_ts}}  {scen:<{w_scen}}  {title}")
-    return 0
+            same = stored.get(hashlib.sha256(p.read_bytes()).hexdigest(), [])
+            row["storedAs"] = [d.get("slug") or d["id"] for d in same]
+            known = str(rel) in _own_files(run_dir) or rel.name == "tldr.md"
+            row["use"] = ("part of the run" if known else "stored already" if same
+                          else "not part of the run: store it on its own")
+        plan["files"].append(row)
+    output = run_dir / "output.md"
+    if not output.is_file():
+        plan["reason"] = "no output.md: the run was not finished"
+        return plan
+    transcript = output.read_text(encoding="utf-8")
+    if any(v.kind == "structural" for v in Validator(transcript).validate()):
+        plan["reason"] = "output.md is not a complete run"
+        return plan
+    started = _dt.datetime.strptime(run_dir.name.split("-")[0], "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+    meta.update({"run_id": rid, "source": str(run_dir),
+                 "created_at": started.isoformat(timespec="seconds")})
+    record = build_record(transcript, meta, task=tasks.get(rid), decision=None, tokens=meta.get("tokens"),
+                          wall_clock=meta.get("wall_clock_seconds"), usage=None, finished=meta.get("ingested_at"))
+    differing = _missing_parts(run_dir, transcript)
+    if differing:
+        transcript = transcript.rstrip("\n") + "\n\n## Phase files that differ from the text above\n" + "".join(
+            f"\n### {name}\n\n{text.strip()}\n" for name, text in differing)
+    slug = store.slug_for(rid)
+    held = {d.get("slug"): d for rows in stored.values() for d in rows}
+    kind = (held.get(slug) or {}).get("type")
+    plan.update({
+        "action": "update" if slug in held else "add", "slug": slug, "title": doc_title(record),
+        "task": tasks.get(rid), "differingParts": [n for n, _ in differing],
+        "verdictBytes": len(render_document(record, transcript).encode()),
+        "transcriptBytes": len(transcript.encode()),
+    })
+    if kind and kind != store.DOC_KIND:
+        plan["note"] = f"the slug holds a {kind}; its text stays as an older version and the kind stays {kind}"
+    plan["_record"], plan["_transcript"] = record, transcript
+    return plan
 
 
-def cmd_find(args) -> int:
-    """Search INDEX.jsonl for runs whose title/description/scenario match a query."""
+def cmd_import(args) -> int:
     runs_dir = Path(args.runs_dir)
-    entries = _read_index(runs_dir)
-    if not entries:
-        print(f"(no runs at {_index_path(runs_dir)})")
-        return 0
-
-    needle = args.query.lower()
-    matches = []
-    for e in entries:
-        if not isinstance(e, dict) or "_raw" in e:
-            continue
-        haystack = " ".join(str(e.get(k, "")) for k in ("title", "description", "question", "scenario", "verdict_recommendation"))
-        if needle in haystack.lower():
-            matches.append(e)
-
-    if not matches:
-        print(f"(no runs match '{args.query}')")
-        return 0
-
-    matches = sorted(matches, key=lambda e: e.get("ts", ""), reverse=True)
-    if args.json:
-        print(json.dumps(matches, indent=2, ensure_ascii=False))
-        return 0
-
-    for e in matches:
-        glyph, status, rid, ts, scen, title = _format_index_row(e)
-        print(f"{glyph} {rid}  {ts}  [{scen}]  {title}")
-        if e.get("verdict_recommendation"):
-            print(f"     ↳ {e['verdict_recommendation']}")
-        print(f"     ↳ {e.get('run_dir', '?')}")
-    return 0
-
-
-def cmd_show(args) -> int:
-    """Show one INDEX entry in full (run_id can be a prefix)."""
-    runs_dir = Path(args.runs_dir)
-    entries = _read_index(runs_dir)
-    candidates = [e for e in entries if isinstance(e, dict) and e.get("run_id", "").startswith(args.run_id)]
-    if not candidates:
-        print(f"❌ No run_id matching '{args.run_id}'", file=sys.stderr)
+    folders = sorted(d for d in runs_dir.iterdir()
+                     if d.is_dir() and re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", d.name)) if runs_dir.is_dir() else []
+    if not folders:
+        print(f"No run folders in {runs_dir}", file=sys.stderr)
         return 1
-    if len(candidates) > 1:
-        print(f"❌ Ambiguous prefix '{args.run_id}' — matches {len(candidates)} runs:", file=sys.stderr)
-        for c in candidates:
-            print(f"   - {c.get('run_id')}: {c.get('title')}", file=sys.stderr)
+    rows = store.list_documents()
+    if rows is None:
+        print("CLEO does not answer, so what is stored already is unknown. Nothing done.", file=sys.stderr)
         return 1
-    print(json.dumps(candidates[0], indent=2, ensure_ascii=False))
-    return 0
-
-
-def cmd_reindex(args) -> int:
-    """Rebuild INDEX.jsonl from on-disk run.json files (recovery / migration)."""
-    runs_dir = Path(args.runs_dir)
-    if not runs_dir.exists():
-        print(f"❌ {runs_dir} does not exist", file=sys.stderr)
-        return 1
-
-    # Save existing index to recover ingest-time fields (verdict snippet, validation).
-    existing = {e.get("run_id"): e for e in _read_index(runs_dir) if isinstance(e, dict)}
-
-    rebuilt: list[dict] = []
-    for d in sorted(runs_dir.iterdir()):
-        if not d.is_dir():
-            continue
-        meta_path = d / "run.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text())
-        except json.JSONDecodeError:
-            continue
-
-        rid = meta.get("run_id")
-        ts = meta.get("ts") or d.name.split("-", 1)[0]
-        question = meta.get("question", "")
-        title = meta.get("title") or _auto_title(question)
-        description = meta.get("description") or question
-
-        has_output = (d / "output.md").exists()
-        has_verdict = (d / "verdict.md").exists()
-
-        entry = {
-            "schema_version": INDEX_SCHEMA_VERSION,
-            "run_id": rid,
-            "ts": ts,
-            "title": title,
-            "description": description,
-            "scenario": meta.get("scenario", "—"),
-            "run_dir": str(d),
-            "created_at": meta.get("created_at"),
-            "status": "ingested" if has_verdict else ("initialized" if has_output else "initialized"),
-        }
-        # Preserve existing ingest-time fields if present.
-        prior = existing.get(rid, {})
-        for k in (
-            "ingested_at", "validation", "verdict_recommendation", "tokens", "wall_clock_seconds",
-            "docs_slug", "docs_store_status", "docs_store_skip_reason",
-        ):
-            if k in prior:
-                entry[k] = prior[k]
-
-        # If verdict.md exists but we have no recommendation snippet, derive it.
-        if has_verdict and "verdict_recommendation" not in entry:
+    stored: dict[str, list[dict]] = {}
+    for row in rows:
+        stored.setdefault(row.get("sha256", ""), []).append(row)
+    index = {}
+    if (runs_dir / "INDEX.jsonl").is_file():
+        for line in (runs_dir / "INDEX.jsonl").read_text(encoding="utf-8").splitlines():
             try:
-                entry["verdict_recommendation"] = _extract_recommendation_snippet(
-                    (d / "verdict.md").read_text()
-                )
-                entry["status"] = "ingested"
-            except OSError:
-                pass
+                entry = json.loads(line)
+                index[entry["run_id"]] = entry
+            except (ValueError, KeyError, TypeError):
+                print(f"INDEX.jsonl: unreadable line {line[:80]}", file=sys.stderr)
+    tasks = _read_json(Path(args.tasks)) if args.tasks else {}
+    plans = [plan_import(d, index.get(d.name.split("-")[-1], {}), stored, tasks) for d in folders]
+    failed = 0
+    for plan in plans:
+        record, transcript = plan.pop("_record", None), plan.pop("_transcript", None)
+        if not args.apply or record is None:
+            continue
+        owner = plan["task"] or args.owner
+        reason = store_run(record, transcript, owner, None) if owner else "no task in --tasks and no --owner"
+        plan["stored"] = reason is None
+        if reason:
+            plan["reason"] = reason
+            failed += 1
+    _print({"dryRun": not args.apply, "runs": len(plans),
+            "add": sum(p["action"] == "add" for p in plans),
+            "update": sum(p["action"] == "update" for p in plans),
+            "skip": sum(p["action"] == "skip" for p in plans), "failed": failed, "plans": plans})
+    return int(failed > 0)
 
-        rebuilt.append(entry)
 
-    p = _index_path(runs_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with p.open("w", encoding="utf-8") as f:
-        for e in rebuilt:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    print(f"📋 Rebuilt {p} from {len(rebuilt)} run dir(s).")
-    return 0
-
-
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="Council run driver.")
-    parser.add_argument("--runs-dir", default=str(DEFAULT_RUNS_DIR))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser("init", help="Create a new run directory.")
-    p_init.add_argument("question", help="Restated question (one sentence).")
-    p_init.add_argument("--title", default=None, help="Short human-readable title (auto-derived from question if omitted).")
-    p_init.add_argument("--description", default=None, help="Longer description (defaults to the full question).")
-    p_init.add_argument("--scenario", default="baseline", help="Scenario tag for telemetry (e.g. baseline, external-doc-heavy, three-way, sparse-ops, contradictory, non-cleo, mini, contention).")
-    p_init.add_argument("--subagent-mode", action="store_true", help="Mark this run as subagent-mode (default: orchestrator-driven).")
-    p_init.set_defaults(func=cmd_init)
+    p = sub.add_parser("init", help="Make a work folder for a run.")
+    p.add_argument("question", help="Restated question (one sentence).")
+    p.add_argument("--task", help="Task the run belongs to; owns the stored documents.")
+    p.add_argument("--scenario", default="baseline", help="Tag for analyze_runs.py.")
+    p.add_argument("--runs-dir", help="Another parent folder; finish then keeps the run folder.")
+    p.set_defaults(func=cmd_init)
 
-    p_val = sub.add_parser("validate", help="Validate <run-dir>/output.md.")
-    p_val.add_argument("run_dir")
-    p_val.add_argument("--json", action="store_true")
-    p_val.set_defaults(func=cmd_validate)
+    for name, func, text in (("convergence", cmd_convergence, "Write phase2_5.md with the ten pairs to answer."),
+                             ("assemble", cmd_assemble, "Build output.md from the phase files."),
+                             ("validate", cmd_validate, "Check output.md.")):
+        p = sub.add_parser(name, help=text)
+        p.add_argument("run_dir")
+        if name == "validate":
+            p.add_argument("--json", action="store_true")
+        p.set_defaults(func=func)
 
-    p_ing = sub.add_parser("ingest", help="Validate + telemetry-append a completed run.")
-    p_ing.add_argument("run_dir")
-    p_ing.add_argument("--log", default=str(DEFAULT_LOG_PATH))
-    p_ing.add_argument("--tokens", type=int, default=None)
-    p_ing.add_argument("--wall-clock", type=float, default=None)
-    p_ing.add_argument(
-        "--owner", default=None,
-        help="Owner id for the CleoDocs store doc (default: CLEO_SESSION_ID, else the "
-             "session `cleo session status` binds to).",
-    )
-    p_ing.add_argument(
-        "--no-store", action="store_true",
-        help="Skip the CleoDocs store write (T13363 AC2) — raw artifacts only.",
-    )
-    p_ing.set_defaults(func=cmd_ingest)
+    p = sub.add_parser("finish", aliases=["ingest"], help="Assemble, validate, store, read back.")
+    p.add_argument("run_dir")
+    p.add_argument("--task", "--owner", dest="task", help="Task the run belongs to (default: the one of init).")
+    p.add_argument("--decision", help="Decision id (D1234) this verdict led to.")
+    p.add_argument("--tokens", type=int, help="Only when measured; read from Claude Code's files by default.")
+    p.add_argument("--wall-clock", type=float, help="Seconds (default: since init).")
+    p.add_argument("--no-store", action="store_true", help="Do not write to CLEO; keep the folder.")
+    p.add_argument("--keep", action="store_true", help="Keep the work folder after storing.")
+    p.set_defaults(func=cmd_finish)
 
-    p_list = sub.add_parser("list", help="List runs from INDEX.jsonl.")
-    p_list.add_argument("--status", default=None, help="Filter by status (initialized | ingested | failed).")
-    p_list.add_argument("--limit", type=int, default=None, help="Show only N most recent.")
-    p_list.add_argument("--json", action="store_true", help="Emit JSON instead of table.")
-    p_list.set_defaults(func=cmd_list)
-
-    p_find = sub.add_parser("find", help="Search runs by title/description/scenario/verdict text.")
-    p_find.add_argument("query", help="Substring to search (case-insensitive).")
-    p_find.add_argument("--json", action="store_true")
-    p_find.set_defaults(func=cmd_find)
-
-    p_show = sub.add_parser("show", help="Show one INDEX entry in full.")
-    p_show.add_argument("run_id", help="Run id (or prefix — must be unambiguous).")
-    p_show.set_defaults(func=cmd_show)
-
-    p_reidx = sub.add_parser("reindex", help="Rebuild INDEX.jsonl from on-disk run.json files.")
-    p_reidx.set_defaults(func=cmd_reindex)
+    p = sub.add_parser("import", help="Take old run folders into the store (dry run by default).")
+    p.add_argument("runs_dir")
+    p.add_argument("--tasks", help="JSON file {run id: task id}.")
+    p.add_argument("--owner", help="Owner for runs without a task in --tasks.")
+    p.add_argument("--apply", action="store_true", help="Store them. The originals are never changed.")
+    p.set_defaults(func=cmd_import)
 
     args = parser.parse_args()
     sys.exit(args.func(args))

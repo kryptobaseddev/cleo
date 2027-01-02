@@ -106,14 +106,17 @@ The section headers below ("G1 — Rigor gate") use "gate" as a label *for the s
 
 ## Convergence check (Phase 2.5, before the Chairman)
 
-After all five peer reviews complete, run the **convergence detector** before Phase 3:
+After all five peer reviews complete, compare the five sharpest points before Phase 3:
 
-1. Extract the "Single sharpest point" from each of the 5 advisors.
-2. Pairwise-compare them. Are 3 or more semantically the same finding (same subject, same predicate)?
-3. If yes → **convergence flag**. The advisor(s) with the lowest gate-pass count are suspected of frame drift. Rerun those advisors with explicit frame-reinforcement (re-read persona file, emphasize the "Your lane vs. other advisors' lanes" section) before proceeding to Chairman.
-4. If no → proceed to Chairman.
+1. `run_council.py convergence <run-dir>` writes `phase2_5.md`: the five points and a table of all ten pairs.
+2. Answer every pair in the table, with a few words why:
+   - `same`: one sentence says both without losing content;
+   - `same subject`: one defect or fact, seen from two frames;
+   - `different`.
+3. Three advisors pairwise `same` → **convergence flag**: suspected frame drift. Rerun the one with the lowest gate-pass count (re-read its "Your lane vs. other advisors' lanes" section), review it again, answer its pairs again and add a line `Reran: <Advisor>.`
+4. Three advisors on the `same subject` → no rerun. The Chairman counts it as independent confirmation.
 
-**Why this exists:** in single-Claude mode, the same model produces all 5 advisor outputs in one response and they tend to rhyme. The convergence detector is the structural antibody.
+`finish` refuses a run with an unanswered pair. **Why a table:** until 1.3.0 a script compared words only, at an overlap of 0.6. Real points of 30 to 50 words never score above 0.25, even when three frames name one defect, so the check could not fire.
 
 **What "semantically the same" means:** if you can describe two findings with the same sentence and lose no essential content, they are convergent. "Retry storms are dangerous" and "the retry wrapper will cascade under load" are convergent. "Retry storms are dangerous" and "the plan omits idempotency classification" are not.
 
@@ -123,3 +126,4 @@ After all five peer reviews complete, run the **convergence detector** before Ph
 - **Disposition distribution**: how many Accept / Modify / Reject across the 5 reviews. A review ring that's all Accept signals either genuinely strong work or insufficient friction (check G3 Frame-integrity results).
 - **Cross-frame additions**: the "What I would add" sentences — these often contain the material that makes the final verdict sharper than any single advisor.
 - **Convergence flag** (if raised): triggers a rerun; do not synthesize until resolved.
+- **Shared subject** (three or more advisors): the strongest evidence of the run. Name it in the verdict.

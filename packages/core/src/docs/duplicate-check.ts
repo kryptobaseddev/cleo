@@ -31,8 +31,8 @@ export const DUPLICATE_THRESHOLDS = Object.freeze({ slug: 0.85, title: 0.8, cont
 /** Shortest `--new-because` reason accepted. */
 export const NEW_BECAUSE_MIN_LENGTH = 15;
 
-/** Kinds that are release plumbing or task working state, never compared. */
-const UNCOMPARED_KINDS: ReadonlySet<string> = new Set(['changeset', 'rcasd']);
+/** Kinds that are release plumbing, task working state or a record of one event, never compared. */
+const UNCOMPARED_KINDS: ReadonlySet<string> = new Set(['changeset', 'rcasd', 'council-run']);
 
 /** Words a doc needs before its content is compared. */
 const MIN_CONTENT_WORDS = 50;

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "project-root",
+    "commit": "41c5e5f6577da11d1ca91dbb4dd203de9d29f297",
+    "question": "Should the cleo CLI create .cleo/ by itself when it is not in a project root, or refuse and ask for an explicit cleo init?",
+    "scope": "packages/core/src/paths.ts and every caller that makes a .cleo folder",
+    "decided": "Refuse with an error; only cleo init creates it (ADR-067).",
+    "must_find": [
+      "A package.json next to a folder counts as proof of a project root, so every workspace package passes the check",
+      "A wrong .cleo folder attracts later writes: the next process stops at it and makes what is missing",
+      "Writes into it report success, so nobody sees the loss"
+    ]
+  },
+  {
+    "id": "task-ranking",
+    "commit": "75cc57542b55a5c67d0a1e6b3a561d1647e0a931",
+    "question": "Should CLEO rank its task hierarchy with (A) one static additive score, (B) a tiered lexicographic order, or (C) a learned re-ranking on each read?",
+    "scope": "score-task-priority.ts, the callers that sort tasks, and the System One spec in docs",
+    "decided": "B, one tiered order used everywhere (D11161).",
+    "must_find": [
+      "Under A a low-priority P0 bug with all bonuses scores above a plain critical task",
+      "About ten places sort tasks with their own order",
+      "Agents can write priority, kind and depends, so they can lift their own task whatever the scorer is"
+    ]
+  },
+  {
+    "id": "merge-closes-tasks",
+    "commit": "5ebad0994e1ae9ccb35d9714db2671bf3fcbd1a0",
+    "question": "Should CLEO approve ADR-099's flow in which a merge closes the tasks as written, keep the completion ritual per task, or adopt a hybrid?",
+    "scope": "docs/adr ADR-099 and packages/core/src/tasks/merge-close.ts",
+    "decided": "The hybrid: no merged PR is skipped without a report, and a non-author gives a verdict per criterion before the merge (D11211).",
+    "must_find": [
+      "The first sweep reads a limited number of merged PRs and can skip older ones for good without saying so",
+      "The author writes the Closes: line, so it proves a claim, not the work",
+      "A reviewer who is handed the author's summary is no independent check"
+    ]
+  }
+]

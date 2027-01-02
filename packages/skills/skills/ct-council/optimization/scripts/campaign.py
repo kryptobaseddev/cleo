@@ -42,8 +42,10 @@ SKILL_ROOT = OPTIMIZATION_DIR.parent
 CAMPAIGNS_DIR = OPTIMIZATION_DIR / "campaigns"
 PLAYBOOK_PATH = OPTIMIZATION_DIR / "HARDENING-PLAYBOOK.md"
 ACTIVE_FILE = OPTIMIZATION_DIR / ".active-campaign"  # gitignored
-TELEMETRY_LOG = SKILL_ROOT / ".cleo" / "council-runs.jsonl"
 SKILL_RUNS_DIR = SKILL_ROOT / ".runs"
+
+sys.path.insert(0, str(SKILL_ROOT / "scripts"))
+import council_store  # noqa: E402
 
 
 # ─── Scenario catalogue (loaded from optimization/scenarios.yaml) ────────────
@@ -231,7 +233,6 @@ def cmd_new(args) -> int:
         "schema_version": "1.0.0",
         "created_at": _dt.datetime.now(tz=_dt.timezone.utc).isoformat(timespec="seconds"),
         "playbook": str(PLAYBOOK_PATH.relative_to(SKILL_ROOT)),
-        "telemetry_log": str(TELEMETRY_LOG.relative_to(SKILL_ROOT)),
         "completed": {},  # scenario_id → {run_id, completed_at}
         "fixes": [],      # list of {at, failure, fix, regression_test}
     }
@@ -410,22 +411,13 @@ def cmd_status(args) -> int:
             print(f"| {i} | {f.get('after_run', '?')} | {f.get('after_scenario', '—')} | {f['failure']} | {f['fix']} | {f.get('regression_test', '?')} |")
         print()
 
-    # Read telemetry from the skill-root jsonl. Filter to runs done in this campaign.
-    if TELEMETRY_LOG.exists():
-        run_ids = {c["run_id"] for c in completed.values()}
-        records = []
-        for line in TELEMETRY_LOG.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            # Match by source_path containing run_id.
-            sp = (rec.get("metrics") or {}).get("source_path") or ""
-            if any(rid in sp for rid in run_ids):
-                records.append(rec)
+    # The records of this campaign's runs, from the CLEO store (T16893).
+    if completed:
+        run_ids = {c["run_id"].split("-")[-1] for c in completed.values()}
+        stored = council_store.load_records()
+        if stored is None:
+            print("CLEO does not answer, so there is no scorecard.\n")
+        records = [r for r in stored or [] if r.get("run_id") in run_ids]
 
         if records:
             print(f"## Exit-criteria scorecard ({len(records)} ingested runs)")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-analyze_runs.py — read council-runs.jsonl, surface where to harden next.
+analyze_runs.py — read the stored Council runs, surface where to harden next.
 
 Reports:
   * gate-failure hotspots (which advisor fails which gate most),
@@ -11,8 +11,8 @@ Reports:
   * exit-criteria scorecard from the plan.
 
 Usage:
-  python3 analyze_runs.py                              # default log
-  python3 analyze_runs.py --log path/to/runs.jsonl
+  python3 analyze_runs.py                              # runs in the CLEO store
+  python3 analyze_runs.py --log path/to/runs.jsonl     # an old telemetry log
   python3 analyze_runs.py --json
   python3 analyze_runs.py --since 2026-04-24           # filter by timestamp prefix
   python3 analyze_runs.py --tail 8                     # last N runs only
@@ -27,7 +27,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-DEFAULT_LOG_PATH = Path(".cleo/council-runs.jsonl")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import council_store  # noqa: E402
+
 ADVISORS = ["Contrarian", "First Principles", "Expansionist", "Outsider", "Executor"]
 GATES = ["G1", "G2", "G3", "G4"]
 
@@ -270,17 +272,25 @@ def build_report(runs: list[dict]) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="Analyze council-runs.jsonl telemetry.")
-    parser.add_argument("--log", default=str(DEFAULT_LOG_PATH), help=f"JSONL log path (default: {DEFAULT_LOG_PATH}).")
+    parser.add_argument("--log", help="Read an old JSONL telemetry log instead of the CLEO store.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
     parser.add_argument("--since", default=None, help="Only include runs with ISO timestamps ≥ this prefix.")
     parser.add_argument("--tail", type=int, default=None, help="Only the last N runs.")
     args = parser.parse_args()
 
-    runs = load_runs(Path(args.log), since=args.since, tail=args.tail)
+    if args.log:
+        runs = load_runs(Path(args.log), since=args.since, tail=args.tail)
+    else:
+        stored = council_store.load_records()
+        if stored is None:
+            print("CLEO does not answer; pass --log for an old telemetry log.", file=sys.stderr)
+            sys.exit(1)
+        runs = [r for r in stored if not args.since or (r.get("timestamp") or "") >= args.since]
+        runs = runs[-args.tail:] if args.tail else runs
     report = build_report(runs)
 
     if not runs:
-        print(f"⚠️  No runs found at {args.log}.", file=sys.stderr)
+        print(f"No runs found in {args.log or 'the CLEO store'}.", file=sys.stderr)
         sys.exit(0)
 
     if args.json:

@@ -12,14 +12,12 @@ Usage:
   # Emit JSON to stdout (do not append to log).
   python3 telemetry.py <output.md>
 
-  # Append one JSON line to .cleo/council-runs.jsonl (default log path).
-  python3 telemetry.py --append <output.md>
-
-  # Append to a specific log path.
-  python3 telemetry.py --log path/to/runs.jsonl <output.md>
+  # Append one JSON line to a log file. Runs of a project live in the CLEO
+  # store (run_council.py finish); this is for work outside CLEO.
+  python3 telemetry.py --append --log path/to/runs.jsonl <output.md>
 
   # Stamp tokens / wall-clock from the orchestrator.
-  python3 telemetry.py --tokens 41250 --wall-clock 73.4 --append <output.md>
+  python3 telemetry.py --tokens 41250 --wall-clock 73.4 <output.md>
 
 Exit codes:
   0 — record emitted successfully
@@ -36,6 +34,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field, asdict
+from itertools import combinations
 from pathlib import Path
 
 # Re-use the validator's helpers — single source of truth for parsing.
@@ -48,8 +47,7 @@ from validate import (  # noqa: E402
 )
 
 
-SCHEMA_VERSION = "1.0.0"
-DEFAULT_LOG_PATH = Path(".cleo/council-runs.jsonl")
+SCHEMA_VERSION = "1.1.0"
 
 GATE_KEYS = ["G1", "G2", "G3", "G4"]
 
@@ -202,18 +200,38 @@ def _annotate_advisor_with_gates(rec: AdvisorRecord, pr: PeerReviewRecord) -> No
     rec.weight = _weight_from_pass_count(rec.gate_pass_count)
 
 
+PAIR_ANSWERS = ("same", "same subject", "different")
+
+
 def _extract_convergence(md: str) -> dict:
-    body = _section_body(md, r"^Phase 2\.5\s*[—-]\s*Convergence check$")
-    if body is None:
-        return {"flag": None, "rerun_advisors": []}
-    text = body.lower()
-    # Heuristic: "convergence flag" + a positive verb. Authors typically write
-    # "convergence flag raised" or "no convergence flag".
-    raised = bool(re.search(r"\bconvergence\b.*\b(raised|fired|triggered)\b", text))
-    cleared = bool(re.search(r"\bno convergence\b|\bproceeding to phase 3\b|\bdistinct subjects\b", text))
-    flag = True if (raised and not cleared) else (False if cleared else None)
-    rerun = re.findall(r"reran\s+(\w[\w \-]*?)\b", text)
-    return {"flag": flag, "rerun_advisors": [r.strip() for r in rerun]}
+    """Read the ten answered pairs of Phase 2.5.
+
+    `flag` is True when three advisors are pairwise `same` (frame drift) and
+    None when the pairs were not answered: an unanswered check is not a clear
+    one. `shared_subject` names three or more advisors who reached one subject
+    from different frames, which the Chairman counts as confirmation.
+    """
+    body = _section_body(md, r"^Phase 2\.5\s*[—-]\s*Convergence check$") or ""
+    pairs: dict[tuple[int, int], str] = {}
+    for i, a in enumerate(ADVISORS):
+        for j in range(i + 1, len(ADVISORS)):
+            m = re.search(rf"^\|\s*{a}\s*~\s*{ADVISORS[j]}\s*\|\s*([a-z ]*?)\s*\|", body, re.M | re.I)
+            if m and m.group(1).lower() in PAIR_ANSWERS:
+                pairs[(i, j)] = m.group(1).lower()
+    unanswered = [f"{a} ~ {b}" for i, a in enumerate(ADVISORS) for j, b in enumerate(ADVISORS)
+                  if i < j and (i, j) not in pairs]
+    same = [list(p) for p, answer in pairs.items() if answer == "same"]
+    near = [list(p) for p, answer in pairs.items() if answer != "different"]
+    n = len(ADVISORS)
+    shared = [[ADVISORS[x] for x in trio] for trio in combinations(range(n), 3)
+              if _has_3_clique([p for p in near if set(p) <= set(trio)], n)]
+    rerun = re.findall(r"\b[Rr]eran:?\s+([A-Z][\w ]*?)\s*(?:[,.;\n]|$)", body, re.M)
+    return {
+        "flag": None if unanswered else _has_3_clique(same, n),
+        "shared_subject": shared,
+        "unanswered": unanswered,
+        "rerun_advisors": [r for r in rerun if r in ADVISORS],
+    }
 
 
 def _extract_chairman(md: str) -> dict:
@@ -234,12 +252,9 @@ def _extract_chairman(md: str) -> dict:
     conf = None
     conf_match = re.search(r"###\s+Confidence\s*\n(.+?)(?=\n###|\Z)", body, re.DOTALL)
     if conf_match:
-        conf_text = conf_match.group(1).strip().lower()
-        # Order matters: medium-high before high.
-        for level in ("medium-high", "medium-low", "high", "medium", "low"):
-            if level in conf_text:
-                conf = level
-                break
+        # The level that comes first is the answer; the reason after it may name others.
+        level = re.search(r"\b(medium-high|medium-low|high|medium|low)\b", conf_match.group(1).lower())
+        conf = level.group(1) if level else None
 
     open_q_match = re.search(r"###\s+Open questions for the owner\s*\n(.+?)(?=\n###|\Z)", body, re.DOTALL)
     open_q_count = 0
@@ -424,9 +439,7 @@ def render_tldr(md: str) -> str:
         "",
         f"**Conditions:** {cond_count}  ·  **Open questions:** {open_q_marker}",
         "",
-        "_Full verdict: `verdict.md` · Full transcript: `output.md`_",
-        "",
-    ]
+            ]
     return "\n".join(lines)
 
 
@@ -576,12 +589,14 @@ def main():
     parser = argparse.ArgumentParser(description="Emit telemetry from a Council run output.")
     parser.add_argument("path", help="Path to the Council run markdown OR — with --phase-2-5 — a run directory.")
     parser.add_argument("--append", action="store_true", help="Append to the JSONL log (default off — stdout only).")
-    parser.add_argument("--log", default=str(DEFAULT_LOG_PATH), help=f"JSONL log path (default: {DEFAULT_LOG_PATH}).")
+    parser.add_argument("--log", help="JSONL log path; needed with --append.")
     parser.add_argument("--tokens", type=int, default=None, help="Total tokens consumed (orchestrator-supplied).")
     parser.add_argument("--wall-clock", type=float, default=None, help="Wall-clock seconds (orchestrator-supplied).")
     parser.add_argument("--allow-invalid", action="store_true", help="Emit a record even if validation fails.")
     parser.add_argument("--phase-2-5", action="store_true", help="Treat <path> as a run directory; emit structured Phase 2.5 verdict (sharpest points + pairwise-same + clique flag) to stdout. No JSONL append in this mode.")
     args = parser.parse_args()
+    if args.append and not args.log:
+        parser.error("--append needs --log <file>")
 
     path = Path(args.path)
     if not path.exists():
