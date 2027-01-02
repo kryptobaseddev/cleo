@@ -128,7 +128,7 @@ jobs:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clinker=clang -Clink-arg=-fsanitize=address
       # The grammars and the kept parsers live as long as the process.
       ASAN_OPTIONS: detect_leaks=0
-      FUZZ_FILES: '400'
+      FUZZ_FILES: '2000'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0

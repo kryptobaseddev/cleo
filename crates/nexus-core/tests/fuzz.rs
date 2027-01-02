@@ -559,7 +559,11 @@ fn a_state_that_cannot_be_saved_is_reported() {
     for (path, source, fits) in [
         ("a.rb", heredoc(&"A".repeat(255)), true),
         ("a.rb", heredoc(&"A".repeat(256)), false),
-        ("a.rb", heredoc("GRÖSSE"), false),
+        (
+            "a.rb",
+            "a = <<\"GRÖSSE\"\ntext\nGRÖSSE\nused = 1\n".to_owned(),
+            false,
+        ),
         (
             "a.rb",
             format!("used({}1)\n{}", "<<A, ".repeat(300), "A\n".repeat(300)),

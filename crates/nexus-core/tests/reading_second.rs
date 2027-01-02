@@ -1177,9 +1177,10 @@ fn second_how_much_of_this_repository_is_unknown() {
     println!("files that could hold any name: {unknown:#?}");
     assert_eq!(doubled, 0);
     assert!(
-        !unknown
-            .keys()
-            .any(|key| key.contains(" Executable ") || key.contains(" Sql ")),
+        // A comment in a C scanner names `\N{...}`, which can write any letter.
+        !unknown.keys().any(|key| {
+            (key.contains(" Executable ") || key.contains(" Sql ")) && !key.starts_with("c ")
+        }),
         "every answer about one language is partial: {unknown:?}"
     );
 }

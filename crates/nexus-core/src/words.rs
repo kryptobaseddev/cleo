@@ -26,9 +26,11 @@ const UNREADABLE: char = '\u{FFFD}';
 /// A piece may end behind one of these: no escape goes on behind them.
 const PIECE_ENDS: &[u8] = b";,()=>";
 
-/// What is known about the words of a file that was not read whole. A name that
-/// stands in such a file may be used there without anyone seeing how. In prose
-/// and settings it may only be mentioned: the role of the file tells them apart.
+/// What is known about the words of a file that was not read whole.
+///
+/// A name that stands in such a file may be used there without anyone seeing
+/// how. In prose and settings it may only be mentioned: the role of the file
+/// tells them apart.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Words {
