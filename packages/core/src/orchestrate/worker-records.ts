@@ -1477,6 +1477,7 @@ export async function saveWorkerProcess(recordId: string, pid: number, cwd: stri
     AND json_extract(${tasksAgentInstances.metadataJson}, '$.runner') IS NULL) OR EXISTS (
     SELECT 1 FROM ${tasksTasks} WHERE ${tasksTasks.id} = ${tasksAgentInstances.taskId}
       AND ${tasksTasks.claimedBySession} = ${tasksAgentInstances.sessionId}
+      AND ${tasksTasks.claimEpoch} > 0
       AND ${tasksTasks.claimEpoch} = json_extract(${tasksAgentInstances.metadataJson}, '$.dispatchClaimEpoch')
       AND ${tasksTasks.leaseExpiresAt} > ${claimClockNow()}))`;
   const saved = db

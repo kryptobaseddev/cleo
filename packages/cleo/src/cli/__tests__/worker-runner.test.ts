@@ -48,14 +48,10 @@ const tick = async () => {
   expect(turn.code, turn.label).toBe(0);
   return turn.body.data.outcome as { kind: string; taskId: string | null; detail: string };
 };
-const on = async (limit: number) => {
+const on = async (limit: number, ...scope: string[]) => {
+  const what = scope.length > 0 ? scope : ['--all'];
   const answer = await runner(
-    'workers',
-    'on',
-    '--adapter',
-    'claude-code',
-    '--limit',
-    String(limit),
+    ...['workers', 'on', '--adapter', 'claude-code', '--limit', String(limit), ...what],
   );
   expect(answer.code, answer.label).toBe(0);
   return answer.body.data.line as string;
@@ -106,17 +102,23 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
   it('starts nobody until it is switched on with an adapter and a limit', async () => {
     expect(await tick()).toMatchObject({ kind: 'off' });
     for (const args of [
-      ['--adapter', 'claude-code'],
-      ['--limit', '1'],
-      ['--adapter', 'claude-code', '--limit', '0'],
-      ['--adapter', 'claude-code', '--limit', 'many'],
-      ['--adapter', 'opencode', '--limit', '1'],
+      ['--adapter', 'claude-code', '--all'],
+      ['--limit', '1', '--all'],
+      ['--adapter', 'claude-code', '--limit', '0', '--all'],
+      ['--adapter', 'claude-code', '--limit', 'many', '--all'],
+      ['--adapter', 'opencode', '--limit', '1', '--all'],
+      // What may be started must be said, and once.
+      ['--adapter', 'claude-code', '--limit', '1'],
+      ['--adapter', 'claude-code', '--limit', '1', '--all', '--epic', 'T7001'],
+      // No epic.
+      ['--adapter', 'claude-code', '--limit', '1', '--epic', 'T7001'],
+      ['--adapter', 'claude-code', '--limit', '1', '--epic', 'T9999'],
     ])
       expect((await runner('workers', 'on', ...args)).code, args.join(' ')).not.toBe(0);
     expect(await tick()).toMatchObject({ kind: 'off' });
     expect(starts()).toEqual([]);
 
-    expect(await on(1)).toContain('ON: claude-code, 0 of at most 1');
+    expect(await on(1)).toContain('ON: claude-code, EVERY ready task, 0 of at most 1');
     const off = await runner('workers', 'off');
     expect(off.body.data.line, off.label).toContain('off');
     expect(await tick()).toMatchObject({ kind: 'off' });
@@ -141,7 +143,7 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
       workers: { line: expect.stringContaining('1 of at most 1 run now') },
     });
     const seen = await cleo('orchestrate', 'status');
-    expect(seen.label).toContain('Background workers are ON: claude-code, 1 of at most 1');
+    expect(seen.label).toContain('ON: claude-code, EVERY ready task, 1 of at most 1');
   }, 120_000);
 
   it('does not pay twice for a worker that ended without a result, and goes on with the next', async () => {
@@ -173,6 +175,19 @@ describe.skipIf(process.platform === 'win32')('the background runner (T16849)', 
     expect(await tick()).toMatchObject({ kind: 'started', taskId: 'T7001' });
     expect(await tick()).toMatchObject({ kind: 'no-task' });
     expect(holder('T7000')).toBe('ses_20260101000000_c4a500');
+  }, 120_000);
+
+  it('starts only tasks of the epic it was given', async () => {
+    const accessor = await addTask('T7010');
+    const epic = (await accessor.loadSingleTask('T7010')) as Task;
+    await accessor.upsertSingleTask({ ...epic, type: 'epic' });
+    await task('T7011');
+    const child = (await accessor.loadSingleTask('T7011')) as Task;
+    await accessor.upsertSingleTask({ ...child, parentId: 'T7010' });
+    expect(await on(3, '--epic', 'T7010')).toContain('epic T7010, 0 of at most 3');
+    expect(await tick()).toMatchObject({ kind: 'started', taskId: 'T7011' });
+    // T7001 is ready and older, but lies outside.
+    expect(await tick()).toMatchObject({ kind: 'no-task' });
   }, 120_000);
 
   it('starts a dependent task once, after the first is done', async () => {

@@ -393,7 +393,8 @@ minutes. Workers from before a restart of the same computer
 are closed without a command. For other adapters, and on Windows, a cut-off start stays `unproved`.
 
 **Background workers (T16849)**: off by default. `cleo sentient workers on --adapter claude-code
---limit 2` lets the sentient ticks start workers by themselves; every worker costs money, so never
+--limit 2 --epic T1500` lets the sentient ticks start the ready tasks directly under that epic by
+themselves; `--all` instead of `--epic` allows every ready task, the oldest first; every worker costs money, so never
 switch it on without the owner's word. The limit counts every open worker record of the project, also
 those started by hand. A tick first repairs cut-off starts and settles ended workers, then starts at
 most one. It passes over tasks that any session holds or left with a claim. A worker that ended

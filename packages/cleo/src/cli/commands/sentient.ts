@@ -360,11 +360,26 @@ const workersOnSub = defineCommand({
       description: 'Most workers that may run in the project at once, 1 to 10',
       required: true,
     },
+    epic: { type: 'string' as const, description: 'Start only tasks directly under this epic' },
+    all: {
+      type: 'boolean' as const,
+      description: 'Instead of --epic: start every ready task of the project, the oldest first',
+    },
   },
   run: ({ args }) =>
     runWorkersVerb(args, async (projectRoot, statePath) => {
       const { enableWorkerRunner } = await workerRunner();
-      await enableWorkerRunner(projectRoot, statePath, args.adapter, Number(args.limit));
+      if (Boolean(args.epic) === (args.all === true))
+        throw new Error(
+          'Name what may be started: --epic <id>, or --all for every ready task of the project, the oldest first.',
+        );
+      await enableWorkerRunner(
+        projectRoot,
+        statePath,
+        args.adapter,
+        Number(args.limit),
+        args.epic || null,
+      );
       return undefined;
     }),
 });

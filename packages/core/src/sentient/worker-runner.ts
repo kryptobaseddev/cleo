@@ -41,6 +41,7 @@ export interface WorkerTurnSteps {
   start: (
     spawn: NonNullable<TickOptions['spawn']>,
     skip: (task: Task) => boolean,
+    epicId: string | null,
   ) => Promise<TickOutcome>;
 }
 
@@ -58,7 +59,7 @@ function running(records: readonly WorkerRecord[]): WorkerRecord[] {
  */
 export function workerRunnerLine(runner: WorkerRunnerSwitch | null, workers: number): string {
   return runner
-    ? `Background workers are ON: ${runner.adapter}, ${workers} of at most ${runner.limit} run now. Off: cleo sentient workers off`
+    ? `Background workers are ON: ${runner.adapter}, ${runner.epicId ? `epic ${runner.epicId}` : 'EVERY ready task'}, ${workers} of at most ${runner.limit} run now. Off: cleo sentient workers off`
     : `Background workers are off. ${workers} worker(s) run, started by hand or by another agent.`;
 }
 
@@ -69,6 +70,7 @@ export function workerRunnerLine(runner: WorkerRunnerSwitch | null, workers: num
  * @param statePath - The project's sentient state file.
  * @param adapterId - Adapter of every worker it starts; it needs a start gate.
  * @param limit - Most workers that may run in the project at once.
+ * @param epicId - The epic whose tasks it starts, or `null` for every ready task of the project.
  * @returns The switch as stored.
  * @throws CleoError for an adapter it cannot use, or a limit that is no number from 1 to 10.
  */
@@ -77,14 +79,24 @@ export async function enableWorkerRunner(
   statePath: string,
   adapterId: string,
   limit: number,
+  epicId: string | null,
 ): Promise<WorkerRunnerSwitch> {
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_RUNNER_WORKERS) {
     // @sync-invariant none:input-shape a limit outside the range is refused before any write
     throw new CleoError(
       ExitCode.VALIDATION_ERROR,
       `The limit must be a whole number from 1 to ${MAX_RUNNER_WORKERS}.`,
-      { fix: `cleo sentient workers on --adapter ${adapterId} --limit 1` },
+      { fix: `cleo sentient workers on --adapter ${adapterId} --limit 1 --epic <id>` },
     );
+  }
+  if (epicId !== null) {
+    const epic = await (await getTaskAccessor(projectRoot)).loadSingleTask(epicId);
+    if (epic?.type !== 'epic' || TERMINAL_TASK_STATUSES.has(epic.status)) {
+      // @sync-invariant none:input-shape a scope that holds no open work is refused before any write
+      throw new CleoError(ExitCode.VALIDATION_ERROR, `${epicId} is no open epic of this project.`, {
+        fix: 'Name an open epic: cleo list --type epic --status pending',
+      });
+    }
   }
   const { initializeDefaultAdapters, spawnRegistry } = await import('../spawn/adapter-registry.js');
   await initializeDefaultAdapters();
@@ -100,7 +112,7 @@ export async function enableWorkerRunner(
   }
   // The picker reads the store of this project: a wrong folder is refused here, not at every tick.
   await listWorkerRecords(projectRoot);
-  const runner = { adapter: adapterId, limit, enabledAt: new Date().toISOString() };
+  const runner = { adapter: adapterId, limit, epicId, enabledAt: new Date().toISOString() };
   await patchSentientState(statePath, { workerRunner: runner });
   return runner;
 }
@@ -261,7 +273,8 @@ export async function runWorkerTurn(
     return {
       kind: 'off',
       taskId: null,
-      detail: 'no worker starts: cleo sentient workers on --adapter <name> --limit <number>',
+      detail:
+        'no worker starts: cleo sentient workers on --adapter <name> --limit <number> --epic <id>',
     };
 
   // One turn at a time: two would both count the same free place.
@@ -308,6 +321,7 @@ export async function runWorkerTurn(
     const started = await steps.start(
       (taskId) => startWorker(taskId, runner.adapter, projectRoot),
       skip,
+      runner.epicId,
     );
     return started.kind === 'no-task' && last ? last : started;
   } finally {

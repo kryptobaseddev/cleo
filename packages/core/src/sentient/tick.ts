@@ -778,7 +778,8 @@ export async function runTick(options: TickOptions): Promise<TickOutcome> {
     const { runWorkerTurn } = await import('./worker-runner.js');
     const turn = await runWorkerTurn(options, {
       settle: (taskId, result) => recordEnd(options, taskId, result),
-      start: (spawn, skip) => pickAndStart({ ...options, spawn }, skip),
+      start: (spawn, skip, epicId) =>
+        pickAndStart({ ...options, spawn, ...(epicId ? { scopeEpicId: epicId } : {}) }, skip),
     });
     await incrementStats(statePath, { ticksExecuted: 1 });
     await patchSentientState(statePath, { lastTickAt: new Date(now).toISOString() });

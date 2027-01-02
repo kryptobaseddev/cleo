@@ -49,6 +49,8 @@ export interface WorkerRunnerSwitch {
   adapter: string;
   /** Most workers that may run in the project at once, whoever started them. */
   limit: number;
+  /** The epic whose tasks it starts; `null` only when every ready task was allowed on purpose. */
+  epicId: string | null;
   /** ISO time it was switched on. */
   enabledAt: string;
 }
