@@ -2161,6 +2161,86 @@ describe('cloud vault restore and verify across two devices', () => {
     expect(taskCount(c)).toBe(5);
   });
 
+  describe('a project restore into a folder without cleo.db that is not empty', () => {
+    const inCleo = (m: Machine, name: string) => path.join(m.root, '.cleo', name);
+    const oldStore = (m: Machine, rows: number): void => {
+      fs.mkdirSync(path.join(m.root, '.cleo'), { recursive: true });
+      const db = new DatabaseSync(inCleo(m, 'tasks.db'));
+      db.exec('CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT)');
+      for (let i = 0; i < rows; i++)
+        db.prepare('INSERT INTO tasks VALUES (?, ?)').run(`OLD${i}`, 'old work');
+      db.close();
+    };
+    const into = (m: Machine, extra: object = {}) =>
+      on(m, () =>
+        restoreNexusVault(
+          vopts(m, { mode: 'restore', projectId: REMOTE_PROJECT, into: m.root, ...extra }),
+        ),
+      );
+    const fresh = async (): Promise<Machine> => {
+      const { a } = await twoMachines();
+      fs.writeFileSync(path.join(a.root, '.cleo', 'config.json'), '{"from":"a"}');
+      await on(a, () => pushNexusVault(vopts(a)));
+      return machine('c', '0198a1b2-0000-7000-8000-0000000000d3', uuidv7());
+    };
+
+    it('refuses next to an old database with rows, and changes nothing', async () => {
+      const c = await fresh();
+      oldStore(c, 2);
+      const before = fs.readFileSync(inCleo(c, 'tasks.db'));
+      const err = await failure(into(c));
+      expect(err.code).toBe('E_NEXUS_VAULT_LOCAL_CHANGES');
+      expect(err.message).toContain('tasks.db');
+      expect(err.fix).toContain('cleo exodus migrate');
+      expect(fs.readdirSync(path.join(c.root, '.cleo'))).toEqual(['tasks.db']);
+      expect(fs.readFileSync(inCleo(c, 'tasks.db')).equals(before)).toBe(true);
+    });
+
+    it('--force takes a named safety copy of the old database first', async () => {
+      const c = await fresh();
+      oldStore(c, 2);
+      const r = await into(c, { force: true });
+      expect(r.status).toBe('restored');
+      expect(r.safetyBackup).not.toBeNull();
+      expect(fs.existsSync(r.safetyBackup ?? '')).toBe(true);
+      const said = r.warnings.find((w) => w.code === 'W_NEXUS_VAULT_OLD_STORE')?.message ?? '';
+      expect(said).toContain('tasks.db');
+      expect(said).toContain(r.safetyBackup ?? '-');
+      expect(fs.existsSync(inCleo(c, 'tasks.db'))).toBe(true);
+      expect(taskCount(c)).toBe(5);
+    });
+
+    it('goes on next to an old database without rows', async () => {
+      const c = await fresh();
+      oldStore(c, 0);
+      expect((await into(c)).status).toBe('restored');
+    });
+
+    it.each([false, true])('keeps and names a file of its own (force: %s)', async (force) => {
+      const c = await fresh();
+      fs.mkdirSync(path.join(c.root, '.cleo'), { recursive: true });
+      fs.writeFileSync(inCleo(c, 'config.json'), '{"mine":true}');
+      const r = await into(c, { force });
+      expect(r.status).toBe('restored');
+      expect(fs.readFileSync(inCleo(c, 'config.json'), 'utf8')).toBe('{"mine":true}');
+      expect(r.warnings.find((w) => w.code === 'W_NEXUS_VAULT_KEPT_LOCAL')?.message).toContain(
+        'config.json',
+      );
+    });
+
+    it('keeps a file that was edited after the last sync when the database is gone', async () => {
+      const c = await fresh();
+      await into(c);
+      for (const f of ['cleo.db', 'cleo.db-wal', 'cleo.db-shm'])
+        fs.rmSync(inCleo(c, f), { force: true });
+      fs.writeFileSync(inCleo(c, 'config.json'), '{"edited":true}');
+      const r = await into(c);
+      expect(r.status).toBe('restored');
+      expect(fs.readFileSync(inCleo(c, 'config.json'), 'utf8')).toBe('{"edited":true}');
+      expect(r.warnings.some((w) => w.message.includes('config.json'))).toBe(true);
+    });
+  });
+
   it('d: a stale push is refused, a pull never overwrites local changes, --force does with a backup', async () => {
     const { a, b } = await twoMachines();
     await on(a, () => pushNexusVault(vopts(a)));

@@ -5374,6 +5374,40 @@ async function pullVaultOnlyEntries(a: {
   }
 }
 
+/** The old databases of a store without a `cleo.db` that hold rows, or that cannot be read (T16899). */
+async function oldStoresWithRows(t: VaultTarget): Promise<string[]> {
+  const [{ legacySourcesIn }, { legacySourcesHoldRows }] = await Promise.all([
+    import('../store/exodus/plan.js'),
+    import('../store/exodus/reconcile.js'),
+  ]);
+  const folder = path.dirname(t.dbPath);
+  return legacySourcesIn(folder, folder)
+    .filter((s) => s.targetScope === t.scope && fs.existsSync(s.path))
+    .filter((s) => {
+      try {
+        return legacySourcesHoldRows([s]);
+      } catch {
+        return true;
+      }
+    })
+    .map((s) => path.basename(s.path));
+}
+
+/** The files of a store without a database that are not as its last sync left them (T16899). */
+async function editedSinceSync(t: VaultTarget, synced: VaultStreamState): Promise<Set<string>> {
+  const edited = new Set<string>();
+  if (!fs.existsSync(path.dirname(t.dbPath))) return edited;
+  const { sectionRoot, scan } = sectionScan(t);
+  for (const rel of scan.files) {
+    const digest = await vaultFileDigest(path.join(sectionRoot, rel), rel, {
+      scope: tableScopeOf(t),
+      root: t.scope === 'global' ? null : t.storeRoot,
+    });
+    if (digest.slice(0, SYNC_FILE_DIGEST_LENGTH) !== synced.files?.[rel]) edited.add(rel);
+  }
+  return edited;
+}
+
 /** @param seen - Receives the stream's head as the server gave it when the restore began. */
 async function restoreNexusVaultImpl(
   opts: NexusVaultRestoreOptions,
@@ -5565,9 +5599,20 @@ async function restoreNexusVaultImpl(
       );
     }
   }
+  // T16899: an old database beside which no `cleo.db` was ever made holds work no snapshot knows.
+  const oldStores = hasLocal ? [] : await oldStoresWithRows(t);
+  if (oldStores.length > 0 && !force) {
+    throw vaultError(
+      'E_NEXUS_VAULT_LOCAL_CHANGES',
+      `${t.storeRoot} holds data of an older CLEO (${oldStores.join(', ')}) that was never moved or synced; restoring would pass it by`,
+      `nothing was changed. To keep that data as this store's own, run \`cleo exodus migrate\` in ${t.storeRoot}; to restore anyway, pass --force (a safety backup is taken first)`,
+    );
+  }
   // Local files this store never synced (no synced snapshot to judge them by)
   // are kept as they are without --force: never overwritten, never removed (T13020).
-  const keepUnsynced = hasLocal && !force && !last;
+  // Without any database no safety backup can hold them, so there --force keeps them too (T16899).
+  const keepUnsynced = !last && (hasLocal ? !force : oldStores.length === 0);
+  const editedHere = hasLocal || !synced ? new Set<string>() : await editedSinceSync(t, synced);
   const work = tempDir('cleo-vault-restore-');
   // T13258: the restore-in-progress marker, held from before the safety backup
   // until the placement is done; every store open refuses meanwhile.
@@ -5591,6 +5636,12 @@ async function restoreNexusVaultImpl(
     if (hasLocal) {
       safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
       safety = await safetyInventory(safetyBackup, t);
+    } else if (oldStores.length > 0) {
+      safetyBackup = await exportSafetyBundle(t, 'pre-restore', 'cloud-vault-pre-restore');
+      warnings.push({
+        code: 'W_NEXUS_VAULT_OLD_STORE',
+        message: `data of an older CLEO in ${t.storeRoot} (${oldStores.join(', ')}) is not in the restored store; the old file(s) stay where they are, and the safety backup ${safetyBackup} holds them with the files that were there`,
+      });
     }
     let tables = 0;
     // Every path the snapshot lists in its section; the rest of the inventory is removed.
@@ -5605,7 +5656,7 @@ async function restoreNexusVaultImpl(
       const own = staysHere(t, rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
       if (git.mode !== 'none' && (snapshotTracked.has(rel) || git.tracked.has(rel))) return 'skip';
-      return git.mode === 'unknown' || keepUnsynced ? 'keep' : null;
+      return git.mode === 'unknown' || keepUnsynced || editedHere.has(rel) ? 'keep' : null;
     };
     const globalConfig = t.scope === 'global' ? path.join(t.storeRoot, 'config.json') : null;
     const ownConfigKeys =
@@ -5665,7 +5716,7 @@ async function restoreNexusVaultImpl(
           }
           for (const p of snapshotGitTracked(manifest, t)) snapshotTracked.add(p);
           for (const [p, digest] of staged.files) snapshotFiles.set(p, digest);
-          if (keepUnsynced && git.mode !== 'unknown') {
+          if ((keepUnsynced || editedHere.size > 0) && git.mode !== 'unknown') {
             const sectionRoot = sectionScan(t).sectionRoot;
             const snapshotRoot = manifest.projects[0]?.originalPath ?? null;
             for (const f of section?.files ?? []) {
