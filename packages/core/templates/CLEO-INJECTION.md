@@ -6,7 +6,7 @@ Version: 2.79.0 | CLI-only dispatch | `cleo <command> [args]`
 ## Universal protocol
 
 1. **Orient.** Confirm project/worktree. Run `cleo briefing`. Leads verify the incumbent via `cleo session board --lead`, read `checkpointAge.text` and its recovery preview there or `leadCheckpoint` on bare resume, and use `cleo session board --lead --crash-checkpoint` for the full checkpoint and expansion commands. Checkpoint age proves neither death nor transfer authority. Read `resume.projectAnchors` continuation and rootNotes (see `projection`). Then `cleo focus <id>`. Honor scope, safety and repo rules. Failed briefing leaves history unknown.
-2. **Check authority and coverage.** Distinguish current evidence, historical guidance, conflicting claims and missing knowledge. Fetch cited records and their sourced successors. Recency or similarity alone does not establish authority.
+2. **Check authority and coverage.** Distinguish current evidence, historical guidance, conflicting claims and missing knowledge. Fetch cited records and their sourced successors. Vary a memory search with `--also`. Recency or similarity alone does not establish authority.
 3. **Inspect evidence.** Before editing, inspect impact and its coverage. `UNKNOWN` means assessment is incomplete; `NONE` means no impact detected in the assessed graph. Static analysis cannot prove all runtime callers. Resolve ambiguous symbols by qualified candidate identifiers, verified against source.
 4. **Act.** Use the repair matrix: scope, evidence, repair class, proposed operation, prerequisites, verification and recovery. Automatic repairs must be bounded and reversible. The calling agent supplies sourced resolutions for ambiguous findings; owner decisions stay explicit. No background LLM is required for repair.
 5. **Verify.** Run relevant checks, record validated evidence, then complete. Report unresolved or failed findings and missing coverage, not success.
@@ -14,7 +14,7 @@ Version: 2.79.0 | CLI-only dispatch | `cleo <command> [args]`
 7. **Ask the owner.** Decide routine choices yourself with a decision tool (`ct-council`, `ct-consensus-voter`, non-author review, goal engine), record why and proceed. For an expired lease or a live lease whose holder session is ended or provably dead, leads and orchestrators run the audited `cleo claim <id> --take-over` and record why without asking the owner. Only `--force-claim` on a live lease held by a live session requires an owner decision. Ask ONLY for: money or spend; irreversible harm or data loss on ANY data, the owner's own included (force or destructive operations, deletions without a backup, public posts as the owner); secrets or credentials; owner-reserved items: branch-protection or deploy bypasses, kind:human goal criteria naming the owner, anything the owner explicitly reserved. Each goes through the ask tool (`AskUserQuestion` or the provider equivalent) with concrete selectable options, recommended first, with trade-offs. Never ask in prose or bury a question in a response. Subagents never ask the human; they return the question and options to their orchestrator, which asks. First park it with `cleo ask <taskId> --request '<question JSON>'`. Await its ID before display. No reply? `cleo next`. Relay with `cleo ask answer <decisionId> --option <label> --via ask-tool`.
 8. **Reply lean.** Answer first: line one is the result, answer or decision; then only needed evidence and what was skipped or unverified. No preamble, recap or routine status chatter: report only when done or step 7 applies.
 
-See `cleo <command> --help`. `cleo show <id>` names hidden fields in `_withheld`; `--full` shows them. No `_withheld` means a complete record.
+See `cleo <command> --help`. `cleo show <id>` names hidden fields in `_withheld`; `--full` shows them. Without it the record is complete.
 <!-- /CLEO-INJECTION:section=session-start -->
 
 ## On-demand reference
@@ -26,7 +26,7 @@ Before acting: `cleo briefing inject --section <name>`.
 | `task-creation` | file tasks, batches, sagas, subtasks; hit acceptance, priority or depth errors |
 | `task-discovery` | search, dedupe, reconcile overlap, read `data.population` |
 | `task-relationships` | add `depends` / `blockedBy` / `relates` |
-| `memory` · `memory-jit` | search BRAIN (`--also` other words), decisions |
+| `memory` · `memory-jit` | search/fetch BRAIN, look up decisions |
 | `nexus` | query the symbol graph (`impact`, `context`, freshness) |
 | `data-location` | suspect store corruption or read `.cleo/*.db` |
 | `orchestration` · `playbooks` · `spawn-tiers` | run an epic, spawn workers, worktrees, playbooks, HITL tokens |
@@ -39,7 +39,7 @@ Before acting: `cleo briefing inject --section <name>`.
 
 1. `cleo current` or `cleo next` → pick task
 2. `cleo focus {id}` → orient: identity + blockers + ready wave + docs + brain context
-3. PR work: first `cleo worktree create {id}`. Check authority, coverage and source evidence; do the work
+3. PR work: first `cleo worktree create {id}`. Check authority, coverage and evidence; do the work
 4. Close it. PR work: open a PR with body `Closes: T#### AC1,AC2` (`Refs:` if partial), get a non-author per-AC verdict (`cleo review verdict`), merge on green `CI`; the merge sweep closes the task. No-PR work: record evidence from `cleo done {id} --plan`. In strict mode a non-author first checks `cleo review packet local --task {id}` and records `met` per AC via `cleo review verdict local`.
 5. `cleo next` → continue or stop
 
@@ -51,7 +51,7 @@ Discovery: `cleo find "query"` to search open tasks (page 20; `--all`: every sta
 
 | Signal | Action |
 |--------|--------|
-| After `cleo complete <id>` on a non-trivial task | `cleo memory observe "..." --title "..."` with what you learned |
+| After a non-trivial task | `cleo memory observe "..." --title "..."` with what you learned |
 | Task acceptance criterion contains "test" | Propose a `kind:"test"` gate via `cleo req add` |
 | Stopping or budget ≈ 80% | No handoff: commit, `cleo save "<state>"`; `cleo resume` derives it |
 | Related tasks ready in parallel | `cleo orchestrate ready <epicId>` lists the wave |
