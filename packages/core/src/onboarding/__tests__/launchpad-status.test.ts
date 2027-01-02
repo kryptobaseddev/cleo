@@ -5,6 +5,7 @@
  * @task T15316
  */
 
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -192,6 +193,25 @@ describe('readOnboardingStatus', () => {
         next: null,
       });
     },
+  );
+
+  it.skipIf(process.platform === 'win32').each([
+    ['directory', (path: string) => mkdirSync(path, { mode: 0o700 })],
+    ['pipe', (path: string) => execFileSync('mkfifo', ['-m', '600', path])],
+  ])(
+    'a %s in place of the sign-in file is not "no account"',
+    async (_name, make) => {
+      home('cleo.db');
+      make(join(cleoHome, 'nexus-credentials.json'));
+      const status = await read();
+      expect(status).toMatchObject({
+        account: 'unknown',
+        accountReason: 'store_unreadable',
+        next: null,
+      });
+      expect(status.warnings).toHaveLength(1);
+    },
+    5000,
   );
 
   it('reports an unreadable sign-in file instead of asking for an account', async () => {

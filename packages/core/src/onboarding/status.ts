@@ -11,7 +11,7 @@
  * @epic T15310
  */
 
-import { closeSync, existsSync, openSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   ONBOARDING_STATUS_SCHEMA_VERSION,
@@ -134,15 +134,6 @@ function hasUnmovedStores(dir: string, files: readonly string[]): boolean {
   return !existsSync(join(dir, 'cleo.db')) && files.some((f) => existsSync(join(dir, f)));
 }
 
-/** Throw when `path` exists but cannot be opened: the token store would read it as empty. */
-function assertOpensOrMissing(path: string): void {
-  try {
-    closeSync(openSync(path, 'r'));
-  } catch (err) {
-    if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
-  }
-}
-
 /** What the sign-in files hold, without opening a secret. */
 async function readAccountFacts(
   cleoHome: string,
@@ -150,8 +141,7 @@ async function readAccountFacts(
 ): Promise<{ reason: OnboardingAccountReason; storedAt: string | null }> {
   try {
     const sessionFile = join(cleoHome, NEXUS_CREDENTIALS_FILE);
-    assertOpensOrMissing(sessionFile);
-    const sessions = await new FileNexusTokenStore(sessionFile).list();
+    const sessions = await new FileNexusTokenStore(sessionFile).listStrict();
     const times = [
       ...new NexusDeviceStore(join(cleoHome, NEXUS_DEVICE_FILE)).storedEntryTimes(),
       ...sessions.map((s) => s.createdAt),
