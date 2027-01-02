@@ -6,7 +6,6 @@
 
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import matter from 'gray-matter';
 
 /**
  * A single validation issue found during SKILL.md validation.
@@ -116,6 +115,7 @@ export async function validateSkill(filePath: string): Promise<ValidationResult>
     return { valid: false, issues, metadata: null };
   }
 
+  const { default: matter } = await import('gray-matter');
   let data: Record<string, unknown>;
   let body: string;
 

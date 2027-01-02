@@ -7,7 +7,6 @@
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import matter from 'gray-matter';
 import type { SkillEntry, SkillMetadata } from '../../types.js';
 
 /**
@@ -65,6 +64,8 @@ function toJsonCompatibleYamlValue(value: unknown): unknown {
  * @public
  */
 export async function parseSkillFile(filePath: string): Promise<SkillMetadata | null> {
+  // Loaded here: with js-yaml it is 44 modules, which every CLI start with this barrel paid (T16783).
+  const { default: matter } = await import('gray-matter');
   try {
     const content = await readFile(filePath, 'utf-8');
     const { data } = matter(content);

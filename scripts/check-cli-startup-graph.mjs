@@ -117,6 +117,8 @@ const DRIZZLE_CJS = /\/drizzle-orm\/.*\.cjs$/;
 const CORE_REGISTRATIONS = /\/core\/dist\/registrations\.js$/;
 /** Document reads need neither changeset frontmatter nor CAAMP's skill parsers. */
 const YAML_PARSERS = /\/(yaml|js-yaml|gray-matter)\//;
+/** The frontmatter parser of skills: loaded only when a skill is read (T16783). */
+const GRAY_MATTER = /\/gray-matter\//;
 const DOC_WRITERS = /\/core\/dist\/docs\/(docs-update|projection)\.js$/;
 const DOC_READ_FORBIDDEN = [
   CORE_BARREL,
@@ -703,7 +705,7 @@ export const PROBES = Object.freeze([
     name: 'doctor',
     args: ['doctor'],
     needsProject: true,
-    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: [CORE_BARREL, MODEL_SDKS, DRIZZLE_CJS, GRAY_MATTER],
     expectExit: 0,
     // T14751: +2 for the steward watchdog check: memory/maintain-health.js
     // (it loads neither the maintain pass nor the dream lock) and the unit's
@@ -729,7 +731,7 @@ export const PROBES = Object.freeze([
     args: ['session', 'end', '--quiet'],
     needsProject: true,
     ownSession: true,
-    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, GRAY_MATTER],
     expectExit: 0,
     // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
     maxModules: 801,
@@ -792,7 +794,7 @@ export const PROBES = Object.freeze([
       pendingTasks: 5000,
       taskKb: 8,
     },
-    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS],
+    forbid: [CORE_BARREL, CONTRACTS_BARREL, MODEL_SDKS, DRIZZLE_CJS, GRAY_MATTER],
     expectExit: 0,
     // T15187: +1 for store/schema/column-transforms.js, split out so that Nexus can use the merge rules without Drizzle.
     maxModules: 801,
