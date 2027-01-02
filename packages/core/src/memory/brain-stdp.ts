@@ -93,6 +93,7 @@
  * @see docs/spec/stdp-wire-up.md §3.2 Two-Window Architecture
  */
 
+import type { DatabaseSync } from 'node:sqlite';
 import { typedAll } from '../store/typed-query.js';
 import { computeStabilityScore, upgradePlasticityClass } from './brain-plasticity-class.js';
 import {
@@ -101,6 +102,7 @@ import {
   PLASTICITY_MARKS,
   type PlasticityBatches,
   plasticityBatches,
+  readMark,
 } from './plasticity-pass.js';
 
 // ============================================================================
@@ -1442,6 +1444,38 @@ export interface HomeostaticDecayResult {
   edgesPruned: number;
 }
 
+/** How far the decay has come (T16868); every time is epoch milliseconds. */
+interface DecayMark {
+  /** Every link has lost weight for its idle days up to here. */
+  until: number;
+  /** A pass that was stopped: it brings the links after `after` up to `to`. */
+  open?: { to: number; after: [from: string, to: string, type: string] };
+}
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * Read the decay mark. A store from before the mark takes the last consolidation that recorded a
+ * decay; without one nothing was applied yet.
+ */
+function decayMark(nativeDb: DatabaseSync): DecayMark {
+  const stored = readMark(nativeDb, PLASTICITY_MARKS.decay);
+  if (stored !== null) return JSON.parse(stored);
+  try {
+    const at = nativeDb
+      .prepare(
+        `SELECT MAX(started_at) AS at FROM brain_consolidation_events
+         WHERE step_results_json LIKE '%"homeostaticDecay":%'`,
+      )
+      .get()?.at;
+    if (typeof at === 'string')
+      return { until: new Date(`${at.replace(' ', 'T')}Z`).getTime() || 0 };
+  } catch {
+    // No such table: no consolidation was recorded.
+  }
+  return { until: 0 };
+}
+
 /**
  * Apply homeostatic weight decay to `hebbian` and `stdp` brain edges (Step 9c).
  *
@@ -1453,7 +1487,9 @@ export interface HomeostaticDecayResult {
  * new_weight = current_weight × (1 - decayRatePerDay) ^ days_idle
  * ```
  *
- * where `days_idle = (now − last_reinforced_at) − gracePeriodDays`.
+ * where `days_idle` are the days since `last_reinforced_at + gracePeriodDays` that no pass has
+ * counted yet (T16868): passes one after the other lower a weight as one pass would. A pass less
+ * than a day after the last complete one does nothing, and a stopped one goes on where it stopped.
  *
  * If `new_weight < pruneThreshold`, the edge is **pruned**: its weight drops to
  * 0 (the row is kept, never deleted — T13062) and a `brain_weight_history` row
@@ -1511,6 +1547,24 @@ export async function applyHomeostaticDecay(
     // best-effort: history writes skipped if table absent
   }
 
+  const nowMs = Date.now();
+  const batches = plasticityBatches(nativeDb, {
+    mark: PLASTICITY_MARKS.decay,
+    shouldStop: options?.shouldStop,
+  });
+  const mark = decayMark(nativeDb);
+  const { until } = mark;
+  if (until > nowMs) {
+    // The clock was ahead once: go on from now, or nothing would decay until that day.
+    if (await batches.next()) {
+      batches.at(JSON.stringify({ until: nowMs } satisfies DecayMark));
+      batches.close();
+    }
+    return result;
+  }
+  if (!mark.open && nowMs - until < MS_PER_DAY) return result;
+  const to = Math.min(mark.open?.to ?? nowMs, nowMs);
+
   // ── Fetch candidate edges ──────────────────────────────────────────────────
   //
   // Candidates: plasticity_class IN ('hebbian', 'stdp') AND last_reinforced_at IS NOT NULL
@@ -1537,15 +1591,17 @@ export async function applyHomeostaticDecay(
          WHERE plasticity_class IN ('hebbian', 'stdp')
            AND last_reinforced_at IS NOT NULL
            AND weight > 0
-           AND (julianday('now') - julianday(last_reinforced_at)) > ?`,
+           AND (julianday(?) - julianday(last_reinforced_at)) > ?
+           AND (from_id, to_id, edge_type) > (?, ?, ?)
+         ORDER BY from_id, to_id, edge_type`,
       ),
+      new Date(to).toISOString(),
       gracePeriodDays,
+      ...(mark.open?.after ?? ['', '', '']),
     );
   } catch {
     return result;
   }
-
-  if (candidates.length === 0) return result;
 
   // ── Prepared statements ────────────────────────────────────────────────────
 
@@ -1571,18 +1627,21 @@ export async function applyHomeostaticDecay(
 
   // ── Decay and prune loop ───────────────────────────────────────────────────
 
-  const nowMs = Date.now();
-
-  const batches = plasticityBatches(nativeDb, { shouldStop: options?.shouldStop });
   try {
     for (const edge of candidates) {
-      if (batches.due() && !(await batches.next())) break;
+      if (batches.due() && !(await batches.next())) return result;
+      batches.at(
+        JSON.stringify({
+          until,
+          open: { to, after: [edge.from_id, edge.to_id, edge.edge_type] },
+        } satisfies DecayMark),
+      );
       try {
         const lastReinforced = new Date(edge.last_reinforced_at.replace(' ', 'T') + 'Z').getTime();
 
-        const daysIdle = (nowMs - lastReinforced) / (24 * 60 * 60 * 1000);
-        // Only decay idle days BEYOND the grace period
-        const decayDays = Math.max(0, daysIdle - gracePeriodDays);
+        // Only idle days beyond the grace period, and only those no pass has counted yet
+        const from = Math.max(lastReinforced + gracePeriodDays * MS_PER_DAY, until);
+        const decayDays = Math.max(0, to - from) / MS_PER_DAY;
 
         const newWeight = edge.weight * (1.0 - decayRatePerDay) ** decayDays;
 
@@ -1615,8 +1674,12 @@ export async function applyHomeostaticDecay(
         // per-edge failure is non-fatal
       }
     }
-  } finally {
+    if (batches.due() && !(await batches.next())) return result;
+    batches.at(JSON.stringify({ until: to } satisfies DecayMark));
     batches.close();
+  } catch (err) {
+    batches.undo();
+    throw err;
   }
 
   return result;

@@ -295,6 +295,7 @@ export async function applyPlasticityDecay(now: Date = new Date()): Promise<Plas
 // ---------------------------------------------------------------------------
 
 interface RetrievalLogRow {
+  id: number;
   entry_ids: string;
 }
 
@@ -324,7 +325,9 @@ function parseEntryIds(raw: string): string[] {
 
 /**
  * Extract nexus node ID pairs from the brain_retrieval_log that were
- * co-retrieved in the same search session.
+ * co-retrieved in the same search session, from the retrievals no earlier call gave out (T16868):
+ * up to 1,000, the oldest first. They are marked as counted here, before their weights are written
+ * to the global store, so a run that is killed in between loses them and counts none twice.
  *
  * Used by Step 6b in runConsolidation to derive which nexus edges to
  * strengthen from recent BRAIN retrieval activity.
@@ -366,17 +369,22 @@ export async function extractNexusPairsFromRetrievalLog(
     .replace('T', ' ')
     .slice(0, 19);
 
-  let rows: RetrievalLogRow[] = [];
-  try {
-    rows = typedAll<RetrievalLogRow>(
-      nativeDb.prepare(
-        `SELECT entry_ids FROM brain_retrieval_log WHERE created_at >= ? LIMIT 1000`,
-      ),
-      cutoff,
-    );
-  } catch {
-    return [];
-  }
+  const { countedRetrievals, PLASTICITY_MARKS, plasticityBatches } = await import(
+    './plasticity-pass.js'
+  );
+  const batches = plasticityBatches(nativeDb, { mark: PLASTICITY_MARKS.nexus });
+  const rows = typedAll<RetrievalLogRow>(
+    nativeDb.prepare(
+      `SELECT id, entry_ids FROM brain_retrieval_log
+       WHERE id > ? AND created_at >= ? ORDER BY id LIMIT 1000`,
+    ),
+    countedRetrievals(nativeDb, 'nexus').id,
+    cutoff,
+  );
+  const last = rows[rows.length - 1];
+  if (!last || !(await batches.next())) return [];
+  batches.at(String(last.id));
+  batches.close();
 
   // Build deduplicated pair set: canonical order (a < b) to avoid duplicates.
   const seen = new Set<string>();

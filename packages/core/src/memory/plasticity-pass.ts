@@ -20,9 +20,24 @@ export const PLASTICITY_MARKS = {
   stdp: 'plasticity:counted-stdp',
   /** Step 6: the last retrieval counted. */
   hebbian: 'plasticity:counted-hebbian',
+  /** Step 6b: the last retrieval counted for the links of the code graph. */
+  nexus: 'plasticity:counted-nexus',
+  /** Step 9c: up to when the links have lost weight for idle days, as JSON. */
+  decay: 'plasticity:decayed',
 } as const;
 
-const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
+/**
+ * Read a mark.
+ *
+ * @param nativeDb - The project brain handle.
+ * @param key - One of {@link PLASTICITY_MARKS}.
+ * @returns Its text, null when it was never set.
+ * @example
+ * ```ts
+ * const mark = readMark(nativeDb, PLASTICITY_MARKS.decay);
+ * ```
+ */
+export const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
   const row = nativeDb.prepare('SELECT value FROM brain_schema_meta WHERE key = ?').get(key);
   return typeof row?.value === 'string' ? row.value : null;
 };
@@ -51,7 +66,7 @@ export interface CountedRetrievals {
  */
 export function countedRetrievals(
   nativeDb: DatabaseSync,
-  step: keyof typeof PLASTICITY_MARKS,
+  step: Exclude<keyof typeof PLASTICITY_MARKS, 'decay'>,
 ): CountedRetrievals {
   const newest = (where = ''): number =>
     Number(
