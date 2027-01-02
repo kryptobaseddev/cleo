@@ -1,0 +1,82 @@
+==================
+label with the name of a type
+==================
+
+let a: [number: number, head: string];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (tuple_type
+          (required_parameter
+            (identifier)
+            (type_annotation
+              (predefined_type)))
+          (required_parameter
+            (identifier)
+            (type_annotation
+              (predefined_type))))))))
+
+==================
+optional label
+==================
+
+let a: [string?: string];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (tuple_type
+          (optional_parameter
+            (identifier)
+            (type_annotation
+              (predefined_type))))))))
+
+==================
+in a readonly list
+==================
+
+let a: readonly (readonly [number: number])[];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (readonly_type
+          (array_type
+            (parenthesized_type
+              (readonly_type
+                (tuple_type
+                  (required_parameter
+                    (identifier)
+                    (type_annotation
+                      (predefined_type))))))))))))
+
+==================
+types stay types
+==================
+
+let a: [number, string?];
+
+---
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (type_annotation
+        (tuple_type
+          (predefined_type)
+          (optional_type
+            (predefined_type)))))))
