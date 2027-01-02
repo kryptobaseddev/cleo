@@ -423,7 +423,8 @@ export function isStoredCredential(value: unknown): value is StoredCredential {
     provider === 'bedrock' ||
     provider === 'deepseek' ||
     provider === 'xai' ||
-    provider === 'groq';
+    provider === 'groq' ||
+    provider === 'aiapi-network';
   const validAuth = authType === 'api_key' || authType === 'oauth' || authType === 'aws_sdk';
   if (!validProvider) return false;
   if (typeof label !== 'string' || !label) return false;

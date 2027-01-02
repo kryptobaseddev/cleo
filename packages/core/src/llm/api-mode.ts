@@ -102,6 +102,7 @@ export const DEFAULT_PROVIDER_BASE_URLS: Readonly<Partial<Record<ModelTransport,
     moonshot: 'https://api.moonshot.cn/v1',
     ollama: 'http://localhost:11434/v1',
     'kimi-code': 'https://api.kimi.com/coding',
+    'aiapi-network': 'https://api.aiapi.network/v1',
   });
 
 /**

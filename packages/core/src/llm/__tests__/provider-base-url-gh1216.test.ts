@@ -28,6 +28,7 @@ describe('gh#1216 — OpenAI-compatible providers must not default to api.openai
     ['xai', 'https://api.x.ai/v1'],
     ['groq', 'https://api.groq.com/openai/v1'],
     ['moonshot', 'https://api.moonshot.cn/v1'],
+    ['aiapi-network', 'https://api.aiapi.network/v1'],
   ] as const)('%s routes to its own endpoint, not OpenAI', (provider, expected) => {
     const wire = deriveApiWire(provider, 'api_key');
     expect(wire.apiMode).toBe('chat_completions');

@@ -31,6 +31,7 @@ import type {
   RequestQuirk,
   RequestQuirkKind,
 } from '@cleocode/contracts';
+import { aiapiNetworkProfile } from './builtin/aiapi-network.js';
 import { anthropicProfile } from './builtin/anthropic.js';
 import { bedrockProfile } from './builtin/bedrock.js';
 import { geminiProfile } from './builtin/gemini.js';
@@ -186,6 +187,7 @@ const SEED_PROFILES: ReadonlyArray<ProviderProfile> = [
   bedrockProfile,
   xaiProfile,
   ollamaProfile,
+  aiapiNetworkProfile,
 ];
 
 /**

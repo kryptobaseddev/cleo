@@ -364,7 +364,7 @@ export const setupCommand = defineCommand({
     provider: {
       type: 'string',
       description:
-        'LLM provider id when --non-interactive (anthropic, openai, gemini, openrouter, moonshot, deepseek, xai, groq, ollama).',
+        'LLM provider id when --non-interactive (anthropic, openai, gemini, openrouter, moonshot, deepseek, xai, groq, ollama, aiapi-network).',
     },
     'api-key': {
       type: 'string',

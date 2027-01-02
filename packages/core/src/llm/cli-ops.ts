@@ -479,7 +479,8 @@ export async function llmTest(params: LlmTestParams): Promise<EngineResult<LlmTe
     provider === 'groq' ||
     provider === 'moonshot' ||
     provider === 'ollama' ||
-    provider === 'kimi-code'
+    provider === 'kimi-code' ||
+    provider === 'aiapi-network'
   ) {
     // OpenAI-compatible Chat Completions endpoint.
     //
@@ -500,7 +501,7 @@ export async function llmTest(params: LlmTestParams): Promise<EngineResult<LlmTe
     return engineError(
       'E_NOT_IMPLEMENTED',
       `llm.test does not yet support provider '${provider}'. ` +
-        `Supported: anthropic, openai, openrouter, deepseek, xai, groq, moonshot, ollama, kimi-code.`,
+        `Supported: anthropic, openai, openrouter, deepseek, xai, groq, moonshot, ollama, kimi-code, aiapi-network.`,
     );
   }
 
