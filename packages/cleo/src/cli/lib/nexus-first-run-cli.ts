@@ -276,7 +276,8 @@ export async function runAgentMbxLinkCli(
   if (!login.device) return null;
   try {
     const setup = await runAgentMbxSetupCli(args);
-    if (setup && !setup.installed) {
+    // An AgentMBX that was here before can be linked, also when it could not be updated.
+    if (setup && !setup.installed && setup.kind !== 'upgrade') {
       const { state, reason, fix } = setup;
       return {
         state: state === 'declined' ? 'skipped' : 'failed',
@@ -312,8 +313,14 @@ export function agentMbxLinkWarnings(r: NexusAgentMbxLinkResult | null): string[
   if (r === null) return [];
   const repair = r.fix ? `; repair: ${terminalSafe(r.fix)}` : '';
   const lines: string[] = [];
+  if (r.setup?.kind === 'upgrade' && r.setup.state !== 'done') {
+    const { reason, fix } = r.setup;
+    lines.push(
+      `warning: AgentMBX needs attention: ${terminalSafe(reason ?? 'unknown')} (W_AGENTMBX_SETUP); repair: ${terminalSafe(fix ?? '')}\n`,
+    );
+  }
   // One that installed nothing is the reason of the link below.
-  if (r.setup?.state === 'failed' && r.setup.installed) {
+  else if (r.setup?.state === 'failed' && r.setup.installed) {
     const { reason, fix } = r.setup;
     lines.push(
       `warning: AgentMBX is not wholly set up: ${terminalSafe(reason ?? 'unknown')} (W_AGENTMBX_SETUP); repair: ${terminalSafe(fix ?? '')}\n`,
