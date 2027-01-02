@@ -61,9 +61,15 @@ const ENVIRONMENT: &[(&str, &str)] = &[
 /// repository, other settings or a program.
 const PASSED_ON: &[&str] = &[
     "GIT_EXEC_PATH",
+    // The settings of the user hold their ignore rules. Programs they name are
+    // not started: what is switched off above wins over every file.
+    USER_SETTINGS,
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CEILING_DIRECTORIES",
 ];
+
+/// Names the file with the settings of the user.
+const USER_SETTINGS: &str = "GIT_CONFIG_GLOBAL";
 
 /// Git ends with this when it does not know an option.
 const UNKNOWN_OPTION: i32 = 129;
@@ -219,12 +225,37 @@ fn run(call: Call<'_>, args: &[&str]) -> Result<Reply, ScanError> {
     })
 }
 
+/// Finds Git in the folders that `PATH` names in full. An entry such as `.`, or
+/// an empty one, means the folder the host stands in, which may be the scanned
+/// one: a `git` in there is part of the repository.
+fn program() -> Option<PathBuf> {
+    let name = format!("git{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(&name))
+        .find(|file| can_be_started(file))
+}
+
+#[cfg(unix)]
+fn can_be_started(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(file).is_ok_and(|one| one.is_file() && one.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn can_be_started(file: &Path) -> bool {
+    file.is_file()
+}
+
 /// Runs Git once. `None` when the time was over. Every call goes through here.
 fn attempt(call: Call<'_>, args: &[&str]) -> Result<Option<Reply>, ScanError> {
     let failed = |what: String| ScanError::Git {
         message: format!("`git {}` failed: {what}", args.join(" ")),
     };
-    let mut command = Command::new("git");
+    let Some(program) = program() else {
+        return Ok(Some(Reply::NoGit));
+    };
+    let mut command = Command::new(program);
     command.arg("--no-pager").arg("-C").arg(call.root);
     for setting in SWITCHED_OFF {
         command.args(["-c", setting]);
@@ -235,6 +266,14 @@ fn attempt(call: Call<'_>, args: &[&str]) -> Result<Option<Reply>, ScanError> {
         if text.starts_with("GIT_") && !PASSED_ON.contains(&text.as_str()) {
             command.env_remove(&name);
         }
+    }
+    // Git is started in the scanned folder. A path that is meant from here must
+    // not lead to a file of the repository.
+    if let Some(file) = std::env::var_os(USER_SETTINGS).map(PathBuf::from)
+        && !file.has_root()
+        && let Ok(file) = std::path::absolute(file)
+    {
+        command.env(USER_SETTINGS, file);
     }
     command.envs(ENVIRONMENT.iter().copied());
     command
