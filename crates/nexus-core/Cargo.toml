@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 kryptobaseddev
+#
+# This file is part of crates/nexus-core in the CleoCode monorepo.
+#
+# Code mapping core (ADR-101, T16826). No Node, no SQLite, no network.
+#
+# The parser and the grammars are pinned to exact versions: a grammar decides
+# which symbols are found, so a new one must be a visible change here.
+# build.rs puts this file into the fingerprint of the extraction cache.
+# Licences: tree-sitter and every tree-sitter-* grammar: MIT. flate2, postcard,
+# rayon, rustc-hash, serde, serde_json, sha2, thiserror: MIT or Apache-2.0.
+# ignore: Unlicense or MIT.
+
+[package]
+name = "nexus-core"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94"
+description = "Finds the files of a project, parses them and lists their symbols and references (CleoCode internal crate)"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "nexus_core"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+flate2 = "1"
+ignore = "0.4"
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+rayon = "1"
+rustc-hash = "2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tree-sitter = "=0.27.3"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-ruby = "=0.23.1"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
+
+[build-dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

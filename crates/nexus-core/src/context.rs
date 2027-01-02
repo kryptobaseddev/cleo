@@ -1,0 +1,1358 @@
+//! The frame every language is read in: one walk over the syntax tree, the
+//! scopes of names, symbols, and references that are bound at the end.
+//!
+//! A language only says what a node means. Walking, ids, comments, scopes and
+//! places are the same for all of them and stand here.
+
+use std::borrow::Cow;
+
+use rustc_hash::{FxHashMap, FxHashSet};
+use tree_sitter::Node;
+
+use crate::facts::{
+    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
+    ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolKind, TypeHint,
+    TypeOrigin,
+};
+use crate::grammar::{F, Grammar, K};
+use crate::text::{LineIndex, escape_part, first_sentence, type_name};
+
+/// Marks a number that points to nothing.
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// Chains such as `a.b.c` are followed this far. Longer ones are generated.
+const CHAIN_LIMIT: usize = 16;
+/// Wrappers such as parentheses are looked through this far.
+pub(crate) const PEEL_LIMIT: usize = 64;
+/// The walk asks for the deadline once in this many nodes.
+const STEPS_PER_CHECK: u32 = 4096;
+/// Written types longer than this are generated data, not something to read.
+const TYPE_TEXT_LIMIT: usize = 2048;
+
+/// What a name may stand for. A look-up asks for one of them.
+pub(crate) mod meaning {
+    /// Something with a value.
+    pub(crate) const VALUE: u8 = 1;
+    /// A type.
+    pub(crate) const TYPE: u8 = 2;
+    /// Something that can be called.
+    pub(crate) const CALL: u8 = 4;
+    /// Everything.
+    pub(crate) const ANY: u8 = VALUE | TYPE | CALL;
+}
+
+/// What the walk does after a node was read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Read its children.
+    Descend,
+    /// Go on behind it.
+    Skip,
+}
+
+/// The time was over, or the host cancelled.
+pub(crate) struct Stopped;
+
+/// First part of a chain such as `a.b.c`.
+pub(crate) enum Root<'t> {
+    /// A name.
+    Name(&'t str),
+    /// `this`, `self` or `super`, with the word as written.
+    Own(&'t str),
+}
+
+/// A type hint before its name has a number.
+pub(crate) type Hint<'t> = (TypeOrigin, &'t str);
+
+/// What a language adds to the common walk.
+pub(crate) trait Extract: Sync {
+    /// Reads one named node. Its parents are in [`Context::path`].
+    fn enter<'t>(&self, cx: &mut Context<'t>, node: Node<'t>, kind: K) -> Step;
+
+    /// Splits a member expression into object and member.
+    fn member<'t>(&self, cx: &Context<'t>, node: Node<'t>) -> Option<(Node<'t>, Node<'t>)>;
+
+    /// Recognizes the first part of a chain.
+    fn root<'t>(&self, cx: &Context<'t>, node: Node<'t>) -> Option<Root<'t>>;
+
+    /// Looks through parentheses and the like.
+    fn peel<'t>(&self, _cx: &Context<'t>, node: Node<'t>) -> Node<'t> {
+        node
+    }
+
+    /// Says what is known about the type of an expression.
+    fn hint<'t>(&self, _cx: &Context<'t>, _node: Node<'t>) -> Option<Hint<'t>> {
+        None
+    }
+
+    /// A local name counts only from its declaration on.
+    fn is_sequential(&self) -> bool {
+        false
+    }
+
+    /// Names can come from other files without an import that lists them.
+    fn sees_other_files(&self) -> bool {
+        false
+    }
+
+    /// Last changes before the references are bound.
+    fn finish(&self, _cx: &mut Context<'_>) {}
+}
+
+/// State that ends with the node that set it.
+#[derive(Clone, Copy)]
+pub(crate) struct Frame {
+    /// Scope of names.
+    pub(crate) scope: u32,
+    /// Symbol that owns new symbols.
+    pub(crate) owner: u32,
+    /// Function around the code.
+    pub(crate) caller: u32,
+    /// Type that `this` means.
+    pub(crate) this: u32,
+    /// Where the property path of the owner begins in the prefix.
+    base: u32,
+    /// Length of the prefix.
+    length: u32,
+    /// New symbols are visible outside.
+    pub(crate) exported: bool,
+}
+
+/// One open node above the current one.
+#[derive(Clone, Copy)]
+pub(crate) struct Level<'t> {
+    pub(crate) node: Node<'t>,
+    pub(crate) kind: K,
+    saved: Frame,
+}
+
+/// Kind of a scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeKind {
+    /// File, or a namespace with its own top level.
+    Top,
+    /// Function.
+    Function,
+    /// Block.
+    Block,
+    /// Body of a type.
+    Type,
+}
+
+struct Scope {
+    parent: u32,
+    kind: ScopeKind,
+    /// Names outside are not visible in here.
+    closed: bool,
+}
+
+/// What a declared name points to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Symbol(u32),
+    Import(u32),
+    Local(LocalKind),
+    /// A parameter that stands for the type around it.
+    This(u32),
+}
+
+struct Declared {
+    target: Target,
+    meaning: u8,
+    position: u32,
+    hint: Option<TypeHint>,
+    /// The one declared before under the same name in the same scope.
+    previous: u32,
+}
+
+#[derive(Clone, Copy)]
+enum Start {
+    Name(NameId),
+    Own,
+    Expression,
+}
+
+enum Use {
+    Call {
+        form: CallForm,
+        arguments: Option<u16>,
+    },
+    Access {
+        mode: AccessMode,
+    },
+    Heritage {
+        child: NameId,
+        child_symbol: u32,
+        kind: HeritageKind,
+    },
+}
+
+struct Reference {
+    what: Use,
+    name: NameId,
+    start: Start,
+    receiver: Option<Receiver>,
+    meaning: u8,
+    scope: u32,
+    caller: u32,
+    this: u32,
+    from: u32,
+    to: u32,
+}
+
+/// What stands in front of a member.
+pub(crate) struct Chain {
+    start: Start,
+    receiver: Receiver,
+}
+
+/// Comments and decorators that wait for the declaration below them.
+#[derive(Default)]
+struct Lead {
+    start: usize,
+    end: usize,
+    comment: Option<(usize, usize)>,
+}
+
+/// Facts about a symbol that only matter until the end of the file.
+struct Extra {
+    /// Not visible outside whatever its owner says.
+    private: bool,
+    /// Where the name of the owner type is looked up.
+    scope: u32,
+}
+
+/// The state of one file.
+pub(crate) struct Context<'t> {
+    pub(crate) source: &'t str,
+    pub(crate) grammar: &'static Grammar,
+    pub(crate) frame: Frame,
+    pub(crate) path: Vec<Level<'t>>,
+    pub(crate) facts: FileFacts,
+    /// Names a local list makes public.
+    pub(crate) listed: FxHashSet<NameId>,
+    /// Names a function takes from outside: `global` and `nonlocal`.
+    pub(crate) declared_outside: FxHashSet<(u32, NameId)>,
+    members: FxHashSet<(u32, NameId)>,
+    names: FxHashMap<Cow<'t, str>, NameId>,
+    prefix: Vec<NameId>,
+    scopes: Vec<Scope>,
+    heads: FxHashMap<(u32, NameId), u32>,
+    declared: Vec<Declared>,
+    references: Vec<Reference>,
+    handled: FxHashSet<(u32, u32)>,
+    extras: Vec<Extra>,
+    signatures: FxHashMap<(u32, NameId), u32>,
+    lead: Lead,
+}
+
+impl<'t> Context<'t> {
+    pub(crate) fn new(source: &'t str, grammar: &'static Grammar) -> Self {
+        Self {
+            source,
+            grammar,
+            frame: Frame {
+                scope: 0,
+                owner: NONE,
+                caller: NONE,
+                this: NONE,
+                base: 0,
+                length: 0,
+                exported: false,
+            },
+            path: Vec::new(),
+            facts: FileFacts::default(),
+            listed: FxHashSet::default(),
+            declared_outside: FxHashSet::default(),
+            members: FxHashSet::default(),
+            names: FxHashMap::default(),
+            prefix: Vec::new(),
+            scopes: vec![Scope {
+                parent: NONE,
+                kind: ScopeKind::Top,
+                closed: true,
+            }],
+            heads: FxHashMap::default(),
+            declared: Vec::new(),
+            references: Vec::new(),
+            handled: FxHashSet::default(),
+            extras: Vec::new(),
+            signatures: FxHashMap::default(),
+            lead: Lead::default(),
+        }
+    }
+
+    // ---- nodes -----------------------------------------------------------
+
+    pub(crate) fn kind(&self, node: Node<'_>) -> K {
+        self.grammar.kind(node)
+    }
+
+    pub(crate) fn field(&self, node: Node<'t>, field: F) -> Option<Node<'t>> {
+        match self.grammar.field(field) {
+            0 => None,
+            id => node.child_by_field_id(id),
+        }
+    }
+
+    pub(crate) fn text(&self, node: Node<'_>) -> &'t str {
+        self.slice(node.start_byte(), node.end_byte())
+    }
+
+    pub(crate) fn slice(&self, start: usize, end: usize) -> &'t str {
+        self.source.get(start..end).unwrap_or("")
+    }
+
+    /// Text of a string without its quotes.
+    pub(crate) fn unquoted(&self, node: Node<'_>) -> &'t str {
+        let text = self.text(node);
+        let Some(quote) = text
+            .chars()
+            .next()
+            .filter(|one| matches!(one, '"' | '\'' | '`' | '<'))
+        else {
+            return text;
+        };
+        let close = if quote == '<' { '>' } else { quote };
+        let inner = &text[1..];
+        inner.strip_suffix(close).unwrap_or(inner)
+    }
+
+    /// All named children. The list ends the borrow of the tree cursor.
+    pub(crate) fn children(&self, node: Node<'t>) -> Vec<Node<'t>> {
+        node.named_children(&mut node.walk()).collect()
+    }
+
+    /// First named child of a kind.
+    pub(crate) fn child(&self, node: Node<'t>, kind: K) -> Option<Node<'t>> {
+        node.named_children(&mut node.walk())
+            .find(|child| self.kind(*child) == kind)
+    }
+
+    /// The node on the way from a level down to the current node.
+    pub(crate) fn below(&self, level: usize, current: Node<'t>) -> Node<'t> {
+        self.path.get(level + 1).map_or(current, |level| level.node)
+    }
+
+    /// Kind of the node above the current one.
+    pub(crate) fn parent(&self) -> K {
+        self.path.last().map_or(K::Other, |level| level.kind)
+    }
+
+    /// Says whether the current node has this field in its parent. Only the
+    /// walk knows it, so it is asked for the node that is being read.
+    pub(crate) fn is_field_of_parent(&self, node: Node<'t>, field: F) -> bool {
+        self.path
+            .last()
+            .and_then(|level| self.field(level.node, field))
+            .is_some_and(|child| same_place(child, node))
+    }
+
+    /// Nearest level whose kind is not in `through`, with its place.
+    pub(crate) fn level_above(&self, through: &[K]) -> Option<(usize, Level<'t>)> {
+        self.path
+            .iter()
+            .enumerate()
+            .rev()
+            .take(PEEL_LIMIT)
+            .find(|(_, level)| !through.contains(&level.kind))
+            .map(|(at, level)| (at, *level))
+    }
+
+    // ---- names -----------------------------------------------------------
+
+    pub(crate) fn name(&mut self, text: &'t str) -> NameId {
+        self.intern(Cow::Borrowed(text))
+    }
+
+    pub(crate) fn owned_name(&mut self, text: String) -> NameId {
+        self.intern(Cow::Owned(text))
+    }
+
+    fn intern(&mut self, text: Cow<'t, str>) -> NameId {
+        if let Some(id) = self.names.get(&text) {
+            return *id;
+        }
+        let id = self.facts.names.len() as NameId;
+        self.facts.names.push(Box::from(text.as_ref()));
+        self.names.insert(text, id);
+        id
+    }
+
+    pub(crate) fn hint_id(&mut self, hint: Option<Hint<'t>>) -> Option<TypeHint> {
+        hint.map(|(origin, text)| TypeHint {
+            origin,
+            name: self.name(text),
+        })
+    }
+
+    /// Adds a step to the property path of the symbols below this node.
+    pub(crate) fn push_prefix(&mut self, name: NameId) {
+        self.prefix.push(name);
+        self.frame.length += 1;
+    }
+
+    /// The last step of the property path, if there is one.
+    pub(crate) fn last_prefix(&self) -> Option<NameId> {
+        self.prefix
+            .get(self.frame.base as usize..)
+            .and_then(|path| path.last().copied())
+    }
+
+    // ---- comments --------------------------------------------------------
+
+    /// Reads a comment. It may describe the declaration below it.
+    pub(crate) fn comment(&mut self, node: Node<'_>) {
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let text = self.slice(start, end);
+        let line = self.source.get(..start).map_or("", |before| {
+            before.rsplit_once('\n').map_or(before, |(_, line)| line)
+        });
+        let is_block = text.starts_with("/*");
+        if !is_block && !line.trim().is_empty() {
+            return;
+        }
+        if self.continues_lead(start, 1) && !text.starts_with("/**") {
+            self.lead.end = end;
+            if let Some(comment) = &mut self.lead.comment {
+                comment.1 = end;
+            } else {
+                self.lead.comment = Some((start, end));
+            }
+        } else if self.continues_lead(start, 1) {
+            self.lead.end = end;
+            self.lead.comment = Some((start, end));
+        } else {
+            self.lead = Lead {
+                start,
+                end,
+                comment: Some((start, end)),
+            };
+        }
+    }
+
+    /// Reads a decorator or attribute that stands beside its declaration.
+    pub(crate) fn decorator(&mut self, node: Node<'_>) {
+        let (start, end) = (node.start_byte(), node.end_byte());
+        if self.continues_lead(start, 1) {
+            self.lead.end = end;
+        } else {
+            self.lead = Lead {
+                start,
+                end,
+                comment: None,
+            };
+        }
+    }
+
+    fn continues_lead(&self, start: usize, newlines: usize) -> bool {
+        if self.lead.end == 0 || start < self.lead.end {
+            return false;
+        }
+        // The text of a line comment may or may not hold its line end.
+        let gap = self.slice(self.lead.end, start);
+        gap.len() < 4096
+            && gap.bytes().all(|byte| byte.is_ascii_whitespace())
+            && gap.bytes().filter(|byte| *byte == b'\n').count() <= newlines
+    }
+
+    /// Start of the statement that holds a declaration: `export`, `const`.
+    fn outer_start(&self, node: Node<'_>) -> usize {
+        let mut start = node.start_byte();
+        for level in self.path.iter().rev().take(PEEL_LIMIT) {
+            if !level.kind.is_wrapper() {
+                break;
+            }
+            start = level.node.start_byte();
+        }
+        start
+    }
+
+    // ---- symbols ---------------------------------------------------------
+
+    /// Adds a symbol with a name of its own.
+    pub(crate) fn symbol(&mut self, kind: SymbolKind, name: NameId, node: Node<'t>) -> u32 {
+        self.push_prefix(name);
+        let index = self.symbol_at_prefix(kind, node);
+        self.prefix.pop();
+        self.frame.length -= 1;
+        index
+    }
+
+    /// Adds a symbol whose name is the last step of the property path.
+    pub(crate) fn symbol_at_prefix(&mut self, kind: SymbolKind, node: Node<'t>) -> u32 {
+        let path = self.prefix.get(self.frame.base as usize..).unwrap_or(&[]);
+        let Some(name) = path.last().copied() else {
+            return self.anonymous(kind, node);
+        };
+        let plain = path.len() == 1 && escape_part(self.facts.name(name)).is_none();
+        let part = if plain {
+            name
+        } else {
+            let steps: Vec<String> = path
+                .iter()
+                .map(|step| {
+                    let text = self.facts.name(*step);
+                    escape_part(text).unwrap_or_else(|| text.to_owned())
+                })
+                .collect();
+            self.owned_name(steps.join("."))
+        };
+        self.add(kind, name, part, node)
+    }
+
+    /// Adds a function without a name. Its number is given at the end.
+    pub(crate) fn anonymous(&mut self, kind: SymbolKind, node: Node<'t>) -> u32 {
+        let name = self.name("<anon>");
+        self.add(kind, name, name, node)
+    }
+
+    fn add(&mut self, kind: SymbolKind, name: NameId, part: NameId, node: Node<'t>) -> u32 {
+        let (start, end) = (node.start_byte(), node.end_byte());
+        let outer = self.outer_start(node);
+        let mut lead_start = outer;
+        let mut doc = None;
+        // A decorator in front of `export` was read before its class.
+        let holds_lead =
+            self.lead.start <= outer && outer < self.lead.end && self.lead.end <= start;
+        if holds_lead || self.continues_lead(outer, 1) {
+            lead_start = self.lead.start;
+            doc = self
+                .lead
+                .comment
+                .and_then(|(from, to)| first_sentence(self.slice(from, to)))
+                .map(|text| self.owned_name(text));
+            // Used once: the next declaration has its own.
+            self.lead = Lead::default();
+        }
+        let index = self.facts.symbols.len() as u32;
+        self.facts.symbols.push(Symbol {
+            kind,
+            name,
+            part,
+            owner: index_or_none(self.frame.owner),
+            owner_type: None,
+            exported: self.frame.exported,
+            start_line: 0,
+            end_line: 0,
+            start: start as u32,
+            end: end as u32,
+            lead_start: lead_start as u32,
+            body_start: end as u32,
+            params: Vec::new(),
+            return_type: None,
+            value_type: None,
+            doc,
+        });
+        self.extras.push(Extra {
+            private: false,
+            scope: self.frame.scope,
+        });
+        index
+    }
+
+    pub(crate) fn symbol_mut(&mut self, index: u32) -> Option<&mut Symbol> {
+        self.facts.symbols.get_mut(index as usize)
+    }
+
+    pub(crate) fn symbol_kind(&self, index: u32) -> Option<SymbolKind> {
+        self.facts
+            .symbols
+            .get(index as usize)
+            .map(|symbol| symbol.kind)
+    }
+
+    pub(crate) fn set_private(&mut self, index: u32) {
+        if let Some(extra) = self.extras.get_mut(index as usize) {
+            extra.private = true;
+        }
+    }
+
+    /// Gives a symbol to a type that may stand elsewhere, even in another file.
+    pub(crate) fn set_owner_type(&mut self, index: u32, owner: &'t str) {
+        let owner = self.name(owner);
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.owner = None;
+            symbol.owner_type = Some(owner);
+        }
+    }
+
+    pub(crate) fn set_body(&mut self, index: u32, body: Option<Node<'_>>) {
+        if let (Some(body), Some(symbol)) = (body, self.symbol_mut(index)) {
+            symbol.body_start = body.start_byte() as u32;
+        }
+    }
+
+    /// Stores the return type as written, without the colon or arrow.
+    pub(crate) fn set_return_type(&mut self, index: u32, node: Option<Node<'_>>) {
+        let Some(node) = node else { return };
+        let text = self
+            .text(node)
+            .trim_start_matches(':')
+            .trim_start_matches("->")
+            .trim();
+        if text.is_empty() || text.len() > TYPE_TEXT_LIMIT {
+            return;
+        }
+        let text = self.name(text);
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.return_type = Some(text);
+        }
+    }
+
+    pub(crate) fn set_value_type(&mut self, index: u32, hint: Option<Hint<'t>>) {
+        let hint = self.hint_id(hint);
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.value_type = hint;
+        }
+    }
+
+    /// Adds a parameter to the list of a function.
+    pub(crate) fn param(&mut self, index: u32, name: Node<'_>, type_node: Option<Node<'_>>) {
+        let name = self.name(self.text(name));
+        let type_name = type_node
+            .and_then(|node| type_name(self.text(node)))
+            .map(|text| self.name(text));
+        if let Some(symbol) = self.symbol_mut(index) {
+            symbol.params.push(Param { name, type_name });
+        }
+    }
+
+    /// Joins signatures without a body with the function they describe. Gives
+    /// the symbol that stays. `has_body` ends the group.
+    pub(crate) fn join_signature(&mut self, index: u32, has_body: bool) -> u32 {
+        let Some(symbol) = self.facts.symbols.get(index as usize) else {
+            return index;
+        };
+        let key = (symbol.owner.unwrap_or(NONE), symbol.part);
+        let Some(first) = self.signatures.get(&key).copied() else {
+            if !has_body {
+                self.signatures.insert(key, index);
+            }
+            return index;
+        };
+        if has_body {
+            self.signatures.remove(&key);
+        }
+        // Only the newest symbol can be taken back, and it always is one.
+        if index as usize + 1 != self.facts.symbols.len() || first == index {
+            return index;
+        }
+        let newest = self.facts.symbols.pop();
+        self.extras.pop();
+        if let (true, Some(newest), Some(kept)) =
+            (has_body, newest, self.facts.symbols.get_mut(first as usize))
+        {
+            let doc = newest.doc.or(kept.doc);
+            let exported = newest.exported || kept.exported;
+            *kept = Symbol {
+                doc,
+                exported,
+                ..newest
+            };
+        }
+        first
+    }
+
+    // ---- scopes ----------------------------------------------------------
+
+    /// Opens a scope that ends with the current node.
+    pub(crate) fn open_scope(&mut self, kind: ScopeKind, closed: bool) {
+        self.scopes.push(Scope {
+            parent: self.frame.scope,
+            kind,
+            closed,
+        });
+        self.frame.scope = (self.scopes.len() - 1) as u32;
+    }
+
+    /// Makes a function the place of everything below this node.
+    pub(crate) fn enter_function(&mut self, index: u32) {
+        self.open_scope(ScopeKind::Function, false);
+        self.own(index);
+        self.frame.caller = index;
+        self.frame.exported = false;
+    }
+
+    /// Makes a type the place of everything below this node.
+    pub(crate) fn enter_type(&mut self, index: u32) {
+        self.open_scope(ScopeKind::Type, false);
+        self.own(index);
+        self.frame.this = index;
+    }
+
+    /// Makes a symbol the owner of the symbols below this node.
+    pub(crate) fn own(&mut self, index: u32) {
+        self.frame.owner = index;
+        self.frame.base = self.frame.length;
+    }
+
+    /// Says whether a declaration here belongs to the top level.
+    pub(crate) fn is_top(&self) -> bool {
+        self.frame.caller == NONE
+            && self
+                .scopes
+                .get(self.frame.scope as usize)
+                .is_some_and(|scope| scope.kind == ScopeKind::Top)
+    }
+
+    /// Says whether the current scope is the body of a type.
+    pub(crate) fn is_in_type(&self) -> bool {
+        self.scopes
+            .get(self.frame.scope as usize)
+            .is_some_and(|scope| scope.kind == ScopeKind::Type)
+    }
+
+    /// Nearest scope that is not a block.
+    pub(crate) fn function_scope(&self) -> u32 {
+        let mut at = self.frame.scope;
+        while let Some(scope) = self.scopes.get(at as usize) {
+            if scope.kind != ScopeKind::Block || scope.parent == NONE {
+                break;
+            }
+            at = scope.parent;
+        }
+        at
+    }
+
+    pub(crate) fn declare(
+        &mut self,
+        scope: u32,
+        name: NameId,
+        target: Target,
+        meaning: u8,
+        position: usize,
+    ) {
+        self.declare_typed(scope, name, target, meaning, position, None);
+    }
+
+    pub(crate) fn declare_typed(
+        &mut self,
+        scope: u32,
+        name: NameId,
+        target: Target,
+        meaning: u8,
+        position: usize,
+        hint: Option<Hint<'t>>,
+    ) {
+        let hint = self.hint_id(hint);
+        let index = self.declared.len() as u32;
+        let previous = self.heads.insert((scope, name), index).unwrap_or(NONE);
+        self.declared.push(Declared {
+            target,
+            meaning,
+            position: position as u32,
+            hint,
+            previous,
+        });
+    }
+
+    /// Declares a local variable or parameter at its name node.
+    pub(crate) fn declare_local(
+        &mut self,
+        scope: u32,
+        node: Node<'_>,
+        kind: LocalKind,
+        hint: Option<Hint<'t>>,
+    ) {
+        self.handle(node);
+        let name = self.name(self.text(node));
+        let target = Target::Local(kind);
+        self.declare_typed(scope, name, target, meaning::ANY, node.start_byte(), hint);
+    }
+
+    /// Says whether the scope itself declares this name.
+    pub(crate) fn has_name(&self, scope: u32, name: NameId) -> bool {
+        self.heads.contains_key(&(scope, name))
+    }
+
+    /// Says whether the owner gets a property of this name for the first time.
+    pub(crate) fn first_time(&mut self, name: NameId) -> bool {
+        self.members.insert((self.frame.owner, name))
+    }
+
+    /// Says whether a node is the parameter that stands for the type around it.
+    pub(crate) fn is_own_word(&self, node: Node<'_>) -> bool {
+        let scope = self.function_scope();
+        self.names
+            .get(self.text(node))
+            .and_then(|name| self.heads.get(&(scope, *name)))
+            .and_then(|at| self.declared.get(*at as usize))
+            .is_some_and(|declared| matches!(declared.target, Target::This(_)))
+    }
+
+    /// Marks a node that needs no reading of its own any more.
+    pub(crate) fn handle(&mut self, node: Node<'_>) {
+        self.handled
+            .insert((node.start_byte() as u32, node.end_byte() as u32));
+    }
+
+    pub(crate) fn is_handled(&self, node: Node<'_>) -> bool {
+        self.handled
+            .contains(&(node.start_byte() as u32, node.end_byte() as u32))
+    }
+
+    // ---- imports and exports ---------------------------------------------
+
+    /// Adds an import and declares its local name in the current scope.
+    pub(crate) fn import(
+        &mut self,
+        kind: ImportKind,
+        source: NameId,
+        imported: Option<NameId>,
+        local: Option<NameId>,
+        node: Node<'_>,
+    ) -> u32 {
+        let index = self.facts.imports.len() as u32;
+        self.facts.imports.push(Import {
+            kind,
+            source,
+            imported,
+            local,
+            scope: index_or_none(self.frame.owner),
+            reexported: false,
+            place: raw_place(node),
+        });
+        if let Some(local) = local {
+            let scope = self.frame.scope;
+            self.declare(
+                scope,
+                local,
+                Target::Import(index),
+                meaning::ANY,
+                node.start_byte(),
+            );
+        }
+        index
+    }
+
+    pub(crate) fn export(
+        &mut self,
+        name: NameId,
+        local: Option<NameId>,
+        source: Option<NameId>,
+        type_only: bool,
+        node: Node<'_>,
+    ) {
+        self.facts.exports.push(Export {
+            name,
+            local,
+            source,
+            type_only,
+            place: raw_place(node),
+        });
+    }
+
+    // ---- references ------------------------------------------------------
+
+    /// Reads the value in front of a member and marks its names as read.
+    pub(crate) fn chain(&mut self, language: &dyn Extract, object: Node<'t>) -> Chain {
+        let mut steps: Vec<&'t str> = Vec::new();
+        let mut node = language.peel(self, object);
+        let mut hint = None;
+        let start = loop {
+            match language.root(self, node) {
+                Some(Root::Name(text)) => {
+                    self.handle(node);
+                    steps.push(text);
+                    break Start::Name(self.name(text));
+                }
+                Some(Root::Own(text)) => {
+                    self.handle(node);
+                    steps.push(text);
+                    break Start::Own;
+                }
+                None => {}
+            }
+            match language.member(self, node) {
+                Some((inner, member)) if steps.len() < CHAIN_LIMIT => {
+                    steps.push(self.text(member));
+                    node = language.peel(self, inner);
+                }
+                _ => {
+                    if steps.is_empty() {
+                        hint = language.hint(self, node);
+                    }
+                    steps.clear();
+                    break Start::Expression;
+                }
+            }
+        };
+        let path = match steps.as_slice() {
+            [] => None,
+            [one] => Some(self.name(one)),
+            many => {
+                let text: Vec<&str> = many.iter().rev().copied().collect();
+                Some(self.owned_name(text.join(".")))
+            }
+        };
+        Chain {
+            start,
+            receiver: Receiver {
+                path,
+                type_hint: self.hint_id(hint),
+            },
+        }
+    }
+
+    fn refer(&mut self, what: Use, name: NameId, chain: Option<Chain>, wanted: u8, node: Node<'_>) {
+        let (start, receiver) = match chain {
+            Some(chain) => (chain.start, Some(chain.receiver)),
+            None => (Start::Name(name), None),
+        };
+        self.references.push(Reference {
+            what,
+            name,
+            start,
+            receiver,
+            meaning: wanted,
+            scope: self.frame.scope,
+            caller: self.frame.caller,
+            this: self.frame.this,
+            from: node.start_byte() as u32,
+            to: node.end_byte() as u32,
+        });
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        name: &'t str,
+        form: CallForm,
+        chain: Option<Chain>,
+        arguments: Option<u16>,
+        node: Node<'_>,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        let wanted = match (&chain, form) {
+            (Some(_), _) => meaning::VALUE | meaning::TYPE,
+            (None, _) => meaning::CALL,
+        };
+        let name = self.name(name);
+        self.refer(Use::Call { form, arguments }, name, chain, wanted, node);
+    }
+
+    pub(crate) fn access(
+        &mut self,
+        name: &'t str,
+        chain: Option<Chain>,
+        mode: AccessMode,
+        node: Node<'_>,
+    ) {
+        if name.is_empty() {
+            return;
+        }
+        let wanted = if chain.is_some() {
+            meaning::VALUE | meaning::TYPE
+        } else {
+            meaning::VALUE
+        };
+        let name = self.name(name);
+        self.refer(Use::Access { mode }, name, chain, wanted, node);
+    }
+
+    /// Adds a parent. `child_symbol` may be [`NONE`]: then the name of the
+    /// child is looked up at the end.
+    pub(crate) fn heritage(
+        &mut self,
+        child: NameId,
+        child_symbol: u32,
+        parent: &'t str,
+        kind: HeritageKind,
+        node: Node<'_>,
+    ) {
+        let first = parent.split(['.', ':', '\\']).find(|step| !step.is_empty());
+        let Some(first) = first else { return };
+        let start = Start::Name(self.name(first));
+        let name = self.name(parent);
+        let wanted = meaning::TYPE | meaning::VALUE;
+        self.references.push(Reference {
+            what: Use::Heritage {
+                child,
+                child_symbol,
+                kind,
+            },
+            name,
+            start,
+            receiver: None,
+            meaning: wanted,
+            scope: self.frame.scope,
+            caller: self.frame.caller,
+            this: self.frame.this,
+            from: node.start_byte() as u32,
+            to: node.end_byte() as u32,
+        });
+    }
+
+    // ---- the end of the file ---------------------------------------------
+
+    /// Binds the references and gives the facts.
+    pub(crate) fn finish(
+        mut self,
+        language: &dyn Extract,
+        is_over: &dyn Fn() -> bool,
+    ) -> Result<FileFacts, Stopped> {
+        language.finish(&mut self);
+        self.settle_owners();
+        self.settle_exports();
+        self.number_parts();
+        let keep_unbound = language.sees_other_files()
+            || self
+                .facts
+                .imports
+                .iter()
+                .any(|import| import.kind == ImportKind::Wildcard);
+        let sequential = language.is_sequential();
+        for (number, reference) in std::mem::take(&mut self.references).into_iter().enumerate() {
+            // A name in very deep nesting asks every scope above it.
+            if number % 256 == 255 && is_over() {
+                return Err(Stopped);
+            }
+            self.bind(reference, sequential, keep_unbound);
+        }
+        self.place();
+        self.drop_unused_names();
+        Ok(self.facts)
+    }
+
+    /// Finds the types that methods were given to by name.
+    fn settle_owners(&mut self) {
+        for index in 0..self.facts.symbols.len() {
+            let Some(owner) = self.facts.symbols[index].owner_type else {
+                continue;
+            };
+            let scope = self.extras[index].scope;
+            let (binding, _) = self.look_up(scope, owner, meaning::TYPE, NONE, false);
+            let found = match binding {
+                Binding::Symbol(at) => Some(at),
+                Binding::Ambiguous(group) => self
+                    .facts
+                    .candidates
+                    .get(group as usize)
+                    .and_then(|group| group.iter().min().copied()),
+                _ => None,
+            };
+            if let Some(at) = found.filter(|at| *at as usize != index) {
+                self.facts.symbols[index].owner = Some(at);
+                self.facts.symbols[index].owner_type = None;
+            }
+        }
+    }
+
+    /// Members are as visible as their type, except private ones.
+    fn settle_exports(&mut self) {
+        for index in 0..self.facts.symbols.len() {
+            let symbol = &self.facts.symbols[index];
+            let listed = symbol.owner.is_none()
+                && symbol.owner_type.is_none()
+                && self.listed.contains(&symbol.name);
+            let of_type = symbol
+                .owner
+                .and_then(|owner| self.facts.symbols.get(owner as usize));
+            let inherited = of_type.is_some_and(|owner| owner.exported && owner.kind.is_type());
+            let open = !self.extras[index].private;
+            let symbol = &mut self.facts.symbols[index];
+            symbol.exported = open && (symbol.exported || listed || inherited);
+        }
+    }
+
+    /// Numbers functions without a name and symbols that share an id.
+    fn number_parts(&mut self) {
+        let anonymous = self.names.get("<anon>").copied();
+        let mut counts: FxHashMap<(u32, NameId, NameId), u32> = FxHashMap::default();
+        for index in 0..self.facts.symbols.len() {
+            let symbol = &self.facts.symbols[index];
+            let owner = (
+                symbol.owner.unwrap_or(NONE),
+                symbol.owner_type.unwrap_or(NONE),
+            );
+            let part = symbol.part;
+            let count = counts.entry((owner.0, owner.1, part)).or_insert(0);
+            *count += 1;
+            let count = *count;
+            if Some(part) == anonymous {
+                let numbered = self.owned_name(format!("<anon#{count}>"));
+                self.facts.symbols[index].name = numbered;
+                self.facts.symbols[index].part = numbered;
+            } else if count > 1 {
+                let numbered = format!("{}~{count}", self.facts.name(part));
+                self.facts.symbols[index].part = self.owned_name(numbered);
+            }
+        }
+    }
+
+    /// Finds what a name means, from the inside to the outside.
+    fn look_up(
+        &mut self,
+        scope: u32,
+        name: NameId,
+        wanted: u8,
+        position: u32,
+        sequential: bool,
+    ) -> (Binding, Option<TypeHint>) {
+        let mut at = scope;
+        while let Some(scope) = self.scopes.get(at as usize) {
+            let mut next = self.heads.get(&(at, name)).copied().unwrap_or(NONE);
+            let mut symbols: Vec<u32> = Vec::new();
+            let mut import = None;
+            while let Some(declared) = self.declared.get(next as usize) {
+                next = declared.previous;
+                if declared.meaning & wanted == 0 {
+                    continue;
+                }
+                match declared.target {
+                    Target::Local(_) if sequential && declared.position > position => {}
+                    Target::Local(kind) => return (Binding::Local(kind), declared.hint),
+                    Target::This(index) => return (Binding::OwnType(index), None),
+                    Target::Import(index) => import = import.or(Some(index)),
+                    Target::Symbol(index) if !symbols.contains(&index) => symbols.push(index),
+                    Target::Symbol(_) => {}
+                }
+            }
+            if let Some(import) = import {
+                return (Binding::Import(import), None);
+            }
+            match symbols.as_slice() {
+                [] => {}
+                [one] => return (Binding::Symbol(*one), None),
+                _ => {
+                    symbols.sort_unstable();
+                    let known = self
+                        .facts
+                        .candidates
+                        .iter()
+                        .position(|group| *group == symbols);
+                    let group = known.unwrap_or_else(|| {
+                        self.facts.candidates.push(symbols);
+                        self.facts.candidates.len() - 1
+                    });
+                    return (Binding::Ambiguous(group as u32), None);
+                }
+            }
+            if scope.closed {
+                break;
+            }
+            at = scope.parent;
+        }
+        (Binding::Unbound, None)
+    }
+
+    fn bind(&mut self, reference: Reference, sequential: bool, keep_unbound: bool) {
+        let Reference {
+            what,
+            name,
+            start,
+            mut receiver,
+            meaning: wanted,
+            scope,
+            caller,
+            this,
+            from,
+            to,
+        } = reference;
+        let (binding, hint) = match start {
+            Start::Name(first) => self.look_up(scope, first, wanted, from, sequential),
+            Start::Own if this != NONE => (Binding::OwnType(this), None),
+            Start::Own => (Binding::Unbound, None),
+            Start::Expression => (Binding::Expression, None),
+        };
+        if let Some(receiver) = &mut receiver {
+            receiver.type_hint = receiver.type_hint.or(hint);
+        }
+        let place = Place {
+            start: from,
+            end: to,
+            line: 0,
+            column: 0,
+        };
+        let caller = index_or_none(caller);
+        match what {
+            Use::Call { form, arguments } => self.facts.calls.push(Call {
+                caller,
+                name,
+                form,
+                receiver,
+                arguments,
+                binding,
+                place,
+            }),
+            Use::Access { mode } => {
+                let is_plain = receiver.is_none();
+                let says_nothing = match binding {
+                    Binding::Local(_) | Binding::OwnType(_) => is_plain,
+                    Binding::Unbound => is_plain && !keep_unbound,
+                    _ => false,
+                };
+                if !says_nothing {
+                    self.facts.accesses.push(Access {
+                        owner: caller,
+                        name,
+                        receiver,
+                        mode,
+                        binding,
+                        place,
+                    });
+                }
+            }
+            Use::Heritage {
+                child,
+                child_symbol,
+                kind,
+            } => {
+                let child_binding = if child_symbol == NONE {
+                    self.look_up(scope, child, meaning::TYPE, NONE, false).0
+                } else {
+                    Binding::Symbol(child_symbol)
+                };
+                self.facts.heritage.push(Heritage {
+                    child,
+                    child_binding,
+                    parent: name,
+                    parent_binding: binding,
+                    kind,
+                    place,
+                });
+            }
+        }
+    }
+
+    /// Turns byte offsets into UTF-16 offsets, lines and columns.
+    fn place(&mut self) {
+        let lines = LineIndex::new(self.source);
+        for symbol in &mut self.facts.symbols {
+            symbol.start_line = lines.line(symbol.start);
+            symbol.end_line = lines.line(symbol.end.max(symbol.start + 1) - 1);
+            for offset in [
+                &mut symbol.start,
+                &mut symbol.end,
+                &mut symbol.lead_start,
+                &mut symbol.body_start,
+            ] {
+                *offset = lines.utf16(*offset);
+            }
+        }
+        let facts = &mut self.facts;
+        let places = facts
+            .imports
+            .iter_mut()
+            .map(|one| &mut one.place)
+            .chain(facts.exports.iter_mut().map(|one| &mut one.place))
+            .chain(facts.heritage.iter_mut().map(|one| &mut one.place))
+            .chain(facts.calls.iter_mut().map(|one| &mut one.place))
+            .chain(facts.accesses.iter_mut().map(|one| &mut one.place));
+        for place in places {
+            *place = lines.place(place.start, place.end);
+        }
+    }
+
+    /// Leaves out the names of references that were dropped.
+    fn drop_unused_names(&mut self) {
+        let mut numbers = vec![NONE; self.facts.names.len()];
+        let mut kept = 0;
+        self.facts.each_name(|name| {
+            if let Some(number) = numbers.get_mut(*name as usize) {
+                if *number == NONE {
+                    *number = kept;
+                    kept += 1;
+                }
+                *name = *number;
+            }
+        });
+        let mut names = vec![Box::<str>::default(); kept as usize];
+        for (text, number) in std::mem::take(&mut self.facts.names)
+            .into_iter()
+            .zip(numbers)
+        {
+            if let Some(slot) = names.get_mut(number as usize) {
+                *slot = text;
+            }
+        }
+        self.facts.names = names;
+    }
+}
+
+/// Reads a tree with a loop, so that no nesting can overflow the stack.
+pub(crate) fn walk<'t>(
+    language: &dyn Extract,
+    cx: &mut Context<'t>,
+    root: Node<'t>,
+    is_over: &dyn Fn() -> bool,
+) -> Result<(), Stopped> {
+    let mut cursor = root.walk();
+    let mut steps = 0_u32;
+    loop {
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(STEPS_PER_CHECK) && is_over() {
+            return Err(Stopped);
+        }
+        let node = cursor.node();
+        let kind = cx.kind(node);
+        let saved = cx.frame;
+        let step = if kind == K::Other {
+            Step::Descend
+        } else {
+            language.enter(cx, node, kind)
+        };
+        if step == Step::Descend && cursor.goto_first_child() {
+            cx.path.push(Level { node, kind, saved });
+            continue;
+        }
+        cx.leave(saved);
+        while !cursor.goto_next_sibling() {
+            let Some(level) = cx.path.pop() else {
+                return Ok(());
+            };
+            cursor.goto_parent();
+            cx.leave(level.saved);
+        }
+    }
+}
+
+impl Context<'_> {
+    fn leave(&mut self, saved: Frame) {
+        self.prefix.truncate(saved.length as usize);
+        self.frame = saved;
+    }
+}
+
+/// Line of the first syntax error, if there is one.
+pub(crate) fn first_error(root: Node<'_>) -> Option<usize> {
+    if !root.has_error() {
+        return None;
+    }
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.is_error() || node.is_missing() {
+            return Some(node.start_position().row + 1);
+        }
+        if node.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Some(root.start_position().row + 1);
+            }
+        }
+    }
+}
+
+pub(crate) fn same_place(one: Node<'_>, other: Node<'_>) -> bool {
+    one.start_byte() == other.start_byte()
+        && one.end_byte() == other.end_byte()
+        && one.kind_id() == other.kind_id()
+}
+
+fn index_or_none(index: u32) -> Option<u32> {
+    (index != NONE).then_some(index)
+}
+
+fn raw_place(node: Node<'_>) -> Place {
+    Place {
+        start: node.start_byte() as u32,
+        end: node.end_byte() as u32,
+        line: 0,
+        column: 0,
+    }
+}

@@ -9,6 +9,7 @@ members = [
     "crates/cleo-warm-client",
     "crates/lafs-core",
     "crates/lafs-napi",
+    "crates/nexus-core",
     "crates/worktree-napi",
     "crates/worktrunk-core",
     "crates/integration-tests",

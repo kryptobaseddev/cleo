@@ -1,0 +1,497 @@
+//! Whole projects: which files are found, the cache, and runs that stop.
+
+#![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use common::*;
+use nexus_core::{Cache, CacheEntry, FileStatus, ScanError, ScanOptions, ScanResult, scan};
+
+fn paths(result: &ScanResult) -> Vec<&str> {
+    result.files.iter().map(|file| file.path.as_str()).collect()
+}
+
+fn reason<'r>(result: &'r ScanResult, path: &str) -> &'r str {
+    result
+        .left_out
+        .iter()
+        .find(|one| one.path == path)
+        .map_or("", |one| one.reason.as_str())
+}
+
+fn included(paths: &[&str]) -> ScanOptions<'static> {
+    ScanOptions {
+        included_repositories: paths.iter().map(|path| (*path).to_owned()).collect(),
+        ..ScanOptions::default()
+    }
+}
+
+#[test]
+fn ignore_rules_are_those_of_git() {
+    let folder = project(&[
+        (
+            ".gitignore",
+            "\\#own.ts\n\\!own.ts\ncache/\n*.tmp\n*.gen.ts\n!keep.gen.ts\n",
+        ),
+        ("#own.ts", ""),
+        ("!own.ts", ""),
+        ("cache/hidden.ts", ""),
+        ("src/cache", ""),
+        ("src/.gitignore", "!keep.tmp\nprivate.ts\n"),
+        ("src/keep.tmp", ""),
+        ("src/drop.tmp", ""),
+        ("src/private.ts", ""),
+        ("drop.gen.ts", ""),
+        ("keep.gen.ts", ""),
+        ("private.ts", ""),
+    ]);
+    let result = scan_all(folder.path());
+    assert_eq!(
+        paths(&result),
+        ["keep.gen.ts", "private.ts", "src/cache", "src/keep.tmp"]
+    );
+    assert_eq!(reason(&result, "cache"), "Ignored by a Git rule");
+    assert!(
+        !result
+            .left_out
+            .iter()
+            .any(|one| one.path.starts_with("cache/"))
+    );
+}
+
+#[test]
+fn the_rules_of_cleo_add_to_those_of_git() {
+    let folder = project(&[
+        (".gitignore", "*.log\n"),
+        (".cleoignore", "temp/\n*.local.json\n!kept.log\n"),
+        ("temp/a.ts", ""),
+        ("b.local.json", "{}"),
+        ("kept.log", ""),
+        ("other.log", ""),
+        ("src/a.ts", ""),
+    ]);
+    let result = scan_all(folder.path());
+    assert_eq!(paths(&result), ["kept.log", "src/a.ts"]);
+    assert_eq!(reason(&result, "temp"), "Ignored by .cleoignore");
+}
+
+#[test]
+fn folders_of_output_are_left_out_unless_git_tracks_them() {
+    let files = [
+        ("build/tool.ts", ""),
+        ("dist/out.js", ""),
+        ("node_modules/a/index.js", ""),
+        ("a.ts", ""),
+    ];
+    let folder = project(&files);
+    assert_eq!(paths(&scan_all(folder.path())), ["a.ts"]);
+
+    git(folder.path(), &["init", "--quiet"]);
+    git(
+        folder.path(),
+        &[
+            "add",
+            "-f",
+            "build/tool.ts",
+            "node_modules/a/index.js",
+            "a.ts",
+        ],
+    );
+    let result = scan_all(folder.path());
+    assert_eq!(paths(&result), ["a.ts", "build/tool.ts"]);
+    assert_eq!(
+        reason(&result, "dist"),
+        "Folder of build output that Git does not track"
+    );
+}
+
+#[test]
+fn a_tracked_file_stays_even_when_a_rule_ignores_it() {
+    let folder = project(&[("kept/a.ts", ""), ("kept/b.ts", ""), ("c.ts", "")]);
+    git(folder.path(), &["init", "--quiet"]);
+    git(folder.path(), &["add", "kept/a.ts"]);
+    put(folder.path(), ".gitignore", b"kept/\n");
+    let result = scan_all(folder.path());
+    assert_eq!(paths(&result), ["c.ts", "kept/a.ts"]);
+    assert_eq!(reason(&result, "kept/b.ts"), "Ignored by a Git rule");
+}
+
+#[test]
+fn rules_around_the_root_and_of_the_user_hold() {
+    let folder = project(&[
+        (".gitignore", "secret.ts\n"),
+        ("user-rules", "mine.ts\n"),
+        ("app/secret.ts", ""),
+        ("app/mine.ts", ""),
+        ("app/own.ts", ""),
+        ("app/seen.ts", ""),
+    ]);
+    git(folder.path(), &["init", "--quiet"]);
+    let rules = folder.path().join("user-rules");
+    git(
+        folder.path(),
+        &["config", "core.excludesFile", rules.to_str().unwrap()],
+    );
+    put(folder.path(), ".git/info/exclude", b"own.ts\n");
+    assert_eq!(paths(&scan_all(&folder.path().join("app"))), ["seen.ts"]);
+}
+
+#[test]
+fn nested_repositories_and_copies_need_to_be_included() {
+    let folder = project(&[
+        ("a.ts", ""),
+        ("app/b.ts", ""),
+        ("app/no.ts", ""),
+        ("copy/c.ts", ""),
+    ]);
+    put(folder.path(), "copy/.cleo/config.json", b"{}");
+    git(&folder.path().join("app"), &["init", "--quiet"]);
+    put(folder.path(), "app/.gitignore", b"no.ts\n");
+    // A linked worktree has a file in place of the folder.
+    put(folder.path(), "linked/.git", b"gitdir: /nowhere\n");
+    put(folder.path(), "linked/d.ts", b"");
+
+    let result = scan_all(folder.path());
+    assert_eq!(paths(&result), ["a.ts"]);
+    for path in ["app", "linked"] {
+        let expected = "Nested repository requires explicit inclusion";
+        assert_eq!(reason(&result, path), expected);
+    }
+    let expected = "Untracked project copy requires explicit inclusion";
+    assert_eq!(reason(&result, "copy"), expected);
+
+    let result = scan(folder.path(), &included(&["app", "copy", "gone"])).unwrap();
+    assert_eq!(paths(&result), ["a.ts", "app/b.ts", "copy/c.ts"]);
+    assert_eq!(reason(&result, "gone"), "Included repository was not found");
+}
+
+#[test]
+fn an_included_repository_is_found_inside_a_folder_that_is_left_out() {
+    let folder = project(&[("vendor/x/a.ts", ""), ("vendor/other.ts", ""), ("b.ts", "")]);
+    git(&folder.path().join("vendor/x"), &["init", "--quiet"]);
+    let result = scan(folder.path(), &included(&["vendor/x"])).unwrap();
+    assert_eq!(paths(&result), ["b.ts", "vendor/x/a.ts"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_and_unreadable_files_never_stop_the_run() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let folder = project(&[("real/a.ts", "function a() {}"), ("locked.ts", "x")]);
+    let root = folder.path();
+    symlink(root.join("real/a.ts"), root.join("link.ts")).unwrap();
+    symlink(root.join("nothing"), root.join("dangling.ts")).unwrap();
+    symlink(root.join("real"), root.join("loop")).unwrap();
+    fs::set_permissions(root.join("locked.ts"), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = scan_all(root);
+    assert_eq!(paths(&result), ["link.ts", "locked.ts", "real/a.ts"]);
+    assert_eq!(reason(&result, "dangling.ts"), "Dangling symbolic link");
+    assert_eq!(
+        reason(&result, "loop"),
+        "Symbolic link to a folder is not followed"
+    );
+    assert_eq!(facts(&result.files[0]).symbols.len(), 1);
+    // A user with all rights can read it anyway.
+    if fs::read(root.join("locked.ts")).is_err() {
+        assert_eq!(result.files[1].status, FileStatus::Failed);
+        assert!(
+            result.files[1]
+                .reason
+                .as_deref()
+                .unwrap()
+                .starts_with("E_READ")
+        );
+    }
+}
+
+#[test]
+fn large_and_undecodable_files_are_reported() {
+    let folder = project(&[("big.ts", &"a;".repeat(300 * 1024)), ("zero.ts", "a\0b")]);
+    put(folder.path(), "latin.ts", &[b'/', b'/', 0xE9, b'\n']);
+    let result = scan_all(folder.path());
+    let status: Vec<FileStatus> = result.files.iter().map(|file| file.status).collect();
+    assert_eq!(
+        status,
+        [
+            FileStatus::Oversized,
+            FileStatus::Failed,
+            FileStatus::Failed
+        ]
+    );
+    assert_eq!(result.files[0].content_hash, None);
+    assert!(
+        result.files[1]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("UTF-8 at byte 2")
+    );
+    assert_eq!(result.files[0].language.as_deref(), Some("typescript"));
+}
+
+#[test]
+fn a_root_that_is_no_folder_is_an_error() {
+    let folder = project(&[("a.ts", "")]);
+    for path in ["a.ts", "missing"] {
+        let error = scan(&folder.path().join(path), &ScanOptions::default()).unwrap_err();
+        assert_eq!(error.code(), "E_SCAN_ROOT");
+    }
+}
+
+#[test]
+fn the_host_can_stop_a_run() {
+    let folder = project(&[("a.ts", "")]);
+    let cancel = AtomicBool::new(true);
+    let options = ScanOptions {
+        cancel: Some(&cancel),
+        ..ScanOptions::default()
+    };
+    assert_eq!(
+        scan(folder.path(), &options).unwrap_err(),
+        ScanError::Cancelled
+    );
+    let options = ScanOptions {
+        deadline: Some(Instant::now()),
+        ..ScanOptions::default()
+    };
+    assert_eq!(
+        scan(folder.path(), &options).unwrap_err(),
+        ScanError::Deadline
+    );
+}
+
+#[test]
+fn a_file_that_takes_too_long_is_given_up() {
+    let slow = "const a = [1, 2, 3].map((one) => one + 1);\n".repeat(8_000);
+    let folder = project(&[("slow.ts", &slow), ("z.sql", "CREATE TABLE a (b INTEGER);")]);
+    let options = ScanOptions {
+        parse_timeout_ms: 1,
+        ..ScanOptions::default()
+    };
+    let result = scan(folder.path(), &options).unwrap();
+    assert!(
+        result.files[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("E_PARSE_TIMEOUT")
+    );
+    assert_eq!(result.files[1].status, FileStatus::Analyzed);
+    // The next run may have more luck, so nothing is kept.
+    assert!(
+        result
+            .cache_update
+            .iter()
+            .all(|entry| entry.path != "slow.ts")
+    );
+}
+
+fn rescan(root: &Path, cache: &Cache) -> ScanResult {
+    scan(
+        root,
+        &ScanOptions {
+            cache: Some(cache),
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+fn filled(result: &ScanResult) -> Cache {
+    let mut cache = Cache::default();
+    cache.update(result.cache_update.clone());
+    cache
+}
+
+const SMALL: &[(&str, &str)] = &[
+    (
+        "a.ts",
+        "import { b } from './b';\nexport const a = () => b();\n",
+    ),
+    ("b.py", "def b():\n    return c.d\n"),
+    ("broken.ts", "function ok() {}\nconst = ;\n"),
+    ("data.json", "{}"),
+    ("s.sql", "CREATE TABLE t (id INTEGER PRIMARY KEY);"),
+];
+
+#[test]
+fn a_second_run_reads_only_what_changed() {
+    let folder = project(SMALL);
+    let first = scan_all(folder.path());
+    assert_eq!((first.summary.parsed, first.summary.reused), (5, 0));
+    let mut cache = filled(&first);
+
+    let second = rescan(folder.path(), &cache);
+    assert_eq!((second.summary.parsed, second.summary.reused), (0, 5));
+    assert_eq!(second.files, first.files);
+    assert!(second.cache_update.is_empty());
+
+    put(folder.path(), "b.py", b"def changed():\n    pass\n");
+    let third = rescan(folder.path(), &cache);
+    assert_eq!((third.summary.parsed, third.summary.reused), (1, 4));
+    assert_eq!(third.files, scan_all(folder.path()).files);
+    assert_eq!(third.cache_update.len(), 1);
+    cache.update(third.cache_update);
+    assert_eq!(rescan(folder.path(), &cache).summary.parsed, 0);
+}
+
+#[test]
+fn an_edit_that_keeps_size_and_time_is_seen() {
+    let folder = project(&[("a.ts", "const x = 1;")]);
+    let first = scan_all(folder.path());
+    let cache = filled(&first);
+    let file = folder.path().join("a.ts");
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, "const y = 1;").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert_eq!(rescan(folder.path(), &cache).summary.parsed, 1);
+    // Only on request it is not even opened.
+    let options = ScanOptions {
+        cache: Some(&cache),
+        trust_times: true,
+        ..ScanOptions::default()
+    };
+    assert_eq!(scan(folder.path(), &options).unwrap().summary.reused, 1);
+}
+
+#[test]
+fn a_damaged_or_foreign_cache_is_read_again() {
+    let folder = project(SMALL);
+    let first = scan_all(folder.path());
+    let damages: [fn(&mut CacheEntry); 7] = [
+        |entry| entry.payload.clear(),
+        |entry| entry.payload.truncate(entry.payload.len() / 2),
+        |entry| {
+            if let Some(last) = entry.payload.last_mut() {
+                *last ^= 1;
+            }
+        },
+        |entry| entry.payload[0] ^= 1,
+        |entry| entry.payload[3] ^= 1,
+        |entry| entry.fingerprint.push('x'),
+        |entry| entry.content_hash = "0".repeat(64),
+    ];
+    for (number, damage) in damages.iter().enumerate() {
+        let mut entries = first.cache_update.clone();
+        entries.iter_mut().for_each(damage);
+        let mut cache = Cache::default();
+        cache.update(entries);
+        let again = rescan(folder.path(), &cache);
+        assert_eq!(again.summary.parsed, 5, "damage {number}");
+        assert_eq!(again.files, first.files, "damage {number}");
+    }
+    // The reading of one file under the name of another.
+    let mut entries = first.cache_update.clone();
+    entries[0].payload = entries[2].payload.clone();
+    let mut cache = Cache::default();
+    cache.update(entries);
+    assert_eq!(rescan(folder.path(), &cache).files, first.files);
+    // Other limits.
+    let cache = filled(&first);
+    let options = ScanOptions {
+        cache: Some(&cache),
+        parse_timeout_ms: 5_000,
+        ..ScanOptions::default()
+    };
+    assert_eq!(scan(folder.path(), &options).unwrap().summary.reused, 0);
+}
+
+#[test]
+fn a_cache_file_survives_or_is_ignored() {
+    let folder = project(SMALL);
+    let place = tempfile::TempDir::new().unwrap();
+    let file = place.path().join("cache.bin");
+    assert!(Cache::load(&file).is_empty());
+    filled(&scan_all(folder.path())).save(&file).unwrap();
+    let cache = Cache::load(&file);
+    assert_eq!(cache.len(), 5);
+    assert_eq!(rescan(folder.path(), &cache).summary.parsed, 0);
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    assert!(Cache::load(&file).is_empty());
+    assert_eq!(fs::read_dir(place.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn readings_go_to_the_host_when_it_asks_for_them() {
+    let folder = project(SMALL);
+    let seen = Mutex::new(Vec::new());
+    let done = Mutex::new(0);
+    let on_cache = |entries: Vec<CacheEntry>| seen.lock().unwrap().extend(entries);
+    let on_progress = |_: usize, total: usize, _: &str| {
+        assert_eq!(total, 5);
+        *done.lock().unwrap() += 1;
+    };
+    let options = ScanOptions {
+        on_cache: Some(&on_cache),
+        on_progress: Some(&on_progress),
+        ..ScanOptions::default()
+    };
+    assert!(
+        scan(folder.path(), &options)
+            .unwrap()
+            .cache_update
+            .is_empty()
+    );
+    assert_eq!(seen.lock().unwrap().len(), 5);
+    assert_eq!(*done.lock().unwrap(), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_that_gives_no_answer_is_an_error_that_explains_itself() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A monitor that Git asks while it lists files, and that never answers.
+    let folder = project(&[("a.ts", "")]);
+    git(folder.path(), &["init", "--quiet"]);
+    git(folder.path(), &["add", "a.ts"]);
+    let hook = folder.path().join(".git/slow");
+    fs::write(&hook, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(
+        folder.path(),
+        &["config", "core.fsmonitor", hook.to_str().unwrap()],
+    );
+    let options = ScanOptions {
+        git_timeout_ms: Some(50),
+        ..ScanOptions::default()
+    };
+    let start = Instant::now();
+    match scan(folder.path(), &options) {
+        // Some versions do not ask the monitor for a plain list.
+        Ok(result) => assert_eq!(paths(&result), ["a.ts"]),
+        Err(error) => {
+            assert_eq!(error.code(), "E_SCAN_GIT");
+            let text = error.to_string();
+            for part in [
+                "git ls-files",
+                "50 ms",
+                "200 ms",
+                "CLEO_NEXUS_GIT_TIMEOUT_MS",
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn a_broken_repository_is_an_error() {
+    let folder = project(&[("a.ts", ""), (".git/HEAD", "nonsense")]);
+    let error = scan(folder.path(), &ScanOptions::default()).unwrap_err();
+    assert_eq!(error.code(), "E_SCAN_GIT");
+}

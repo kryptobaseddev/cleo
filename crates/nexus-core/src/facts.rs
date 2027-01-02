@@ -1,0 +1,507 @@
+//! What the extraction gives for one file.
+//!
+//! Names stand once in [`FileFacts::names`]; everything else points to them by
+//! number. Offsets are UTF-16 units, lines start at 1, columns at 0. Nothing in
+//! here holds the path of the file, so the facts depend on its bytes alone.
+
+use serde::{Deserialize, Serialize};
+
+/// Place of a name in [`FileFacts::names`].
+pub type NameId = u32;
+/// Place of a symbol in [`FileFacts::symbols`].
+pub type SymbolIndex = u32;
+/// Place of an import in [`FileFacts::imports`].
+pub type ImportIndex = u32;
+
+/// Kind of a symbol. The names are those of the graph store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymbolKind {
+    /// Namespace of TypeScript or C++.
+    Namespace,
+    /// Module of Rust or Ruby, or a declared outside module.
+    Module,
+    /// Function that belongs to no type.
+    Function,
+    /// Function of a type.
+    Method,
+    /// Function that makes a value of its type.
+    Constructor,
+    /// Class.
+    Class,
+    /// Interface.
+    Interface,
+    /// Struct.
+    Struct,
+    /// Rust trait.
+    Trait,
+    /// Rust impl block.
+    Impl,
+    /// Type with another name.
+    TypeAlias,
+    /// Enumeration.
+    Enum,
+    /// Field, property or attribute.
+    Property,
+    /// Value that is not assigned again.
+    Constant,
+    /// Top-level variable.
+    Variable,
+    /// Rust static.
+    Static,
+    /// Java record.
+    Record,
+    /// Macro.
+    Macro,
+    /// Union.
+    Union,
+    /// C typedef.
+    Typedef,
+    /// Java annotation.
+    Annotation,
+}
+
+impl SymbolKind {
+    /// Says whether symbols of this kind own methods and properties.
+    #[must_use]
+    pub fn is_type(self) -> bool {
+        matches!(
+            self,
+            Self::Class
+                | Self::Interface
+                | Self::Struct
+                | Self::Trait
+                | Self::Enum
+                | Self::Record
+                | Self::Union
+                | Self::Annotation
+                | Self::TypeAlias
+        )
+    }
+}
+
+/// How the type of a value is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TypeOrigin {
+    /// The type is written down.
+    Written,
+    /// The value is made by the constructor of the type.
+    Constructed,
+    /// The value is what the named function gives back.
+    Returned,
+}
+
+/// One step towards the type of a value: a name, and what it stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeHint {
+    /// How the type is known.
+    pub origin: TypeOrigin,
+    /// Name of the type, or of the function for [`TypeOrigin::Returned`].
+    pub name: NameId,
+}
+
+/// One parameter of a function.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Param {
+    /// Name, or the pattern as written.
+    pub name: NameId,
+    /// Written type without type arguments.
+    pub type_name: Option<NameId>,
+}
+
+/// A named piece of code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Symbol {
+    /// Kind.
+    pub kind: SymbolKind,
+    /// Name as written, `<anon#k>` for a function without one.
+    pub name: NameId,
+    /// Own part of the id, escaped and numbered. See [`FileFacts::symbol_id`].
+    pub part: NameId,
+    /// Symbol this one belongs to.
+    pub owner: Option<SymbolIndex>,
+    /// Owner type when it is not declared in this file.
+    pub owner_type: Option<NameId>,
+    /// Visible outside its file, by the rule of the language.
+    pub exported: bool,
+    /// First line.
+    pub start_line: u32,
+    /// Last line.
+    pub end_line: u32,
+    /// Start of the declaration.
+    pub start: u32,
+    /// End of the declaration.
+    pub end: u32,
+    /// Start of the comment, decorators and keywords in front of it.
+    pub lead_start: u32,
+    /// Start of the body, or the end when there is none. The text from
+    /// `start` to here is the signature.
+    pub body_start: u32,
+    /// Parameters.
+    pub params: Vec<Param>,
+    /// Return type as written.
+    pub return_type: Option<NameId>,
+    /// What is known about the type of a property, constant or variable.
+    pub value_type: Option<TypeHint>,
+    /// First sentence of the comment above, at most 200 characters.
+    pub doc: Option<NameId>,
+}
+
+/// A place in the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Place {
+    /// Start.
+    pub start: u32,
+    /// End.
+    pub end: u32,
+    /// Line of the start.
+    pub line: u32,
+    /// Column of the start.
+    pub column: u32,
+}
+
+/// How a file brings in another module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportKind {
+    /// Ordinary import of names or of a whole module.
+    Named,
+    /// Only the types are used.
+    TypeOnly,
+    /// The module is only run.
+    SideEffect,
+    /// Every public name becomes visible without being listed.
+    Wildcard,
+    /// `require` call.
+    Require,
+    /// `import()` call with a fixed text.
+    Dynamic,
+    /// `#include`.
+    Include,
+}
+
+/// One imported name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Import {
+    /// Kind.
+    pub kind: ImportKind,
+    /// Path as written.
+    pub source: NameId,
+    /// Name in the other module, `default`, or `*` for the whole module.
+    pub imported: Option<NameId>,
+    /// Name in this file.
+    pub local: Option<NameId>,
+    /// Symbol in which the import stands. `None` is the file.
+    pub scope: Option<SymbolIndex>,
+    /// Given on to users of this file.
+    pub reexported: bool,
+    /// Place.
+    pub place: Place,
+}
+
+/// A name that the file gives to others under a rule of its own: a list, a
+/// default, or something passed on from another module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Export {
+    /// Name for others, `*` for everything of `source`.
+    pub name: NameId,
+    /// Name in this file, or in `source`. `None` for an expression.
+    pub local: Option<NameId>,
+    /// Module it comes from.
+    pub source: Option<NameId>,
+    /// Only the type.
+    pub type_only: bool,
+    /// Place.
+    pub place: Place,
+}
+
+/// Kind of a local name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalKind {
+    /// Parameter.
+    Parameter,
+    /// Variable inside a function or block.
+    Variable,
+    /// Name of a caught error.
+    Catch,
+}
+
+/// What a name means at its place, by the scopes of this file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Binding {
+    /// Nothing in this file declares it.
+    Unbound,
+    /// This symbol.
+    Symbol(SymbolIndex),
+    /// This import.
+    Import(ImportIndex),
+    /// A local name that hides everything outside.
+    Local(LocalKind),
+    /// More than one symbol: place in [`FileFacts::candidates`].
+    Ambiguous(u32),
+    /// The type around the code: `this`, `self`, `super`.
+    OwnType(SymbolIndex),
+    /// The result of an expression, not a name.
+    Expression,
+}
+
+/// Form of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallForm {
+    /// `f()`
+    Free,
+    /// `x.f()` or `X::f()`
+    Member,
+    /// `new X()`
+    Constructor,
+    /// `f!()`
+    Macro,
+}
+
+/// Whether a place reads or writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Read.
+    Read,
+    /// Write.
+    Write,
+    /// Both, as in `x += 1`.
+    ReadWrite,
+}
+
+/// Value in front of a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receiver {
+    /// Dotted path as written. `None` for the result of an expression.
+    pub path: Option<NameId>,
+    /// What is known about the type of its first name or of the expression.
+    pub type_hint: Option<TypeHint>,
+}
+
+/// A call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Call {
+    /// Function around the call. `None` is the file.
+    pub caller: Option<SymbolIndex>,
+    /// Called name.
+    pub name: NameId,
+    /// Form.
+    pub form: CallForm,
+    /// Value in front of the name.
+    pub receiver: Option<Receiver>,
+    /// Number of arguments. `None` when a spread hides it.
+    pub arguments: Option<u16>,
+    /// Meaning of the name, or of the first name of the receiver.
+    pub binding: Binding,
+    /// Place.
+    pub place: Place,
+}
+
+/// Use of a property, constant, variable, or of a function as a value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Access {
+    /// Function around the place. `None` is the file.
+    pub owner: Option<SymbolIndex>,
+    /// Used name.
+    pub name: NameId,
+    /// Value in front of the name.
+    pub receiver: Option<Receiver>,
+    /// Mode.
+    pub mode: AccessMode,
+    /// Meaning of the name, or of the first name of the receiver.
+    pub binding: Binding,
+    /// Place.
+    pub place: Place,
+}
+
+/// Relation of a type to its parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeritageKind {
+    /// Takes over code.
+    Extends,
+    /// Promises to have the methods.
+    Implements,
+}
+
+/// A parent that a type names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heritage {
+    /// Name of the child.
+    pub child: NameId,
+    /// Meaning of the child.
+    pub child_binding: Binding,
+    /// Name of the parent as written, without type arguments.
+    pub parent: NameId,
+    /// Meaning of the first name of the parent.
+    pub parent_binding: Binding,
+    /// Relation.
+    pub kind: HeritageKind,
+    /// Place of the parent.
+    pub place: Place,
+}
+
+/// All that one file says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileFacts {
+    /// Every name once.
+    pub names: Vec<Box<str>>,
+    /// Symbols in source order.
+    pub symbols: Vec<Symbol>,
+    /// Imports in source order.
+    pub imports: Vec<Import>,
+    /// Exports in source order.
+    pub exports: Vec<Export>,
+    /// Parents of types.
+    pub heritage: Vec<Heritage>,
+    /// Calls with a name.
+    pub calls: Vec<Call>,
+    /// Accesses with a name.
+    pub accesses: Vec<Access>,
+    /// Groups of symbols for [`Binding::Ambiguous`].
+    pub candidates: Vec<Vec<SymbolIndex>>,
+    /// Calls of something that has no name, such as `handlers[key]()`.
+    pub dynamic_calls: u32,
+    /// Accesses by a computed name.
+    pub dynamic_accesses: u32,
+    /// Line of the first syntax error.
+    pub syntax_error: Option<u32>,
+    /// Schema objects, for SQL files.
+    pub sql: Option<crate::sql::SqlFacts>,
+}
+
+impl FileFacts {
+    /// Gives the text of a name, empty for a number that is not in the table.
+    #[must_use]
+    pub fn name(&self, id: NameId) -> &str {
+        self.names.get(id as usize).map_or("", AsRef::as_ref)
+    }
+
+    /// Builds the stable id of a symbol: `<path>::<qualified name>`.
+    #[must_use]
+    pub fn symbol_id(&self, path: &str, index: SymbolIndex) -> String {
+        format!("{path}::{}", self.qualified_name(index))
+    }
+
+    /// Builds the qualified name of a symbol: its parts joined by dots.
+    #[must_use]
+    pub fn qualified_name(&self, index: SymbolIndex) -> String {
+        let mut parts = Vec::new();
+        let mut next = Some(index);
+        while let Some(symbol) = next.and_then(|at| self.symbols.get(at as usize)) {
+            parts.push(self.name(symbol.part));
+            if symbol.owner.is_none()
+                && let Some(owner) = symbol.owner_type
+            {
+                parts.push(self.name(owner));
+            }
+            // An owner always stands at another place; the limit ends the walk
+            // if data from outside says otherwise.
+            if parts.len() > self.symbols.len() + 1 {
+                break;
+            }
+            next = symbol.owner;
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+
+    /// Shows every name number to `visit`, which may change it.
+    pub(crate) fn each_name(&mut self, mut visit: impl FnMut(&mut NameId)) {
+        fn hint(hint: &mut Option<TypeHint>, visit: &mut impl FnMut(&mut NameId)) {
+            if let Some(hint) = hint {
+                visit(&mut hint.name);
+            }
+        }
+        fn receiver(receiver: &mut Option<Receiver>, visit: &mut impl FnMut(&mut NameId)) {
+            if let Some(receiver) = receiver {
+                receiver.path.iter_mut().for_each(&mut *visit);
+                hint(&mut receiver.type_hint, visit);
+            }
+        }
+        for symbol in &mut self.symbols {
+            visit(&mut symbol.name);
+            visit(&mut symbol.part);
+            symbol.owner_type.iter_mut().for_each(&mut visit);
+            symbol.return_type.iter_mut().for_each(&mut visit);
+            symbol.doc.iter_mut().for_each(&mut visit);
+            hint(&mut symbol.value_type, &mut visit);
+            for param in &mut symbol.params {
+                visit(&mut param.name);
+                param.type_name.iter_mut().for_each(&mut visit);
+            }
+        }
+        for import in &mut self.imports {
+            visit(&mut import.source);
+            import.imported.iter_mut().for_each(&mut visit);
+            import.local.iter_mut().for_each(&mut visit);
+        }
+        for export in &mut self.exports {
+            visit(&mut export.name);
+            export.local.iter_mut().for_each(&mut visit);
+            export.source.iter_mut().for_each(&mut visit);
+        }
+        for heritage in &mut self.heritage {
+            visit(&mut heritage.child);
+            visit(&mut heritage.parent);
+        }
+        for call in &mut self.calls {
+            visit(&mut call.name);
+            receiver(&mut call.receiver, &mut visit);
+        }
+        for access in &mut self.accesses {
+            visit(&mut access.name);
+            receiver(&mut access.receiver, &mut visit);
+        }
+    }
+
+    /// Checks that every number points to something. Data from a cache is not
+    /// used before this has passed.
+    pub(crate) fn is_sound(&mut self) -> bool {
+        let names = self.names.len();
+        let symbols = self.symbols.len();
+        let imports = self.imports.len();
+        let groups = self.candidates.len();
+        let mut sound = true;
+        self.each_name(|name| sound &= (*name as usize) < names);
+        let symbol = |index: Option<SymbolIndex>| index.is_none_or(|at| (at as usize) < symbols);
+        let binding = |binding: Binding| match binding {
+            Binding::Symbol(at) | Binding::OwnType(at) => (at as usize) < symbols,
+            Binding::Import(at) => (at as usize) < imports,
+            Binding::Ambiguous(at) => (at as usize) < groups,
+            Binding::Unbound | Binding::Local(_) | Binding::Expression => true,
+        };
+        sound
+            && self.symbols.iter().all(|one| symbol(one.owner))
+            && self.imports.iter().all(|one| symbol(one.scope))
+            && self.candidates.iter().flatten().all(|at| symbol(Some(*at)))
+            && self
+                .calls
+                .iter()
+                .all(|one| symbol(one.caller) && binding(one.binding))
+            && self
+                .accesses
+                .iter()
+                .all(|one| symbol(one.owner) && binding(one.binding))
+            && self
+                .heritage
+                .iter()
+                .all(|one| binding(one.child_binding) && binding(one.parent_binding))
+    }
+}
