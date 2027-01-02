@@ -305,6 +305,7 @@ function conflictWith(
  * @param lost - The version a conflict names: `tip`, or what an earlier merge in `tip` settled.
  * @returns What came of it.
  */
+// @sync-side-effect docs.head.max-hlc the merged version, the head and the content row that carries its bytes land in one transaction, with values every device derives alike
 async function settleTip(
   projectRoot: string,
   docUid: string,
