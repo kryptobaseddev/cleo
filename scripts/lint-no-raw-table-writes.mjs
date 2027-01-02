@@ -226,13 +226,6 @@ export const EXEMPT = {
         'plasticity decay stamp (local-only, T14749): when THIS device last decayed nexus weights, so decay never compounds',
     },
   },
-  'packages/core/src/memory/plasticity-pass.ts': {
-    brain_schema_meta: {
-      count: 1,
-      reason:
-        'learning marks (local-only, T16864): how far THIS store has counted its retrievals and idle days, so nothing counts twice',
-    },
-  },
   'packages/core/src/memory/surprisal-tree.ts': {
     brain_memory_trees: {
       count: 2,

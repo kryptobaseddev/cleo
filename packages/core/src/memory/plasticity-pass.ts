@@ -38,7 +38,7 @@ export const PLASTICITY_MARKS = {
  * ```
  */
 export const readMark = (nativeDb: DatabaseSync, key: string): string | null => {
-  const row = nativeDb.prepare('SELECT value FROM main.brain_schema_meta WHERE key = ?').get(key);
+  const row = nativeDb.prepare('SELECT value FROM brain_schema_meta WHERE key = ?').get(key);
   return typeof row?.value === 'string' ? row.value : null;
 };
 
@@ -70,13 +70,12 @@ export function countedRetrievals(
 ): CountedRetrievals {
   const newest = (where = ''): number =>
     Number(
-      nativeDb.prepare(`SELECT MAX(id) AS id FROM main.brain_retrieval_log ${where}`).get()?.id ??
-        0,
+      nativeDb.prepare(`SELECT MAX(id) AS id FROM brain_retrieval_log ${where}`).get()?.id ?? 0,
     );
   const mark = readMark(nativeDb, PLASTICITY_MARKS[step]);
   if (mark === null)
     return {
-      id: newest(`WHERE created_at <= (SELECT MAX(timestamp) FROM main.brain_plasticity_events
+      id: newest(`WHERE created_at <= (SELECT MAX(timestamp) FROM brain_plasticity_events
                                      WHERE timestamp <= datetime('now'))`),
     };
   const [id = 0, partId, pairs] = mark.split(':').map((part) => Number(part) || 0);
@@ -139,7 +138,7 @@ export function plasticityBatches(
     if (keep && mark !== undefined && reached !== null && reached !== stored) {
       nativeDb
         .prepare(
-          `INSERT INTO main.brain_schema_meta (key, value) VALUES (?, ?)
+          `INSERT INTO brain_schema_meta (key, value) VALUES (?, ?)
            ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
         )
         .run(mark, reached);

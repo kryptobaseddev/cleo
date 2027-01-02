@@ -68,7 +68,7 @@ function buildMockDb(logRows: LogRow[]): {
       if (
         sql.includes('SELECT') &&
         sql.includes('entry_ids') &&
-        sql.includes('FROM main.brain_retrieval_log')
+        sql.includes('FROM brain_retrieval_log')
       ) {
         return { all: vi.fn().mockReturnValue(logRows) };
       }
