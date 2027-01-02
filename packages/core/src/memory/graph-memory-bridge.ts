@@ -615,9 +615,15 @@ export async function linkDecisionToSymbols(
  * are caught and logged; never throws.
  *
  * @param projectRoot - Absolute path to project root (locates brain.db)
+ * @param shouldStop - Asked before each entry: a non-null reason ends the scan there and keeps the
+ *   links it made; the next scan finds the rest (T15928).
  * @returns Summary of scanned entries and created links
  */
-export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkResult> {
+export async function autoLinkMemories(
+  projectRoot: string,
+  shouldStop?: () => string | null,
+): Promise<AutoLinkResult> {
+  const stopped = (): boolean => (shouldStop?.() ?? null) !== null;
   const result: AutoLinkResult = { scanned: 0, linked: 0, alreadyLinked: 0, links: [] };
 
   try {
@@ -656,7 +662,7 @@ export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkRes
       `),
     );
 
-    if (nexusNodes.length === 0) return result;
+    if (nexusNodes.length === 0 || stopped()) return result;
 
     // Build lookup indexes
     const byFilePath = new Map<string, RawNexusNode[]>();
@@ -683,6 +689,7 @@ export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkRes
       }
     }
 
+    if (stopped()) return result;
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
     // Load existing code_reference edges to avoid duplicates
@@ -698,6 +705,7 @@ export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkRes
 
     // Process each brain node
     for (const brainNode of brainNodes) {
+      if (stopped()) return result;
       const corpus = `${brainNode.label} ${metadataText(brainNode.metadata_json)}`;
 
       const filePaths = extractFilePaths(corpus);
@@ -829,6 +837,7 @@ export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkRes
       );
 
       for (const obs of observations) {
+        if (stopped()) return result;
         if (obs.files_modified_json) {
           const edgesWritten = await linkObservationToModifiedFiles(
             `observation:${obs.id}`,
@@ -867,6 +876,7 @@ export async function autoLinkMemories(projectRoot: string): Promise<AutoLinkRes
       );
 
       for (const dec of decisions) {
+        if (stopped()) return result;
         // Combine decision and rationale text for context analysis
         const contextText = `${dec.decision ?? ''} ${dec.rationale ?? ''}`;
         if (contextText.trim().length > 0) {
