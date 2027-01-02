@@ -3,6 +3,7 @@ import {
   BROKEN_CHOOSERS,
   CHOOSERS,
   checkBrokenChooser,
+  joined,
   judgeChooser,
 } from '../bench/knowledge-choose.mjs';
 import {
@@ -64,6 +65,33 @@ describe('T16857: choosers', () => {
     expect(second).toBeLessThan(first);
     const [all] = judged.on_twin.rows;
     expect(all.entry / all.questions).toBeGreaterThan(0.9);
+  });
+
+  it('joins lists by reciprocal rank, and leaves one list as it is', () => {
+    expect(joined([['a', 'b', 'c']], 2)).toEqual(['a', 'b']);
+    expect(joined([['a', 'b'], ['c', 'b'], []], 3)).toEqual(['b', 'a', 'c']);
+  });
+
+  it('finds more when searches or phrasings say it in the words of the other side', async () => {
+    const second = readRewordings();
+    const first = new Map(readQuestions().map(({ id, text }) => [id, text]));
+    const before = (id) => first.get(id.slice(0, -1));
+    const searches = new Map(second.map(({ id }) => [id, [before(id)]]));
+    const phrasings = {};
+    for (const { id, text } of second) {
+      for (const name of answers.get(id.slice(0, -1)).proof) {
+        const entry = name.split('@')[0];
+        phrasings[entry] = [...(phrasings[entry] ?? []), text];
+      }
+    }
+    const found = async (more) => {
+      const { failed, coverage } = await judgeChooser(CHOOSERS.bm25, { limits: [5], ...more });
+      expect(failed).toEqual([]);
+      return coverage[1].rows[0].entry;
+    };
+    const plain = await found({});
+    expect(await found({ searches })).toBeGreaterThan(plain);
+    expect(await found({ phrasings })).toBeGreaterThan(plain);
   });
 
   it.each(Object.keys(BROKEN_CHOOSERS))('catches %s', async (name) => {

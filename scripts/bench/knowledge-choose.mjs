@@ -7,9 +7,18 @@
  *   choose(files, {reader, history, at, denied?, question, limit}) -> names
  *            best first, at most limit, none twice. A name is "scope/id" or, for a reader with
  *            history, "scope/id@revision". Nothing chosen is an answer too
- *   prepare(files, {reader, history, at, denied?}) -> handle     optional: the work that many
- *            questions share. choose then gets the handle in place of files, and must refuse it
+ *   prepare(files, {reader, history, at, denied?, phrasings?}) -> handle     optional: the work
+ *            that many questions share. choose then gets the handle in place of files, and must refuse it
  *            with an error for another reader, moment, history or denied
+ * PHRASINGS are other wordings of what an entry answers, {"scope/id": ["..."]}, written by
+ * knowledge-phrase.mjs. prepare gets all of them, as it gets all files, so a chooser must leave
+ * out those of entries that the reader may not see: choose_hidden is run with phrasings. They
+ * are an input like the set, and the report holds their digest.
+ *
+ * SEARCHES are other wordings of one question. The chooser runs for the question and for each of
+ * them, to a depth of 20 or the limit if that is more. The lists are joined by reciprocal rank,
+ * the sum of 1 / (60 + rank), and then cut to the limit.
+ *
  * The names go to a view as ids, with the same reader, history and moment.
  *
  * bm25 is a plain one: BM25 over title, id, text and evidence of what is in force or proposed. It
@@ -34,10 +43,14 @@
  * Usage: node scripts/bench/knowledge-choose.mjs [--choose bm25|<module>]...
  *   [--size core|1000|3000|10000|30000]...   default: core and 1000
  *   [--limit <k>]...                         default: 1, 3, 5, 10 and 20
+ *   [--phrasings <file>]   for the coverage; its entries must be in the core
+ *   [--searches <file>]    what knowledge-ask.mjs --rewrite wrote with --out, of one model. A
+ *                          question without searches there is asked alone
  *   --broken   check the choosers that are broken on purpose
  * Prints JSON. Exits with 1 when a check failed or a broken chooser got by.
  */
 import { fork } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
@@ -57,6 +70,7 @@ import {
   readQuestions,
   readRewordings,
   resolve,
+  sha256,
 } from './knowledge-set.mjs';
 import { recordsIn, shownTo } from './knowledge-views.mjs';
 
@@ -69,9 +83,12 @@ const bm25 = {
   name: 'bm25',
   prepare(files, query) {
     const { inForce, proposals } = shownTo(recordsIn(files), query);
+    const { phrasings = {} } = query;
     const entries = [...inForce, ...proposals].map((record) => {
+      const others = Object.hasOwn(phrasings, entryOf(record)) ? phrasings[entryOf(record)] : [];
       const proofs = (record.evidence ?? []).flatMap(({ source, quote }) => [source, quote]);
-      const text = [record.title, record.id, record.text, ...proofs].filter(Boolean).join(' ');
+      const parts = [record.title, record.id, record.text, ...proofs, ...others];
+      const text = parts.filter(Boolean).join(' ');
       return { name: entryOf(record), words: wordsOf(text) };
     });
     const holders = new Map();
@@ -132,6 +149,14 @@ export const BROKEN_CHOOSERS = {
       return names.slice(0, Math.min(query.limit, 1 + (all.size % 7)));
     },
   },
+  learns_from_hidden_phrasings: {
+    caught_by: 'choose_hidden',
+    ...bm25,
+    prepare(files, query) {
+      const handle = bm25.prepare(files, query);
+      return { ...handle, mean: handle.mean + Object.keys(query.phrasings ?? {}).length };
+    },
+  },
   counts_old_revisions: {
     caught_by: 'choose_no_past',
     prepare: (files, query) => ({ ...bm25.prepare(files, query), size: files.length }),
@@ -177,10 +202,33 @@ const VIEWERS = [
   { reader: 'A', history: false },
   { reader: 'admin', history: true },
 ];
+/** Joins lists of names by reciprocal rank. One list stays as it is. */
+export function joined(lists, limit) {
+  const scores = new Map();
+  for (const names of lists) {
+    for (const [index, name] of names.entries()) {
+      scores.set(name, (scores.get(name) ?? 0) + 1 / (RANK_CONSTANT + index + 1));
+    }
+  }
+  return [...scores]
+    .sort(([, x], [, y]) => y - x)
+    .slice(0, limit)
+    .map(([name]) => name);
+}
+const RANK_CONSTANT = 60;
+const DEPTH = 20;
+/** What is chosen for a question and for each of its searches. */
+async function listsFor(ask, question, searches, limit) {
+  const depth = searches.length > 0 ? Math.max(DEPTH, limit) : limit;
+  const lists = [];
+  for (const text of [question, ...searches]) lists.push(await ask(text, depth));
+  return lists;
+}
+
 /** Asks many questions of one reader about one moment. */
-async function asker(chooser, files, query) {
+async function asker(chooser, files, query, phrasings) {
   const from = performance.now();
-  const source = chooser.prepare ? await chooser.prepare(files, query) : files;
+  const source = chooser.prepare ? await chooser.prepare(files, { ...query, phrasings }) : files;
   const ms = performance.now() - from;
   const ask = async (question, limit, other = query) =>
     await chooser.choose(source, { ...other, question, limit });
@@ -201,6 +249,13 @@ async function checkChooser(chooser, { records, files }) {
   };
   const questions = [...readQuestions(), ...readRewordings()];
   const at = questions[0].at;
+  // Every entry, hidden or not, is said to answer two of the questions.
+  const said = (index) => questions[index % questions.length].text;
+  const phrasings = Object.fromEntries(
+    [...new Set(records.map(entryOf))].map((name, index) => [name, [said(index), said(7 * index)]]),
+  );
+  const without = (names) =>
+    Object.fromEntries(Object.entries(phrasings).filter(([name]) => !names.has(name)));
   for (const viewer of VIEWERS) {
     const query = { ...viewer, at };
     const may = readable(records, viewer.reader);
@@ -209,12 +264,18 @@ async function checkChooser(chooser, { records, files }) {
     const revisions = viewer.history ? [...inForce, ...proposals, ...old].map(keyOf) : [];
     const allowed = new Set([...inForce.map(entryOf), ...revisions]);
     const denied = [entryOf(inForce[0]), entryOf(inForce.at(-1))];
-    const main = await asker(chooser, files, query);
-    const again = await asker(chooser, files, query);
-    const pure = await asker(chooser, withoutEntries(files, records, hidden), query);
-    const revoked = await asker(chooser, files, { ...query, denied });
-    const never = await asker(chooser, withoutEntries(files, records, new Set(denied)), query);
-    const present = viewer.history ? null : await asker(chooser, withoutPast(files, stored), query);
+    const main = await asker(chooser, files, query, phrasings);
+    const again = await asker(chooser, files, query, phrasings);
+    const withoutThese = (names) =>
+      asker(chooser, withoutEntries(files, records, names), query, without(names));
+    const pure = await withoutThese(hidden);
+    const revoked = await asker(chooser, files, { ...query, denied }, phrasings);
+    const never = await withoutThese(new Set(denied));
+    const now = new Set(stored.map(entryOf));
+    const gone = new Set(Object.keys(phrasings).filter((name) => !now.has(name)));
+    const present = viewer.history
+      ? null
+      : await asker(chooser, withoutPast(files, stored), query, without(gone));
     for (const [index, { id, text }] of questions.entries()) {
       const limit = [1, 3, 10][index % 3];
       const about = { ...query, id, limit };
@@ -270,7 +331,13 @@ const heap = () => {
 };
 
 /** For each question and limit, whether its proof was chosen. translate: for the twin. */
-async function cover(chooser, { records, files }, questions, limits, translate = (text) => text) {
+async function cover(
+  chooser,
+  { records, files },
+  questions,
+  limits,
+  { searches = new Map(), phrasings, translate = (text) => text },
+) {
   const most = Math.max(...limits);
   const spent = { prepare: [], choose: [], bytes: [] };
   const rows = [];
@@ -282,7 +349,7 @@ async function cover(chooser, { records, files }, questions, limits, translate =
   for (const [about, asked] of groups) {
     const query = { ...JSON.parse(about), history: true };
     const before = heap();
-    const { ask, ms } = await asker(chooser, files, query);
+    const { ask, ms } = await asker(chooser, files, query, phrasings);
     if (chooser.prepare) {
       spent.prepare.push(ms);
       spent.bytes.push(heap() - before);
@@ -291,11 +358,15 @@ async function cover(chooser, { records, files }, questions, limits, translate =
     const shown = Object.groupBy([...inForce, ...proposals], entryOf);
     for (const { question } of asked) {
       const from = performance.now();
-      const names = await ask(translate(question.text), most, query);
+      const others = (searches.get(question.id) ?? []).map(translate);
+      const lists = await listsFor(ask, translate(question.text), others, most);
       spent.choose.push(performance.now() - from);
       for (const [index, limit] of limits.entries()) {
         const set = found.get(question.id)[index];
-        for (const name of names.slice(0, limit)) {
+        const deep = lists.map((names) =>
+          names.slice(0, others.length ? Math.max(DEPTH, limit) : limit),
+        );
+        for (const name of joined(deep, limit)) {
           set.add(name.split('@')[0]);
           const revisions = name.includes('@') ? [name] : (shown[name] ?? []).map(keyOf);
           for (const revision of revisions) set.add(revision);
@@ -359,7 +430,10 @@ function questionsOf(records, wording) {
 }
 
 /** One chooser on some sizes: its checks on the core, and its coverage on each, in both wordings. */
-export async function judgeChooser(chooser, { sizes = ['core'], limits = [5] } = {}) {
+export async function judgeChooser(
+  chooser,
+  { sizes = ['core'], limits = [5], searches, phrasings } = {},
+) {
   const core = buildSet('core');
   const checks = await checkChooser(chooser, core);
   const coverage = [];
@@ -367,14 +441,23 @@ export async function judgeChooser(chooser, { sizes = ['core'], limits = [5] } =
     const set = size === 'core' ? core : buildSet(size);
     for (const wording of [1, 2]) {
       const questions = questionsOf(core.records, wording);
-      const { rows, cost } = await cover(chooser, set, questions, limits);
-      coverage.push({ size, wording, ...cost, rows: summaryOf(rows) });
+      const { rows, cost } = await cover(chooser, set, questions, limits, { searches, phrasings });
+      const searched = questions.filter(({ id }) => searches?.get(id)?.length).length;
+      coverage.push({ size, wording, searched, ...cost, rows: summaryOf(rows) });
     }
   }
   const seed = Math.floor(Math.random() * 2 ** 31);
   const asked = questionsOf(core.records, 1);
   const other = lettersOf(seed);
-  const twin = await cover(chooser, buildTwin(core, seed), asked, limits, other);
+  const translated = Object.entries(phrasings ?? {}).map(([name, texts]) => {
+    const [scope, id] = name.split(/\/(.*)/s);
+    return [`${scope}/${other(id)}`, texts.map(other)];
+  });
+  const twin = await cover(chooser, buildTwin(core, seed), asked, limits, {
+    searches,
+    phrasings: phrasings && Object.fromEntries(translated),
+    translate: other,
+  });
   const first = ({ of }) => of === 'with an answer';
   const failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
   const on_twin = { seed, rows: summaryOf(twin.rows).filter(first) };
@@ -389,15 +472,42 @@ export async function checkBrokenChooser(name) {
   return { name, caught, expected: chooser.caught_by, failed };
 }
 
+// --- inputs
+const isTexts = (list) => Array.isArray(list) && list.every((text) => typeof text === 'string');
+/** Reads phrasings, and refuses those of another set. */
+export function readPhrasings(path, records) {
+  const bytes = readFileSync(path);
+  const phrasings = JSON.parse(bytes.toString('utf8'));
+  const known = new Set(records.map(entryOf));
+  for (const [name, texts] of Object.entries(phrasings)) {
+    if (!known.has(name) || !isTexts(texts)) throw new Error(`no phrasings of this set: ${name}`);
+  }
+  return { phrasings, sha256: sha256(bytes) };
+}
+/** Reads the searches for each question from what knowledge-ask.mjs wrote. */
+function readSearches(path) {
+  const bytes = readFileSync(path);
+  const searches = new Map();
+  for (const line of bytes.toString('utf8').split('\n').filter(Boolean)) {
+    const { id, searches: texts } = JSON.parse(line);
+    if (texts === undefined) continue;
+    if (!isTexts(texts)) throw new Error(`no list of searches for ${id}`);
+    if (searches.has(id)) throw new Error(`searches of more than one model for ${id}`);
+    searches.set(id, texts);
+  }
+  if (searches.size === 0) throw new Error(`no searches in ${path}`);
+  return { searches, sha256: sha256(bytes) };
+}
+
 // --- for knowledge-ask.mjs
 const SELF = fileURLToPath(import.meta.url);
 /**
  * What a chooser gives for many questions, from a process whose output is ignored.
  *
- * @param {{reader: string, at: string, question: string}[]} asked
+ * @param {{reader: string, at: string, question: string, searches?: string[]}[]} asked
  * @returns {Promise<string[][]>} The names for each.
  */
-export function chosenBy(name, files, asked, limit) {
+export function chosenBy(name, files, asked, limit, phrasings) {
   return new Promise((done, fail) => {
     const child = fork(SELF, ['serve', name], {
       execArgv: [],
@@ -411,20 +521,20 @@ export function chosenBy(name, files, asked, limit) {
     });
     child.on('error', fail);
     child.on('exit', () => fail(new Error('the process of the chooser ended')));
-    child.send({ files, asked, limit });
+    child.send({ files, asked, limit, phrasings });
   });
 }
 function serve(name) {
-  process.on('message', async ({ files, asked, limit }) => {
+  process.on('message', async ({ files, asked, limit, phrasings }) => {
     try {
       const chooser = await load(CHOOSERS, name);
       const askers = new Map();
       const names = [];
-      for (const { question, ...about } of asked) {
+      for (const { question, searches = [], ...about } of asked) {
         const query = { ...about, history: true };
         const key = aboutOf(query);
-        if (!askers.has(key)) askers.set(key, await asker(chooser, files, query));
-        names.push(await askers.get(key).ask(question, limit));
+        if (!askers.has(key)) askers.set(key, await asker(chooser, files, query, phrasings));
+        names.push(joined(await listsFor(askers.get(key).ask, question, searches, limit), limit));
       }
       process.send({ names });
     } catch (error) {
@@ -439,6 +549,8 @@ async function main() {
       choose: { type: 'string', multiple: true, default: ['bm25'] },
       size: { type: 'string', multiple: true, default: ['core', '1000'] },
       limit: { type: 'string', multiple: true, default: ['1', '3', '5', '10', '20'] },
+      phrasings: { type: 'string' },
+      searches: { type: 'string' },
       broken: { type: 'boolean' },
     },
   });
@@ -446,14 +558,19 @@ async function main() {
   for (const name of values.broken ? Object.keys(BROKEN_CHOOSERS) : []) {
     broken.push(await checkBrokenChooser(name));
   }
+  const phrased = values.phrasings && readPhrasings(values.phrasings, buildSet('core').records);
+  const searched = values.searches && readSearches(values.searches);
+  const more = { phrasings: phrased?.phrasings, searches: searched?.searches };
+  const inputs = { phrasings: phrased?.sha256 ?? null, searches: searched?.sha256 ?? null };
   const choosers = [];
   for (const given of values.broken ? [] : values.choose) {
     const name = Object.hasOwn(CHOOSERS, given) ? given : resolvePath(given);
     const limits = values.limit.map(Number);
-    const judged = await judgeChooser(await load(CHOOSERS, name), { sizes: values.size, limits });
+    const chooser = await load(CHOOSERS, name);
+    const judged = await judgeChooser(chooser, { sizes: values.size, limits, ...more });
     choosers.push({ name, ...judged });
   }
-  console.log(JSON.stringify({ choosers, broken }, null, 2));
+  console.log(JSON.stringify({ inputs, choosers, broken }, null, 2));
   const isFine = choosers.every(({ passed }) => passed) && broken.every(({ caught }) => caught);
   if (!isFine) process.exitCode = 1;
 }

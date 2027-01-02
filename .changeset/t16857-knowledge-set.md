@@ -24,3 +24,5 @@ changed. `scripts/bench/knowledge-choose.mjs` checks choosers, which pick the en
 question, and counts without a model how often the proof was among them, also for a second wording
 that shares no content word with the proof. `.github/workflows/knowledge-large.yml` runs the large
 sets when a person starts it.
+A model may write searches for a question (`--rewrite`), and `scripts/bench/knowledge-phrase.mjs` lets it
+write other wordings for one entry at a time, which a chooser may search too.

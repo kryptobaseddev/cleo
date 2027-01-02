@@ -14,9 +14,12 @@ import {
   writePrompt,
 } from '../bench/knowledge-ask.mjs';
 import { identify } from '../bench/knowledge-check.mjs';
-import { readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
+import { notesOf } from '../bench/knowledge-phrase.mjs';
+import { buildSet, readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
 
 const RUNNER = fileURLToPath(new URL('../bench/knowledge-ask.mjs', import.meta.url));
+const CHOOSE = fileURLToPath(new URL('../bench/knowledge-choose.mjs', import.meta.url));
+const PHRASE = fileURLToPath(new URL('../bench/knowledge-phrase.mjs', import.meta.url));
 const SET = new URL('../bench/knowledge-set.mjs', import.meta.url).href;
 const answers = readAnswers();
 const full = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
@@ -32,15 +35,17 @@ const prompt = readFileSync(0, 'utf8');
 const log = new URL('calls.jsonl', import.meta.url);
 appendFileSync(log, JSON.stringify({ args, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
 const model = args[args.indexOf('--model') + 1];
+const system = args[args.indexOf('--system-prompt') + 1];
+const isList = /JSON list/.test(system);
 const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
-const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+[bp]?(?=:)/gm);
+const ids = prompt.slice(prompt.lastIndexOf('Questions:')).match(/^Q\\d+[bp]?(?=:)/gm) ?? [];
 const right = Object.fromEntries(readAnswers().flatMap(({ id, answers }) => [id, id + 'b'].map((one) => [one, answers.map(([first]) => first)])));
 for (const { id, kind, derive } of readAnswers()) {
   if (kind === 'edit') right[id + 'p'] = [{ entry: derive[0].from, old: derive[0].edit[0], new: derive[0].edit[1] }];
 }
 const given = Object.fromEntries(ids.map((id) => [id, empty ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
 const json = JSON.stringify(given);
-const result = { right: json, prose: 'Sure! ' + json }[model] ?? json;
+const result = isList ? (model === 'prose' ? 'None.' : JSON.stringify(['pallet deposit', ' ', 'night hotline', 'Brevia Mono'])) : { right: json, prose: 'Sure! ' + json }[model] ?? json;
 const end = { result, num_turns: model === 'tool' ? 2 : 1, is_error: model === 'error', total_cost_usd: 0.5, modelUsage: { [model]: {} },
   usage: { input_tokens: 10, cache_read_input_tokens: empty ? 0 : 100, cache_creation_input_tokens: 5, output_tokens: 7 } };
 if (model === 'quiet') delete end.usage;
@@ -370,6 +375,78 @@ describe('T16857: one question at a time', () => {
     expect(all).toMatchObject({ size: 'core', chooser: 'bm25', limit: 2, wording: '2', calls: 3 });
     expect(all.right).toBe(3);
   });
+
+  it('asks the model for searches first, by the question alone, and counts what they cost', () => {
+    const args = ['--view', 'prose', '--choose', 'bm25', '--limit', '2', '--rewrite', '2'];
+    const { status, lines, out } = real('right', 'searches', ...args);
+    expect(status).toBe(0);
+    const calls = linesOf(join(folder, 'calls.jsonl'));
+    expect(calls).toHaveLength(9);
+    const asked = lines.filter(({ searches }) => searches);
+    expect(asked).toHaveLength(3);
+    const texts = new Map(full.map(({ id, text }) => [id, text]));
+    for (const [index, { id, searches }] of asked.entries()) {
+      // An edit by parts is asked in a little other words.
+      const { prompt } = calls[index];
+      if (texts.has(id)) expect(prompt).toBe(texts.get(id) + '\n');
+      expect(prompt).not.toMatch(/=====|What is known|Q\d/);
+      expect(searches).toEqual(['pallet deposit', 'night hotline']);
+    }
+    const row = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
+    expect(row).toMatchObject({ rewrite: 2, calls: 2 * row.of, calls_for_searches: row.of });
+    expect(row.tokens.output).toBe(14 * row.of);
+    const none = lines.at(-1).summary.find(({ view, kind }) => view === 'none' && kind === 'all');
+    expect([none.calls, none.calls_for_searches]).toEqual([none.of, undefined]);
+    const judged = spawnSync(
+      process.execPath,
+      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out],
+      { encoding: 'utf8', maxBuffer: 2 ** 26 },
+    );
+    const { inputs, choosers } = JSON.parse(judged.stdout);
+    expect(inputs.searches).toBe(sha256(readFileSync(out)));
+    const ids = asked.filter(({ id }) => texts.has(id));
+    expect(choosers[0].coverage[0].searched).toBe(ids.length);
+  });
+
+  it('goes on with the question alone when the model gives no list', () => {
+    const args = ['--view', 'prose', '--choose', 'bm25', '--rewrite', '2'];
+    const { lines } = real('prose', 'no-searches', ...args);
+    expect(lines.filter(({ searches }) => searches).map((one) => [one.json, one.searches])).toEqual(
+      Array(3).fill([false, []]),
+    );
+  });
+
+  it('writes phrasings from one entry at a time, and chooses by them', () => {
+    const file = join(folder, 'phrasings.json');
+    rmSync(join(folder, 'calls.jsonl'), { force: true });
+    const notes = notesOf(buildSet('core').records);
+    const write = (...more) =>
+      spawnSync(
+        process.execPath,
+        [PHRASE, '--binary', fake, '--program', 'claude', '--out', file, ...more],
+        { encoding: 'utf8' },
+      );
+    expect(write('--model', 'right', '--max-calls', '5').stderr).toContain('100 calls');
+    expect(existsSync(join(folder, 'calls.jsonl'))).toBe(false);
+    expect(write('--model', 'error', '--max-calls', '100').status).toBe(1);
+    expect([existsSync(file), existsSync(file + '.part')]).toEqual([false, true]);
+    expect(write('--model', 'right', '--max-calls', '100').stderr).toContain('another run');
+    rmSync(file + '.part');
+    rmSync(join(folder, 'calls.jsonl'));
+    const { stdout, status } = write('--model', 'right', '--max-calls', '100');
+    expect(status).toBe(0);
+    const sent = linesOf(join(folder, 'calls.jsonl')).map(({ prompt }) => prompt);
+    expect(sent).toEqual(notes.map(({ note }) => note));
+    const report = JSON.parse(stdout);
+    expect(report).toMatchObject({ calls: 100, not_json: 0, sha256: sha256(readFileSync(file)) });
+    const args = ['--view', 'prose', '--choose', 'bm25', '--phrasings', file];
+    const row = real('right', 'phrased', ...args)
+      .lines.at(-1)
+      .summary.at(-1);
+    expect(row.phrasings).toBe(report.sha256);
+    writeFileSync(file, JSON.stringify({ 'project/of-another-set': ['x'] }));
+    expect(real('right', 'foreign', ...args).stderr).toContain('no phrasings of this set');
+  }, 120_000);
 
   it('asks in a larger set only with a report on it', () => {
     const args = ['--program', 'claude', '--model', 'x', '--size', '1000', '--preview'];

@@ -31,6 +31,12 @@
  * the core among more entries, and --wording 2 asks some of them in other words; every result says
  * which. tokens_per_right_answer and calls then belong to one way to choose.
  *
+ * With --rewrite the same model first gets each question alone, without any text, and writes up to
+ * n searches in other words. The chooser runs for the question and for each of them, and the lists
+ * are joined as knowledge-choose.mjs says. These calls and their tokens count in the row of every
+ * view, because each view would need them. A reply that is no list gives no searches. They are
+ * kept in --out, which knowledge-choose.mjs --searches reads.
+ *
  * The answer must be one JSON object {id: answer}; a code fence around it is let through and
  * noted. A reply that is no such object is not asked for again: every question in it counts as
  * wrong, or as leaked. When the program itself fails, the run stops.
@@ -49,6 +55,8 @@
  *   [--view lines|prose|codes|grouped|brief|<module>]...   default: lines and prose
  *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
  *   [--choose bm25|<module> --limit <k>]   one question for each prompt, with at most k entries
+ *   [--rewrite <n>]    with --choose: up to n searches for each question; 0, the default, is off
+ *   [--phrasings <file>]   with --choose: what knowledge-phrase.mjs wrote about this set
  *   [--size core|1000|3000|10000|30000]    the questions of the core in a larger set
  *   [--wording 1|2]    2: the second wording, for those questions of the core that have one
  *   [--prompts <n>]    only the first n prompts, for a small run
@@ -80,7 +88,7 @@ import {
   summarise,
   VIEWS,
 } from './knowledge-check.mjs';
-import { CHOOSERS, chosenBy } from './knowledge-choose.mjs';
+import { CHOOSERS, chosenBy, readPhrasings } from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
 import {
   buildQuiz,
@@ -104,6 +112,9 @@ const PARTS =
 const WHOLE_ASKED = ', and give the complete new text, byte for byte.';
 const BY_PARTS = 'edit by parts';
 export const SYSTEM_BY_PARTS = SYSTEM.replace(WHOLE, PARTS);
+
+const searchSystem = (most) =>
+  `You get a question. Write up to ${most} short searches that could find its answer. Say it in other words than the question does. Do not answer it. Reply with one JSON list of strings and nothing else.`;
 
 /** What a program may see of the environment: how to start and how to sign in. */
 const ENVIRONMENT = [
@@ -176,6 +187,11 @@ export const PROGRAMS = {
     },
   },
 };
+/** Refuses a program that cannot be asked. */
+export function checkProgram(program = '') {
+  if (Object.hasOwn(LEFT_OUT, program)) throw new Error(LEFT_OUT[program]);
+  if (!Object.hasOwn(PROGRAMS, program)) throw new Error('--program must be claude or kimi');
+}
 const LEFT_OUT = {
   codex:
     'codex cannot be kept from the AGENTS.md of the user, nor from running code and starting agents',
@@ -230,16 +246,26 @@ export function writePrompt({ id, at, views, questions }, seed, show) {
   return `${known.join('\n')}\nIt is now ${at}. Questions:\n${asked}`;
 }
 
-/** The answers in a reply, or null when it is not one JSON object. */
-export function readReply(reply) {
+/** The JSON in a reply, or null. */
+function readJson(reply) {
   const fenced = /^\s*`{3}(?:json)?\s*\n([\s\S]*?)\n\s*`{3}\s*$/.exec(reply);
   try {
-    const answers = JSON.parse(fenced ? fenced[1] : reply);
-    if (answers === null || typeof answers !== 'object' || Array.isArray(answers)) return null;
-    return { answers, fenced: fenced !== null };
+    return { value: JSON.parse(fenced ? fenced[1] : reply), fenced: fenced !== null };
   } catch {
     return null;
   }
+}
+/** The answers in a reply, or null when it is not one JSON object. */
+export function readReply(reply) {
+  const { value, fenced } = readJson(reply) ?? {};
+  const isObject = value && typeof value === 'object' && !Array.isArray(value);
+  return isObject ? { answers: value, fenced } : null;
+}
+/** At most so many texts from a reply, or null when it is not one JSON list of texts. */
+export function readTexts(reply, most) {
+  const list = readJson(reply)?.value;
+  if (!Array.isArray(list) || list.some((text) => typeof text !== 'string')) return null;
+  return list.filter((text) => text.trim()).slice(0, most);
 }
 const asText = (value) => {
   if (typeof value === 'string') return value;
@@ -286,7 +312,7 @@ export function scoreReply(questions, reply, textOf) {
 }
 
 /** Starts a program in an empty folder, gives it the prompt, and reads what it says. */
-async function call({ binary, program, model, system }, prompt) {
+export async function call({ binary, program, model, system }, prompt) {
   const home = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
   const [empty, beside] = ['work', 'beside'].map((name) => join(home, name));
   for (const folder of [empty, beside]) mkdirSync(folder);
@@ -349,14 +375,17 @@ export function summariseCalls(calls) {
     /** The results of some calls, and what they cost. */
     const withCost = (some) => {
       const all = summarise(some.flatMap((one) => one.answers.map(({ result }) => result)));
-      const measured = some.every((one) => one.tokens);
+      const rewrites = some.flatMap(({ rewrite }) => rewrite ?? []);
+      const spendings = [...some, ...rewrites].map(({ tokens }) => tokens);
+      const measured = spendings.every(Boolean);
       const paired =
         measured && view !== NO_TEXT && some.every((one) => bare.get(one.prompt)?.tokens);
-      const total = (field) => (measured ? sum(some.map(({ tokens }) => tokens[field])) : null);
+      const total = (field) => (measured ? sum(spendings.map((tokens) => tokens[field])) : null);
       const spent = measured ? total('input') + total('output') : null;
       return {
         ...all,
-        calls: some.length,
+        calls: spendings.length,
+        ...(rewrites.length > 0 && { calls_for_searches: rewrites.length }),
         not_json: some.filter((one) => !one.json).length,
         tokens: measured
           ? { input: total('input'), cached_input: total('cached_input'), output: total('output') }
@@ -448,11 +477,11 @@ async function textsOf(reference, files, prompts, secret) {
 }
 
 /** Lets the chooser choose for the one question of each prompt, at each of its moments. */
-async function chooseFor(prompts, name, files, limit, secret) {
-  const asked = prompts.flatMap(({ reader, views, questions: [{ text: question }] }) =>
-    views.map((at) => ({ reader, at, question })),
+async function chooseFor(prompts, name, files, limit, phrasings, secret) {
+  const asked = prompts.flatMap(({ reader, views, rewrite, questions: [{ text: question }] }) =>
+    views.map((at) => ({ reader, at, question, searches: rewrite?.searches })),
   );
-  const names = await chosenBy(name, files, asked, limit).catch((error) => {
+  const names = await chosenBy(name, files, asked, limit, phrasings).catch((error) => {
     throw secret ? new Error('the chooser failed') : error;
   });
   for (const prompt of prompts) {
@@ -472,6 +501,8 @@ async function main() {
       size: { type: 'string' },
       choose: { type: 'string' },
       limit: { type: 'string', default: '5' },
+      rewrite: { type: 'string', default: '0' },
+      phrasings: { type: 'string' },
       wording: { type: 'string', default: '1' },
       unseen: { type: 'boolean', default: false },
       prompts: { type: 'string' },
@@ -482,8 +513,7 @@ async function main() {
     },
   });
   const { program, model: models, preview, out } = values;
-  if (Object.hasOwn(LEFT_OUT, program ?? '')) throw new Error(LEFT_OUT[program]);
-  if (!Object.hasOwn(PROGRAMS, program ?? '')) throw new Error('--program must be claude or kimi');
+  checkProgram(program);
   if (models.length === 0) throw new Error('--model is missing');
   if (!['core', 'practice', 'unseen'].includes(values.set)) throw new Error('unknown --set');
   const secret = values.set === 'unseen';
@@ -501,6 +531,11 @@ async function main() {
   if (!['1', '2'].includes(wording) || !(isCount(most) && most > 0)) {
     throw new Error('--wording is 1 or 2, and --limit a number from 1 on');
   }
+  const rewrite = Number(values.rewrite);
+  if (!isCount(rewrite)) throw new Error('--rewrite takes a whole number');
+  if (!choose && (rewrite > 0 || values.phrasings)) {
+    throw new Error('--rewrite and --phrasings go with --choose');
+  }
   const quiz =
     values.set === 'core'
       ? { questions: readQuestions(), answers: readAnswers() }
@@ -517,23 +552,31 @@ async function main() {
   const prompts = makePrompts(questions, seed, choose ? 1 : PER_PROMPT).slice(0, limit);
   const { files, records } = buildSet(size);
   const chooser = choose && (Object.hasOwn(CHOOSERS, choose) ? choose : resolvePath(choose));
-  if (chooser) await chooseFor(prompts, chooser, files, most, secret);
-  const asked = { size, chooser: chooser ?? null, limit: chooser ? most : null, wording };
+  const phrased = values.phrasings && readPhrasings(values.phrasings, records);
+  const asked = {
+    ...{ size, chooser: chooser ?? null, limit: chooser ? most : null, wording, rewrite },
+    phrasings: phrased?.sha256 ?? null,
+  };
   const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
   const views = [...new Set(values.view)].map((name) =>
     provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports, size),
   );
-  for (const view of views) view.text = await textsOf(view.reference, files, prompts, secret);
-  const plan = prompts.flatMap((prompt) => [
-    { view: NO_TEXT, about: {}, prompt, text: writePrompt(prompt, seed, () => '') },
-    ...views.map(({ name, about, text }) => ({
-      view: name,
-      about,
-      prompt,
-      text: writePrompt(prompt, seed, (at) => text(prompt, at)),
-    })),
-  ]);
-  const calls = plan.length * models.length;
+  /** All that is sent to answer: it depends on the model when that writes the searches. */
+  const makePlan = async () => {
+    if (chooser) await chooseFor(prompts, chooser, files, most, phrased?.phrasings, secret);
+    for (const view of views) view.text = await textsOf(view.reference, files, prompts, secret);
+    return prompts.flatMap((prompt) => [
+      { view: NO_TEXT, about: {}, prompt, text: writePrompt(prompt, seed, () => '') },
+      ...views.map(({ name, about, text }) => ({
+        view: name,
+        about,
+        prompt,
+        text: writePrompt(prompt, seed, (at) => text(prompt, at)),
+      })),
+    ]);
+  };
+  const perPrompt = 1 + views.length + Number(rewrite > 0);
+  const calls = prompts.length * perPrompt * models.length;
   const binary = values.binary ?? program;
   const about = {
     program,
@@ -547,6 +590,7 @@ async function main() {
     calls,
     system: SYSTEM,
     system_for_edits_by_parts: SYSTEM_BY_PARTS,
+    ...(rewrite > 0 && { system_for_searches: searchSystem(rewrite) }),
   };
 
   if (preview) {
@@ -561,6 +605,9 @@ async function main() {
       );
     }
     rmSync(beside, { recursive: true });
+    if (rewrite > 0)
+      console.log('\nThe texts below are chosen without searches: no model wrote any.');
+    const plan = await makePlan();
     for (const { view, prompt, text } of plan) {
       const size = `${Buffer.byteLength(text)} bytes, sha256 ${sha256(text)}`;
       console.log(`\n########## prompt ${prompt.id}, view ${view}, ${size}`);
@@ -580,7 +627,30 @@ async function main() {
   const done = [];
   const failures = [];
   let stopped = null;
+  let searched = 0;
+  let plan = rewrite > 0 ? null : await makePlan();
   run: for (const model of models) {
+    for (const prompt of rewrite > 0 ? prompts : []) {
+      const [{ id, text }] = prompt.questions;
+      const head = { model, prompt: prompt.id, id, for: 'searches' };
+      try {
+        const system = searchSystem(rewrite);
+        const { reply, ...numbers } = await call({ binary, program, model, system }, `${text}\n`);
+        const texts = readTexts(reply, rewrite);
+        prompt.rewrite = { tokens: numbers.tokens, searches: texts ?? [] };
+        const kept = secret ? { reply_sha256: sha256(reply) } : { reply, searches: texts ?? [] };
+        appendFileSync(
+          out,
+          `${JSON.stringify({ ...head, json: texts !== null, ...numbers, ...kept })}\n`,
+        );
+      } catch (error) {
+        stopped = { ...head, error: secret ? 'the program failed' : error.message };
+        break run;
+      }
+      searched += 1;
+      console.error(`${done.length + searched}/${calls} ${model} searches ${prompt.id}`);
+    }
+    if (rewrite > 0) plan = await makePlan();
     for (const { view, about: known, prompt, text } of plan) {
       const head = {
         ...{ model, view, ...known, asked, prompt: prompt.id, prompt_sha256: sha256(text) },
@@ -604,7 +674,8 @@ async function main() {
       const kept = secret
         ? { reply_sha256: sha256(reply), answers: scored.map(({ said: _, ...rest }) => rest) }
         : { reply, answers: scored };
-      done.push({ ...line, answers: scored });
+      const spent = view === NO_TEXT ? undefined : prompt.rewrite;
+      done.push({ ...line, answers: scored, rewrite: spent });
       appendFileSync(out, `${JSON.stringify({ ...line, ...kept })}\n`);
       for (const [index, { id, kind, result, why, said }] of scored.entries()) {
         if (result === 'right' || view === NO_TEXT) continue;
@@ -612,13 +683,13 @@ async function main() {
         const shown = secret ? {} : { question, accepted, forbidden, said };
         failures.push({ model, view, id, kind, result, ...(why && { why }), ...shown });
       }
-      console.error(`${done.length}/${calls} ${model} ${view} ${prompt.id}`);
+      console.error(`${done.length + searched}/${calls} ${model} ${view} ${prompt.id}`);
     }
   }
   const summary = {
     summary: summariseCalls(done),
     failures,
-    calls: done.length,
+    calls: done.length + searched,
     planned: calls,
     stopped,
   };
