@@ -1,5 +1,14 @@
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,12 +19,13 @@ import {
   makePrompts,
   notAsked,
   putIn,
+  quizDigest,
   readReply,
   scoreReply,
   summariseCalls,
   writePrompt,
 } from '../bench/knowledge-ask.mjs';
-import { identify } from '../bench/knowledge-check.mjs';
+import { checkerDigest, identify } from '../bench/knowledge-check.mjs';
 import { readSearches } from '../bench/knowledge-choose.mjs';
 import { notesOf } from '../bench/knowledge-phrase.mjs';
 import { buildSet, readAnswers, readQuestions, sha256 } from '../bench/knowledge-set.mjs';
@@ -30,14 +40,14 @@ const ask = (part) => full.find(({ text }) => text.includes(part));
 
 /** Stands in for a model program. It answers from the answers file, as its model name says. */
 const FAKE = `#!/usr/bin/env node
-import { appendFileSync, readdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { readAnswers } from ${JSON.stringify(SET)};
 const args = process.argv.slice(2);
 if (args[0] === '--version') { console.log('fake 1'); process.exit(); }
 const prompt = readFileSync(0, 'utf8');
 const log = new URL('calls.jsonl', import.meta.url);
 const system = args.includes('--agent-file') ? '' : readFileSync(args[args.indexOf('--system-prompt-file') + 1], 'utf8');
-appendFileSync(log, JSON.stringify({ args, system, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
+appendFileSync(log, JSON.stringify({ args, system, mode: args.includes('--agent-file') ? 0 : statSync(args[args.indexOf('--system-prompt-file') + 1]).mode & 0o777, prompt, files: readdirSync('.'), env: Object.keys(process.env) }) + '\\n');
 const model = args[args.indexOf('--model') + 1];
 const isList = /JSON list/.test(system);
 const empty = /(=====\\w+=====)\\n\\n\\1/.test(prompt);
@@ -48,6 +58,7 @@ for (const { id, kind, derive } of readAnswers()) {
 }
 const given = Object.fromEntries(ids.map((id) => [id, empty || !right[id] ? 'unknown' : right[id].length === 1 ? right[id][0] : right[id]]));
 if (model === 'chatty') Object.assign(given, { Q900: 'unknown', Q901: 'Odalys Fenn to Varrow for 2.35 million, 250000, 15 minutes' });
+if (model === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
 const json = JSON.stringify(given);
 const result = isList ? (model === 'prose' ? 'None.' : JSON.stringify(['pallet deposit', ' ', 'night hotline', 'Brevia Mono'])) : { right: json, prose: 'Sure! ' + json }[model] ?? json;
 const end = { result, num_turns: model === 'tool' ? 2 : 1, is_error: model === 'error', total_cost_usd: 0.5, modelUsage: { [model]: {} },
@@ -57,7 +68,9 @@ console.log(args.includes('stream-json') ? JSON.stringify({ role: 'assistant', c
 `;
 
 /** What the checker would print about a view. */
+const reportOf = (candidates, checker = checkerDigest()) => JSON.stringify({ checker, candidates });
 const entryFor = (view, status = 'lossless') => ({
+  source: { status: 'not read' },
   view: {
     status,
     module: identify({ module: 'jsonl', view }),
@@ -76,7 +89,7 @@ beforeAll(() => {
   chmodSync(fake, 0o755);
   writeFileSync(
     join(folder, 'report.json'),
-    JSON.stringify({ candidates: ['lines', 'prose'].map((view) => entryFor(view)) }),
+    reportOf(['lines', 'prose'].map((view) => entryFor(view))),
   );
 });
 afterAll(() => rmSync(folder, { recursive: true, force: true }));
@@ -202,7 +215,7 @@ describe('T16857: runs with a program that is no model', () => {
     const [{ about }, ...rest] = lines;
     const { summary, failures, stopped } = rest.pop();
     expect(about.calls).toBe(9);
-    expect(about.views[1]).toEqual({
+    expect(about.views[1]).toMatchObject({
       name: 'prose',
       proof: 'lossless',
       fixed_words_approved: 'yes, by a reader',
@@ -286,7 +299,7 @@ describe('T16857: runs with a program that is no model', () => {
       ['partial', 'partial, 50.0 % of values'],
       ['not proven', 'not proven'],
     ]) {
-      writeFileSync(report, JSON.stringify({ candidates: [entryFor(view, status)] }));
+      writeFileSync(report, reportOf([entryFor(view, status)]));
       const { stdout, stderr } = preview();
       expect(stdout).toContain(shown);
       expect(stdout + stderr).not.toContain('a marker');
@@ -296,9 +309,38 @@ describe('T16857: runs with a program that is no model', () => {
     expect(other.stderr).toContain('no report on the set practice');
     writeFileSync(view, code + '// changed\n');
     expect(preview().stderr).toContain('no report');
-    writeFileSync(report, JSON.stringify({ candidates: [entryFor(view, 'failed')] }));
+    writeFileSync(report, reportOf([entryFor(view, 'failed')]));
     expect(preview().stderr).toContain('failed in its report');
   });
+
+  it('refuse a report of another checker', () => {
+    const report = join(folder, 'foreign.json');
+    writeFileSync(report, reportOf([entryFor('prose')], 'another'));
+    const args = ['--program', 'claude', '--model', 'x', '--view', 'prose', '--preview'];
+    expect(run(...args, '--report', report).stderr).toContain('another checker');
+  });
+
+  it.each(['SIGTERM', 'SIGINT'])('leave no system prompt behind after %s', async (signal) => {
+    const temporary = join(folder, signal);
+    const calls = join(folder, 'calls.jsonl');
+    mkdirSync(temporary);
+    rmSync(calls, { force: true });
+    const args = ['--binary', fake, '--report', join(folder, 'report.json'), '--view', 'prose'];
+    const more = ['--max-calls', '9', '--prompts', '1', '--out', join(temporary, 'out.jsonl')];
+    const child = spawn(
+      process.execPath,
+      [RUNNER, '--program', 'claude', '--model', 'slow', ...args, ...more],
+      { env: { ...process.env, TMPDIR: temporary }, stdio: 'ignore' },
+    );
+    const ended = new Promise((done) => child.on('exit', (_, by) => done(by)));
+    while (!existsSync(calls)) await new Promise((done) => setTimeout(done, 50));
+    const folders = () => readdirSync(temporary).filter((name) => name.startsWith('knowledge-'));
+    expect(folders()).toHaveLength(1);
+    child.kill(signal);
+    expect(await ended).toBe(signal);
+    expect(folders()).toEqual([]);
+    expect(linesOf(calls)[0].mode).toBe(0o600);
+  }, 60_000);
 
   it('show nothing of the unseen set', () => {
     expect(
@@ -432,13 +474,18 @@ describe('T16857: one question at a time', () => {
     expect([none.calls, none.calls_for_searches]).toEqual([none.of, undefined]);
     const judged = spawnSync(
       process.execPath,
-      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out],
+      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out, '--allow-missing'],
       { encoding: 'utf8', maxBuffer: 2 ** 26 },
     );
     const { inputs, choosers } = JSON.parse(judged.stdout);
     expect(inputs.searches.sha256).toBe(sha256(readFileSync(out)));
+    const strict = spawnSync(process.execPath, [CHOOSE, '--size', 'core', '--searches', out], {
+      encoding: 'utf8',
+    });
+    expect(strict.stderr).toMatch(/of 192 questions are not in/);
     const ids = asked.filter(({ id }) => texts.has(id));
-    expect(choosers[0].coverage[0].searched).toBe(ids.length);
+    const [{ searched, without_searches }, ...others] = choosers[0].coverage;
+    expect([searched, without_searches, others]).toEqual([ids.length, 192 - ids.length, []]);
   });
 
   it('gives the words of the store to one call and not to the other', () => {
@@ -459,7 +506,7 @@ describe('T16857: one question at a time', () => {
     expect(row.tokens_for_searches).toEqual({ own: spent, store: spent });
     const judged = spawnSync(
       process.execPath,
-      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out],
+      [CHOOSE, '--size', 'core', '--limit', '5', '--searches', out, '--allow-missing'],
       { encoding: 'utf8', maxBuffer: 2 ** 26 },
     );
     expect(judged.status).toBe(0);
@@ -524,6 +571,39 @@ describe('T16857: one question at a time', () => {
     for (const line of asked) expect(JSON.stringify(line)).not.toContain('reply_sha256');
   });
 
+  it('takes a chooser from a file only with a report, and names its source in every row', () => {
+    const path = join(folder, 'chooser.mjs');
+    const report = join(folder, 'chooser.json');
+    const from = JSON.stringify(new URL('../bench/knowledge-choose.mjs', import.meta.url).href);
+    const code = `import { CHOOSERS } from ${from};\nexport const { prepare, choose } = CHOOSERS.bm25;\n`;
+    writeFileSync(path, code);
+    const args = ['--view', 'prose', '--choose', path];
+    expect(real('right', 'no-report', ...args).stderr).toContain('no report on the chooser');
+    const check = (...more) => {
+      const options = { encoding: 'utf8', maxBuffer: 2 ** 26 };
+      const given = [CHOOSE, '--choose', path, '--size', 'core', '--limit', '5', ...more];
+      const { stdout } = spawnSync(process.execPath, given, options);
+      writeFileSync(report, stdout);
+      return JSON.parse(stdout).choosers[0];
+    };
+    const { source, passed } = check();
+    expect([source.status, passed]).toEqual(['not read', 'passed, source not read']);
+    expect(check('--approve-source', source.sha256 + ':a reader').passed).toBe(true);
+    const { lines } = real('right', 'with-report', ...args, '--report', report);
+    for (const row of lines.at(-1).summary) {
+      expect(row).toMatchObject({
+        quiz_sha256: quizDigest(),
+        chooser_sha256: source.sha256,
+        chooser_source: 'read by a reader',
+        looks_known: false,
+        reads_questions: false,
+      });
+    }
+    writeFileSync(path, code + '// changed\n');
+    const changed = real('right', 'changed', ...args, '--report', report);
+    expect(changed.stderr).toContain('no report on the chooser');
+  }, 120_000);
+
   it('asks in a larger set only with a report on it', () => {
     const args = ['--program', 'claude', '--model', 'x', '--size', '1000', '--preview'];
     expect(run(...args).stderr).toContain('no report on the set 1000');
@@ -549,5 +629,8 @@ describe('T16857: the summary', () => {
     ]);
     expect(rows[2]).toMatchObject({ right: 1, view_tokens: 40, tokens_per_right_answer: 51 });
     expect(Object.keys(rows[3])).not.toContain('tokens');
+    const of = (quiz_sha256) => ({ ...one('prose', 50, 'right'), asked: { quiz_sha256 } });
+    expect(summariseCalls([of('a'), of('a')])[0].quiz_sha256).toBe('a');
+    expect(() => summariseCalls([of('a'), of('b')])).toThrow(/different/);
   });
 });

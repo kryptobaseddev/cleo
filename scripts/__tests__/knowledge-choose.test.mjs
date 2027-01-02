@@ -88,6 +88,12 @@ describe('T16857: choosers', () => {
     expect(second).toBeLessThan(first);
     const [all] = judged.on_twin.rows;
     expect(all.entry / all.questions).toBeGreaterThan(0.9);
+    const { core_and_twin, not_checked } = judged.summary;
+    expect(core_and_twin.map(({ wording, core }) => [wording, core])).toEqual(
+      judged.coverage.map(({ wording, rows: [row] }) => [wording, row.entry]),
+    );
+    expect(core_and_twin[0].twin).toBe(all.entry);
+    expect(not_checked).toBe('larger sizes were not checked: 1000, 3000, 10000, 30000');
   });
 
   it('lists the words of titles as if hidden and denied entries had never been', () => {

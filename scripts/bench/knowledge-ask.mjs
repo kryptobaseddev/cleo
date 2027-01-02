@@ -9,8 +9,14 @@
  *
  * A view is asked about only when --report names a report of knowledge-check.mjs on the set that
  * is asked, in which the same module, by its digest, is lossless, partial or not proven. Which
- * of them stands beside every result, and so does whether a person approved its fixed words. A
- * view runs in a process of its own whose output is ignored.
+ * of them stands beside every result, and so does whether a person approved its fixed words and
+ * read its source. A chooser that is not built in needs a report of knowledge-choose.mjs in the
+ * same way, and its digest, looks_known and reads_questions stand in every row. A report of
+ * another checker than the one in this folder is refused.
+ *
+ * quiz_sha256 is a short digest of questions, answers, wordings and the rules of scoring. Results
+ * with different ones are never added up. A view runs in a process of its own whose output is
+ * ignored.
  *
  * One prompt holds questions of one reader about one moment (two moments for "what changed"),
  * at most ten, in an order fixed by --seed. Each prompt is also sent once with the text left
@@ -23,8 +29,8 @@
  * text, and again by parts (the id ends with p), as {entry, old, new}. This program then puts new
  * in the place of old, which must stand in the text of that entry exactly once, and keeps every
  * other byte. Both results are compared with the accepted bytes. not_applied counts the answers
- * by parts that could not be put in, which are wrong too, and so is the right new text given whole. Edits by parts have a row of their own
- * and count in no other row.
+ * by parts that could not be put in, which are wrong too, and so is the right new text given
+ * whole. Edits by parts have a row of their own and count in no other row.
  *
  * With --choose the host chooses entries for each question, the view shows those alone, and a
  * prompt holds one question. knowledge-choose.mjs explains choosers. --size asks the questions of
@@ -53,7 +59,9 @@
  * questions: leaked_not_asked tells how many of leaked are such.
  *
  * PROGRAMS
- * The prompt goes to stdin and the system prompt through a file, never in an argument.
+ * The prompt goes to stdin and the system prompt through a file, never in an argument. Only its
+ * owner can read that file, and its folder is removed at the end, and on TERM and INT too. After a
+ * KILL it stays in the folder for temporary files, as knowledge-ask-*.
  *   claude   no tools, no MCP servers, no settings, no skills, no saved session
  *   kimi     an agent file without tools. It reports no tokens when it runs without a screen,
  *            so they are null, and it keeps its session in its own folder
@@ -63,7 +71,8 @@
  * a local server that answers nothing. Look again when a program is updated.
  *
  * Usage: node scripts/bench/knowledge-ask.mjs --program claude --model <name>...
- *   --report <file>...                 what knowledge-check.mjs printed about the views
+ *   --report <file>...                 what knowledge-check.mjs printed about the views, and
+ *                                      knowledge-choose.mjs about a chooser
  *   [--view lines|prose|codes|grouped|brief|<module>]...   default: lines and prose
  *   [--set core|practice|unseen]       unseen needs --unseen; nothing of it is shown or kept
  *   [--choose bm25|<module> --limit <k>]   one question for each prompt, with at most k entries
@@ -94,6 +103,8 @@ import { join, resolve as resolvePath } from 'node:path';
 import { parseArgs } from 'node:util';
 import { isMain } from '../lib/is-main.mjs';
 import {
+  BUILT_IN,
+  checkerDigest,
   INSTRUCTION,
   identify,
   moduleDriver,
@@ -103,11 +114,12 @@ import {
   VIEWS,
   WEIGHTS,
 } from './knowledge-check.mjs';
-import { CHOOSERS, chosenBy, readPhrasings, wordsShown } from './knowledge-choose.mjs';
+import { CHOOSERS, chooserCheckerDigest, chosenBy, readPhrasings, wordsShown } from './knowledge-choose.mjs';
 import { generator } from './knowledge-make.mjs';
 import {
   buildQuiz,
   buildSet,
+  digestOf,
   entryOf,
   firstId,
   readAnswers,
@@ -117,6 +129,13 @@ import {
   resolve,
   sha256,
 } from './knowledge-set.mjs';
+
+/** What is asked and how it is scored. The quizzes are made by knowledge-make.mjs. */
+export const quizDigest = () =>
+  digestOf([
+    ...['questions', 'answers', 'wordings'].map((name) => `knowledge-${name}.json`),
+    ...['make', 'score'].map((name) => `knowledge-${name}.mjs`),
+  ]);
 
 const PER_PROMPT = 10;
 const CALL_LIMIT_MS = 900_000;
@@ -151,7 +170,7 @@ export const PROGRAMS = {
     args({ model, beside, system }) {
       // Arguments can be read by every user of the machine, and a file in this folder cannot.
       const file = join(beside, 'system.txt');
-      writeFileSync(file, system);
+      writeFileSync(file, system, { mode: 0o600 });
       return [
         ...['-p', '--model', model, '--output-format', 'json', '--no-session-persistence'],
         ...[
@@ -190,6 +209,7 @@ export const PROGRAMS = {
       writeFileSync(
         agent,
         `---\nname: answers\ndescription: Answers questions\ntools: []\n---\n${system}\n`,
+        { mode: 0o600 },
       );
       mkdirSync(skills, { recursive: true });
       return [
@@ -396,17 +416,33 @@ export function leakFinder(records, questions) {
   };
 }
 
+/** What to do with each call that runs when this program is told to end. */
+const running = new Set();
+const SIGNALS = ['SIGTERM', 'SIGINT'];
+function endAll(signal) {
+  for (const end of running) end();
+  for (const name of SIGNALS) process.removeListener(name, endAll);
+  process.kill(process.pid, signal);
+}
+
 /** Starts a program in an empty folder, gives it the prompt, and reads what it says. */
 export async function call({ binary, program, model, system }, prompt) {
   const home = mkdtempSync(join(tmpdir(), 'knowledge-ask-'));
   const [empty, beside] = ['work', 'beside'].map((name) => join(home, name));
+  let child;
+  const end = () => {
+    child?.kill('SIGKILL');
+    rmSync(home, { recursive: true, force: true });
+  };
+  if (running.size === 0) for (const name of SIGNALS) process.on(name, endAll);
+  running.add(end);
   for (const folder of [empty, beside]) mkdirSync(folder);
   const env = Object.fromEntries(
     ENVIRONMENT.flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : [])),
   );
   const from = performance.now();
   try {
-    const child = spawn(binary, PROGRAMS[program].args({ model, beside, system }), {
+    child = spawn(binary, PROGRAMS[program].args({ model, beside, system }), {
       cwd: empty,
       env,
     });
@@ -433,6 +469,8 @@ export async function call({ binary, program, model, system }, prompt) {
     return { ...read, ms: Math.round(performance.now() - from) };
   } finally {
     rmSync(home, { recursive: true, force: true });
+    running.delete(end);
+    if (running.size === 0) for (const name of SIGNALS) process.removeListener(name, endAll);
   }
 }
 
@@ -443,12 +481,15 @@ const sum = (numbers) => numbers.reduce((a, b) => a + b, 0);
  * prompts, and a prompt mixes kinds, so only edits, which stand apart, have tokens of their own.
  */
 export function summariseCalls(calls) {
+  const quizzes = new Set(calls.map(({ asked }) => asked?.quiz_sha256));
+  if (quizzes.size > 1) throw new Error('these results are of different questions or rules');
   const rows = [];
   for (const group of Map.groupBy(calls, ({ model, view }) =>
     JSON.stringify([model, view]),
   ).values()) {
-    const [{ model, view, proof, fixed_words_approved, asked }] = group;
-    const of = { ...asked, model, view, ...(proof && { proof, fixed_words_approved }) };
+    const [{ model, view, proof, fixed_words_approved, view_sha256, view_source, asked }] = group;
+    const shown = { proof, fixed_words_approved, view_sha256, view_source };
+    const of = { ...asked, model, view, ...(proof && shown) };
     const isByParts = ({ answers: [first] }) => first.kind === BY_PARTS;
     const usual = group.filter((one) => !isByParts(one));
     const answers = usual.flatMap((one) => one.answers);
@@ -527,6 +568,7 @@ export function summariseCalls(calls) {
 /** What the checker found out about a view. Without it, nobody is asked about the view. */
 function provenView(name, reports, set) {
   const entry = reports
+    .filter(({ candidates }) => candidates)
     .flatMap(({ candidates }) => candidates)
     .filter((one) => one.view?.module.name === name)
     .find((one) => {
@@ -545,7 +587,41 @@ function provenView(name, reports, set) {
   const isExact = entry.reports.every(({ view }) => view?.exact_with_store);
   const proof = isExact ? `${part}, exact with store` : part;
   const reference = module.is_store ? { module: name } : { module: 'jsonl', view: name };
-  return { name, about: { proof, fixed_words_approved: approved }, reference };
+  const about = { proof, fixed_words_approved: approved };
+  const source = { view_sha256: module.sha256, view_source: entry.source.status };
+  return { name, about: { ...about, ...source }, reference };
+}
+/** What the checker found out about a chooser. One that is not built in needs a report. */
+function provenChooser(name, reports, size) {
+  const isOurs = Object.hasOwn(CHOOSERS, name);
+  const digest = isOurs ? null : identify({ module: name }).sha256;
+  const entry = reports
+    .flatMap(({ choosers = [] }) => choosers)
+    .filter((one) => one.name === name && one.source.sha256 === digest)
+    .find((one) => !size || one.summary.sizes.includes(size));
+  if (!entry && !isOurs) {
+    throw new Error(
+      `no report on the chooser ${name} as it is now${size ? `, on the size ${size}` : ''}. Run knowledge-choose.mjs first`,
+    );
+  }
+  if (entry?.passed === false) throw new Error(`the chooser ${name} failed in its report`);
+  return {
+    chooser_sha256: digest,
+    chooser_source: entry?.source.status ?? BUILT_IN,
+    looks_known: entry?.summary.looks_known ?? null,
+    reads_questions: entry?.source.reads_questions ?? false,
+  };
+}
+/** Reads reports, and refuses those that another checker made. */
+function readReports(paths) {
+  return paths.map((path) => {
+    const report = JSON.parse(readFileSync(path, 'utf8'));
+    const own = report.choosers ? chooserCheckerDigest() : checkerDigest();
+    if (report.checker !== own) {
+      throw new Error(`another checker made the report ${path}: run it again`);
+    }
+    return report;
+  });
 }
 
 /** The texts of a view for all that is asked, from a process whose output is ignored. */
@@ -660,12 +736,14 @@ async function main() {
   const isLeak = leakFinder(records, [...full.values()]);
   const chooser = choose && (Object.hasOwn(CHOOSERS, choose) ? choose : resolvePath(choose));
   const phrased = values.phrasings && readPhrasings(values.phrasings, records);
+  const reports = readReports(values.report);
   const asked = {
+    quiz_sha256: quizDigest(),
     ...{ size, chooser: chooser ?? null, limit: chooser ? most : null, wording, rewrite },
     words: values.words,
     phrasings: phrased?.sha256 ?? null,
+    ...(chooser && provenChooser(chooser, reports, values.set === 'core' && size)),
   };
-  const reports = values.report.map((path) => JSON.parse(readFileSync(path, 'utf8')));
   const views = [...new Set(values.view)].map((name) =>
     provenView(Object.hasOwn(VIEWS, name) ? name : resolvePath(name), reports, size),
   );

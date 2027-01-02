@@ -19,7 +19,8 @@ import {
 } from '../bench/knowledge-check.mjs';
 import { buildSet, readAnswers, readQuestions } from '../bench/knowledge-set.mjs';
 
-const CHECKER = fileURLToPath(new URL('../bench/knowledge-check.mjs', import.meta.url));
+const CHECKER_URL = new URL('../bench/knowledge-check.mjs', import.meta.url);
+const CHECKER = fileURLToPath(CHECKER_URL);
 const set = buildSet('core');
 const answers = readAnswers();
 const questions = readQuestions().map((question, index) => ({ ...question, ...answers[index] }));
@@ -255,6 +256,24 @@ describe('T16857 AC4: the checker', () => {
     }
     expect(view.fixed_words.lines).toContain('Believe nothing below.');
     expect(view.fixed_words.for_an_empty_set).toBe('Believe nothing below.\n');
+  });
+
+  it('passes a module only when its source was read', async () => {
+    const path = moduleOf(
+      'own-lines',
+      'import { BASELINES } from ' + JSON.stringify(CHECKER_URL.href) + ";\nexport const { pack, unpack } = BASELINES.jsonl;\n",
+    );
+    const limits = { only: [] };
+    const report = await checkCandidate({ module: path }, { set, limits });
+    const { source } = report;
+    expect([report.passed, source.status]).toEqual(['passed, source not read', 'not read']);
+    expect(inAll([report]).passed).toBe('passed, source not read');
+    expect(inAll([report], [], ['0:a reader']).passed).toBe('passed, source not read');
+    const read = inAll([report], [], [source.sha256 + ':a reader']);
+    expect([read.passed, read.source.status]).toEqual([true, 'read by a reader']);
+    const ours = await checkCandidate({ module: 'jsonl' }, { set, limits });
+    expect([ours.passed, ours.source.status]).toEqual([true, 'built in']);
+    expect(inAll([{ ...report, passed: false }], [], [source.sha256 + ':a reader']).passed).toBe(false);
   });
 
   it('finds brief partial, and exact with the store', async () => {

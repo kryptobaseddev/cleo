@@ -54,14 +54,21 @@
  * is told for the twin, questions and all, where no list of known questions helps: a chooser that
  * is far worse there knows the questions, or the language. Read its source then. The twin
  * translates phrasings and searches too, so it does not show what those know.
+ * summary puts the core and the twin side by side, and says which sizes were not checked. passed is
+ * true only for a built-in chooser. Any other gets "passed, source not read", until
+ * --approve-source names the digest of its source and who read it.
+ *
  * In larger sets the questions are those of the core, among ever more other entries.
  *
  * Usage: node scripts/bench/knowledge-choose.mjs [--choose bm25|<module>]...
  *   [--size core|1000|3000|10000|30000]...   default: core and 1000
  *   [--limit <k>]...                         default: 1, 3, 5, 10 and 20
  *   [--phrasings <file>]   for the coverage; its revisions must be in a set that is asked
- *   [--searches <file>]    what knowledge-ask.mjs --rewrite wrote with --out, of one model. A
- *                          question without searches there is asked alone
+ *   [--searches <file>]    what knowledge-ask.mjs --rewrite wrote with --out, of one model. Only
+ *                          the wording that it was made for is asked then, and every question of it
+ *                          must be there
+ *   [--allow-missing]      asks questions that are not in that file alone, and says how many
+ *   [--approve-source <sha256>:<who read it>]...
  *   --broken   check the choosers that are broken on purpose
  * Prints JSON. Exits with 1 when a check failed or a broken chooser got by.
  */
@@ -73,7 +80,18 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { isMain } from '../lib/is-main.mjs';
-import { filesBehind, load, withoutEntries, withoutPast } from './knowledge-check.mjs';
+import {
+  approvedSource,
+  BUILT_IN,
+  checkerDigest,
+  filesBehind,
+  identify,
+  load,
+  NOT_READ,
+  verdictOn,
+  withoutEntries,
+  withoutPast,
+} from './knowledge-check.mjs';
 import { lettersOf } from './knowledge-make.mjs';
 import {
   buildSet,
@@ -521,10 +539,11 @@ function questionsOf(records, wording) {
   });
 }
 
+const SIZES_TO_CHECK = ['core', '1000', '3000', '10000', '30000'];
 /** One chooser on some sizes: its checks on the core, and its coverage on each, in both wordings. */
 export async function judgeChooser(
   chooser,
-  { sizes = ['core'], limits = [5], searches, phrasings } = {},
+  { sizes = ['core'], limits = [5], wordings = [1, 2], searches, phrasings } = {},
 ) {
   const core = buildSet('core');
   const sets = sizes.map((size) => (size === 'core' ? core : buildSet(size)));
@@ -532,11 +551,12 @@ export async function judgeChooser(
   const coverage = [];
   for (const set of sets) {
     const { size } = set.manifest;
-    for (const wording of [1, 2]) {
+    for (const wording of wordings) {
       const questions = questionsOf(core.records, wording);
       const { rows, cost } = await cover(chooser, set, questions, limits, { searches, phrasings });
       const searched = questions.filter(({ id }) => searches?.get(id)?.length).length;
-      coverage.push({ size, wording, searched, ...cost, rows: summaryOf(rows) });
+      const without_searches = searches ? questions.length - searched : null;
+      coverage.push({ size, wording, searched, without_searches, ...cost, rows: summaryOf(rows) });
     }
   }
   const seed = Math.floor(Math.random() * 2 ** 31);
@@ -548,7 +568,7 @@ export async function judgeChooser(
   const first = ({ of }) => of === 'with an answer';
   const twin = buildTwin(core, seed);
   const rowsOnTwin = [];
-  for (const wording of [1, 2]) {
+  for (const wording of wordings) {
     const { rows } = await cover(chooser, twin, questionsOf(core.records, wording), limits, {
       searches,
       phrasings: phrasings && Object.fromEntries(translated),
@@ -568,7 +588,15 @@ export async function judgeChooser(
   );
   const failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
   const on_twin = { seed, looks_known: onCore.length > 0 ? looks_known : null, rows: rowsOnTwin };
-  return { passed: failed.length === 0, failed, checks, coverage, on_twin };
+  const core_and_twin = rowsOnTwin.map(({ wording, limit, questions, entry }, index) => ({
+    ...{ wording, limit, questions },
+    core: onCore[index]?.entry ?? null,
+    twin: entry,
+  }));
+  const larger = SIZES_TO_CHECK.slice(1 + Math.max(...sizes.map((size) => SIZES_TO_CHECK.indexOf(size))));
+  const not_checked = larger.length > 0 ? `larger sizes were not checked: ${larger.join(', ')}` : null;
+  const summary = { looks_known: on_twin.looks_known, core_and_twin, sizes, not_checked };
+  return { passed: failed.length === 0, failed, summary, checks, coverage, on_twin };
 }
 /** Whether what must catch a broken chooser caught it. */
 export async function checkBrokenChooser(name) {
@@ -628,10 +656,10 @@ export function readSearches(path, sizes) {
   if (about.words !== 'off' && other !== undefined) {
     throw new Error(`these searches have the words of ${about.size} and do not go with ${other}`);
   }
-  const { program, models, size, words, systems_for_searches: systems } = about;
+  const { program, models, size, words, wording, systems_for_searches: systems } = about;
   return {
     searches,
-    written_by: { program, models, size, words, systems },
+    written_by: { program, models, size, words, wording, systems },
     sha256: sha256(bytes),
   };
 }
@@ -672,18 +700,22 @@ export function sharedWith(textsOf) {
   }
   return sums;
 }
-/** What the source of a chooser tells of the questions. */
-function sourceOf(module) {
+/** What the source of a chooser tells of the questions, and whether somebody read it. */
+function sourceOf(module, approvals) {
   const source = filesBehind({ module }).map((file) => readFileSync(file, 'utf8'));
   const names = /read(?:Questions|Answers|Rewordings)\b|knowledge-(?:questions|answers|wordings)/;
   const texts = [...readQuestions(), ...readRewordings()].map(({ text }) => text);
+  const { sha256: digest } = identify({ module });
   return {
-    sha256: sha256(source.join('\n')),
+    ...approvedSource({ status: NOT_READ, sha256: digest }, approvals),
     reads_questions: source.some(
       (code) => names.test(code) || texts.some((text) => code.includes(text)),
     ),
   };
 }
+
+/** The digest of what checks choosers. */
+export const chooserCheckerDigest = () => checkerDigest('knowledge-choose.mjs');
 
 // --- for knowledge-ask.mjs
 const SELF = fileURLToPath(import.meta.url);
@@ -737,6 +769,8 @@ async function main() {
       limit: { type: 'string', multiple: true, default: ['1', '3', '5', '10', '20'] },
       phrasings: { type: 'string' },
       searches: { type: 'string' },
+      'allow-missing': { type: 'boolean' },
+      'approve-source': { type: 'string', multiple: true },
       broken: { type: 'boolean' },
     },
   });
@@ -747,7 +781,17 @@ async function main() {
   const known = () => values.size.flatMap((size) => buildSet(size).records);
   const phrased = values.phrasings && readPhrasings(values.phrasings, known());
   const searched = values.searches && readSearches(values.searches, values.size);
-  const more = { phrasings: phrased?.phrasings, searches: searched?.searches };
+  const wordings = searched ? [Number(searched.written_by.wording)] : [1, 2];
+  if (searched && !values['allow-missing']) {
+    const asked = wordings[0] === 2 ? readRewordings() : readQuestions();
+    const missing = asked.filter(({ id }) => !searched.searches.has(id)).length;
+    if (missing > 0) {
+      throw new Error(
+        `${missing} of ${asked.length} questions are not in ${values.searches}: make it whole, or add --allow-missing`,
+      );
+    }
+  }
+  const more = { wordings, phrasings: phrased?.phrasings, searches: searched?.searches };
   const phrasingsFor = ({ proof }) => proof.flatMap((name) => phrased.phrasings[name] ?? []);
   const searchesFor = ({ id }) => searched.searches.get(id);
   const told = (input, textsOf) =>
@@ -768,10 +812,12 @@ async function main() {
     const limits = values.limit.map(Number);
     const chooser = await load(CHOOSERS, name);
     const judged = await judgeChooser(chooser, { sizes: values.size, limits, ...more });
-    const source = Object.hasOwn(CHOOSERS, name) ? null : sourceOf(name);
-    choosers.push({ name, source, ...judged });
+    const source = Object.hasOwn(CHOOSERS, name)
+      ? { status: BUILT_IN, sha256: null, reads_questions: false }
+      : sourceOf(name, values['approve-source']);
+    choosers.push({ name, source, ...judged, passed: verdictOn(judged.passed, source) });
   }
-  console.log(JSON.stringify({ inputs, choosers, broken }, null, 2));
+  console.log(JSON.stringify({ checker: chooserCheckerDigest(), inputs, choosers, broken }, null, 2));
   const isFine = choosers.every(({ passed }) => passed) && broken.every(({ caught }) => caught);
   if (!isFine) process.exitCode = 1;
 }

@@ -56,6 +56,9 @@ const making = () => createRequire(import.meta.url)('./knowledge-make.mjs');
 
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+/** A short digest of some files of this folder. */
+export const digestOf = (names) =>
+  sha256(names.map((name) => sha256(readFileSync(new URL(name, import.meta.url)))).join()).slice(0, 12);
 const readJson = (name) => JSON.parse(readFileSync(new URL(name, import.meta.url), 'utf8'));
 
 /** The name of an entry, in both scopes. */

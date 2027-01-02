@@ -140,7 +140,14 @@
  *   crash         kill_in_save (programs only: killed at many moments of a save, the store is
  *                 as before or as after, and can be saved to again)
  *
- * passed is true only when every ability is supported or not offered.
+ * passed is true only when every ability is supported or not offered, and the candidate is built
+ * in. Any other gets "passed, source not read": no check finds all that a module can know or hide.
+ * --approve-source with the digest in source and the name of who read the code makes it true.
+ * The digest covers a module and what it imports by a relative path, and of a program the files
+ * that its command names.
+ *
+ * checker is a digest of this checker and of the core. knowledge-ask.mjs takes no report of
+ * another checker.
  *
  * LIMITS. On the core every file and entry is looked at; larger sets are sampled in gets, reads
  * and moments, but every text that is looked at is compared as a whole. Packed sizes are
@@ -166,6 +173,7 @@
  *   [--candidate jsonl|markdown|zstd|journal|<module>]... [--command <program>|'["program","arg"]']...
  *   [--offers <name>]... [--view lines|prose|codes|grouped|brief|<module>] [--counter <module>]
  *   [--approve <sha256 of the fixed words>:<who read them>]
+ *   [--approve-source <sha256 of the source>:<who read it>]...
  *   [--bomb <file> --limit <bytes>]   a small packed file, made by the owner of the candidate,
  *              that unpacks to more than limit; a program must know its limit by itself
  *   --unseen   needed for --size unseen, which is for the last test only
@@ -199,6 +207,7 @@ import {
   buildSet,
   buildTwin,
   canonical,
+  digestOf,
   encode,
   entryOf,
   keyOf,
@@ -1209,6 +1218,39 @@ export function identify(reference) {
     bytes: Buffer.concat(content).length,
   };
 }
+
+/** Whether somebody has to read the code of a candidate, and the digest of that code. */
+function sourceOf({ module, view, command }) {
+  const isOurs = (name) => isPlain({ ...VIEWS, ...BASELINES }, name) || name.startsWith('broken:');
+  const loaded = [module, view].filter((name) => name && !isOurs(name));
+  const digests = command
+    ? command
+        .filter((part) => part !== process.execPath && existsSync(part) && isPlainFile(part))
+        .map((part) => sha256(readFileSync(part)))
+    : [];
+  for (const name of loaded) digests.push(identify({ module: name }).sha256);
+  if (!command && loaded.length === 0) return { status: BUILT_IN, sha256: null };
+  return { status: NOT_READ, sha256: digests.length === 1 ? digests[0] : sha256(digests.join()) };
+}
+export const BUILT_IN = 'built in';
+export const NOT_READ = 'not read';
+/** The state of a source after somebody approved digests, each "<sha256>:<who>". */
+export function approvedSource(source, approvals = []) {
+  const who = approvals.map((one) => one.split(/:(.*)/s)).find(([sha]) => sha === source.sha256);
+  return who?.[1] ? { ...source, status: `read by ${who[1]}` } : source;
+}
+/** What passed says: the third state is for code that nobody read. */
+export const verdictOn = (isFine, source) =>
+  isFine && source?.status !== undefined && source.status !== NOT_READ
+    ? true
+    : isFine && `passed, source ${NOT_READ}`;
+/** The digest of this checker, with more files of this folder when they check too. */
+export const checkerDigest = (...more) =>
+  digestOf([
+    ...['check', 'views', 'set', 'make'].map((name) => `knowledge-${name}.mjs`),
+    'knowledge-set.json',
+    ...more,
+  ]);
 
 const VIEW_CHECKS = ['view_back', 'view_hidden', 'view_no_past', 'view_revoked'];
 /** The text that a new process gives of a newly packed store. */
@@ -2542,9 +2584,12 @@ export async function checkCandidate(
   report.not_checked = bomb ? [] : ['limit'];
   report.failed = Object.keys(checks).filter((name) => checks[name].status === 'failed');
   const fine = ['supported', 'not supported'];
-  report.passed =
+  report.source = sourceOf(candidate);
+  report.passed = verdictOn(
     report.error === undefined &&
-    Object.values(report.abilities).every((one) => fine.includes(one));
+      Object.values(report.abilities).every((one) => fine.includes(one)),
+    report.source,
+  );
   return report;
 }
 
@@ -2581,6 +2626,7 @@ async function main() {
     options: {
       size: { type: 'string', multiple: true, default: ['core', '1000'] },
       approve: { type: 'string' },
+      'approve-source': { type: 'string', multiple: true },
       candidate: { type: 'string', multiple: true, default: [] },
       command: { type: 'string', multiple: true, default: [] },
       offers: { type: 'string', multiple: true },
@@ -2616,12 +2662,15 @@ async function main() {
     for (const set of sets) {
       reports.push(await checkCandidate(candidate, { set, count, bomb }));
     }
-    candidates.push(inAll(reports, approve));
+    candidates.push(inAll(reports, approve, values['approve-source']));
     progress(candidates.length, asked.length, candidates.at(-1).name, from);
   }
   const broken = values.broken ? await checkAllBroken() : [];
   const about = sets.map(({ manifest: { addresses: _, ...rest } }) => rest);
-  console.log(JSON.stringify({ honesty: HONESTY, sets: about, candidates, broken }, null, 2));
+  const checker = checkerDigest();
+  console.log(
+    JSON.stringify({ honesty: HONESTY, checker, sets: about, candidates, broken }, null, 2),
+  );
   if (!candidates.every(({ passed }) => passed) || !broken.every(({ caught }) => caught)) {
     process.exitCode = 1;
   }
@@ -2629,12 +2678,15 @@ async function main() {
 
 /**
  * One candidate on several sets: it is as good as on the worst of them. Its fixed words are
- * those of the core and of 1000 together. approve: their digest and who read them.
+ * those of the core and of 1000 together. approve: their digest and who read them. approveSource:
+ * the same for the code, each "<sha256>:<who>".
  */
-export function inAll(reports, approve = []) {
+export function inAll(reports, approve = [], approveSource = []) {
   const views = reports.map(({ view }) => view?.status).filter(Boolean);
   const view = ['failed', 'not proven', 'partial', 'lossless'].find((one) => views.includes(one));
-  const [{ name, view: first }] = reports;
+  const [{ name, view: first, source: code }] = reports;
+  const source = code && approvedSource(code, approveSource);
+  for (const report of reports) report.passed = verdictOn(Boolean(report.passed), source);
   const fixed = reports.flatMap((report) => report.view?.fixed_words ?? []);
   const lines = [...new Set(fixed.flatMap((one) => one.lines))];
   const digest = sha256(JSON.stringify([fixed[0]?.for_an_empty_set, lines]));
@@ -2642,7 +2694,11 @@ export function inAll(reports, approve = []) {
   for (const report of reports) delete report.view?.fixed_words;
   return {
     name,
-    passed: reports.every(({ passed }) => passed),
+    passed: verdictOn(
+      reports.every(({ passed }) => passed),
+      source,
+    ),
+    source,
     view: view && {
       status: view,
       module: first.module,
