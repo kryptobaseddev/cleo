@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { ExitCode } from '@cleocode/contracts';
 import { runCommand } from 'citty';
@@ -237,6 +238,95 @@ describe('T363 cleo backup inspect', () => {
   // -------------------------------------------------------------------------
   // Unencrypted bundle
   // -------------------------------------------------------------------------
+
+  it.each([
+    false,
+    true,
+  ])('T15965 streams portable manifests without reading the archive into a buffer (encrypted %s)', async (encrypted) => {
+    const { encryptFileStream } = await import('@cleocode/core/store/backup-crypto.js');
+    const manifest = buildManifest({
+      manifestVersion: '2.0.0',
+      format: 'cleo-portable-bundle',
+      projects: [{ databases: [{}, {}], files: [{ relPath: 'private-path' }] }],
+      global: null,
+    });
+    const source = path.join(tmpDir, 'plain.tar.gz');
+    const bundle = encrypted ? path.join(tmpDir, 'sealed.tar.gz') : source;
+    fs.writeFileSync(source, buildTarGz(manifest));
+    if (encrypted) {
+      process.env['CLEO_BACKUP_PASSPHRASE'] = 'fixture';
+      await encryptFileStream(source, bundle, 'fixture');
+    }
+    const read = vi.spyOn(fs, 'readFileSync');
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(bundle);
+    expect(read.mock.calls.some(([name]) => name === bundle)).toBe(false);
+    expect(process.exitCode).toBe(0);
+    const text = stdoutParts.join('');
+    expect(text).not.toContain('private-path');
+    expect(JSON.parse(text)).toMatchObject({
+      success: true,
+      data: {
+        manifestVersion: '2.0.0',
+        scope: 'project',
+        encrypted,
+        projects: 1,
+        sections: 1,
+        databases: 2,
+        files: 1,
+        manifestHashMatches: true,
+        payloadVerified: false,
+      },
+    });
+  });
+
+  it.each([
+    '',
+    'plain text',
+  ])('T15965 refuses non-gzip input %j before listing entries', async (input) => {
+    const file = path.join(tmpDir, 'invalid.tar.gz');
+    fs.writeFileSync(file, input);
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(file);
+    expect(process.exitCode).toBe(71);
+    expect(JSON.parse(stdoutParts.join(''))).toMatchObject({
+      error: {
+        codeName: 'E_DECOMPRESS_FAILED',
+        message: expect.stringMatching(/not a gzip bundle/i),
+      },
+    });
+  });
+
+  it.each([
+    'payload',
+    'manifest.json',
+  ])('T15965 bounds compressed reads for a large %s', async (name) => {
+    const file = path.join(tmpDir, 'compressed.tar.gz');
+    const block = Buffer.alloc(1024 * 1024);
+    const end =
+      name === 'payload' ? zlib.gunzipSync(buildTarGz(buildManifest())) : Buffer.alloc(1024);
+    await pipeline(
+      [buildTarHeader(name, 129 * block.length), ...Array(129).fill(block), end],
+      zlib.createGzip({ level: 1 }),
+      fs.createWriteStream(file),
+    );
+    expect(fs.statSync(file).size).toBeLessThan(block.length);
+    const reads = vi.spyOn(fs, 'read');
+    setFormatContext({ format: 'json', source: 'default', quiet: false });
+    await runInspect(file);
+    const result = JSON.parse(stdoutParts.join(''));
+    if (name === 'payload') {
+      expect(result).toMatchObject({ success: true, data: { manifestHashMatches: true } });
+    } else {
+      expect(process.exitCode).toBe(71);
+      expect(result.error.message).toMatch(/^Bundle manifest exceeds .*size limit/);
+      expect(result.error.fix).toContain('128 MiB');
+    }
+    // The inflater can expand each compressed read in one turn. Assert the input bound, not machine-specific RSS.
+    const sizes = reads.mock.calls.map(([, buf]) => (Buffer.isBuffer(buf) ? buf.length : 0));
+    expect(Math.max(...sizes)).toBeGreaterThan(0);
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(64 * 1024);
+  });
 
   describe('unencrypted bundle', () => {
     it('prints manifest contents including scope, databases, json files', async () => {

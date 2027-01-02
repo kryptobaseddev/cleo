@@ -1,9 +1,8 @@
 /**
  * `cleo backup inspect <bundle>` — bundle manifest or exact snapshot observation.
  *
- * Reads `manifest.json` from a `.cleobundle.tar.gz` (or encrypted
- * `.enc.cleobundle.tar.gz`) without extracting any other files and without
- * writing anything to disk.
+ * Reads the manifest without extracting archived files. Encrypted bundles
+ * are authenticated in a private temporary directory before inspection.
  *
  * SDK primitives (tar parsing, encryption detection, hash verification, byte
  * formatting) live in `@cleocode/core/internal` (`backup-inspect.ts`) per the
@@ -20,21 +19,17 @@
  */
 
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import zlib from 'node:zlib';
 import { ExitCode } from '@cleocode/contracts/exit-codes.js';
 import {
   BackupObservationInspectionError,
   detectEncryption,
-  ENC_MIN_LENGTH,
-  ENC_VERSION_OFFSET,
-  ENC_VERSION_SUPPORTED,
-  extractManifestFromTar,
   fmtBytes,
   inspectBackupObservation,
+  summarizeBundleManifest,
   verifyManifestHash,
 } from '@cleocode/core/store/backup-inspect.js';
+import { isHumanFormat } from '../format-context.js';
 import { defineCommand } from '../lib/define-cli-command.js';
 import { cliError, cliOutput, humanLine } from '../renderers/index.js';
 
@@ -146,7 +141,8 @@ function printInspectReport(
  * Exit codes:
  * - `0` — success (including encrypted-only report when no passphrase given)
  * - `4` — bundle file not found
- * - `71` — manifest not found inside tarball
+ * - `71` — invalid compression or oversized manifest
+ * - `74` — manifest not found inside tarball
  * - `70` — decryption failed (wrong passphrase)
  *
  * @param bundlePath - Path to the `.cleobundle.tar.gz` or
@@ -186,51 +182,35 @@ async function inspectAction(bundlePath: string): Promise<void> {
       return;
     }
 
-    // Decrypt to a tmp file, then inspect the plain tarball.
-    const { decryptBundle } = await import('@cleocode/core/internal');
-    const encrypted_buf = fs.readFileSync(resolved);
-
-    // Validate header version byte before attempting decryption.
-    if (encrypted_buf.length < ENC_MIN_LENGTH) {
-      cliError('Encrypted bundle payload too short', 70, { name: 'E_DECRYPT_FAILED' });
-      process.exitCode = 70;
-      return;
-    }
-    const versionByte = encrypted_buf[ENC_VERSION_OFFSET];
-    if (versionByte !== ENC_VERSION_SUPPORTED) {
-      cliError(
-        `Unsupported encrypted bundle version ${versionByte ?? 'undefined'}; expected ${ENC_VERSION_SUPPORTED}`,
-        70,
-        { name: 'E_DECRYPT_FAILED' },
-      );
-      process.exitCode = 70;
-      return;
-    }
-
-    let decryptedBuf: Buffer;
+    const { detectBundleFormat } = await import('@cleocode/core/store/portable-bundle-import.js');
+    const { decryptBundle, decryptFileStream } = await import(
+      '@cleocode/core/store/backup-crypto.js'
+    );
+    const { allocateScratch, releaseScratch } = await import('@cleocode/core/paths.js');
+    const dir = allocateScratch({ owner: 'store/backup-inspect', purpose: 'decrypt' });
+    const tmpPath = path.join(dir, 'bundle.tar.gz');
     try {
-      decryptedBuf = decryptBundle(encrypted_buf, passphrase);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      cliError(`Decryption failed: ${msg}`, 70, {
-        name: 'E_DECRYPT_FAILED',
-        fix: 'Verify CLEO_BACKUP_PASSPHRASE matches the bundle.',
-      });
-      process.exitCode = 70;
-      return;
-    }
-
-    // Write decrypted tarball to a tmpfile, inspect it, then clean up.
-    const tmpPath = path.join(os.tmpdir(), `cleo-inspect-${process.pid}-${Date.now()}.tar.gz`);
-    try {
-      fs.writeFileSync(tmpPath, decryptedBuf);
+      try {
+        if ((await detectBundleFormat(resolved)) === 'v2') {
+          await decryptFileStream(resolved, tmpPath, passphrase);
+        } else {
+          // Only legacy v1 used the in-memory encrypted format.
+          fs.writeFileSync(tmpPath, decryptBundle(fs.readFileSync(resolved), passphrase), {
+            mode: 0o600,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        cliError(`Decryption failed: ${msg}`, 70, {
+          name: 'E_DECRYPT_FAILED',
+          fix: 'Verify CLEO_BACKUP_PASSPHRASE matches the bundle.',
+        });
+        process.exitCode = 70;
+        return;
+      }
       await inspectTarball(tmpPath, resolved, encrypted);
     } finally {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup errors
-      }
+      releaseScratch(dir);
     }
     return;
   }
@@ -255,19 +235,30 @@ async function inspectTarball(
   displayPath: string,
   encrypted: boolean,
 ): Promise<void> {
-  // Decompress the gz stream into a Buffer, then parse the tar manually.
-  const compressedBuf = fs.readFileSync(tarPath);
-  let tarBuf: Buffer;
+  const { hasGzipHeader, readBundleManifest } = await import(
+    '@cleocode/core/store/portable-bundle-import.js'
+  );
+  const maxMiB = 128;
+  let manifestContent: string | null;
   try {
-    tarBuf = zlib.gunzipSync(compressedBuf);
+    if (!hasGzipHeader(tarPath)) throw new Error('not a gzip bundle');
+    manifestContent = await readBundleManifest(tarPath, maxMiB * 1024 * 1024);
   } catch (err) {
+    const { PortableBundleError } = await import('@cleocode/core/store/portable-bundle.js');
+    if (err instanceof PortableBundleError) {
+      cliError(err.message, err.exitCode, {
+        name: err.code,
+        fix: `Inspect a bundle with a manifest of at most ${maxMiB} MiB. Export fewer projects or files together.`,
+      });
+      process.exitCode = err.exitCode;
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     cliError(`Failed to decompress bundle: ${msg}`, 71, { name: 'E_DECOMPRESS_FAILED' });
     process.exitCode = 71;
     return;
   }
 
-  const manifestContent = extractManifestFromTar(tarBuf);
   if (!manifestContent) {
     cliError('manifest.json not found in bundle', 74, { name: 'E_MANIFEST_MISSING' });
     process.exitCode = 74;
@@ -277,6 +268,8 @@ async function inspectTarball(
   let manifest: Record<string, unknown>;
   try {
     manifest = JSON.parse(manifestContent) as Record<string, unknown>;
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest))
+      throw new Error('Expected a manifest object');
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     cliError(`Failed to parse manifest.json: ${msg}`, 71, { name: 'E_MANIFEST_PARSE' });
@@ -287,7 +280,17 @@ async function inspectTarball(
   const integrityOk = verifyManifestHash(manifestContent, manifest);
 
   const stat = fs.statSync(displayPath);
-  printInspectReport(displayPath, stat.size, encrypted, manifest, integrityOk);
+  if (manifest['format'] === 'cleo-portable-bundle' || !isHumanFormat()) {
+    cliOutput(
+      {
+        ...summarizeBundleManifest(manifest),
+        size: stat.size,
+        encrypted,
+        manifestHashMatches: integrityOk,
+      },
+      { command: 'backup', operation: 'backup.inspect' },
+    );
+  } else printInspectReport(displayPath, stat.size, encrypted, manifest, integrityOk);
   process.exitCode = 0;
 }
 

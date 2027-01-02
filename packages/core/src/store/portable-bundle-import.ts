@@ -183,6 +183,23 @@ export function applyPathMappings(original: string, maps: readonly PathMapping[]
   return best ? relocatePath(original, best.from, best.to) : original;
 }
 
+function readBundleHeader(bundlePath: string): Buffer {
+  const header = Buffer.alloc(9);
+  const fd = fs.openSync(bundlePath, 'r');
+  try {
+    fs.readSync(fd, header, 0, header.length, 0);
+    return header;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Inspection requires a gzip stream even though the tar reader accepts plain tar. */
+export function hasGzipHeader(file: string): boolean {
+  const header = readBundleHeader(file);
+  return header[0] === 0x1f && header[1] === 0x8b;
+}
+
 /**
  * Peek at a bundle and report whether it is a portable (manifest v2) bundle.
  *
@@ -193,34 +210,12 @@ export function applyPathMappings(original: string, maps: readonly PathMapping[]
  * @returns `v2`, `v1`, or `unknown`.
  */
 export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2' | 'unknown'> {
-  const header = Buffer.alloc(9);
-  const fd = fs.openSync(bundlePath, 'r');
-  try {
-    fs.readSync(fd, header, 0, 9, 0);
-  } finally {
-    fs.closeSync(fd);
-  }
-  const version = encryptedBundleVersion(header);
+  const version = encryptedBundleVersion(readBundleHeader(bundlePath));
   if (version !== null) return version === STREAM_FORMAT_VERSION ? 'v2' : 'v1';
-  const found: { text: string | null } = { text: null };
   try {
-    await tarList({
-      file: bundlePath,
-      filter: (p) => p === 'manifest.json',
-      onReadEntry: (entry) => {
-        const chunks: Buffer[] = [];
-        entry.on('data', (c: Buffer) => chunks.push(c));
-        entry.on('end', () => {
-          found.text = Buffer.concat(chunks).toString('utf-8');
-        });
-      },
-    });
-  } catch {
-    return 'unknown';
-  }
-  if (found.text === null) return 'unknown';
-  try {
-    const parsed = JSON.parse(found.text) as { format?: unknown; manifestVersion?: unknown };
+    const text = await readBundleManifest(bundlePath);
+    if (text === null) return 'unknown';
+    const parsed = JSON.parse(text) as { format?: unknown; manifestVersion?: unknown };
     if (parsed.format === 'cleo-portable-bundle') return 'v2';
     if (typeof parsed.manifestVersion === 'string' && parsed.manifestVersion.startsWith('1.')) {
       return 'v1';
@@ -229,6 +224,40 @@ export async function detectBundleFormat(bundlePath: string): Promise<'v1' | 'v2
     return 'unknown';
   }
   return 'unknown';
+}
+
+/** Stream through the archive, retaining only the root manifest. Never extract payload files. */
+export async function readBundleManifest(
+  file: string,
+  maxBytes = Infinity,
+): Promise<string | null> {
+  let found = false;
+  let tooLarge = false;
+  const chunks: Buffer[] = [];
+  await tarList({
+    file,
+    // The inflater can expand a whole compressed read before the entry filter runs.
+    maxReadSize: 64 * 1024,
+    filter: (name) => name === 'manifest.json' || name === './manifest.json',
+    onReadEntry: (entry) => {
+      if (entry.type !== 'File' && entry.type !== 'OldFile') return;
+      found = true;
+      chunks.length = 0;
+      if (entry.size > maxBytes) {
+        tooLarge = true;
+        return;
+      }
+      entry.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    },
+  });
+  if (tooLarge) {
+    // @sync-invariant none:input-shape Reject the oversized manifest before any store writes.
+    throw new PortableBundleError(
+      'E_BUNDLE_FORMAT',
+      `Bundle manifest exceeds the inspection size limit of ${maxBytes} bytes.`,
+    );
+  }
+  return found ? Buffer.concat(chunks).toString('utf8') : null;
 }
 
 function invalidPlacement(): never {
