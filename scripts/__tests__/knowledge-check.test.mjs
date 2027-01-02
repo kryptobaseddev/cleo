@@ -100,7 +100,7 @@ describe('T16857 AC4: the checker', () => {
     const report = await checkCandidate(FOLDER, { set: tiny(), limits: FEW });
     expect(report.error).toBe(undefined);
     expect(report.failed).toEqual([]);
-    expect(ability(report, 'not supported')).toEqual(['view', 'stale']);
+    expect(ability(report, 'not supported')).toEqual(['view', 'recover', 'stale']);
     const { one_save: save, packed_bytes: packed } = report.sizes;
     expect(save.bytes_written_told).toBeLessThan(packed / 2);
     expect(save.bytes_changed_in_store).toBeLessThan(packed / 2);

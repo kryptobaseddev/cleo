@@ -498,7 +498,10 @@ async function textsOf(reference, files, prompts, secret) {
 /** Lets the chooser choose for the one question of each prompt, at each of its moments. */
 async function chooseFor(prompts, name, files, limit, phrasings, secret) {
   const asked = prompts.flatMap(({ reader, views, rewrite, questions: [{ text: question }] }) =>
-    views.map((at) => ({ reader, at, question, searches: rewrite?.flatMap((one) => one.searches) })),
+    views.map((at) => {
+      const searches = rewrite?.flatMap((one) => one.searches);
+      return { reader, at, question, searches };
+    }),
   );
   const names = await chosenBy(name, files, asked, limit, phrasings).catch((error) => {
     throw secret ? new Error('the chooser failed') : error;

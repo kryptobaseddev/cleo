@@ -272,7 +272,7 @@ async function checkChooser(chooser, { records, files }) {
   );
   const without = (names) =>
     Object.fromEntries(
-      Object.entries(phrasings).filter(([name]) => !names.has(name.slice(0, name.lastIndexOf('@')))),
+      Object.entries(phrasings).filter(([name]) => !names.has(name.split('@')[0])),
     );
   /** Only those of revisions that this reader may see at this moment. */
   const allowedBy = (query) => {

@@ -415,9 +415,8 @@ describe('T16857: one question at a time', () => {
     const systems = linesOf(join(folder, 'calls.jsonl'))
       .slice(0, 6)
       .map(({ args: sent }) => sent[sent.indexOf('--system-prompt') + 1]);
-    expect(systems.map((system) => / manifests /.test(system))).toEqual(
-      [false, true, false, true, false, true],
-    );
+    const hasWords = systems.map((system) => / manifests /.test(system));
+    expect(hasWords).toEqual([false, true, false, true, false, true]);
     const row = lines.at(-1).summary.find(({ view, kind }) => view === 'prose' && kind === 'all');
     expect(row).toMatchObject({ words: 'both', calls: 3 * row.of, calls_for_searches: 2 * row.of });
     const spent = { input: 115 * row.of, cached_input: 100 * row.of, output: 7 * row.of };
@@ -453,7 +452,8 @@ describe('T16857: one question at a time', () => {
     expect(existsSync(join(folder, 'calls.jsonl'))).toBe(false);
     expect(write('--model', 'error', '--max-calls', String(notes.length)).status).toBe(1);
     expect([existsSync(file), existsSync(file + '.part')]).toEqual([false, true]);
-    expect(write('--model', 'right', '--max-calls', String(notes.length)).stderr).toContain('another run');
+    const all = String(notes.length);
+    expect(write('--model', 'right', '--max-calls', all).stderr).toContain('another run');
     rmSync(file + '.part');
     rmSync(join(folder, 'calls.jsonl'));
     const { stdout, status } = write('--model', 'right', '--max-calls', String(notes.length));
@@ -461,7 +461,8 @@ describe('T16857: one question at a time', () => {
     const sent = linesOf(join(folder, 'calls.jsonl')).map(({ prompt }) => prompt);
     expect(sent).toEqual(notes.map(({ note }) => note));
     const report = JSON.parse(stdout);
-    expect(report).toMatchObject({ calls: notes.length, not_json: 0, sha256: sha256(readFileSync(file)) });
+    const digest = sha256(readFileSync(file));
+    expect(report).toMatchObject({ calls: notes.length, not_json: 0, sha256: digest });
     const args = ['--view', 'prose', '--choose', 'bm25', '--phrasings', file];
     const row = real('right', 'phrased', ...args)
       .lines.at(-1)
