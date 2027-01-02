@@ -4,23 +4,138 @@
 //! signs than Git's (`{a,b}`) and fewer classes (`[[:alpha:]]`). So each line is
 //! written again in a form that means to the matcher what it means to Git.
 
-use std::fs;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
+use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use rayon::prelude::*;
 
-/// Reads an ignore file. One that cannot be read has no rules.
-pub(crate) fn read(folder: &Path, file: &Path, ignore_case: bool) -> Gitignore {
-    let mut builder = GitignoreBuilder::new(folder);
-    let _ = builder.case_insensitive(ignore_case);
-    let bytes = fs::read(file).unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
-    for line in text.trim_start_matches('\u{FEFF}').lines() {
-        if let Some(line) = translate(line) {
-            let _ = builder.add_line(Some(file.to_path_buf()), &line);
-        }
+/// Largest ignore file that is read. Those of people hold some hundred lines.
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Time to build the rules of one file.
+const MAX_TIME: Duration = Duration::from_secs(20);
+/// So many rules are built together. All of a large file at once pass the limit
+/// of the matcher.
+const PART: usize = 1_000;
+
+/// The rules of one ignore file.
+pub(crate) enum Rules {
+    /// In the order of the file. A later rule wins over an earlier one.
+    Known(Vec<Gitignore>),
+    /// There are rules, and nobody knows what they say: each path counts as
+    /// ignored, so that nothing is taken in by mistake.
+    Unknown,
+}
+
+impl Rules {
+    /// Asks for a path: `Some(true)` ignores it, `Some(false)` keeps it.
+    pub(crate) fn decide(&self, path: &Path, is_folder: bool) -> Option<bool> {
+        let Self::Known(parts) = self else {
+            return Some(true);
+        };
+        parts
+            .iter()
+            .rev()
+            .find_map(|part| match part.matched(path, is_folder) {
+                Match::None => None,
+                Match::Ignore(_) => Some(true),
+                Match::Whitelist(_) => Some(false),
+            })
     }
-    builder.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// Reads an ignore file. The second value says what is wrong with it.
+pub(crate) fn read(
+    folder: &Path,
+    file: &Path,
+    ignore_case: bool,
+    is_over: &(dyn Fn() -> bool + Sync),
+) -> (Rules, Option<String>) {
+    let bytes = match read_whole(file) {
+        Ok(bytes) => bytes,
+        Err(error) => return (Rules::Unknown, Some(format!("it cannot be read: {error}"))),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<(usize, String)> = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .enumerate()
+        .filter_map(|(at, line)| Some((at + 1, translate(line)?)))
+        .collect();
+    let start = Instant::now();
+    let is_late = || start.elapsed() >= MAX_TIME || is_over();
+    let parts: Vec<Option<Built>> = lines
+        .par_chunks(PART)
+        .map(|lines| {
+            let mut built = Built::default();
+            build(folder, ignore_case, lines, &is_late, &mut built).then_some(built)
+        })
+        .collect();
+    let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+        let reason = format!("its rules took longer than {} s", MAX_TIME.as_secs());
+        return (Rules::Unknown, Some(reason));
+    };
+    let bad: Vec<usize> = parts.iter().flat_map(|part| part.bad.clone()).collect();
+    let problem = bad.first().map(|first| {
+        format!(
+            "{} of its rules cannot be used, the first in line {first}; the others are",
+            bad.len()
+        )
+    });
+    let rules = parts.into_iter().flat_map(|part| part.rules).collect();
+    (Rules::Known(rules), problem)
+}
+
+fn read_whole(file: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(file)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        let reason = format!("it is larger than {MAX_BYTES} bytes");
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, reason));
+    }
+    Ok(bytes)
+}
+
+#[derive(Default)]
+struct Built {
+    rules: Vec<Gitignore>,
+    /// Lines that the matcher does not take.
+    bad: Vec<usize>,
+}
+
+/// Builds lines, in halves when they are too many together. `false` when the time
+/// is over.
+fn build(
+    folder: &Path,
+    ignore_case: bool,
+    lines: &[(usize, String)],
+    is_late: &dyn Fn() -> bool,
+    built: &mut Built,
+) -> bool {
+    if is_late() {
+        return false;
+    }
+    let mut builder = GitignoreBuilder::new(folder);
+    let is_taken = builder.case_insensitive(ignore_case).is_ok()
+        && lines
+            .iter()
+            .all(|(_, line)| builder.add_line(None, line).is_ok());
+    if is_taken && let Ok(rules) = builder.build() {
+        built.rules.push(rules);
+        return true;
+    }
+    if let [(number, _)] = lines {
+        built.bad.push(*number);
+        return true;
+    }
+    let (first, second) = lines.split_at(lines.len() / 2);
+    build(folder, ignore_case, first, is_late, built)
+        && build(folder, ignore_case, second, is_late, built)
 }
 
 /// Writes a line for the matcher. `None` when Git matches nothing with it.
