@@ -1257,6 +1257,26 @@ impl<'s> Resolver<'s> {
                 _ => break,
             }
         }
+        // A file that `#[path]` brings in looks like the first of a crate. The
+        // real one stands above it.
+        let path = self.index.path(self.modules[at as usize].file);
+        let is_first = ["lib.rs", "main.rs", "build.rs"]
+            .iter()
+            .any(|name| path.ends_with(name))
+            || path.contains("/bin/");
+        if is_first {
+            return at;
+        }
+        let mut here = folder(path);
+        while !here.is_empty() {
+            let names = ["lib.rs", "main.rs"].iter();
+            let mut files = names.filter_map(|name| self.index.file_at(&format!("{here}/{name}")));
+            let found = files.find_map(|file| self.file_modules.get(&file));
+            if let Some(found) = found {
+                return *found;
+            }
+            here = folder(here);
+        }
         at
     }
 
@@ -1417,7 +1437,7 @@ impl<'s> Resolver<'s> {
             Want::Type => is_type(kind) || (group == Group::Ruby && is_space(kind)),
             Want::Macro => kind == SymbolKind::Macro,
             Want::Space => !is_function(kind) && !has_no_value,
-            Want::Value => !has_no_value && !(is_apart && is_function(kind)),
+            Want::Value => !has_no_value && (!is_apart || !is_function(kind)),
             Want::Call => !has_no_value && !is_space(kind) && (!is_apart || is_function(kind)),
         }
     }

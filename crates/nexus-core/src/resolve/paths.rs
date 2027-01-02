@@ -205,6 +205,16 @@ impl Paths {
         };
         for one in extended {
             let Some(above) = self.setting_at(index, &here, one) else {
+                // SvelteKit writes this file when it builds. By its documentation
+                // `$lib` is always the folder `src/lib`.
+                if one.ends_with(".svelte-kit/tsconfig.json") {
+                    let lib = join(&here, "src/lib").unwrap_or_default();
+                    compiler.paths = vec![
+                        ("$lib".to_owned(), vec![lib.clone()]),
+                        ("$lib/*".to_owned(), vec![format!("{lib}/*")]),
+                    ];
+                    continue;
+                }
                 // One of an outside package says nothing about own paths.
                 if one.starts_with('.') {
                     self.gap(

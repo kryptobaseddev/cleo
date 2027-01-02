@@ -7,13 +7,14 @@
 //! system has not in memory yet, so speeds are taken from the fastest. Two more
 //! scans use the cache and show what a run costs when nothing changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::Path;
 use std::time::Instant;
 
 use nexus_core::{
-    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, resolve, scan,
+    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, SymbolKind,
+    resolve, scan,
 };
 
 type Counts = BTreeMap<String, usize>;
@@ -138,6 +139,7 @@ fn resolved(
     let sum = |count: fn(&nexus_core::Counts) -> u32| -> u64 {
         graph.counts.iter().map(|one| u64::from(count(one))).sum()
     };
+    let (functions, unsure) = named_functions(scan, &graph);
     let report = serde_json::json!({
         "ms": times,
         "nodes": graph.nodes.len(),
@@ -155,30 +157,29 @@ fn resolved(
         "dynamic": sum(|one| one.dynamic),
         "unknown": sum(|one| one.unknown),
         "gaps": graph.gaps,
-        "samples": samples(scan, &graph),
+        "exportedFunctions": functions,
+        "exportedFunctionsWithOpenName": unsure,
     });
     Ok((report, peak))
 }
 
-/// TEMPORARY: places to look at.
-fn samples(scan: &ScanResult, graph: &Graph) -> BTreeMap<String, Vec<String>> {
-    let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for one in &graph.open {
-        let path = &scan.files[one.file as usize].path;
-        if path.starts_with("packages/nexus/") || path == "packages/contracts/src/graph.ts" {
-            continue;
-        }
-        let reason = format!("{:?} {:?}", one.reason, one.relation);
-        let count = seen.entry(reason.clone()).or_default();
-        *count += 1;
-        let list = all.entry(reason).or_default();
-        if *count % 97 == 1 && list.len() < 25 {
-            let name = &graph.names[one.name as usize];
-            list.push(format!("{path}:{} {name}", one.place.line));
-        }
-    }
-    all
+/// Counts functions that other files can use, and how many of them have a name
+/// that an open reference has too. Only for the others can "nobody" be said.
+fn named_functions(scan: &ScanResult, graph: &Graph) -> (usize, usize) {
+    let open: BTreeSet<&str> = graph
+        .open
+        .iter()
+        .map(|one| &*graph.names[one.name as usize])
+        .collect();
+    let facts = scan.files.iter().filter_map(|file| file.facts.as_ref());
+    let names = facts.flat_map(|facts| {
+        let all = facts.symbols.iter();
+        let functions = all.filter(|one| one.exported && one.kind == SymbolKind::Function);
+        functions.map(|one| facts.name(one.name))
+    });
+    names.fold((0, 0), |(all, unsure), name| {
+        (all + 1, unsure + usize::from(open.contains(name)))
+    })
 }
 
 /// The word that a value has in JSON.

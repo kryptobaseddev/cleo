@@ -806,7 +806,7 @@ fn scope_of<'t>(cx: &mut Context<'t>, node: Node<'t>) -> Chain {
         _ => cx.text(path),
     };
     if is_path(text) {
-        cx.path_chain(text)
+        cx.path_chain(text).of_space()
     } else {
         Context::expression_chain()
     }

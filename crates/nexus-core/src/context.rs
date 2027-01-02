@@ -61,6 +61,8 @@ pub(crate) enum Root<'t> {
     Name(&'t str),
     /// `this`, `self` or `super`, with the word as written.
     Own(&'t str),
+    /// A module that is brought in on the spot: `require('a').b`.
+    Module(&'t str, ImportKind),
 }
 
 /// A type hint before its name has a number.
@@ -172,6 +174,7 @@ struct Declared {
 #[derive(Clone, Copy)]
 enum Start {
     Name(NameId),
+    Import(u32),
     Own,
     Expression,
 }
@@ -213,6 +216,18 @@ struct Reference {
 pub(crate) struct Chain {
     start: Start,
     receiver: Receiver,
+    /// Written with `::`, so the first name is no variable.
+    is_space: bool,
+}
+
+impl Chain {
+    /// Marks a chain that is written with `::`.
+    pub(crate) fn of_space(self) -> Self {
+        Self {
+            is_space: true,
+            ..self
+        }
+    }
 }
 
 /// Comments and decorators that wait for the declaration below them.
@@ -1088,6 +1103,12 @@ impl<'t> Context<'t> {
                     steps.push(text);
                     break Start::Own;
                 }
+                Some(Root::Module(source, kind)) => {
+                    self.handle(node);
+                    steps.push("import");
+                    let (source, whole) = (self.name(source), self.name("*"));
+                    break Start::Import(self.import(kind, source, Some(whole), None, node));
+                }
                 None => {}
             }
             match language.member(self, node) {
@@ -1118,6 +1139,7 @@ impl<'t> Context<'t> {
                 path,
                 type_hint: self.interned_hint(hint),
             },
+            is_space: false,
         }
     }
 
@@ -1139,6 +1161,7 @@ impl<'t> Context<'t> {
                 path,
                 type_hint: None,
             },
+            is_space: false,
         }
     }
 
@@ -1151,6 +1174,7 @@ impl<'t> Context<'t> {
                 path,
                 type_hint: None,
             },
+            is_space: false,
         }
     }
 
@@ -1169,6 +1193,7 @@ impl<'t> Context<'t> {
                 path: None,
                 type_hint: None,
             },
+            is_space: false,
         }
     }
 
@@ -1191,6 +1216,11 @@ impl<'t> Context<'t> {
             self.call(name, form, chain, arguments, node);
         } else {
             let chain = self.path_chain(before);
+            let chain = if path[before.len()..].starts_with(':') {
+                chain.of_space()
+            } else {
+                chain
+            };
             self.call(name, form, Some(chain), arguments, node);
         }
     }
@@ -1253,6 +1283,7 @@ impl<'t> Context<'t> {
             return;
         }
         let wanted = match (&chain, form) {
+            (Some(chain), _) if chain.is_space => meaning::TYPE,
             (Some(_), _) => meaning::VALUE | meaning::TYPE,
             (None, _) => meaning::CALL,
         };
@@ -1270,10 +1301,10 @@ impl<'t> Context<'t> {
         if name.is_empty() {
             return;
         }
-        let wanted = if chain.is_some() {
-            meaning::VALUE | meaning::TYPE
-        } else {
-            meaning::VALUE
+        let wanted = match &chain {
+            Some(chain) if chain.is_space => meaning::TYPE,
+            Some(_) => meaning::VALUE | meaning::TYPE,
+            None => meaning::VALUE,
         };
         let name = self.name(name);
         self.refer(Use::Access { mode }, name, chain, wanted, node);
@@ -1731,10 +1762,11 @@ impl<'t> Context<'t> {
             Start::Name(first) => self.look_up(scope, first, wanted, from, sequential),
             Start::Own if this != NONE => (self.own_type(this), None),
             Start::Own => (Binding::Unbound, None),
+            Start::Import(at) => (Binding::Import(at), None),
             Start::Expression => (Binding::Expression, None),
         };
         let binding = match (binding, receiver.and_then(|receiver| receiver.path)) {
-            (Binding::Import(at), Some(path)) => {
+            (Binding::Import(at), Some(path)) if matches!(start, Start::Name(_)) => {
                 Binding::Import(self.nearest_import(at, path, name))
             }
             (binding, _) => binding,

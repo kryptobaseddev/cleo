@@ -218,6 +218,75 @@ api.inner.go();
 }
 
 #[test]
+fn modules_that_are_brought_in_on_the_spot_are_followed() {
+    let all = resolved(&[
+        (
+            "a.ts",
+            "export function run() {}\nexport class Box { open() {} }\n",
+        ),
+        (
+            "b.cjs",
+            "const make = require('./c.cjs').make;\nrequire('./c.cjs').make();\n",
+        ),
+        ("c.cjs", "exports.make = function () {};\n"),
+        (
+            "main.ts",
+            "async function main() {
+  (await import('./a')).run();
+  new (await import('./a')).Box();
+}
+",
+        ),
+        (
+            "web/tsconfig.json",
+            r#"{"extends":"./.svelte-kit/tsconfig.json"}"#,
+        ),
+        ("web/src/lib/x.ts", "export const x = 1;\n"),
+        (
+            "web/src/a.ts",
+            "import { x } from '$lib/x';\nexport const y = x;\n",
+        ),
+    ]);
+    assert_has(
+        &all.edges(),
+        &[
+            "main.ts::main calls a.ts::run 90",
+            "main.ts::main calls a.ts::Box 90",
+            "b.cjs calls c.cjs::make 90",
+            "b.cjs accesses c.cjs::make 90",
+            "web/src/a.ts accesses web/src/lib/x.ts::x 90",
+        ],
+    );
+    assert!(all.open().is_empty() && all.graph.gaps.is_empty());
+}
+
+#[test]
+fn a_variable_is_no_module_in_rust() {
+    let all = resolved(&[
+        (
+            "src/lib.rs",
+            "mod dog;\n#[path = \"own_tests.rs\"]\nmod tests;\n",
+        ),
+        (
+            "src/dog.rs",
+            "pub struct Dog;\nimpl Dog { pub fn new() -> Self { Dog } pub fn run(&self) {} }\npub fn run() {}\n",
+        ),
+        (
+            "src/own_tests.rs",
+            "use crate::dog::{self, Dog};\nfn a() { let dog = Dog::new(); dog::run(); dog.run(); }\n",
+        ),
+    ]);
+    assert_has(
+        &all.edges(),
+        &[
+            "src/own_tests.rs::a calls src/dog.rs::run 90",
+            "src/own_tests.rs::a calls src/dog.rs::Dog.run 80",
+        ],
+    );
+    assert!(all.open().is_empty(), "{:#?}", all.open());
+}
+
+#[test]
 fn circles_end() {
     let all = resolved(&[
         (

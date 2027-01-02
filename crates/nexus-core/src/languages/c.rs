@@ -185,7 +185,7 @@ fn enter<'t>(
                 && is_path(text)
                 && let Some((before, name)) = text.rsplit_once("::")
             {
-                let chain = cx.path_chain(before);
+                let chain = cx.path_chain(before).of_space();
                 cx.access(name, Some(chain), AccessMode::Read, node);
             }
             return Step::Skip;

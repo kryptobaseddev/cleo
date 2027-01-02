@@ -189,6 +189,10 @@ impl Extract for JavaScript {
         match cx.kind(node) {
             K::Identifier => Some(Root::Name(cx.text(node))),
             K::This | K::Super => Some(Root::Own(cx.text(node))),
+            K::CallExpression => {
+                let (source, kind) = required(cx, node)?;
+                Some(Root::Module(source, kind))
+            }
             _ => None,
         }
     }
@@ -1251,10 +1255,12 @@ fn call<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
     };
     if let Some((module, kind)) = required(cx, node) {
         cx.handle(function);
-        // With a name in front, the declaration has read it already.
-        let has_name = cx
-            .level_above(WRAPPERS)
-            .is_some_and(|(_, level)| level.kind == K::VariableDeclarator);
+        // With a name in front, the declaration has read it already, and with
+        // one behind it the chain.
+        let has_name = cx.is_handled(node)
+            || cx
+                .level_above(WRAPPERS)
+                .is_some_and(|(_, level)| level.kind == K::VariableDeclarator);
         if !has_name {
             let source = cx.name(module);
             let whole = cx.name("*");
