@@ -17,26 +17,27 @@
  * @task T13100
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { hostname, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { inspect } from 'node:util';
 import type { DeviceCertificateRecord } from '@cleocode/contracts/cloud';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { generateEd25519, generateX25519, sealTo, verifyEd25519 } from '../crypto.js';
+import { generateEd25519, generateX25519, sealTo, signEd25519, verifyEd25519 } from '../crypto.js';
 import type { FetchLike } from '../http.js';
 import { NexusError } from '../http.js';
 import { masterKeyVerifier } from '../keys.js';
-import { NexusAccountError } from '../nexus-auth.js';
+import { getNexusAccountStatus, NexusAccountError } from '../nexus-auth.js';
 import type { NexusTokenStore } from '../nexus-credentials.js';
 import { FileNexusTokenStore } from '../nexus-credentials.js';
 import {
@@ -53,6 +54,12 @@ import {
   NexusDeviceStore,
   NexusDeviceStoreError,
 } from '../nexus-device.js';
+import {
+  applyNexusDeviceSplitEvent,
+  nexusDeviceSplitKeyFingerprint,
+  prepareNexusDeviceSplit,
+  redactNexusDeviceSplit,
+} from '../nexus-device-split.js';
 import {
   defaultNexusDeviceName,
   ensureNexusDeviceCredential,
@@ -81,6 +88,12 @@ interface ServerDevice {
   sig: string;
   name: string;
   revoked: boolean;
+  /** A session signed the device out (E11); a new enrolment signs it in again. */
+  signedOut: boolean;
+  /** Set when a session ended the device by id (tests that flip `revoked` by hand leave it unset). */
+  endedBySession?: 'sign-out' | 'revoke';
+  /** Time of the latest E1 for this device: strictly increasing per enrolment. */
+  signedInAt: string;
 }
 
 interface ServerCred {
@@ -91,6 +104,24 @@ interface ServerCred {
   live: boolean;
   profile: 'device' | 'read-only';
   scopes: string[];
+  /** Why the server revoked it; `null` while live or when a test killed it by hand. */
+  revokedReason: 'reenrolled' | 'rotated' | null;
+}
+
+/** An E1 needs a device-flow session younger than this (production: 15 minutes). */
+const ENROL_SESSION_MAX_AGE_MS = 15 * 60_000;
+
+/** Days a device credential may sit idle (the `idleExpiryDays` E1 reports). */
+const IDLE_EXPIRY_DAYS = 90;
+
+/**
+ * A key as `GET /v1/devices/:deviceId` reports it: `SHA256:` and the unpadded
+ * base64 digest of the raw public key, the form ssh-keygen prints (the
+ * server's `keyFingerprint`, services/device-detail.ts).
+ */
+function keyFingerprint(publicKeyBase64: string): string {
+  const digest = createHash('sha256').update(Buffer.from(publicKeyBase64, 'base64'));
+  return `SHA256:${digest.digest('base64').replace(/=+$/, '')}`;
 }
 
 interface Call {
@@ -147,7 +178,10 @@ function serverUuid(): string {
 }
 
 class MockNexus {
-  readonly sessions = new Map<string, { userId: string; exempt: boolean }>();
+  readonly sessions = new Map<
+    string,
+    { userId: string; exempt: boolean; deviceFlow: boolean; startedAt: number }
+  >();
   /** Exempt sessions an E1 consumed: a later E1 with one gets 401 `session-used` (v2.12). */
   readonly consumed = new Set<string>();
   /** The device-code `verification_uri` (must sit under the API's web host). */
@@ -166,6 +200,20 @@ class MockNexus {
   whoamiDeviceStatus: number | null = null;
   /** Re-enrolment revokes older credentials (the contract); off to force "both live". */
   revokeOnReenrol = true;
+  /** E1 calls (1-based) whose answer is lost AFTER the server committed. */
+  readonly dropEnrolAnswers = new Set<number>();
+  /** E1 refuses a session OLDER than this (exactly this old still passes); `null` turns it off. */
+  enrolSessionMaxAgeMs: number | null = ENROL_SESSION_MAX_AGE_MS;
+  /**
+   * Commit the next two E1 calls in the REVERSE of their send order: the
+   * first one sent waits until the second has committed. The server orders
+   * nothing between two E1s, so the first sent can commit last and revoke
+   * the credential of the one sent after it.
+   */
+  commitNextTwoEnrolsInReverse = false;
+  private reverseGate: { promise: Promise<void>; resolve: () => void } | null = null;
+  /** The clock session age is judged on; replace it to age a session. */
+  time: () => number = () => this.clock;
   /** The escrowed account master key (cleo-nexus T082), or `null` before the first device escrows one. */
   escrow: { mk: Buffer; keyVersion: number; verifier: string } | null = null;
   /** `false` plays a server older than key escrow: its escrow routes answer "route not found" (T13049). */
@@ -186,10 +234,13 @@ class MockNexus {
     return new Date(this.clock).toISOString();
   }
 
-  /** Mint a bearer session for the user. */
-  session(exempt = false): string {
+  /**
+   * Mint a bearer session for the user: a device-flow one unless `deviceFlow`
+   * is false. E1 accepts a device-flow session or an exempt v1 session.
+   */
+  session(exempt = false, deviceFlow = true): string {
     const token = `sess_${randomBytes(16).toString('hex')}`;
-    this.sessions.set(token, { userId: USER, exempt });
+    this.sessions.set(token, { userId: USER, exempt, deviceFlow, startedAt: this.time() });
     return token;
   }
 
@@ -235,11 +286,20 @@ class MockNexus {
         return this.whoami(auth);
       case '/v1/devices/enroll':
         return this.enrol(auth, body ?? {});
-      default:
+      default: {
+        const method = init?.method ?? 'GET';
+        const byId = /^\/v1\/devices\/([^/]+)(\/sign-out)?$/.exec(u.pathname);
+        const id = decodeURIComponent(byId?.[1] ?? '');
+        // `self`, `trust` and `enroll` are routes of their own.
+        if (byId && !['self', 'trust', 'enroll'].includes(id)) {
+          if (method === 'GET' && !byId[2]) return this.deviceLookup(auth, id);
+          if (method === 'POST' && byId[2]) return this.endBySession(auth, id, 'sign-out');
+          if (method === 'DELETE' && !byId[2]) return this.endBySession(auth, id, 'revoke');
+        }
         return (
-          (await this.accountKeys(init?.method ?? 'GET', u.pathname, auth, body ?? {})) ??
-          fail(404, 'E_NOT_FOUND')
+          (await this.accountKeys(method, u.pathname, auth, body ?? {})) ?? fail(404, 'E_NOT_FOUND')
         );
+      }
     }
   };
 
@@ -345,6 +405,81 @@ class MockNexus {
     return ok({ deviceId: id, keyVersion: record.keyVersion });
   }
 
+  /** The caller's session, or the refusal a session-only route gives (403 `session-required` to a device). */
+  private sessionOnly(auth: string): { userId: string } | Response {
+    const session = this.sessions.get(auth);
+    if (session) return session;
+    return this.creds.some((c) => c.token === auth)
+      ? fail(403, 'E_FORBIDDEN', 'session-required')
+      : fail(401, 'E_UNAUTHENTICATED', 'invalid');
+  }
+
+  /**
+   * `GET /v1/devices/:deviceId` (session only): the server's nested
+   * `deviceDetail`. `keys.signing` / `keys.encryption` are fingerprints,
+   * `access` is the current credential's `{ profile, scopes, signedInAt,
+   * idleExpiresAt }` or `null` when the device is not signed in, and no
+   * credential id or token appears. PLACEHOLDERS: the rest of the server's
+   * answer (`device.arch`, `host`, `projects`, `revocations`, `streams`,
+   * `leases`, ...) is left out or empty, and `idleExpiresAt` counts from
+   * `signedInAt` (the server counts from the credential's last use).
+   */
+  private deviceLookup(auth: string, deviceId: string): Response {
+    const session = this.sessionOnly(auth);
+    if (session instanceof Response) return session;
+    const device = this.devices.get(deviceId);
+    if (!device || device.userId !== session.userId) return fail(404, 'E_NOT_FOUND');
+    const state = device.revoked ? 'revoked' : device.signedOut ? 'signed-out' : 'active';
+    const current = this.creds.filter((c) => c.deviceId === deviceId && c.live).at(-1);
+    const signedIn = state === 'active' && current;
+    return ok({
+      device: {
+        deviceId,
+        name: device.name,
+        state,
+        profile: signedIn ? current.profile : null,
+        current: false,
+        host: null,
+        credentialClashAt: null,
+      },
+      access: signedIn
+        ? {
+            profile: current.profile,
+            scopes: current.scopes,
+            signedInAt: current.createdAt,
+            idleExpiresAt: new Date(
+              Date.parse(current.createdAt) + IDLE_EXPIRY_DAYS * 86_400_000,
+            ).toISOString(),
+          }
+        : null,
+      keys: {
+        signing: keyFingerprint(device.sig),
+        encryption: keyFingerprint(device.enc),
+        grant: null,
+      },
+      revocations: [],
+      streams: [],
+      streamsTruncated: false,
+      leases: [],
+    });
+  }
+
+  /**
+   * E11 `POST /v1/devices/:deviceId/sign-out` and `DELETE /v1/devices/:deviceId`
+   * (session only): the owner ends ANY of their devices by id, with no
+   * credential of that device. PLACEHOLDER: the revoke answer's shape.
+   */
+  private endBySession(auth: string, deviceId: string, how: 'sign-out' | 'revoke'): Response {
+    const session = this.sessionOnly(auth);
+    if (session instanceof Response) return session;
+    const device = this.devices.get(deviceId);
+    if (!device || device.userId !== session.userId) return fail(404, 'E_NOT_FOUND');
+    if (how === 'revoke') device.revoked = true;
+    else device.signedOut = true;
+    device.endedBySession = how;
+    return ok({ deviceId, state: how === 'revoke' ? 'revoked' : 'signed-out' });
+  }
+
   private whoami(auth: string): Response {
     const session = this.sessions.get(auth);
     const org = { id: 'o-1', name: 'Personal', slug: 'dev', role: 'owner', personal: true };
@@ -354,30 +489,82 @@ class MockNexus {
         serverTime: new Date(this.clock).toISOString(),
         user,
         organizations: [org],
-        credential: { kind: 'session', credentialId: null, profile: null, scopes: SCOPES_DEVICE },
+        entitlement: null,
+        // A session caller: no credential id, profile or times (the server's credentialInfo).
+        credential: {
+          kind: 'session',
+          credentialId: null,
+          profile: null,
+          scopes: SCOPES_DEVICE,
+          createdAt: null,
+          lastUsedAt: null,
+          idleExpiresAt: null,
+        },
         device: null,
       });
     }
     const cred = this.creds.find((c) => c.token === auth);
     if (!cred) return fail(401, 'E_UNAUTHENTICATED', 'invalid');
     if (this.whoamiDeviceStatus !== null) return fail(this.whoamiDeviceStatus, 'E_INTERNAL');
-    if (!cred.live) return fail(401, 'E_UNAUTHENTICATED', 'credential-revoked');
+    // The device's state first, when a session ended it: whatever its credentials say.
+    const ended = this.devices.get(cred.deviceId);
+    if (ended?.endedBySession === 'revoke') return fail(401, 'E_UNAUTHENTICATED', 'device-revoked');
+    if (ended?.signedOut) return fail(401, 'E_UNAUTHENTICATED', 'device-signed-out');
+    if (!cred.live) {
+      // Typed only when the server itself displaced it (a re-enrolment).
+      return json(401, {
+        success: false,
+        error: {
+          code: 'E_UNAUTHENTICATED',
+          message: 'credential-revoked',
+          requestId: 'r',
+          details: {
+            reason: 'credential-revoked',
+            ...(cred.revokedReason ? { revokedReason: cred.revokedReason } : {}),
+          },
+        },
+      });
+    }
     const device = this.devices.get(cred.deviceId);
     return ok({
       serverTime: new Date(this.clock).toISOString(),
       user,
       organizations: [org],
+      entitlement: null,
       credential: {
         kind: 'device',
         credentialId: cred.id,
         profile: cred.profile,
         scopes: cred.scopes,
+        createdAt: cred.createdAt,
+        lastUsedAt: null,
+        idleExpiresAt: new Date(
+          Date.parse(cred.createdAt) + IDLE_EXPIRY_DAYS * 86_400_000,
+        ).toISOString(),
       },
+      // The server's DeviceView of the caller: its public keys, never a fingerprint.
+      // PLACEHOLDERS: every value below `current` (the mock tracks none of them).
       device: {
         deviceId: cred.deviceId,
         name: device?.name ?? '?',
+        platform: null,
+        encryptionPublicKey: device?.enc ?? '',
+        signingPublicKey: device?.sig ?? '',
+        cliVersion: null,
+        createdAt: device?.signedInAt ?? cred.createdAt,
+        lastSeenAt: null,
+        revokedAt: null,
+        certificate: null,
+        certificateKeyVersion: null,
+        arch: null,
         state: 'active',
+        signedOutAt: null,
         profile: cred.profile,
+        current: true,
+        projects: 0,
+        replicas: 0,
+        lastSyncAt: null,
+        lastPresenceAt: null,
       },
     });
   }
@@ -390,6 +577,21 @@ class MockNexus {
     const session = this.sessions.get(auth);
     if (!session) {
       return fail(401, 'E_UNAUTHENTICATED', this.consumed.has(auth) ? 'session-used' : 'invalid');
+    }
+    // Freshness is judged on the session's age at handler entry, and any fresh
+    // device-flow session of the owner passes: not only the one an earlier E1
+    // used. PLACEHOLDER: `exempt` stands for the one-shot auto-upgrade path
+    // (a session older than the server's E1 deploy); the real server takes
+    // that path only for a stale session before a cutoff. A split never uses
+    // or consumes it.
+    if (!session.exempt) {
+      if (
+        this.enrolSessionMaxAgeMs !== null &&
+        this.time() - session.startedAt > this.enrolSessionMaxAgeMs
+      ) {
+        return fail(403, 'E_FORBIDDEN', 'session-not-fresh');
+      }
+      if (!session.deviceFlow) return fail(403, 'E_FORBIDDEN', 'device-flow-session-required');
     }
     const deviceId = String(body['deviceId']);
     const enc = String(body['encryptionPublicKey']);
@@ -414,6 +616,19 @@ class MockNexus {
     ) {
       return fail(400, 'E_VALIDATION', 'proof-invalid');
     }
+    // The token and the credential id exist before the server's transaction;
+    // the row locks and the issuance time come after. Two E1s are unordered.
+    let committedBeforeTheOther: (() => void) | null = null;
+    if (this.commitNextTwoEnrolsInReverse) {
+      if (this.reverseGate === null) {
+        this.reverseGate = deferred();
+        await this.reverseGate.promise;
+      } else {
+        committedBeforeTheOther = this.reverseGate.resolve;
+        this.reverseGate = null;
+        this.commitNextTwoEnrolsInReverse = false;
+      }
+    }
     const existing = this.devices.get(deviceId);
     if (existing && existing.userId !== session.userId) {
       return fail(409, 'E_CONFLICT', 'device-other-account');
@@ -423,26 +638,36 @@ class MockNexus {
       return fail(409, 'E_CONFLICT', 'device-keys-changed');
     }
     const created = !existing;
+    const createdAt = this.now();
     this.devices.set(deviceId, {
       userId: session.userId,
       enc,
       sig,
       name: String(body['name']),
       revoked: false,
+      signedOut: false,
+      signedInAt: createdAt,
     });
     if (this.revokeOnReenrol) {
-      for (const c of this.creds) if (c.deviceId === deviceId) c.live = false;
+      for (const c of this.creds) {
+        if (c.deviceId === deviceId && c.live) {
+          c.live = false;
+          c.revokedReason = 'reenrolled';
+        }
+      }
     }
     const cred: ServerCred = {
       id: serverUuid(),
       token: `cnx_d1_${randomBytes(32).toString('base64url')}`,
       deviceId,
-      createdAt: this.now(),
+      createdAt,
       live: true,
       profile,
       scopes: profile === 'read-only' ? SCOPES_DEVICE.slice(0, 3) : SCOPES_DEVICE,
+      revokedReason: null,
     };
     this.creds.push(cred);
+    committedBeforeTheOther?.();
     if (session.exempt) {
       this.sessions.delete(auth); // one shot (M2)
       this.consumed.add(auth);
@@ -463,7 +688,9 @@ class MockNexus {
       created ? 201 : 200,
     );
     const after = this.afterEnrol ? await this.afterEnrol(n, body) : undefined;
-    if (after === 'drop') throw new TypeError('fetch failed: connection reset');
+    if (after === 'drop' || this.dropEnrolAnswers.has(n)) {
+      throw new TypeError('fetch failed: connection reset');
+    }
     return after instanceof Response ? after : answer;
   }
 }
@@ -478,6 +705,7 @@ let sessions: FileNexusTokenStore;
 let savedHome: string | undefined;
 let savedFlag: string | undefined;
 let savedTestBearer: string | undefined;
+let holdHome: string | undefined;
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), 'nexus-enrol-'));
@@ -498,6 +726,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  if (holdHome !== undefined) {
+    rmSync(holdHome, { recursive: true, force: true });
+    holdHome = undefined;
+  }
   if (savedHome === undefined) delete process.env['CLEO_HOME'];
   else process.env['CLEO_HOME'] = savedHome;
   if (savedFlag === undefined) delete process.env[NEXUS_DEVICE_ENV];
@@ -1842,6 +2074,164 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     };
   }
 
+  it('a copied stale identity needs independent enrollment without retiring the active original', async () => {
+    const original = await loginToNexusDevice(flow());
+    const originalId = original.device?.deviceId ?? '-';
+    const copied = otherMachine('copied-home');
+    const firstEntry = (await devices.get(API, USER))?.unseal();
+    if (!firstEntry) throw new Error('missing synthetic original device');
+    await copied.devices.update((tx) => tx.set(API, USER, firstEntry));
+    const stale = (await copied.devices.get(API, USER))?.currentBearer() ?? '-';
+
+    // A's legitimate newer login retires the duplicated old credential.
+    const active = await loginToNexusDevice(flow());
+    const activeToken = await storedToken();
+    expect(active.device?.deviceId).toBe(originalId);
+    expect(stale).not.toBe(activeToken);
+    expect((await copied.devices.get(API, USER))?.deviceId).toBe(originalId);
+    const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+      headers: { Authorization: `Bearer ${stale}` },
+    });
+    expect(staleResponse.status).toBe(401);
+
+    // Existing safe baseline: a fresh isolated home, NOT a recovery command.
+    // Future copied-home recovery must preserve the same independent result
+    // while also retaining B's original local project and backup state.
+    const independent = otherMachine('independent-home');
+    const before = server.calls.length;
+    const recovered = await loginToNexusDevice(
+      flow({
+        deviceStore: independent.devices,
+        store: independent.sessions,
+        vaultState: new NexusVaultState(vaultFile(independent.home)),
+      }),
+    );
+    expect(recovered.device?.deviceId).not.toBe(originalId);
+    expect(server.live(originalId).map((c) => c.token)).toEqual([activeToken]);
+    expect(server.live(recovered.device?.deviceId ?? '-')).toHaveLength(1);
+    const calls = server.calls.slice(before);
+    const enrolls = calls.filter((c) => c.method === 'POST' && c.path === '/v1/devices/enroll');
+    expect(enrolls).toHaveLength(1);
+    const enrollment = enrolls[0];
+    if (!enrollment) throw new Error('missing independent enrollment request');
+    expect(enrollment.body?.['deviceId']).toBe(recovered.device?.deviceId);
+    // Step 8 signs out the NEW browser session, never either copied device credential.
+    // This is a required part of login, not old-device sign-out.
+    expect(
+      calls
+        .filter((c) => c.path.includes('sign-out'))
+        .map((c) => ({
+          method: c.method,
+          path: c.path,
+          isEnrollmentSession: c.auth === enrollment.auth,
+        })),
+    ).toEqual([{ method: 'POST', path: '/api/auth/sign-out', isEnrollmentSession: true }]);
+    expect(server.sessions.size).toBe(0);
+    expect(calls.some((c) => c.auth === stale || c.auth === activeToken)).toBe(false);
+    expect(server.devices.get(originalId)?.revoked).toBe(false);
+    expect(recovered.account).toMatchObject({
+      status: 'ready',
+      escrow: 'fetched',
+      certificate: 'new',
+    });
+    // Permit only the new enrollment, its browser-session disposal and its own certificate.
+    // No device-level sign-out/revocation, old escrow write, project binding or sync operation.
+    expect(
+      calls
+        .filter((c) => c.method !== 'GET' && !c.path.startsWith('/api/auth/device/'))
+        .map((c) => `${c.method} ${c.path}`),
+    ).toEqual([
+      'POST /v1/devices/enroll',
+      'POST /api/auth/sign-out',
+      `PUT /v1/devices/${recovered.device?.deviceId}/key`,
+    ]);
+    expect(calls.some((c) => /revoke|\/v1\/(projects|streams|blobs)/.test(c.path))).toBe(false);
+    expect((await copied.devices.get(API, USER))?.currentBearer()).toBe(stale);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'a copied-device hold fences reopened readers before auth or vault traffic',
+    async () => {
+      const original = await loginToNexusDevice(flow());
+      // vitest.setup.ts points HOME at a sandbox under the temp root, whose sticky
+      // world-writable ancestor (/tmp, mode 1777) the hold rightly refuses. The
+      // account record still names the real home: an owner-only directory there.
+      holdHome = mkdtempSync(join(realpathSync(userInfo().homedir), '.nexus-hold-enrol-test-'));
+      const copied = {
+        home: holdHome,
+        devices: new NexusDeviceStore(join(holdHome, 'nexus-device.json'), {
+          cleoHome: holdHome,
+          lockWaitMs: 10_000,
+        }),
+        sessions: new FileNexusTokenStore(join(holdHome, 'nexus-credentials.json')),
+      };
+      const entry = (await devices.get(API, USER))?.unseal();
+      if (!entry?.current) throw new Error('missing synthetic original');
+      await copied.devices.update((tx) => tx.set(API, USER, entry));
+      await loginToNexusDevice(flow());
+      const activeToken = await storedToken();
+      const staleResponse = await server.fetch(`${API}/v1/whoami`, {
+        headers: { Authorization: `Bearer ${entry.current.token}` },
+      });
+      expect(staleResponse.status).toBe(401);
+
+      const path = copied.devices.location;
+      const before = JSON.parse(readFileSync(path, 'utf-8'));
+      const expected = {
+        origin: API,
+        userId: USER,
+        deviceId: entry.deviceId,
+        credentialId: entry.current.credentialId,
+      };
+      const receiptStart = server.calls.length;
+      await copied.devices.holdForCopiedDeviceRecovery(expected);
+      const held = readFileSync(path, 'utf-8');
+      expect(JSON.parse(held)).toMatchObject({ version: 2, devices: before.devices });
+      // New store instances model separate processes re-reading durable state.
+      const reopened = new NexusDeviceStore(path, { cleoHome: copied.home });
+      await reopened.holdForCopiedDeviceRecovery(expected);
+      const opts = flow({ deviceStore: reopened, store: copied.sessions });
+      for (const call of [
+        () => reopened.get(API, USER),
+        () => reopened.list(),
+        () => reopened.update(() => undefined),
+        () => loginToNexusDevice(opts),
+        () => upgradeNexusSession(opts),
+        () => ensureNexusDeviceCredential(opts),
+        () => connectNexusVault(opts),
+      ]) {
+        await expect(call()).rejects.toMatchObject({ code: 'E_NEXUS_DEVICE_RECOVERY_HELD' });
+      }
+      // Even a leftover legacy session must not be probed by default status.
+      await copied.sessions.put(API, {
+        token: server.session(false),
+        tokenType: 'Bearer',
+        expiresAt: null,
+        user: { id: USER, email: EMAIL },
+        organization: null,
+      });
+      expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+      expect(reopened.listIdentityMetadata()).toMatchObject([{ deviceId: entry.deviceId }]);
+      // A damaged/missing marker must not revive any legacy session probe.
+      const heldFile = JSON.parse(held);
+      for (const invalid of [
+        JSON.stringify({ ...heldFile, copiedDeviceRecoveryHold: null }),
+        JSON.stringify({ version: 2, devices: heldFile.devices }),
+        '{damaged-json',
+      ]) {
+        writeFileSync(path, invalid, { mode: 0o600 });
+        expect(await getNexusAccountStatus(opts)).toMatchObject([{ state: 'unverified' }]);
+        expect(readFileSync(path, 'utf-8')).toBe(invalid);
+      }
+      writeFileSync(path, held, { mode: 0o600 });
+      expect(readFileSync(path, 'utf-8')).toBe(held);
+      expect(server.calls.slice(receiptStart)).toEqual([]);
+      expect(server.live(original.device?.deviceId ?? '-').map((c) => c.token)).toEqual([
+        activeToken,
+      ]);
+    },
+  );
+
   it('a fresh account: login mints and escrows the key and certifies the device; what push does first then writes nothing', async () => {
     const result = await loginToNexusDevice(flow());
     const deviceId = result.device?.deviceId ?? '-';
@@ -2096,5 +2486,568 @@ describe('loginToNexusDevice: account setup right after enrolment (onboarding A,
     const result = await loginToNexusDevice(flow({ readOnly: true }));
     expect(result.account?.status).toBe('skipped');
     expect(setupCalls()).toEqual([]);
+  });
+});
+
+// ---------- the fixture itself: what the split-device work relies on (T16823) ----------
+
+describe('MockNexus fixture: production E1 and revocation facts (T16823)', () => {
+  const DEVICE = '0198a1b2-0000-7000-8000-0000000005e1';
+
+  /** A raw E1 with a valid proof, outside the login flow. */
+  async function rawEnrol(
+    session: string,
+    deviceId: string,
+    keys: NexusDeviceKeys,
+    extra: Record<string, unknown> = {},
+  ): Promise<Response> {
+    const message = new TextEncoder().encode(
+      [
+        'cleo-nexus/device-enroll/v1',
+        USER,
+        deviceId,
+        Buffer.from(keys.encryption.publicKey, 'base64').toString('hex'),
+        Buffer.from(keys.signing.publicKey, 'base64').toString('hex'),
+        'device',
+      ].join('\n'),
+    );
+    const proof = signEd25519(
+      {
+        publicKey: Buffer.from(keys.signing.publicKey, 'base64'),
+        privateKey: Buffer.from(keys.signing.privateKey, 'base64'),
+      },
+      message,
+    );
+    return server.fetch(`${API}/v1/devices/enroll`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        deviceId,
+        name: 'fixture device',
+        encryptionPublicKey: keys.encryption.publicKey,
+        signingPublicKey: keys.signing.publicKey,
+        profile: 'device',
+        proof: proof.toString('base64'),
+        ...extra,
+      }),
+    });
+  }
+
+  interface Envelope {
+    success: boolean;
+    data?: Record<string, unknown>;
+    error?: { code: string; details?: Record<string, unknown> };
+  }
+
+  async function envelope(response: Response): Promise<Envelope> {
+    return (await response.json()) as Envelope;
+  }
+
+  function credentialOf(body: Envelope): { credentialId: string; token: string } {
+    return body.data?.['credential'] as { credentialId: string; token: string };
+  }
+
+  async function whoamiAs(token: string): Promise<Response> {
+    return server.fetch(`${API}/v1/whoami`, { headers: { Authorization: `Bearer ${token}` } });
+  }
+
+  /** The nested `deviceDetail` the server answers (its `device`, `access` and `keys`). */
+  interface Detail {
+    device: { deviceId: string; state: string; profile: string | null };
+    access: { profile: string; scopes: string[]; signedInAt: string; idleExpiresAt: string } | null;
+    keys: { signing: string; encryption: string; grant: null };
+  }
+
+  async function detail(response: Response): Promise<Detail> {
+    return ((await response.json()) as { data: Detail }).data;
+  }
+
+  async function asSession(method: string, path: string, session: string): Promise<Response> {
+    return server.fetch(`${API}${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${session}` },
+    });
+  }
+
+  async function lookup(auth: string, deviceId: string): Promise<Response> {
+    return server.fetch(`${API}/v1/devices/${deviceId}`, {
+      headers: { Authorization: `Bearer ${auth}` },
+    });
+  }
+
+  it('(a) a credential displaced by re-enrolment answers E2 with a typed revokedReason reenrolled', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    await rawEnrol(session, DEVICE, keys);
+
+    const refused = await whoamiAs(first.token);
+    expect(refused.status).toBe(401);
+    const body = await envelope(refused);
+    expect(body.error?.code).toBe('E_UNAUTHENTICATED');
+    expect(body.error?.details).toEqual({
+      reason: 'credential-revoked',
+      revokedReason: 'reenrolled',
+    });
+  });
+
+  it('(a) a credential a test killed by hand stays untyped (no revokedReason)', async () => {
+    const keys = keyPairs();
+    const first = credentialOf(await envelope(await rawEnrol(server.session(), DEVICE, keys)));
+    for (const c of server.creds) c.live = false;
+    const body = await envelope(await whoamiAs(first.token));
+    expect(body.error?.details).toEqual({ reason: 'credential-revoked' });
+  });
+
+  it('(b) E1 is not idempotent: the same id and keys re-issue a new credential and revoke the first', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const one = await rawEnrol(session, DEVICE, keys);
+    const two = await rawEnrol(session, DEVICE, keys);
+    expect(one.status).toBe(201);
+    expect(two.status).toBe(200);
+    const a = await envelope(one);
+    const b = await envelope(two);
+    expect(a.data?.['created']).toBe(true);
+    expect(b.data?.['created']).toBe(false);
+    expect(credentialOf(b).credentialId).not.toBe(credentialOf(a).credentialId);
+    expect(credentialOf(b).token).not.toBe(credentialOf(a).token);
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([credentialOf(b).credentialId]);
+    expect(server.creds.map((c) => c.revokedReason)).toEqual(['reenrolled', null]);
+  });
+
+  it('(b) a committed-then-dropped E1 leaves a credential nobody holds; the retry gets a NEW one and kills it', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    server.dropEnrolAnswers.add(1);
+    await expect(rawEnrol(session, DEVICE, keys)).rejects.toThrow(/connection reset/);
+    // The server committed: the device exists and one credential is live, unseen by the client.
+    const orphan = server.live(DEVICE);
+    expect(orphan).toHaveLength(1);
+
+    const retry = await rawEnrol(session, DEVICE, keys);
+    expect(retry.status).toBe(200);
+    const issued = credentialOf(await envelope(retry));
+    expect(issued.credentialId).not.toBe(orphan[0]?.id);
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([issued.credentialId]);
+    expect(orphan[0]?.revokedReason).toBe('reenrolled');
+    expect((await whoamiAs(issued.token)).status).toBe(200);
+  });
+
+  it('(b) different keys for an existing id are refused 409 device-keys-changed and issue nothing', async () => {
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keyPairs())));
+    const refused = await rawEnrol(session, DEVICE, keyPairs());
+    expect(refused.status).toBe(409);
+    expect((await envelope(refused)).error?.details?.['reason']).toBe('device-keys-changed');
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([first.credentialId]);
+  });
+
+  it('(b) an unknown request field (attemptId) is ignored: no server-side attempt identity', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const a = credentialOf(
+      await envelope(await rawEnrol(session, DEVICE, keys, { attemptId: 'attempt-1' })),
+    );
+    const b = credentialOf(
+      await envelope(await rawEnrol(session, DEVICE, keys, { attemptId: 'attempt-1' })),
+    );
+    expect(b.credentialId).not.toBe(a.credentialId);
+  });
+
+  it('(c) a session-scoped device lookup returns key fingerprints and a strictly increasing signedInAt, never a credential', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const seenFirst = await lookup(session, DEVICE);
+    expect(seenFirst.status).toBe(200);
+    const one = await detail(seenFirst);
+    expect(one.device.deviceId).toBe(DEVICE);
+    expect(one.device.state).toBe('active');
+    expect(one.device.profile).toBe('device');
+    // `SHA256:` and the UNPADDED base64 digest of the raw key, as ssh-keygen prints one.
+    expect(one.keys.signing).toBe(nexusDeviceSplitKeyFingerprint(keys.signing.publicKey));
+    expect(one.keys.encryption).toBe(nexusDeviceSplitKeyFingerprint(keys.encryption.publicKey));
+    expect(one.keys.signing).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    expect(one.keys.signing).not.toBe(one.keys.encryption);
+    expect(one.keys.grant).toBeNull();
+    expect(one.access).toEqual({
+      profile: 'device',
+      scopes: SCOPES_DEVICE,
+      // The current credential's server issuance time.
+      signedInAt: server.creds[0]?.createdAt,
+      idleExpiresAt: expect.stringMatching(/^\d{4}-/),
+    });
+    expect(Date.parse(one.access?.idleExpiresAt ?? '')).toBeGreaterThan(
+      Date.parse(one.access?.signedInAt ?? ''),
+    );
+
+    const second = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const two = await detail(await lookup(session, DEVICE));
+    expect(two.keys).toEqual(one.keys);
+    expect(two.access?.signedInAt).toBe(server.creds[1]?.createdAt);
+    expect(Date.parse(two.access?.signedInAt ?? '')).toBeGreaterThan(
+      Date.parse(one.access?.signedInAt ?? ''),
+    );
+
+    const text = JSON.stringify([one, two]);
+    for (const secret of [first.credentialId, first.token, second.credentialId, second.token]) {
+      expect(text).not.toContain(secret);
+    }
+    expect(text).not.toContain(keys.signing.publicKey);
+    expect(text).not.toContain('credentialId');
+    expect(text).not.toContain('cnx_d1_');
+  });
+
+  it('(c) the lookup needs a session: a device credential is refused, an unknown id is 404', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const cred = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const asDevice = await lookup(cred.token, DEVICE);
+    expect(asDevice.status).toBe(403);
+    expect((await envelope(asDevice)).error?.details?.['reason']).toBe('session-required');
+    expect((await lookup(session, '0198a1b2-0000-7000-8000-0000000005ff')).status).toBe(404);
+    expect((await lookup('sess_unknown', DEVICE)).status).toBe(401);
+  });
+
+  it('(a) a credential already ended by rotation keeps revokedReason rotated after a re-enrolment', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const first = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const rotatedAway = server.creds[0];
+    if (!rotatedAway) throw new Error('no credential');
+    rotatedAway.live = false;
+    rotatedAway.revokedReason = 'rotated';
+    await rawEnrol(session, DEVICE, keys);
+    const body = await envelope(await whoamiAs(first.token));
+    expect(body.error?.details).toEqual({ reason: 'credential-revoked', revokedReason: 'rotated' });
+  });
+
+  it('(b) E2 returns the calling credential id, which the device lookup never shows', async () => {
+    const keys = keyPairs();
+    const issued = credentialOf(await envelope(await rawEnrol(server.session(), DEVICE, keys)));
+    const me = (await envelope(await whoamiAs(issued.token))).data ?? {};
+    expect((me['credential'] as { credentialId: string }).credentialId).toBe(issued.credentialId);
+  });
+
+  it('(d) E1 needs a device-flow session: a plain bearer session is refused and commits nothing', async () => {
+    const refused = await rawEnrol(server.session(false, false), DEVICE, keyPairs());
+    expect(refused.status).toBe(403);
+    expect((await envelope(refused)).error?.details?.['reason']).toBe(
+      'device-flow-session-required',
+    );
+    expect(server.creds).toEqual([]);
+    expect(server.devices.size).toBe(0);
+  });
+
+  it('(d) E1 is refused once the enrol session is 15 minutes old, on an injected clock, and commits nothing', async () => {
+    let t = Date.parse('2026-10-01T00:00:00.000Z');
+    server.time = () => t;
+    const keys = keyPairs();
+    const session = server.session();
+    // Just inside: the server refuses only a session OLDER than 15 minutes.
+    t += 15 * 60_000;
+    const fresh = await rawEnrol(session, DEVICE, keys);
+    expect(fresh.status).toBe(201);
+    const first = credentialOf(await envelope(fresh));
+
+    // Just outside.
+    t += 1;
+    const late = await rawEnrol(session, DEVICE, keys);
+    expect(late.status).toBe(403);
+    expect((await envelope(late)).error?.details?.['reason']).toBe('session-not-fresh');
+    // Refused before any commit: the first credential is still the live one.
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([first.credentialId]);
+
+    // Only a new owner sign-in (a new session) can continue, with the same id and keys.
+    const again = await rawEnrol(server.session(), DEVICE, keys);
+    expect(again.status).toBe(200);
+  });
+
+  it('(d) the login flow reports an aged-out session as E_NEXUS_SESSION_EXPIRED', async () => {
+    let t = Date.parse('2026-10-01T00:00:00.000Z');
+    server.time = () => t;
+    server.beforeEnrol = async () => {
+      t += 15 * 60_000 + 1;
+      return undefined;
+    };
+    await accountError(loginToNexusDevice(flow()), 'E_NEXUS_SESSION_EXPIRED');
+    expect(server.creds).toEqual([]);
+  });
+
+  it('(c) a device that is not signed in has access null', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    await rawEnrol(session, DEVICE, keys);
+    expect((await asSession('POST', `/v1/devices/${DEVICE}/sign-out`, session)).status).toBe(200);
+    const after = await detail(await lookup(session, DEVICE));
+    expect(after.device.state).toBe('signed-out');
+    expect(after.device.profile).toBeNull();
+    expect(after.access).toBeNull();
+    expect(after.keys.signing).toBe(nexusDeviceSplitKeyFingerprint(keys.signing.publicKey));
+  });
+
+  it('(d) any fresh owner device-flow session enrols the same id and keys: it need not be the first one', async () => {
+    const keys = keyPairs();
+    const first = await rawEnrol(server.session(), DEVICE, keys);
+    const second = await rawEnrol(server.session(), DEVICE, keys);
+    expect([first.status, second.status]).toEqual([201, 200]);
+    expect(server.live(DEVICE)).toHaveLength(1);
+  });
+
+  it('(e) a session can sign out or revoke ANY of its devices by id; a device credential cannot', async () => {
+    const session = server.session();
+    const a = credentialOf(await envelope(await rawEnrol(session, DEVICE, keyPairs())));
+    const other = '0198a1b2-0000-7000-8000-0000000005e2';
+    const b = credentialOf(await envelope(await rawEnrol(session, other, keyPairs())));
+
+    const asDevice = await asSession('POST', `/v1/devices/${other}/sign-out`, a.token);
+    expect(asDevice.status).toBe(403);
+    expect((await envelope(asDevice)).error?.details?.['reason']).toBe('session-required');
+    expect((await asSession('DELETE', `/v1/devices/${other}`, a.token)).status).toBe(403);
+    expect((await whoamiAs(b.token)).status).toBe(200);
+
+    const signedOut = await asSession('POST', `/v1/devices/${other}/sign-out`, session);
+    expect((await envelope(signedOut)).data).toEqual({ deviceId: other, state: 'signed-out' });
+    const dead = await envelope(await whoamiAs(b.token));
+    expect(dead.error?.details?.['reason']).toBe('device-signed-out');
+
+    expect((await asSession('DELETE', `/v1/devices/${DEVICE}`, session)).status).toBe(200);
+    const revoked = await envelope(await whoamiAs(a.token));
+    expect(revoked.error?.details?.['reason']).toBe('device-revoked');
+    expect((await asSession('DELETE', '/v1/devices/not-a-uuid', session)).status).toBe(404);
+  });
+
+  it('(e) an independent enrolment never signs out, revokes or re-enrols the original device', async () => {
+    const original = await loginToNexusDevice(flow());
+    const originalId = original.device?.deviceId ?? '-';
+    const liveBefore = server.live(originalId).map((c) => c.id);
+    const otherHome = join(base, 'independent-home');
+    mkdirSync(otherHome, { recursive: true, mode: 0o700 });
+    const before = server.calls.length;
+    const fresh = await loginToNexusDevice(
+      flow({
+        deviceStore: new NexusDeviceStore(join(otherHome, 'nexus-device.json'), {
+          cleoHome: otherHome,
+          lockWaitMs: 10_000,
+        }),
+        store: new FileNexusTokenStore(join(otherHome, 'nexus-credentials.json')),
+        vaultState: new NexusVaultState(join(otherHome, 'nexus-vault.json')),
+      }),
+    );
+    expect(fresh.device?.deviceId).not.toBe(originalId);
+    const calls = server.calls.slice(before);
+    const forOld = calls.filter(
+      (c) =>
+        c.path === `/v1/devices/${originalId}/sign-out` ||
+        (c.method === 'DELETE' && c.path === `/v1/devices/${originalId}`) ||
+        c.path.startsWith('/v1/devices/self') ||
+        (c.path === '/v1/devices/enroll' && c.body?.['deviceId'] === originalId),
+    );
+    expect(forOld).toEqual([]);
+    expect(server.live(originalId).map((c) => c.id)).toEqual(liveBefore);
+  });
+
+  it('(f) nothing orders one E1 against another: the first sent can commit second and revoke the later one', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    server.commitNextTwoEnrolsInReverse = true;
+    const [firstSent, secondSent] = await Promise.all([
+      rawEnrol(session, DEVICE, keys),
+      rawEnrol(session, DEVICE, keys),
+    ]);
+    const a = credentialOf(await envelope(firstSent));
+    const b = credentialOf(await envelope(secondSent));
+    // The request sent LAST committed FIRST: its credential is the one that was displaced.
+    expect(server.live(DEVICE).map((c) => c.id)).toEqual([a.credentialId]);
+    expect((await whoamiAs(a.token)).status).toBe(200);
+    const displaced = await envelope(await whoamiAs(b.token));
+    expect(displaced.error?.details).toEqual({
+      reason: 'credential-revoked',
+      revokedReason: 'reenrolled',
+    });
+  });
+
+  it('(f) the split model does not treat the last RESPONSE as authoritative: it holds for reconciliation', async () => {
+    // A copied home: the original device id, keys and a credential a later login displaced.
+    const original = await loginToNexusDevice(flow());
+    const copied = (await devices.get(API, USER))?.unseal();
+    if (!copied?.current || !copied.keys) throw new Error('missing synthetic original');
+    await loginToNexusDevice(flow());
+    const keys = keyPairs();
+    const newId = '0198a1b2-0000-7000-8000-0000000005e3';
+    const t0 = Date.parse('2026-12-01T00:00:00.000Z');
+    const at = (ms: number): string => new Date(t0 + ms).toISOString();
+    const attemptId = '0198a1b2-0000-7000-8000-00000a77e0f1';
+    const start = prepareNexusDeviceSplit({
+      attemptId,
+      origin: API,
+      userId: USER,
+      currentSlot: { kind: 'present', readUnderLock: true, entry: copied },
+      expected: { oldDeviceId: copied.deviceId, oldCredentialId: copied.current.credentialId },
+      observedLocalDeviceId: copied.deviceId,
+      // The 401 this home already received in ordinary use; no new call is made with the old token.
+      oldCredential: {
+        source: 'received-error',
+        observedAt: at(-1_000),
+        kind: 'revoked',
+        revokedReason: 'reenrolled',
+      },
+      copyEvidence: {
+        ownerAsserted: true,
+        attemptId,
+        assertedAt: at(-500),
+        physicalIdentity: 'mismatch',
+      },
+      existingDevices: {
+        source: 'session-device-list',
+        observedAt: at(-200),
+        devices: [
+          {
+            deviceId: copied.deviceId,
+            keys: {
+              signing: nexusDeviceSplitKeyFingerprint(copied.keys.signing.publicKey) ?? '',
+              encryption: nexusDeviceSplitKeyFingerprint(copied.keys.encryption.publicKey) ?? '',
+            },
+          },
+        ],
+      },
+      newDeviceId: newId,
+      newKeys: keys,
+      at: at(0),
+    });
+    if (!start.ok) throw new Error(start.refusal.code);
+    const full = { idempotentIntent: true, issuanceGeneration: true };
+    let record = start.record;
+    for (const [n, ms] of [
+      [1, 1_000],
+      [2, 2_000],
+    ] as const) {
+      const sent = applyNexusDeviceSplitEvent(record, {
+        type: 'send',
+        sendNumber: n,
+        enrolSessionStartedAt: at(100),
+        at: at(ms),
+        serverContract: full,
+        mixedVersionFence: { otherVersionsMayAct: false },
+      });
+      if (!sent.ok) throw new Error(sent.refusal.code);
+      record = sent.record;
+    }
+
+    const before = server.calls.length;
+    const session = server.session();
+    server.commitNextTwoEnrolsInReverse = true;
+    const [, secondSent] = await Promise.all([
+      rawEnrol(session, newId, keys),
+      rawEnrol(session, newId, keys),
+    ]);
+    const last = credentialOf(await envelope(secondSent));
+    // The answer to the latest send carries a credential the server has already revoked.
+    expect(server.live(newId).map((c) => c.id)).not.toContain(last.credentialId);
+
+    const adopted = applyNexusDeviceSplitEvent(record, {
+      type: 'response',
+      sendNumber: 2,
+      at: at(3_000),
+      outcome: {
+        kind: 'issued',
+        deviceId: newId,
+        credential: {
+          credentialId: last.credentialId,
+          token: last.token,
+          profile: 'device',
+          scopes: ['account:read'],
+          createdAt: at(2_500),
+        },
+      },
+    });
+    expect(adopted.ok).toBe(false);
+    if (!adopted.ok) expect(adopted.refusal.code).toBe('reconciliation-required');
+    expect(adopted.record).toBe(record);
+    expect(redactNexusDeviceSplit(record)).toMatchObject({
+      state: 'sent',
+      hold: 'enrol-outcome-unknown',
+      next: 'reconcile-with-server',
+      newCredentialId: null,
+    });
+    // And none of it touched the original device.
+    const calls = server.calls.slice(before);
+    expect(calls.every((c) => c.path === '/v1/devices/enroll' || c.path === '/v1/whoami')).toBe(
+      true,
+    );
+    expect(calls.some((c) => c.body?.['deviceId'] === original.device?.deviceId)).toBe(false);
+  });
+
+  it('(g) E2 answers with the server’s exact fields: a device caller names its credential and public keys, a session names neither', async () => {
+    const keys = keyPairs();
+    const session = server.session();
+    const issued = credentialOf(await envelope(await rawEnrol(session, DEVICE, keys)));
+    const asDevice = (await envelope(await whoamiAs(issued.token))).data ?? {};
+    expect(Object.keys(asDevice).sort()).toEqual([
+      'credential',
+      'device',
+      'entitlement',
+      'organizations',
+      'serverTime',
+      'user',
+    ]);
+    expect(asDevice['user']).toEqual({ id: USER, email: EMAIL, name: 'Dev' });
+    expect(asDevice['credential']).toEqual({
+      kind: 'device',
+      credentialId: issued.credentialId,
+      profile: 'device',
+      scopes: SCOPES_DEVICE,
+      createdAt: server.creds[0]?.createdAt,
+      lastUsedAt: null,
+      idleExpiresAt: expect.stringMatching(/^\d{4}-/),
+    });
+    const device = asDevice['device'] as Record<string, unknown>;
+    expect(Object.keys(device).sort()).toEqual([
+      'arch',
+      'certificate',
+      'certificateKeyVersion',
+      'cliVersion',
+      'createdAt',
+      'current',
+      'deviceId',
+      'encryptionPublicKey',
+      'lastPresenceAt',
+      'lastSeenAt',
+      'lastSyncAt',
+      'name',
+      'platform',
+      'profile',
+      'projects',
+      'replicas',
+      'revokedAt',
+      'signedOutAt',
+      'signingPublicKey',
+      'state',
+    ]);
+    expect(device).toMatchObject({
+      deviceId: DEVICE,
+      // The keys themselves, not fingerprints: E2 is authenticated by this device's credential.
+      signingPublicKey: keys.signing.publicKey,
+      encryptionPublicKey: keys.encryption.publicKey,
+      state: 'active',
+      profile: 'device',
+      current: true,
+    });
+    // No token anywhere, and no fingerprint: those come from the session-authenticated detail read.
+    expect(JSON.stringify(asDevice)).not.toContain(issued.token);
+    expect(JSON.stringify(asDevice)).not.toContain('SHA256:');
+
+    const asSessionCaller = (await envelope(await whoamiAs(session))).data ?? {};
+    expect(asSessionCaller['device']).toBeNull();
+    expect(asSessionCaller['credential']).toEqual({
+      kind: 'session',
+      credentialId: null,
+      profile: null,
+      scopes: SCOPES_DEVICE,
+      createdAt: null,
+      lastUsedAt: null,
+      idleExpiresAt: null,
+    });
   });
 });

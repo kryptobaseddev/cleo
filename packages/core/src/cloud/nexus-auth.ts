@@ -53,7 +53,7 @@ import {
   type NexusTokenStore,
   type SealedNexusSession,
 } from './nexus-credentials.js';
-import { NexusDeviceStore, SealedNexusDevice } from './nexus-device.js';
+import { NexusDeviceStore, NexusDeviceStoreError, SealedNexusDevice } from './nexus-device.js';
 
 /** Environment override for the default API origin (e.g. staging). */
 export const NEXUS_API_URL_ENV = 'CLEO_NEXUS_API_URL';
@@ -606,15 +606,24 @@ export async function getNexusAccountStatus(
         checks.push(checkDevice(d, bearer, opts));
       }
     } catch (err) {
-      // A device file that cannot be read never hides the session rows (review M1).
-      extra.push({
-        apiUrl: only ?? resolveNexusApiUrl(),
-        state: 'unverified',
-        email: null,
-        organization: null,
-        expiresAt: null,
-        summary: `device credentials unreadable: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      // Any failure to read the canonical device store may conceal a hold
+      // (including permissions, links, invalid format, or generic I/O).
+      // Do not start a legacy session network probe unless that store read
+      // succeeded. A readable v1 store with per-entry unseal warnings is
+      // handled by the loop above and still permits its normal status rows.
+      return [
+        {
+          apiUrl: only ?? resolveNexusApiUrl(),
+          state: 'unverified',
+          email: null,
+          organization: null,
+          expiresAt: null,
+          summary:
+            err instanceof NexusDeviceStoreError
+              ? err.message
+              : 'canonical device credentials could not be verified; legacy status probe withheld',
+        },
+      ];
     }
   }
   for (const s of await store.list()) {

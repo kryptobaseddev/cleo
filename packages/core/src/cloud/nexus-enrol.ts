@@ -618,6 +618,7 @@ async function sendEnrol(
   input: EnrolInput,
   prepared: Prepared,
 ): Promise<{ result: EnrollResult; status: number }> {
+  ctx.devices.assertNoRecoveryHold();
   const encPub = Buffer.from(prepared.keys.encryption.publicKey, 'base64');
   const sigPub = Buffer.from(prepared.keys.signing.publicKey, 'base64');
   const message = deviceEnrollmentMessage({
@@ -1199,6 +1200,7 @@ export async function loginToNexusDevice(
   opts: NexusDeviceLoginOptions = {},
 ): Promise<NexusLoginResult> {
   const ctx = context(opts);
+  ctx.devices.assertNoRecoveryHold();
   const warnings: string[] = [];
   // §3.5 L2: an unsettled sign-out or revoke is retried first; a confirmed
   // revoke clears the `pendingRevoke` that would refuse this login.
@@ -1376,6 +1378,7 @@ export async function upgradeNexusSession(
   opts: NexusDeviceFlowOptions = {},
 ): Promise<NexusSessionUpgradeResult> {
   const ctx = context(opts);
+  ctx.devices.assertNoRecoveryHold();
   const session = await ctx.sessions.get(ctx.apiUrl);
   if (session === null) return { outcome: 'no-session', device: null, warnings: [] };
   const warnings: string[] = [];
@@ -1624,6 +1627,7 @@ export async function ensureNexusDeviceCredential(
   opts: NexusDeviceCredentialOptions = {},
 ): Promise<NexusDeviceCredentialHandle> {
   const ctx = context(opts);
+  ctx.devices.assertNoRecoveryHold();
   const retryWarnings: string[] = [];
   await retryNexusDeviceEnds(endOpts(ctx), retryWarnings);
   const upgrade = await upgradeNexusSession({
