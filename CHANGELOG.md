@@ -1,5 +1,54 @@
 # Changelog
 
+## [2027.1.2] (2027-01-02)
+
+### What is new
+
+- **The last good backup stays.** No rotation and no clean-up deletes the newest backup that holds tasks, nor the larger one from before a loss. The first backup after a large loss says so. Unfinished copies never count as backups. Whoever deleted on purpose lets the larger one go with `cleo backup release <id> --reason "<why>"`.
+- **CLEO copies the global store before an update changes it,** as it does for projects. Restore it with `cleo restore backup --scope global --id <id>`.
+- **`cleo restore backup` is honest.** It offers an undo only when that works, keeps damaged files byte for byte, names a full disk as what it is, and no longer calls a damaged docs database one that is open elsewhere.
+- **`cleo doctor` sees every backup** and names the one to restore.
+- **One worker per task.** A start is refused while an earlier worker still has the task. A start that was cut off repairs itself, a start that was called off never runs, and workers from before a restart no longer block their task.
+- **Goals come from the right place.** New goals lie in `.cleo/goals` or your configured folder. A goal of another project is named as such and never shown as the current one. A next step from a save says how old it is.
+- **Current decisions:** `cleo memory decision-find` leaves out replaced decisions before it limits the result, and honours `--task`.
+
+### Update
+
+1. Run `cleo backup add` in each project.
+2. `npm install -g @cleocode/cleo`.
+3. Run `cleo upgrade` once in every project. Your own pre-commit hook is moved aside unchanged and runs after the one of CLEO.
+
+This version changes no database tables.
+
+### Looks different on purpose
+
+- **`cleo doctor` exits 2 when its result is an error.** It used to exit 0. Scripts and CI jobs that run it will notice. Warnings still exit 0.
+- Up to two backups more than the limit can stay, for each kind.
+- `cleo restore backup` takes longer for a store with docs databases, because it checks the kept copy.
+
+### Known
+
+- When an update changes the global store and the disk is full, commands that need that store stop until there is space.
+- While an update keeps failing and an older CLEO writes to the store, each change brings one more copy, and none is rotated.
+- A cut-off worker start is repaired for Claude Code and Codex. On Windows CLEO says that it cannot tell.
+- `cleo upgrade` says "No data found" in a project that has only `cleo.db`, and skips its structural repairs. Nothing is lost; do not run `cleo init`.
+- The points under "Known" in the notes of v2027.1.1 still hold.
+
+### Fixed
+
+- After an update CLEO copies the global store before it changes its schema, as it does for a project store _(provenance: [T15931](https://github.com/kryptobaseddev/cleo/search?q=T15931&type=commits), [T16837](https://github.com/kryptobaseddev/cleo/search?q=T16837&type=commits))_
+- cleo doctor now exits 2 when its overall result is error; it used to exit 0. Scripts that stop on a non-zero exit will notice. Warnings still exit 0. _(provenance: [T16481](https://github.com/kryptobaseddev/cleo/search?q=T16481&type=commits))_
+- restore backup no longer calls a damaged live docs database one that another process has open, and keeps its files byte for byte first _(provenance: [T16488](https://github.com/kryptobaseddev/cleo/search?q=T16488&type=commits))_
+- restore backup offers undo only when the replaced store verifies; otherwise it says where the damaged files are kept and what can be done with them _(provenance: [T16489](https://github.com/kryptobaseddev/cleo/search?q=T16489&type=commits))_
+- restore backup says when the disk does not take a copy, with the folder and the space needed, instead of asking to stop every process _(provenance: [T16490](https://github.com/kryptobaseddev/cleo/search?q=T16490&type=commits))_
+- Exclude replaced decisions before limiting keyword matches and honor the task filter in MCP and cleo memory decision-find --task. _(provenance: [T16707](https://github.com/kryptobaseddev/cleo/search?q=T16707&type=commits), [T16732](https://github.com/kryptobaseddev/cleo/search?q=T16732&type=commits))_
+- Cleo drafts new goals in .cleo/goals or your configured folder. Starting, resuming and closing a goal use the same contract and leave older runs in place. _(provenance: [T16734](https://github.com/kryptobaseddev/cleo/search?q=T16734&type=commits); [#4170](https://github.com/kryptobaseddev/cleo/pull/4170))_
+- cleo doctor now sees every backup that cleo backup list shows for a project, and names the one to restore _(provenance: [T16812](https://github.com/kryptobaseddev/cleo/search?q=T16812&type=commits))_
+- No rotation or clean-up deletes the newest backup that holds tasks, nor the larger one from before a loss _(provenance: [T16817](https://github.com/kryptobaseddev/cleo/search?q=T16817&type=commits))_
+- A task can no longer get a second running worker: a start is refused while an earlier worker still has the task. _(provenance: [T16853](https://github.com/kryptobaseddev/cleo/search?q=T16853&type=commits))_
+- A worker start that is cut off repairs itself, and workers from before a restart no longer block their task. _(provenance: [T16855](https://github.com/kryptobaseddev/cleo/search?q=T16855&type=commits), [T16856](https://github.com/kryptobaseddev/cleo/search?q=T16856&type=commits))_
+- A goal of another project is never shown as the goal or the next step of a plan _(provenance: [T16858](https://github.com/kryptobaseddev/cleo/search?q=T16858&type=commits))_
+
 ## [2027.1.1] (2027-01-02)
 
 ### What is new
