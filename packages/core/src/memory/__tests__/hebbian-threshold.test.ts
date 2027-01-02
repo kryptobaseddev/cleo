@@ -61,14 +61,14 @@ function buildMockDb(logRows: LogRow[]): {
   const db = {
     prepare: vi.fn().mockImplementation((sql: string) => {
       // Table-exists probe
-      if (sql.includes('SELECT 1 FROM brain_retrieval_log LIMIT 1')) {
+      if (sql.includes('SELECT 1 FROM main.brain_retrieval_log LIMIT 1')) {
         return { get: vi.fn().mockReturnValue({ 1: 1 }) };
       }
       // Log fetch
       if (
         sql.includes('SELECT') &&
         sql.includes('entry_ids') &&
-        sql.includes('FROM brain_retrieval_log')
+        sql.includes('FROM main.brain_retrieval_log')
       ) {
         return { all: vi.fn().mockReturnValue(logRows) };
       }
@@ -213,7 +213,7 @@ describe('strengthenCoRetrievedEdges — T790 distinct-query threshold', () => {
   it('Case 6: retrieval log table does not exist — returns 0', async () => {
     const db = {
       prepare: vi.fn().mockImplementation((sql: string) => {
-        if (sql.includes('SELECT 1 FROM brain_retrieval_log')) {
+        if (sql.includes('SELECT 1 FROM main.brain_retrieval_log')) {
           return {
             get: vi.fn().mockImplementation(() => {
               throw new Error('no such table: brain_retrieval_log');
