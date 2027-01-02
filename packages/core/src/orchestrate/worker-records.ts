@@ -785,6 +785,13 @@ export async function updateWorkerExecution(
   return toWorkerRecord({ ...row, stoppedAt, lastHeartbeat }, { ...meta, execution: next });
 }
 
+/** Stable identity shared by a report's outbox reservation and passive recovery. */
+export function workerReportKey(event: OrcaWorkerReport['event']): string {
+  return `cleo-orca-report:${createHash('sha256')
+    .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
+    .digest('hex')}`;
+}
+
 /**
  * Persist the first validated report and release its exact task grant, retaining resource custody.
  * @param record - Current worker and expected execution revision.
@@ -891,7 +898,6 @@ export async function recordWorkerReport(
       }
     }
     const canonical = meta.report ?? receipt;
-    const event = canonical.event;
     const metadata: WorkerMetadata = {
       ...meta,
       report: canonical,
@@ -902,9 +908,7 @@ export async function recordWorkerReport(
         canonical.ingestedAt,
       ),
       reportDelivery: {
-        key: `cleo-orca-report:${createHash('sha256')
-          .update(JSON.stringify([event.runtimeId, event.runId, event.dispatchId, event.messageId]))
-          .digest('hex')}`,
+        key: workerReportKey(canonical.event),
         mailbox: meta.leadMailbox ?? null,
         state: 'pending',
         messageId: null,
