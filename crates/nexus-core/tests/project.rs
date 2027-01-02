@@ -11,7 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use common::*;
-use nexus_core::{Cache, CacheEntry, FileStatus, ScanError, ScanOptions, ScanResult, scan};
+use nexus_core::{Cache, CacheEntry, FileStatus, ScanError, ScanOptions, ScanResult, Words, scan};
 
 fn paths(result: &ScanResult) -> Vec<&str> {
     result.files.iter().map(|file| file.path.as_str()).collect()
@@ -585,11 +585,74 @@ fn a_file_that_was_not_read_whole_lists_its_words() {
     assert!(may("broken.ts", "second") && !may("broken.ts", "fifth"));
     assert!(may("half.sql", "fourth") && !may("half.sql", "fifth"));
     assert!(may("page.svelte", "fifth") && !may("page.svelte", "first"));
-    // Nobody has read this one, so it could hold any name.
-    assert!(may("big.ts", "first"));
+    assert!(may("big.ts", "a") && !may("big.ts", "first"));
     assert!(!may("bad.json", "first"));
     // The words survive the cache.
     assert_eq!(rescan(folder.path(), &filled(&result)).files, result.files);
+}
+
+#[test]
+fn the_words_of_a_large_file_are_known_without_parsing() {
+    // Words of many lengths, so that some of them lie across two pieces.
+    let all: Vec<String> = (0..60_000)
+        .map(|at| format!("w{}ö{at}", "x".repeat(at % 23)))
+        .collect();
+    let text = all.join(" ");
+    assert!(text.len() > 1024 * 1024);
+    let mut wide = vec![0xFF, 0xFE];
+    wide.extend(
+        "let a = 1;\n"
+            .repeat(40_000)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    let folder = project(&[
+        ("big.ts", text.as_str()),
+        ("big.c", &"int first;\n".repeat(60_000)),
+        ("big.sql", &"SELECT second;\n".repeat(60_000)),
+        ("big.svelte", &"<p>{third}</p>\n".repeat(60_000)),
+        ("big.json", &"[1]\n".repeat(200_000)),
+        ("big.strange", &"fourth\n".repeat(100_000)),
+        ("one-word.js", &"y".repeat(1024 * 1024)),
+    ]);
+    put(folder.path(), "wide.ts", &wide);
+    let options = ScanOptions {
+        parse_timeout_ms: 30_000,
+        ..ScanOptions::default()
+    };
+    let result = scan(folder.path(), &options).unwrap();
+    let words = |path: &str| {
+        let file = result.files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(file.status, FileStatus::Oversized, "{path}");
+        assert!(file.facts.is_none() && file.content_hash.is_none());
+        &file.words
+    };
+    let Words::Listed(listed) = words("big.ts") else {
+        panic!("the words of big.ts are not known");
+    };
+    let mut expected: Vec<&str> = all.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert!(listed.iter().map(AsRef::as_ref).eq(expected));
+    for (path, name) in [
+        ("big.c", "first"),
+        ("big.sql", "second"),
+        ("big.svelte", "third"),
+    ] {
+        assert!(words(path).may_hold(name) && !words(path).may_hold("absent"));
+    }
+    assert!(words("one-word.js").may_hold(&"y".repeat(1024 * 1024)));
+    assert_eq!(*words("big.json"), Words::Complete);
+    // Nobody knows what the first is, and the words of the second are torn.
+    assert_eq!(*words("big.strange"), Words::Unknown);
+    assert_eq!(*words("wide.ts"), Words::Unknown);
+    // Without time nothing is known.
+    let options = ScanOptions {
+        parse_timeout_ms: 0,
+        ..ScanOptions::default()
+    };
+    let result = scan(folder.path(), &options).unwrap();
+    let big = result.files.iter().find(|file| file.path == "big.ts");
+    assert_eq!(big.unwrap().words, Words::Unknown);
 }
 
 #[test]

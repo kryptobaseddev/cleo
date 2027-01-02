@@ -11,6 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tree_sitter::{ParseOptions, ParseState, Parser, Point, Tree};
@@ -30,21 +31,88 @@ use crate::{LeftOut, ScanError, languages, sql};
 pub enum Words {
     /// The facts cover the file, or it is no code.
     Complete,
-    /// Nothing is known: the file could use any name.
+    /// Nothing is known: the file could use any name. Its words could not be
+    /// read, or nobody knows what the file is.
     Unknown,
     /// Every word of the file once, sorted.
     Listed(Vec<Box<str>>),
 }
 
+fn is_part_of_word(one: char) -> bool {
+    one.is_alphanumeric() || matches!(one, '_' | '$')
+}
+
+fn words_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|one: char| !is_part_of_word(one))
+        .filter(|word| !word.is_empty() && !word.starts_with(|one: char| one.is_ascii_digit()))
+}
+
+/// Says whether a text was made from UTF-16: its first two bytes, which say so,
+/// are no UTF-8. All words in it would be torn apart.
+fn is_wide(text: &str) -> bool {
+    text.starts_with("\u{FFFD}\u{FFFD}")
+}
+
 impl Words {
     fn of(text: &str) -> Self {
-        let mut words: Vec<&str> = text
-            .split(|one: char| !(one.is_alphanumeric() || matches!(one, '_' | '$')))
-            .filter(|word| !word.is_empty() && !word.starts_with(|one: char| one.is_ascii_digit()))
-            .collect();
+        if is_wide(text) {
+            return Self::Unknown;
+        }
+        let mut words: Vec<&str> = words_in(text).collect();
         words.sort_unstable();
         words.dedup();
         Self::Listed(words.into_iter().map(Into::into).collect())
+    }
+
+    /// Words of a file that is too large to be parsed, read piece by piece.
+    /// Unknown when it cannot be read, when the time is over, or when the words
+    /// themselves would take too much memory.
+    fn of_large(path: &Path, is_over: &dyn Fn() -> bool) -> Self {
+        Self::collect_large(path, is_over).unwrap_or(Self::Unknown)
+    }
+
+    fn collect_large(path: &Path, is_over: &dyn Fn() -> bool) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let mut words: FxHashSet<Box<str>> = FxHashSet::default();
+        let mut held = 0;
+        // What was read and not looked at: a word may go on in the next piece.
+        let mut open = Vec::new();
+        let mut is_first = true;
+        loop {
+            if is_over() || held + open.len() > MAX_WORD_BYTES {
+                return None;
+            }
+            let before = open.len();
+            let count = file
+                .by_ref()
+                .take(PIECE_BYTES)
+                .read_to_end(&mut open)
+                .ok()?;
+            let is_end = |byte: &u8| byte.is_ascii() && !is_part_of_word(char::from(*byte));
+            let length = if count == 0 {
+                open.len()
+            } else {
+                let last = open[before..].iter().rposition(is_end);
+                last.map_or(0, |at| before + at + 1)
+            };
+            let text = String::from_utf8_lossy(&open[..length]);
+            if std::mem::take(&mut is_first) && is_wide(&text) {
+                return None;
+            }
+            for word in words_in(&text) {
+                if !words.contains(word) {
+                    held += word.len() + size_of::<Box<str>>();
+                    words.insert(word.into());
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            open.drain(..length);
+        }
+        let mut words: Vec<Box<str>> = words.into_iter().collect();
+        words.sort_unstable();
+        Some(Self::Listed(words))
     }
 
     /// Words of a file with this result, from its text if there is one.
@@ -70,11 +138,15 @@ impl Words {
     }
 }
 
-/// Largest file that is read. Code of people is smaller; what is larger is
+/// Largest file that is parsed. Code of people is smaller; what is larger is
 /// generated or data.
 pub const DEFAULT_MAX_SOURCE_BYTES: u64 = 512 * 1024;
 /// Time for one file. A normal one takes a few milliseconds.
 pub const DEFAULT_PARSE_TIMEOUT_MS: u64 = 1_000;
+/// A file that is too large is read in pieces of this size.
+const PIECE_BYTES: u64 = 256 * 1024;
+/// Memory for the words of one such file. Code holds far fewer.
+const MAX_WORD_BYTES: usize = 32 * 1024 * 1024;
 /// A run that is killed loses at most the work of this time.
 const SAVE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -88,7 +160,7 @@ pub type OnCache<'a> = &'a (dyn Fn(Vec<CacheEntry>) + Sync);
 pub struct ScanOptions<'a> {
     /// Nested repositories that belong to the project, relative to the root.
     pub included_repositories: Vec<String>,
-    /// Larger files are listed but not read.
+    /// Larger files are listed but not parsed. Of code only the words are read.
     pub max_source_bytes: u64,
     /// Time for one file.
     pub parse_timeout_ms: u64,
@@ -410,9 +482,19 @@ impl Run<'_> {
             return unread(FileStatus::Failed, "The run was stopped".to_owned());
         }
         let limit = self.options.max_source_bytes;
-        let too_large = || format!("Larger than the limit of {limit} bytes");
+        let too_large = || {
+            let reason = format!("Larger than the limit of {limit} bytes");
+            let mut result = unread(FileStatus::Oversized, reason);
+            let reading = &mut result.1;
+            let is_code = matches!(reading.capabilities.role, Role::Executable | Role::Sql);
+            if is_code {
+                reading.words =
+                    self.within_time(|is_over| Words::of_large(&found.absolute, is_over));
+            }
+            result
+        };
         if found.size > limit {
-            return unread(FileStatus::Oversized, too_large());
+            return too_large();
         }
         let stored = self.options.cache.and_then(|cache| cache.get(path));
         if let Some(entry) = stored.filter(|entry| {
@@ -423,7 +505,7 @@ impl Run<'_> {
         }
         let bytes = match read_up_to(&found.absolute, found.size, limit) {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return unread(FileStatus::Oversized, too_large()),
+            Ok(None) => return too_large(),
             Err(error) => {
                 let reason = format!("E_READ: the file cannot be read: {error}");
                 return unread(FileStatus::Failed, reason);
@@ -461,6 +543,13 @@ impl Run<'_> {
         }
     }
 
+    /// Does work that can ask whether the time for one file is over.
+    fn within_time<T>(&self, work: impl FnOnce(&dyn Fn() -> bool) -> T) -> T {
+        let limit = Duration::from_millis(self.options.parse_timeout_ms);
+        let start = Instant::now();
+        work(&|| start.elapsed() >= limit || (self.is_over)())
+    }
+
     /// Reads the content. The second value is false when the result depends on
     /// more than the content, such as the time it took.
     fn read(&self, path: &str, bytes: &[u8]) -> (Reading, bool) {
@@ -493,16 +582,16 @@ impl Run<'_> {
         };
         let language = language.unwrap_or_default();
         let limit = self.options.parse_timeout_ms;
-        let start = Instant::now();
-        let is_over = || start.elapsed() >= Duration::from_millis(limit) || (self.is_over)();
         // The last line of defence: nothing in here is meant to panic, but a
         // fault in one file must not end the host.
-        let result = catch_unwind(AssertUnwindSafe(|| match reader {
-            Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, &is_over),
-            None => sql::read(text, &is_over).ok().map(|found| FileFacts {
-                sql: Some(found),
-                ..FileFacts::default()
-            }),
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.within_time(|is_over| match reader {
+                Some((grammar, reader)) => extract(text, Grammar::get(grammar), reader, is_over),
+                None => sql::read(text, is_over).ok().map(|found| FileFacts {
+                    sql: Some(found),
+                    ..FileFacts::default()
+                }),
+            })
         }));
         let reason = match result {
             Ok(Some(facts)) => {
