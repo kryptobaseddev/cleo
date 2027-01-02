@@ -278,11 +278,15 @@ async function tryTransformers(): Promise<ResolvedBackend | null> {
 async function tryAnthropic(modelId: string): Promise<ResolvedBackend | null> {
   try {
     const { resolveCredentials } = await import('../llm/credentials.js');
-    const apiKey = resolveCredentials('anthropic').apiKey;
+    const { apiKey, baseUrl } = resolveCredentials('anthropic');
     if (!apiKey) return null;
 
     const { createAnthropic } = await import('@ai-sdk/anthropic');
-    const anthropicProvider = createAnthropic({ apiKey });
+    const { withVersionSegment } = await import('../llm/api-mode.js');
+    const anthropicProvider = createAnthropic({
+      apiKey,
+      ...(baseUrl && { baseURL: withVersionSegment(baseUrl) }),
+    });
 
     return {
       model: anthropicProvider(modelId),
@@ -392,10 +396,17 @@ async function tryUnifiedResolver(): Promise<ResolvedBackend | null> {
       ? (await resolved.sealedCredential.fetch()).value
       : null;
 
+    // A key stored with an endpoint of its own goes only there (T16929).
+    const { withVersionSegment } = await import('../llm/api-mode.js');
+    const own = resolved.credential?.baseUrl;
+
     if (resolved.provider === 'anthropic') {
       if (!apiKey) return null;
       const { createAnthropic } = await import('@ai-sdk/anthropic');
-      const anthropicProvider = createAnthropic({ apiKey });
+      const anthropicProvider = createAnthropic({
+        apiKey,
+        ...(own && { baseURL: withVersionSegment(own) }),
+      });
       return {
         model: anthropicProvider(resolved.model),
         name: 'anthropic',
@@ -404,7 +415,11 @@ async function tryUnifiedResolver(): Promise<ResolvedBackend | null> {
     }
 
     if (resolved.provider === 'openai' || resolved.provider === 'ollama') {
-      const baseURL = await resolveOpenAiCompatibleBaseUrl(resolved.provider);
+      const baseURL = own
+        ? resolved.provider === 'ollama'
+          ? withVersionSegment(own)
+          : own
+        : await resolveOpenAiCompatibleBaseUrl(resolved.provider);
       if (!baseURL) return null;
       // Local Ollama needs no key; remote openai-compatible servers do. Use an
       // empty placeholder when none is configured so the local path still works

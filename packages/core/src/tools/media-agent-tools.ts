@@ -155,6 +155,7 @@ async function runChokepointModel(
             apiKey,
             source: resolved.credential.source,
             authType: resolved.credential.authType,
+            baseUrl: resolved.credential.baseUrl,
           }
         : null,
       source: resolved.source,

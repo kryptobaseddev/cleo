@@ -9,6 +9,7 @@
  * @epic T1386
  */
 
+import type { CredentialReentry } from '../credential-transfer.js';
 import type { BuiltinProviderId, ProviderId } from '../llm/provider-id.js';
 import type { SealedCredential } from '../llm/sealed-credential.js';
 import type { SystemOfUseKind, SystemOfUsePickerEntry } from '../llm/system-of-use.js';
@@ -198,6 +199,8 @@ export interface CredentialResultWire {
   source: CredentialSourceWire | undefined;
   /** Scheme used to present the credential to the provider. */
   authType: AuthTypeWire;
+  /** The only endpoint this credential may be sent to, when it was stored with one (T16929). */
+  baseUrl?: string | null;
 }
 
 /**
@@ -524,6 +527,8 @@ export interface LlmListParams {
 export interface LlmListResult {
   /** Token-redacted credentials, in store order (priority asc). */
   credentials: LlmStoredCredentialView[];
+  /** Stored keys that cannot be opened on this computer, with the reason and no secret (T16928). */
+  unreadable: CredentialReentry[];
 }
 
 /**

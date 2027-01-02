@@ -43,8 +43,9 @@ import type { ResolvedCredential } from '@cleocode/contracts/llm/resolved-creden
 import type { LanguageModel } from 'ai';
 import { getLogger } from '../logger.js';
 import { installAiSdkWarningHandler } from './ai-sdk-warnings.js';
-import { deriveApiWire } from './api-mode.js';
+import { defaultBaseUrlFor, deriveApiWire, withVersionSegment } from './api-mode.js';
 import { ConcreteSession } from './concrete-session.js';
+import { credentialEndpoint } from './credentials.js';
 import { getKimiCodeMshHeaders } from './provider-registry/builtin/kimi-code.js';
 import { AnthropicTransport } from './transports/anthropic.js';
 import { BedrockTransport } from './transports/bedrock.js';
@@ -194,7 +195,7 @@ function buildChatCompletionsTransport(
   }
   return new ChatCompletionsTransport({
     apiKey: credential.token,
-    baseUrl: credential.baseUrl ?? undefined,
+    baseUrl: credential.baseUrl ?? defaultBaseUrlFor(provider) ?? undefined,
     defaultHeaders: Object.keys(defaultHeaders).length ? defaultHeaders : undefined,
     provider,
   });
@@ -261,7 +262,7 @@ function descriptorToCredential(d: ResolvedLLMDescriptor): ResolvedCredential {
     expiresAt: null,
     refreshToken: null,
     extraHeaders: {},
-    baseUrl: d.baseUrl ?? null,
+    baseUrl: credentialEndpoint(d.credential?.baseUrl, d.baseUrl),
     awsProfile: null,
   };
 }
@@ -352,10 +353,14 @@ export const ModelRunner = {
   async buildLanguageModel(d: ResolvedLLMDescriptor): Promise<LanguageModel | null> {
     const apiKey = d.credential?.apiKey ?? null;
     try {
+      const endpoint = credentialEndpoint(d.credential?.baseUrl, d.baseUrl);
       if (d.apiMode === 'anthropic_messages' && d.provider === 'anthropic') {
         if (!apiKey) return null;
         const { createAnthropic } = await import('@ai-sdk/anthropic');
-        return createAnthropic({ apiKey })(d.model);
+        return createAnthropic({
+          apiKey,
+          ...(endpoint && { baseURL: withVersionSegment(endpoint) }),
+        })(d.model);
       }
 
       if (d.apiMode === 'chat_completions' || d.apiMode === 'ollama_native') {
@@ -363,12 +368,9 @@ export const ModelRunner = {
         // descriptor's override, the ollama localhost shim, or the canonical
         // OpenAI endpoint; otherwise the caller falls back to the transport.
         const baseURL =
-          d.baseUrl ??
-          (d.provider === 'ollama'
-            ? OLLAMA_OPENAI_COMPAT_BASE_URL
-            : d.provider === 'openai'
-              ? 'https://api.openai.com/v1'
-              : null);
+          d.provider === 'ollama'
+            ? withVersionSegment(endpoint ?? OLLAMA_OPENAI_COMPAT_BASE_URL)
+            : (endpoint ?? (d.provider === 'openai' ? 'https://api.openai.com/v1' : null));
         if (!baseURL) return null;
         // ollama needs no key; remote openai-compatible servers do.
         if (!apiKey && d.provider !== 'ollama') return null;

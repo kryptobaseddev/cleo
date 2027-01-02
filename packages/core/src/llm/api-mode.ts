@@ -152,3 +152,15 @@ export function deriveApiWire(
   // correct: the SDK's default is right for it.
   return { apiMode: 'chat_completions', baseUrl: defaultBaseUrlFor(provider) };
 }
+
+/**
+ * An Anthropic or Ollama endpoint with the version segment that the AI SDK expects; the providers'
+ * own clients add it themselves.
+ *
+ * @param url - The endpoint as stored.
+ * @returns The endpoint ending in `/v1`.
+ */
+export function withVersionSegment(url: string): string {
+  const base = url.replace(/\/+$/, '');
+  return base.endsWith('/v1') ? base : `${base}/v1`;
+}

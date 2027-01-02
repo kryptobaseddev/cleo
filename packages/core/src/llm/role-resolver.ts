@@ -797,7 +797,8 @@ export async function resolveLLMForRole(
     source,
     credentialLabel: usedLabel,
     apiMode: wire.apiMode,
-    baseUrl: wire.baseUrl,
+    // The credential's own endpoint wins: its key must not reach another host (T16929).
+    baseUrl: credential?.baseUrl ?? wire.baseUrl,
     authType,
   };
 }

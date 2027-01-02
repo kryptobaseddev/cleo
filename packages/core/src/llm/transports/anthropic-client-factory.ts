@@ -25,6 +25,7 @@ import { Anthropic } from '@anthropic-ai/sdk';
  * @param credential - Resolved credential with apiKey and authType.
  * @param credential.apiKey - API key or OAuth bearer token.
  * @param credential.authType - `'oauth'` or `'api_key'` (or any other string).
+ * @param credential.baseUrl - The endpoint the credential was stored with, if any.
  * @returns Constructed Anthropic SDK client. Returns `null` when apiKey is falsy.
  *
  * @task T9356 (D-ph4-01 factory retirement)
@@ -32,14 +33,17 @@ import { Anthropic } from '@anthropic-ai/sdk';
 export function buildAnthropicClient(credential: {
   apiKey: string | null | undefined;
   authType?: string | null;
+  baseUrl?: string | null;
 }): Anthropic | null {
   if (!credential.apiKey) return null;
+  const endpoint = credential.baseUrl ? { baseURL: credential.baseUrl } : {};
   if (credential.authType === 'oauth') {
     return new Anthropic({
+      ...endpoint,
       authToken: credential.apiKey,
       timeout: 600_000,
       defaultHeaders: { 'anthropic-beta': 'oauth-2025-04-20' },
     });
   }
-  return new Anthropic({ apiKey: credential.apiKey, timeout: 600_000 });
+  return new Anthropic({ ...endpoint, apiKey: credential.apiKey, timeout: 600_000 });
 }

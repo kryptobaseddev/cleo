@@ -117,14 +117,23 @@ export class ServiceHandler implements DomainHandler {
     const provider = typeof params?.provider === 'string' ? params.provider : undefined;
     try {
       const connections = await listConnections(provider);
-      // `ServiceConnectionView` is secret-free by construction (no token field).
-      return wrapResult(
-        { success: true, data: { connections } },
-        'query',
-        'service',
-        'list',
-        startTime,
+      const { listUnreadableCredentials, unreadableCredentialsError } = await import(
+        '@cleocode/core/store/credential-transfer.js'
       );
+      const unreadable = (await listUnreadableCredentials()).filter(
+        (c) =>
+          c.store === 'service-connection' &&
+          (provider === undefined || c.id.startsWith(`${provider}:`)),
+      );
+      // `ServiceConnectionView` is secret-free by construction (no token field).
+      if (unreadable.length === 0) {
+        const data = { connections };
+        return wrapResult({ success: true, data }, 'query', 'service', 'list', startTime);
+      }
+      const details = { connections, unreadable };
+      const error = { ...unreadableCredentialsError(unreadable), details };
+      // @sync-invariant none:local-only a read names tokens this machine cannot open; nothing is written
+      return wrapResult({ success: false, error }, 'query', 'service', 'list', startTime);
     } catch (err) {
       return errorResult('query', 'service', 'list', 'E_INTERNAL', messageOf(err), startTime);
     }

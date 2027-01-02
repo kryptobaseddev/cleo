@@ -408,7 +408,7 @@ async function _defaultAuxiliaryProvider(
     expiresAt: null,
     refreshToken: null,
     extraHeaders: {},
-    baseUrl: wire.baseUrl,
+    baseUrl: credResult.baseUrl ?? wire.baseUrl,
     awsProfile: null,
   };
   const transport = ModelRunner.buildTransportFromCredential(
