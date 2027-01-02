@@ -7,7 +7,8 @@
  * Given store A and store B (each a SQLite file, plus optional blob and
  * attachment directories), report what differs: identity, schema, every
  * ordinary table (only-in-A keys, only-in-B keys, same-key-different-content
- * keys) and every file under the given directories. It is a measuring
+ * keys, and same-key-different-uid keys: two different entries) and every file
+ * under the given directories. It is a measuring
  * instrument only: it never re-keys, merges, resolves, checkpoints or writes
  * to either input.
  *
@@ -30,9 +31,27 @@
  * Privacy
  * -------
  * The summary (stdout) carries counts, table names, column names, hashes and
- * identity only. Key values appear ONLY in the `--detail` artifact. No value
- * of any non-key column is ever printed or written; content is represented by
- * sha256 row hashes and by the NAMES of the columns that differ.
+ * identity only. Key values appear ONLY in the `--detail` artifact, and so do
+ * the two `uid` values of a "two different entries" key. No value of any other
+ * column is ever printed or written; content is represented by sha256 row
+ * hashes and by the NAMES of the columns that differ. Two deliberate identity
+ * exceptions, both in the summary: the `_sync_replica.replica_id` values (JSON
+ * summary only) and the name of the last `__drizzle_migrations` row.
+ * The detail artifact is PRIVATE: in some tables the keys are paths or names.
+ * It is created owner-only (mode 0600). Progress lines (stderr) carry phase
+ * names, table names and counts only.
+ *
+ * Reading the row classes
+ * -----------------------
+ *   - only-A / only-B: the row exists on one side. It was either ADDED there
+ *     or DELETED on the other side; this tool cannot tell which.
+ *   - two different entries: a table keyed on its PRIMARY KEY that also has a
+ *     `uid` column, where one key carries a different non-NULL uid on each
+ *     side. Both sides created their own entry under the same key/number. It
+ *     is counted apart from "changed" and never in it. A NULL uid on either
+ *     side proves nothing and stays "changed". Tables without a `uid` column
+ *     (or keyed on it) cannot make the distinction.
+ *   - changed: same key, same entry as far as can be told, different content.
  *
  * Limits (read these before trusting a result)
  * --------------------------------------------
@@ -103,6 +122,8 @@
  *             found · 2 usage/IO error · 3 an input changed during the run ·
  *             4 incomplete comparison (WAL/journal present, or a coverage gap
  *             under --require-complete). Precedence: 2, then 3, then 4.
+ *             Exit 0 is only ever reached after the `final verdict:` line was
+ *             written to stderr; `--help` compares nothing and so exits 2.
  *
  * Usage:
  *   node scripts/store-compare.mjs --a <a.db> --b <b.db>
@@ -110,7 +131,7 @@
  *     [--attachments-a <dir> --attachments-b <dir>]
  *     [--project-json-a <file> --project-json-b <file>] [--require-same-project]
  *     [--require-complete] [--json] [--detail <new-file>] [--max-keys <n>]
- *     [--no-run-metadata] [--help]
+ *     [--no-run-metadata] [--progress-seconds <n>] [--help]
  *
  * @task T16824
  */
@@ -136,7 +157,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 /** Report format version; bump on any change to the emitted shape. */
-export const FORMAT_VERSION = 3;
+export const FORMAT_VERSION = 4;
 
 /** Default cap on keys listed per class, per table, in the detail artifact. */
 export const DEFAULT_MAX_KEYS = 5000;
@@ -162,14 +183,27 @@ Options:
                            attachment and both project.json inputs supplied, no
                            WAL/journal present, every excluded table rebuildable
   --json                   summary as JSON (default: text)
-  --detail <new-file>      private detail artifact (mode 0600, never overwritten,
-                           must lie outside both store copies)
+  --detail <new-file>      PRIVATE detail artifact: it lists row keys, which in
+                           some tables are paths or names. Created owner-only
+                           (mode 0600), never overwritten, must lie outside
+                           both store copies. Do not share or commit it.
   --max-keys <n>           keys listed per class per table in the detail (default 5000)
   --no-run-metadata        omit timestamps and paths for byte-identical output
-  --help                   this text
+  --progress-seconds <n>   sign of life on stderr at most every n seconds
+                           (default 10; 0 = every step). Phase names, table
+                           names and counts only; never on stdout.
+  --help                   this text (no comparison is run: exit 2, never 0)
+
+Reading the result:
+  only-A / only-B          a row on one side only was either ADDED there or
+                           DELETED on the other side; this tool cannot tell
+  two different entries    same key, different uid on each side: each side made
+                           its own entry under that key. Counted apart from
+                           "changed". Only for tables that have a uid column.
 
 Exit codes:
-  0  no differences found in the compared scope (see the coverage block)
+  0  no differences found in the compared scope (see the coverage block);
+     only ever after the "final verdict:" line was written to stderr
   1  differences found
   2  usage or IO error
   3  an input changed during the run
@@ -193,6 +227,38 @@ const SHADOW_SUFFIXES = [
   '_rowid',
   '_parent',
 ];
+
+/** What a one-sided row means; printed in every report. */
+const ONE_SIDED_NOTE =
+  'a row or file present on one side only was either ADDED on that side or DELETED on the other side; this tool cannot tell which';
+
+/** What "two different entries" means; printed in every report. */
+const DIFFERENT_ENTRIES_NOTE =
+  'same key but a different non-NULL uid on each side: each side created its own entry under that key. Counted apart from "changed". Checked only for tables keyed on their PRIMARY KEY that also have a uid column';
+
+/** Why the detail artifact must not be shared. */
+const DETAIL_PRIVACY_NOTE =
+  'PRIVATE: this file lists row keys (and the uid pairs of two-different-entries keys), which in some tables are paths or names. It is created owner-only (mode 0600). Do not share or commit it.';
+
+/** Default seconds between two progress lines. */
+const DEFAULT_PROGRESS_SECONDS = 10;
+
+/**
+ * Sign-of-life sink. A no-op unless the CLI installs a reporter; messages are
+ * phase names, table names and counts only, never row content or key values.
+ */
+let progress = () => {};
+
+/** A reporter writing to STDERR at most once per `seconds`. */
+function progressReporter(seconds) {
+  let last = Date.now();
+  return (message) => {
+    const now = Date.now();
+    if (now - last < seconds * 1000) return;
+    last = now;
+    process.stderr.write(`store-compare: progress: ${message}\n`);
+  };
+}
 
 /** A usage or IO failure: reported on stderr, exit 2. */
 class UsageError extends Error {}
@@ -221,10 +287,13 @@ function hashFile(path) {
   const fd = openSync(path, 'r');
   try {
     const buf = Buffer.allocUnsafe(1 << 20);
+    let bytes = 0;
     for (;;) {
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       hash.update(buf.subarray(0, n));
+      bytes += n;
+      progress(`hashing an input file, ${bytes} bytes read so far`);
     }
   } finally {
     closeSync(fd);
@@ -734,6 +803,7 @@ function scanTable(db, table, shared, keyColumns) {
   let duplicateKeyRows = 0;
   for (const row of stmt.iterate()) {
     count++;
+    if ((count & 0x3fff) === 0) progress(`table ${table}: ${count} rows read`);
     const hash = createHash('sha256');
     for (let i = 0; i < shared.length; i++) hashValue(hash, shared[i], row[`c${i}`]);
     const rowHash = hash.digest('hex');
@@ -817,7 +887,12 @@ function compareTable(dbA, dbB, table, maxKeys) {
     const onlyA = surplus(scanA.rows, scanB.rows);
     const onlyB = surplus(scanB.rows, scanA.rows);
     const total = (list) => list.reduce((sum, e) => sum + e.count, 0);
-    Object.assign(summary, { onlyA: total(onlyA), onlyB: total(onlyB), changed: null });
+    Object.assign(summary, {
+      onlyA: total(onlyA),
+      onlyB: total(onlyB),
+      changed: null,
+      differentEntries: null,
+    });
     Object.assign(detail, {
       onlyA: onlyA.slice(0, maxKeys),
       onlyB: onlyB.slice(0, maxKeys),
@@ -828,18 +903,44 @@ function compareTable(dbA, dbB, table, maxKeys) {
 
   const onlyA = [];
   const onlyB = [];
-  const changed = [];
+  const differing = [];
   for (const [keyText, value] of scanA.rows) {
     if (!scanB.rows.has(keyText)) onlyA.push(keyText);
-    else if (value !== scanB.rows.get(keyText)) changed.push(keyText);
+    else if (value !== scanB.rows.get(keyText)) differing.push(keyText);
   }
   for (const keyText of scanB.rows.keys()) if (!scanA.rows.has(keyText)) onlyB.push(keyText);
   onlyA.sort(cmp);
   onlyB.sort(cmp);
-  changed.sort(cmp);
+  differing.sort(cmp);
 
   const select = shared.map((c, i) => `${quoteIdent(c)} AS c${i}`).join(', ');
   const where = keyColumns.map((c) => `${quoteIdent(c)} IS ?`).join(' AND ');
+
+  // A key whose row carries a different non-NULL uid on each side is two
+  // different entries that share a key, not one entry that was edited. Only a
+  // table keyed on its PRIMARY KEY with a shared, non-key `uid` column can tell.
+  const uidCheck =
+    keyMode === 'primary-key' && shared.includes('uid') && !keyColumns.includes('uid');
+  const differentEntries = [];
+  let changed = differing;
+  if (uidCheck && differing.length) {
+    const uidSql = `SELECT "uid" AS uid FROM ${quoteIdent(table)} WHERE ${where}`;
+    const uidA = dbA.prepare(uidSql);
+    const uidB = dbB.prepare(uidSql);
+    uidA.setReadBigInts(true);
+    uidB.setReadBigInts(true);
+    changed = [];
+    for (const keyText of differing) {
+      const params = JSON.parse(keyText).map(decodeValue);
+      const rowsA = uidA.all(...params);
+      const rowsB = uidB.all(...params);
+      const a1 = rowsA.length === 1 ? encodeValue(rowsA[0].uid) : ['null', null];
+      const b1 = rowsB.length === 1 ? encodeValue(rowsB[0].uid) : ['null', null];
+      const distinct = a1[0] !== 'null' && b1[0] !== 'null' && (a1[0] !== b1[0] || a1[1] !== b1[1]);
+      if (distinct) differentEntries.push({ keyText, uidA: a1, uidB: b1 });
+      else changed.push(keyText);
+    }
+  }
   const sql = `SELECT ${select} FROM ${quoteIdent(table)} WHERE ${where}`;
   const lookupA = dbA.prepare(sql);
   const lookupB = dbB.prepare(sql);
@@ -868,6 +969,7 @@ function compareTable(dbA, dbB, table, maxKeys) {
     onlyA: onlyA.length,
     onlyB: onlyB.length,
     changed: changed.length,
+    differentEntries: uidCheck ? differentEntries.length : null,
     changedColumns: dictionary([...changedColumns].sort(([x], [y]) => cmp(x, y))),
     changedColumnsAnalysed: analysed.length,
     changedColumnsUndetermined: undetermined,
@@ -880,7 +982,20 @@ function compareTable(dbA, dbB, table, maxKeys) {
     onlyA: listed(onlyA, scanA.rows),
     onlyB: listed(onlyB, scanB.rows),
     changed: analysed,
-    truncated: onlyA.length > maxKeys || onlyB.length > maxKeys || changed.length > maxKeys,
+    differentEntries: uidCheck
+      ? differentEntries.slice(0, maxKeys).map((e) => ({
+          key: JSON.parse(e.keyText),
+          uidA: e.uidA,
+          uidB: e.uidB,
+          rowHashA: scanA.rows.get(e.keyText),
+          rowHashB: scanB.rows.get(e.keyText),
+        }))
+      : null,
+    truncated:
+      onlyA.length > maxKeys ||
+      onlyB.length > maxKeys ||
+      changed.length > maxKeys ||
+      differentEntries.length > maxKeys,
   });
   return { summary, detail };
 }
@@ -1058,6 +1173,7 @@ function parseCli(argv) {
         detail: { type: 'string' },
         'max-keys': { type: 'string' },
         'no-run-metadata': { type: 'boolean', default: false },
+        'progress-seconds': { type: 'string' },
       },
     });
   } catch (err) {
@@ -1078,7 +1194,14 @@ function parseCli(argv) {
     }
     maxKeys = Number(opts['max-keys']);
   }
-  return { ...opts, maxKeys };
+  let progressSeconds = DEFAULT_PROGRESS_SECONDS;
+  if (opts['progress-seconds'] !== undefined) {
+    if (!/^\d+$/.test(opts['progress-seconds'])) {
+      throw new UsageError('--progress-seconds must be a non-negative integer');
+    }
+    progressSeconds = Number(opts['progress-seconds']);
+  }
+  return { ...opts, maxKeys, progressSeconds };
 }
 
 /** Run the comparison. Returns the summary, the detail body and the exit code. */
@@ -1087,6 +1210,7 @@ export function compareStores(opts) {
   // the output path is proven to lie outside them before anything is read.
   const inputs = { a: resolveDbInput(opts.a, 'A'), b: resolveDbInput(opts.b, 'B') };
   if (opts.detail) assertDetailIsolated(opts);
+  progress('hashing every input before the comparison');
   const before = snapshotAll(opts, inputs);
   // `blockers` (WAL/journal) always make the comparison incomplete; `notes`
   // are coverage gaps that block only under --require-complete.
@@ -1160,7 +1284,9 @@ export function compareStores(opts) {
       ].sort(cmp),
     };
     replicas = { a: readReplicaIds(dbA, listA.tables), b: readReplicaIds(dbB, listB.tables) };
-    for (const table of [...new Set([...listA.tables, ...listB.tables])].sort(cmp)) {
+    const allTables = [...new Set([...listA.tables, ...listB.tables])].sort(cmp);
+    for (const [index, table] of allTables.entries()) {
+      progress(`comparing table ${index + 1} of ${allTables.length}: ${table}`);
       if (setA.has(table) && setB.has(table)) {
         const { summary, detail } = compareTable(dbA, dbB, table, opts.maxKeys);
         tables[table] = summary;
@@ -1197,7 +1323,9 @@ export function compareStores(opts) {
     columnSet: both.some(
       (t) => t.columnsOnlyA.length || t.columnsOnlyB.length || t.columnTypeDiffs.length,
     ),
-    rows: both.some((t) => t.onlyA || t.onlyB || t.changed || t.rowsA !== t.rowsB),
+    rows: both.some(
+      (t) => t.onlyA || t.onlyB || t.changed || t.differentEntries || t.rowsA !== t.rowsB,
+    ),
     directories: Object.values(directories).some((d) => d && (d.onlyA || d.onlyB || d.changed) > 0),
   };
   const identical = !Object.values(differences).some(Boolean);
@@ -1329,6 +1457,10 @@ export function compareStores(opts) {
       inputsUnchanged,
       coverage,
       differences,
+      interpretation: { oneSided: ONE_SIDED_NOTE, differentEntries: DIFFERENT_ENTRIES_NOTE },
+      detailArtifact: opts.detail
+        ? { private: true, mode: '0600', note: DETAIL_PRIVACY_NOTE }
+        : null,
       warnings,
       inputs: {
         a: {
@@ -1380,10 +1512,14 @@ export function compareStores(opts) {
         tablesBoth: both.length,
         tablesOnlyA: entries.filter((t) => t.presence === 'a-only').length,
         tablesOnlyB: entries.filter((t) => t.presence === 'b-only').length,
-        tablesWithRowDifferences: both.filter((t) => t.onlyA || t.onlyB || t.changed).length,
+        tablesWithRowDifferences: both.filter(
+          (t) => t.onlyA || t.onlyB || t.changed || t.differentEntries,
+        ).length,
+        tablesWithUidCheck: both.filter((t) => t.differentEntries !== null).length,
         rowsOnlyA: both.reduce((sum, t) => sum + t.onlyA, 0),
         rowsOnlyB: both.reduce((sum, t) => sum + t.onlyB, 0),
         rowsChanged: both.reduce((sum, t) => sum + (t.changed ?? 0), 0),
+        rowsDifferentEntries: both.reduce((sum, t) => sum + (t.differentEntries ?? 0), 0),
       },
       tables,
       directories,
@@ -1395,12 +1531,14 @@ export function compareStores(opts) {
   // tool itself caused to an input is caught below. Its body therefore carries
   // the pre-write verification; the stdout summary carries the final one.
   if (opts.detail) {
+    progress('re-hashing every input before writing the detail artifact');
     const { inputsUnchanged: inputsUnchangedPreWrite, ...preComparison } = assemble(
       snapshotAll(opts, inputs),
     ).comparison;
     const detail = {
       tool: 'store-compare',
       formatVersion: FORMAT_VERSION,
+      privacy: DETAIL_PRIVACY_NOTE,
       inputCheck: 'pre-write',
       inputCheckNote:
         'Inputs were last verified BEFORE this file was written. This file does not attest final input integrity: the final verdict, including the post-write input check, is the stdout summary and the process exit code.',
@@ -1415,6 +1553,7 @@ export function compareStores(opts) {
   // Programmatic test seam only (not reachable from the CLI): lets a test
   // disturb an input between the comparison and the closing snapshot.
   if (typeof opts.beforeFinalSnapshot === 'function') opts.beforeFinalSnapshot();
+  progress('re-hashing every input after the comparison');
   const { comparison, exitCode } = assemble(snapshotAll(opts, inputs));
   return { comparison, tableDetail, directoryDetail, runMetadata, exitCode };
 }
@@ -1444,6 +1583,7 @@ function renderText(comparison, exitCode) {
   if (!c.inputsUnchanged) {
     lines.push('!! AN INPUT CHANGED DURING THE RUN — result is not reliable');
   }
+  if (c.detailArtifact) lines.push(`detail artifact: ${c.detailArtifact.note}`);
   lines.push('', 'inputs');
   for (const side of ['a', 'b']) {
     const input = c.inputs[side];
@@ -1483,9 +1623,21 @@ function renderText(comparison, exitCode) {
   const t = c.totals;
   lines.push(
     '',
-    `tables: ${t.tablesBoth} in both, ${t.tablesOnlyA} only in A, ${t.tablesOnlyB} only in B · rows only-A ${t.rowsOnlyA}, only-B ${t.rowsOnlyB}, changed ${t.rowsChanged}`,
+    `tables: ${t.tablesBoth} in both, ${t.tablesOnlyA} only in A, ${t.tablesOnlyB} only in B · rows only-A ${t.rowsOnlyA}, only-B ${t.rowsOnlyB}, changed ${t.rowsChanged}, two different entries ${t.rowsDifferentEntries}`,
+    `  only-A / only-B: ${c.interpretation.oneSided}`,
+    `  two different entries (column 2entries; "-" = table has no uid to check, ${t.tablesWithUidCheck} of ${t.tablesBoth} tables checked): ${c.interpretation.differentEntries}`,
   );
-  const header = ['table', 'presence', 'key', 'rowsA', 'rowsB', 'onlyA', 'onlyB', 'changed'];
+  const header = [
+    'table',
+    'presence',
+    'key',
+    'rowsA',
+    'rowsB',
+    'onlyA',
+    'onlyB',
+    'changed',
+    '2entries',
+  ];
   const show = (v) => (v === null || v === undefined ? '-' : String(v));
   const rows = Object.entries(c.tables).map(([name, tb]) => [
     name,
@@ -1500,6 +1652,7 @@ function renderText(comparison, exitCode) {
     show(tb.onlyA),
     show(tb.onlyB),
     show(tb.changed),
+    show(tb.differentEntries),
   ]);
   const widths = header.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
   const fmt = (r) =>
@@ -1518,6 +1671,10 @@ function renderText(comparison, exitCode) {
     if (tb.columnTypeDiffs.length)
       lines.push(`  ${name}: declared type differs: ${tb.columnTypeDiffs.join(', ')}`);
     if (tb.keyNote) lines.push(`  ${name}: ${tb.keyNote}`);
+    if (tb.differentEntries)
+      lines.push(
+        `  ${name}: TWO DIFFERENT ENTRIES under ${tb.differentEntries} key(s): same key, different uid on each side (not an edit)`,
+      );
     const cols = Object.entries(tb.changedColumns ?? {});
     if (cols.length) {
       lines.push(
@@ -1535,7 +1692,7 @@ function renderText(comparison, exitCode) {
         `  ${name}: rows repeating a key: A ${tb.duplicateKeyRowsA}, B ${tb.duplicateKeyRowsB}`,
       );
   }
-  lines.push('', 'directories');
+  lines.push('', `directories (only-A / only-B: added on that side or deleted on the other)`);
   for (const [kind, d] of Object.entries(c.directories)) {
     lines.push(
       d
@@ -1572,17 +1729,54 @@ function writeDetail(path, body) {
   }
 }
 
-/** CLI entry point. Returns the process exit code. */
+/** True once the `final verdict:` line of this run has been written to stderr. */
+let verdictWritten = false;
+
+/** Write the verdict line to stderr. The only place that makes exit 0 reachable. */
+function writeVerdict(comparison, exitCode) {
+  process.stderr.write(`store-compare: ${verdictLine(comparison, exitCode)}\n`);
+  verdictWritten = true;
+}
+
+/**
+ * CLI entry point. Returns the process exit code.
+ *
+ * Single exit path: whatever the run returned, exit 0 ("no differences found")
+ * is handed out only when the verdict line was written by this very call.
+ * Anything else that would have ended in 0 becomes exit 2 with a message.
+ */
 export function main(argv) {
+  verdictWritten = false;
+  let exitCode;
+  try {
+    exitCode = runCli(argv);
+  } finally {
+    progress = () => {};
+  }
+  if (exitCode === EXIT_IDENTICAL && !verdictWritten) {
+    process.stderr.write(
+      'store-compare: internal error: the run ended without a verdict line; refusing exit 0 (exit 2)\n',
+    );
+    return EXIT_USAGE;
+  }
+  return exitCode;
+}
+
+/** Parse, compare, print. Returns the exit code the run arrived at. */
+function runCli(argv) {
   const startedAt = new Date().toISOString();
   let result;
   let opts;
   if (argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(USAGE);
-    return EXIT_IDENTICAL;
+    process.stderr.write(
+      'store-compare: help only; no comparison was run, so there is no verdict (exit 2)\n',
+    );
+    return EXIT_USAGE;
   }
   try {
     opts = parseCli(argv);
+    progress = progressReporter(opts.progressSeconds);
     result = compareStores({ ...opts, startedAt });
     const meta = opts['no-run-metadata'] ? {} : { runMetadata: result.runMetadata };
     const head = { tool: 'store-compare', formatVersion: FORMAT_VERSION };
@@ -1606,11 +1800,35 @@ export function main(argv) {
       `store-compare: INCOMPLETE COMPARISON (exit 4): ${result.comparison.coverage.blocking.join(' | ')}\n`,
     );
   }
-  process.stderr.write(`store-compare: ${verdictLine(result.comparison, result.exitCode)}\n`);
+  if (opts.detail) {
+    process.stderr.write(`store-compare: detail artifact written. ${DETAIL_PRIVACY_NOTE}\n`);
+  }
+  writeVerdict(result.comparison, result.exitCode);
   return result.exitCode;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/**
+ * True when this file is the program being run, not an imported module.
+ *
+ * Node resolves symlinks in the path of the main module, so `import.meta.url`
+ * is the real path while `process.argv[1]` is the path as typed. Both sides
+ * are therefore resolved before they are compared: a start through a path
+ * with a link in it (`/tmp` on macOS is `/private/tmp`) must still run.
+ */
+function isMainModule() {
+  if (import.meta.main === true) return true;
+  if (!process.argv[1]) return false;
+  const real = (path) => {
+    try {
+      return realpathSync.native(path);
+    } catch {
+      return resolve(path);
+    }
+  };
+  return real(resolve(process.argv[1])) === real(fileURLToPath(import.meta.url));
+}
+
+if (isMainModule()) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (err) {

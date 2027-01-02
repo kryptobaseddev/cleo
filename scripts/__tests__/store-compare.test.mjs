@@ -34,7 +34,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { compareStores, DEFAULT_MAX_KEYS, readFtsContent } from '../store-compare.mjs';
+import { compareStores, DEFAULT_MAX_KEYS, main, readFtsContent } from '../store-compare.mjs';
 
 const { describe, it } = process.env.VITEST ? await import('vitest') : await import('node:test');
 
@@ -147,8 +147,17 @@ function pair(sqlA = '', sqlB = '') {
   return { dir, a: buildStore(dir, 'a.db', sqlA), b: buildStore(dir, 'b.db', sqlB) };
 }
 
-function run(args) {
-  const res = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+const VERDICT_ZERO = /^store-compare: final verdict: no-differences-found \(exit 0\); /m;
+
+/**
+ * Run the CLI. Every run in this file passes through here, so the invariant is
+ * checked on all of them: exit 0 never comes without its verdict line.
+ */
+function run(args, script = SCRIPT) {
+  const res = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+  if (res.status === 0) {
+    assert.match(res.stderr, VERDICT_ZERO, 'exit 0 without a verdict line');
+  }
   return { status: res.status, stdout: res.stdout, stderr: res.stderr };
 }
 
@@ -191,9 +200,11 @@ describe('store-compare', () => {
       tablesOnlyA: 0,
       tablesOnlyB: 0,
       tablesWithRowDifferences: 0,
+      tablesWithUidCheck: 0,
       rowsOnlyA: 0,
       rowsOnlyB: 0,
       rowsChanged: 0,
+      rowsDifferentEntries: 0,
     });
 
     const text = run(['--a', a, '--b', b]);
@@ -210,9 +221,13 @@ describe('store-compare', () => {
       /\nfinal verdict: no-differences-found \(exit 0\); inputs unchanged after the run: true; coverage partial\n$/,
     );
 
+    // Help compares nothing, so it must not return the "no differences" code.
     const help = run(['--help']);
-    assert.equal(help.status, 0);
+    assert.equal(help.status, 2);
     assert.match(help.stdout, /4 {2}incomplete comparison/);
+    assert.match(help.stdout, /PRIVATE detail artifact: it lists row keys/);
+    assert.match(help.stdout, /either ADDED there or\s+DELETED on the other side/);
+    assert.match(help.stderr, /no comparison was run/);
 
     const withMeta = JSON.parse(run(['--a', a, '--b', b, '--json']).stdout);
     assert.equal(typeof withMeta.runMetadata.startedAt, 'string');
@@ -695,6 +710,212 @@ describe('store-compare', () => {
     assert.equal(readFileSync(detailPath, 'utf8'), original);
   });
 
+  it('runs and gives a verdict when started through a symlinked path', () => {
+    // Node resolves links in the main module path but not in argv[1]; /tmp on
+    // macOS is such a path. An unresolved comparison made the script a no-op
+    // that exited 0.
+    const { dir, a, b } = pair('', `UPDATE tasks_tasks SET title = 'x' WHERE id = 'T1'`);
+    const linkDir = join(dir, 'linked-scripts');
+    symlinkSync(join(SCRIPT, '..'), linkDir, 'dir');
+    const linked = join(linkDir, 'store-compare.mjs');
+
+    const same = run(['--a', a, '--b', a], linked);
+    assert.equal(same.status, 0, same.stderr);
+    assert.match(same.stderr, VERDICT_ZERO);
+    assert.match(same.stdout, /\nfinal verdict: no-differences-found \(exit 0\); /);
+
+    const differs = run(['--a', a, '--b', b], linked);
+    assert.equal(differs.status, 1, differs.stderr);
+    assert.match(differs.stdout, /\nfinal verdict: differences-found \(exit 1\); /);
+    assert.match(differs.stderr, /final verdict: differences-found \(exit 1\); /);
+
+    // A link to the file itself, too.
+    const fileLink = join(dir, 'cmp-link.mjs');
+    symlinkSync(SCRIPT, fileLink);
+    assert.equal(run(['--a', a, '--b', b], fileLink).status, 1);
+  });
+
+  it('never exits 0 without the verdict line', () => {
+    const { a, b } = pair();
+    // Every way of asking for nothing: no run, so never the "no differences" code.
+    for (const args of [[], ['--help'], ['-h'], ['--a', a], ['--a', a, '--b', b, '--help']]) {
+      const res = run(args);
+      assert.equal(res.status, 2, JSON.stringify(args));
+      assert.doesNotMatch(res.stderr, /final verdict/);
+    }
+    for (const extra of [[], ['--json'], ['--json', '--no-run-metadata']]) {
+      const res = run(['--a', a, '--b', b, ...extra]);
+      assert.equal(res.status, 0, res.stderr);
+      assert.match(res.stderr, VERDICT_ZERO);
+    }
+    // The same holds for main() called in-process.
+    const write = process.stderr.write;
+    let captured = '';
+    process.stderr.write = (chunk) => {
+      captured += chunk;
+      return true;
+    };
+    const out = process.stdout.write;
+    process.stdout.write = () => true;
+    try {
+      assert.equal(main(['--a', a, '--b', b]), 0);
+      assert.match(captured, VERDICT_ZERO);
+    } finally {
+      process.stderr.write = write;
+      process.stdout.write = out;
+    }
+  });
+
+  it('reports one key with a different uid per side as two different entries, not as changed', () => {
+    const schema = `CREATE TABLE numbered (id TEXT PRIMARY KEY, uid TEXT, title TEXT);`;
+    const out = outDir();
+    const { a, b } = pair(
+      `${schema} INSERT INTO numbered VALUES
+         ('N1', 'uid-same', 'equal'),
+         ('N2', 'uid-a-2', 'made on a ${CANARY}'),
+         ('N3', 'uid-same-3', 'before'),
+         ('N4', NULL, 'before'),
+         ('N5', 'uid-a-5', 'identical text')`,
+      `${schema} INSERT INTO numbered VALUES
+         ('N1', 'uid-same', 'equal'),
+         ('N2', 'uid-b-2', 'made on b ${CANARY}'),
+         ('N3', 'uid-same-3', 'after'),
+         ('N4', 'uid-b-4', 'after'),
+         ('N5', 'uid-b-5', 'identical text')`,
+    );
+    const detailPath = join(out, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1, res.stderr);
+    const t = res.summary.comparison.tables.numbered;
+    // N2 and N5: different uid on each side. N3: same uid, edited. N4: a NULL
+    // uid proves nothing, so it stays "changed".
+    assert.deepEqual(
+      [t.keyMode, t.onlyA, t.onlyB, t.changed, t.differentEntries],
+      ['primary-key', 0, 0, 2, 2],
+    );
+    const totals = res.summary.comparison.totals;
+    assert.deepEqual(
+      [totals.rowsChanged, totals.rowsDifferentEntries, totals.tablesWithUidCheck],
+      [2, 2, 1],
+    );
+    assert.equal(res.summary.comparison.differences.rows, true);
+    // Tables with no uid column, or keyed on it, cannot make the distinction.
+    assert.equal(res.summary.comparison.tables.tasks_tasks.differentEntries, null);
+    assert.equal(res.summary.comparison.tables.tasks_task_labels.differentEntries, null);
+
+    const detailText = readFileSync(detailPath, 'utf8');
+    const d = JSON.parse(detailText).tableDetail.numbered;
+    assert.deepEqual(
+      d.differentEntries.map((e) => [e.key, e.uidA, e.uidB]),
+      [
+        [keyOf('N2'), ['text', 'uid-a-2'], ['text', 'uid-b-2']],
+        [keyOf('N5'), ['text', 'uid-a-5'], ['text', 'uid-b-5']],
+      ],
+    );
+    assert.deepEqual(
+      d.changed.map((e) => e.key),
+      [keyOf('N3'), keyOf('N4')],
+    );
+
+    const text = run(['--a', a, '--b', b]);
+    assert.match(text.stdout, /changed 2, two different entries 2\n/);
+    assert.match(
+      text.stdout,
+      /numbered: TWO DIFFERENT ENTRIES under 2 key\(s\): same key, different uid on each side/,
+    );
+    assert.match(text.stdout, /\n {2}numbered +both +primary-key\(id\) +5 +5 +0 +0 +2 +2\n/);
+    for (const printed of [res.stdout, res.stderr, text.stdout, text.stderr]) {
+      assert.ok(!printed.includes('uid-a-2'), 'a uid value left the detail artifact');
+      assert.ok(!printed.includes('N2'), 'a key value left the detail artifact');
+    }
+    assert.ok(!detailText.includes(CANARY), 'a non-key column value leaked');
+
+    // Only the uid differs: still two different entries, and still a difference.
+    const only = pair(
+      `${schema} INSERT INTO numbered VALUES ('N9', 'uid-a', 'same')`,
+      `${schema} INSERT INTO numbered VALUES ('N9', 'uid-b', 'same')`,
+    );
+    const onlyRes = runJson(only.a, only.b);
+    assert.equal(onlyRes.status, 1);
+    const o = onlyRes.summary.comparison.tables.numbered;
+    assert.deepEqual([o.changed, o.differentEntries], [0, 1]);
+  });
+
+  it('says a one-sided row is added-or-deleted and that the detail file is private', () => {
+    const out = outDir();
+    const { a, b } = pair(`INSERT INTO tasks_tasks (id) VALUES ('T-ONLY-A')`);
+    const detailPath = join(out, 'detail.json');
+    const res = runJson(a, b, ['--detail', detailPath]);
+    assert.equal(res.status, 1);
+    const c = res.summary.comparison;
+    assert.match(c.interpretation.oneSided, /ADDED on that side or DELETED on the other side/);
+    assert.match(c.interpretation.oneSided, /cannot tell/);
+    assert.deepEqual([c.detailArtifact.private, c.detailArtifact.mode], [true, '0600']);
+    assert.match(c.detailArtifact.note, /PRIVATE.*paths or names/);
+    assert.match(res.stderr, /detail artifact written\. PRIVATE/);
+    assert.match(JSON.parse(readFileSync(detailPath, 'utf8')).privacy, /^PRIVATE: /);
+    assert.equal(runJson(a, b).summary.comparison.detailArtifact, null);
+
+    const text = run(['--a', a, '--b', b, '--detail', join(out, 'd2.json')]);
+    assert.match(
+      text.stdout,
+      /\n {2}only-A \/ only-B: a row or file present on one side only was either ADDED on that side or DELETED on the other side; this tool cannot tell which\n/,
+    );
+    assert.match(text.stdout, /\ndetail artifact: PRIVATE: this file lists row keys/);
+  });
+
+  it('creates the detail artifact owner-only even under a permissive umask', () => {
+    const out = outDir();
+    const { a, b } = pair();
+    const detailPath = join(out, 'detail.json');
+    // umask 000 would leave a plain create world-readable (0666).
+    const res = spawnSync(
+      'sh',
+      ['-c', 'umask 000 && exec "$0" "$@"', process.execPath, SCRIPT].concat([
+        '--a',
+        a,
+        '--b',
+        b,
+        '--detail',
+        detailPath,
+      ]),
+      { encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(statSync(detailPath).mode & 0o7777, 0o600);
+    // Proof the umask was in force: a sibling created the ordinary way is open.
+    const probe = join(out, 'probe');
+    spawnSync('sh', ['-c', 'umask 000 && : > "$0"', probe]);
+    assert.equal(statSync(probe).mode & 0o777, 0o666);
+  });
+
+  it('prints progress to stderr only, with no key or content, and none by default on a small run', () => {
+    const { a, b } = pair('', `UPDATE tasks_tasks SET title = 'x' WHERE id = 'T-KEY-77'`);
+    const quiet = run(['--a', a, '--b', b, '--json', '--no-run-metadata']);
+    assert.doesNotMatch(quiet.stderr, /progress:/);
+    const loud = run([
+      '--a',
+      a,
+      '--b',
+      b,
+      '--json',
+      '--no-run-metadata',
+      '--progress-seconds',
+      '0',
+    ]);
+    assert.equal(loud.status, 1);
+    assert.equal(loud.stdout, quiet.stdout, 'progress must not touch stdout');
+    assert.match(
+      loud.stderr,
+      /store-compare: progress: hashing every input before the comparison\n/,
+    );
+    assert.match(loud.stderr, /store-compare: progress: comparing table 1 of 13: /);
+    assert.match(loud.stderr, /store-compare: progress: comparing table 13 of 13: /);
+    assert.ok(!loud.stderr.includes(CANARY));
+    assert.ok(!loud.stderr.includes('T-KEY-77'));
+    assert.equal(run(['--a', a, '--b', b, '--progress-seconds', 'x']).status, 2);
+  });
+
   it('leaves both inputs byte-identical and creates no sidecar', () => {
     const { dir, a, b } = pair('', `UPDATE tasks_tasks SET status = 'blocked'`);
     const before = {
@@ -850,7 +1071,7 @@ describe('store-compare', () => {
     assert.equal(res.summary.comparison.totals.rowsChanged, 4);
     assert.equal(res.summary.comparison.totals.tablesBoth, 17);
     const text = run(['--a', a, '--b', b]);
-    assert.match(text.stdout, /\n {2}__proto__ +both +primary-key\(id\) +1 +1 +0 +0 +1\n/);
+    assert.match(text.stdout, /\n {2}__proto__ +both +primary-key\(id\) +1 +1 +0 +0 +1 +-\n/);
     assert.match(text.stdout, /__proto__: changed columns: __proto__\(1\), constructor\(1\)/);
 
     // A prototype-named table on one side only must not vanish either.
