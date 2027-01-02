@@ -7,6 +7,7 @@ module.exports = function defineGrammar(dialect) {
     externals: ($, previous) => previous.concat([
       $._function_signature_automatic_semicolon,
       $.__error_recovery,
+      $._zero_bytes,
     ]),
 
     supertypes: ($, previous) => previous.concat([
@@ -148,6 +149,28 @@ module.exports = function defineGrammar(dialect) {
         optional(choice('?', '!')),
         field('type', optional($.type_annotation)),
         optional($._initializer),
+      ),
+
+      // The JavaScript rule, and zero bytes, which no expression can match.
+      string: $ => choice(
+        seq(
+          '"',
+          repeat(choice(
+            alias($.unescaped_double_string_fragment, $.string_fragment),
+            alias($._zero_bytes, $.string_fragment),
+            $.escape_sequence,
+          )),
+          '"',
+        ),
+        seq(
+          '\'',
+          repeat(choice(
+            alias($.unescaped_single_string_fragment, $.string_fragment),
+            alias($._zero_bytes, $.string_fragment),
+            $.escape_sequence,
+          )),
+          '\'',
+        ),
       ),
 
       // override original catch_clause, add optional type annotation

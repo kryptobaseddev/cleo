@@ -13,6 +13,7 @@ enum TokenType {
     JSX_TEXT,
     FUNCTION_SIGNATURE_AUTOMATIC_SEMICOLON,
     ERROR_RECOVERY,
+    ZERO_BYTES,
 };
 
 static void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
@@ -27,7 +28,11 @@ static bool scan_template_chars(TSLexer *lexer) {
             case '`':
                 return has_content;
             case '\0':
-                return false;
+                if (lexer->eof(lexer)) {
+                    return false;
+                }
+                advance(lexer);
+                break;
             case '$':
                 advance(lexer);
                 if (lexer->lookahead == '{') {
@@ -314,7 +319,23 @@ static bool scan_jsx_text(TSLexer *lexer) {
     return saw_text;
 }
 
+// A zero byte inside of a text is content. Only at the end of the file it is no
+// character.
+static bool scan_zero_bytes(TSLexer *lexer) {
+    while (lexer->lookahead == 0 && !lexer->eof(lexer)) {
+        advance(lexer);
+    }
+    lexer->result_symbol = ZERO_BYTES;
+    lexer->mark_end(lexer);
+    return true;
+}
+
 static inline bool external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+    // All symbols are valid while the parser recovers from an error.
+    if (valid_symbols[ZERO_BYTES] && !valid_symbols[ERROR_RECOVERY] && lexer->lookahead == 0 && !lexer->eof(lexer)) {
+        return scan_zero_bytes(lexer);
+    }
+
     if (valid_symbols[TEMPLATE_CHARS]) {
         if (valid_symbols[AUTOMATIC_SEMICOLON]) {
             return false;
