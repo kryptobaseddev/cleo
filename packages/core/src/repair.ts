@@ -12,6 +12,10 @@ export interface RepairAction {
   action: string;
   status: 'applied' | 'skipped' | 'preview';
   details: string;
+  /** Why a repair that had rows to change did not run. */
+  reason?: string;
+  /** Rows a repair cleared, with the value each held, for audit and undo by hand. */
+  receipt?: ReadonlyArray<{ id: string; completedAt: string }>;
 }
 
 /**
@@ -114,20 +118,29 @@ export const REPAIR_SNAPSHOT_ACTION = 'repair_snapshot';
  * `cleo backup add` makes.
  *
  * @param cwd - Project directory.
+ * @param keep - Keep the backup from every rotation, and why.
  * @returns An `applied` action naming the backup, or a `skipped` action saying
  *   why none exists; a repair must not write after a `skipped` one.
  */
-async function snapshotBeforeRepair(cwd: string | undefined): Promise<RepairAction> {
+async function snapshotBeforeRepair(cwd: string | undefined, keep?: string): Promise<RepairAction> {
+  const none = (why: string): RepairAction => {
+    const details = `No backup of the store could be taken (${why}); no repair was applied`;
+    return { action: REPAIR_SNAPSHOT_ACTION, status: 'skipped', details, reason: details };
+  };
   try {
     const { getProjectRoot } = await import('./paths.js');
-    const { createBackup } = await import('./system/backup.js');
-    const backup = await createBackup(getProjectRoot(cwd), { note: 'before data repairs' });
-    if (backup.skipped !== undefined || backup.files.length === 0) {
-      return {
-        action: REPAIR_SNAPSHOT_ACTION,
-        status: 'skipped',
-        details: `No backup could be taken (${backup.skipped ?? 'no file was captured'}); no repair was applied`,
-      };
+    const { createBackup, PROJECT_STORE_BACKUP_FILE } = await import('./system/backup.js');
+    const backup = await createBackup(getProjectRoot(cwd), {
+      note: 'before data repairs',
+      ...(keep !== undefined ? { keep } : {}),
+    });
+    // A backup counts only when it holds the store itself: `files` also lists
+    // config.json, and a failed store copy is reported in `captureErrors` only.
+    const storeError = backup.captureErrors?.find((e) => e.target === PROJECT_STORE_BACKUP_FILE);
+    if (storeError) return none(storeError.error);
+    if (backup.skipped !== undefined) return none(backup.skipped);
+    if (!backup.files.includes(PROJECT_STORE_BACKUP_FILE)) {
+      return none('the backup does not hold the store');
     }
     return {
       action: REPAIR_SNAPSHOT_ACTION,
@@ -135,11 +148,7 @@ async function snapshotBeforeRepair(cwd: string | undefined): Promise<RepairActi
       details: `Backed up the store as ${backup.backupId} before the first repair (restore: cleo restore backup --id ${backup.backupId})`,
     };
   } catch (err) {
-    return {
-      action: REPAIR_SNAPSHOT_ACTION,
-      status: 'skipped',
-      details: `No backup could be taken (${err instanceof Error ? err.message : String(err)}); no repair was applied`,
-    };
+    return none(err instanceof Error ? err.message : String(err));
   }
 }
 
@@ -150,12 +159,14 @@ async function snapshotBeforeRepair(cwd: string | undefined): Promise<RepairActi
  *
  * A stamped time is later than the cancellation, because the repair ran after
  * it. A task completed and then cancelled has the earlier time and is kept; so
- * is a cancelled task with no cancellation time, which cannot be judged.
+ * is a cancelled task whose two times cannot be compared (one is missing,
+ * unreadable, or a date without a time). `updatedAt` is not changed.
  *
  * @param cwd - Project directory.
  * @param dryRun - Count instead of writing.
- * @returns The action, whose details are the receipt: tasks cleared, distinct
- *   stamps among them, tasks left alone, and the backup taken first.
+ * @returns The action: its details give the counts and the backup, which is
+ *   kept from rotation; its `receipt` lists each cleared task with the time it
+ *   held. A `skipped` action with a `reason` had rows to clear and no backup.
  */
 export async function repairFalseCompletedAtOnCancelled(
   cwd: string | undefined,
@@ -166,20 +177,20 @@ export async function repairFalseCompletedAtOnCancelled(
   const { sql } = await import('drizzle-orm');
   const db = await getDb(cwd);
   const action = 'clear_false_completed_at';
-  const stamped = sql`${tasks.status} = 'cancelled' AND ${tasks.completedAt} IS NOT NULL AND ${tasks.cancelledAt} IS NOT NULL AND julianday(${tasks.completedAt}) > julianday(${tasks.cancelledAt})`;
+  const stamped = sql`${tasks.status} = 'cancelled' AND ${tasks.completedAt} IS NOT NULL AND ${tasks.cancelledAt} IS NOT NULL AND length(${tasks.completedAt}) > 10 AND length(${tasks.cancelledAt}) > 10 AND julianday(${tasks.completedAt}) > julianday(${tasks.cancelledAt})`;
 
   const affected = await db
     .select({ id: tasks.id, completedAt: tasks.completedAt })
     .from(tasks)
     .where(stamped);
-  const kept = await db
+  // Every other cancelled task with a completion time, comparable or not.
+  const dated = await db
     .select({ id: tasks.id })
     .from(tasks)
-    .where(
-      sql`${tasks.status} = 'cancelled' AND ${tasks.completedAt} IS NOT NULL AND NOT (${stamped})`,
-    );
+    .where(sql`${tasks.status} = 'cancelled' AND ${tasks.completedAt} IS NOT NULL`);
+  const keptCount = dated.length - affected.length;
   const stamps = new Set(affected.map((r) => r.completedAt)).size;
-  const counts = `${affected.length} cancelled task(s) with a completion time later than their cancellation (${stamps} distinct time(s)); ${kept.length} cancelled task(s) with a completion time left alone`;
+  const counts = `${affected.length} cancelled task(s) with a completion time later than their cancellation (${stamps} distinct time(s)); ${keptCount} cancelled task(s) with a completion time left alone`;
 
   if (affected.length === 0) {
     return { action, status: 'skipped', details: `Nothing to clear: ${counts}` };
@@ -187,15 +198,17 @@ export async function repairFalseCompletedAtOnCancelled(
   if (dryRun) {
     return { action, status: 'preview', details: `Would clear completedAt on ${counts}` };
   }
-  const snapshot = await snapshotBeforeRepair(cwd);
+  const snapshot = await snapshotBeforeRepair(cwd, 'before clear-false-completed-at');
   if (snapshot.status !== 'applied') {
-    return { action, status: 'skipped', details: `${snapshot.details}. Found ${counts}` };
+    const details = `${snapshot.details}. Found ${counts}`;
+    return { action, status: 'skipped', details, reason: details };
   }
   await db.update(tasks).set({ completedAt: null }).where(stamped);
   return {
     action,
     status: 'applied',
-    details: `Cleared completedAt on ${counts}. ${snapshot.details}`,
+    details: `Cleared completedAt on ${counts}. ${snapshot.details}; it is kept from rotation`,
+    receipt: affected.map((r) => ({ id: r.id, completedAt: r.completedAt ?? '' })),
   };
 }
 
@@ -224,7 +237,12 @@ export async function runAllRepairs(
       ...preview.map(
         (a): RepairAction =>
           a.status === 'preview'
-            ? { ...a, status: 'skipped', details: `Not applied without a backup. ${a.details}` }
+            ? {
+                ...a,
+                status: 'skipped',
+                details: `Not applied without a backup. ${a.details}`,
+                reason: `${a.action} was not applied: ${snapshot.details}`,
+              }
             : a,
       ),
     ];

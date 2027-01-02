@@ -539,6 +539,39 @@ describe('runUpgrade structural parity', () => {
     expect(result.summary).not.toContain('No data found');
   });
 
+  it('old task files beside a cleo.db are no pending migration for the pre-flight (T16897)', async () => {
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+
+    const result = checkStorageMigration(tmpDir);
+
+    expect(result.migrationNeeded).toBe(false);
+    expect(result.fix).toBeNull();
+    expect(result.summary).toContain('Old task files are kept beside it');
+    expect(result.summary).toContain('todo.json (2)');
+    expect(result.summary).toContain('legacy_json_files');
+  });
+
+  it('refuses the JSON migration when the import into cleo.db is switched off (T16897)', async () => {
+    await openLiveStore();
+    writeLegacyTodo(['T1', 'T2']);
+    const before = readFileSync(join(cleoDir, 'todo.json'), 'utf-8');
+    vi.stubEnv('CLEO_DISABLE_EXODUS_ON_OPEN', '1');
+
+    const result = await runUpgrade({ cwd: tmpDir, dryRun: false });
+
+    expect(result.success).toBe(false);
+    const refused = result.actions.find((a) => a.action === 'storage_migration');
+    expect(refused?.status).toBe('error');
+    expect(refused?.details).toContain('hold 2 entries that are not in cleo.db');
+    expect(refused?.details).toContain('CLEO_DISABLE_EXODUS_ON_OPEN is set');
+    expect(refused?.fix).toContain('Unset CLEO_DISABLE_EXODUS_ON_OPEN');
+    // No tasks.db decoy, the old file untouched, the store still empty.
+    expect(existsSync(join(cleoDir, 'tasks.db'))).toBe(false);
+    expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
+    expect(await storeTaskIds()).toEqual([]);
+  });
+
   it('never deletes legacy JSON beside an empty cleo.db: it migrates it (T16897)', async () => {
     await openLiveStore();
     expect(await storeTaskIds()).toEqual([]);
@@ -556,7 +589,7 @@ describe('runUpgrade structural parity', () => {
     // The next run finds every entry in the store, names the file and still keeps it.
     const again = await runUpgrade({ cwd: tmpDir, dryRun: false });
     expect(again.actions.find((a) => a.action === 'legacy_json_files')?.details).toContain(
-      'Old task files, all entries present in the store: todo.json (2 entries)',
+      'Old task files, all entry ids present in the store (ids compared, not contents): todo.json (2 entries)',
     );
     expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
   });
@@ -579,7 +612,7 @@ describe('runUpgrade structural parity', () => {
     const named = result.actions.find((a) => a.action === 'legacy_json_files');
     expect(named?.status).toBe('skipped');
     expect(named?.details).toBe(
-      'Old task files, all entries present in the store: todo.json (2 entries). Nothing was deleted.',
+      'Old task files, all entry ids present in the store (ids compared, not contents): todo.json (2 entries). Nothing was deleted.',
     );
     expect(readFileSync(join(cleoDir, 'todo.json'), 'utf-8')).toBe(before);
     expect(existsSync(join(cleoDir, '.backups'))).toBe(false);
@@ -680,9 +713,8 @@ describe('runUpgrade structural parity', () => {
     ]);
     const backupId = /Backed up the store as (\S+) before/.exec(repairs[0]?.details ?? '')?.[1];
     expect(backupId).toBeDefined();
-    expect(
-      readdirSync(join(cleoDir, 'backups', 'sqlite')).some((f) => f.includes(backupId ?? '?')),
-    ).toBe(true);
+    // The backup holds the store itself, not only config.json.
+    expect(readdirSync(join(cleoDir, 'backups', 'sqlite'))).toContain(`cleo.db.${backupId}`);
     expect(repairs[2]?.details).toContain('Set completedAt for 1 done task(s)');
     const rows = await db
       .select({ id: tasks.id, completedAt: tasks.completedAt })
@@ -698,6 +730,67 @@ describe('runUpgrade structural parity', () => {
       'skipped',
       'skipped',
     ]);
+  });
+
+  it('writes no repair when the store itself could not be backed up (T16897)', async () => {
+    const { tasks } = await import('../store/tasks-schema.js');
+    const { runAllRepairs } = await import('../repair.js');
+    const db = await openLiveStore();
+    const cancelled = { type: 'task', status: 'cancelled', pipelineStage: 'cancelled' } as const;
+    db.insert(tasks)
+      .values([
+        { id: 'T1', title: 'Done', type: 'task', status: 'done', pipelineStage: 'contribution' },
+        {
+          ...cancelled,
+          id: 'T2',
+          title: 'Stamped',
+          cancelledAt: '2026-03-05T00:00:00.000Z',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+      ])
+      .run();
+    // config.json is captured, so the backup lists a file; the store copy fails.
+    writeFileSync(join(cleoDir, 'config.json'), '{}');
+    const { getNativeDb } = await import('../store/sqlite.js');
+    const native = getNativeDb(tmpDir);
+    if (!native) throw new Error('no native store handle');
+    const exec = native.exec.bind(native);
+    const snapshot = vi.spyOn(native, 'exec').mockImplementation((sql: string) => {
+      if (/VACUUM\s+INTO/i.test(sql)) throw new Error('VACUUM INTO failed');
+      return exec(sql);
+    });
+    const state = async () =>
+      db
+        .select({ id: tasks.id, size: tasks.size, completedAt: tasks.completedAt })
+        .from(tasks)
+        .orderBy(tasks.id);
+    const before = await state();
+    try {
+      const repairs = await runAllRepairs(tmpDir, false);
+      expect(snapshot).toHaveBeenCalled();
+      expect(repairs.map((r) => [r.action, r.status])).toEqual([
+        ['repair_snapshot', 'skipped'],
+        ['fix_missing_sizes', 'skipped'],
+        ['fix_completed_at', 'skipped'],
+      ]);
+      expect(repairs[0]?.details).toContain('VACUUM INTO failed');
+      expect(repairs[0]?.details).toContain('no repair was applied');
+      expect(repairs[1]?.reason).toContain('fix_missing_sizes was not applied');
+      expect(await state()).toEqual(before);
+
+      // The repair asked for by name fails the run when it cannot back up.
+      const result = await runUpgrade({ cwd: tmpDir, dryRun: false, clearFalseCompletedAt: true });
+      const cleared = result.actions.find((a) => a.action === 'clear_false_completed_at');
+      expect(cleared?.status).toBe('error');
+      expect(cleared?.details).toContain('VACUUM INTO failed');
+      expect(result.success).toBe(false);
+      expect(
+        result.summary?.warnings.some((w) => w.includes('fix_completed_at was not applied')),
+      ).toBe(true);
+      expect(await state()).toEqual(before);
+    } finally {
+      snapshot.mockRestore();
+    }
   });
 
   it('clears a completion time stamped on a cancelled task only when asked, with a receipt (T16897)', async () => {
@@ -740,6 +833,24 @@ describe('runUpgrade structural parity', () => {
           size: 'small',
           completedAt: '2026-06-01T10:00:00.000Z',
         },
+        // A date without a time, and a time that cannot be read (the schema
+        // only demands a leading YYYY-MM-DD): not comparable.
+        {
+          ...cancelled,
+          id: 'T5',
+          title: 'Date only',
+          size: 'small',
+          cancelledAt: '2026-03-05',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
+        {
+          ...cancelled,
+          id: 'T6',
+          title: 'Unreadable',
+          size: 'small',
+          cancelledAt: '2026-13-45T99:99:99',
+          completedAt: '2026-06-01T10:00:00.000Z',
+        },
       ])
       .run();
     const completedAt = async () =>
@@ -760,7 +871,7 @@ describe('runUpgrade structural parity', () => {
     expect(preview.actions.find((a) => a.action === 'clear_false_completed_at')).toMatchObject({
       status: 'preview',
       details:
-        'Would clear completedAt on 2 cancelled task(s) with a completion time later than their cancellation (1 distinct time(s)); 2 cancelled task(s) with a completion time left alone',
+        'Would clear completedAt on 2 cancelled task(s) with a completion time later than their cancellation (1 distinct time(s)); 4 cancelled task(s) with a completion time left alone',
     });
     expect(await completedAt()).toEqual(untouched);
 
@@ -768,11 +879,22 @@ describe('runUpgrade structural parity', () => {
     const receipt = applied.actions.find((a) => a.action === 'clear_false_completed_at');
     expect(receipt?.status).toBe('applied');
     expect(receipt?.details).toContain('Cleared completedAt on 2 cancelled task(s)');
-    expect(receipt?.details).toMatch(/Backed up the store as \S+ before/);
+    const backupId = /Backed up the store as (\S+) before/.exec(receipt?.details ?? '')?.[1];
+    expect(readdirSync(join(cleoDir, 'backups', 'sqlite'))).toContain(`cleo.db.${backupId}`);
+    // The backup is kept from rotation, and the receipt lists each task with the time it held.
+    const { listSystemBackups } = await import('../system/backup.js');
+    const kept = listSystemBackups(tmpDir).find((b) => b.backupId === backupId);
+    expect(JSON.stringify(kept)).toContain('before clear-false-completed-at');
+    expect(receipt?.receipt).toEqual([
+      { id: 'T1', completedAt: '2026-06-01T10:00:00.000Z' },
+      { id: 'T2', completedAt: '2026-06-01T10:00:00.000Z' },
+    ]);
     expect(await completedAt()).toEqual([
       null,
       null,
       '2026-03-01T00:00:00.000Z',
+      '2026-06-01T10:00:00.000Z',
+      '2026-06-01T10:00:00.000Z',
       '2026-06-01T10:00:00.000Z',
     ]);
   });

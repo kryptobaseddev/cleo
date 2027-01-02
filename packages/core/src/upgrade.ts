@@ -78,6 +78,8 @@ export interface UpgradeAction {
   details: string;
   reason?: string;
   fix?: string;
+  /** Rows a data repair cleared, with the value each held (T16897). */
+  receipt?: ReadonlyArray<{ id: string; completedAt: string }>;
 }
 
 export type { UpgradeScope };
@@ -206,7 +208,7 @@ export async function runUpgrade(
 
   // T16902: outside every project there is no project part; the global part still runs.
   if (options.globalWhenNoProject && tryResolveCleoDir(options.cwd) === null) {
-    const searchedFrom = resolve(options.cwd ?? process.cwd());
+    const searchedFrom = resolve(options.cwd ?? process.cwd()); // CWD-OK: no project exists here; this names where the search for one started
     const flags = options.projectOnlyFlags ?? [];
     if (flags.length > 0) {
       const details = `${flags.join(', ')} ${flags.length === 1 ? 'needs' : 'need'} a CLEO project, and none was found in ${searchedFrom} or above it`;
@@ -317,10 +319,33 @@ export async function runUpgrade(
         legacyJsonAction = {
           action: 'legacy_json_files',
           status: 'skipped',
-          details: `Old task files, all entries present in the store: ${legacyFiles}. Nothing was deleted.`,
+          details: `Old task files, all entry ids present in the store (ids compared, not contents): ${legacyFiles}. Nothing was deleted.`,
         };
       } else if (coverage.storeTasks === 0 && !legacyDbExists) {
-        needsMigration = true;
+        // The migration writes `tasks.db`, which reaches `cleo.db` only through
+        // the import on the next open. When that import is switched off or
+        // already sealed, migrating would leave a `tasks.db` nothing reads.
+        const { hasExodusCompleteMarker } = await import('./store/exodus/archive.js');
+        const exodusOff = ['1', 'true'].includes(process.env.CLEO_DISABLE_EXODUS_ON_OPEN ?? '');
+        const blocked = exodusOff
+          ? 'CLEO_DISABLE_EXODUS_ON_OPEN is set, which switches off the import into cleo.db'
+          : hasExodusCompleteMarker('project', options.cwd)
+            ? 'this store is marked as already migrated, so it takes no further import'
+            : null;
+        if (blocked === null) {
+          needsMigration = true;
+        } else {
+          const details = `Old task files hold ${missing} entries that are not in cleo.db, and they cannot be taken over: ${blocked}. Nothing was changed: ${legacyFiles}.`;
+          legacyJsonAction = {
+            action: 'storage_migration',
+            status: 'error',
+            details,
+            fix: exodusOff
+              ? 'Unset CLEO_DISABLE_EXODUS_ON_OPEN and run `cleo upgrade` again'
+              : 'Run `cleo doctor superseded-store`',
+          };
+          errors.push(details);
+        }
       } else {
         legacyJsonAction = maybeNotTakenOver(
           `${missing} of ${legacyRecordCount} entries are not in the store.`,
@@ -681,6 +706,26 @@ export async function runUpgrade(
   }
   if (legacyJsonAction) actions.push(legacyJsonAction);
 
+  // T16897: beside a live `cleo.db` the migration counts only once the
+  // entries are in `cleo.db` itself, not in the `tasks.db` it wrote.
+  const migrated = actions.find((a) => a.action === 'storage_migration' && a.status === 'applied');
+  if (migrated && liveStoreExists) {
+    let lacking: string | null = null;
+    try {
+      const coverage = await legacyJsonCoverage(options.cwd, cleoDir);
+      const missing = legacyRecordCount - coverage.covered;
+      if (missing > 0) lacking = `cleo.db still lacks ${missing} of ${legacyRecordCount} entries`;
+    } catch (err) {
+      lacking = `cleo.db could not be read afterwards (${err instanceof Error ? err.message : String(err)})`;
+    }
+    if (lacking !== null) {
+      migrated.status = 'error';
+      migrated.details = `The old task files were migrated into ${legacyDbPath}, but ${lacking}. The old task files are untouched.`;
+      migrated.fix = 'Run `cleo doctor superseded-store`';
+      errors.push(migrated.details);
+    }
+  }
+
   // ── Step 2: SQLite structural repairs ────────────────────────────
   // Direct Drizzle SQL updates — no TaskFile loading required.
   options.onStep?.({ scope: 'project', phase: 'repairs' });
@@ -692,11 +737,16 @@ export async function runUpgrade(
       // T16897: asked for by name only; it has its own backup and receipt.
       if (options.clearFalseCompletedAt) {
         const { repairFalseCompletedAtOnCancelled } = await import('./repair.js');
-        repairActions.push(await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun));
+        const cleared = await repairFalseCompletedAtOnCancelled(options.cwd, isDryRun);
+        // Asked for by name: when it had rows to clear and did not run, the run failed.
+        if (cleared.status === 'skipped' && cleared.reason !== undefined) {
+          actions.push({ ...cleared, status: 'error' });
+          errors.push(cleared.reason);
+        } else {
+          repairActions.push(cleared);
+        }
       }
-      for (const ra of repairActions) {
-        actions.push({ ...ra, status: ra.status as UpgradeAction['status'] });
-      }
+      actions.push(...repairActions);
     } catch (err) {
       // T16897: a repair that could not run is said, never left silently empty.
       actions.push({

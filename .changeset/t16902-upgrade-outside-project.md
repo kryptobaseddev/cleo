@@ -25,12 +25,17 @@ summary: "cleo upgrade runs the global part outside a project, its envelope agre
   no longer reports "No data found. Run cleo init" there.
 - Old task files (`todo.json`, `todo-archive.json`, `sessions.json`) are never
   deleted. The upgrade names them and says whether the store holds every entry
-  of theirs; with an empty store it migrates them.
+  id of theirs; with an empty store it migrates them, and reports an error when
+  the entries do not reach `cleo.db` (for example while
+  `CLEO_DISABLE_EXODUS_ON_OPEN` is set). Beside a `cleo.db` they no longer
+  count as a pending storage migration in `cleo doctor` or `cleo self-update`.
 - Before a structural repair changes a row, the store is backed up and the
-  backup is named. Without a backup no repair writes.
+  backup is named. Without a backup of the store itself no repair writes.
 - The completion-time repair no longer dates cancelled tasks. A done task
   without a completion time gets the time of its last change.
   `cleo upgrade --clear-false-completed-at` clears the completion time an
-  older upgrade stamped on cancelled tasks; preview it with `--dry-run`.
+  older upgrade stamped on cancelled tasks; preview it with `--dry-run`. Its
+  backup is kept from rotation, its result lists each cleared task with the
+  time it held, and it fails when it cannot back up first.
 - `cleo upgrade --help` says that it updates project and global data, and that
   the CLI itself is updated with `cleo self-update`.

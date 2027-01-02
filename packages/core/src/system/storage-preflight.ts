@@ -159,6 +159,19 @@ export function checkStorageMigration(cwd?: string): PreflightResult {
     fix = 'cleo upgrade';
   } else if (!details.tasksDbExists && !jsonHasData) {
     summary = 'No data found. Run cleo init to set up a new project.';
+  } else if (dbPath !== join(cleoDir, 'tasks.db') && hasStaleLegacyFiles) {
+    // T16897: beside a live `cleo.db` the old files are kept, so they are no
+    // pending migration. Whether the store holds their entries needs the store
+    // open, which this read-only check never does: `cleo upgrade` says it.
+    const kept = [
+      details.todoJsonExists && `todo.json (${details.todoJsonTaskCount})`,
+      details.archiveJsonExists && `todo-archive.json (${details.archiveJsonTaskCount})`,
+      details.sessionsJsonExists && `sessions.json (${details.sessionsJsonCount})`,
+    ].filter((name) => typeof name === 'string');
+    summary =
+      `SQLite storage active (${details.tasksDbSize} bytes). Old task files are kept beside it, ` +
+      `with their entry counts: ${kept.join(', ')}. The legacy_json_files action of ` +
+      '`cleo upgrade --dry-run` says whether the store holds their entries.';
   } else if (details.tasksDbExists && hasStaleLegacyFiles) {
     summary = `SQLite storage active (${details.tasksDbSize} bytes) but stale legacy JSON files exist.`;
     migrationNeeded = true;
