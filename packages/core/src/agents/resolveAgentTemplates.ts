@@ -241,8 +241,7 @@ export function resolveStarterBundleTeamFile(): string | null {
 
 /**
  * @deprecated CLEOOS-IDENTITY.md no longer ships in @cleocode/agents
- * (starter-bundle deleted per ADR-068 / T1932). See `scaffold.ts` for the
- * updated resolution strategy. This function always returns `null`.
+ * (starter-bundle deleted per ADR-068 / T1932). This function always returns `null`.
  * Will be removed in v2027.x.
  *
  * @returns Always `null` — CLEOOS-IDENTITY.md is not bundled in @cleocode/agents.

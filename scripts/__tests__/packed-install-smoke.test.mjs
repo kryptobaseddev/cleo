@@ -1,5 +1,6 @@
 /** T14062: the packed install resolves what the lockfile tested and parses fixtures as CI does. */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +21,7 @@ vi.mock('../../packages/core/dist/resources/spawn-wrapper.js', async () => {
 });
 
 import {
+  assertInitLookupsInstalled,
   assertPackedInit,
   installedDependencyVersion,
   lockedRuntimeVersions,
@@ -109,31 +111,142 @@ describe('T15831 packed reference footprint', () => {
 });
 
 describe('T16481 packed init', () => {
-  const seeded = 'models-catalog: seeded 7 models (v1.0.0)';
-  const init = (warnings, created = [seeded]) =>
+  const installed = [
+    'models-catalog: seeded 7 models (v1.0.0)',
+    'schemas/ (8 files)',
+    'Installed 7 git hooks',
+    '.github/ISSUE_TEMPLATE/bug_report.yml',
+    'agents: registered 5 project-tier worker templates',
+  ];
+  const init = (warnings, created = installed) =>
     JSON.stringify({ success: true, data: { created, warnings } });
 
-  it('accepts warnings about the machine or the project', () => {
-    const warnings = [
-      'No git repository found, skipping git hook installation',
-      'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
-    ];
-    expect(assertPackedInit(init(warnings))).toEqual({ created: 1, warnings });
+  // What the published 2026.12.34 prints on a machine with several harnesses.
+  const expected = [
+    'Instruction delivery failed: missing-reference: /tmp/home/.agents/AGENTS.md',
+    'agent definition (opencode) cleo-lead: not installed; OpenCode agent files cannot restrict tools to an allow-list or declare per-agent MCP servers',
+    'agent definitions unsupported (no project agent-file support): codex, kimi, zed, claude-desktop, pi',
+    "codex needs-consent: CLEO's Codex hooks are missing from the user-global /tmp/codex/hooks.json, which cleo init and cleo upgrade never write (T13409); project .codex/hooks.json files stay until it holds them Remedy: preview with: cleo doctor heavy-command-hook --dry-run, then run: cleo doctor heavy-command-hook --fix",
+    'kimi unsupported: Kimi reads hooks only from its global config.toml, and CLEO never writes user-global configs Remedy: add these [[hooks]] entries (event, matcher, command) to it yourself: (PreToolUse, "Bash", "cleo hook heavy-command --provider kimi")',
+    'Brownfield detected — run `cleo init --map-codebase` to anchor the existing codebase in BRAIN (Phase 5 context anchoring).',
+  ];
+
+  it('accepts the warnings of a good init', () => {
+    expect(assertPackedInit(init(expected))).toEqual({ created: 5, warnings: expected });
     expect(
-      assertPackedInit(JSON.stringify({ success: true, data: { created: [seeded] } })),
-    ).toEqual({ created: 1, warnings: [] });
+      assertPackedInit(JSON.stringify({ success: true, data: { created: installed } })),
+    ).toEqual({ created: 5, warnings: [] });
   });
 
   it.each([
     "models_catalog seed failed: ENOENT: no such file or directory, open '/tmp/app/node_modules/@cleocode/core/dist/llm/curated-catalog.json'",
     'skills package not found, skipping core skill installation',
-    'project-tier agent templates not found — ensure @cleocode/agents is installed',
-  ])('rejects %s', (warning) => {
-    expect(() => assertPackedInit(init([warning]))).toThrow(warning);
+    'Instruction delivery failed: missing-reference: /tmp/app/node_modules/@cleocode/core/templates/CLEO-INJECTION.md',
+    'agent definition (opencode) cleo-lead: EACCES: permission denied',
+    'agent definition (claude-code) cleo-lead: not installed; Claude Code agent files cannot restrict tools to an allow-list',
+    'agent definitions unsupported (no project agent-file support): codex, claude-code',
+    'a warning that nobody has seen before',
+  ])('rejects "%s" with its text', (warning) => {
+    expect(() => assertPackedInit(init([...expected, warning]))).toThrow(`know: ${warning}`);
   });
 
-  it('rejects an init that did not seed the catalog', () => {
-    expect(() => assertPackedInit(init([], ['config.json']))).toThrow('did not seed');
+  it.each(installed)('rejects an init that does not report "%s"', (line) => {
+    const created = installed.filter((other) => other !== line);
+    expect(() => assertPackedInit(init([], created))).toThrow('did not install');
+    if (/^Installed/.test(line))
+      expect(() => assertPackedInit(init([], [...created, 'Installed 0 git hooks']))).toThrow(
+        'hooks',
+      );
+  });
+
+  it('refuses a looked-for file that the repository has and the package lacks', () => {
+    const tracked = [
+      'packages/core/templates/cleo-gitignore',
+      'packages/core/new-source/rules.json',
+      'packages/core/src/llm/catalog.json',
+      'packages/core/src/sessions/journal.ts',
+      'packages/core/migrations/tasks/0001/migration.sql',
+      'packages/core/schemas/one.json',
+      'packages/core/schemas/deep/two.json',
+    ];
+    const missing = (lookups, absent) => () =>
+      assertInitLookupsInstalled(
+        lookups,
+        tracked,
+        (path) => !absent.some((gone) => path === gone || path.startsWith(`${gone}/`)),
+        (path) => ['core/dist/stamp.json', 'core/node_modules/zod'].includes(path),
+      );
+    const all = [
+      { path: 'core/templates/cleo-gitignore' },
+      { path: 'core/new-source/rules.json' },
+      { path: 'core/dist/llm/catalog.json' },
+      { path: 'core/dist/sessions/journal.js' },
+      { path: 'core/dist/stamp.json' },
+      { path: 'core/migrations/tasks', list: 'direct' },
+      { path: 'core/schemas', list: 'deep' },
+    ];
+    expect(missing(all, [])()).toBe(7);
+    for (const gone of [
+      'core/templates/cleo-gitignore',
+      'core/new-source/rules.json',
+      'core/dist/llm/catalog.json',
+      'core/dist/sessions/journal.js',
+      'core/dist/stamp.json',
+      'core/migrations/tasks/0001',
+      'core/schemas/deep/two.json',
+    ])
+      expect(missing(all, [gone])).toThrow(`reads: ${gone}`);
+    // Neither has it, or npm put it elsewhere: an optional lookup.
+    for (const path of ['core/dist/package.json', 'core/node_modules/zod'])
+      expect(missing([{ path }], [path])()).toBe(1);
+    // A listing shows a folder; what it holds is looked for by itself.
+    const listing = [{ path: 'core/schemas', list: 'direct' }];
+    expect(missing(listing, ['core/schemas/deep/two.json'])()).toBe(1);
+  });
+
+  it('records what a program looks for in the packages, found or not', () => {
+    const scope = join(root, 'node_modules', '@cleocode', 'core');
+    mkdirSync(join(scope, 'templates'), { recursive: true });
+    writeFileSync(join(scope, 'templates', 'here'), '');
+    const trace = join(root, 'trace');
+    mkdirSync(trace);
+    const program = `
+      import { cpSync, createReadStream, existsSync, readdirSync } from 'node:fs';
+      import { createRequire } from 'node:module';
+      import { readFile } from 'node:fs/promises';
+      const at = (path) => ${JSON.stringify(scope)} + '/' + path;
+      existsSync(at('templates/gone'));
+      readdirSync(at('templates'));
+      cpSync(at('templates'), ${JSON.stringify(join(root, 'copy'))}, { recursive: true });
+      await readFile(at('templates/here'));
+      createReadStream(at('templates/../stream')).on('error', () => {});
+      existsSync(new URL('file://' + at('url')));
+      await import('file://' + at('dist/imported.js')).catch(() => {});
+      try { createRequire(at('dist/index.js'))('./required.js'); } catch {}
+      existsSync(${JSON.stringify(root)});`;
+    const tracer = new URL('../lib/package-read-trace.mjs', import.meta.url).href;
+    const { status, stderr } = spawnSync(
+      process.execPath,
+      ['--import', tracer, '--input-type=module', '--eval', program],
+      { env: { ...process.env, CLEO_PACKAGE_READ_TRACE: trace }, encoding: 'utf8' },
+    );
+    expect(status, stderr).toBe(0);
+    const lines = readdirSync(trace).flatMap((file) =>
+      readFileSync(join(trace, file), 'utf8').trimEnd().split('\n'),
+    );
+    expect(lines.map((line) => JSON.parse(line))).toEqual(
+      expect.arrayContaining([
+        { path: 'core/templates/gone' },
+        { path: 'core/templates', list: 'direct' },
+        { path: 'core/templates', list: 'deep' },
+        { path: 'core/templates/here' },
+        { path: 'core/stream' },
+        { path: 'core/url' },
+        { path: 'core/dist/imported.js' },
+        { path: 'core/dist/required.js' },
+      ]),
+    );
+    expect(lines.every((line) => JSON.parse(line).path.startsWith('core/'))).toBe(true);
   });
 });
 

@@ -59,7 +59,7 @@ result appears in the `created` list it returns):
   `migrateCheckpointGitDir`.
 - The legacy `claudedocs/` → `.cleo/agent-outputs/` migration
   (`packages/core/src/migration/agent-outputs.ts`).
-- Git hooks, `.github/ISSUE_TEMPLATE/*` and `.github/pull_request_template.md`.
+- Git hooks and `.github/ISSUE_TEMPLATE/*`.
 - `project-info.json` and the tracked identity files `.cleo/project.json` and
   `.cleo/project-id` (ADR-094, ADR-096). The id is write-once.
 - `project-context.json`, `memory-bridge.md`, the instruction injection, and NEXUS
