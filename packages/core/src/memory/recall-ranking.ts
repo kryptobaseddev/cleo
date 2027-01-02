@@ -130,6 +130,90 @@ export function setMatchRank(row: object, rank: number): void {
   matchRanks.set(row, rank);
 }
 
+/** Kept beside the rows, like the ranks. */
+const matchScores = new WeakMap<object, number>();
+
+/**
+ * Record how well a searched row matches the words, on one scale for all tables (T16941).
+ *
+ * @param row - The row as the search returns it.
+ * @param score - From {@link scoreTexts}.
+ */
+export function setMatchScore(row: object, score: number): void {
+  matchScores.set(row, score);
+}
+
+/** BM25 with its usual constants: how fast a repeated word stops counting, and how much length costs. */
+const BM25 = { k: 1.2, b: 0.75 } as const;
+
+/**
+ * Score texts by the words of a query with BM25 over all of them together (T16941). The tables have
+ * an index each, and their own scores and places do not compare: the first hit of every table was
+ * worth the same, however weak it was.
+ *
+ * @param query - The query.
+ * @param texts - The texts found, of every table.
+ * @param holders - In how many stored rows each word of the query stands, by word.
+ * @param stored - How many rows are stored.
+ * @returns A score for each text.
+ * @example
+ * ```ts
+ * scoreTexts('tag rules', ['tag rules', 'rules'], new Map([['tag', 2], ['rules', 9]]), 100);
+ * ```
+ */
+export function scoreTexts(
+  query: string,
+  texts: readonly string[],
+  holders: ReadonlyMap<string, number>,
+  stored: number,
+): number[] {
+  const asked = [...new Set(indexWords(query))];
+  const words = texts.map(indexWords);
+  const mean = words.reduce((sum, { length }) => sum + length, 0) / (texts.length || 1);
+  return words.map((held) =>
+    asked.reduce((score, word) => {
+      const times = held.filter((other) => other === word || samePlural(word, other)).length;
+      if (!times) return score;
+      const rows = holders.get(word) ?? 1;
+      const rare = Math.log(1 + (stored - rows + 0.5) / (rows + 0.5));
+      const length = 1 - BM25.b + (BM25.b * held.length) / mean;
+      return score + (rare * times * (BM25.k + 1)) / (times + BM25.k * length);
+    }, 0),
+  );
+}
+
+/**
+ * How much of a question a title holds: 2 the question as it stands, 1 all its words, else 0. The
+ * one rule for what leads a list whatever the texts say (T14930, T16941).
+ *
+ * @param query - The question.
+ * @param title - The title of an entry.
+ * @returns 0, 1 or 2; at most 1 for a question of one word.
+ * @example
+ * ```ts
+ * titleHolds('tag rules', 'Our tag rules'); // 2
+ * titleHolds('tag rules', 'Rules for a tag'); // 1
+ * ```
+ */
+export function titleHolds(query: string, title: string): 0 | 1 | 2 {
+  const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (phrase.includes(' ') && title.toLowerCase().includes(phrase)) return 2;
+  const held = indexWords(title);
+  const asked = questionWords(query).flatMap(indexWords);
+  return asked.length > 0 && asked.every((word) => held.some((w) => w.startsWith(word))) ? 1 : 0;
+}
+
+/**
+ * How strongly age counts beside the common score: only enough to settle what is nearly equal. With
+ * full strength a newer entry with an untrue source passed the right one in 3 of 18 questions, and
+ * real searches got worse; places lie further apart, so there age keeps its full strength (T16941).
+ */
+const AGE = 0.1;
+
+/** A word and its regular plural, as the full-text query takes them. */
+const samePlural = (a: string, b: string): boolean =>
+  (a.length > 3 && b === `${a}s`) || (b.length > 3 && a === `${b}s`);
+
 /** An FTS hit with its cross-table score. */
 export interface RankedFtsHit extends RrfHit {
   /** Row date (`created_at`, or `extracted_at` for patterns); empty when unknown. */
@@ -229,7 +313,11 @@ export function rankFtsAcrossTables(
     for (const [index, { row, hit }] of list.entries()) {
       const rank = matchRanks.get(row) ?? index;
       const date = rowDate(row);
-      const score = (1 / (1 + rank)) * recencyWeight(date, nowMs) * sourceWeight(row);
+      // One scale for all tables where the search gave it; else the place in the own table.
+      const common = matchScores.get(row);
+      const match = common ?? 1 / (1 + rank);
+      const age = recencyWeight(date, nowMs) ** (common === undefined ? 1 : AGE);
+      const score = match * age * sourceWeight(row);
       const weight = weighMatch(TEXT_MATCH * MATCH_WEIGHTS.text, row, since);
       const group = groups.get(rank) ?? { lead: 0, members: [] };
       group.lead = Math.max(group.lead, score);
@@ -290,6 +378,9 @@ const foldWord = (word: string) =>
     const [base = '', ...marks] = letter.normalize('NFD');
     return marks.length === 1 && /[a-z]/.test(base) ? base : letter;
   });
+
+/** The words of a text as the full-text indexes hold them. */
+export const indexWords = (text: string): string[] => wordsOf(text).map(foldWord);
 
 /**
  * The words of a query that a text can be compared by (T16268): framing, words

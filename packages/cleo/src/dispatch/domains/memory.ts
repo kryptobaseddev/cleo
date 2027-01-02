@@ -189,6 +189,7 @@ export class MemoryHandler implements DomainHandler {
             await memoryFind(
               {
                 query,
+                also: paramStringArray(params, 'also'),
                 limit: paramNumber(params, 'limit'),
                 tables: paramStringArray(params, 'tables'),
                 includeHistory: paramBool(params, 'includeHistory'),

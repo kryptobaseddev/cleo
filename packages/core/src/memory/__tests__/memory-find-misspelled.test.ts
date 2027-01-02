@@ -211,7 +211,8 @@ describe('memory find with a misspelled word (T16467)', () => {
       }[];
       questions: { id: string; query: string }[];
     } = read('../../../../../scripts/bench/memory-evidence.json');
-    // Recorded with this store and these options on ba14cd5829, the code before T16467.
+    // Recorded with this store and these options, last with the ranking of T16941: the second try
+    // must not change what a question finds by itself.
     const before: Record<string, string[]> = read('./fixtures/memory-find-frozen-hits.json');
     const accessor = await brain();
     const now = Date.now();

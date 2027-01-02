@@ -13,6 +13,7 @@ import type { SearchBrainCompactParams } from '@cleocode/contracts';
 import type { LearningDetail, PatternDetail } from '@cleocode/contracts/memory';
 import type { MeaningSearchStatus } from '@cleocode/contracts/memory/search.js';
 import { pushWarning } from '@cleocode/lafs';
+import { getLogger } from '../logger.js';
 import { getBrainAccessor } from '../store/memory-accessor.js';
 import { brainFtsUpdateTriggerSql, upgradeBrainFtsUpdateTriggers } from '../store/row-identity.js';
 import type {
@@ -28,12 +29,16 @@ import { autoRowExclusionClause, memoryEligibilityClause } from './eligibility.j
 import { QUALITY_SCORE_THRESHOLD } from './quality-scoring.js';
 import {
   countWordsHeld,
+  indexWords,
   isQuestionFiller,
   isWeakMatch,
   questionWords,
   rankFtsAcrossTables,
   recentSince,
+  scoreTexts,
   setMatchRank,
+  setMatchScore,
+  titleHolds,
   weighMatchSql,
 } from './recall-ranking.js';
 
@@ -804,6 +809,53 @@ function weightOrder(tableAlias: string): string {
 }
 
 /**
+ * Give every found row its score on one scale for all tables (T16941). How rare a word is comes from
+ * the word lists of the indexes. Without them the places in each table decide, as before.
+ */
+function scoreAcrossTables(
+  nativeDb: DatabaseSync,
+  query: string,
+  tables: ReadonlyArray<'decisions' | 'patterns' | 'learnings' | 'observations'>,
+  found: BrainMemorySearchResult,
+): void {
+  const texts = new Map<object, string>([
+    ...found.decisions.map((r) => [r, `${r.id} ${r.decision} ${r.rationale}`] as const),
+    ...found.patterns.map((r) => [r, `${r.id} ${r.pattern} ${r.context}`] as const),
+    ...found.learnings.map((r) => [r, `${r.id} ${r.insight} ${r.source}`] as const),
+    ...found.observations.map((r) => [r, `${r.id} ${r.title} ${r.narrative ?? ''}`] as const),
+  ]);
+  if (texts.size < 2) return;
+  const holders = new Map<string, number>();
+  let stored = 0;
+  try {
+    for (const table of tables) {
+      // A temporary view of the index: it writes nothing to the store.
+      nativeDb.exec(
+        `CREATE VIRTUAL TABLE IF NOT EXISTS temp.brain_${table}_words
+         USING fts5vocab(main, brain_${table}_fts, 'row')`,
+      );
+      stored += Number(nativeDb.prepare(`SELECT count(*) AS n FROM main.brain_${table}`).get()?.n);
+      const held = nativeDb.prepare(`SELECT doc FROM temp.brain_${table}_words WHERE term = ?`);
+      for (const word of new Set(indexWords(query)))
+        holders.set(word, (holders.get(word) ?? 0) + Number(held.get(word)?.doc ?? 0));
+    }
+  } catch (err) {
+    getLogger('brain-search').warn({ err }, 'No common score: the word lists cannot be read');
+    return;
+  }
+  const scores = scoreTexts(query, [...texts.values()], holders, stored);
+  const best = Math.max(...scores);
+  const titles = new Map<object, string>([
+    ...found.decisions.map((r) => [r, r.decision] as const),
+    ...found.patterns.map((r) => [r, r.pattern] as const),
+    ...found.learnings.map((r) => [r, r.insight] as const),
+    ...found.observations.map((r) => [r, r.title] as const),
+  ]);
+  for (const [i, row] of [...texts.keys()].entries())
+    setMatchScore(row, (scores[i] ?? 0) + best * titleHolds(query, titles.get(row) ?? ''));
+}
+
+/**
  * Search using FTS5 MATCH with BM25 ranking.
  */
 function searchWithFts5(
@@ -979,6 +1031,7 @@ function searchWithFts5(
   }
 
   if (partialTypes.length) result.partialTypes = partialTypes;
+  scoreAcrossTables(nativeDb, query, tables, result);
   return result;
 }
 
@@ -1629,6 +1682,13 @@ export function warnNotByMeaning(reason: string): void {
 const GRAPH_SEED_HITS = 3;
 
 /**
+ * How many neighbours one FTS hit may add, the strongest links first (T16896). With 3, 5 or 10 the
+ * rank of the entry somebody opened was the same in 148 real searches; 5 keeps one hit with many
+ * links from filling the list alone.
+ */
+const NEIGHBOURS_PER_HIT = 5;
+
+/**
  * Hybrid search across FTS5, vector similarity, graph neighbors, and optionally code symbols.
  * Uses Reciprocal Rank Fusion (RRF) for result combination.
  *
@@ -1638,7 +1698,8 @@ const GRAPH_SEED_HITS = 3;
  *    the words found too little (T16150, {@link searchSimilarAfterWords}).
  * 2. Rank the FTS hits of all four tables as ONE list by BM25 order, recency
  *    and source (T13948, {@link rankFtsAcrossTables}) — no per-type quota.
- * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits.
+ * 3. Expand graph neighbours of the query's own nodes and of the top FTS hits, the strongest
+ *    link first. Those of a hit only fill places the other sources leave free (T16896).
  *    Only memory rows are returned: task, concept and doc nodes seed the
  *    expansion but are never results (T13948, documented in T13978).
  * 4. Fuse all ranked lists with RRF: score = Σ 1/(rank+rrfK).
@@ -1772,19 +1833,28 @@ export async function hybridSearchWithStatus(
   if (codeHits.length > 0) rrfSources.push({ source: 'code', hits: codeHits });
 
   // --- 4. Graph neighbours of the query's nodes and of the top FTS hits (best-effort) ---
+  // T16896: a neighbour of a hit matches nothing the query says. Ranked beside the hits it pushed
+  // them down: in 148 real searches the entry opened next stood higher without it 12 times and
+  // lower twice. It was among the neighbours of only 1 of the 66 searches whose hits missed it.
+  const fillers: RrfHit[] = [];
   try {
     const accessor = await getBrainAccessor(projectRoot);
-    const seeds = [
+    const named = [
       `concept:${query.toLowerCase().replace(/\s+/g, '-')}`,
       `task:${query}`,
       `doc:${query}`,
+    ];
+    const seeds = [
+      ...named,
       ...ftsHits.slice(0, GRAPH_SEED_HITS).map((hit) => `${hit.type}:${hit.id}`),
     ];
     const graphHits: RrfHit[] = [];
     const seen = new Set<string>();
-    for (const nodeId of seeds) {
+    for (const [i, nodeId] of seeds.entries()) {
       const node = await accessor.getPageNode(nodeId);
       if (!node) continue;
+      const ofHit = i >= named.length;
+      let taken = 0;
       for (const neighbor of await accessor.getNeighbors(nodeId)) {
         // Only memory rows: recall returns decisions, patterns, learnings and
         // observations; task, concept and doc nodes are seeds, not results (T13948).
@@ -1793,8 +1863,9 @@ export async function hybridSearchWithStatus(
           ? neighbor.id.slice(neighbor.nodeType.length + 1)
           : neighbor.id;
         if (seen.has(id)) continue;
+        if (ofHit && ++taken > NEIGHBOURS_PER_HIT) break;
         seen.add(id);
-        graphHits.push({
+        (ofHit ? fillers : graphHits).push({
           id,
           type: neighbor.nodeType,
           title: neighbor.label,
@@ -1809,6 +1880,13 @@ export async function hybridSearchWithStatus(
 
   // --- 5. Fuse with RRF; keep only rows recall may show ---
   const fused = reciprocalRankFusion(rrfSources, rrfK);
+  const ranked = new Map(fused.map((hit) => [hit.id, hit]));
+  for (const hit of fillers) {
+    // A link is evidence for a hit that matches only part of the words, but lifts no score.
+    const known = ranked.get(hit.id);
+    if (!known) fused.push({ ...hit, rrfScore: 0, sources: ['graph'] });
+    else if (!known.sources.includes('graph')) known.sources.push('graph');
+  }
   // Keep the graph seeds and every independently supported hit. A lexical
   // fallback must never crowd those out before the caller can filter it.
   const partial = (hit: RrfResult) =>
