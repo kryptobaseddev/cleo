@@ -31,6 +31,7 @@
  */
 
 import type { ProviderProfile } from '@cleocode/contracts';
+import { aiapiNetworkProfile } from './builtin/aiapi-network.js';
 import { anthropicProfile } from './builtin/anthropic.js';
 import { bedrockProfile } from './builtin/bedrock.js';
 import { geminiProfile } from './builtin/gemini.js';
@@ -78,6 +79,7 @@ const BUILTIN_PROFILES: ReadonlyArray<ProviderProfile> = [
   openrouterProfile,
   xaiProfile,
   xaiResponsesProfile,
+  aiapiNetworkProfile,
 ];
 
 // ---------------------------------------------------------------------------

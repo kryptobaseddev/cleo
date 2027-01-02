@@ -167,6 +167,7 @@ export const ENV_VARS: Record<ModelTransport, string> = {
   // Ollama runs locally without an API key by default. OLLAMA_HOST overrides
   // the base URL (e.g. for remote ollama servers). Empty string allowed.
   ollama: 'OLLAMA_HOST',
+  'aiapi-network': 'AIAPI_NETWORK_API_KEY',
 };
 
 // ---------------------------------------------------------------------------

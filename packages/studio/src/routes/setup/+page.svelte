@@ -108,6 +108,7 @@
     { value: 'groq', label: 'Groq' },
     { value: 'kimi-code', label: 'Kimi Code' },
     { value: 'ollama', label: 'Ollama' },
+    { value: 'aiapi-network', label: 'AI API (aiapi.network)' },
   ];
 
   const PRESET_OPTIONS = [

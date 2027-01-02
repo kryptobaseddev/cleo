@@ -83,6 +83,7 @@ const INTERACTIVE_PROVIDERS = [
   'xai',
   'groq',
   'ollama',
+  'aiapi-network',
 ] as const;
 
 /**
@@ -153,7 +154,7 @@ export function createLlmSection(deps: LlmSectionDeps = {}): WizardSectionRunner
       io.info(
         'Configures LLM provider credentials stored in the credential pool (brain.db).\n' +
           'Credentials are never written to config files — they live in the encrypted pool.\n' +
-          'Supports: anthropic, openai, gemini, openrouter, moonshot, deepseek, xai, groq, ollama.',
+          'Supports: anthropic, openai, gemini, openrouter, moonshot, deepseek, xai, groq, ollama, aiapi-network.',
       );
 
       // 1. Show what's already configured (GEN-7 / LLM-1).

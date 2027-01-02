@@ -173,6 +173,7 @@ const ALLOWED_PROVIDERS: ReadonlySet<string> = new Set([
   'groq',
   'kimi-code',
   'ollama',
+  'aiapi-network',
 ]);
 
 // ---------------------------------------------------------------------------

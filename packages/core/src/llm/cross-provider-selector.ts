@@ -77,6 +77,7 @@ export const BUILTIN_PROVIDER_IDS: ReadonlyArray<ModelTransport> = [
   'groq',
   'kimi-code',
   'ollama',
+  'aiapi-network',
 ] as const;
 
 /**

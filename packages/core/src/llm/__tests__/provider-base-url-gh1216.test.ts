@@ -20,6 +20,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_PROVIDER_BASE_URLS, defaultBaseUrlFor, deriveApiWire } from '../api-mode.js';
+import { ModelRunner } from '../model-runner.js';
 
 describe('gh#1216 — OpenAI-compatible providers must not default to api.openai.com', () => {
   it.each([
@@ -28,6 +29,7 @@ describe('gh#1216 — OpenAI-compatible providers must not default to api.openai
     ['xai', 'https://api.x.ai/v1'],
     ['groq', 'https://api.groq.com/openai/v1'],
     ['moonshot', 'https://api.moonshot.cn/v1'],
+    ['aiapi-network', 'https://api.aiapi.network/v1'],
   ] as const)('%s routes to its own endpoint, not OpenAI', (provider, expected) => {
     const wire = deriveApiWire(provider, 'api_key');
     expect(wire.apiMode).toBe('chat_completions');
@@ -79,5 +81,26 @@ describe('gh#1216 — the fix must not disturb the non-chat-completions provider
       expect(url.startsWith('http'), `${provider}`).toBe(true);
       expect(url.endsWith('/'), `${provider} must not have a trailing slash`).toBe(false);
     }
+  });
+});
+
+describe('gh#1216 — a credential without a baseUrl keeps the provider endpoint', () => {
+  it.each([
+    ['openrouter', 'https://openrouter.ai/api/v1'],
+    ['aiapi-network', 'https://api.aiapi.network/v1'],
+  ] as const)('%s', (provider, expected) => {
+    const transport = ModelRunner.buildTransportFromCredential(provider, {
+      provider,
+      label: 'test',
+      token: 'test-key',
+      authType: 'api_key',
+      expiresAt: null,
+      refreshToken: null,
+      extraHeaders: {},
+      baseUrl: null,
+      awsProfile: null,
+    });
+    const { _client } = transport as unknown as { _client: { baseURL: string } };
+    expect(_client.baseURL).toBe(expected);
   });
 });

@@ -49,7 +49,8 @@ export type BuiltinProviderId =
   | 'xai'
   | 'groq'
   | 'kimi-code'
-  | 'ollama';
+  | 'ollama'
+  | 'aiapi-network';
 
 /**
  * Provider identity string.
