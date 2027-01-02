@@ -177,6 +177,8 @@ DROP TABLE IF EXISTS old_a, old_b;
         references(&facts),
         [
             "file: members (migration: ALTER TABLE ADD COLUMN)",
+            "constraint:fk: orders (constraint on table)",
+            "constraint:fk: members (foreign key references)",
             "file: orders (migration: ALTER TABLE ADD CONSTRAINT)",
             "file: members (migration: foreign key references)",
             "file: log (migration: ALTER TABLE RENAME TO)",
@@ -184,6 +186,33 @@ DROP TABLE IF EXISTS old_a, old_b;
             "file: latest (migration: DROP VIEW)",
             "file: old_a (migration: DROP TABLE)",
             "file: old_b (migration: DROP TABLE)",
+        ]
+    );
+}
+
+#[test]
+fn an_added_constraint_is_an_object() {
+    let source = "ALTER TABLE ONLY shop.orders ADD CONSTRAINT \"fk a\" FOREIGN KEY (x, y)
+  REFERENCES members(a, b) ON DELETE CASCADE, ADD CONSTRAINT top CHECK (x > 0), ADD z INT;
+ALTER TABLE orders ADD PRIMARY KEY (x);
+ALTER TABLE orders DROP CONSTRAINT top;
+";
+    let (status, _, facts) = sql(source);
+    assert_eq!(status, FileStatus::Analyzed);
+    let objects: Vec<String> = facts
+        .objects
+        .iter()
+        .map(|one| {
+            let only = &one.constraints[0];
+            let (table, kind) = (one.table.as_deref().unwrap(), word(&only.kind));
+            format!("{} {table} {kind} {:?}", one.part, only.columns)
+        })
+        .collect();
+    assert_eq!(
+        objects,
+        [
+            "constraint:fk a orders foreign-key [\"x\", \"y\"]",
+            "constraint:top orders check []",
         ]
     );
 }

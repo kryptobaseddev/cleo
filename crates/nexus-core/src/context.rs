@@ -10,9 +10,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tree_sitter::Node;
 
 use crate::facts::{
-    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind,
-    IdMarks, Import, ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolKind,
-    TypeHint, TypeOrigin, TypeUse, TypeUseKind,
+    Access, AccessMode, Binding, Call, CallForm, DynamicKind, DynamicUse, Export, FileFacts,
+    Heritage, HeritageKind, IdMarks, Import, ImportKind, LocalKind, NameId, Param, Place, Receiver,
+    Symbol, SymbolKind, TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 use crate::grammar::{F, Grammar, K};
 use crate::text::{LineIndex, escape_part, first_sentence, returned_type, type_name};
@@ -197,6 +197,10 @@ enum Use {
     Type {
         kind: TypeUseKind,
     },
+    Dynamic {
+        kind: DynamicKind,
+        source: Option<NameId>,
+    },
 }
 
 struct Reference {
@@ -218,6 +222,8 @@ pub(crate) struct Chain {
     receiver: Receiver,
     /// Written with `::`, so the first name is no variable.
     is_space: bool,
+    /// Place of the first name.
+    first: Option<(u32, u32)>,
 }
 
 impl Chain {
@@ -1097,11 +1103,12 @@ impl<'t> Context<'t> {
     pub(crate) fn chain(&mut self, language: &dyn Extract, object: Node<'t>) -> Chain {
         let mut steps: Vec<&'t str> = Vec::new();
         let mut node = language.peel(self, object);
-        let mut hint = None;
+        let (mut hint, mut first) = (None, None);
         let start = loop {
             match language.root(self, node) {
                 Some(Root::Name(text)) => {
                     self.handle(node);
+                    first = Some((node.start_byte() as u32, node.end_byte() as u32));
                     steps.push(text);
                     break Start::Name(self.name(text));
                 }
@@ -1146,8 +1153,34 @@ impl<'t> Context<'t> {
                 path,
                 type_hint: self.interned_hint(hint),
             },
+            first,
             is_space: false,
         }
+    }
+
+    /// Records that code uses a member of a value by a name that is not written.
+    /// The value itself is still read where it stands.
+    pub(crate) fn dynamic_member(&mut self, chain: Chain, node: Node<'_>) {
+        if let Some(first) = chain.first {
+            self.handled.remove(&first);
+        }
+        let what = Use::Dynamic {
+            kind: DynamicKind::Member,
+            source: None,
+        };
+        let (name, wanted) = (self.name("*"), meaning::VALUE | meaning::TYPE);
+        self.refer(what, name, Some(chain), wanted, node);
+    }
+
+    /// Records that code brings in a module by a path that is not fixed, from
+    /// this start on.
+    pub(crate) fn dynamic_module(&mut self, source: Option<&'t str>, node: Node<'_>) {
+        let what = Use::Dynamic {
+            kind: DynamicKind::Module,
+            source: source.map(|source| self.name(source)),
+        };
+        let (name, chain) = (self.name("*"), Self::expression_chain());
+        self.refer(what, name, Some(chain), meaning::VALUE, node);
     }
 
     /// Makes a chain of a path that is written as one text: `a::b`, `a.b`.
@@ -1169,6 +1202,7 @@ impl<'t> Context<'t> {
                 type_hint: None,
             },
             is_space: false,
+            first: None,
         }
     }
 
@@ -1182,6 +1216,7 @@ impl<'t> Context<'t> {
                 type_hint: None,
             },
             is_space: false,
+            first: None,
         }
     }
 
@@ -1201,6 +1236,7 @@ impl<'t> Context<'t> {
                 type_hint: None,
             },
             is_space: false,
+            first: None,
         }
     }
 
@@ -1802,6 +1838,14 @@ impl<'t> Context<'t> {
             }),
             // `T` and `Self` say nothing about other types.
             Use::Type { .. } if matches!(binding, Binding::Local(_) | Binding::OwnType(_)) => {}
+            Use::Dynamic { kind, source } => self.facts.dynamic.push(DynamicUse {
+                owner: caller,
+                kind,
+                receiver: receiver.filter(|_| kind == DynamicKind::Member),
+                binding,
+                source,
+                place,
+            }),
             Use::Type { kind } => self.facts.type_uses.push(TypeUse {
                 owner: caller,
                 name,
@@ -1821,6 +1865,22 @@ impl<'t> Context<'t> {
             }),
             Use::Access { mode } => {
                 let is_plain = receiver.is_none();
+                // A module that was brought in by a path nobody knows is given
+                // on as a whole.
+                let is_module = hint.is_some_and(|hint| {
+                    hint.origin == TypeOrigin::Returned
+                        && matches!(self.facts.name(hint.name), "import" | "require")
+                });
+                if is_plain && is_module && matches!(binding, Binding::Local(_)) {
+                    self.facts.dynamic.push(DynamicUse {
+                        owner: caller,
+                        kind: DynamicKind::Module,
+                        receiver: None,
+                        binding,
+                        source: None,
+                        place,
+                    });
+                }
                 let says_nothing = match binding {
                     Binding::Local(_) | Binding::OwnType(_) => is_plain,
                     Binding::Unbound => is_plain && !keep_unbound,
@@ -1889,6 +1949,7 @@ impl<'t> Context<'t> {
             .chain(facts.heritage.iter_mut().map(|one| &mut one.place))
             .chain(facts.calls.iter_mut().map(|one| &mut one.place))
             .chain(facts.accesses.iter_mut().map(|one| &mut one.place))
+            .chain(facts.dynamic.iter_mut().map(|one| &mut one.place))
             .chain(facts.type_uses.iter_mut().map(|one| &mut one.place));
         for place in places {
             *place = lines.place(place.start, place.end);

@@ -1281,6 +1281,7 @@ fn call<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
         }
         return;
     }
+    unknown_module(cx, node, function);
     let arguments = count(cx, cx.field(node, F::Arguments));
     let mut callee = language.peel(cx, function);
     if cx.kind(callee) == K::InstantiationExpression {
@@ -1290,6 +1291,51 @@ fn call<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
             .unwrap_or(callee);
     }
     callee_call(language, cx, node, callee, CallForm::Free, arguments);
+}
+
+/// Notes `import(path)` and `require(path)` when what is taken from the module has
+/// no name here. A name that is taken from it stays an open reference.
+fn unknown_module<'t>(cx: &mut Context<'t>, node: Node<'t>, function: Node<'t>) {
+    let is_import = cx.kind(function) == K::Import;
+    if !is_import && cx.text(function) != "require" {
+        return;
+    }
+    let Some(path) = cx
+        .field(node, F::Arguments)
+        .and_then(|list| list.named_child(0))
+    else {
+        return;
+    };
+    let has_names = match cx.level_above(WRAPPERS) {
+        // It is only run.
+        None => true,
+        Some((_, level)) if level.kind == K::ExpressionStatement => true,
+        Some((_, level)) => match level.kind {
+            K::MemberExpression => !cx.text(level.node).ends_with(".then"),
+            K::VariableDeclarator => cx.field(level.node, F::Name).is_some_and(|name| {
+                // The binder follows a single name.
+                cx.kind(name) == K::Identifier || cx.child(name, K::RestPattern).is_none()
+            }),
+            _ => false,
+        },
+    };
+    if has_names {
+        return;
+    }
+    // The part in front of the first thing that is not fixed.
+    let text = cx.text(path);
+    let fixed = text.strip_prefix('`').map(|text| text.split("${").next());
+    let fixed = fixed.or_else(|| {
+        let quote = text
+            .chars()
+            .next()
+            .filter(|one| matches!(one, '"' | '\''))?;
+        Some(text[1..].split(quote).next())
+    });
+    let fixed = fixed
+        .flatten()
+        .filter(|text| text.starts_with("./") || text.starts_with("../"));
+    cx.dynamic_module(fixed, node);
 }
 
 /// Records a call of what stands at `callee`.
@@ -1382,6 +1428,10 @@ fn subscript<'t>(language: &JavaScript, cx: &mut Context<'t>, node: Node<'t>) {
             cx.access(cx.unquoted(index), Some(chain), mode, node);
         }
         K::Number => {}
-        _ => cx.facts.dynamic_accesses += 1,
+        _ => {
+            cx.facts.dynamic_accesses += 1;
+            let chain = cx.chain(language, object);
+            cx.dynamic_member(chain, node);
+        }
     }
 }

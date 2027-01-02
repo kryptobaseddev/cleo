@@ -210,9 +210,25 @@ fn scan_in_pool(root: &Path, options: &ScanOptions<'_>) -> Result<ScanResult, Sc
         },
     )
     .map_err(|error| stop_reason(options).unwrap_or(error))?;
+    let has = |language| {
+        let mut languages = found.iter().map(|file| {
+            let is_header = languages::ending(&file.path) == "h";
+            languages::language_of_path(&file.path).filter(|_| !is_header)
+        });
+        languages.any(|one| one == Some(language))
+    };
+    let headers_are_cpp = has("cpp") && !has("c");
     let run = Run {
         options,
-        fingerprint: cache::fingerprint(options.max_source_bytes, options.parse_timeout_ms),
+        fingerprint: {
+            let limits = cache::fingerprint(options.max_source_bytes, options.parse_timeout_ms);
+            if headers_are_cpp {
+                format!("{limits}-cpp-headers")
+            } else {
+                limits
+            }
+        },
+        headers_are_cpp,
         is_over: &is_over,
         done: AtomicUsize::new(0),
         total: found.len(),
@@ -323,6 +339,8 @@ struct Pending {
 struct Run<'a> {
     options: &'a ScanOptions<'a>,
     fingerprint: String,
+    /// The project has C++ and no C, so its `.h` files are C++ too.
+    headers_are_cpp: bool,
     is_over: &'a (dyn Fn() -> bool + Sync),
     done: AtomicUsize,
     total: usize,
@@ -364,7 +382,7 @@ impl Run<'_> {
     fn reading(&self, found: &Found) -> (Option<String>, Reading, bool) {
         let path = found.path.as_str();
         let unread = |status, reason| {
-            let language = languages::language_of_path(path).map(str::to_owned);
+            let language = self.language_of(path).map(str::to_owned);
             (
                 None,
                 reading(
@@ -385,8 +403,7 @@ impl Run<'_> {
             let reason = format!("Larger than the limit of {limit} bytes");
             let mut result = unread(FileStatus::Oversized, reason);
             let reading = &mut result.1;
-            // Nobody knows what a file of an unknown role is.
-            if reading.words == Words::Unknown && reading.capabilities.role != Role::Unknown {
+            if reading.words == Words::Unknown {
                 reading.words =
                     self.within_time(|is_over| Words::of_large(path, &found.absolute, is_over));
             }
@@ -442,6 +459,13 @@ impl Run<'_> {
         }
     }
 
+    fn language_of(&self, path: &str) -> Option<&'static str> {
+        if self.headers_are_cpp && languages::ending(path) == "h" {
+            return Some("cpp");
+        }
+        languages::language_of_path(path)
+    }
+
     /// Does work that can ask whether the time for one file is over.
     fn within_time<T>(&self, work: impl FnOnce(&dyn Fn() -> bool) -> T) -> T {
         let limit = Duration::from_millis(self.options.parse_timeout_ms);
@@ -453,7 +477,7 @@ impl Run<'_> {
     /// more than the content, such as the time it took.
     fn read(&self, path: &str, bytes: &[u8]) -> (Reading, bool) {
         let text = std::str::from_utf8(bytes);
-        let language = languages::language_of_path(path).or_else(|| {
+        let language = self.language_of(path).or_else(|| {
             let has_ending = !languages::ending(path).is_empty();
             text.ok()
                 .filter(|_| !has_ending)
@@ -573,7 +597,6 @@ fn words_of_gap(path: &str, assessment: &Assessment, text: Option<&str>) -> Word
         && capabilities.completed.len() == capabilities.requested.len();
     match capabilities.role {
         Role::Executable | Role::Sql if is_whole => Words::Complete,
-        Role::Unknown => Words::Unknown,
         role if evidence::holds_no_names(path, role) => Words::Complete,
         _ => text.map_or(Words::Unknown, |text| Words::of(path, text)),
     }

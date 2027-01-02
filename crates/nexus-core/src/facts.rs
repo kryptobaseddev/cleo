@@ -379,6 +379,35 @@ pub struct Access {
     pub place: Place,
 }
 
+/// What a place leaves open until the program runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicKind {
+    /// Which member is used: `a[name]`.
+    Member,
+    /// Which module is brought in: `import(path)`. Only where the names that are
+    /// taken from it cannot be seen either.
+    Module,
+}
+
+/// A use of something that only the running program knows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicUse {
+    /// Function around the place. `None` is the file.
+    pub owner: Option<SymbolIndex>,
+    /// Kind.
+    pub kind: DynamicKind,
+    /// Value in front of a member.
+    pub receiver: Option<Receiver>,
+    /// Meaning of the first name of the receiver.
+    pub binding: Binding,
+    /// Start of the path of a module, as far as it is fixed: `./own/`.
+    pub source: Option<NameId>,
+    /// Place.
+    pub place: Place,
+}
+
 /// Relation of a type to its parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -431,6 +460,8 @@ pub struct FileFacts {
     pub type_uses: Vec<TypeUse>,
     /// Groups of symbols for [`Binding::Ambiguous`].
     pub candidates: Vec<Vec<SymbolIndex>>,
+    /// Uses that could reach more than a name says.
+    pub dynamic: Vec<DynamicUse>,
     /// Calls of something that has no name, such as `handlers[key]()`.
     pub dynamic_calls: u32,
     /// Accesses by a computed name.
@@ -546,6 +577,10 @@ impl FileFacts {
         for one in &mut self.type_uses {
             visit(&mut one.name);
         }
+        for one in &mut self.dynamic {
+            receiver(&mut one.receiver, &mut visit);
+            one.source.iter_mut().for_each(&mut visit);
+        }
     }
 
     /// Checks that every number points to something. Data from a cache is not
@@ -585,6 +620,10 @@ impl FileFacts {
                 .type_uses
                 .iter()
                 .all(|one| symbol(one.owner) && binding(one.binding))
+            && self
+                .dynamic
+                .iter()
+                .all(|one| symbol(one.owner) && binding(one.binding) && receiver(one.receiver))
             && self
                 .heritage
                 .iter()

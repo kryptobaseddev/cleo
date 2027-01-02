@@ -297,6 +297,20 @@ impl Paths {
             .collect()
     }
 
+    /// Folder of the package of JavaScript that a file belongs to.
+    pub(crate) fn package_folder(&self, path: &str) -> &str {
+        let mut folders = above(folder(path));
+        let found = folders.find_map(|folder| self.package_folders.get(folder));
+        found.map_or("", |at| self.packages[*at].folder.as_str())
+    }
+
+    /// Highest folder of Python around a file that is a package, or its own.
+    pub(crate) fn python_top(&self, index: &Index<'_>, path: &str) -> String {
+        let here = folder(path);
+        let packages = above(here).take_while(|folder| self.is_python_package(index, folder));
+        packages.last().unwrap_or(here).to_owned()
+    }
+
     /// Package of this project that an import names, and the path behind it.
     fn package_of<'w>(&self, written: &'w str) -> Option<(usize, &'w str)> {
         let (name, rest) = package_name(written);

@@ -10,6 +10,7 @@
 //! Nothing is guessed. Two meanings are no meaning: the reference stays open and
 //! names both.
 
+mod doubts;
 mod index;
 mod paths;
 mod references;
@@ -25,11 +26,11 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
-use crate::facts::{FileFacts, Place, Symbol, SymbolKind};
-use crate::words::Words;
+use crate::facts::{Place, SymbolKind};
 use crate::{ScanError, ScanResult};
+pub use doubts::{Asker, Doubts};
 use index::{Group, Index, NONE};
-use references::{Aim, Found, Key};
+use references::{Aim, Found, Key, Range, RawDynamic, Target};
 use spaces::Resolver;
 
 /// A node of the graph. Files, symbols and schema objects are named by their
@@ -264,6 +265,51 @@ pub struct OpenReference {
     pub place: Place,
 }
 
+/// Why it is open what a place uses until the program runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DynamicReason {
+    /// A member by a name that is made at run time: `a[name]`.
+    ComputedMember,
+    /// A module that is given on as one value: `Object.values(module)`.
+    WholeModule,
+    /// A module by a path that is made at run time: `import(path)`.
+    UnknownModule,
+    /// A function such as `getattr`, `eval` or `Class.forName`.
+    Reflection,
+}
+
+/// What a dynamic use can reach. Lists of files are in [`Graph::file_lists`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// What these files give to others.
+    Exports(u32),
+    /// Members of types and objects in these files.
+    Members(u32),
+    /// Everything in these files.
+    Everything(u32),
+    /// Members of this type, and of those above it: a node.
+    Type(u32),
+}
+
+/// A use of something that only the running program knows. It is a doubt for
+/// all that it can reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Dynamic {
+    /// Why it is open.
+    pub reason: DynamicReason,
+    /// What it can reach.
+    pub reach: Reach,
+    /// Number of places in the file that reach the same.
+    pub places: u32,
+    /// File.
+    pub file: u32,
+    /// First place.
+    pub place: Place,
+}
+
 /// References of a file that are only counted, because they cannot hide a use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,7 +318,8 @@ pub struct Counts {
     pub external: u32,
     /// A local name hides what is outside of the function.
     pub shadowed: u32,
-    /// Calls and accesses of something without a name.
+    /// Calls and accesses of something without a name. Those that can reach more
+    /// than the file says elsewhere are in [`Graph::dynamic`].
     pub dynamic: u32,
     /// Nothing says what they mean, and the project has nothing of this name.
     pub unknown: u32,
@@ -303,6 +350,10 @@ pub struct Graph {
     pub names: Vec<Box<str>>,
     /// Lists of nodes that an open reference may mean.
     pub candidates: Vec<Vec<u32>>,
+    /// Uses that only the running program knows, in the order of the files.
+    pub dynamic: Vec<Dynamic>,
+    /// Lists of files that a dynamic use can reach, each sorted.
+    pub file_lists: Vec<Vec<u32>>,
     /// Names under which others know a symbol, sorted: node and name.
     pub aliases: Vec<(u32, u32)>,
     /// Counts of each file, in the order of the scan.
@@ -320,46 +371,6 @@ pub struct ResolveOptions<'a> {
     pub cancel: Option<&'a AtomicBool>,
     /// Stops the run at this time.
     pub deadline: Option<Instant>,
-}
-
-/// What could hide a use of a symbol. Only when it is clear may an answer say
-/// that nobody uses it, and even then only as far as code can be read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Doubts {
-    /// Open references that may mean it: places in [`Graph::open`].
-    pub open: Vec<u32>,
-    /// Files that were not read whole and hold its name.
-    pub files: Vec<u32>,
-    /// Files of which nothing is known. They could hold any name.
-    pub unknown_files: Vec<u32>,
-    /// Members of parents and interfaces, and other declarations of the same
-    /// thing. Who uses one of them may use this one.
-    pub through: Vec<u32>,
-    /// A parent of its type is not known or from outside, and may call it.
-    pub has_outside_parent: bool,
-    /// Uses that the reader of its language does not see.
-    pub unread: Vec<&'static str>,
-}
-
-impl Doubts {
-    /// Says whether nothing is left that could hide a use.
-    #[must_use]
-    pub fn is_clear(&self) -> bool {
-        self.open.is_empty()
-            && self.files.is_empty()
-            && self.unknown_files.is_empty()
-            && self.through.is_empty()
-            && !self.has_outside_parent
-            && self.unread.is_empty()
-    }
-}
-
-/// What a name of a symbol is called elsewhere.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Type,
-    Member,
-    Free,
 }
 
 impl Graph {
@@ -452,205 +463,11 @@ impl Graph {
         names
     }
 
-    /// Lists what could hide a use of a symbol or schema object.
+    /// Lists what could hide a use of a symbol or schema object. Who asks about
+    /// many makes one [`Asker`] for all.
     #[must_use]
     pub fn doubts(&self, scan: &ScanResult, node: u32) -> Doubts {
-        let mut doubts = Doubts::default();
-        let Some(at) = self.file_of(node) else {
-            return doubts;
-        };
-        let Some(file) = scan.files.get(at as usize) else {
-            return doubts;
-        };
-        let group = Group::of(file.language.as_deref());
-        let names = self.names_of(scan, node);
-        let own_name = self.symbol(scan, node).map(|(name, _)| name);
-        let is_same = |other: u32| {
-            let other = scan.files.get(other as usize);
-            other.is_some_and(|other| Group::of(other.language.as_deref()) == group)
-        };
-        for name in &names {
-            let Ok(number) = self
-                .names
-                .binary_search_by(|one| (**one).cmp(name.as_str()))
-            else {
-                continue;
-            };
-            let number = number as u32;
-            let from = self.open.partition_point(|one| one.name < number);
-            let to = self.open.partition_point(|one| one.name <= number);
-            let all = (from as u32..to as u32).zip(&self.open[from..to]);
-            // The lists hold what has the name itself, not what is passed on
-            // under it.
-            let is_own = Some(name.as_str()) == own_name;
-            let mine = all.filter(|(_, one)| {
-                is_same(one.file)
-                    && (!is_own
-                        || one.reason == OpenReason::ManyModules
-                        || self.may_mean(one, node))
-            });
-            doubts.open.extend(mine.map(|(at, _)| at));
-        }
-        for (at, file) in (0..).zip(&scan.files) {
-            match &file.words {
-                Words::Complete => {}
-                Words::Unknown => doubts.unknown_files.push(at),
-                words if names.iter().any(|name| words.may_hold(name)) => doubts.files.push(at),
-                Words::Listed(_) => {}
-            }
-        }
-        self.add_relatives(scan, node, group, &mut doubts);
-        doubts
-    }
-
-    fn may_mean(&self, one: &OpenReference, node: u32) -> bool {
-        let list = self.candidates.get(one.candidates as usize);
-        list.is_some_and(|list| list.contains(&node))
-    }
-
-    fn file_of(&self, node: u32) -> Option<u32> {
-        match self.nodes.get(node as usize)? {
-            Node::File(file) | Node::Symbol(file, _) | Node::SqlObject(file, _) => Some(*file),
-            _ => None,
-        }
-    }
-
-    fn facts_symbol<'s>(
-        &self,
-        scan: &'s ScanResult,
-        node: u32,
-    ) -> Option<(&'s FileFacts, &'s Symbol)> {
-        let Node::Symbol(file, symbol) = self.nodes.get(node as usize)? else {
-            return None;
-        };
-        let facts = scan.files.get(*file as usize)?.facts.as_ref()?;
-        Some((facts, facts.symbols.get(*symbol as usize)?))
-    }
-
-    fn symbol<'s>(&self, scan: &'s ScanResult, node: u32) -> Option<(&'s str, SymbolKind)> {
-        let (facts, symbol) = self.facts_symbol(scan, node)?;
-        Some((facts.name(symbol.name), symbol.kind))
-    }
-
-    /// Adds what the edges around a symbol say about hidden uses.
-    fn add_relatives(&self, scan: &ScanResult, node: u32, group: Group, doubts: &mut Doubts) {
-        let Some((name, kind)) = self.symbol(scan, node) else {
-            return;
-        };
-        let is_near = |other: u32| {
-            let other = self
-                .file_of(other)
-                .and_then(|at| scan.files.get(at as usize));
-            other.is_some_and(|other| Group::of(other.language.as_deref()) == group)
-        };
-        let same: FxHashSet<u32> = (0..self.nodes.len() as u32)
-            .filter(|other| self.symbol(scan, *other).is_some_and(|one| one.0 == name))
-            .filter(|other| is_near(*other))
-            .collect();
-        let of_type = |kind| matches!(kind, EdgeKind::HasMethod | EdgeKind::HasProperty);
-        let owners: FxHashMap<u32, u32> = self
-            .edges
-            .iter()
-            .filter(|edge| of_type(edge.kind) && same.contains(&edge.target))
-            .map(|edge| (edge.target, edge.source))
-            .collect();
-        let owner = owners.get(&node).copied();
-        let in_object = self
-            .facts_symbol(scan, node)
-            .is_some_and(|one| one.1.in_object);
-        let shape = match owner {
-            _ if in_object => Shape::Member,
-            _ if spaces::is_type(kind) => Shape::Type,
-            Some(_) => Shape::Member,
-            None => Shape::Free,
-        };
-        let is_kept = |kind| matches!(kind, EdgeKind::MethodOverrides | EdgeKind::MethodImplements);
-        let above = self
-            .edges_from(node)
-            .iter()
-            .filter(|edge| is_kept(edge.kind));
-        doubts.through.extend(above.map(|edge| edge.target));
-        let mut open: Vec<u32> = owner.into_iter().collect();
-        let mut seen = FxHashSet::default();
-        while let Some(at) = open.pop() {
-            if !seen.insert(at) {
-                continue;
-            }
-            for edge in self.edges_from(at) {
-                if matches!(edge.kind, EdgeKind::Extends | EdgeKind::Implements) {
-                    let target = self.nodes.get(edge.target as usize);
-                    let is_unknown = matches!(target, Some(Node::UnknownParent(_)));
-                    doubts.has_outside_parent |= is_unknown;
-                    open.push(edge.target);
-                }
-            }
-        }
-        // Without a word in the code a type can stand in for an interface.
-        let is_loose = matches!(group, Group::JavaScript | Group::Go | Group::Python);
-        let of_interface = |other: u32| {
-            let owner = owners
-                .get(&other)
-                .and_then(|owner| self.symbol(scan, *owner));
-            owner.is_some_and(|(_, kind)| kind == SymbolKind::Interface)
-        };
-        let may_stand_in = shape == Shape::Member && is_loose;
-        // In C a header announces what another file defines. In TypeScript a file
-        // of types does so for the one of the same name.
-        let path = |node: u32| {
-            let file = self
-                .file_of(node)
-                .and_then(|at| scan.files.get(at as usize));
-            file.map_or("", |file| file.path.as_str())
-        };
-        let is_beside = |other: u32| {
-            let (one, other) = (path(node), path(other));
-            one != other && paths::without_ending(one) == paths::without_ending(other)
-        };
-        let is_announced = shape != Shape::Member;
-        doubts.through.extend(same.iter().copied().filter(|other| {
-            let is_twin = is_announced
-                && (group == Group::C || (group == Group::JavaScript && is_beside(*other)))
-                && !owners.contains_key(other)
-                && self.symbol(scan, *other).is_some_and(|one| one.1 == kind);
-            *other != node && (is_twin || (may_stand_in && of_interface(*other)))
-        }));
-        doubts.through.sort_unstable();
-        doubts.through.dedup();
-        doubts.unread.extend(unread(group, shape, kind));
-    }
-}
-
-/// Uses that no reader of the language records.
-fn unread(group: Group, shape: Shape, kind: SymbolKind) -> Option<&'static str> {
-    match (group, shape) {
-        (Group::C | Group::Ruby, Shape::Type) => Some("Uses of types are not read"),
-        (Group::JavaScript, Shape::Member) if kind == SymbolKind::Property => {
-            Some("Keys of object literals are not read as uses of a property")
-        }
-        (Group::JavaScript, Shape::Member)
-            if matches!(kind, SymbolKind::Function | SymbolKind::Class) =>
-        {
-            Some("A function in an object can be called through the object")
-        }
-        (Group::Python, Shape::Member) if kind == SymbolKind::Property => {
-            Some("Names of arguments are not read as uses of a property")
-        }
-        (Group::Rust, Shape::Free) if kind == SymbolKind::Module => {
-            Some("A path through a module counts for its file and not for the module")
-        }
-        (Group::Rust, Shape::Member) if kind == SymbolKind::Property => {
-            Some("Fields in struct literals, in patterns and inside of macros are not read")
-        }
-        (Group::C, Shape::Member) if kind == SymbolKind::Property => {
-            Some("Fields in initializers are not read")
-        }
-        (Group::Java, Shape::Member) if kind == SymbolKind::Method => {
-            Some("Names of values in annotations are not read")
-        }
-        (Group::Ruby, Shape::Member | Shape::Free) => {
-            Some("Names that are written as symbols are not read")
-        }
-        _ => None,
+        Asker::new(self, scan).doubts(node)
     }
 }
 
@@ -873,16 +690,69 @@ fn assemble<'s>(
             place,
         )
     });
+    let raw = found.iter().flat_map(|one| &one.dynamic);
+    let (dynamic, file_lists) = dynamic_uses(resolver, raw, first_symbol);
     Graph {
         nodes,
         edges,
         open,
+        dynamic,
+        file_lists,
         names: texts.into_iter().map(Box::from).collect(),
         candidates: lists.all,
         aliases,
         counts,
         gaps: resolver.paths.gaps.clone(),
     }
+}
+
+/// Gives the files that each dynamic use can reach.
+fn dynamic_uses<'r>(
+    resolver: &Resolver<'_>,
+    raw: impl Iterator<Item = &'r RawDynamic>,
+    first_symbol: u32,
+) -> (Vec<Dynamic>, Vec<Vec<u32>>) {
+    let index = &resolver.index;
+    let mut packages: FxHashMap<(Group, String), Vec<u32>> = FxHashMap::default();
+    for file in 0..index.files.len() as u32 {
+        let key = resolver.package_key(file);
+        packages.entry(key).or_default().push(file);
+    }
+    let mut lists = Lists::default();
+    let mut numbers: FxHashMap<Range, u32> = FxHashMap::default();
+    let mut list = |range: &Range| {
+        if let Some(number) = numbers.get(range) {
+            return *number;
+        }
+        let files = match range {
+            Range::Files(files) => files.clone(),
+            Range::Below(group, start) => index
+                .files_of(*group)
+                .filter(|file| index.path(*file).starts_with(start.as_str()))
+                .collect(),
+            Range::Package(group, key) => {
+                let files = packages.get(&(*group, key.clone()));
+                files.cloned().unwrap_or_default()
+            }
+        };
+        let number = lists.add(files);
+        numbers.insert(range.clone(), number);
+        number
+    };
+    let uses = raw.map(|one| Dynamic {
+        reason: one.reason,
+        reach: match &one.target {
+            Target::Exports(range) => Reach::Exports(list(range)),
+            Target::Members(range) => Reach::Members(list(range)),
+            Target::Everything(range) => Reach::Everything(list(range)),
+            Target::Type(symbol) => Reach::Type(first_symbol + symbol),
+        },
+        places: one.places,
+        file: one.file,
+        place: one.place,
+    });
+    let uses = uses.collect();
+    (uses, lists.all)
 }
 
 /// Lists of candidates, each once.

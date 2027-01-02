@@ -1,11 +1,14 @@
 //! Scans a folder, resolves its references, and prints one JSON object with
 //! sizes, times and memory.
 //!
-//! `cargo run --release -p nexus-core --example bench -- <folder> [threads]`
+//! `cargo run --release -p nexus-core --example bench -- <folder> [threads] [seed]`
 //!
 //! It scans three times without a cache. The first time also pays for files the
 //! system has not in memory yet, so speeds are taken from the fastest. Two more
 //! scans use the cache and show what a run costs when nothing changed.
+//!
+//! With a seed it only shows some of the symbols that nobody uses, chosen by it,
+//! and where else their name stands, so that a person can check them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -13,8 +16,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use nexus_core::{
-    Cache, FileStatus, Graph, OpenKind, ResolveOptions, ScanOptions, ScanResult, SymbolKind, Words,
-    resolve, scan,
+    Asker, Cache, DynamicReason, EdgeKind, FileStatus, Graph, Node, OpenKind, ResolveOptions,
+    ScanOptions, ScanResult, SymbolKind, Words, resolve, scan,
 };
 
 type Counts = BTreeMap<String, usize>;
@@ -24,6 +27,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let root = arguments.next().ok_or("usage: bench <folder> [threads]")?;
     let threads = arguments.next().map_or(Ok(0), |text| text.parse())?;
     let root = Path::new(&root);
+    if let Some(seed) = arguments.next() {
+        return sample(root, seed.parse()?);
+    }
 
     let options = ScanOptions {
         threads,
@@ -161,6 +167,8 @@ fn resolved(
         "gaps": graph.gaps,
         "exportedFunctions": functions,
         "exportedFunctionsWithOpenName": unsure,
+        "dynamicUses": graph.dynamic.len(),
+        "nobody": nobody(scan, &graph)?.0,
     });
     Ok((report, peak))
 }
@@ -182,6 +190,170 @@ fn named_functions(scan: &ScanResult, graph: &Graph) -> (usize, usize) {
     names.fold((0, 0), |(all, unsure), name| {
         (all + 1, unsure + usize::from(open.contains(name)))
     })
+}
+
+/// Counts symbols that nobody uses, and what keeps an answer from saying so.
+/// Gives those where nothing does but files that could hold any name.
+fn nobody(
+    scan: &ScanResult,
+    graph: &Graph,
+) -> Result<(serde_json::Value, Vec<u32>), Box<dyn Error>> {
+    let start = Instant::now();
+    let asker = Asker::new(graph, scan);
+    let prepared = start.elapsed();
+    let mut is_used = vec![false; graph.nodes.len()];
+    for edge in &graph.edges {
+        let says_place = matches!(
+            edge.kind,
+            EdgeKind::Contains | EdgeKind::Defines | EdgeKind::HasMethod | EdgeKind::HasProperty
+        );
+        is_used[edge.target as usize] |= !says_place && edge.source != edge.target;
+    }
+    let (mut symbols, mut unused, mut causes, mut kinds) = (0, 0, Counts::new(), Counts::new());
+    let (mut clear, mut alone) = (Vec::new(), Counts::new());
+    for (at, node) in (0..).zip(&graph.nodes) {
+        let Node::Symbol(file, symbol) = node else {
+            continue;
+        };
+        let facts = scan.files[*file as usize].facts.as_ref();
+        let Some((facts, one)) = facts.map(|facts| (facts, &facts.symbols[*symbol as usize]))
+        else {
+            continue;
+        };
+        // Nobody asks about a function without a name.
+        if facts.name(one.name).starts_with('<') {
+            continue;
+        }
+        symbols += 1;
+        if is_used[at as usize] {
+            continue;
+        }
+        unused += 1;
+        let doubts = asker.doubts(at);
+        let mut found = vec![
+            ("open references", !doubts.open.is_empty()),
+            ("words of files", !doubts.files.is_empty()),
+            ("parents and interfaces", !doubts.through.is_empty()),
+            ("parent from outside", doubts.has_outside_parent),
+            ("not read", !doubts.unread.is_empty()),
+        ];
+        for reason in [
+            DynamicReason::ComputedMember,
+            DynamicReason::WholeModule,
+            DynamicReason::UnknownModule,
+            DynamicReason::Reflection,
+        ] {
+            let mut uses = doubts.dynamic.iter();
+            let is_one = uses.any(|at| graph.dynamic[*at as usize].reason == reason);
+            found.push((text_of_reason(reason), is_one));
+        }
+        let found: Vec<&str> = found
+            .into_iter()
+            .filter(|one| one.1)
+            .map(|one| one.0)
+            .collect();
+        for cause in &found {
+            *causes.entry((*cause).to_owned()).or_default() += 1;
+        }
+        if let [only] = found.as_slice() {
+            *alone.entry((*only).to_owned()).or_default() += 1;
+        }
+        if doubts.is_clear_but_for_unknown_files() {
+            *kinds.entry(text_of(&one.kind)?).or_default() += 1;
+            clear.push(at);
+        }
+    }
+    let files = scan
+        .files
+        .iter()
+        .filter(|file| file.words == Words::Unknown);
+    let unknown: Vec<String> = files
+        .map(|file| {
+            let reason = file
+                .reason
+                .as_deref()
+                .unwrap_or("read, but its words are not certain");
+            format!("{}: {:?}, {reason}", file.path, file.capabilities.role)
+        })
+        .collect();
+    let report = serde_json::json!({
+        "namedSymbols": symbols,
+        "withoutUser": unused,
+        "keptBackBy": causes,
+        "keptBackOnlyBy": alone,
+        "nobodyButForUnknownFiles": clear.len(),
+        "nobodyByKind": kinds,
+        "unknownFiles": unknown,
+        "prepareMs": prepared.as_secs_f64() * 1000.0,
+        "askMs": (start.elapsed() - prepared).as_secs_f64() * 1000.0,
+    });
+    Ok((report, clear))
+}
+
+fn text_of_reason(reason: DynamicReason) -> &'static str {
+    match reason {
+        DynamicReason::ComputedMember => "member by a computed name",
+        DynamicReason::WholeModule => "module given on as a whole",
+        DynamicReason::UnknownModule => "module by a computed path",
+        DynamicReason::Reflection => "reflection",
+    }
+}
+
+/// Number of symbols that a person checks.
+const SAMPLE: usize = 60;
+
+/// Shows symbols that nobody uses, and every other place of their name.
+fn sample(root: &Path, seed: u64) -> Result<(), Box<dyn Error>> {
+    let scan = scan(root, &ScanOptions::default())?;
+    let graph = resolve(root, &scan, &ResolveOptions::default())?;
+    let (_, mut clear) = nobody(&scan, &graph)?;
+    // Files of an origin that the authors may not look at are left out.
+    clear.retain(|node| {
+        let id = graph.id(&scan, *node);
+        !id.starts_with("packages/nexus/") && !id.starts_with("packages/contracts/src/graph.ts")
+    });
+    println!("seed {seed}, {SAMPLE} of {} symbols", clear.len());
+    let mut state = seed;
+    for left in (1..=clear.len()).rev().take(SAMPLE) {
+        // Steele, Lea and Flood 2014, "Fast splittable pseudorandom number
+        // generators".
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^= mixed >> 31;
+        let node = clear.swap_remove((mixed % left as u64) as usize);
+        let Some(Node::Symbol(file, symbol)) = graph.nodes.get(node as usize) else {
+            continue;
+        };
+        let file = &scan.files[*file as usize];
+        let Some(facts) = &file.facts else { continue };
+        let one = &facts.symbols[*symbol as usize];
+        let name = facts.name(one.name);
+        println!("{:?} {}:{} {name}", one.kind, file.path, one.start_line);
+        let mut places = Vec::new();
+        for other in &scan.files {
+            let bytes = std::fs::read(root.join(&other.path)).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            if !text.contains(name) {
+                continue;
+            }
+            for (number, line) in (1..).zip(text.lines()) {
+                let is_part = |one: char| one.is_alphanumeric() || one == '_' || one == '$';
+                let has_word = line.match_indices(name).any(|(at, _)| {
+                    !line[..at].ends_with(is_part) && !line[at + name.len()..].starts_with(is_part)
+                });
+                if has_word && (other.path != file.path || number != one.start_line) {
+                    places.push(format!("{}:{number}", other.path));
+                }
+            }
+        }
+        println!("    {} other places", places.len());
+        for place in places.iter().take(8) {
+            println!("    {place}");
+        }
+    }
+    Ok(())
 }
 
 /// The word that a value has in JSON.

@@ -189,8 +189,11 @@ fn is_plain(text: &str) -> bool {
     }
     let is_unseen = |one: char| {
         matches!(one,
-            '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
+            '\u{AD}' | '\u{600}'..='\u{605}' | '\u{61C}' | '\u{6DD}' | '\u{70F}'
+            | '\u{890}'..='\u{891}' | '\u{8E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
     };
     !text.match_indices(is_unseen).any(|(at, sign)| {
         text[..at].ends_with(is_ascii_part) && text[at + sign.len()..].starts_with(is_ascii_part)
@@ -233,15 +236,19 @@ struct Writing {
     sign: char,
     /// Texts without a space between them are one: `us"er"s` in a shell.
     joins_texts: bool,
-    /// `my-button` can mean `myButton`, `%73` a letter, and a style sheet can
-    /// stand in it.
+    /// `%73` can be a letter, and a style sheet can stand in it.
     is_page: bool,
     /// `&#115;` can be a letter.
     has_entities: bool,
     /// Names are compared after NFKC.
     is_python: bool,
-    /// `a##b` is one name, and `??/` starts an escape.
+    /// `a##b` is one name, `%:%:` and `??=??=` mean `##`, and `??/` starts an
+    /// escape.
     is_c: bool,
+    /// `\z` takes the space behind it out of a text.
+    is_lua: bool,
+    /// `\&` is nothing, and `\   \` is a gap in a text.
+    is_haskell: bool,
     /// `U&"\0061"` is a name.
     is_sql: bool,
     /// `[<a b>]` joins names in a macro that many use.
@@ -281,6 +288,8 @@ impl Writing {
                 end,
                 "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm"
             ),
+            is_lua: is_any || end == "lua",
+            is_haskell: end == "hs",
             is_sql: end == "sql",
             is_rust: end == "rs",
             has_short_numbers: is_script
@@ -295,7 +304,10 @@ impl Writing {
     fn is_hidden(&self, text: &str) -> bool {
         let after = |sign: char| text.split(sign).skip(1);
         (self.is_python && !text.is_ascii() && text.chars().any(is_ascii_after_nfkc))
-            || (self.is_c && (text.contains("##") || text.contains("??/")))
+            || (self.is_c
+                && ["##", "%:%:", "??=", "??/"]
+                    .iter()
+                    .any(|sign| text.contains(sign)))
             || (self.is_rust && text.contains("[<"))
             || (self.is_sql && holds_unicode_text(text))
             || (self.has_entities && after('&').any(entity_can_write))
@@ -322,13 +334,21 @@ impl Writing {
             match kind {
                 // A text in a text: what follows can be an escape again.
                 one if one == self.sign => rest = behind,
-                // The line goes on in the next one.
-                '\n' | '\r' => {
+                '&' if self.is_haskell => continue,
+                one if one.is_whitespace() => {
                     let next = after.trim_start();
-                    if written.ends_with(is_ascii_part) && next.starts_with(is_ascii_part) {
+                    if let Some(behind) = next.strip_prefix(self.sign).filter(|_| self.is_haskell) {
+                        rest = behind;
+                        continue;
+                    }
+                    // The line goes on in the next one. Some compilers allow a
+                    // space at its end.
+                    let space = &behind[..behind.len() - next.len()];
+                    if space.contains(['\n', '\r']) && joins(&written, next) {
                         return None;
                     }
                 }
+                'z' if self.is_lua && joins(&written, after.trim_start()) => return None,
                 'u' | 'U' | 'x' => (code, rest) = self.numbered(kind, after)?,
                 // Octal in most languages, decimal in some.
                 '0'..='9' => {
@@ -381,6 +401,16 @@ impl Writing {
         Some((Some(value(&digits[..length], 16)), &digits[length..]))
     }
 }
+
+/// Says whether two texts without a space between them would share a word.
+fn joins(before: &str, behind: &str) -> bool {
+    before.ends_with(is_ascii_part) && behind.starts_with(is_ascii_part)
+}
+
+/// Quotes of shells, and those that PowerShell takes for the same.
+const QUOTES: &[char] = &[
+    '"', '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{201C}', '\u{201D}', '\u{201E}',
+];
 
 /// Number of digits at the start of a text, at most so many.
 fn digits_in(text: &str, base: u32, most: usize) -> usize {
@@ -445,18 +475,25 @@ impl Collector {
         }
         let sign = self.writing.sign;
         self.add_words(text);
-        if text.contains(sign) {
+        // `<my-button>` can be the component `MyButton`, and `max-pool-size` or
+        // `--dry-run` a name of code in a setting, a script or a text.
+        self.add_words(&text.replace('-', ""));
+        let resolved = if text.contains(sign) {
             let resolved = self.writing.resolved(text)?;
             self.add_words(&resolved);
             // `us\ers` can be `users`.
             self.add_words(&text.replace(sign, ""));
-        }
+            Cow::Owned(resolved)
+        } else {
+            Cow::Borrowed(text)
+        };
         if self.writing.joins_texts {
-            self.add_words(&text.replace([sign, '"', '\''], ""));
-        }
-        // `<my-button>` can be the component `MyButton`.
-        if self.writing.is_page {
-            self.add_words(&text.replace('-', ""));
+            for text in [text, &*resolved] {
+                // `us$'er's` is one word of a shell.
+                let text = text.replace("$'", "'").replace("$\"", "\"");
+                let is_left_out = |one: char| one == sign || QUOTES.contains(&one);
+                self.add_words(&text.replace(is_left_out, ""));
+            }
         }
         Some(())
     }

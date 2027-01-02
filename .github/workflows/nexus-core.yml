@@ -104,6 +104,7 @@ jobs:
           cargo build --release -p nexus-core --example bench --locked
           ./target/release/examples/bench measured
           ./target/release/examples/bench measured 1
+          ./target/release/examples/bench measured 0 16829
       # Only an optimized build gets as deep into a file as a real run does.
       - name: Read hostile files at full speed
         if: ${{ !cancelled() }}

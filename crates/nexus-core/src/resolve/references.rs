@@ -7,10 +7,11 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{Group, Index};
 use super::spaces::{At, ParentType, Resolver, Want, steps};
-use super::{Counts, EdgeKind, Evidence, OpenReason, Seen, name_of_path};
+use super::{Counts, DynamicReason, EdgeKind, Evidence, OpenReason, Seen, name_of_path};
 use crate::facts::{
-    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
-    ImportKind, NameId, Place, Receiver, SymbolIndex, SymbolKind, TypeHint, TypeOrigin, TypeUse,
+    Access, AccessMode, Binding, Call, CallForm, DynamicKind, DynamicUse, Export, FileFacts,
+    Heritage, HeritageKind, Import, ImportKind, NameId, Place, Receiver, SymbolIndex, SymbolKind,
+    TypeHint, TypeOrigin, TypeUse,
 };
 
 /// An interface of Go with one method fits too many types to say anything.
@@ -58,6 +59,108 @@ pub(crate) struct RawOpen<'s> {
     pub(crate) place: Place,
 }
 
+/// Files that a dynamic use can reach.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Range {
+    Files(Vec<u32>),
+    /// Those of the language whose path starts so.
+    Below(Group, String),
+    /// Those of the same package: see [`Resolver::package_key`].
+    Package(Group, String),
+}
+
+/// What it can reach there.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Target {
+    /// What the files give to others.
+    Exports(Range),
+    /// Members of types and of objects.
+    Members(Range),
+    Everything(Range),
+    /// Members of a type, by the number of the symbol.
+    Type(u32),
+}
+
+pub(crate) struct RawDynamic {
+    pub(crate) reason: DynamicReason,
+    pub(crate) target: Target,
+    pub(crate) places: u32,
+    pub(crate) file: u32,
+    pub(crate) place: Place,
+}
+
+/// Functions that find code by a name that is made at run time.
+///
+/// Where a list of Java, Go or Ruby names a function, all of the package can be
+/// meant; `getattr` and its like stay near the values that the file knows.
+const REFLECTION: &[(Group, bool, &[&str])] = &[
+    (Group::JavaScript, false, &["eval"]),
+    (
+        Group::Python,
+        false,
+        &[
+            "getattr",
+            "vars",
+            "globals",
+            "locals",
+            "eval",
+            "exec",
+            "attrgetter",
+            "methodcaller",
+            "getmembers",
+        ],
+    ),
+    (
+        Group::Python,
+        true,
+        &[
+            "import_module",
+            "__import__",
+            "iter_modules",
+            "walk_packages",
+        ],
+    ),
+    (
+        Group::Java,
+        true,
+        &[
+            "forName",
+            "loadClass",
+            "getMethod",
+            "getMethods",
+            "getDeclaredMethod",
+            "getDeclaredMethods",
+            "getField",
+            "getFields",
+            "getDeclaredField",
+            "getDeclaredFields",
+            "getConstructor",
+            "getConstructors",
+            "newProxyInstance",
+        ],
+    ),
+    (Group::Go, true, &["MethodByName", "FieldByName", "Lookup"]),
+    (
+        Group::Ruby,
+        true,
+        &[
+            "send",
+            "public_send",
+            "__send__",
+            "method",
+            "public_method",
+            "instance_method",
+            "const_get",
+            "eval",
+            "instance_eval",
+            "class_eval",
+            "module_eval",
+            "constantize",
+        ],
+    ),
+    (Group::C, true, &["dlsym", "GetProcAddress"]),
+];
+
 /// What one file gives.
 #[derive(Default)]
 pub(crate) struct Found<'s> {
@@ -65,6 +168,7 @@ pub(crate) struct Found<'s> {
     pub(crate) open: Vec<RawOpen<'s>>,
     /// Other names of symbols.
     pub(crate) aliases: Vec<(Aim, Cow<'s, str>)>,
+    pub(crate) dynamic: Vec<RawDynamic>,
     pub(crate) counts: Counts,
 }
 
@@ -92,6 +196,7 @@ struct Reader<'r, 's> {
     known: FxHashMap<(Key<'s>, Option<Vec<Aim>>), usize>,
     /// Imports that something in the file uses.
     used: FxHashSet<u32>,
+    reached: FxHashMap<(DynamicReason, Target), usize>,
 }
 
 /// Reads all references of a file.
@@ -109,6 +214,7 @@ pub(crate) fn of_file<'s>(resolver: &Resolver<'s>, file: u32) -> Found<'s> {
         out: Found::default(),
         known: FxHashMap::default(),
         used: FxHashSet::default(),
+        reached: FxHashMap::default(),
     };
     for import in &facts.imports {
         reader.import(import);
@@ -127,6 +233,9 @@ pub(crate) fn of_file<'s>(resolver: &Resolver<'s>, file: u32) -> Found<'s> {
     }
     for one in &facts.type_uses {
         reader.type_use(one);
+    }
+    for one in &facts.dynamic {
+        reader.dynamic(one);
     }
     for (at, import) in (0..).zip(&facts.imports) {
         reader.passed_on(at, import);
@@ -379,6 +488,108 @@ impl<'s> Reader<'_, 's> {
         }
     }
 
+    // ---- dynamic uses ----------------------------------------------------
+
+    fn reach(&mut self, reason: DynamicReason, target: Target, place: Place) {
+        let next = self.out.dynamic.len();
+        let at = *self.reached.entry((reason, target.clone())).or_insert(next);
+        if let Some(known) = self.out.dynamic.get_mut(at) {
+            known.places += 1;
+            return;
+        }
+        self.out.dynamic.push(RawDynamic {
+            reason,
+            target,
+            places: 1,
+            file: self.file,
+            place,
+        });
+    }
+
+    fn package(&self) -> Range {
+        let (group, key) = self.resolver.package_key(self.file);
+        Range::Package(group, key)
+    }
+
+    fn dynamic(&mut self, one: &DynamicUse) {
+        if one.kind == DynamicKind::Module {
+            let folder = super::paths::folder(self.index.path(self.file));
+            let start = one.source.map(|source| self.name(source));
+            let start = start.and_then(|start| super::paths::join(folder, start));
+            let range =
+                start.map_or_else(|| self.package(), |start| Range::Below(self.group, start));
+            self.reach(
+                DynamicReason::UnknownModule,
+                Target::Exports(range),
+                one.place,
+            );
+            return;
+        }
+        let reason = DynamicReason::ComputedMember;
+        let at = At::new(one.owner, one.place.start);
+        let receiver = one.receiver;
+        let path = receiver.and_then(|one| one.path);
+        let mut names = steps(path.map_or("", |path| self.name(path)));
+        let first = names.next().unwrap_or("");
+        let mut seen = if matches!(one.binding, Binding::Expression | Binding::Local(_)) {
+            let hint = receiver.and_then(|one| one.type_hint);
+            hint.map_or(Seen::Open(OpenReason::UnknownReceiver), |hint| {
+                self.resolver.typed(self.file, hint, at, 0)
+            })
+        } else {
+            self.resolver.first(self.file, one.binding, first, at).0
+        };
+        for name in names {
+            seen = self.resolver.step(&seen, name, Want::Space, 0).0;
+        }
+        let of_type = match &seen {
+            Seen::Instance(of) | Seen::Parents(of) => Some(*of),
+            Seen::Symbols(list) if list.len() == 1 => self.resolver.type_in(list[0]),
+            _ => None,
+        };
+        let target = match (of_type, seen) {
+            (Some(of), _) => Target::Type(of),
+            (None, Seen::File(file)) => Target::Exports(Range::Files(self.resolver.given_on(file))),
+            (None, Seen::Outside | Seen::OutsideValue | Seen::Plain) => return,
+            // A value that could be anything: what this file knows by name.
+            _ => Target::Members(Range::Files(self.resolver.with_imported(self.file))),
+        };
+        self.reach(reason, target, one.place);
+    }
+
+    /// Notes a call such as `getattr(a, name)`.
+    fn reflection(&mut self, call: &Call) {
+        let name = self.name(call.name);
+        let mut lists = REFLECTION
+            .iter()
+            .filter(|(group, _, _)| *group == self.group);
+        let Some((_, is_wide, _)) = lists.find(|(_, _, names)| names.contains(&name)) else {
+            return;
+        };
+        // The project has a function of its own with this name.
+        let number = self.index.name_id(name);
+        if self.index.named.has(self.group as u32, number) {
+            return;
+        }
+        let range = if *is_wide {
+            self.package()
+        } else {
+            Range::Files(self.resolver.with_imported(self.file))
+        };
+        self.reach(
+            DynamicReason::Reflection,
+            Target::Everything(range),
+            call.place,
+        );
+    }
+
+    /// A module that is given on as one value: `Object.values(module)`.
+    fn whole_module(&mut self, seen: &Seen, place: Place) {
+        let Seen::File(file) = seen else { return };
+        let files = Range::Files(self.resolver.given_on(*file));
+        self.reach(DynamicReason::WholeModule, Target::Exports(files), place);
+    }
+
     // ---- references ------------------------------------------------------
 
     fn parent(&mut self, one: &Heritage) {
@@ -445,6 +656,7 @@ impl<'s> Reader<'_, 's> {
     }
 
     fn call(&mut self, call: &Call) {
+        self.reflection(call);
         let name = self.name(call.name);
         let path = call.receiver.and_then(|receiver| receiver.path);
         let path = path.map_or("", |path| self.name(path));
@@ -656,9 +868,13 @@ impl<'s> Reader<'_, 's> {
     fn settle(&mut self, reference: &Reference<'s>, seen: Seen, evidence: Evidence) {
         match seen {
             Seen::Symbols(list) => self.settle_symbols(reference, list, evidence),
-            Seen::File(_)
-                if reference.relation == EdgeKind::Calls || self.is_required(reference.binding) =>
-            {
+            Seen::File(_) => {
+                if reference.relation == EdgeKind::Accesses && reference.want == Want::Value {
+                    self.whole_module(&seen, reference.place);
+                    if !self.is_required(reference.binding) {
+                        return;
+                    }
+                }
                 if let Seen::Symbols(list) = self.resolver.whole(seen) {
                     self.settle_symbols(reference, list, evidence);
                 }

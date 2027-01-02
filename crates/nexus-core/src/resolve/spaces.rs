@@ -506,6 +506,71 @@ impl<'s> Resolver<'s> {
         children
     }
 
+    /// Files whose names a module gives on, itself included.
+    pub(crate) fn given_on(&self, file: u32) -> Vec<u32> {
+        let (mut all, mut seen) = (vec![file], FxHashSet::default());
+        seen.insert(file);
+        let mut at = 0;
+        while let Some(next) = all.get(at).copied() {
+            at += 1;
+            let exports = self.index.facts(next).map(|facts| &facts.exports);
+            let sources = exports.into_iter().flatten().filter_map(|one| one.source);
+            for source in sources {
+                if let Seen::File(file) = self.source(next, source)
+                    && seen.insert(file)
+                {
+                    all.push(file);
+                }
+            }
+        }
+        all.sort_unstable();
+        all
+    }
+
+    /// A file and those of the project that it imports.
+    pub(crate) fn with_imported(&self, file: u32) -> Vec<u32> {
+        let sources = self.sources.get(file as usize).into_iter().flatten();
+        let files = sources.filter_map(|(_, seen)| match seen {
+            Seen::File(file) => Some(*file),
+            _ => None,
+        });
+        let mut all: Vec<u32> = files.chain([file]).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// Package that a file belongs to, in the sense of its language. In C and
+    /// Ruby every file can reach every other one by name.
+    pub(crate) fn package_key(&self, file: u32) -> (Group, String) {
+        let index = &self.index;
+        let group = index.group(file);
+        let path = index.path(file);
+        let key = match group {
+            Group::JavaScript => self.paths.package_folder(path).to_owned(),
+            Group::Python => self.paths.python_top(index, path),
+            Group::Go | Group::Java => self
+                .package_of
+                .get(&file)
+                .map_or_else(String::new, ToString::to_string),
+            _ => String::new(),
+        };
+        (group, key)
+    }
+
+    /// Type of the value in a symbol, when it is known.
+    pub(crate) fn type_in(&self, symbol: u32) -> Option<u32> {
+        let one = self.index.symbols[symbol as usize];
+        if is_type(one.kind) {
+            return Some(symbol);
+        }
+        let at = At::new(None, one.start);
+        match self.typed(self.index.file(symbol), one.value_type?, at, 0) {
+            Seen::Instance(of) => Some(of),
+            _ => None,
+        }
+    }
+
     /// Says whether two symbols stand in one package of Go or Java.
     pub(crate) fn is_same_package(&self, one: u32, other: u32) -> bool {
         let package = |symbol: u32| self.package_of.get(&self.index.file(symbol));

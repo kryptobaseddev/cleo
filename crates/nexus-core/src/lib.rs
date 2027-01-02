@@ -37,14 +37,14 @@ mod words;
 pub use cache::{Cache, CacheEntry};
 pub use evidence::{Basis, Capabilities, Capability, Classification, FileStatus, Role};
 pub use facts::{
-    Access, AccessMode, Binding, Call, CallForm, Export, FileFacts, Heritage, HeritageKind, Import,
-    ImportIndex, ImportKind, LocalKind, NameId, Param, Place, Receiver, Symbol, SymbolIndex,
-    SymbolKind, TypeHint, TypeOrigin, TypeUse, TypeUseKind,
+    Access, AccessMode, Binding, Call, CallForm, DynamicKind, DynamicUse, Export, FileFacts,
+    Heritage, HeritageKind, Import, ImportIndex, ImportKind, LocalKind, NameId, Param, Place,
+    Receiver, Symbol, SymbolIndex, SymbolKind, TypeHint, TypeOrigin, TypeUse, TypeUseKind,
 };
 pub use languages::language_of_path;
 pub use resolve::{
-    Counts, Doubts, Edge, EdgeKind, Evidence, Gap, Graph, Node, OpenKind, OpenReason,
-    OpenReference, ResolveOptions, resolve,
+    Asker, Counts, Doubts, Dynamic, DynamicReason, Edge, EdgeKind, Evidence, Gap, Graph, Node,
+    OpenKind, OpenReason, OpenReference, Reach, ResolveOptions, resolve,
 };
 pub use scan::{
     DEFAULT_MAX_SOURCE_BYTES, DEFAULT_PARSE_TIMEOUT_MS, OnCache, OnProgress, ScanOptions,

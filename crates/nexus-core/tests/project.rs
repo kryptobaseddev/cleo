@@ -690,13 +690,13 @@ fn the_words_of_a_large_file_are_known_without_parsing() {
         ("big.c", "first"),
         ("big.sql", "second"),
         ("big.svelte", "third"),
+        ("big.strange", "fourth"),
     ] {
         assert!(words(path).may_hold(name) && !words(path).may_hold("absent"));
     }
     assert!(words("one-word.js").may_hold(&"y".repeat(1024 * 1024)));
     assert!(!words("big.json").may_hold("first"));
-    // Nobody knows what the first is, and the second is no UTF-8.
-    assert_eq!(*words("big.strange"), Words::Unknown);
+    // This is no UTF-8.
     assert_eq!(*words("wide.ts"), Words::Unknown);
     // Without time nothing is known.
     let options = ScanOptions {

@@ -38,6 +38,8 @@ pub enum SqlKind {
     Index,
     /// Trigger.
     Trigger,
+    /// Constraint with a name that a migration adds to a table.
+    Constraint,
 }
 
 impl SqlKind {
@@ -49,6 +51,7 @@ impl SqlKind {
             Self::View => "view",
             Self::Index => "index",
             Self::Trigger => "trigger",
+            Self::Constraint => "constraint",
         }
     }
 }
@@ -71,7 +74,7 @@ pub struct SqlObject {
     pub columns: Vec<String>,
     /// Constraints, those of single columns included.
     pub constraints: Vec<SqlConstraint>,
-    /// Table of an index or trigger.
+    /// Table of an index, trigger or added constraint.
     pub table: Option<String>,
     /// Index without duplicates.
     pub unique: bool,
@@ -992,6 +995,7 @@ impl Reader<'_> {
         let table = cursor.name()?;
         let mut next = Some(cursor);
         while let Some(mut cursor) = next.take() {
+            self.added_constraint(table, cursor);
             let action = self.alter_action(table, &mut cursor)?;
             self.refer(
                 None,
@@ -1024,6 +1028,39 @@ impl Reader<'_> {
             }
         }
         Some(())
+    }
+
+    /// `ADD CONSTRAINT name ...` makes an object of its own.
+    fn added_constraint(&mut self, table: &str, mut cursor: Cursor<'_, '_>) {
+        if !cursor.accept("ADD") || !cursor.peek().is_some_and(|one| one.is("CONSTRAINT")) {
+            return;
+        }
+        // Up to the comma in front of the next action.
+        let (mut depth, mut end) = (0_u32, cursor.at);
+        while let Some(token) = cursor.tokens.get(end) {
+            if token.is_sign("(") {
+                depth += 1;
+            } else if token.is_sign(")") {
+                depth = depth.saturating_sub(1);
+            } else if token.is_sign(",") && depth == 0 {
+                break;
+            }
+            end += 1;
+        }
+        let tokens = &cursor.tokens[cursor.at..end];
+        let own = Cursor { tokens, at: 0 };
+        let mut named = Cursor { tokens, at: 1 };
+        let Some(name) = named.name() else { return };
+        let (index, mut object) = self.object(SqlKind::Constraint, name, tokens);
+        let mut targets = Vec::new();
+        self.constraints(&mut object, own, None, &mut targets);
+        object.table = Some(table.to_owned());
+        let line = object.start_line;
+        self.add(object);
+        self.refer(Some(index), table, false, "constraint on table", line);
+        for (target, line) in targets {
+            self.refer(Some(index), &target, false, "foreign key references", line);
+        }
     }
 
     /// Reads what an `ALTER TABLE` does, as far as its name goes.

@@ -309,6 +309,169 @@ export function start(x: Deps) { x.run(); }
     assert!(all.open().is_empty(), "{:#?}", all.open());
 }
 
+/// Names of the doubts about a symbol that come from dynamic uses.
+fn dynamic(all: &Resolved, id: &str) -> Vec<String> {
+    let doubts = all.graph.doubts(&all.scan, all.node(id));
+    let uses = doubts
+        .dynamic
+        .iter()
+        .map(|at| &all.graph.dynamic[*at as usize]);
+    uses.map(|one| {
+        format!(
+            "{}: {}",
+            all.scan.files[one.file as usize].path,
+            word(&one.reason)
+        )
+    })
+    .collect()
+}
+
+#[test]
+fn what_only_the_running_program_knows_is_a_doubt_for_what_it_can_reach() {
+    let all = resolved(&[
+        ("package.json", r#"{"name":"root"}"#),
+        ("lib/a.ts", "export function one() {}\nfunction own() {}\n"),
+        ("lib/index.ts", "export * from './a';\n"),
+        ("lib/b.ts", "export function two() {}\n"),
+        (
+            "lib/shop.ts",
+            "export class Shop { sell() {} }\nexport class Other { sell() {} }\n",
+        ),
+        ("plug/c.ts", "export function three() {}\n"),
+        ("far/package.json", r#"{"name":"far"}"#),
+        ("far/d.ts", "export function four() {}\n"),
+        (
+            "whole.ts",
+            "import * as lib from './lib';\nexport const all = Object.values(lib);\n",
+        ),
+        (
+            "member.ts",
+            "import { Shop } from './lib/shop';
+export function pick(shop: Shop, name: 'sell') { return shop[name]; }
+export const list = [1, 2];
+for (let i = 0; i < 2; i++) { list[0]; }
+",
+        ),
+        (
+            "path.ts",
+            "export async function load(name: string) { return import(`./plug/${name}.js`); }\n",
+        ),
+    ]);
+    assert_eq!(dynamic(&all, "lib/a.ts::one"), ["whole.ts: whole_module"]);
+    assert!(dynamic(&all, "lib/a.ts::own").is_empty());
+    assert!(dynamic(&all, "lib/b.ts::two").is_empty());
+    assert_eq!(
+        dynamic(&all, "lib/shop.ts::Shop.sell"),
+        ["member.ts: computed_member"]
+    );
+    assert!(dynamic(&all, "lib/shop.ts::Other.sell").is_empty());
+    assert!(dynamic(&all, "lib/shop.ts::Other").is_empty());
+    assert_eq!(
+        dynamic(&all, "plug/c.ts::three"),
+        ["path.ts: unknown_module"]
+    );
+    assert!(dynamic(&all, "far/d.ts::four").is_empty());
+}
+
+#[test]
+fn a_module_by_a_computed_path_is_followed_by_its_names() {
+    let taken = |code: &str| {
+        let source = format!("export async function load(path: string) {{ {code} }}\n");
+        let all = resolved(&[
+            (
+                "a.ts",
+                "export function run() {}\nexport function other() {}\n",
+            ),
+            ("load.ts", source.as_str()),
+        ]);
+        let run = all.graph.doubts(&all.scan, all.node("a.ts::run"));
+        let other = all.graph.doubts(&all.scan, all.node("a.ts::other"));
+        assert!(!run.is_clear(), "{code}");
+        other.is_clear()
+    };
+    // The names that are taken can be seen: only those are in doubt.
+    assert!(taken("const { run } = await import(path); run();"));
+    assert!(taken("(await import(path)).run();"));
+    assert!(taken("const all = await import(path); all.run();"));
+    // The module is given on.
+    assert!(!taken("return import(path);"));
+    assert!(!taken("const all = await import(path); use(all);"));
+    assert!(!taken("const { ...all } = await import(path); use(all);"));
+}
+
+#[test]
+fn reflection_is_a_doubt_near_the_call() {
+    let all = resolved(&[
+        ("m/__init__.py", ""),
+        (
+            "m/a.py",
+            "class Shop:\n    def sell(self): pass\n\ndef free(): pass\n",
+        ),
+        (
+            "m/b.py",
+            "from m.a import Shop\n\ndef pick(name):\n    return getattr(Shop(), name)\n",
+        ),
+        ("m/c.py", "def far(): pass\n"),
+        ("own.py", "def near(): pass\n"),
+        (
+            "a/A.java",
+            "package a;\nclass A { void one() {} }\nclass B { Object two(String n) throws Exception { return Class.forName(n); } }\n",
+        ),
+        ("b/C.java", "package b;\nclass C { void three() {} }\n"),
+    ]);
+    assert_eq!(dynamic(&all, "m/a.py::Shop.sell"), ["m/b.py: reflection"]);
+    assert_eq!(dynamic(&all, "m/a.py::free"), ["m/b.py: reflection"]);
+    assert!(dynamic(&all, "m/c.py::far").is_empty());
+    assert!(dynamic(&all, "own.py::near").is_empty());
+    assert_eq!(dynamic(&all, "a/A.java::A.one"), ["a/A.java: reflection"]);
+    assert!(dynamic(&all, "b/C.java::C.three").is_empty());
+}
+
+#[test]
+fn a_text_mentions_a_name_and_a_setting_may_use_it() {
+    let check = |path: &'static str, text: &'static str| {
+        let all = resolved(&[("a.ts", "export class Shop { save() {} }\n"), (path, text)]);
+        all.graph.doubts(&all.scan, all.node("a.ts::Shop.save"))
+    };
+    let doubts = check("README.md", "Call `save` first.\n");
+    assert!(doubts.is_clear());
+    assert_eq!(doubts.mentions, [0]);
+    for (path, text) in [
+        ("page.html", "<a onclick=\"b.save()\">"),
+        ("run.yaml", "handler: a.save\n"),
+        ("Makefile", "all: save\n"),
+    ] {
+        let doubts = check(path, text);
+        assert_eq!(
+            (doubts.files.len(), doubts.unknown_files.len()),
+            (1, 0),
+            "{path}"
+        );
+        assert!(check(path, "nothing: here\n").is_clear(), "{path}");
+    }
+    let doubts = check("data.strange", "a\0b\0");
+    assert!(!doubts.is_clear() && doubts.is_clear_but_for_unknown_files());
+}
+
+#[test]
+fn headers_are_read_as_cpp_when_the_project_has_no_c() {
+    let header = "class Shop { public: void sell(); };\n";
+    let source = "#include \"shop.h\"\nvoid Shop::sell() {}\nvoid run() { Shop a; a.sell(); }\n";
+    let all = resolved(&[("shop.h", header), ("shop.cpp", source)]);
+    assert_has(
+        &all.edges(),
+        &["shop.cpp::run calls shop.cpp::Shop.sell 80"],
+    );
+    assert_eq!(all.scan.files[1].language.as_deref(), Some("cpp"));
+    let all = resolved(&[
+        ("shop.h", header),
+        ("shop.cpp", source),
+        ("a.c", "int a;\n"),
+    ]);
+    let header = all.scan.files.iter().find(|file| file.path == "shop.h");
+    assert_eq!(header.unwrap().language.as_deref(), Some("c"));
+}
+
 #[test]
 fn a_variable_is_no_module_in_rust() {
     let all = resolved(&[

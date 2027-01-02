@@ -79,6 +79,31 @@ fn a_use_in_another_spelling_is_not_denied() {
         ("a.ps1", "Sql \"a`nusers\"", "users"),
         ("a.bat", "call us^ers", "users"),
         ("a.html", "<user-name></user-name>", "userName"),
+        // Names of settings, which code writes another way.
+        ("a.yaml", "pool:\n  max-pool-size: 5", "maxPoolSize"),
+        ("a.properties", "pool.max-pool-size=5", "setMaxPoolSize"),
+        ("a.toml", "dry-run = true", "dry_run"),
+        ("a.json", "{\"dry-run\": true}", "dryRun"),
+        ("a.sh", "tool --dry-run", "dryRun"),
+        ("Makefile", "all:\n\ttool --dry-run", "dry_run"),
+        // Quotes inside of a word.
+        ("a.sh", "us$'er's", "users"),
+        ("a.sh", "us$\"er\"s", "users"),
+        ("a.sh", r"us$'\x65r's", "users"),
+        ("a.ps1", "us\u{201C}er\u{201D}s", "users"),
+        ("a.ps1", "us\u{2018}er\u{2019}s", "users"),
+        // Escapes that few languages have.
+        ("a.c", "#define A us%:%:ers", "users"),
+        ("a.c", "#define A us??=??=ers", "users"),
+        ("a.c", "void a() { us\\ \ners(); }", "users"),
+        ("a.c", "void a() { us\\ \t\r\ners(); }", "users"),
+        ("a.cs", "sa\u{2066}ve();", "save"),
+        ("a.cs", "sa\u{206A}ve();", "save"),
+        ("a.lua", "_G[\"us\\z  \n ers\"]()", "users"),
+        ("a.hs", "call \"us\\&ers\"", "users"),
+        ("a.hs", "call \"us\\\n   \\ers\"", "users"),
+        // The last part of a name, for a member of a value.
+        ("a.html", "<a onclick=\"b.save()\">", "save"),
         // Names that a use does not write.
         ("a.js", "import a from './a'; a();", "default"),
         ("a.js", "new A();", "constructor"),
@@ -145,7 +170,11 @@ fn a_name_that_is_not_there_is_denied() {
         ("a.json", r#"{"a": "\n\u00e9", "b": [1, 2.5e3]}"#),
         ("a.yaml", "a: b\n"),
         ("a.ps1", "Write-Host \"a`nb\""),
-        ("a.sh", "echo 'a'\"$b\" \\\n  -c"),
+        ("a.sh", "echo 'a'\"$b\" $'c' \\\n  -c --no-such"),
+        ("a.lua", "a = 'b \\z  c' .. \"\\n\""),
+        ("a.hs", "a = \"b\\&c\" -- \\x -> y"),
+        ("a.c", "a = b; \\ \n + c; %: define"),
+        ("Makefile", "all: a b\n\tc -d"),
         ("a.bat", "echo a ^& b"),
     ] {
         let words = words_of(path, text.as_bytes());
@@ -210,6 +239,7 @@ fn pages_and_settings_keep_their_words() {
         ("a.yaml", "run: save", "Configuration"),
         ("a.json", "{\"handler\": \"src/a.save\"}", "Data"),
         ("a.md", "Call `save` first.", "Documentation"),
+        ("Makefile", "all: save", "Unknown"),
     ] {
         let file = read(path, text);
         assert_eq!(format!("{:?}", file.capabilities.role), role, "{path}");
