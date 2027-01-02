@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (Draft for owner decision).
+The owner selected Option D on 2026-12-21 (O-mxx254ea-0). The owner decisions and the D11321 amendment below govern the rollout. The proposed stages describe implementation work. Each stage still requires parity and performance evidence.
 
 ## Date
 
@@ -61,7 +61,7 @@ Adopt **Option D — Rust Hot-Path Kernel & Native Daemon with a Thin Node.js `>
   - `crates/cleo-native` (evolved from `crates/cleo-warm-client`) — single stripped native CLI front-door binary (`~2–3 MiB`) handling hot read verbs directly and `exec`-falling back to `node bin/cleo.js` for all other verbs.
   - `crates/cleo-daemon` (consolidates `crates/cleo-supervisor` + `cleo-warm` daemon + stdio MCP read server) — single `~10–20 MiB` resident process holding persistent `rusqlite` connections and serving CLI socket requests, `resume`/`briefing`/`verify --plan`, and MCP `cleo_session_board`.
   - `crates/cleo-store-napi` (new, Stage 3) — N-API v4+ bindings so Node (`@cleocode/core`) and Bun (`@cleocode/goal`) share the Rust store kernel.
-  - `crates/nexus-core` (new, Stage 3) — CPU-bound AST (`tree-sitter`) + graph (`petgraph`) indexing, retiring JS `graphology` and the 10 optional `tree-sitter-*` npm native builds.
+  - `crates/nexus-core` (T16826) — CPU-bound AST (`tree-sitter`) + graph (`petgraph`) indexing, retiring JS `graphology` and the 10 optional `tree-sitter-*` npm native builds.
   - Existing Rust cores stay canonical: `cant-core`/`cant-napi`/`cant-runtime`, `worktrunk-core`/`worktree-napi`, `lafs-core`/`lafs-napi`.
 - **Stay TypeScript on Node `>=24.16` (consolidated & slimmed by `T15355`/`T15356`):**
   - `packages/studio` (SvelteKit frontend — TS always).
@@ -83,12 +83,12 @@ Every stage ships independently, keeps instant fallback to `node bin/cleo.js`, a
 | **Stage 0** *(in flight)* | `T15358` parity suite, `T15341` `main` baseline, `T15378` lazy extension loading, `T15355`/`T15356` duplicate deletions | Unblocks OpenCode/Bun immediately; deletes ~159k+ duplicate/dead TS LOC before porting anything | `T15358` parity green; `T15378` Bun smoke green; `T15341` baseline committed |
 | **Stage 1** | `crates/cleo-store` (read-only) + `crates/cleo-native` (evolved `cleo-warm-client`, 5-target npm bundle) for `show`, `find`, `list`, `current`, `next`, `docs fetch`, `memory find`, `session status` | Cold hot-path reads drop from `312–556 ms / 132–173 MiB` to **`~9–12 ms / ~5 MiB`** (**25x–35x faster, ~28x less RAM**) with zero daemon; works natively on Windows too | `T15358` byte-equivalent LAFS parity on all 8 verbs; `T15341` ≥25x cold speedup & ≥20x RSS reduction |
 | **Stage 2** | `crates/cleo-daemon` (unified warm daemon + stdio MCP read server + native `resume`, `briefing`, `done --plan` without 7–32 child spawns) | Steady-state reads drop to **`1–5 ms`** (**60x–150x** over bare Node, amortizing 2.1 GiB 251-table schema parse to `15 µs`); replaces `191 MiB` Node warm daemon & `347–435 MiB` Node MCP server with one **`~15–20 MiB`** Rust daemon | `T15358` parity green for `resume`, `briefing`, `done --plan`, `cleo_session_board`; daemon/MCP RSS ≤25 MiB |
-| **Stage 3** | `crates/cleo-store-napi` (hot mutations + `tasks_goal` + static `sqlite-vec`) & `crates/nexus-core` (`tree-sitter` + `petgraph`), deleting superseded TS store/nexus duplicates | Both Node and Bun/OpenCode share one Rust SQLite+vector engine at `~0.9 µs` FFI cost; removes 10 `tree-sitter-*` optional npm deps; completes `ADR-078` CPU-bound promotions | Gates 28/36/37/38 green; `T15358` parity green on Node 24, Node 26, and Bun 1.4; dual-impl gate green |
+| **Stage 3** | `crates/cleo-store-napi` (hot mutations + `tasks_goal` + static `sqlite-vec`) & completion of `crates/nexus-core` (`tree-sitter` + `petgraph`, work starts under T16826), deleting superseded TS store/nexus duplicates | Both Node and Bun/OpenCode share one Rust SQLite+vector engine at `~0.9 µs` FFI cost; removes 10 `tree-sitter-*` optional npm deps; completes `ADR-078` CPU-bound promotions | Gates 28/36/37/38 green; `T15358` parity green on Node 24, Node 26, and Bun 1.4; dual-impl gate green |
 
 ### 4. Distribution Policy
 
 - **Stage 1–2:** Reuse the proven `warm-prebuild` 5-target CI matrix (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `win32-x64`, plus `musl` for Alpine) and `install-launcher.js` probe-before-enable pattern inside `@cleocode/cleo`. Keep `bin/cleo.js` `#!/usr/bin/env node` intact for BusyBox/musl safety.
-- **Package size guardrail:** Keep a single consolidated native CLI/daemon binary (`cleo-native` / `cleo-daemon`) rather than proliferating separate multi-MB binaries per crate. If total bundled native size in `@cleocode/cleo` exceeds **15 MiB unpacked**, transition to per-platform npm `optionalDependencies` packages or GitHub Release asset download with SHA-256 verification (the `cleo-supervisor` Pattern P2 from `T14179`) and seamless Node fallback.
+- **Package size guardrail:** Keep a single consolidated native CLI/daemon binary (`cleo-native` / `cleo-daemon`) rather than proliferating separate multi-MB binaries per crate. If total bundled native size in `@cleocode/cleo` exceeds **15 MiB unpacked**, transition to per-platform npm `optionalDependencies` packages with seamless Node fallback.
 
 ---
 
@@ -115,11 +115,13 @@ Every stage ships independently, keeps instant fallback to `node bin/cleo.js`, a
 
 ---
 
-## Open Questions for the Owner
+## Owner decisions
 
-1. **Confirm Option D (Rust hot-path kernel + native daemon, thin Node `>=24.16` TS shell, Bun supported as host runtime)** vs Option A (Node-only), Option B (Bun primary), or Option C (full Rust rewrite)? *(Recommended: Option D.)*
-2. **Stage 1 native binary distribution:** bundle the ~2 MiB `cleo-native` binary for all 5 targets directly inside `@cleocode/cleo` (~10 MiB unpacked, zero install network calls, matches `cleo-warm` today — *Recommended for Stage 1*), or fetch per-platform binary from GitHub Releases at `postinstall` (smaller npm tarball, requires network at install, falls back to Node when offline)?
-3. **Stage 3 `nexus-core` timing:** include `crates/nexus-core` (Rust `tree-sitter` + `petgraph`) in Stage 3 under saga `T15354`, or defer it to a follow-up epic after Stages 1–2 ship and `T15356` consolidation completes *(Recommended: defer until Stage 2 ships and `T15341` scorecard confirms next bottleneck)*?
+On 2026-12-21 the owner chose Option D and its distribution policy (O-mxx254ea-0). D11321 and T16826 subsequently changed the scope and timing.
+
+1. Move core operations to Rust in stages with one native daemon and a thin Node.js shell (>=24.16). Support Bun as a host. Keep the Node fallback until each replacement passes T15358 and T15341. D11321 extends the Rust target beyond the initial hot paths to shared core libraries.
+2. Bundle the five Stage 1 binaries in `@cleocode/cleo` with no postinstall download. If they exceed 15 MiB unpacked, use per-platform optional packages.
+3. The original decision deferred `crates/nexus-core` until Stage 2 and a scorecard review. The owner directed work on Rust code mapping to begin under T16826 on 2027-01-01. That change advances the work while retaining the comparison and removal gates.
 
 ---
 
@@ -133,10 +135,10 @@ Every stage ships independently, keeps instant fallback to `node bin/cleo.js`, a
 
 ## Amendment of 2027-01-02 under D11321
 
-Only this amendment is accepted. The preceding proposal remains proposed wherever this amendment does not explicitly adopt it.
+This accepted amendment updates the division of responsibilities in Option D.
 
 Reviewed by the second CLEO lead, the AgentMBX lead and the AKB-core lead.
 
-AgentMBX owns the message transport, in TypeScript today with Rust as the target, and the signed bytes, replay rules, leases, mail policy and owner approval of messages. CLEO never writes the mail store or signs an envelope. Require identical signed bytes against the same test vectors. Run no Rust writer beside the current daemon. Keep the macOS signing helper outside CLEO. AKB-core defines knowledge and memory revision semantics and enforces policy for the actor and grants supplied by the host. CLEO Docs retains its revisions, approvals and access rules under D11312. SQLite remains authoritative for memory until T16339 proves the switch. llmtxt supplies exact LTXP and LMD projections. A digest verifies content only. The host rechecks grants at delivery and returns indistinguishable responses for revoked and missing material.
+Under ADR-100, AgentMBX owns the message transport, in TypeScript today with Rust as the target, and the signed bytes, replay rules, leases, mail policy and owner approval of messages. CLEO never writes the mail store or signs an envelope. Require identical signed bytes against the same test vectors. Run no Rust writer beside the current daemon. Keep the macOS signing helper outside CLEO. AKB-core defines knowledge and memory revision semantics and enforces policy for the actor and grants supplied by the host. CLEO Docs retains its revisions, approvals and access rules under D11312. SQLite remains authoritative for memory until T16339 proves the switch. llmtxt supplies exact LTXP and LMD projections. A digest verifies content only. The host rechecks grants at delivery and returns indistinguishable responses for revoked and missing material.
 
 NEXUS owns the global registry and cross-project control plane. Keep CANT and its language server separate. Move one operation at a time. Record the hardware, workload, fixture digest and rollback plan. Require T15358 parity on outputs, stable identifiers, exit codes, authorization, retries and crash recovery, then compare matched workloads under T15341. Report latency, memory, bytes, provider tokens and cost separately against the 100× target. Repair broken functions. Retire only superseded or duplicate implementations after independent review of parity, performance, restore and rollback evidence. Preserve migration utilities and archive legacy data with a manifest.
