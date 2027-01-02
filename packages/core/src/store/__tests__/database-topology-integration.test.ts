@@ -5,7 +5,7 @@
  * @epic T299
  * @why ADR-036 defines the full DB topology contract; this suite verifies
  *      end-to-end that all 9 contracts hold after v2026.4.11.
- * @what 9 scenarios covering walk-up, backup, restore, cleanup, guards,
+ * @what 9 scenarios covering walk-up, backup, restore, inventory, guards,
  *       env-override, and anti-regression for nested .cleo/.
  *
  * All filesystem interactions occur inside fresh tmp directories created per
@@ -20,10 +20,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProjectRoot } from '../../paths.js';
-import {
-  detectAndRemoveLegacyGlobalFiles,
-  detectAndRemoveStrayProjectNexus,
-} from '../cleanup-legacy.js';
+import { scanLegacyGlobalFiles, scanStrayProjectNexus } from '../cleanup-legacy.js';
 
 // ---------------------------------------------------------------------------
 // Logger mock — prevents pino from attempting to open real log files.
@@ -385,35 +382,14 @@ describe('T308: CleoOS Database Topology Integration', () => {
   // Scenario 6: cleanup-legacy idempotent
   // -------------------------------------------------------------------------
 
-  it('Scenario 6: cleanup-legacy is idempotent — first run deletes legacy files; second run is a no-op', () => {
-    // Create legacy files at the (simulated) global home.
-    const legacyFiles = ['workspace.db', 'workspace.db.bak-pre-rename', 'nexus-pre-cleo.db.bak'];
-    for (const name of legacyFiles) {
-      writeFileSync(join(tmpHome, name), 'placeholder');
+  it('Scenario 6: repeated inventory preserves legacy and current global files', () => {
+    const legacy = ['workspace.db', 'workspace.db.bak-pre-rename', 'nexus-pre-cleo.db.bak'];
+    for (const name of [...legacy, 'nexus.db']) writeFileSync(join(tmpHome, name), 'preserve');
+    const before = readdirSync(tmpHome);
+    for (let i = 0; i < 2; i++) {
+      expect(scanLegacyGlobalFiles(tmpHome)).toEqual({ files: legacy, removed: [], errors: [] });
+      expect(readdirSync(tmpHome)).toEqual(before);
     }
-
-    // Create a live file that must NOT be touched.
-    const nexusLive = join(tmpHome, 'nexus.db');
-    writeFileSync(nexusLive, 'live-nexus-data');
-
-    // First run: all legacy files deleted.
-    const first = detectAndRemoveLegacyGlobalFiles(tmpHome);
-    expect(first.errors).toHaveLength(0);
-    for (const name of legacyFiles) {
-      expect(first.removed).toContain(name);
-      expect(existsSync(join(tmpHome, name))).toBe(false);
-    }
-
-    // Live nexus.db must survive.
-    expect(existsSync(nexusLive)).toBe(true);
-
-    // Second run: no files to remove — pure no-op.
-    const second = detectAndRemoveLegacyGlobalFiles(tmpHome);
-    expect(second.removed).toHaveLength(0);
-    expect(second.errors).toHaveLength(0);
-
-    // Live nexus.db still present.
-    expect(existsSync(nexusLive)).toBe(true);
   });
 
   // -------------------------------------------------------------------------
@@ -442,11 +418,11 @@ describe('T308: CleoOS Database Topology Integration', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Scenario 8: stray project .cleo/nexus.db detected and removed;
+  // Scenario 8: stray project .cleo/nexus.db detected and preserved;
   //             guard prevents regeneration outside cleoHome
   // -------------------------------------------------------------------------
 
-  it('Scenario 8: stray project .cleo/nexus.db is detected and removed; guard throws on path outside cleoHome', () => {
+  it('Scenario 8: stray project .cleo/nexus.db is detected and preserved; guard throws on path outside cleoHome', () => {
     // Create a stray nexus.db inside project .cleo/ (violates ADR-036).
     const cleoDir = join(tmpRoot, '.cleo');
     mkdirSync(cleoDir, { recursive: true });
@@ -455,15 +431,10 @@ describe('T308: CleoOS Database Topology Integration', () => {
 
     expect(existsSync(strayPath)).toBe(true);
 
-    // detectAndRemoveStrayProjectNexus should remove it.
-    const result = detectAndRemoveStrayProjectNexus(tmpRoot);
-    expect(result.removed).toBe(true);
-    expect(result.path).toBe(strayPath);
-    expect(existsSync(strayPath)).toBe(false);
-
-    // Second call is a no-op (idempotent).
-    const second = detectAndRemoveStrayProjectNexus(tmpRoot);
-    expect(second.removed).toBe(false);
+    const result = scanStrayProjectNexus(tmpRoot);
+    expect(result).toEqual({ path: strayPath, found: true, removed: false });
+    expect(scanStrayProjectNexus(tmpRoot)).toEqual(result);
+    expect(existsSync(strayPath)).toBe(true);
 
     // Guard: getNexusDbPath() must throw when getCleoHome() is monkey-patched
     // to return a path that makes the resolved nexus path diverge from cleoHome.

@@ -43,7 +43,7 @@ import { doctorGoalRuntimeCommand } from './doctor-goal-runtime.js';
 import { doctorHeavyCommandHookCommand } from './doctor-heavy-command-hook.js';
 import { doctorHooksCommand } from './doctor-hooks.js';
 import { doctorKnowledgeSubcommand } from './doctor-knowledge.js';
-import { doctorLegacyBackupsCommand } from './doctor-legacy-backups.js';
+import { doctorLegacyBackupsCommand, emitLegacyDatabaseScan } from './doctor-legacy-backups.js';
 import { doctorLegacyReaperCommand } from './doctor-legacy-reaper.js';
 import { doctorMalformedIdsCommand } from './doctor-malformed-ids.js';
 import { doctorManifestRowsCommand } from './doctor-manifest-rows.js';
@@ -388,7 +388,7 @@ export const doctorCommand = defineCommand({
     },
     'scan-stray-nexus-dbs': {
       type: 'boolean',
-      description: 'Scan ~/.local/share/cleo/ for orphaned nexus.db files and print report (T9052)',
+      description: 'List legacy global files and project nexus.db without changing them',
     },
     'audit-worktrees': {
       type: 'boolean',
@@ -505,7 +505,7 @@ export const doctorCommand = defineCommand({
     'dry-run': {
       type: 'boolean',
       description:
-        'With --quarantine-rogue-cleo-dirs, --scan-stray-nexus-dbs, or --check-worktree-config: ' +
+        'With --quarantine-rogue-cleo-dirs or --check-worktree-config: ' +
         'print what would be done without acting',
     },
     /**
@@ -812,37 +812,7 @@ export const doctorCommand = defineCommand({
           process.exitCode = 1;
         }
       } else if (args['scan-stray-nexus-dbs']) {
-        progress.step(0, 'Scanning for stray nexus.db files');
-        const { detectAndRemoveLegacyGlobalFiles, detectAndRemoveStrayProjectNexus } = await import(
-          '@cleocode/core/store/cleanup-legacy.js'
-        );
-        const { getCleoHome } = await import('@cleocode/core/core-paths');
-        const cleoHome = getCleoHome();
-        const projectRoot = getProjectRoot();
-
-        const legacyResult = detectAndRemoveLegacyGlobalFiles(cleoHome);
-        const strayResult = detectAndRemoveStrayProjectNexus(projectRoot);
-
-        const isDryRun = args['dry-run'] === true;
-        const report = {
-          cleoHome,
-          projectRoot,
-          legacy: {
-            removed: legacyResult.removed.length,
-            files: legacyResult.removed,
-          },
-          stray: {
-            removed: strayResult.removed,
-            path: strayResult.path,
-          },
-          dryRun: isDryRun,
-        };
-
-        progress.complete(
-          `Found ${legacyResult.removed.length} legacy + ${strayResult.removed ? 1 : 0} stray nexus.db`,
-        );
-
-        cliOutput(report, { command: 'doctor', operation: 'doctor.scan-stray-nexus-dbs' });
+        await emitLegacyDatabaseScan(args['dry-run'] === true);
       } else if (args['audit-worktrees']) {
         progress.step(0, 'Auditing orphaned agent worktrees');
         const { auditOrphanWorktrees } = await import('@cleocode/core/gc/index.js');

@@ -383,7 +383,23 @@ async function runCli(argv: string[]): Promise<void> {
   // the provider registry, which creates a device-id in an empty CLEO home.
   if (worktreeInventory && group === 'doctor')
     normalizedArgv.splice(normalizedArgv.indexOf(group), 1);
-  if (!isHelpOrVersion && !worktreeInventory) {
+  // A diagnostic scan must not run migrations, write logs or register the device.
+  const legacyScan =
+    group === 'doctor' &&
+    !worktreeInventory &&
+    normalizedArgv.some(
+      (arg) => arg === '--scan-stray-nexus-dbs' || arg === '--scan-stray-nexus-dbs=true',
+    ) &&
+    !normalizedArgv.some((arg) => arg === '--help' || arg === '-h' || arg === '--describe');
+  const readOnlyInventory = worktreeInventory || legacyScan;
+  // Scope the lightweight command to one invocation, including on a warm daemon.
+  const commands = legacyScan
+    ? {
+        ...subCommands,
+        doctor: (await import('./commands/doctor-legacy-backups.js')).legacyDatabaseScanCommand,
+      }
+    : subCommands;
+  if (!isHelpOrVersion && !readOnlyInventory) {
     // T9933 — propagate --quiet to the logger subsystem BEFORE the file
     // logger starts and before startup maintenance, so the logger's start-up
     // warnings (T14644) and the pino fallback stay off stderr.
@@ -419,7 +435,7 @@ async function runCli(argv: string[]): Promise<void> {
   // block, and any failure inside detection is swallowed so the prompt
   // can never break the CLI.
   // ---------------------------------------------------------------------------
-  if (!isHelpOrVersion && !worktreeInventory) {
+  if (!isHelpOrVersion && !readOnlyInventory) {
     try {
       await maybePromptFirstRun();
     } catch {
@@ -435,7 +451,7 @@ async function runCli(argv: string[]): Promise<void> {
       version: CLI_VERSION,
       description: 'CLEO V2 - Task management for AI coding agents',
     },
-    subCommands,
+    subCommands: commands,
   });
 
   // Build alias map for help rendering (alias name → primary command name).
@@ -467,7 +483,7 @@ async function runCli(argv: string[]): Promise<void> {
   const dispatchArgv =
     describeFlag && !isHelpOrVersion ? [...normalizedArgv, DESCRIBE_SENTINEL] : normalizedArgv;
 
-  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, worktreeInventory);
+  await runMainWithLafsEnvelope(main, dispatchArgv, customShowUsage, readOnlyInventory, commands);
 }
 
 /** Structural shape of citty's `CLIError` class. */
@@ -543,7 +559,8 @@ async function runMainWithLafsEnvelope(
   cmd: CommandDef,
   rawArgs: string[],
   showUsage: typeof cittyShowUsage,
-  worktreeInventory: boolean,
+  readOnlyInventory: boolean,
+  subCommands: Record<string, CommandDef>,
 ): Promise<void> {
   // GH #1223 — install the AI SDK warning handler HERE, at the one funnel every
   // command passes through, not at `model-runner.ts` module load.
@@ -648,8 +665,8 @@ async function runMainWithLafsEnvelope(
     // resolution does not refuse at a reroot tombstone for it. (Creating an
     // empty store there is still refused by the store guard.)
     const isDoctor = rawArgs.find((a) => !a.startsWith('-')) === 'doctor';
-    if (isDoctor || worktreeInventory) setProjectMovedRefusal(false);
-    if (worktreeInventory) return;
+    if (isDoctor || readOnlyInventory) setProjectMovedRefusal(false);
+    if (readOnlyInventory) return;
     // T13852: `cloud verify`/`cloud status` compare the store with the cloud, so
     // they write neither the encounter nor the heartbeat (both synced rows) first.
     const syncProbe = isSyncProbeInvocation(rawArgs);
@@ -745,7 +762,7 @@ async function runMainWithLafsEnvelope(
       // T15933: the startup writes above opened the global store. If it is damaged, stop here,
       // except for the commands that inspect or recover a store and for harness hooks.
       const [verb = '', sub = ''] = rawArgs.filter((a) => !a.startsWith('-'));
-      if (!worktreeInventory && !STOPPED_STORE_COMMANDS.has(verb))
+      if (!readOnlyInventory && !STOPPED_STORE_COMMANDS.has(verb))
         (await import('@cleocode/core/store/dual-scope-db.js')).assertGlobalStoreNotStopped(
           HELD_STORE_READS.has(verb) || HELD_STORE_READS.has(`${verb} ${sub}`),
         );
@@ -859,35 +876,6 @@ async function teardownCli(): Promise<void> {
 }
 
 /**
- * One-shot maintenance tasks that must run before the first real command but
- * are skippable for help/version invocations. Exported so the startup-migration
- * test suite can await this directly (the module-level `void startCli()` below
- * doesn't await it, so test code can't observe completion via `await import`).
- *
- * @remarks
- * Every CORE symbol used here is dynamically imported so callers on the fast
- * path (`--version`, `--help`, `-V`, `-h`, no-args) never trigger the
- * 2018-line `@cleocode/core/internal` barrel and its 406-export transitive
- * dependency tree.
- *
- * ### DB-open audit (T9029)
- *
- * UNIVERSAL steps (must precede every command):
- *   - Legacy file cleanup (T304/T307) — stat()-only, no DB open
- *   - T310 signaldock→conduit migration check — file-existence check only
- *   - Global-salt validation — reads machine-key file, no SQLite open
- *
- * DB-specific steps moved OUT of startup maintenance (T9029):
- *   - ensureConduitDb — deferred to commands that need conduit.db
- *   - ensureGlobalAgentRegistryDb — deferred to commands that need signaldock.db
- *
- * Both functions are already called by their respective consumers (agent.ts,
- * migrate-agents-v2.ts, init.ts, upgrade.ts, agent-registry-accessor.ts)
- * on the first DB access. Removing them from startup means `cleo find`,
- * `cleo show`, `cleo next`, and all memory commands no longer pay the cost
- * of opening two additional SQLite databases they never use.
- */
-/**
  * Start the pino file logger (`.cleo/<logging.filePath>`, default
  * `.cleo/logs/cleo.*.log`) for this process (T14605) through core's
  * `startProjectFileLogger`, which reports its own failures on stderr.
@@ -978,22 +966,16 @@ async function maybeSpawnCensus(command: string | undefined): Promise<void> {
   }
 }
 
+/** Run the T310 migration check and salt validation. Startup never sweeps legacy paths. */
 export async function runStartupMaintenance(): Promise<void> {
   // Narrow CORE modules, never the `@cleocode/core/internal` barrel (T13126):
   // this runs before every real command, read verbs included.
   const [
-    {
-      detectAndRemoveLegacyGlobalFiles,
-      detectAndRemoveStrayProjectNexus,
-      isCleanupMarkerSet,
-      setCleanupMarker,
-    },
     { getGlobalSalt, validateGlobalSalt },
     { getLogger },
     { getProjectRoot, isMissingProjectError },
     { migrateSignaldockToConduit, needsSignaldockToConduitMigration },
   ] = await Promise.all([
-    import('@cleocode/core/store/cleanup-legacy'),
     import('@cleocode/core/store/global-salt'),
     import('@cleocode/core/logger'),
     import('@cleocode/core/project-scope'),
@@ -1001,47 +983,7 @@ export async function runStartupMaintenance(): Promise<void> {
   ]);
 
   // ---------------------------------------------------------------------------
-  // One-shot legacy cleanup gated by a per-version marker file (T9028).
-  //
-  // detectAndRemoveLegacyGlobalFiles + detectAndRemoveStrayProjectNexus perform
-  // stat() calls on every invocation even when there is nothing left to clean.
-  // The marker file ~/.cleo/.cleanup-{version}-{projectHash} lets us skip both
-  // functions entirely after the first successful sweep per code version.
-  //
-  // New releases get a new marker name → sweep re-runs exactly once on upgrade.
-  // ---------------------------------------------------------------------------
-  let projectRootForCleanup = '';
-  try {
-    projectRootForCleanup = getProjectRoot();
-  } catch {
-    // E_NO_PROJECT: global command with no project context — use empty string
-    // (produces a stable hash that covers the global-only cleanup path).
-  }
-
-  if (!isCleanupMarkerSet(CLI_VERSION, projectRootForCleanup)) {
-    // One-shot idempotent cleanup of legacy global-tier files (T304 / ADR-036).
-    try {
-      detectAndRemoveLegacyGlobalFiles();
-    } catch {
-      // Non-fatal: legacy cleanup must never break the CLI startup path.
-    }
-
-    // One-shot cleanup of stray project-tier nexus.db (T307 / ADR-036).
-    try {
-      if (projectRootForCleanup) {
-        detectAndRemoveStrayProjectNexus(projectRootForCleanup);
-      }
-    } catch {
-      // Non-fatal: stray-nexus cleanup must never break the CLI startup path.
-    }
-
-    // Mark this version + project as swept so subsequent invocations skip
-    // the stat()-heavy scan entirely.
-    setCleanupMarker(CLI_VERSION, projectRootForCleanup);
-  }
-
-  // ---------------------------------------------------------------------------
-  // T310 startup sequence (spec §4.6) — runs AFTER cleanups and BEFORE any DB
+  // T310 startup sequence (spec §4.6) runs before any DB
   // accessor is called so the first command sees the new topology. All steps
   // are non-fatal: errors are logged and CLI continues normally.
   // ---------------------------------------------------------------------------
