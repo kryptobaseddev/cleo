@@ -458,7 +458,7 @@ function akbProblemIn(scope: string): string {
  * @task T16792
  */
 export async function unusedAkbSetting(scope: 'project' | 'global'): Promise<string | undefined> {
-  const { hasAkbEngine } = await import('./memory/pilot/akb-engine.js');
+  const { hasAkbEngine } = await import('./memory/pilot/akb-engine-file.js');
   return hasAkbEngine() ? undefined : akbProblemIn(scope);
 }
 
@@ -474,7 +474,7 @@ async function memoryBackendOf(
   return {
     backend,
     names: MEMORY_BACKEND_NAMES.map((name) => `"${name}"`).join(', '),
-    runs: backend !== 'akb' || (await import('./memory/pilot/akb-engine.js')).hasAkbEngine(),
+    runs: backend !== 'akb' || (await import('./memory/pilot/akb-engine-file.js')).hasAkbEngine(),
   };
 }
 
