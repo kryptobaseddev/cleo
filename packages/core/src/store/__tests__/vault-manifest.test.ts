@@ -367,7 +367,7 @@ describe('emptyVaultTableHash', () => {
 });
 
 describe('carryMachineState', () => {
-  it('names the tables whose snapshot rows are not taken over, and which hold work (T16875)', () => {
+  it('names the tables whose snapshot rows are not taken over (T16875)', () => {
     const staged = projectDb('staged-left-out');
     const db = new DatabaseSync(staged);
     db.exec(`CREATE TABLE tasks_goal (id TEXT PRIMARY KEY); INSERT INTO tasks_goal VALUES ('a'), ('b');
@@ -379,8 +379,8 @@ describe('carryMachineState', () => {
     const { leftOut } = carryMachineState(staged, null, 'project');
     expect(count('tasks_goal')).toBe(0);
     db.close();
-    expect(leftOut).toContainEqual({ table: 'tasks_goal', rows: 2, work: true });
-    expect(leftOut).toContainEqual({ table: '_sync_replica', rows: replicas, work: false });
+    expect(leftOut).toContainEqual({ table: 'tasks_goal', rows: 2 });
+    expect(leftOut).toContainEqual({ table: '_sync_replica', rows: replicas });
     // A table without rows lost nothing, and a portable one came along.
     expect(leftOut.map((x) => x.table)).not.toContain('tasks_goal_file');
     expect(leftOut.map((x) => x.table)).not.toContain('tasks_tasks');

@@ -723,8 +723,6 @@ export interface VaultLeftOutTable {
   table: string;
   /** Rows the snapshot had in it. */
   rows: number;
-  /** Somebody's work ({@link isDeviceOnlyTable}), not only the state of one computer. */
-  work: boolean;
 }
 
 /** What {@link carryMachineState} carried into the staged snapshot. */
@@ -928,7 +926,7 @@ export function carryMachineState(
       if (rows > 0) out.lost.push({ table, rows, remedy: credentialRemedy(table) });
     };
     const leaveOut = (table: string, rows: number) => {
-      if (rows > 0) out.leftOut.push({ table, rows, work: isDeviceOnlyTable(table) });
+      if (rows > 0) out.leftOut.push({ table, rows });
     };
     const countOf = (table: string) =>
       Number(
@@ -1086,6 +1084,7 @@ export function carryMachineState(
             const liveRows = liveRowsOf(credentialCols);
             if (c.class === 'portable-secret' && liveTables.has(t) && sameShape) {
               // No key to match rows by: this machine's secrets are kept whole.
+              leaveOut(t, countOf(t));
               replaceWhole(liveRows);
               continue;
             }
