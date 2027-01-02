@@ -1,0 +1,36 @@
+==================
+escape that only a tag can read
+==================
+
+a = String.raw`\u \x`;
+
+---
+
+(program
+  (expression_statement
+    (assignment_expression
+      (identifier)
+      (call_expression
+        (member_expression
+          (identifier)
+          (property_identifier))
+        (template_string
+          (escape_sequence)
+          (string_fragment)
+          (escape_sequence))))))
+
+==================
+valid escape
+==================
+
+a = `\u0041\x41`;
+
+---
+
+(program
+  (expression_statement
+    (assignment_expression
+      (identifier)
+      (template_string
+        (escape_sequence)
+        (escape_sequence)))))

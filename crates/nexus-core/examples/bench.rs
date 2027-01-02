@@ -1,0 +1,192 @@
+//! Scans a folder and prints one JSON object with sizes, times and memory.
+//!
+//! `cargo run --release -p nexus-core --example bench -- <folder> [threads]`
+//!
+//! It scans three times without a cache. The first time also pays for files the
+//! system has not in memory yet, so speeds are taken from the fastest. Two more
+//! scans use the cache and show what a run costs when nothing changed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::path::Path;
+use std::time::Instant;
+
+use nexus_core::{Cache, FileStatus, ScanOptions, ScanResult, Words, scan};
+
+type Counts = BTreeMap<String, usize>;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut arguments = std::env::args().skip(1);
+    let root = arguments.next().ok_or("usage: bench <folder> [threads]")?;
+    let threads = arguments.next().map_or(Ok(0), |text| text.parse())?;
+    let root = Path::new(&root);
+
+    let options = ScanOptions {
+        threads,
+        ..ScanOptions::default()
+    };
+    let (mut first, first_ms) = timed(root, &options)?;
+    let peak = peak_memory();
+    let mut full_ms = vec![first_ms];
+    for _ in 0..2 {
+        full_ms.push(timed(root, &options)?.1);
+    }
+    let best_ms = full_ms.iter().copied().fold(f64::INFINITY, f64::min);
+    let parsed = first.files.iter().filter(|file| file.facts.is_some());
+    let source_bytes: u64 = parsed.map(|file| file.size).sum();
+    let per_second = |bytes: u64| (bytes as f64 / best_ms * 1000.0).round();
+    let mut cache = Cache::default();
+    let entries = std::mem::take(&mut first.cache_update);
+    let cache_bytes: usize = entries.iter().map(|entry| entry.payload.len()).sum();
+    cache.update(entries);
+
+    let options = ScanOptions {
+        cache: Some(&cache),
+        ..options
+    };
+    let (second, second_ms) = timed(root, &options)?;
+    let trusting = ScanOptions {
+        trust_times: true,
+        ..options
+    };
+    let (_, trusting_ms) = timed(root, &trusting)?;
+
+    let count = |status| {
+        first
+            .files
+            .iter()
+            .filter(|file| file.status == status)
+            .count()
+    };
+    let failures: Vec<String> = first
+        .files
+        .iter()
+        .filter(|file| file.status == FileStatus::Failed)
+        .map(|file| format!("{}: {}", file.path, file.reason.as_deref().unwrap_or("")))
+        .collect();
+    let cores = std::thread::available_parallelism()?.get();
+    let (references, symbols) = by_kind(&first)?;
+    let answers = answers(&first);
+    let report = serde_json::json!({
+        "files": first.summary.files,
+        "bytes": first.summary.bytes,
+        "symbols": first.summary.symbols,
+        "references": first.summary.references,
+                "referencesByKind": references,
+        "symbolsByKind": symbols,
+        "answersByRole": answers,
+        "leftOut": first.left_out.len(),
+        "analyzed": count(FileStatus::Analyzed),
+        "unsupported": count(FileStatus::Unsupported),
+        "oversized": count(FileStatus::Oversized),
+        "failed": count(FileStatus::Failed),
+        "failures": failures,
+        "partlyRead": first.summary.partly_read,
+        "fullMs": full_ms,
+        "sourceBytes": source_bytes,
+        "bytesPerSecond": per_second(first.summary.bytes),
+        "sourceBytesPerSecond": per_second(source_bytes),
+        "unchangedMs": second_ms,
+        "unchangedTrustingTimesMs": trusting_ms,
+        "reused": second.summary.reused,
+        "sameResult": first.files == second.files,
+        "cacheBytes": cache_bytes,
+        "peakMemoryBytes": peak,
+        "threads": if threads == 0 { cores } else { threads },
+        "cores": cores,
+    });
+    println!("{report:#}");
+    Ok(())
+}
+
+fn timed(root: &Path, options: &ScanOptions<'_>) -> Result<(ScanResult, f64), Box<dyn Error>> {
+    let start = Instant::now();
+    let result = scan(root, options)?;
+    Ok((result, start.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Counts references and symbols by kind. It goes through JSON, so that the same
+/// program can count what another version of the crate found.
+fn by_kind(result: &ScanResult) -> Result<(Counts, Counts), Box<dyn Error>> {
+    let (mut references, mut symbols) = (Counts::new(), Counts::new());
+    for facts in result.files.iter().filter_map(|file| file.facts.as_ref()) {
+        let facts = serde_json::to_value(facts)?;
+        for name in ["imports", "heritage", "calls", "accesses", "typeUses"] {
+            let list = facts[name].as_array();
+            *references.entry(name.to_owned()).or_default() += list.map_or(0, Vec::len);
+        }
+        let list = facts["sql"]["references"].as_array();
+        *references.entry("sql".to_owned()).or_default() += list.map_or(0, Vec::len);
+        for (name, counts) in [("symbols", &mut symbols), ("typeUses", &mut references)] {
+            for one in facts[name].as_array().into_iter().flatten() {
+                let kind = one["kind"].as_str().unwrap_or("?");
+                let kind = if name == "symbols" {
+                    kind.to_owned()
+                } else {
+                    format!("type {kind}")
+                };
+                *counts.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    Ok((references, symbols))
+}
+
+/// Counts by role how many files can still say that a name is not in them, and
+/// how many of 2,000 names of this project any of the others may hold.
+fn answers(result: &ScanResult) -> serde_json::Value {
+    let names: BTreeSet<&str> = result
+        .files
+        .iter()
+        .filter_map(|file| file.facts.as_ref())
+        .flat_map(|facts| facts.symbols.iter().map(|one| facts.name(one.name)))
+        .filter(|name| !name.starts_with('<'))
+        .collect();
+    let step = (names.len() / 2_000).max(1);
+    let names: Vec<&str> = names.into_iter().step_by(step).collect();
+    let mut roles: BTreeMap<String, Vec<&Words>> = BTreeMap::new();
+    for file in &result.files {
+        let role = format!("{:?}", file.capabilities.role);
+        roles.entry(role).or_default().push(&file.words);
+    }
+    let of_role = |words: Vec<&Words>| {
+        let complete = words.iter().filter(|one| ***one == Words::Complete).count();
+        let unknown = words.iter().filter(|one| ***one == Words::Unknown).count();
+        let listed: Vec<&Words> = words
+            .iter()
+            .copied()
+            .filter(|one| matches!(one, Words::Listed(_)))
+            .collect();
+        let held = names
+            .iter()
+            .filter(|name| listed.iter().any(|one| one.may_hold(name)))
+            .count();
+        serde_json::json!({
+            "files": words.len(),
+            "readWhole": complete,
+            "wordsKnown": listed.len(),
+            "unknown": unknown,
+            "namesAsked": names.len(),
+            "namesThatMayBeHeld": held,
+        })
+    };
+    roles
+        .into_iter()
+        .map(|(role, words)| (role, of_role(words)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// Highest memory of this process so far. Only Linux says it without a library.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    line.trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|size| size * 1024)
+}
