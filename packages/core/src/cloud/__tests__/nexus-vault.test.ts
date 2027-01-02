@@ -2101,6 +2101,66 @@ describe('cloud vault push (lineage, regression rule)', () => {
 });
 
 describe('cloud vault restore and verify across two devices', () => {
+  it('a file that became a login leaves the next snapshot, is named in push and status, and a pull leaves it alone (T16873)', async () => {
+    const { a } = await twoMachines();
+    const link = path.join(a.root, '.cleo', 'copied', 'link.json');
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.writeFileSync(link, '{}');
+    await on(a, () => pushNexusVault(vopts(a)));
+    const login = JSON.stringify({ accessToken: 'LOGIN-VALUE-4c1d9e77a0b2' });
+    fs.writeFileSync(link, login);
+
+    const named = (r: { warnings: readonly CloudWarning[] }) =>
+      r.warnings.filter((w) => w.code === 'W_NEXUS_VAULT_LOGINS_LEFT_OUT').map((w) => w.message);
+    expect(named(await on(a, () => nexusVaultStatus(vopts(a))))).toEqual([
+      expect.stringContaining('copied/link.json'),
+    ]);
+    // It is no change of this store, so a pull goes on and keeps it.
+    await on(a, () => restoreNexusVault(vopts(a, { mode: 'pull' })));
+    expect(fs.readFileSync(link, 'utf8')).toBe(login);
+
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");
+    const pushed = await on(a, () => pushNexusVault(vopts(a)));
+    expect(pushed.status).toBe('pushed');
+    expect(named(pushed)).toHaveLength(1);
+    expect(named(pushed)[0]).not.toContain('LOGIN-VALUE');
+    const { dir } = await unpackHead(a, 'after-login');
+    const names = fs.readdirSync(dir, { recursive: true }).map(String);
+    expect(names.filter((n) => n.endsWith('copied/link.json'))).toEqual([]);
+    expect(fs.readFileSync(link, 'utf8')).toBe(login);
+  });
+
+  it('a login file is in no snapshot, and one of an older CLEO is never placed (T16873)', async () => {
+    const { a, b } = await twoMachines();
+    const at = (m: Machine, rel: string) => path.join(m.root, '.cleo', rel);
+    fs.mkdirSync(at(a, 'copied'), { recursive: true });
+    fs.writeFileSync(at(a, 'copied/.env.local'), 'PIN=old-login');
+    fs.writeFileSync(at(a, 'copied/readme.md'), 'kept');
+    // An older CLEO had no rule for it.
+    const rules = PROJECT_SHARED_RULES as { secretRemedy: (relPath: string) => string | null };
+    const now = rules.secretRemedy;
+    rules.secretRemedy = () => null;
+    try {
+      await on(a, () => pushNexusVault(vopts(a)));
+    } finally {
+      rules.secretRemedy = now;
+    }
+    const old = fs.readdirSync((await unpackHead(a, 'old')).dir, { recursive: true }).map(String);
+    expect(old.some((n) => n.endsWith('.env.local'))).toBe(true);
+    await restoreOntoB(b);
+    expect(fs.existsSync(at(b, 'copied/readme.md'))).toBe(true);
+    expect(fs.existsSync(at(b, 'copied/.env.local'))).toBe(false);
+
+    // The next snapshot of the same device has it no more, and its own copy stays.
+    exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");
+    expect((await on(a, () => pushNexusVault(vopts(a)))).status).toBe('pushed');
+    const { dir } = await unpackHead(a, 'new');
+    const names = fs.readdirSync(dir, { recursive: true }).map(String);
+    expect(names.filter((n) => n.endsWith('.env.local'))).toEqual([]);
+    expect(names.some((n) => n.endsWith('copied/readme.md'))).toBe(true);
+    expect(fs.readFileSync(at(a, 'copied/.env.local'), 'utf8')).toBe('PIN=old-login');
+  });
+
   it('c: a new machine restores the project and verifies it matches', async () => {
     const { a, b } = await twoMachines();
     exec(a, "INSERT INTO tasks_tasks (id, title) VALUES ('T100', 'new')");

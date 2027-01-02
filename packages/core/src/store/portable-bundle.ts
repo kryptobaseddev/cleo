@@ -88,6 +88,7 @@ import {
   type SnapshotRowFilter,
   scanSection,
   sha256File,
+  strayLogins,
   vacuumSnapshot,
 } from './portable-bundle-scan.js';
 import { type SealedCredentialCell, writeSealedCredentials } from './vault-manifest.js';
@@ -116,6 +117,7 @@ export type PortableBundleErrorCode =
   | 'E_TARGET_AMBIGUOUS'
   | 'E_RESTORE_MISMATCH'
   | 'E_REDACTION_FAILED'
+  | 'E_LOGIN_IN_NEEDED_FILE'
   | 'E_PROJECT_STORE_UNAVAILABLE';
 
 /**
@@ -137,6 +139,7 @@ export const PORTABLE_BUNDLE_EXIT_CODES: Readonly<Record<PortableBundleErrorCode
   E_TARGET_AMBIGUOUS: ExitCode.INVALID_INPUT,
   E_RESTORE_MISMATCH: ExitCode.CHECKSUM_MISMATCH,
   E_REDACTION_FAILED: ExitCode.GENERAL_ERROR,
+  E_LOGIN_IN_NEEDED_FILE: ExitCode.VALIDATION_ERROR,
 };
 
 /**
@@ -473,6 +476,17 @@ async function stageSection(
   gitTracked: ReadonlySet<string> | null = null,
 ): Promise<PortableSectionBase> {
   const scan = scanSection(root, rules, state.skipAbsolute);
+  const logins = strayLogins(scan);
+  if (!state.sharesIdentity) {
+    // A local safety copy stays here, and undoing a restore needs every file (T16873).
+    scan.files.push(...logins.byContent);
+    scan.secrets = scan.secrets.filter((s) => !logins.byContent.includes(s.relPath));
+  } else if (!state.includeSecrets && logins.needed.length > 0) {
+    throw new PortableBundleError(
+      'E_LOGIN_IN_NEEDED_FILE',
+      `Nothing was written: ${logins.needed.join(', ')} in ${root} holds a login, and a restore needs that file. Move the login to the credential store (\`cleo auth migrate-project-secrets\` for a project), then try again.`,
+    );
+  }
   const section: PortableSectionBase = {
     originalRoot: root,
     bundlePrefix: prefix,

@@ -129,6 +129,7 @@ import {
   type SectionScan,
   scanSection,
   sha256File,
+  strayLogins,
 } from '../store/portable-bundle-scan.js';
 import { holdRestoreMarker, type RestoreMarkerHold } from '../store/restore-marker.js';
 import { ROW_IDENTITY_EXEMPT } from '../store/row-identity-registry.js';
@@ -360,9 +361,28 @@ function machineLocalFile(relPath: string): 'keep' | 'skip' | null {
 /** A plain file outside the vault's hashed inventory ({@link machineLocalFile}). */
 const inventoryExcluded = (relPath: string): boolean => machineLocalFile(relPath) !== null;
 
-/** Whether a path of this store's section never leaves the device (T16694). */
+/**
+ * Whether no snapshot of this CLEO carries a path of this store's section: a goal folder (T16694),
+ * a login file (T16873). One that an older CLEO put in a snapshot is never placed.
+ */
 const staysHere = (t: VaultTarget, relPath: string): boolean =>
-  t.scope === 'project' && isDeviceOnlyPath(relPath);
+  leftOutByRules(relPath, sectionRules(t));
+
+/** The login files of this store's section that no snapshot carries although CLEO did not write them. */
+const loginsHere = (t: VaultTarget): ReadonlySet<string> =>
+  fs.existsSync(t.dbPath) ? new Set(strayLogins(sectionScan(t).scan).all) : new Set();
+
+/** Names, short, the login files a snapshot leaves out (T16873); nothing when there are none. */
+function loginsLeftOut(t: VaultTarget): CloudWarning[] {
+  const paths = [...loginsHere(t)].sort();
+  if (paths.length === 0) return [];
+  return [
+    {
+      code: 'W_NEXUS_VAULT_LOGINS_LEFT_OUT',
+      message: `${paths.length} file(s) of ${t.scope === 'global' ? 'the system folder' : '.cleo/'} look like a login and are in no snapshot: ${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}. They stay on this computer.`,
+    },
+  ];
+}
 
 /** Options shared by the vault commands. */
 export interface NexusVaultCommandOptions extends NexusVaultOptions {
@@ -634,10 +654,12 @@ function snapshotsOwn(
 ): string[] {
   const marked = new Set(syncedMarks(t, synced));
   const rules = sectionRules(t);
+  const logins = loginsHere(t);
   return paths.filter(
     (p) =>
       !inventoryExcluded(p) &&
       !leftOutByRules(p, rules) &&
+      !logins.has(p) &&
       !(git.mode !== 'none' && (git.tracked.has(p) || marked.has(p))),
   );
 }
@@ -1421,8 +1443,11 @@ function fileChangesSinceSync(
   if (git.mode === 'unknown' || recorded === undefined) return null;
   const marked = new Set(syncedMarks(t, synced));
   // An older CLEO recorded the goal folders too (T16694).
+  const logins = loginsHere(t);
   const skip = (p: string) =>
-    staysHere(t, p) || (git.mode === 'known' && (git.tracked.has(p) || marked.has(p)));
+    staysHere(t, p) ||
+    logins.has(p) ||
+    (git.mode === 'known' && (git.tracked.has(p) || marked.has(p)));
   const out = new Set<string>();
   for (const [p, digest] of local) {
     if (!skip(p) && recorded[p] !== digest.slice(0, SYNC_FILE_DIGEST_LENGTH)) out.add(p);
@@ -2436,6 +2461,7 @@ async function pushJournalCheckpoint(
     }
     const git = gitTracking(t);
     if (git.mode === 'unknown' && attempt === 0) warnings.push(gitUnknownWarning(t));
+    if (attempt === 0) warnings.push(...loginsLeftOut(t));
     const work = tempDir('cleo-vault-push-');
     try {
       type Taken = {
@@ -2836,6 +2862,7 @@ async function pushNexusVaultImpl(
 
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
+  warnings.push(...loginsLeftOut(t));
   const work = tempDir('cleo-vault-push-');
   try {
     const { bundlePath, vault, gitTracked, files, dbPath } = await exportAndRead(
@@ -3466,6 +3493,7 @@ async function enableSyncPushImpl(
   }
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
+  warnings.push(...loginsLeftOut(t));
 
   // A resumed cut is checked against its saved archive, not the current
   // project. Refuse before acquiring the writer lease or creating a new cut.
@@ -5258,10 +5286,12 @@ async function pullVaultOnlyEntries(a: {
       removed,
     }).other;
     const broughtBack = known.filter((p) => staged.files.has(p) && !isHere(p) && !removed.has(p));
+    const logins = loginsHere(t);
     // Never-synced local copies stay (T13020); machine-local and git-tracked paths are never placed (T13005, T13019).
     const placeable = (rel: string, gitTracked: boolean): boolean =>
       machineLocalFile(rel) === null &&
       !staysHere(t, rel) &&
+      !logins.has(rel) &&
       git.mode !== 'unknown' &&
       !(git.mode !== 'none' && (gitTracked || git.tracked.has(rel))) &&
       // What a CLEO command removed here on purpose stays away (T16798).
@@ -5601,8 +5631,9 @@ async function restoreNexusVaultImpl(
     const snapshotFiles = new Map<string, string>();
     // Never-synced local files kept in place of the snapshot's copies (T13020).
     const keptUnsynced: string[] = [];
+    const logins = loginsHere(t);
     const placement = (rel: string): 'keep' | 'skip' | null => {
-      const own = staysHere(t, rel) ? 'skip' : machineLocalFile(rel);
+      const own = staysHere(t, rel) || logins.has(rel) ? 'skip' : machineLocalFile(rel);
       if (own !== null) return own;
       if (git.mode !== 'none' && (snapshotTracked.has(rel) || git.tracked.has(rel))) return 'skip';
       return git.mode === 'unknown' || keepUnsynced ? 'keep' : null;
@@ -5858,6 +5889,7 @@ async function nexusVaultStatusImpl(
   const last = synced ? trusted.find((c) => c.checkpointId === synced.lastCheckpointId) : undefined;
   const git = gitTracking(t);
   if (git.mode === 'unknown') warnings.push(gitUnknownWarning(t));
+  warnings.push(...loginsLeftOut(t));
   const local = await localManifest(t, git, untrackedComparison(t, git, synced), last?.manifest);
   const pendingChanges: CloudVaultTableDiff[] =
     local && last

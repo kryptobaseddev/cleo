@@ -112,6 +112,28 @@ const AUDIT_SECRET_REL = 'audit/.audit-secret';
 const AUDIT_SECRET_REMEDY =
   'Docs audit checkpoint key (HMAC). Without it, the next read or write of the docs audit trail mints a new key, and checkpoints written under the old key no longer verify on this machine.';
 
+const LOGIN_FILE_REMEDY =
+  'Login file of a program or a copied checkout. Put it back by hand on the target machine.';
+
+const CONFIG_COPY_REMEDY =
+  'Copy of a config.json from before its API keys moved to the credential store; it can still hold them.';
+
+/**
+ * What a file is when its name alone says that it holds a login, at any depth (T16873): an
+ * environment file, a token, an audit key in a copied project folder, or an old copy of a
+ * `config.json`. It is left out and listed, and never stops a copy.
+ */
+function namedLoginRemedy(relPath: string): string | null {
+  const name = path.posix.basename(relPath);
+  if (name === '.audit-secret') return AUDIT_SECRET_REMEDY;
+  if (/^config\.json\..*bak/.test(name)) return CONFIG_COPY_REMEDY;
+  return /^\.env($|\.(?!(example|sample|template)$))|\.(env|token)$|^cookies\.txt$|^\.netrc$/.test(
+    name,
+  )
+    ? LOGIN_FILE_REMEDY
+    : null;
+}
+
 /** Walk rules for a project `.cleo/` directory; what leaves the device takes {@link PROJECT_SHARED_RULES}. */
 export const PROJECT_SECTION_RULES: SectionRules = {
   excludedDirs: {
@@ -120,6 +142,8 @@ export const PROJECT_SECTION_RULES: SectionRules = {
     cache: 'cache (regenerable)',
     logs: 'logs (machine-local)',
     locks: 'lock directory (machine-local runtime state)',
+    'review-secrets':
+      'one-time secrets of reviewer sessions; never exported, even encrypted (T16873)',
   },
   excludedDirNamesAnywhere: {
     worktrees: 'git worktrees (recreated per machine)',
@@ -131,7 +155,7 @@ export const PROJECT_SECTION_RULES: SectionRules = {
       ? IDENTITY_REMEDY
       : relPath === AUDIT_SECRET_REL
         ? AUDIT_SECRET_REMEDY
-        : null,
+        : namedLoginRemedy(relPath),
 };
 
 /** Folders of a project's `.cleo/` that never leave the device (T16694): goals with their evidence. */
@@ -249,13 +273,18 @@ export const GLOBAL_HOME_RULES: SectionRules = {
     // store last synced, and the signer trust this machine learned.
     'nexus-vault.json':
       'cloud vault state; machine-local (which snapshot each store on this machine last synced)',
+    // The refresh token changes at each use: a second copy ends the login of the first (T16873).
+    'nexus-harness-tokens.json':
+      'login of the agent directory; never exported, even encrypted. Run `cleo agents login` on the target machine',
+    'gateway.token':
+      'token of the local CLEO daemon; never exported, even encrypted. The daemon writes a new one',
   },
   secretRemedy: (relPath) => {
     const explicit = GLOBAL_SECRETS[relPath];
     if (explicit !== undefined) return explicit;
     return !relPath.includes('/') && SECRET_BASENAME_PATTERN.test(relPath)
       ? `Credential-like file "${relPath}". Recreate it on the target machine.`
-      : null;
+      : namedLoginRemedy(relPath);
   },
 };
 
@@ -269,8 +298,111 @@ export const CONFIG_HOME_RULES: SectionRules = {
   secretRemedy: (relPath) =>
     relPath.startsWith('auth/') || (!relPath.includes('/') && SECRET_BASENAME_PATTERN.test(relPath))
       ? `Provider authentication material "${relPath}". Re-run the provider login.`
-      : null,
+      : namedLoginRemedy(relPath),
 };
+
+// ---------------------------------------------------------------------------
+// Files whose content is a login (T16873)
+// ---------------------------------------------------------------------------
+
+const LOGIN_TEXT_REMEDY =
+  'File that looks like a login by its content and is in no rule. Put it back by hand on the target machine.';
+
+/** Files a restore cannot do without: one that holds a login stops the copy instead of staying out. */
+const NEEDED_FOR_RESTORE: ReadonlySet<string> = new Set([
+  'config.json',
+  'project.json',
+  'project-id',
+  'project-info.json',
+  'project-context.json',
+]);
+
+/** Login files are small; a larger file is not read for this check. */
+const LOGIN_FILE_MAX_BYTES = 64 * 1024;
+
+/** Folders of document texts, named by their hash. A document may show what a login looks like. */
+const DOCUMENT_TEXT_DIRS = /^(attachments|blobs)\//;
+
+/** A field or variable that holds a login: `accessToken`, `API_KEY`, `client_secret`, `password`. */
+const LOGIN_FIELD = /(^|[_-])(token|api[_-]?key|access[_-]?key|private[_-]?key|secret|password)$/i;
+
+/** A value as a login has it: one long word, not a reference such as `${NAME}`. */
+const LOGIN_VALUE = /^(?!\$)\S{16,}$/;
+
+const isLoginField = (name: string, value: string): boolean =>
+  LOGIN_FIELD.test(name.replace(/([a-z0-9])([A-Z])/g, '$1_$2')) && LOGIN_VALUE.test(value);
+
+/** Whether the text of a small file is a login: a private key, a JSON or an environment file with one. */
+function holdsLogin(text: string): boolean {
+  const body = text.trim();
+  if (/^-----BEGIN [A-Z ]*PRIVATE KEY/.test(body)) return true;
+  if (body.startsWith('{') || body.startsWith('[')) {
+    let found = false;
+    try {
+      JSON.parse(body, (key, value) => {
+        if (typeof value === 'string' && isLoginField(key, value)) found = true;
+        return value;
+      });
+    } catch {
+      return false;
+    }
+    return found;
+  }
+  // `.npmrc`: `//registry.example/:_authToken=<value>`
+  if (/:_(authToken|password)\s*=\s*(?!\$)\S/.test(body)) return true;
+  const lines = body.split(/\r?\n/).filter((line) => line.trim() !== '' && !/^\s*#/.test(line));
+  const pairs = lines.map((line) => /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line));
+  return (
+    pairs.every((pair) => pair !== null) &&
+    pairs.some((pair) =>
+      isLoginField(pair?.[1] ?? '', (pair?.[2] ?? '').replace(/^["']|["']$/g, '')),
+    )
+  );
+}
+
+/** What {@link looksLikeLogin} found, by path, size and time: one push walks a root several times. */
+const judged = new Map<string, boolean>();
+
+function looksLikeLogin(abs: string, relPath: string): boolean {
+  if (DOCUMENT_TEXT_DIRS.test(relPath)) return false;
+  const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+  if (!stat || stat.size === 0 || stat.size > LOGIN_FILE_MAX_BYTES) return false;
+  const key = `${abs}\n${stat.size}\n${stat.mtimeMs}`;
+  let login = judged.get(key);
+  if (login === undefined) {
+    try {
+      login = holdsLogin(fs.readFileSync(abs, 'utf8'));
+    } catch {
+      return false; // unreadable: the copy of it fails by name
+    }
+    judged.set(key, login);
+  }
+  return login;
+}
+
+/**
+ * The login files of a scan that lie where CLEO keeps none (T16873): an `.env` in a copied
+ * checkout, or a file whose content is a login.
+ *
+ * @param scan - The scan.
+ * @returns `all` of them; `byContent`, those no rule names; and `needed`, those of `byContent` that
+ *   a restore cannot do without. Paths only.
+ * @task T16873
+ */
+export function strayLogins(scan: SectionScan): {
+  all: string[];
+  byContent: string[];
+  needed: string[];
+} {
+  const paths = (...remedies: string[]) =>
+    scan.secrets.filter((s) => remedies.includes(s.remedy)).map((s) => s.relPath);
+  const byContent = paths(LOGIN_TEXT_REMEDY);
+  return {
+    all: paths(LOGIN_FILE_REMEDY, LOGIN_TEXT_REMEDY),
+    byContent,
+    needed: byContent.filter((relPath) => NEEDED_FOR_RESTORE.has(relPath)),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Walk
@@ -464,6 +596,7 @@ function classifyFile(
   const remedy = rules.secretRemedy(relPath);
   if (remedy !== null) scan.secrets.push({ relPath, remedy });
   else if (isSqliteFile(abs)) scan.sqlite.push(relPath);
+  else if (looksLikeLogin(abs, relPath)) scan.secrets.push({ relPath, remedy: LOGIN_TEXT_REMEDY });
   else scan.files.push(relPath);
 }
 
