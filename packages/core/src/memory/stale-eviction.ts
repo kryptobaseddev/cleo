@@ -23,7 +23,11 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { writeJsonFileAtomic } from '../store/file-utils.js';
-import { evictMemoriesNative, type MemoryEvictionImage } from '../store/memory-accessor.js';
+import {
+  evictMemoriesNative,
+  type MemoryEvictionImage,
+  type PatternKeeperImage,
+} from '../store/memory-accessor.js';
 import { typedAll } from '../store/typed-query.js';
 
 /** Most rows one pass evicts in one step. */
@@ -80,8 +84,18 @@ const receiptSchema = z.object({
       table: z.enum(['brain_observations', 'brain_learnings', 'brain_patterns']),
       id: z.string(),
       updatedAt: z.string().nullable(),
+      into: z.object({ id: z.string(), count: z.number() }).optional(),
     }),
   ),
+  keepers: z
+    .array(
+      z.object({
+        id: z.string(),
+        lastSeenBefore: z.string().nullable(),
+        lastSeenAfter: z.string(),
+      }),
+    )
+    .optional(),
 });
 
 /** Durable record of one eviction run, written before its first change. */
@@ -104,6 +118,56 @@ export function parseEvictionReceipt(json: unknown): MemoryEvictionReceipt | nul
 
 /** `YYYY-MM-DD HH:MM:SS.mmm`: with milliseconds, so a rollback matches this run only. */
 const stamp = (ms: number): string => new Date(ms).toISOString().replace('T', ' ').slice(0, 23);
+
+/**
+ * End memories under a receipt that is written before the first change, so a run that is killed in
+ * between can still be taken back (`cleo memory supersede-rollback`).
+ *
+ * @param nativeDb - The project brain handle.
+ * @param projectRoot - Project whose backups folder takes the receipt.
+ * @param step - Names the receipt file.
+ * @param images - The rows to end, as they are now.
+ * @param keepers - The patterns that equal ones are folded into.
+ * @returns `table:id` of the rows that changed, their `invalid_at`, and the receipt.
+ * @example
+ * ```ts
+ * const { changed } = evictWithReceipt(nativeDb, root, 'evict-short', rows);
+ * ```
+ */
+export function evictWithReceipt(
+  nativeDb: DatabaseSync,
+  projectRoot: string,
+  step: string,
+  images: readonly MemoryEvictionImage[],
+  keepers?: PatternKeeperImage[],
+): { changed: Set<string>; evictedAt: string; receiptPath: string } {
+  const evictedAt = stamp(Date.now());
+  const receiptPath = join(
+    projectRoot,
+    '.cleo',
+    'backups',
+    'brain-supersede',
+    `${step}-${evictedAt.replace(/[:. ]/g, '-')}.json`,
+  );
+  const receipt: MemoryEvictionReceipt = {
+    version: 1,
+    kind: 'evict',
+    evictedAt,
+    status: 'started',
+    rows: images.map(({ table, id, updatedAt, into }) => ({
+      table,
+      id,
+      updatedAt,
+      ...(into && { into }),
+    })),
+    ...(keepers && { keepers }),
+  };
+  mkdirSync(dirname(receiptPath), { recursive: true });
+  writeJsonFileAtomic(receiptPath, receipt);
+  const changed = new Set(evictMemoriesNative(nativeDb, receipt.rows, evictedAt, keepers));
+  writeJsonFileAtomic(receiptPath, { ...receipt, status: 'complete' });
+  return { changed, evictedAt, receiptPath };
+}
 
 /**
  * Evict stale low-quality memories of one tier, or list them.
@@ -175,26 +239,8 @@ export function evictStaleMemories(
     return { evicted: chosen.map(record), qualifying: found.length };
   }
 
-  const evictedAt = stamp(now);
-  const receiptPath = join(
-    projectRoot,
-    '.cleo',
-    'backups',
-    'brain-supersede',
-    `evict-${tier}-${evictedAt.replace(/[:. ]/g, '-')}.json`,
-  );
-  const receipt: MemoryEvictionReceipt = {
-    version: 1,
-    kind: 'evict',
-    evictedAt,
-    status: 'started',
-    rows: chosen.map(({ table, id, updatedAt }) => ({ table, id, updatedAt })),
-  };
-  mkdirSync(dirname(receiptPath), { recursive: true });
-  writeJsonFileAtomic(receiptPath, receipt);
-  const changed = new Set(evictMemoriesNative(nativeDb, receipt.rows, evictedAt));
+  const { changed, receiptPath } = evictWithReceipt(nativeDb, projectRoot, `evict-${tier}`, chosen);
   const evicted = chosen.filter(({ table, id }) => changed.has(`${table}:${id}`));
-  writeJsonFileAtomic(receiptPath, { ...receipt, status: 'complete' });
   return { evicted: evicted.map(record), qualifying: found.length, receiptPath };
 }
 

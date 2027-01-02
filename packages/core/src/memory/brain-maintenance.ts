@@ -25,6 +25,8 @@ import { runDeriverBatch } from '../deriver/consumer.js';
 import { getLogger } from '../logger.js';
 import { reconcileOrphanedRefs } from '../store/cross-db-cleanup.js';
 import { writeJsonFileAtomic } from '../store/file-utils.js';
+import type { MemoryEvictionImage } from '../store/memory-accessor.js';
+import { typedAll } from '../store/typed-query.js';
 import { applyTemporalDecay, consolidateMemories, runTierPromotion } from './brain-lifecycle.js';
 import { populateEmbeddings } from './brain-retrieval.js';
 import type { PruneStaleHistoryResult } from './brain-stdp.js';
@@ -131,14 +133,16 @@ export interface PruneSweepOptions {
 
 /**
  * Receipt of one applied {@link runPruneSweep}: every invalidated row id per
- * table and the `invalid_at` value written. A row is restored by clearing
- * `invalid_at` where it still equals {@link PruneSweepReceipt.invalidatedAt}.
+ * table and the `invalid_at` value written. `cleo memory supersede-rollback` takes the run back
+ * from the file at {@link PruneSweepReceipt.path}.
  */
 export interface PruneSweepReceipt {
   /** The `invalid_at` value written to every row of this run. */
   invalidatedAt: string;
   /** Invalidated row ids, keyed by table name. */
   ids: Record<string, string[]>;
+  /** The receipt file, written before the change; absent when nothing was invalidated. */
+  path?: string;
 }
 
 /**
@@ -279,7 +283,6 @@ export async function runPruneSweep(
   );
 
   const byTable: Record<string, number> = {};
-  let invalidated = 0;
   let wouldInvalidate = 0;
 
   const { getBrainDb, getBrainNativeDb } = await import('../store/memory-sqlite.js');
@@ -330,49 +333,45 @@ export async function runPruneSweep(
 
   // ---- Phase 2: invalidate with per-run cap (never DELETE, T13062) ----
 
-  const invalidatedAt = new Date().toISOString();
-  const ids: Record<string, string[]> = {};
-  let remaining = cap;
-  const actualByTable: Record<string, number> = {};
-
+  const images: MemoryEvictionImage[] = [];
   for (const { table, dateCol } of tables) {
-    const tableLimit = Math.min(byTable[table] ?? 0, remaining);
-    if (tableLimit <= 0) {
-      actualByTable[table] = 0;
-      continue;
-    }
-
     try {
-      const rows = nativeDb
-        .prepare(
-          `UPDATE ${table} SET invalid_at = ?
-           WHERE id IN (SELECT id FROM ${table} WHERE ${predicate(dateCol)} LIMIT ?)
-           RETURNING id`,
-        )
-        .all(invalidatedAt, tableLimit);
-      const changed = rows.flatMap((r) => (typeof r.id === 'string' ? [r.id] : []));
-      if (changed.length > 0) ids[table] = changed;
-      actualByTable[table] = changed.length;
-      invalidated += changed.length;
-      remaining -= changed.length;
+      images.push(
+        ...typedAll<Omit<MemoryEvictionImage, 'table'>>(
+          nativeDb.prepare(
+            `SELECT id, updated_at AS updatedAt FROM ${table} WHERE ${predicate(dateCol)} LIMIT ?`,
+          ),
+          Math.min(wouldInvalidate, cap - images.length),
+        ).map((row) => ({ ...row, table })),
+      );
     } catch {
       // best-effort: column may not exist in older schemas
-      actualByTable[table] = 0;
     }
+  }
+  const actualByTable: Record<string, number> = Object.fromEntries(
+    tables.map(({ table }) => [table, 0]),
+  );
+  const ids: Record<string, string[]> = {};
+  let invalidated = 0;
+  let receipt: PruneSweepReceipt = { invalidatedAt: new Date().toISOString(), ids };
+  if (images.length > 0) {
+    // T16866: the receipt is a file that is written before the change, as in the other steps.
+    const { evictWithReceipt } = await import('./stale-eviction.js');
+    const run = evictWithReceipt(nativeDb, projectRoot, 'prune-sweep', images);
+    for (const { table, id } of images) {
+      if (!run.changed.has(`${table}:${id}`)) continue;
+      ids[table] = [...(ids[table] ?? []), id];
+      actualByTable[table] = (actualByTable[table] ?? 0) + 1;
+      invalidated++;
+    }
+    receipt = { invalidatedAt: run.evictedAt, ids, path: run.receiptPath };
   }
 
   log.info(
     `[prune-sweep] step-9f: invalidated ${invalidated} entries (would-qualify=${wouldInvalidate}, cap=${cap})`,
   );
 
-  return {
-    invalidated,
-    wouldInvalidate,
-    dryRun,
-    cap,
-    byTable: actualByTable,
-    receipt: { invalidatedAt, ids },
-  };
+  return { invalidated, wouldInvalidate, dryRun, cap, byTable: actualByTable, receipt };
 }
 
 /**

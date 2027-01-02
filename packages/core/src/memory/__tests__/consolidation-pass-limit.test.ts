@@ -6,7 +6,7 @@
  * @task T16866
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,26 +28,26 @@ const ended = (): string[] =>
       .map((row) => `${table}:${row.id}`),
   );
 
+/** The receipt files, oldest first. */
+function receiptFiles(): string[] {
+  const dir = join(tempDir, '.cleo', 'backups', 'brain-supersede');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { recursive: true, encoding: 'utf8' })
+    .filter((name) => name.endsWith('.json'))
+    .map((name) => join(dir, name))
+    .sort((a, b) => statSync(a).mtimeMs - statSync(b).mtimeMs);
+}
+
 /** Every memory a receipt file names, as `table:id`. */
 function receipted(): string[] {
-  const dir = join(tempDir, '.cleo', 'backups', 'brain-supersede');
-  const files = existsSync(dir)
-    ? readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((name) =>
-        name.endsWith('.json'),
-      )
-    : [];
-  return files.flatMap((name) => {
+  return receiptFiles().flatMap((path) => {
     const receipt: {
       rows?: Array<{ table: string; id: string }>;
       applied?: Array<{ id: string }>;
-      ids?: Record<string, string[]>;
-    } = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    } = JSON.parse(readFileSync(path, 'utf8'));
     return [
       ...(receipt.rows ?? []).map(({ table, id }) => `${table}:${id}`),
       ...(receipt.applied ?? []).map(({ id }) => `brain_observations:${id}`),
-      ...Object.entries(receipt.ids ?? {}).flatMap(([table, ids]) =>
-        ids.map((id) => `${table}:${id}`),
-      ),
     ];
   });
 }
@@ -138,6 +138,64 @@ describe('one limit for a whole consolidation run (T16866)', () => {
         .prepare('SELECT id, occurrence_count AS n FROM brain_patterns WHERE invalid_at IS NULL')
         .all(),
     ).toEqual([{ id: 'P-dup-0', n: 13 }]);
+  });
+
+  it.each([
+    12, 72,
+  ])('the rollback command brings back everything that runs of %i ended', async (maxEnded) => {
+    const image = () =>
+      [
+        'SELECT id, invalid_at, superseded_by, updated_at, citation_count FROM brain_observations',
+        'SELECT id, invalid_at, updated_at, occurrence_count, last_seen_at FROM brain_patterns',
+      ].map((sql) => db.prepare(`${sql} ORDER BY id`).all());
+    // Scores and tiers settle in a run that ends nothing.
+    await runConsolidation(tempDir, null, 'maintenance', { ...QUIET, maxEnded: 0 });
+    const before = image();
+    while (ended().length < 72)
+      await runConsolidation(tempDir, null, 'maintenance', { ...QUIET, maxEnded });
+
+    const { rollbackObservationSupersede } = await import('../observation-supersede.js');
+    let restored = 0;
+    for (const path of receiptFiles().reverse())
+      restored += (await rollbackObservationSupersede(tempDir, path)).restored;
+    expect(restored).toBe(72);
+    expect(image()).toEqual(before);
+    for (const path of receiptFiles())
+      expect((await rollbackObservationSupersede(tempDir, path)).restored).toBe(0);
+    expect(image()).toEqual(before);
+  });
+
+  it('the receipt is there before the first change, and a verified or ended keeper spares its copies', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    db.exec(
+      `CREATE TRIGGER killed BEFORE UPDATE OF invalid_at ON brain_patterns
+       BEGIN SELECT RAISE(ABORT, 'killed'); END`,
+    );
+    const { dedupePatterns } = await import('../brain-consolidator.js');
+    await expect(dedupePatterns(tempDir)).rejects.toThrow('killed');
+    expect(receipted()).toHaveLength(12);
+    expect(ended()).toEqual([]);
+    db.exec('DROP TRIGGER killed');
+    db.prepare("UPDATE brain_patterns SET verified = 1 WHERE id = 'P-dup-5'").run();
+    expect((await dedupePatterns(tempDir)).invalidated).toBe(11);
+  });
+
+  it('a run that is stopped is recorded as a partial one, one that did nothing is not', async () => {
+    const recorded = () =>
+      db
+        .prepare('SELECT succeeded FROM brain_consolidation_events')
+        .all()
+        .map((r) => r.succeeded);
+    await runConsolidation(tempDir, null, 'scheduled', { ...QUIET, shouldStop: () => 'stop' });
+    expect(recorded()).toEqual([]);
+    let asked = 0;
+    await runConsolidation(tempDir, null, 'scheduled', {
+      ...QUIET,
+      shouldStop: () => (++asked > 3 ? 'stop' : null),
+    });
+    expect(recorded()).toEqual([0]);
+    await runConsolidation(tempDir, null, 'scheduled', QUIET);
+    expect(recorded()).toEqual([0, 1]);
   });
 
   it('a step that fails leaves nothing for the steps after it', async () => {

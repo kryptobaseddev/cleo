@@ -323,15 +323,26 @@ export interface MemoryEvictionImage {
   table: 'brain_observations' | 'brain_learnings' | 'brain_patterns';
   id: string;
   updatedAt: string | null;
+  /** The equal pattern that stays, and the occurrences it takes over from this one (T16866). */
+  into?: { id: string; count: number };
+}
+
+/** A pattern that stays when equal ones are folded into it (T16866). */
+export interface PatternKeeperImage {
+  id: string;
+  lastSeenBefore: string | null;
+  lastSeenAfter: string;
 }
 
 /**
  * Give `invalid_at` to listed memories in one transaction (T15929). Each row is checked again:
- * one that was verified or ended meanwhile is left alone.
+ * one that was verified or ended meanwhile is left alone, and so is an equal pattern whose keeper
+ * was ended.
  *
  * @param nativeDb - The project brain handle.
  * @param rows - The rows to evict.
  * @param at - Timestamp written to `invalid_at` and `updated_at`.
+ * @param keepers - The patterns that rows with `into` are folded into.
  * @returns `table:id` of every row that changed.
  * @example
  * ```ts
@@ -342,29 +353,49 @@ export function evictMemoriesNative(
   nativeDb: DatabaseSync,
   rows: readonly MemoryEvictionImage[],
   at: string,
+  keepers: readonly PatternKeeperImage[] = [],
 ): string[] {
-  return inSavepoint(nativeDb, 'memory_evict', () =>
-    rows
-      .filter(
-        ({ table, id }) =>
-          nativeDb
-            .prepare(
-              `UPDATE main.${table} SET invalid_at = ?, updated_at = ?
-               WHERE id = ? AND invalid_at IS NULL AND COALESCE(verified, 0) = 0`,
-            )
-            .run(at, at, id).changes > 0,
-      )
-      .map(({ table, id }) => `${table}:${id}`),
-  );
+  return inSavepoint(nativeDb, 'memory_evict', () => {
+    const changed = rows.filter(
+      ({ table, id, into }) =>
+        nativeDb
+          .prepare(
+            `UPDATE main.${table} SET invalid_at = ?, updated_at = ?
+             WHERE id = ? AND invalid_at IS NULL AND COALESCE(verified, 0) = 0
+               AND (? IS NULL OR EXISTS (
+                 SELECT 1 FROM main.brain_patterns WHERE id = ? AND invalid_at IS NULL))`,
+          )
+          .run(at, at, id, into?.id ?? null, into?.id ?? null).changes > 0,
+    );
+    const folded = new Set<string>();
+    for (const { into } of changed) {
+      if (!into) continue;
+      folded.add(into.id);
+      nativeDb
+        .prepare(
+          `UPDATE main.brain_patterns
+           SET occurrence_count = COALESCE(occurrence_count, 1) + ? WHERE id = ?`,
+        )
+        .run(into.count, into.id);
+    }
+    for (const { id, lastSeenAfter } of keepers)
+      if (folded.has(id))
+        nativeDb
+          .prepare('UPDATE main.brain_patterns SET last_seen_at = ? WHERE id = ?')
+          .run(lastSeenAfter, id);
+    return changed.map(({ table, id }) => `${table}:${id}`);
+  });
 }
 
 /**
  * Take an eviction run back (T15929): a row comes back only while it still carries the run's
- * timestamp, so a repeat changes nothing and a later end date stays.
+ * timestamp, so a repeat changes nothing and a later end date stays. A pattern that took over its
+ * occurrences gives them back.
  *
  * @param nativeDb - The project brain handle.
  * @param rows - The rows of the receipt.
  * @param at - The run's timestamp.
+ * @param keepers - The patterns of the receipt that stayed.
  * @returns Rows restored.
  * @example
  * ```ts
@@ -375,22 +406,38 @@ export function restoreEvictedMemoriesNative(
   nativeDb: DatabaseSync,
   rows: readonly MemoryEvictionImage[],
   at: string,
+  keepers: readonly PatternKeeperImage[] = [],
 ): number {
-  return inSavepoint(
-    nativeDb,
-    'memory_evict_restore',
-    () =>
-      rows.filter(
-        ({ table, id, updatedAt }) =>
-          nativeDb
-            .prepare(
-              `UPDATE main.${table} SET invalid_at = NULL,
-                 updated_at = CASE WHEN updated_at = ? THEN ? ELSE updated_at END
-               WHERE id = ? AND invalid_at = ?`,
-            )
-            .run(at, updatedAt, id, at).changes > 0,
-      ).length,
-  );
+  return inSavepoint(nativeDb, 'memory_evict_restore', () => {
+    const restored = rows.filter(
+      ({ table, id, updatedAt }) =>
+        nativeDb
+          .prepare(
+            `UPDATE main.${table} SET invalid_at = NULL,
+               updated_at = CASE WHEN updated_at = ? THEN ? ELSE updated_at END
+             WHERE id = ? AND invalid_at = ?`,
+          )
+          .run(at, updatedAt, id, at).changes > 0,
+    );
+    const given = new Set<string>();
+    for (const { into } of restored) {
+      if (!into) continue;
+      given.add(into.id);
+      nativeDb
+        .prepare(
+          'UPDATE main.brain_patterns SET occurrence_count = occurrence_count - ? WHERE id = ?',
+        )
+        .run(into.count, into.id);
+    }
+    for (const { id, lastSeenBefore, lastSeenAfter } of keepers)
+      if (given.has(id))
+        nativeDb
+          .prepare(
+            'UPDATE main.brain_patterns SET last_seen_at = ? WHERE id = ? AND last_seen_at = ?',
+          )
+          .run(lastSeenBefore, id, lastSeenAfter);
+    return restored.length;
+  });
 }
 
 /** The supersession links one `decision-store` call asks for (T15658). */
