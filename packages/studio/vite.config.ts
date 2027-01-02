@@ -1,5 +1,7 @@
+import { fileURLToPath } from 'node:url';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
+import { recordBundledModules } from '../../scripts/lib/bundled-licenses.mjs';
 
 /**
  * T1693: WASM stub plugin.
@@ -58,6 +60,10 @@ export default defineConfig(({ command }) => ({
     wasmStubPlugin,
     patchCjsGlobalsPlugin,
     sveltekit(),
+    // svelte.config.js writes the licence texts of these modules into the build (T16790).
+    recordBundledModules(
+      fileURLToPath(new URL('./.svelte-kit/bundled-licenses', import.meta.url)),
+    ),
   ],
   server: {
     port: 3456,

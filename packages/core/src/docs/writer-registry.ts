@@ -493,18 +493,6 @@ const SYSTEM_MANAGED_ENTRIES: ReadonlyArray<SystemManagedEntry> = Object.freeze(
       'path — it mutates a user-owned global config file in place during init.',
   },
   {
-    id: 'init.pr-template',
-    kind: null,
-    relativePathGlob: '.github/pull_request_template.md',
-    sourcePath: 'packages/core/src/init.ts',
-    callsite: 'packages/core/src/init.ts:installGithubTemplates',
-    adrRef: 'ADR-076 (canon routing — github scaffolding is not a DocKind)',
-    reason:
-      '`cleo init` copies the bundled pull_request_template.md into the host ' +
-      'project `.github/` directory. Authoring is by the init scaffolder (the ' +
-      'template ships in the npm package) — no user-facing slug, no DocKind row.',
-  },
-  {
     id: 'injection.global-cleo-injection',
     kind: null,
     relativePathGlob: '**/.cleo/templates/CLEO-INJECTION.md',
