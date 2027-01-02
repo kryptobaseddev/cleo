@@ -155,6 +155,52 @@ describe('path and switch', () => {
   });
 });
 
+describe('public identity metadata', () => {
+  it('lists only identity and slot presence even in a foreign home and leaves it unchanged', async () => {
+    const entry = enrolled();
+    await new NexusDeviceStore(location).update((tx) => tx.set(API, USER_A, entry));
+    const otherHome = join(dir, 'metadata-only');
+    mkdirSync(otherHome, { mode: 0o700 });
+    const copy = join(otherHome, 'nexus-device.json');
+    const original = readFileSync(location, 'utf-8');
+    writeFileSync(copy, original, { mode: 0o600 });
+    const before = readdirSync(otherHome);
+    const view = new NexusDeviceStore(copy).listIdentityMetadata();
+    expect(view).toEqual([
+      {
+        origin: ORIGIN,
+        userId: USER_A,
+        deviceId: entry.deviceId,
+        hasStoredCredential: true,
+        hasPendingOperation: false,
+      },
+    ]);
+    expect(readFileSync(copy, 'utf-8')).toBe(original);
+    expect(readdirSync(otherHome)).toEqual(before);
+  });
+
+  it('reports no entries for an absent store without creating machine-key material', () => {
+    mkdirSync(home, { mode: 0o700 });
+    expect(new NexusDeviceStore(location).listIdentityMetadata()).toEqual([]);
+    expect(readdirSync(home)).toEqual([]);
+  });
+
+  it('reports pending sign-out without returning its credential', async () => {
+    const entry = applyBeginSignOut(enrolled());
+    const store = new NexusDeviceStore(location);
+    await store.update((tx) => tx.set(API, USER_A, entry));
+    expect(store.listIdentityMetadata()).toEqual([
+      {
+        origin: ORIGIN,
+        userId: USER_A,
+        deviceId: entry.deviceId,
+        hasStoredCredential: false,
+        hasPendingOperation: true,
+      },
+    ]);
+  });
+});
+
 describe('sealed at rest (machine key)', () => {
   it('never writes a token or private key in plaintext', async () => {
     const store = new NexusDeviceStore(location);
