@@ -73,6 +73,9 @@ export const RUNNER_ATTEMPTS = 2;
 /** A daemon writes its state every five minutes; after three of them in silence none is at work. */
 const DAEMON_SILENCE_MS = 15 * 60_000;
 
+/** A work loop leaves no process number, but a tick every half minute. */
+const LOOP_SILENCE_MS = 2 * 60_000;
+
 const DAY_MS = 24 * 60 * 60_000;
 
 /** How long a task whose start was refused is passed over. Nothing was paid for it. */
@@ -150,8 +153,9 @@ async function whyNobodyStarts(
     : null;
 }
 
-/** Whether a daemon runs ticks for this project. */
+/** Whether a daemon, or `cleo agent work --execute`, runs ticks for this project. */
 function ticks({ pid, startedAt, lastTickAt, lastCronFiredAt }: SentientState): boolean {
+  if (Date.parse(lastTickAt ?? '') > Date.now() - LOOP_SILENCE_MS) return true;
   const beats = [startedAt, lastTickAt, lastCronFiredAt].map((at) => Date.parse(at ?? '') || 0);
   return (
     pid !== null &&
@@ -595,6 +599,43 @@ async function startWorker(
   }
 }
 
+/**
+ * The task the next worker would be started for. It only reads.
+ *
+ * @param projectRoot - Project root.
+ * @param statePath - The project's sentient state file.
+ * @param within - Only tasks below this epic or saga.
+ * @returns The task, or `undefined` when none can be started.
+ */
+export async function nextWorkerTask(
+  projectRoot: string,
+  statePath: string,
+  within?: string,
+): Promise<Task | undefined> {
+  const { stuckTasks } = await readSentientState(statePath);
+  const records = await listWorkerRecords(projectRoot);
+  const ends = lastEnds(records);
+  const keptUntil = (id: string): number => {
+    const end = ends.get(id);
+    const until = end?.outcome === 'held' ? NEVER : (end?.retryAt ?? 0);
+    return Math.max(until, stuckTasks[id]?.nextRetryAt ?? 0);
+  };
+  // Held by a session, or left by one: who takes that over is decided by a lead, with proof.
+  const claimed = (await getDb(projectRoot))
+    .select({ id: tasksTasks.id })
+    .from(tasksTasks)
+    .where(isNotNull(tasksTasks.claimedBySession))
+    .all();
+  const taken = new Set([
+    ...[...running(records), ...unsettled(records)].map((worker) => worker.taskId),
+    ...claimed.map(({ id }) => id),
+  ]);
+  return (await readyTasks(projectRoot, within)).find(
+    (ready) =>
+      !taken.has(ready.id) && keptUntil(ready.id) <= Date.now() && whyUnfit(ready) === null,
+  );
+}
+
 const OFF: TickOutcome = {
   kind: 'off',
   taskId: null,
@@ -670,28 +711,8 @@ export async function runWorkerTurn(
     const why = await whyNobodyStarts(runner, records, projectRoot);
     if (why) return last ?? { kind: 'waiting', taskId: null, detail: why.reason };
 
-    const { stuckTasks } = await readSentientState(statePath);
-    const ends = lastEnds(records);
-    const keptUntil = (id: string): number => {
-      const end = ends.get(id);
-      const until = end?.outcome === 'held' ? NEVER : (end?.retryAt ?? 0);
-      return Math.max(until, stuckTasks[id]?.nextRetryAt ?? 0);
-    };
-    // Held by a session, or left by one: who takes that over is decided by a lead, with proof.
-    const claimed = (await getDb(projectRoot))
-      .select({ id: tasksTasks.id })
-      .from(tasksTasks)
-      .where(isNotNull(tasksTasks.claimedBySession))
-      .all();
-    const taken = new Set([
-      ...[...running(records), ...unsettled(records)].map((worker) => worker.taskId),
-      ...claimed.map(({ id }) => id),
-    ]);
     const within = runner.epicId ?? options.scopeEpicId ?? options.scopeSagaId;
-    const task = (await readyTasks(projectRoot, within)).find(
-      (ready) =>
-        !taken.has(ready.id) && keptUntil(ready.id) <= Date.now() && whyUnfit(ready) === null,
-    );
+    const task = await nextWorkerTask(projectRoot, statePath, within);
     if (!task) return last ?? { kind: 'no-task', taskId: null, detail: 'no task can be started' };
     return await startWorker(task.id, runner, options, {
       wanted: () => stands(runner.enabledAt),

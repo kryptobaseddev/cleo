@@ -41,7 +41,6 @@ import {
   validateRole,
   validateTier,
 } from '@cleocode/core/agents/scaffold.js';
-import { startWorkLoop } from '@cleocode/core/agents/work-loop.js';
 import { openCleoDb } from '@cleocode/core/store/open-cleo-db';
 import { defineCommand, showUsage } from 'citty';
 import { AGENTS_SUBDIR, CANT_AGENTS_SUBDIR, CLEO_DIR_NAME } from '../paths.js';
@@ -555,16 +554,16 @@ const stopAllCommand = defineCommand({
 });
 
 /**
- * cleo agent work <agentId> — enter autonomous work loop.
+ * cleo agent work <agentId> — name the next task, or start workers.
  *
- * Phase 3: --execute enables the Conductor Loop, which autonomously
- * dispatches ready tasks via orchestrate.spawn.execute.
+ * With --execute every round is a turn of the background runner, under the project's one switch
+ * (`cleo sentient workers on`) and its limits (T16851).
  */
 const workCommand = defineCommand({
   meta: {
     name: 'work',
     description:
-      'Enter autonomous work loop — poll tasks, report, optionally execute. --execute enables the Conductor Loop.',
+      'Name the next ready task, round after round. With --execute start workers for them, if background workers are switched on',
   },
   args: {
     agentId: {
@@ -580,15 +579,15 @@ const workCommand = defineCommand({
     execute: {
       type: 'boolean',
       description:
-        'Autonomously execute ready tasks via orchestrate.spawn.execute (Phase 3 Conductor Loop)',
+        'Start workers, within the limits of cleo sentient workers on; refused while that is off. Every worker costs money',
     },
     adapter: {
       type: 'string',
-      description: 'Adapter id to route spawns through (default: auto-detect from capabilities)',
+      description: 'Go on only if background workers use this adapter (default: the one they use)',
     },
     epic: {
       type: 'string',
-      description: 'Restrict autonomous execution to a specific epic (default: any ready task)',
+      description: 'Only tasks below this epic (default: what background workers may work on)',
     },
   },
   async run({ args }) {
@@ -610,47 +609,51 @@ const workCommand = defineCommand({
         process.exitCode = 1;
         return;
       }
+      const { assertWorkLoop, startWorkLoop } = await import('@cleocode/core/agents/work-loop.js');
+      const { resolveSentientRoot } = await import('@cleocode/core/sentient/project-root.js');
+      const loopConfig = {
+        agentId: args.agentId,
+        projectRoot: resolveSentientRoot(getProjectRoot()),
+        pollIntervalMs: Number(args['poll-interval']),
+        executeMode: args.execute === true,
+        epicRestrict: args.epic as string | undefined,
+        adapterRestrict: args.adapter as string | undefined,
+      };
+      await assertWorkLoop(loopConfig);
       await registry.update(args.agentId, { isActive: true });
       await registry.markUsed(args.agentId);
       const cantPath = join(CLEO_DIR_NAME, AGENTS_SUBDIR, `${args.agentId}.cant`);
       const hasProfile = existsSync(cantPath);
-      const executeMode = args.execute === true;
-      const epicRestrict = args.epic as string | undefined;
-      const adapterRestrict = args.adapter as string | undefined;
       cliOutput(
         {
           success: true,
           data: {
             agentId: args.agentId,
-            mode: executeMode ? 'conductor-loop' : 'watch-only',
+            mode: loopConfig.executeMode ? 'conductor-loop' : 'watch-only',
             profile: hasProfile ? 'loaded' : 'none',
             status: 'running',
-            epic: epicRestrict ?? 'any',
-            adapter: adapterRestrict ?? 'auto',
+            epic: loopConfig.epicRestrict ?? 'any',
+            adapter: loopConfig.adapterRestrict ?? 'auto',
           },
         },
         { command: 'agent work' },
       );
 
-      const taskInterval = Number.parseInt(args['poll-interval'], 10);
-      const loop = startWorkLoop(
-        {
-          agentId: args.agentId,
-          pollIntervalMs: taskInterval,
-          executeMode,
-          epicRestrict,
-          adapterRestrict,
-        },
-        {
-          onInfo: (msg) => humanLine(msg),
-          onWarn: (msg) => humanWarn(msg),
-        },
-      );
+      const loop = startWorkLoop(loopConfig, {
+        onInfo: (msg) => humanLine(msg),
+        onWarn: (msg) => humanWarn(msg),
+      });
 
+      let stopping = false;
       const shutdown = () => {
-        loop.stop();
-        void registry.update(args.agentId, { isActive: false }).catch(() => {});
-        process.exit(0);
+        // A second signal does not wait for the round under way; the next start repairs a cut-off one.
+        if (stopping) process.exit(130);
+        stopping = true;
+        void loop
+          .stop()
+          .then(() => registry.update(args.agentId, { isActive: false }))
+          .catch(() => {})
+          .finally(() => process.exit(0));
       };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
@@ -661,11 +664,11 @@ const workCommand = defineCommand({
       }
       await new Promise(() => {});
     } catch (err) {
-      cliOutput(
-        { success: false, error: { code: 'E_WORK', message: String(err) } },
-        { command: 'agent work' },
-      );
-      process.exitCode = 1;
+      const fix = (err as { fix?: string }).fix;
+      cliError(err instanceof Error ? err.message : String(err), 1, {
+        name: 'E_WORK',
+        ...(fix ? { fix } : {}),
+      });
     }
   },
 });
