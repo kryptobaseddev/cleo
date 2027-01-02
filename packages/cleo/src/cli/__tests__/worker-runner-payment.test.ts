@@ -39,7 +39,7 @@ const on = (request: Partial<WorkerRunnerRequest> = {}) =>
   });
 const line = async () => (await workerRunnerStatus(root, statePath())).line;
 const held = async () =>
-  (await workerRunnerStatus(root, statePath())).held.map(({ taskId }) => taskId);
+  (await workerRunnerStatus(root, statePath())).held.map(({ taskId }) => taskId).sort();
 const open = async () => (await listWorkerRecords(root)).filter((r) => r.stoppedAt === null);
 const accepted: TickOptions['reVerify'] = async () => ({ accepted: true });
 const turn = (reVerify = accepted) =>
@@ -440,6 +440,27 @@ describe.skipIf(process.platform === 'win32')(
       ]);
       expect((await state()).killSwitch).toBe(false);
     }, 60_000);
+
+    it('keeps a hold when the clock was set back after an earlier end', async () => {
+      await on({ limit: 2 });
+      await startsWorkerFor('T7001');
+      await endWorkers('failed');
+      await turn();
+      // As if the first start was made by a clock two hours ahead.
+      const ahead = new Date(Date.now() + 2 * 3_600_000).toISOString();
+      query(
+        `UPDATE tasks_agent_instances SET started_at = '${ahead}', stopped_at = '${ahead}' RETURNING id`,
+      );
+      await due();
+      await startsWorkerFor('T7001');
+      await endWorkers('failed');
+      for (let i = 0; i < 4; i++) {
+        await turn();
+        await due();
+      }
+      expect(starts()).toHaveLength(2);
+      expect(await held()).toEqual(['T7001']);
+    }, 120_000);
 
     it('settles a worker of an earlier setting without a count against the new one', async () => {
       await on();

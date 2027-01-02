@@ -32,7 +32,7 @@
  */
 
 import { join } from 'node:path';
-import { cwd as processCwd, stdin, stdout } from 'node:process';
+import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import {
   getSentientDaemonStatus,
@@ -83,7 +83,7 @@ const projectArgs = {
 /** The project of the given folder, or of cwd; outside every project the command ends here. */
 function resolveProjectRoot(arg: string | undefined): string {
   try {
-    return resolveSentientRoot(arg || processCwd());
+    return resolveSentientRoot(arg || undefined);
   } catch (err) {
     emitFailure('E_NOT_FOUND', err instanceof Error ? err.message : String(err), false, 'sentient');
     throw err;
@@ -342,7 +342,12 @@ async function runWorkersVerb(
     const { workerRunnerStatus } = await workerRunner();
     const said = await verb(projectRoot, statePath);
     const status = await workerRunnerStatus(projectRoot, statePath, true);
-    emitSuccess(status, args.json === true, said ?? status.line, 'sentient.workers');
+    emitSuccess(
+      { projectRoot, ...status },
+      args.json === true,
+      `${said ?? status.line}\nProject: ${projectRoot}`,
+      'sentient.workers',
+    );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     emitFailure('E_SENTIENT_WORKERS', message, args.json === true, 'sentient.workers');
