@@ -10,12 +10,8 @@ import type { LedgerOp, LedgerValue, LedgerWireValue } from '@cleocode/contracts
 import { describe, expect, it } from 'vitest';
 import { encodeHlc } from '../../hlc.js';
 import { applyOp, checkSchemaVersion, MergeEngineError } from '../engine.js';
-import {
-  implementedMergeRuleIds,
-  mergeSpecFor,
-  RELEASE_STATUS_GROUP,
-  SYNC_MERGE_RULES,
-} from '../rules.js';
+import { implementedMergeRuleIds, RELEASE_STATUS_GROUP, SYNC_MERGE_RULES } from '../rules.js';
+import { mergeSpecFor } from '../spec.js';
 import { type MergeContext, type RowState, type TableMergeSpec, UNSEEN_ROW } from '../types.js';
 
 const R1 = '11111111-1111-4111-8111-111111111111';
@@ -151,6 +147,31 @@ describe('field conflicts are recorded, whichever side wins', () => {
   });
 });
 
+describe('an op without a before-image replaces nothing silently (T16717)', () => {
+  it.each(['I', 'U'] as const)('%s: a differing value is a conflict, whichever side wins', (o) => {
+    const conflicts = (at: number, a: Record<string, LedgerValue>) =>
+      applyOp(live({ title: 'mine', priority: null }, h(20)), op(o, h(at, R2), a), PLAIN).conflicts;
+    expect(conflicts(30, { title: 'theirs' })).toEqual([
+      expect.objectContaining({ kind: 'field', resolution: 'incoming-applied' }),
+    ]);
+    expect(conflicts(10, { title: 'theirs' })).toEqual([
+      expect.objectContaining({ kind: 'field', resolution: 'incoming-dropped' }),
+    ]);
+    expect(conflicts(30, { title: 'mine', priority: 'high' })).toEqual([]);
+  });
+
+  it('the time each device created the row is no conflict, its content is', () => {
+    const table = mergeSpecFor('docs_publications', ['last_blob_sha', 'published_at']);
+    const row = live({ last_blob_sha: 'a', published_at: '2026-01-01T00:00:00.000Z' }, h(10));
+    const out = applyOp(
+      row,
+      op('I', h(20, R2), { last_blob_sha: 'b', published_at: '2026-01-02T00:00:00.000Z' }),
+      { table },
+    );
+    expect(out.conflicts.map((c) => c.columns)).toEqual([['last_blob_sha']]);
+  });
+});
+
 describe('groups and counters', () => {
   it('a group merges as one unit from the winning op', () => {
     const row = live({ status: 'active', completed_at: null }, h(10));
@@ -203,10 +224,83 @@ describe('tombstones (§1.7)', () => {
     ]);
   });
 
-  it('an insert or update older than the delete is skipped', () => {
+  // It was skipped without a word until T16716: the edit's writer never learned it was lost.
+  // It stays `skipped`: a void transaction is taken off the stream's row tallies.
+  it.each(['I', 'U'] as const)('an older %s of a deleted row is skipped and recorded', (o) => {
     const dead: RowState = { live: false, tombstone: h(20), fields: {} };
-    expect(applyOp(dead, op('I', h(10, R2), { title: 'x' }), PLAIN).status).toBe('skipped');
-    expect(applyOp(dead, op('U', h(10, R2), { title: 'x' }), PLAIN).status).toBe('skipped');
+    const out = applyOp(dead, op(o, h(10, R2), { title: 'x' }), PLAIN);
+    expect(out.status).toBe('skipped');
+    expect(out.next).toEqual(dead);
+    expect(out.conflicts).toEqual([
+      expect.objectContaining({
+        kind: 'edit-vs-delete',
+        columns: ['title'],
+        resolution: 'incoming-dropped',
+      }),
+    ]);
+  });
+
+  it("a replica's own older writes are no conflict, those under another id are (T16716)", () => {
+    const dead: RowState = { live: false, tombstone: h(20), fields: {} };
+    const own: RowState = live({ title: 'new' }, h(20));
+    const none = (row: RowState, o: LedgerOp, ctx = PLAIN) =>
+      expect(applyOp(row, o, ctx).conflicts).toEqual([]);
+    none(dead, op('U', h(10), { title: 'x' }, { title: 'w' }));
+    none(own, op('I', h(10), { title: 'x' }));
+    none(own, op('D', h(30), undefined, { title: 'new' }));
+    none(own, op('D', h(30)));
+    // A before-image that shows another value decides, also for the same id.
+    expect(applyOp(own, op('D', h(30), undefined, { title: 'x' }), PLAIN).conflicts).toHaveLength(
+      1,
+    );
+    // Under a new id nothing says that the older write was seen: the file may have been put back.
+    expect(applyOp(dead, op('I', h(10, R2), { title: 'x' }), PLAIN).conflicts).toHaveLength(1);
+    expect(applyOp(own, op('D', h(30, R2)), PLAIN).conflicts).toHaveLength(1);
+    expect(applyOp(own, op('D', h(30, R2), undefined, { title: 'old' }), PLAIN).conflicts).toEqual([
+      expect.objectContaining({ kind: 'delete-vs-edit', columns: ['title'] }),
+    ]);
+    none(own, op('D', h(30, R2), undefined, { title: 'new' }));
+
+    // A new id repeats a write of R2 under its time: R2's own op is judged, not this one.
+    const again = op('U', h(10, R2), { title: 'x' });
+    const successor = { ...PLAIN, writer: '33333333-3333-4333-8333-333333333333' };
+    const asked: unknown[] = [];
+    const sent = (answer: boolean): MergeContext => ({
+      ...successor,
+      sentByItself: (w) => {
+        asked.push(w);
+        return answer;
+      },
+    });
+    none(own, again, sent(true));
+    expect(asked).toEqual([
+      { table: again.t, uid: again.u, column: 'title', hlc: h(10, R2), value: 'x' },
+    ]);
+    // Not proven to be on the stream: it may be the only trace of the write.
+    for (const ctx of [successor, sent(false)]) {
+      expect(applyOp(own, again, ctx).conflicts).toHaveLength(1);
+      expect(applyOp(dead, again, ctx).conflicts).toHaveLength(1);
+    }
+  });
+
+  it('a delete records the older values its writer had not seen (T16716)', () => {
+    const row = live({ title: 'edited', priority: 'low', hits: 2 }, h(10));
+    const columns = (b?: Record<string, LedgerWireValue>, ctx = PLAIN) =>
+      applyOp(row, op('D', h(20, R2), undefined, b), ctx).conflicts.map((c) => [c.kind, c.columns]);
+    expect(columns({ title: 'base', priority: 'low', hits: 1 })).toEqual([
+      ['delete-vs-edit', ['title']],
+    ]);
+    expect(columns({ title: 'edited', priority: 'low', hits: 2 })).toEqual([]);
+    // A before-image omits NULL columns, so a missing one counts where NULL is allowed.
+    const reason = live({ title: 'a', cancellation_reason: 'why' }, h(10));
+    expect(applyOp(reason, op('D', h(20, R2), undefined, { title: 'a' }), TASKS).conflicts).toEqual(
+      [expect.objectContaining({ columns: ['cancellation_reason'] })],
+    );
+    // The default of a column that the writer's older schema lacks is no loss.
+    const byDefault = live({ title: 'a', priority: 'medium' }, h(10));
+    expect(
+      applyOp(byDefault, op('D', h(20, R2), undefined, { title: 'a' }), TASKS).conflicts,
+    ).toEqual([]);
   });
 
   it('an insert newer than the delete re-creates the row (a natural-key re-add)', () => {

@@ -88,6 +88,7 @@ import {
 } from './nexus-credentials.js';
 import { NexusDeviceStore, UnreadableNexusDevice } from './nexus-device.js';
 import { nexusHomeReplicaListSchema } from './nexus-home.js';
+import type { NexusVaultState } from './nexus-vault-state.js';
 import { homeStream, projectStream } from './streams.js';
 
 /** Warning: the replica list (who holds the project) could not be read for `cleo cloud status` (T13290). */
@@ -152,6 +153,8 @@ export interface NexusCloudStatusOptions extends NexusCloudOptions {
   projectId?: string;
   /** Clock for presence freshness when the status is composed (tests). */
   now?: () => Date;
+  /** What this machine last synced; defaults to the state file of the CLEO home. */
+  vaultState?: NexusVaultState;
 }
 
 /**
@@ -304,6 +307,9 @@ async function readStoreSnapshot<T>(
 
 /** Warning: a store's sync journal could not be read for `cleo cloud status` (T12998). */
 export const W_NEXUS_SYNC_UNREADABLE = 'W_NEXUS_SYNC_UNREADABLE';
+
+/** Warning: waiting changes hold reopens that sync will refuse (T16487). */
+export const W_SYNC_OLD_REOPENS = 'W_SYNC_OLD_REOPENS';
 
 /** No outbox to count yet: the store has not joined a stream (T13717). */
 const UNSENT_UNKNOWN: CloudSyncUnknown = {
@@ -722,9 +728,16 @@ export async function readCloudSyncStatus(
   stores.push({ scope: 'global', path: join(globalHome, 'cleo.db'), stream: null });
   const streams: CloudStatusSyncStream[] = [];
   for (const store of stores) {
-    const read = await readStoreSnapshot(store.path, (db) =>
-      readStoreSyncStream(db, store.scope, store.stream, store.path),
-    );
+    const read = await readStoreSnapshot(store.path, async (db) => {
+      if (store.scope === 'project') {
+        const { oldReopensMessage, readOldReopens } = await import('../store/sync/old-reopens.js');
+        const { oldReopens, warning } = readOldReopens(db);
+        if (warning !== null) warnings.push(warning);
+        const message = oldReopensMessage(oldReopens);
+        if (message !== null) warnings.push({ code: W_SYNC_OLD_REOPENS, message });
+      }
+      return readStoreSyncStream(db, store.scope, store.stream, store.path);
+    });
     if (read.kind === 'absent') continue;
     if (read.kind === 'unreadable') {
       warnings.push({
@@ -1252,6 +1265,53 @@ function holdsBack(s: CloudStatusSyncStream | undefined): boolean {
   );
 }
 
+/** Warning code: Cleo Nexus retired this machine's copy of a stream (T16797). */
+export const W_NEXUS_REPLICA_RETIRED = 'W_NEXUS_REPLICA_RETIRED';
+
+/**
+ * What Cleo Nexus takes no more from this machine's stores, each with the reason, since when, and the
+ * way on (T16797): a refused snapshot, or a retired copy.
+ */
+async function refusals(
+  opts: NexusCloudStatusOptions,
+  remote: NexusCloudStatus,
+  apiUrl: string,
+  global: CloudStatusGlobalStore,
+  stores: ReadonlyArray<{ readonly streamId: string; readonly root: string }>,
+  warnings: CloudWarning[],
+): Promise<CloudWarning[]> {
+  const { filesMissingWarning, NexusVaultState, snapshotRefusedWarning } = await import(
+    './nexus-vault-state.js'
+  );
+  const state = opts.vaultState ?? new NexusVaultState();
+  const out: CloudWarning[] = [];
+  if (existsSync(state.path)) {
+    for (const s of stores) {
+      const synced = state.stream(apiUrl, remote.user.id, s.streamId, s.root);
+      const refused = snapshotRefusedWarning(synced);
+      if (refused !== null) out.push(refused);
+      // Told, but nothing is refused: the verdict stays (T16798).
+      const missing = filesMissingWarning(
+        synced,
+        s.streamId.startsWith('home:') ? 'global' : 'project',
+      );
+      if (missing !== null) warnings.push(missing);
+    }
+  }
+  for (const [scope, r] of [
+    ['project', remote.replica],
+    ['global', global],
+  ] as const) {
+    if (!r?.retiredAt) continue;
+    const { RETIRED_REMEDY } = await import('./nexus-vault.js');
+    out.push({
+      code: W_NEXUS_REPLICA_RETIRED,
+      message: `Cleo Nexus retired this ${scope} store (replica ${r.replicaId}) and takes nothing from it since ${r.retiredAt}. ${RETIRED_REMEDY[scope]}`,
+    });
+  }
+  return out;
+}
+
 /** The summary of a remote status. */
 function summaryOf(
   remote: NexusCloudStatus,
@@ -1431,9 +1491,25 @@ export async function getNexusCloudStatus(
     const summary = summaryOf(remote, local, project, isLocal, sync, global);
     const globalHoldsBack =
       global.attached && holdsBack(sync?.streams.find((s) => s.scope === 'global'));
+    const refused = await refusals(
+      opts,
+      remote,
+      apiUrl,
+      global,
+      [
+        ...(project !== null && projectStreamId
+          ? [{ streamId: projectStreamId, root: project.root }]
+          : []),
+        { streamId: homeStream(remote.user.id), root: getCleoHome() },
+      ],
+      warnings,
+    );
+    warnings.push(...refused);
     const verdict =
       connectionVerdict === 'ok' &&
-      (globalHoldsBack || (isLocal && summary.recovery.project.state !== 'ready-to-verify'))
+      (refused.length > 0 ||
+        globalHoldsBack ||
+        (isLocal && summary.recovery.project.state !== 'ready-to-verify'))
         ? 'attention'
         : connectionVerdict;
     if (connectionVerdict === 'ok') {
@@ -1490,7 +1566,8 @@ async function globalStoreOf(
     if (list === null) {
       return { supported: false, attached: false, replicaId: null, presenceAt: null, devices: 0 };
     }
-    const mine = list.replicas.find((r) => r.deviceId === conn.device.deviceId) ?? null;
+    const here = list.replicas.filter((r) => r.deviceId === conn.device.deviceId);
+    const mine = here.find((r) => !r.retiredAt) ?? here[0] ?? null;
     if (mine === null) {
       warnings.push({
         code: 'W_NEXUS_GLOBAL_NOT_ATTACHED',
@@ -1503,6 +1580,7 @@ async function globalStoreOf(
       attached: mine !== null,
       replicaId: mine?.replicaId ?? null,
       presenceAt: mine?.presenceAt ?? null,
+      ...(mine?.retiredAt ? { retiredAt: mine.retiredAt } : {}),
       devices: new Set(list.replicas.map((r) => r.deviceId)).size,
       stream: list.stream ?? null,
       deviceSync: list.replicas.map((r) => ({

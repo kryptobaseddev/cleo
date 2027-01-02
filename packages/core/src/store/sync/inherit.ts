@@ -117,6 +117,24 @@ export function inheritRetiredTxns(db: DatabaseSync, scope: TableScope, replica:
 const RESENT_BELOW_KEY = 'sync.resent_below';
 
 /**
+ * The `local_seq` from which an inherited transaction was not sent again by an
+ * older CLEO. Read-only.
+ *
+ * @param db - The store, with the sync tables.
+ * @returns The first `local_seq` that can still wait.
+ */
+export function resentBelow(db: DatabaseSync): number {
+  const fixed = db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(RESENT_BELOW_KEY);
+  const newest = () =>
+    db
+      .prepare(
+        "SELECT coalesce(max(local_seq), 0) AS value FROM _sync_txn WHERE via = 'rebind' AND kind <> 'retire'",
+      )
+      .get();
+  return Number((fixed ?? newest())?.value ?? 0);
+}
+
+/**
  * Turn captures an older CLEO's rebind marked `inherited` back to `live`, so
  * the sealer takes them (T16418). They carry no clock of their own, and their
  * kind and actor are gone when something was sealed since that rebind. What an
@@ -160,15 +178,11 @@ export function adoptUnsentTxns(
 ): number {
   if (!hasTable(db, '_sync_txn')) return 0;
   // Fixed the first time: a later `rebind` transaction pins lost values and sends no other again.
+  const below = resentBelow(db);
   db.prepare(
-    `INSERT INTO _sync_meta (key, value, updated_at)
-     SELECT ?, coalesce(max(local_seq), 0), datetime('now') FROM _sync_txn
-      WHERE via = 'rebind' AND kind <> 'retire'
+    `INSERT INTO _sync_meta (key, value, updated_at) VALUES (?, ?, datetime('now'))
      ON CONFLICT (key) DO NOTHING`,
-  ).run(RESENT_BELOW_KEY);
-  const below = Number(
-    db.prepare('SELECT value FROM _sync_meta WHERE key = ?').get(RESENT_BELOW_KEY)?.value ?? 0,
-  );
+  ).run(RESENT_BELOW_KEY, String(below));
   const segments = hasTable(db, '_sync_segment_txn') && hasTable(db, '_sync_segment');
   const unpushed = segments
     ? ` AND NOT EXISTS (SELECT 1 FROM _sync_segment_txn m JOIN _sync_segment s

@@ -1742,6 +1742,8 @@ export interface TasksUpdateQueryParams {
   expectedUpdatedAt?: string;
   /** Reject the update when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Set by the claim fence only; a value a caller sends is dropped (T16850). */
+  fencedEpoch?: number;
   /** Act across a live holder only under a verified owner-delegated task/v1 grant. */
   forceClaim?: boolean;
 }
@@ -1852,6 +1854,8 @@ export interface TasksCompleteQueryParams {
   expectedUpdatedAt?: string;
   /** Reject completion when the retained claim generation differs (task/v1 fencing). */
   expectedEpoch?: number;
+  /** Set by the claim fence only; a value a caller sends is dropped (T16850). */
+  fencedEpoch?: number;
   /**
    * Skip worktree integration (`--no-integrate`): the task branch and worktree
    * are left untouched (T14053).

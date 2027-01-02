@@ -78,6 +78,21 @@ describe('known referenced snapshot blob loss', () => {
     ]);
   });
 
+  it('protects a version whose storage key has the path layout of `docs update`', () => {
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec('DELETE FROM docs_attachments');
+      db.prepare('UPDATE conduit_attachment_versions SET storage_key = ?').run(
+        `${oldSha.slice(0, 2)}/${oldSha.slice(2)}.md`,
+      );
+    } finally {
+      db.close();
+    }
+    expect(
+      missingSnapshotDocumentBlobs(dbPath, recorded, new Map([[newPath, newSha]])),
+    ).toMatchObject([{ sha256: oldSha, documents: ['synthetic-history (version v-old)'] }]);
+  });
+
   it('does not block removal when the staged snapshot no longer has a byte reference', () => {
     const db = new DatabaseSync(dbPath);
     try {
